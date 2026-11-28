@@ -207,7 +207,7 @@ describe('GET /api/memories filtered pagination totals', () => {
       expect(spy.calls).toHaveLength(1);
       const [call] = spy.calls;
       expect(call.sql.replace(/\s+/g, ' ')).toBe(
-        'SELECT * FROM memories WHERE project = ? AND category = ? ORDER BY last_accessed DESC, id ASC LIMIT ? OFFSET ?',
+        'SELECT * FROM memories WHERE project = ? AND category = ? ORDER BY last_accessed DESC, +id ASC LIMIT ? OFFSET ?',
       );
       expect(call.params).toEqual([PAGE_PROJECT, 'error', 50, 50]);
       expect(call.rowCount).toBe(50);
@@ -357,7 +357,8 @@ describe('GET /api/memories filtered pagination totals', () => {
 /**
  * Page order when rows share their sort keys, on data nothing is writing to.
  *
- * recent:    stored last_accessed DESC, then id ASC
+ * recent:    stored last_accessed DESC, then id ASC (spelled `+id` when
+ *            filtered; see the plan test at the end of this file)
  * important: COALESCE(decayed_score, salience) DESC, last_accessed DESC, then id ASC
  *
  * The fixture is the whole table, so the unfiltered walks are exact too. Rows
@@ -409,6 +410,7 @@ describe('GET /api/memories page order with equal sort keys', () => {
     return `${row[3] ?? row[4]}@${row[2]}`;
   };
   const RECENT_ORDER = 'ORDER BY last_accessed DESC, id ASC';
+  const RECENT_FILTERED_ORDER = 'ORDER BY last_accessed DESC, +id ASC';
   const IMPORTANT_ORDER = 'ORDER BY COALESCE(decayed_score, salience) DESC, last_accessed DESC, id ASC';
 
   const CASES: WalkCase[] = [
@@ -425,7 +427,7 @@ describe('GET /api/memories page order with equal sort keys', () => {
       query: { mode: 'recent', category: 'error' },
       limit: 4,
       pages: ['adil', 'ohcg', 'jmps', 'neq'],
-      orderBy: RECENT_ORDER,
+      orderBy: RECENT_FILTERED_ORDER,
       sortKey: slot,
     },
     {
@@ -565,5 +567,124 @@ describe('GET /api/memories page order with equal sort keys', () => {
     it.each(CASES)('still walks every row once in exact id order: $name', async (testCase) => {
       expectExactWalk(testCase, await walk(testCase));
     });
+  });
+});
+
+/**
+ * The id tie-break must not change which index SQLite reads a page through.
+ *
+ * A bare rowid term in ORDER BY makes SQLite cost every index as a possible
+ * source of the order. Once sqlite_stat1 exists (nothing shipped runs
+ * ANALYZE, but a user or tool can), that tipped a filter matching most rows
+ * from the ordered idx_memories_last_accessed scan to the filter's own index
+ * plus a sort of every matching row: tens of milliseconds per page instead of
+ * a fraction of one. Each statement the store prepares is compared here with
+ * the same statement minus its tie-break, on a 3,000-row table after a manual
+ * ANALYZE: same access path, and a full sort only where the untied order
+ * already needed one.
+ */
+describe('id tie-break keeps the index choice of the untied order', () => {
+  type Filter = { project?: string; type?: 'long_term' | 'episodic'; category?: 'note' | 'error' };
+  const BROAD: Array<[string, Filter]> = [
+    ['category matching most rows', { category: 'note' }],
+    ['type matching most rows', { type: 'long_term' }],
+    ['project matching most rows', { project: 'main' }],
+    ['project and category matching most rows', { project: 'main', category: 'note' }],
+    ['project and type matching most rows', { project: 'main', type: 'long_term' }],
+  ];
+  const RARE: Array<[string, Filter]> = [
+    ['rare category', { category: 'error' }],
+    ['rare type', { type: 'episodic' }],
+    ['rare project', { project: 'rare' }],
+  ];
+
+  beforeAll(() => {
+    closeDatabase();
+    initDatabase(':memory:');
+    const db = getDatabase();
+    const insert = db.prepare(`INSERT INTO memories
+      (uuid, type, category, title, content, project, last_accessed)
+      VALUES (?, ?, ?, 'Plan row', 'Plan fixture', ?, ?)`);
+    db.transaction(() => {
+      for (let i = 0; i < 3000; i++) {
+        // note 95%, architecture 4%, error 1%; long_term ~88%, episodic 2%;
+        // project main 99%, rare 1%; ten rows share each timestamp.
+        const category = i % 100 < 95 ? 'note' : i % 100 === 99 ? 'error' : 'architecture';
+        const type = i % 50 === 0 ? 'episodic' : i % 10 === 1 ? 'short_term' : 'long_term';
+        const project = i % 100 === 7 ? 'rare' : 'main';
+        const stamp = new Date(Date.UTC(2030, 0, 1) + Math.floor(i / 10) * 1000).toISOString();
+        insert.run(`plan-${i}`, type, category, project, stamp);
+      }
+    })();
+    db.prepare('ANALYZE').run();
+  });
+
+  afterAll(() => {
+    closeDatabase();
+  });
+
+  interface Plan {
+    access: string[];
+    fullSort: boolean;
+    anySort: boolean;
+  }
+
+  function planOf(sql: string, params: unknown[]): Plan {
+    const details = (getDatabase().prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>)
+      .map((row) => row.detail);
+    return {
+      access: details.filter((detail) => !detail.startsWith('USE TEMP B-TREE')),
+      fullSort: details.includes('USE TEMP B-TREE FOR ORDER BY'),
+      anySort: details.some((detail) => detail.startsWith('USE TEMP B-TREE')),
+    };
+  }
+
+  /** The one list statement `read` prepares, its plan, and its plan without the tie-break. */
+  function plansFor(read: () => unknown): { sql: string; tied: Plan; untied: Plan } {
+    const spy = recordPageQueries();
+    try {
+      read();
+    } finally {
+      spy.restore();
+    }
+    expect(spy.calls).toHaveLength(1);
+    const { sql, params } = spy.calls[0];
+    const untiedSql = sql.replace(/, \+?id ASC LIMIT/, ' LIMIT');
+    expect(untiedSql).not.toBe(sql);
+    return { sql, tied: planOf(sql, params), untied: planOf(untiedSql, params) };
+  }
+
+  const recentPage = (filter: Filter) => () =>
+    getRecentMemories(25, filter.project, undefined, { type: filter.type, category: filter.category }, undefined, 100);
+  const importantPage = (filter: Filter) => () =>
+    getHighPriorityMemories(125, filter.project, undefined, { type: filter.type, category: filter.category });
+
+  it('unfiltered recent pages stay an index walk with no sort', () => {
+    const { tied, untied } = plansFor(recentPage({}));
+    expect(untied.access.join()).toMatch(/idx_memories_last_accessed/);
+    expect(tied.access).toEqual(untied.access);
+    expect(tied.anySort).toBe(false);
+  });
+
+  it.each(BROAD)('recent, %s: same ordered scan, no full sort', (_name, filter) => {
+    const { tied, untied } = plansFor(recentPage(filter));
+    // The fixture really is in the case the regression needs.
+    expect(untied.access.join()).toMatch(/idx_memories_last_accessed/);
+    expect(untied.fullSort).toBe(false);
+    expect(tied.access).toEqual(untied.access);
+    expect(tied.fullSort).toBe(false);
+  });
+
+  it.each(RARE)('recent, %s: still searched through its own index', (_name, filter) => {
+    const { tied, untied } = plansFor(recentPage(filter));
+    expect(untied.access.join()).not.toMatch(/idx_memories_last_accessed/);
+    expect(tied.access).toEqual(untied.access);
+    expect(tied.fullSort).toBe(untied.fullSort);
+  });
+
+  it.each([['unfiltered', {} as Filter], ...BROAD, ...RARE])('important, %s: same access path', (_name, filter) => {
+    const { tied, untied } = plansFor(importantPage(filter));
+    expect(tied.access).toEqual(untied.access);
+    expect(tied.fullSort).toBe(untied.fullSort);
   });
 });

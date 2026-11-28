@@ -2107,7 +2107,19 @@ export function getRecentMemories(
   // chosen index or sort happens to hand them back in. That makes consecutive
   // pages of an unchanged table line up; it is not a cursor or a snapshot, and
   // rows written, deleted or accessed between two reads still shift the pages.
-  sql += ' ORDER BY last_accessed DESC, id ASC LIMIT ?';
+  //
+  // `id` and `+id` are the same value (`id` is the INTEGER PRIMARY KEY), so
+  // both spellings state the same order; they differ only in how SQLite plans.
+  // Unfiltered, bare `id` lets idx_memories_last_accessed, whose entries run
+  // last_accessed DESC then rowid ASC, hand rows back already in this order,
+  // so a deep page stays an index walk with no sort. Filtered, a bare rowid
+  // term makes SQLite cost every index as a possible source of the order, and
+  // once sqlite_stat1 exists that moved a filter matching most rows off the
+  // ordered scan onto its own index plus a sort of every match. `+id` is not a
+  // column reference, so the index choice stays what it is without the
+  // tie-break; the ordered scan then sorts only each run of equal timestamps.
+  const tieBreak = clause ? '+id ASC' : 'id ASC';
+  sql += ` ORDER BY last_accessed DESC, ${tieBreak} LIMIT ?`;
   params.push(source ? limit * 2 : limit); // over-fetch when access-filtering
 
   // `offset` is honoured only when `source` is absent and both limit and
@@ -2176,6 +2188,9 @@ export function getHighPriorityMemories(
 
   // `id ASC` last: rows equal on both the effective score and the stored
   // `last_accessed` come back in one stated order (see getRecentMemories).
+  // No index serves the leading expression, so this is always a full sort,
+  // and the plan test in memories-filtered-pagination pins that the bare `id`
+  // does not change which index the rows are read through.
   sql += ' ORDER BY COALESCE(decayed_score, salience) DESC, last_accessed DESC, id ASC LIMIT ?';
   params.push(source ? limit * 2 : limit);
 
