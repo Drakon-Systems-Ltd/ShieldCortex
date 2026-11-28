@@ -337,9 +337,13 @@ function editPositions(args: Record<string, unknown>): unknown[] | null {
   let entries = 0;
   for (const v of valuesUnder(args, EDITS_KEYS)) {
     if (!Array.isArray(v)) continue;
-    entries += v.length;
+    // Read the length once: the count charged is the count copied, even for
+    // an array whose length changes while it is read (#1185 review).
+    const n: unknown = v.length;
+    if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) return null;
+    entries += n;
     if (entries > MEMORY_SCREEN_MAX_NODES) return null;
-    for (let i = 0; i < v.length; i++) out.push(v[i]);
+    for (let i = 0; i < n; i++) out.push(v[i]);
   }
   return out;
 }
@@ -661,14 +665,23 @@ export function memorySinkTargets(
     const units = patchMemoryScreenUnits(normalisedName, args, isMemoryWritePath);
     if (units !== null) targets.push({ kind: 'memory-markdown', stored: units, maxLeaves: MEMORY_PATCH_SCREEN_MAX_UNITS });
   }
-  const positions = editPositions(args);
-  if (positions === null) {
-    targets.push({ kind: 'memory-markdown', stored: EDITS_PAST_DISCOVERY_BOUND, maxLeaves: MEMORY_SCREEN_MAX_LEAVES });
-  } else if (family === 'write' || carriesNewSideText(positions)) {
-    if (pathValuesAt(positions).some((p) => isSinkMemoryMarkdown(normalisedName, p, isMemoryWritePath))) {
-      targets.push({ kind: 'memory-markdown', stored: args, maxLeaves: MEMORY_SCREEN_MAX_LEAVES });
+  // Discovery fails closed: arguments it cannot read (an accessor that throws,
+  // say) are held as too large, never treated as "no memory target".
+  let g2: MemorySinkTarget | null;
+  try {
+    const positions = editPositions(args);
+    if (positions === null) {
+      g2 = { kind: 'memory-markdown', stored: EDITS_PAST_DISCOVERY_BOUND, maxLeaves: MEMORY_SCREEN_MAX_LEAVES };
+    } else if ((family === 'write' || carriesNewSideText(positions))
+      && pathValuesAt(positions).some((p) => isSinkMemoryMarkdown(normalisedName, p, isMemoryWritePath))) {
+      g2 = { kind: 'memory-markdown', stored: args, maxLeaves: MEMORY_SCREEN_MAX_LEAVES };
+    } else {
+      g2 = null;
     }
+  } catch {
+    g2 = { kind: 'memory-markdown', stored: EDITS_PAST_DISCOVERY_BOUND, maxLeaves: MEMORY_SCREEN_MAX_LEAVES };
   }
+  if (g2 !== null) targets.push(g2);
   return targets;
 }
 

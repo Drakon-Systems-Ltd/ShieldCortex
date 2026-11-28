@@ -1570,3 +1570,60 @@ describe('#1156 B1: an edits batch past the discovery bound is held as too large
     });
   });
 });
+
+describe('#1185 review: discovery charges the length it copies, and fails closed on arguments it cannot read', () => {
+  const CARD = { decision: 'require_approval', severity: 'dangerous', signals: [SIGNAL] };
+  const DOC = '/home/u/project/src/app.ts';
+  const MEM = '/home/u/.claude/memory/MEMORY.md';
+  const TOO_LARGE = /^memory-markdown write: memory text too large to screen/;
+  const expectTooLarge = (tool: string, args: Record<string, unknown>): void => {
+    const v = evaluateToolCall(tool, args);
+    expect(core(v)).toEqual(CARD);
+    expect(v.action).toBe('persist_memory');
+    expect(v.reason).toMatch(TOO_LARGE);
+  };
+
+  it('pins the discovery bound at 10 000 entries', () => {
+    expect(sinkModule.MEMORY_SCREEN_MAX_NODES).toBe(10_000);
+  });
+
+  it('an edits array whose length grows while it is read is walked no further than the length charged', () => {
+    let reads = 0;
+    const arr: unknown[] = [];
+    // Each read of a slot appends another entry, so a loop that re-read
+    // `length` would run past the bound and reach the memory path.
+    const handler: ProxyHandler<unknown[]> = {
+      get(target, prop, recv) {
+        if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+          reads++;
+          target.push(target.length === 20_000 ? { file_path: MEM, old_string: 'x', new_string: 'y' } : { old_string: 'a', new_string: 'b' });
+        }
+        return Reflect.get(target, prop, recv);
+      },
+    };
+    for (let i = 0; i < 5; i++) arr.push({ old_string: 'a', new_string: 'b' });
+    const edits = new Proxy(arr, handler);
+    expect(sinkModule.sinkPathValues({ file_path: DOC, edits })).toEqual([DOC]);
+    expect(reads).toBe(5);
+  });
+
+  it('an entry accessor that throws during discovery gets the too-large hold, not a throw', () => {
+    const bad: Record<string, unknown> = {};
+    Object.defineProperty(bad, 'file_path', { enumerable: true, get() { throw new Error('accessor exploded'); } });
+    expect(() => evaluateToolCall('MultiEdit', { file_path: DOC, edits: [bad] })).not.toThrow();
+    expectTooLarge('MultiEdit', { file_path: DOC, edits: [bad] });
+  });
+
+  it('an edits array that reports a non-integer length is held without reading an entry', () => {
+    let reads = 0;
+    const edits = new Proxy([] as unknown[], {
+      get(target, prop, recv) {
+        if (prop === 'length') return 1.5;
+        if (typeof prop === 'string' && /^\d+$/.test(prop)) reads++;
+        return Reflect.get(target, prop, recv);
+      },
+    });
+    expect(sinkModule.sinkPathValues({ file_path: DOC, edits })).toBeNull();
+    expect(reads).toBe(0);
+  });
+});
