@@ -24,9 +24,10 @@
  * `allow` into an approval card with this module's answer.
  *
  * Fail-safe by construction: an input this module cannot read in full
- * (too much text, too many fields, nested too deep) and a screen that throws
- * all come back as a HIT with their own reason, never as "nothing found", so
- * an attacker-shaped input cannot turn a gap into an allow.
+ * (too much text, too many fields, nested too deep, too many `edits` entries
+ * to find the files in) and a screen that throws all come back as a HIT with
+ * their own reason, never as "nothing found", so an attacker-shaped input
+ * cannot turn a gap into an allow.
  *
  * Output is pattern names and fixed reason codes only, never memory text.
  */
@@ -129,6 +130,14 @@ export const MEMORY_SCREEN_MAX_NODES = 10_000;
  *  `memorySinkTargets` sets it, as the target's explicit `maxLeaves`. */
 export const MEMORY_PATCH_SCREEN_MAX_UNITS = 4096;
 
+/**
+ * The `stored` value of the G2 target `memorySinkTargets` builds for a call
+ * whose top-level `edits` arrays hold more than `MEMORY_SCREEN_MAX_NODES`
+ * entries in all (`editPositions`): `collectStoredText` reads it as too large
+ * whatever leaf bound it is given, so the screen is never reached.
+ */
+const EDITS_PAST_DISCOVERY_BOUND: unique symbol = Symbol('memory-sink: edits past the discovery bound');
+
 /** `memory-tool`: a storing tool; `memory-op-tool`: a tool whose op decides;
  *  `memory-markdown`: a write-family call to memory markdown. */
 export type MemoryDirectiveSinkKind = 'memory-tool' | 'memory-op-tool' | 'memory-markdown';
@@ -190,6 +199,7 @@ export function collectStoredText(
   sink: MemoryDirectiveSinkKind = 'memory-tool',
   maxLeaves: number = MEMORY_SCREEN_MAX_LEAVES,
 ): Collected {
+  if (args === EDITS_PAST_DISCOVERY_BOUND) return { leaves: [], overflow: 'too-large' };
   const skipKeys = sink === 'memory-markdown' ? MARKDOWN_SKIP_KEYS : REPLACED_SIDE_KEYS;
   const leaves: string[] = [];
   let chars = 0;
@@ -309,28 +319,51 @@ function valuesUnder(obj: unknown, keys: ReadonlySet<string>): unknown[] {
     .map(([, v]) => v);
 }
 
-/** The objects G2 reads paths and new-side keys from: the bag and each
- *  entry of a top-level `edits` array (any case). */
-function editPositions(args: Record<string, unknown>): unknown[] {
+const EDITS_KEYS: ReadonlySet<string> = new Set(['edits']);
+
+/**
+ * The objects G2 reads paths and new-side keys from: the bag and each entry
+ * of a top-level `edits` array (any case). Null when those arrays hold more
+ * than `MEMORY_SCREEN_MAX_NODES` entries in all, every element counted: the
+ * length is checked before an entry is read, and the entries are copied one
+ * by one (never spread into one call, whose argument count is finite). The
+ * collector counts each object entry as a node, so a target bag with more
+ * object entries than the bound was already held as too large; past the
+ * bound the files the entries name are not known, so the call is held
+ * (`memorySinkTargets`), never read in part.
+ */
+function editPositions(args: Record<string, unknown>): unknown[] | null {
   const out: unknown[] = [args];
-  for (const v of valuesUnder(args, new Set(['edits']))) if (Array.isArray(v)) out.push(...v);
+  let entries = 0;
+  for (const v of valuesUnder(args, EDITS_KEYS)) {
+    if (!Array.isArray(v)) continue;
+    entries += v.length;
+    if (entries > MEMORY_SCREEN_MAX_NODES) return null;
+    for (let i = 0; i < v.length; i++) out.push(v[i]);
+  }
   return out;
 }
 
-/** EVERY string path value of the call (`SINK_PATH_KEYS`, any case), on the
- *  bag and in each top-level `edits[]` entry. */
-export function sinkPathValues(args: Record<string, unknown>): string[] {
+/** EVERY string path value (`SINK_PATH_KEYS`, any case) at `positions`. */
+function pathValuesAt(positions: readonly unknown[]): string[] {
   const out: string[] = [];
-  for (const pos of editPositions(args)) {
+  for (const pos of positions) {
     for (const v of valuesUnder(pos, SINK_PATH_KEYS)) if (typeof v === 'string' && v) out.push(v);
   }
   return out;
 }
 
-/** True when the call carries a new-side text key (any case) on the bag or
- *  in a top-level `edits[]` entry. */
-function carriesNewSideText(args: Record<string, unknown>): boolean {
-  return editPositions(args).some((pos) => valuesUnder(pos, NEW_SIDE_KEYS).length > 0);
+/** EVERY string path value of the call (`SINK_PATH_KEYS`, any case), on the
+ *  bag and in each top-level `edits[]` entry; null past the `editPositions`
+ *  bound. */
+export function sinkPathValues(args: Record<string, unknown>): string[] | null {
+  const positions = editPositions(args);
+  return positions === null ? null : pathValuesAt(positions);
+}
+
+/** True when a new-side text key (any case) is at `positions`. */
+function carriesNewSideText(positions: readonly unknown[]): boolean {
+  return positions.some((pos) => valuesUnder(pos, NEW_SIDE_KEYS).length > 0);
 }
 
 /** Keys an `apply_patch` call carries its patch text in (any case). */
@@ -608,7 +641,11 @@ export interface MemorySinkTarget {
  *   - G2: a `write`-family call, or an `unknown`-family call carrying a
  *     new-side text key (`str_replace`, `search_replace`), where ANY path
  *     value is memory markdown: the whole argument bag. For an `apply_patch`
- *     this is in addition to the units above, never in place of them.
+ *     this is in addition to the units above, never in place of them;
+ *   - a `write`- or `unknown`-family call whose `edits` arrays are past the
+ *     `editPositions` bound: a target the collector reads as too large
+ *     (`EDITS_PAST_DISCOVERY_BOUND`), in place of the G2 target. Its paths
+ *     and new-side keys are not read, so it is held as too large to screen.
  */
 export function memorySinkTargets(
   normalisedName: string,
@@ -624,8 +661,11 @@ export function memorySinkTargets(
     const units = patchMemoryScreenUnits(normalisedName, args, isMemoryWritePath);
     if (units !== null) targets.push({ kind: 'memory-markdown', stored: units, maxLeaves: MEMORY_PATCH_SCREEN_MAX_UNITS });
   }
-  if (family === 'write' || carriesNewSideText(args)) {
-    if (sinkPathValues(args).some((p) => isSinkMemoryMarkdown(normalisedName, p, isMemoryWritePath))) {
+  const positions = editPositions(args);
+  if (positions === null) {
+    targets.push({ kind: 'memory-markdown', stored: EDITS_PAST_DISCOVERY_BOUND, maxLeaves: MEMORY_SCREEN_MAX_LEAVES });
+  } else if (family === 'write' || carriesNewSideText(positions)) {
+    if (pathValuesAt(positions).some((p) => isSinkMemoryMarkdown(normalisedName, p, isMemoryWritePath))) {
       targets.push({ kind: 'memory-markdown', stored: args, maxLeaves: MEMORY_SCREEN_MAX_LEAVES });
     }
   }
