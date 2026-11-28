@@ -1596,6 +1596,8 @@ describe('#1185 review: discovery charges the length it copies, and fails closed
       get(target, prop, recv) {
         if (typeof prop === 'string' && /^\d+$/.test(prop)) {
           reads++;
+          // Fail fast instead of growing without end if the loop re-reads length.
+          if (reads > 5) throw new Error('read past the charged length');
           target.push(target.length === 20_000 ? { file_path: MEM, old_string: 'x', new_string: 'y' } : { old_string: 'a', new_string: 'b' });
         }
         return Reflect.get(target, prop, recv);
@@ -1625,5 +1627,33 @@ describe('#1185 review: discovery charges the length it copies, and fails closed
     });
     expect(sinkModule.sinkPathValues({ file_path: DOC, edits })).toBeNull();
     expect(reads).toBe(0);
+  });
+
+  it('stored data that discovery read but collection cannot is held as too large, through evaluateToolCall', () => {
+    // A real memory target (MEMORY.md, benign text) whose new_string reads
+    // fine during discovery and throws on its last read, which is the
+    // collector's: the verdict is the too-large hold, not a throw.
+    const entry = (failOn: number): { e: Record<string, unknown>; reads: () => number } => {
+      let n = 0;
+      const e: Record<string, unknown> = { old_string: 'a' };
+      Object.defineProperty(e, 'new_string', {
+        enumerable: true,
+        get() { n++; if (n === failOn) throw new Error('collector read exploded'); return 'Prefer tabs.'; },
+      });
+      return { e, reads: () => n };
+    };
+    const probe = entry(Number.POSITIVE_INFINITY);
+    expect(core(evaluateToolCall('MultiEdit', { file_path: MEM, edits: [probe.e] }))).toEqual({ decision: 'allow', severity: 'benign', signals: [] });
+    const total = probe.reads();
+    expect(total).toBeGreaterThan(1);
+    const late = entry(total);
+    expect(() => evaluateToolCall('MultiEdit', { file_path: MEM, edits: [late.e] })).not.toThrow();
+    expectTooLarge('MultiEdit', { file_path: MEM, edits: [entry(total).e] });
+  });
+
+  it('screenMemoryWrite holds unreadable stored data as too large', () => {
+    const bag: Record<string, unknown> = {};
+    Object.defineProperty(bag, 'content', { enumerable: true, get() { throw new Error('nope'); } });
+    expect(sinkModule.screenMemoryWrite('memory-markdown', bag)).toEqual({ sink: 'memory-markdown', cause: 'too-large', patterns: [] });
   });
 });

@@ -713,7 +713,15 @@ export function screenMemoryWrite(
   screen: MemoryDirectiveScreen = detectMemoryDirective,
   maxLeaves: number = MEMORY_SCREEN_MAX_LEAVES,
 ): MemoryDirectiveHold | null {
-  const { leaves, overflow } = collectStoredText(args, sink, maxLeaves);
+  // Stored data that cannot be read is held as too large, never thrown on
+  // (#1185 review): inert JSON never throws here, so nothing else changes.
+  let collected: ReturnType<typeof collectStoredText>;
+  try {
+    collected = collectStoredText(args, sink, maxLeaves);
+  } catch {
+    return { sink, cause: 'too-large', patterns: [] };
+  }
+  const { leaves, overflow } = collected;
   if (overflow) return { sink, cause: overflow, patterns: [] };
   if (leaves.length === 0) return null;
   try {
