@@ -17,7 +17,7 @@ ShieldCortex scans memory writes that go through it and, once turned on, gates t
 
 In 5.22.2, Action Guard, if enabled, asks before storing standing directives that its memory screen flags. With an on-disk policy lock, OpenClaw uses its strict degraded posture when the lock applier returns a missing, non-object, array or unexpectedly empty `actionGuard` result, while accepting valid readiness-only partial locks. Host posture keeps rejected self-reports beside current ones and checks report directories, the opened file and whether its timestamps changed during the read; a concurrent atomic replacement can change the file's ctime and make that collection's posture unknown. These checks do not authenticate the writer. Capture hooks measure memory fullness against your configured caps. When the database is unavailable, the pre-compact hook reports a diagnostic, exits 0, captures nothing and prints nothing to stdout; a successful capture still prints its reminder.
 
-`shieldcortex doctor` exits 1 if the optional embeddings package is missing or incomplete, unless `SHIELDCORTEX_SKIP_EMBEDDINGS=1` is set. An installed package does not mean the model works. [Release notes](CHANGELOG.md#5222---2026-11-24).
+`shieldcortex doctor` exits 1 if the optional embeddings package is missing or incomplete, unless `SHIELDCORTEX_SKIP_EMBEDDINGS=1` is set. An installed package does not mean the model works. [Release notes](CHANGELOG.md#5222---2026-11-29).
 
 ## What it does
 
