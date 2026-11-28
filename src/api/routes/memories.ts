@@ -344,7 +344,7 @@ export function registerMemoryRoutes(app: Express, deps: MemoryRouteDeps): void 
         total = countHighPriorityMemories(project, filters);
       } else {
         // A positive integer offset with a positive integer page size is
-        // skipped in SQL (same filter, same `last_accessed DESC`), so the
+        // skipped in SQL (same filter, same `last_accessed DESC, id ASC`), so the
         // rows before the page are not read back and mapped. This must match
         // the condition getRecentMemories honours `offset` under: the rows
         // it returns are then the page itself and must not be sliced by

@@ -24,8 +24,9 @@ type SortKey = 'salience' | 'recent' | 'oldest';
  * page size is refused by checkPage instead of being stepped by.
  *
  * What paging by offset cannot give, and this view does not claim:
- *  - a stable walk. /api/memories has no cursor or snapshot; `recent` is
- *    ordered by last access with no unique tie-break. A memory written,
+ *  - a stable walk over changing data. /api/memories has no cursor or
+ *    snapshot. `recent` is ordered by last access, then id, so rows sharing a
+ *    timestamp keep one order while nothing changes; but a memory written,
  *    deleted or accessed between two requests moves the rows after it, so one
  *    can repeat or be missed across a page boundary. The view says so beside
  *    the pager; it cannot detect or prevent it from here.

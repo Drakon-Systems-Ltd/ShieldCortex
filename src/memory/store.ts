@@ -2102,7 +2102,12 @@ export function getRecentMemories(
   const { clause, params } = buildMemoryFilterClause(project, filters);
   let sql = `SELECT * FROM memories ${clause}`;
 
-  sql += ' ORDER BY last_accessed DESC LIMIT ?';
+  // The stored `last_accessed` text, newest first, then `id ASC` so rows that
+  // share a timestamp have one stated order instead of whatever order the
+  // chosen index or sort happens to hand them back in. That makes consecutive
+  // pages of an unchanged table line up; it is not a cursor or a snapshot, and
+  // rows written, deleted or accessed between two reads still shift the pages.
+  sql += ' ORDER BY last_accessed DESC, id ASC LIMIT ?';
   params.push(source ? limit * 2 : limit); // over-fetch when access-filtering
 
   // `offset` is honoured only when `source` is absent and both limit and
@@ -2110,7 +2115,6 @@ export function getRecentMemories(
   // rather than read and mapped. With `source` set it is ignored, because
   // skipping rows before the access filter would change which allowed rows
   // come back. Any other limit/offset leaves the statement above untouched.
-  // Order is still `last_accessed DESC` alone; ties stay unspecified.
   if (!source && isPositiveSafeInteger(limit) && isPositiveSafeInteger(offset)) {
     sql += ' OFFSET ?';
     params.push(offset);
@@ -2170,7 +2174,9 @@ export function getHighPriorityMemories(
     params.push(filters.category);
   }
 
-  sql += ' ORDER BY COALESCE(decayed_score, salience) DESC, last_accessed DESC LIMIT ?';
+  // `id ASC` last: rows equal on both the effective score and the stored
+  // `last_accessed` come back in one stated order (see getRecentMemories).
+  sql += ' ORDER BY COALESCE(decayed_score, salience) DESC, last_accessed DESC, id ASC LIMIT ?';
   params.push(source ? limit * 2 : limit);
 
   let rows = db.prepare(sql).all(...params) as Record<string, unknown>[];
