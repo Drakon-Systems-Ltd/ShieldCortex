@@ -1,0 +1,140 @@
+/**
+ * ADR-002 Phase 1, slice 1B (#1065): a comparison view of lexed words.
+ *
+ * INERT. Nothing outside this folder imports it, it is not a package export,
+ * and the live classifier does not use it. It evaluates nothing and makes no
+ * decision. It reads words only: operators, descriptor numbers, statement
+ * order and the meaning of an assignment name are outside it.
+ *
+ * For each word the lexer produced, the view gives one `text` to compare
+ * against: quote and backslash segments joined, each character in its
+ * Unicode compatibility form (NFKC), and zero-width or direction-control
+ * characters taken out. The raw source is never changed and nothing is
+ * dropped without a record:
+ *
+ * - every part of `text` is a `Piece` with the source range it came from and
+ *   the way it was written; `exact` says the piece equals its source slice;
+ * - every character taken out is listed in `removed` with its range;
+ * - an empty quote adds no piece; it stays in the token's own segments.
+ *
+ * The role is copied from the token. The view never lexes its own `text`, so
+ * a joined or converted character cannot split a word or change its role.
+ *
+ * It returns `unresolved`, with no words, for any lexer reason (passed through
+ * unchanged) and when it cannot give that answer:
+ *
+ * - `unsupported-character`: a C0 or C1 control character or DEL (tab and
+ *   newline excepted; carriage return included) or an unpaired surrogate, in
+ *   any kind of segment;
+ * - `ambiguous-normalisation`: a compatibility form that would add a
+ *   character the lexer reads (a blank, an operator, a quote and so on) or a
+ *   removable one; a `text` that is not stable under NFKC, such as a
+ *   combining mark that would attach to a character from another piece; or a
+ *   word that does not match the source given.
+ *
+ * COST. Linear: one pass per segment, one NFKC call per character group and one per word.
+ */
+import type { Segment, SegmentKind, Span, UnresolvedReason, WordRole } from './ast.js';
+import { lex } from './lexer.js';
+import type { WordToken } from './lexer.js';
+
+export type ViewUnresolvedReason = UnresolvedReason | 'unsupported-character' | 'ambiguous-normalisation';
+
+export interface Piece {
+  kind: SegmentKind;
+  /** The source range this text came from, without quote marks. */
+  span: Span;
+  text: string;
+  /** True when `text` equals `source.slice(span.start, span.end)`. */
+  exact: boolean;
+}
+
+/** A character left out of `text`. Show `codePoint` as a number, never the raw character. */
+export interface Removed { kind: 'bidi-control' | 'ignorable'; span: Span; codePoint: number }
+
+export interface ComparisonWord {
+  kind: 'word';
+  role: WordRole;
+  span: Span;
+  text: string;
+  pieces: Piece[];
+  removed: Removed[];
+}
+
+export interface ComparisonView { kind: 'view'; words: ComparisonWord[] }
+export interface ViewUnresolved { kind: 'unresolved'; reason: ViewUnresolvedReason; span: Span }
+
+const IGNORABLE_CLASS = '[\\p{Cf}\\p{Default_Ignorable_Code_Point}]';
+const MARK = `(?:(?!${IGNORABLE_CLASS})\\p{M})`;
+/** One removable character (group 1), or a base character with its marks, or marks alone. */
+const GROUP = new RegExp(`(${IGNORABLE_CLASS})|\\P{M}${MARK}*|${MARK}+`, 'gu');
+const IGNORABLE = new RegExp(IGNORABLE_CLASS, 'u');
+const BIDI_CONTROL = /\p{Bidi_Control}/u;
+const UNSUPPORTED = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\p{Cs}]/u;
+/** Characters the 1A lexer gives a meaning to. A compatibility form must not add one. */
+const LEXICAL = /[\s;&|<>'"\\$`*?[\]~(){}#=]/u;
+
+/** The source range of each UTF-16 code unit of `segment.text`, by the 1A quoting rules. */
+function unitSpans(source: string, segment: Segment): Span[] {
+  const { start, end } = segment.span;
+  if (segment.kind === 'escaped') return Array.from({ length: segment.text.length }, () => segment.span);
+  const spans: Span[] = [];
+  const stop = segment.kind === 'bare' ? end : end - 1;
+  let at = segment.kind === 'bare' ? start : start + 1;
+  while (at < stop) {
+    const escape = segment.kind === 'double-quoted' && source[at] === '\\' && '"\\$`'.includes(source[at + 1] ?? ' ');
+    spans.push({ start: at, end: (at += escape ? 2 : 1) });
+  }
+  return spans;
+}
+
+export function compareWord(source: string, word: WordToken): ComparisonWord | ViewUnresolved {
+  const stop = (reason: ViewUnresolvedReason, span: Span): ViewUnresolved => ({ kind: 'unresolved', reason, span });
+  const pieces: Piece[] = [];
+  const removed: Removed[] = [];
+  for (const segment of word.segments) {
+    const units = unitSpans(source, segment);
+    if (units.length !== segment.text.length) return stop('ambiguous-normalisation', segment.span);
+    const control = UNSUPPORTED.exec(segment.text);
+    if (control) return stop('unsupported-character', units[control.index]!);
+    let open: Piece | undefined; // the last exact piece of this segment, while it can still grow
+    for (const match of segment.text.matchAll(GROUP)) {
+      const raw = match[0];
+      const span: Span = { start: units[match.index]!.start, end: units[match.index + raw.length - 1]!.end };
+      if (match[1] !== undefined) {
+        removed.push({ kind: BIDI_CONTROL.test(raw) ? 'bidi-control' : 'ignorable', span, codePoint: raw.codePointAt(0)! });
+        continue;
+      }
+      const text = raw.normalize('NFKC');
+      if (text !== raw && (LEXICAL.test(text) || IGNORABLE.test(text) || UNSUPPORTED.test(text))) {
+        return stop('ambiguous-normalisation', span);
+      }
+      const exact = text === source.slice(span.start, span.end);
+      if (exact && open && open.span.end === span.start) {
+        open.span.end = span.end;
+        open.text += text;
+        continue;
+      }
+      const piece: Piece = { kind: segment.kind, span, text, exact };
+      open = exact ? piece : undefined;
+      pieces.push(piece);
+    }
+  }
+  const text = pieces.map((piece) => piece.text).join('');
+  if (text.normalize('NFKC') !== text) return stop('ambiguous-normalisation', word.span);
+  return { kind: 'word', role: word.role, span: word.span, text, pieces, removed };
+}
+
+/** Lex `source` and give the comparison view of its words, in source order. */
+export function comparisonView(source: string): ComparisonView | ViewUnresolved {
+  const lexed = lex(source);
+  if (lexed.kind === 'unresolved') return { kind: 'unresolved', reason: lexed.reason, span: lexed.span };
+  const words: ComparisonWord[] = [];
+  for (const token of lexed.tokens) {
+    if (token.kind !== 'word') continue;
+    const word = compareWord(source, token);
+    if (word.kind === 'unresolved') return word;
+    words.push(word);
+  }
+  return { kind: 'view', words };
+}
