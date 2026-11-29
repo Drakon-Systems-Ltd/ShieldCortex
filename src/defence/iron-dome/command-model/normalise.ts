@@ -24,10 +24,9 @@
  * It returns `unresolved`, with no words, for any lexer reason (passed through
  * unchanged, before any word is read) and when it cannot give that answer:
  *
- * - `unsupported-character`: a C0 or C1 control character or DEL (tab and
- *   newline excepted; carriage return included), a line or paragraph
- *   separator, U+1680, an unpaired surrogate, a format character that is not
- *   removed, or a private-use or unassigned code point, in any segment;
+ * - `unsupported-character`: a C0 or C1 control character or DEL (tab and newline excepted; carriage return included), a line or
+ *   paragraph separator, U+1680, an unpaired surrogate, or a format, private-use or unassigned code point, in any segment;
+ *   default-ignorable code points are matched first, so a format or unassigned one of those is listed in `removed`, not refused as unsupported;
  * - `ambiguous-normalisation`: NFKC would change a character group that
  *   holds, or would gain, a character the lexer reads (a blank, an operator,
  *   a quote and so on); a `text` with more than 30 combining marks in a row;
@@ -39,9 +38,10 @@
  * The character classes and NFKC come from the runtime's Unicode tables, so
  * a result can differ between Node versions for newly assigned characters.
  *
- * COST. `work` is the lexer's counter plus one per code unit handed to NFKC:
- * each group once and each word's `text` once. A group holds at most 30 marks
- * and a longer run is refused before its call, so every call is bounded.
+ * COST. `work` is a counter (the lexer's count plus one per code unit handed to NFKC: each group once, each `text` once), not a measure of the normaliser's own work. That work is
+ * bounded by shape: a group is one code point plus at most 30 marks; `text` comes from at most 65,536 code units of source and is refused at 31 `\p{M}` in a row before its call.
+ * That caps `text` as joined, not its decomposed form, and is NOT the UAX #15 stream-safe format. A decomposed run can pass 30 marks but is at most 3 + 30 x 3 = 93 marks: each
+ * code point of `text` is NFKC output, so a non-mark gives at most 3 trailing marks and a mark at most 3 code points (Unicode 17.0 tables, read by hand, not pinned by a test).
  */
 import type { Segment, SegmentKind, Span, UnresolvedReason, WordRole } from './ast.js';
 import { lex } from './lexer.js';
@@ -69,7 +69,7 @@ const MARK = `(?:(?!${IGNORABLE.source})\\p{M})`;
 /** A removable character (1), an unsupported one (2), a base character with up to 30 marks, or marks alone. */
 const GROUP = new RegExp(`(${IGNORABLE.source})|(${UNSUPPORTED.source})|\\P{M}${MARK}{0,30}|${MARK}{1,30}`, 'gu');
 const BIDI_CONTROL = /\p{Bidi_Control}/u;
-const LONG_MARK_RUN = /\p{M}{31}/u; // longer than the Unicode stream-safe limit
+const LONG_MARK_RUN = /\p{M}{31}/u; // 31 marks in a row in `text` as joined; not a stream-safe check, see COST
 /** NFKC must not change a group that holds, or would gain, one of these: what the 1A lexer reads, or a control or removable character. */
 const FRAGILE = /[\s;&|<>'"\\$`*?[\]~(){}#=+!\p{C}\p{Default_Ignorable_Code_Point}]/u;
 
