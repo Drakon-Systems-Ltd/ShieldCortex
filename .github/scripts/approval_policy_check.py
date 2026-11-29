@@ -38,7 +38,7 @@ v3.1 (ShieldCortex-internal#276): a renamed or copied file is classified under B
 class wins) and always takes the default class too, so it is never docs/tests-only; the CI waivers never apply
 when an old name is code (path waiver: every name must match; class waiver: never for a rename/copy). Seat labels
 match an alias exactly. f-string text, and comments (any case) outside the downgrade body, count as mentions of
-`downgrade`; the `def downgrade(...)` line itself is scanned for destructive calls.
+`downgrade`; the whole `def downgrade(...)` signature is scanned for destructive calls.
 """
 import io
 import json
@@ -397,8 +397,9 @@ def classify(policy, pr, files):
                 re.search(rx, title, re.I) for rx in c.get("titles", [])):
             pr_level.append(c["name"])
 
-    def default_matches(n):
-        return bool(default) and any(rx.match(n) for rx in compiled[default])
+    def default_matches(n):  # the default class's own exclude_paths apply too (v3.1 r2: Sol F2, Daybreak F2)
+        return bool(default) and any(rx.match(n) for rx in compiled[default]) and \
+            not any(rx.match(n) for rx in excluded[default])
 
     per_file, problems = {}, []
     for f in files:
@@ -745,16 +746,20 @@ def without_python_downgrade(name, text):
     """(text, None) with the top-level `def downgrade(...)` block of a Python migration left out, or (None, why).
     DECISIONS 2026-10-27 16:0xZ (owner ruling Q2, 2026-11-29): a migration takes the panel + MIGRATION GATE path;
     only a destructive FORWARD change is owner-only, and the MIGRATION GATE proves the downgrade round-trip.
-    Plain text, no parser: the block runs from the def line to the next line that starts in column 0; the def
-    line itself is still scanned (a default argument runs at import). If the word `downgrade` appears anywhere
+    Plain text, no parser: the block runs from the def line to the next line that starts in column 0; the whole
+    signature (to the `:` that closes it, found from the tokens, so a multi-line one too) is still scanned, since
+    default arguments run at import. If the word `downgrade` appears anywhere
     else (upgrade calling it, an alias, a string, an f-string or a docstring), the file has more than one such
     def, or it cannot be tokenized, that is UNKNOWN, so owner-only. v3.1 (Daybreak F6): a COMMENT mentioning
     downgrade, in any letter case, is UNKNOWN too unless it is indented and sits inside the downgrade body (after
-    the def line, at or before the body's last indented code line). Strings stay case-sensitive, so Alembic's
+    its signature, at or before the body's last indented code line). Strings stay case-sensitive, so Alembic's
     own `\"\"\"Downgrade schema.\"\"\"` docstring is not a mention."""
     if not name.endswith(".py"):
         return text, None
-    lines = text.splitlines()
+    # one line splitter for both sides: tokenize reads these same lines (it splits at "\n" only, unlike
+    # str.splitlines(), which also splits at \x0c,   and others and would shift every row after them)
+    raw = io.StringIO(text).readlines()
+    lines = [x[:-1] if x.endswith("\n") else x for x in raw]
     defs = [i for i, x in enumerate(lines, 1) if DEF_DOWNGRADE_RX.match(x)]
     if len(defs) > 1:
         return None, "%s has more than one top-level downgrade def: destructive change not ruled out" % name
@@ -762,17 +767,33 @@ def without_python_downgrade(name, text):
     string_types = {tokenize.STRING} | {getattr(tokenize, k) for k in ("FSTRING_MIDDLE", "TSTRING_MIDDLE")
                                         if hasattr(tokenize, k)}
     try:
-        toks = list(tokenize.generate_tokens(io.StringIO(text).readline))
-    except (tokenize.TokenError, SyntaxError, IndentationError) as e:
+        toks = list(tokenize.generate_tokens(iter(raw).__next__))
+    except (StopIteration, tokenize.TokenError, SyntaxError, IndentationError) as e:
         return None, "cannot tokenize %s (%s): destructive change not ruled out" % (name, type(e).__name__)
     if any(DOWNGRADE_WORD_RX.search(t.string) for t in toks if t.type in string_types):
         return None, "%s mentions downgrade inside a string: destructive change not ruled out" % name
-    out, inside, body = [], False, set()  # body: line numbers of the downgrade block after its def line
+    header_end = 0  # last line of the (possibly multi-line) `def downgrade(...) ...:` header, from the tokens
+    if defs:
+        depth, seen_def = 0, False
+        for t in toks:
+            if t.start[0] < defs[0]:
+                continue
+            if t.type == tokenize.OP and t.string in ("(", "[", "{"):
+                depth += 1
+                seen_def = True
+            elif t.type == tokenize.OP and t.string in (")", "]", "}"):
+                depth -= 1
+            elif seen_def and depth == 0 and t.type == tokenize.OP and t.string == ":":
+                header_end = t.start[0]
+                break
+        if not header_end:
+            return None, "%s: cannot find the end of the downgrade signature: destructive change not ruled out" % name
+    out, inside, body = [], False, set()  # body: line numbers of the downgrade block after its header
     last_code = 0
     for n, line in enumerate(lines, 1):
-        if DEF_DOWNGRADE_RX.match(line):
+        if defs and defs[0] <= n <= header_end:
             inside = True
-            out.append(line)  # scanned for destructive calls, never for the word
+            out.append(line)  # the whole signature runs at import: scanned for destructive calls, not the word
             continue
         if inside and line.strip() and not line[0].isspace() and not line.startswith(("#", ")")):
             inside = False
@@ -824,7 +845,7 @@ def content_hits(policy, files, load_content=None):
                 continue
             patch = f.get("patch")
             texts = [patch_lines(patch)] if patch is not None else []
-            pure_rename = f.get("status") == "renamed" and f.get("changes") == 0
+            pure_rename = f.get("status") in MOVE_STATUSES and f.get("changes") == 0  # the head text is still scanned
             if patch is None and f.get("status") not in ("added", "removed") and not pure_rename:
                 # GitHub omits the patch for large or binary diffs: the removed lines cannot be read (UNKNOWN)
                 hits.setdefault(c["name"], []).append("no patch for %s: removed lines not checked" % f["filename"])

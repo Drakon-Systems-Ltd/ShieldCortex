@@ -754,6 +754,62 @@ class V31Rules(unittest.TestCase):
             {"user": "lane-bot", "created_at": "t2", "body": self.GATE}]}))
         self.assertIn("destructive migration src/old_0050.sql", " ".join(res["reasons"]))
 
+    def test_r2_multiline_downgrade_signature_is_scanned(self):
+        # Sol F1 / Daybreak F1 / Opus F1 (r2): default arguments on continuation lines run at import
+        w = apc.without_python_downgrade
+        mig = 'def upgrade():\n    pass\n\ndef downgrade(\n    x=op.drop_table("customers"),\n):\n    pass\n'
+        text, why = w("m.py", mig)
+        self.assertIsNone(why)
+        self.assertIn("drop_table", text)
+        f = {"filename": "migrations/versions/0060.py", "patch": "+x", "content": mig}
+        res = run(apply_patch(base_case(), {"files": [f], "comments": [
+            {"user": "lane-bot", "created_at": "t1", "body": self.REV},
+            {"user": "lane-bot", "created_at": "t2", "body": self.GATE}]}))
+        self.assertIn("destructive migration", " ".join(res["reasons"]))
+        # Grok F1 (r2): a backslash continuation of the signature too
+        text, why = w("m.py", 'def upgrade():\n    pass\n\ndef downgrade(x=\\\n    op.drop_table("customers")):\n    pass\n')
+        self.assertIsNone(why)
+        self.assertIn("drop_table", text)
+        # a comment inside the signature is not in the body
+        text, why = w("m.py", 'def upgrade():\n    pass\n\ndef downgrade(\n    # Downgrade intentionally omitted\n'
+                              '    x=None,\n):\n    pass\n')
+        self.assertIsNone(text)
+        # an annotated one-line header with a colon inside the brackets still ends at the right colon
+        text, why = w("m.py", 'def upgrade():\n    pass\n\ndef downgrade(x: int = 1) -> dict[str, int]:\n'
+                              '    op.drop_column("t", "c")\n')
+        self.assertIsNone(why)
+        self.assertNotIn("drop_column", text)
+
+    def test_r2_line_numbers_agree_with_tokenize(self):
+        # Opus F2 (r2): \x0c or   before the def must not shift comment rows into the body
+        w = apc.without_python_downgrade
+        for pre in ("\x0c\n", 'S = "a b"\n'):
+            for tail in ('x = 1  # Downgrade cannot restore rows\n', '    # Downgrade cannot restore rows\n'):
+                mig = pre + 'def upgrade():\n    op.add_column("t","c")\n\ndef downgrade():\n    op.drop_column("t","c")\n' + tail
+                text, why = w("m.py", mig)
+                self.assertIsNone(text, repr(mig))
+
+    def test_r2_default_class_excludes_apply(self):
+        # Sol F2 / Daybreak F2 (r2)
+        p = apc.load_policy(POLICY)
+        for c in p["classes"]:
+            if c["name"] == "default":
+                c["exclude_paths"] = ["vendor/**", "src/**"]
+        got, problems = self.cls({"filename": "vendor/x.py", "status": "modified"}, p)
+        self.assertEqual(got, [])
+        self.assertIn("unclassified path: vendor/x.py", " ".join(problems))
+        got, problems = self.cls({"filename": "docs/new.md", "previous_filename": "src/old.ts", "status": "renamed"}, p)
+        joined = " ".join(problems)
+        self.assertIn("unclassified path: src/old.ts", joined)
+
+    def test_r2_pure_copy_is_not_a_missing_patch(self):
+        # Opus F5 (r2): a copy with no changes and no patch is read at the head, not "removed lines not checked"
+        f = {"filename": "src/b.py", "previous_filename": "src/a.py", "status": "copied", "changes": 0,
+             "patch": None, "content": "x = 1\n"}
+        self.assertEqual(run(apply_patch(base_case(), {"files": [f]}))["state"], "success")
+        f2 = dict(f, content="PRO = 'price_ABCDEFGHIJKLMNOP'\n")
+        self.assertIn("owner-only", " ".join(run(apply_patch(base_case(), {"files": [f2]}))["reasons"]))
+
     def test_seat_match_is_exact(self):
         seats = apc.load_policy(POLICY)["seats"]
         for lab in ("not-sol", "x/sol", "openai/sol", "notsol", "sol2", "unsolicited"):
