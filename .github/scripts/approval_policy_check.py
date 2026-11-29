@@ -37,7 +37,8 @@ statuses: write can post this context; there is no GitHub App pin. P10 step 2 (f
 v3.1 (ShieldCortex-internal#276): a renamed or copied file is classified under BOTH names (union, so the stricter
 class wins) and always takes the default class too, so it is never docs/tests-only; the CI waivers never apply
 when an old name is code (path waiver: every name must match; class waiver: never for a rename/copy). Seat labels
-match an alias exactly. f-string text and comment lines count as mentions of `downgrade`.
+match an alias exactly. f-string text, and comments (any case) outside the downgrade body, count as mentions of
+`downgrade`; the `def downgrade(...)` line itself is scanned for destructive calls.
 """
 import io
 import json
@@ -737,41 +738,58 @@ def head_text(f, load_content):
 
 DEF_DOWNGRADE_RX = re.compile(r"^(?:async\s+)?def\s+downgrade\s*\(")
 DOWNGRADE_WORD_RX = re.compile(r"\bdowngrade\b")
+DOWNGRADE_WORD_CI_RX = re.compile(r"\bdowngrade\b", re.I)  # comments: any letter case (Grok v3.1 F2)
 
 
 def without_python_downgrade(name, text):
     """(text, None) with the top-level `def downgrade(...)` block of a Python migration left out, or (None, why).
     DECISIONS 2026-10-27 16:0xZ (owner ruling Q2, 2026-11-29): a migration takes the panel + MIGRATION GATE path;
     only a destructive FORWARD change is owner-only, and the MIGRATION GATE proves the downgrade round-trip.
-    Plain text, no parser: the block runs from the def line to the next line that starts in column 0. If the
-    word `downgrade` appears anywhere else (upgrade calling it, an alias, a string, an f-string, a docstring or
-    a comment), the file has more than one such def, or it cannot be tokenized, that is UNKNOWN, so owner-only.
-    Comments inside the downgrade block itself are part of that block and are fine."""
+    Plain text, no parser: the block runs from the def line to the next line that starts in column 0; the def
+    line itself is still scanned (a default argument runs at import). If the word `downgrade` appears anywhere
+    else (upgrade calling it, an alias, a string, an f-string or a docstring), the file has more than one such
+    def, or it cannot be tokenized, that is UNKNOWN, so owner-only. v3.1 (Daybreak F6): a COMMENT mentioning
+    downgrade, in any letter case, is UNKNOWN too unless it is indented and sits inside the downgrade body (after
+    the def line, at or before the body's last indented code line). Strings stay case-sensitive, so Alembic's
+    own `\"\"\"Downgrade schema.\"\"\"` docstring is not a mention."""
     if not name.endswith(".py"):
         return text, None
-    if len([x for x in text.splitlines() if DEF_DOWNGRADE_RX.match(x)]) > 1:
+    lines = text.splitlines()
+    defs = [i for i, x in enumerate(lines, 1) if DEF_DOWNGRADE_RX.match(x)]
+    if len(defs) > 1:
         return None, "%s has more than one top-level downgrade def: destructive change not ruled out" % name
     # v3.1 (N1): f-string text arrives as FSTRING_MIDDLE tokens on Python 3.12+ (TSTRING_MIDDLE on 3.14+)
     string_types = {tokenize.STRING} | {getattr(tokenize, k) for k in ("FSTRING_MIDDLE", "TSTRING_MIDDLE")
                                         if hasattr(tokenize, k)}
     try:
-        strings = [t.string for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type in string_types]
+        toks = list(tokenize.generate_tokens(io.StringIO(text).readline))
     except (tokenize.TokenError, SyntaxError, IndentationError) as e:
         return None, "cannot tokenize %s (%s): destructive change not ruled out" % (name, type(e).__name__)
-    if any(DOWNGRADE_WORD_RX.search(x) for x in strings):
+    if any(DOWNGRADE_WORD_RX.search(t.string) for t in toks if t.type in string_types):
         return None, "%s mentions downgrade inside a string: destructive change not ruled out" % name
-    out, inside = [], False
-    for line in text.splitlines():
+    out, inside, body = [], False, set()  # body: line numbers of the downgrade block after its def line
+    last_code = 0
+    for n, line in enumerate(lines, 1):
         if DEF_DOWNGRADE_RX.match(line):
             inside = True
+            out.append(line)  # scanned for destructive calls, never for the word
             continue
         if inside and line.strip() and not line[0].isspace() and not line.startswith(("#", ")")):
             inside = False
         if inside:
+            body.add(n)
+            if line.strip() and line[0].isspace() and not line.lstrip().startswith("#"):
+                last_code = n
             continue
-        if DOWNGRADE_WORD_RX.search(line):  # v3.1 (Daybreak F6): a comment line outside the def counts too
+        if DOWNGRADE_WORD_RX.search(line):
             return None, "%s refers to downgrade outside its def: destructive change not ruled out" % name
         out.append(line)
+    for t in toks:
+        if t.type == tokenize.COMMENT and DOWNGRADE_WORD_CI_RX.search(t.string):
+            row, col = t.start
+            if not (row in body and row <= last_code and col > 0):
+                return None, "%s has a comment about downgrade outside its def (line %d): destructive change " \
+                             "not ruled out" % (name, row)
     return "\n".join(out), None
 
 
@@ -892,7 +910,7 @@ def evaluate(policy, pr, files, reviews, comments, checks, statuses, load_conten
                 owner_why.append("migration file removed: %s" % f["filename"])
                 continue
             # scope on BOTH names; a renamed or copied file is always read whole
-            whole_file = f.get("status") in ("renamed", "copied") or \
+            whole_file = is_move(f) or \
                 any(rx.match(nm) for rx in whole for nm in file_names(f))
             try:
                 text, why = forward_text(f, load_content, whole_file)
