@@ -33,6 +33,12 @@ Threat model (DECISIONS 2026-11-29 08:31Z): this check guards against OUR OWN ag
 insider with write access. Every reader returns what it fully read or UNKNOWN, and UNKNOWN only escalates (red for
 paths, owner-only for content and migrations, a block for evidence). ACCEPTED RISK (Q1): any same-repo writer with
 statuses: write can post this context; there is no GitHub App pin. P10 step 2 (fresh dispatch run) is the lane check.
+
+v3.1 (ShieldCortex-internal#276): a renamed or copied file is classified under BOTH names (union, so the stricter
+class wins) and always takes the default class too, so it is never docs/tests-only; the CI waivers never apply
+when an old name is code (path waiver: every name must match; class waiver: never for a rename/copy). Seat labels
+match an alias exactly. f-string text, and comments (any case) outside the downgrade body, count as mentions of
+`downgrade`; the whole `def downgrade(...)` signature is scanned for destructive calls.
 """
 import io
 import json
@@ -364,8 +370,21 @@ def file_names(f):
     return [f["filename"]] + ([f["previous_filename"]] if f.get("previous_filename") else [])
 
 
+MOVE_STATUSES = ("renamed", "copied")
+
+
+def is_move(f):
+    """A rename or a copy: GitHub gives it an old name, a renamed/copied status, or both."""
+    return bool(f.get("previous_filename")) or f.get("status") in MOVE_STATUSES
+
+
 def classify(policy, pr, files):
-    """Return (per_file: {path: [class names]}, pr_level: [class names], problems)."""
+    """Return (per_file: {path: [class names]}, pr_level: [class names], problems).
+    v3.1: each name of a file (the head name and, for a rename or copy, the old name) is classified on its own,
+    with that class's exclude_paths applied to that name alone; the file takes the UNION, so the stricter class
+    always wins. A name with no non-default hit takes the default class, or is unclassified (red) when the
+    default does not match it either. A rename or copy is never docs/tests-only: it always takes the default
+    class as well (red when the policy has no default class that matches it)."""
     classes = policy["classes"]
     default = policy.get("default_class")
     compiled = {c["name"]: [glob_to_regex(g) for g in c.get("paths", [])] for c in classes}
@@ -377,23 +396,35 @@ def classify(policy, pr, files):
         if any(lab.lower() in labels for lab in c.get("labels", [])) or any(
                 re.search(rx, title, re.I) for rx in c.get("titles", [])):
             pr_level.append(c["name"])
+
+    def default_matches(n):  # the default class's own exclude_paths apply too (v3.1 r2: Sol F2, Daybreak F2)
+        return bool(default) and any(rx.match(n) for rx in compiled[default]) and \
+            not any(rx.match(n) for rx in excluded[default])
+
     per_file, problems = {}, []
     for f in files:
         names = file_names(f)
         if any(CONTROL_RX.search(n) for n in names):
             # a path this check cannot be sure it classifies the way git and a reader do: red, never a weaker class
             problems.append("unsupported character in path: %r" % f["filename"])
+        if f.get("status") in MOVE_STATUSES and not f.get("previous_filename"):
+            problems.append("%s file without its old name: %s" % (f["status"], f["filename"]))
         hit = []
-        for c in classes:
-            if c["name"] == default:
-                continue
-            if any(rx.match(n) for rx in compiled[c["name"]] for n in names) and \
-                    not all(any(rx.match(n) for rx in excluded[c["name"]]) for n in names):
-                hit.append(c["name"])
-        if not hit and default and any(rx.match(n) for rx in compiled[default] for n in names):
-            hit = [default]
-        if not hit:
-            problems.append("unclassified path: %s" % f["filename"])
+        for n in names:
+            own = [c["name"] for c in classes if c["name"] != default
+                   and any(rx.match(n) for rx in compiled[c["name"]])
+                   and not any(rx.match(n) for rx in excluded[c["name"]])]
+            if not own:
+                if default_matches(n):
+                    own = [default]
+                else:
+                    problems.append("unclassified path: %s" % n)
+            hit += [x for x in own if x not in hit]
+        if is_move(f) and default not in hit:
+            if any(default_matches(n) for n in names):
+                hit.append(default)  # a rename or copy is never docs/tests-only
+            else:
+                problems.append("renamed or copied file and no default class matches it: %s" % f["filename"])
         per_file[f["filename"]] = hit
     return per_file, pr_level, problems
 
@@ -469,12 +500,11 @@ def _verdict(text):
 
 
 def seat_of(label, seats):
+    """v3.1: exact (case-insensitive) alias match only; `not-sol` or `x/sol` fill no seat."""
     lab = label.strip().lower()
     for s, aliases in seats.items():
-        for a in aliases:
-            a = a.lower()
-            if lab == a or lab.endswith("/" + a) or lab.endswith("-" + a):
-                return s
+        if any(lab == a.lower() for a in aliases):
+            return s
     return None
 
 
@@ -640,11 +670,15 @@ def ci_state(policy, checks, statuses, matched, files=None):
     required = [x for x in cfg.get("required", [])]
     unless = set(cfg.get("required_unless_only", []))
     need_one = cfg.get("require_at_least_one", True)
-    if matched and unless and set(matched) <= unless:
-        required, need_one = [], False  # e.g. docs-only PRs where CI skips by path filter
+    moved = any(is_move(f) for f in files or [])
+    if matched and unless and set(matched) <= unless and not moved:
+        required, need_one = [], False  # e.g. docs-only PRs where CI skips by path filter; never for a rename/copy
     waive = [glob_to_regex(g) for g in cfg.get("required_unless_all_paths", [])]
-    if waive and files and all(any(rx.match(f["filename"]) for rx in waive) for f in files):
-        required, need_one = [], False  # every file is one CI itself ignores (mirrors its paths-ignore)
+    # v3.1: EVERY name of every file (old and new, for a rename or copy) must be one CI itself ignores (mirrors
+    # its paths-ignore). A rename or copy whose old name is code keeps CI required, so a CI run that GitHub's
+    # path filter skipped can never count as green.
+    if waive and files and all(any(rx.match(n) for rx in waive) for f in files for n in file_names(f)):
+        required, need_one = [], False
     seen, bad, pending = 0, [], []
     runs = _latest_checks(checks)
     for c in runs:
@@ -705,37 +739,78 @@ def head_text(f, load_content):
 
 DEF_DOWNGRADE_RX = re.compile(r"^(?:async\s+)?def\s+downgrade\s*\(")
 DOWNGRADE_WORD_RX = re.compile(r"\bdowngrade\b")
+DOWNGRADE_WORD_CI_RX = re.compile(r"\bdowngrade\b", re.I)  # comments: any letter case (Grok v3.1 F2)
 
 
 def without_python_downgrade(name, text):
     """(text, None) with the top-level `def downgrade(...)` block of a Python migration left out, or (None, why).
     DECISIONS 2026-10-27 16:0xZ (owner ruling Q2, 2026-11-29): a migration takes the panel + MIGRATION GATE path;
     only a destructive FORWARD change is owner-only, and the MIGRATION GATE proves the downgrade round-trip.
-    Plain text, no parser: the block runs from the def line to the next line that starts in column 0. If the
-    word `downgrade` appears anywhere else (upgrade calling it, an alias, a string or docstring), the file has
-    more than one such def, or it cannot be tokenized, that is UNKNOWN, so owner-only."""
+    Plain text, no parser: the block runs from the def line to the next line that starts in column 0; the whole
+    signature (to the `:` that closes it, found from the tokens, so a multi-line one too) is still scanned, since
+    default arguments run at import. If the word `downgrade` appears anywhere
+    else (upgrade calling it, an alias, a string, an f-string or a docstring), the file has more than one such
+    def, or it cannot be tokenized, that is UNKNOWN, so owner-only. v3.1 (Daybreak F6): a COMMENT mentioning
+    downgrade, in any letter case, is UNKNOWN too unless it is indented and sits inside the downgrade body (after
+    its signature, at or before the body's last indented code line). Strings stay case-sensitive, so Alembic's
+    own `\"\"\"Downgrade schema.\"\"\"` docstring is not a mention."""
     if not name.endswith(".py"):
         return text, None
-    if len([x for x in text.splitlines() if DEF_DOWNGRADE_RX.match(x)]) > 1:
+    # one line splitter for both sides: tokenize reads these same lines (it splits at "\n" only, unlike
+    # str.splitlines(), which also splits at \x0c,   and others and would shift every row after them)
+    raw = io.StringIO(text).readlines()
+    lines = [x[:-1] if x.endswith("\n") else x for x in raw]
+    defs = [i for i, x in enumerate(lines, 1) if DEF_DOWNGRADE_RX.match(x)]
+    if len(defs) > 1:
         return None, "%s has more than one top-level downgrade def: destructive change not ruled out" % name
+    # v3.1 (N1): f-string text arrives as FSTRING_MIDDLE tokens on Python 3.12+ (TSTRING_MIDDLE on 3.14+)
+    string_types = {tokenize.STRING} | {getattr(tokenize, k) for k in ("FSTRING_MIDDLE", "TSTRING_MIDDLE")
+                                        if hasattr(tokenize, k)}
     try:
-        strings = [t.string for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type == tokenize.STRING]
-    except (tokenize.TokenError, SyntaxError, IndentationError) as e:
+        toks = list(tokenize.generate_tokens(iter(raw).__next__))
+    except (StopIteration, tokenize.TokenError, SyntaxError, IndentationError) as e:
         return None, "cannot tokenize %s (%s): destructive change not ruled out" % (name, type(e).__name__)
-    if any(DOWNGRADE_WORD_RX.search(x) for x in strings):
+    if any(DOWNGRADE_WORD_RX.search(t.string) for t in toks if t.type in string_types):
         return None, "%s mentions downgrade inside a string: destructive change not ruled out" % name
-    out, inside = [], False
-    for line in text.splitlines():
-        if DEF_DOWNGRADE_RX.match(line):
+    header_end = 0  # last line of the (possibly multi-line) `def downgrade(...) ...:` header, from the tokens
+    if defs:
+        depth, seen_def = 0, False
+        for t in toks:
+            if t.start[0] < defs[0]:
+                continue
+            if t.type == tokenize.OP and t.string in ("(", "[", "{"):
+                depth += 1
+                seen_def = True
+            elif t.type == tokenize.OP and t.string in (")", "]", "}"):
+                depth -= 1
+            elif seen_def and depth == 0 and t.type == tokenize.OP and t.string == ":":
+                header_end = t.start[0]
+                break
+        if not header_end:
+            return None, "%s: cannot find the end of the downgrade signature: destructive change not ruled out" % name
+    out, inside, body = [], False, set()  # body: line numbers of the downgrade block after its header
+    last_code = 0
+    for n, line in enumerate(lines, 1):
+        if defs and defs[0] <= n <= header_end:
             inside = True
+            out.append(line)  # the whole signature runs at import: scanned for destructive calls, not the word
             continue
         if inside and line.strip() and not line[0].isspace() and not line.startswith(("#", ")")):
             inside = False
         if inside:
+            body.add(n)
+            if line.strip() and line[0].isspace() and not line.lstrip().startswith("#"):
+                last_code = n
             continue
-        if DOWNGRADE_WORD_RX.search(line) and not line.lstrip().startswith("#"):
+        if DOWNGRADE_WORD_RX.search(line):
             return None, "%s refers to downgrade outside its def: destructive change not ruled out" % name
         out.append(line)
+    for t in toks:
+        if t.type == tokenize.COMMENT and DOWNGRADE_WORD_CI_RX.search(t.string):
+            row, col = t.start
+            if not (row in body and row <= last_code and col > 0):
+                return None, "%s has a comment about downgrade outside its def (line %d): destructive change " \
+                             "not ruled out" % (name, row)
     return "\n".join(out), None
 
 
@@ -770,7 +845,7 @@ def content_hits(policy, files, load_content=None):
                 continue
             patch = f.get("patch")
             texts = [patch_lines(patch)] if patch is not None else []
-            pure_rename = f.get("status") == "renamed" and f.get("changes") == 0
+            pure_rename = f.get("status") in MOVE_STATUSES and f.get("changes") == 0  # the head text is still scanned
             if patch is None and f.get("status") not in ("added", "removed") and not pure_rename:
                 # GitHub omits the patch for large or binary diffs: the removed lines cannot be read (UNKNOWN)
                 hits.setdefault(c["name"], []).append("no patch for %s: removed lines not checked" % f["filename"])
@@ -856,7 +931,7 @@ def evaluate(policy, pr, files, reviews, comments, checks, statuses, load_conten
                 owner_why.append("migration file removed: %s" % f["filename"])
                 continue
             # scope on BOTH names; a renamed or copied file is always read whole
-            whole_file = f.get("status") in ("renamed", "copied") or \
+            whole_file = is_move(f) or \
                 any(rx.match(nm) for rx in whole for nm in file_names(f))
             try:
                 text, why = forward_text(f, load_content, whole_file)
