@@ -309,7 +309,15 @@ describe('#466 — the reader can read this repository’s real workflows', () =
     const file = files.find((f) => f.name === name);
     if (!file) throw new Error(`missing fixture ${name}`);
     const values = executableSurface(parseWorkflow(file.text)).map((step) => step.value);
-    // Every real workflow here checks out and installs; if the reader returns
+    if (/^approval-policy/.test(name)) {
+      // The approval-policy workflows (review-protocol P10) never check out or install PR code by design:
+      // they fetch two files from the default branch and run stdlib Python. The reader must still see steps.
+      expect(values.length).toBeGreaterThan(0);
+      expect(values.join('\n')).not.toContain('actions/checkout');
+      expect(values.join('\n')).not.toContain('npm ci');
+      return;
+    }
+    // Every other real workflow here checks out and installs; if the reader returns
     // nothing for a 3-to-14 KB file, the rule built on it is vacuous.
     expect(values.length).toBeGreaterThan(3);
     expect(values.join('\n')).toContain('actions/checkout@v4');
