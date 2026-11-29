@@ -33,6 +33,11 @@ Threat model (DECISIONS 2026-11-29 08:31Z): this check guards against OUR OWN ag
 insider with write access. Every reader returns what it fully read or UNKNOWN, and UNKNOWN only escalates (red for
 paths, owner-only for content and migrations, a block for evidence). ACCEPTED RISK (Q1): any same-repo writer with
 statuses: write can post this context; there is no GitHub App pin. P10 step 2 (fresh dispatch run) is the lane check.
+
+v3.1 (ShieldCortex-internal#276): a renamed or copied file is classified under BOTH names (union, so the stricter
+class wins) and always takes the default class too, so it is never docs/tests-only; the CI waivers never apply
+when an old name is code (path waiver: every name must match; class waiver: never for a rename/copy). Seat labels
+match an alias exactly. f-string text and comment lines count as mentions of `downgrade`.
 """
 import io
 import json
@@ -364,8 +369,21 @@ def file_names(f):
     return [f["filename"]] + ([f["previous_filename"]] if f.get("previous_filename") else [])
 
 
+MOVE_STATUSES = ("renamed", "copied")
+
+
+def is_move(f):
+    """A rename or a copy: GitHub gives it an old name, a renamed/copied status, or both."""
+    return bool(f.get("previous_filename")) or f.get("status") in MOVE_STATUSES
+
+
 def classify(policy, pr, files):
-    """Return (per_file: {path: [class names]}, pr_level: [class names], problems)."""
+    """Return (per_file: {path: [class names]}, pr_level: [class names], problems).
+    v3.1: each name of a file (the head name and, for a rename or copy, the old name) is classified on its own,
+    with that class's exclude_paths applied to that name alone; the file takes the UNION, so the stricter class
+    always wins. A name with no non-default hit takes the default class, or is unclassified (red) when the
+    default does not match it either. A rename or copy is never docs/tests-only: it always takes the default
+    class as well (red when the policy has no default class that matches it)."""
     classes = policy["classes"]
     default = policy.get("default_class")
     compiled = {c["name"]: [glob_to_regex(g) for g in c.get("paths", [])] for c in classes}
@@ -377,23 +395,34 @@ def classify(policy, pr, files):
         if any(lab.lower() in labels for lab in c.get("labels", [])) or any(
                 re.search(rx, title, re.I) for rx in c.get("titles", [])):
             pr_level.append(c["name"])
+
+    def default_matches(n):
+        return bool(default) and any(rx.match(n) for rx in compiled[default])
+
     per_file, problems = {}, []
     for f in files:
         names = file_names(f)
         if any(CONTROL_RX.search(n) for n in names):
             # a path this check cannot be sure it classifies the way git and a reader do: red, never a weaker class
             problems.append("unsupported character in path: %r" % f["filename"])
+        if f.get("status") in MOVE_STATUSES and not f.get("previous_filename"):
+            problems.append("%s file without its old name: %s" % (f["status"], f["filename"]))
         hit = []
-        for c in classes:
-            if c["name"] == default:
-                continue
-            if any(rx.match(n) for rx in compiled[c["name"]] for n in names) and \
-                    not all(any(rx.match(n) for rx in excluded[c["name"]]) for n in names):
-                hit.append(c["name"])
-        if not hit and default and any(rx.match(n) for rx in compiled[default] for n in names):
-            hit = [default]
-        if not hit:
-            problems.append("unclassified path: %s" % f["filename"])
+        for n in names:
+            own = [c["name"] for c in classes if c["name"] != default
+                   and any(rx.match(n) for rx in compiled[c["name"]])
+                   and not any(rx.match(n) for rx in excluded[c["name"]])]
+            if not own:
+                if default_matches(n):
+                    own = [default]
+                else:
+                    problems.append("unclassified path: %s" % n)
+            hit += [x for x in own if x not in hit]
+        if is_move(f) and default not in hit:
+            if any(default_matches(n) for n in names):
+                hit.append(default)  # a rename or copy is never docs/tests-only
+            else:
+                problems.append("renamed or copied file and no default class matches it: %s" % f["filename"])
         per_file[f["filename"]] = hit
     return per_file, pr_level, problems
 
@@ -469,12 +498,11 @@ def _verdict(text):
 
 
 def seat_of(label, seats):
+    """v3.1: exact (case-insensitive) alias match only; `not-sol` or `x/sol` fill no seat."""
     lab = label.strip().lower()
     for s, aliases in seats.items():
-        for a in aliases:
-            a = a.lower()
-            if lab == a or lab.endswith("/" + a) or lab.endswith("-" + a):
-                return s
+        if any(lab == a.lower() for a in aliases):
+            return s
     return None
 
 
@@ -640,11 +668,15 @@ def ci_state(policy, checks, statuses, matched, files=None):
     required = [x for x in cfg.get("required", [])]
     unless = set(cfg.get("required_unless_only", []))
     need_one = cfg.get("require_at_least_one", True)
-    if matched and unless and set(matched) <= unless:
-        required, need_one = [], False  # e.g. docs-only PRs where CI skips by path filter
+    moved = any(is_move(f) for f in files or [])
+    if matched and unless and set(matched) <= unless and not moved:
+        required, need_one = [], False  # e.g. docs-only PRs where CI skips by path filter; never for a rename/copy
     waive = [glob_to_regex(g) for g in cfg.get("required_unless_all_paths", [])]
-    if waive and files and all(any(rx.match(f["filename"]) for rx in waive) for f in files):
-        required, need_one = [], False  # every file is one CI itself ignores (mirrors its paths-ignore)
+    # v3.1: EVERY name of every file (old and new, for a rename or copy) must be one CI itself ignores (mirrors
+    # its paths-ignore). A rename or copy whose old name is code keeps CI required, so a CI run that GitHub's
+    # path filter skipped can never count as green.
+    if waive and files and all(any(rx.match(n) for rx in waive) for f in files for n in file_names(f)):
+        required, need_one = [], False
     seen, bad, pending = 0, [], []
     runs = _latest_checks(checks)
     for c in runs:
@@ -712,14 +744,18 @@ def without_python_downgrade(name, text):
     DECISIONS 2026-10-27 16:0xZ (owner ruling Q2, 2026-11-29): a migration takes the panel + MIGRATION GATE path;
     only a destructive FORWARD change is owner-only, and the MIGRATION GATE proves the downgrade round-trip.
     Plain text, no parser: the block runs from the def line to the next line that starts in column 0. If the
-    word `downgrade` appears anywhere else (upgrade calling it, an alias, a string or docstring), the file has
-    more than one such def, or it cannot be tokenized, that is UNKNOWN, so owner-only."""
+    word `downgrade` appears anywhere else (upgrade calling it, an alias, a string, an f-string, a docstring or
+    a comment), the file has more than one such def, or it cannot be tokenized, that is UNKNOWN, so owner-only.
+    Comments inside the downgrade block itself are part of that block and are fine."""
     if not name.endswith(".py"):
         return text, None
     if len([x for x in text.splitlines() if DEF_DOWNGRADE_RX.match(x)]) > 1:
         return None, "%s has more than one top-level downgrade def: destructive change not ruled out" % name
+    # v3.1 (N1): f-string text arrives as FSTRING_MIDDLE tokens on Python 3.12+ (TSTRING_MIDDLE on 3.14+)
+    string_types = {tokenize.STRING} | {getattr(tokenize, k) for k in ("FSTRING_MIDDLE", "TSTRING_MIDDLE")
+                                        if hasattr(tokenize, k)}
     try:
-        strings = [t.string for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type == tokenize.STRING]
+        strings = [t.string for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type in string_types]
     except (tokenize.TokenError, SyntaxError, IndentationError) as e:
         return None, "cannot tokenize %s (%s): destructive change not ruled out" % (name, type(e).__name__)
     if any(DOWNGRADE_WORD_RX.search(x) for x in strings):
@@ -733,7 +769,7 @@ def without_python_downgrade(name, text):
             inside = False
         if inside:
             continue
-        if DOWNGRADE_WORD_RX.search(line) and not line.lstrip().startswith("#"):
+        if DOWNGRADE_WORD_RX.search(line):  # v3.1 (Daybreak F6): a comment line outside the def counts too
             return None, "%s refers to downgrade outside its def: destructive change not ruled out" % name
         out.append(line)
     return "\n".join(out), None

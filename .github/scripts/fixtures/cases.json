@@ -957,11 +957,28 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "INDEPENDENT REVIEW PANEL head <HEAD> | openai/gpt-6.2-sol: APPROVE | grok: n/a | reports: x"
+     "body": "INDEPENDENT REVIEW PANEL head <HEAD> | gpt-6.2-sol: APPROVE | grok: n/a | reports: x"
     }
    ]
   },
   "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "v3.1: provider-prefixed seat label fills no seat (exact match only)",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "INDEPENDENT REVIEW PANEL head <HEAD> | openai/gpt-6.2-sol: APPROVE | grok: n/a | reports: x"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "from seat(s): sol"
+  ],
   "classes": []
  },
  {

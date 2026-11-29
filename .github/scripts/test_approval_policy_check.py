@@ -548,6 +548,162 @@ class V3Rules(unittest.TestCase):
         self.assertIn("file list truncated", " ".join(run(c)["reasons"]))
 
 
+class V31Rules(unittest.TestCase):
+    """v3.1 (SCI#276; Fable reports/fable-greenlights/approval-policy-v3-1-20261129.md): renames and copies are
+    classified by BOTH names and are never docs/tests-only; the CI waiver needs every name; f-strings; exact seats."""
+    REV = V3Rules.REV
+    GATE = V3Rules.GATE
+
+    @staticmethod
+    def sci_like():
+        """policy-basic with ShieldCortex-internal's CI waiver (self-contained: runs in every repo copy)."""
+        p = apc.load_policy(POLICY)
+        p["ci"]["required"] = ["Typecheck + tests"]
+        p["ci"]["required_unless_all_paths"] = ["**/*.md", "docs/**", "/LICENSE", ".github/ISSUE_TEMPLATE/**"]
+        return apc.validate_policy(p)
+
+    def cls(self, f, policy=None):
+        p = policy or apc.load_policy(POLICY)
+        per_file, _lvl, problems = apc.classify(p, {"labels": [], "title": "x"}, [f])
+        return per_file[f["filename"]], problems
+
+    def test_rename_code_into_tests_or_docs_keeps_default(self):
+        for new in ("tests/foo.test.ts", "docs/core.md"):
+            for st in ("renamed", "copied"):
+                f = {"filename": new, "previous_filename": "src/core/foo.ts", "status": st}
+                got, problems = self.cls(f)
+                self.assertIn("default", got, (new, st))
+                self.assertIn("docs-tests", got, (new, st))
+                self.assertEqual(problems, [])
+                res = run(apply_patch(base_case(), {"files": [dict(f, patch="", changes=0, content="x\n")],
+                                                    "comments": []}))
+                self.assertIn("default", res["classes"], (new, st))
+                self.assertIn("needs APPROVE at aaaaaaa from seat(s): sol", " ".join(res["reasons"]), (new, st))
+
+    def test_rename_out_of_tests_or_docs_keeps_default(self):
+        for old in ("tests/foo.test.ts", "docs/core.md"):
+            got, _p = self.cls({"filename": "src/core/foo.ts", "previous_filename": old, "status": "renamed"})
+            self.assertIn("default", got, old)
+
+    def test_rename_within_docs_is_still_not_docs_only(self):
+        got, _p = self.cls({"filename": "docs/b.md", "previous_filename": "docs/a.md", "status": "renamed"})
+        self.assertIn("default", got)
+        # an unchanged docs file alone is still docs-only
+        got, _p = self.cls({"filename": "docs/b.md", "status": "modified"})
+        self.assertEqual(got, ["docs-tests"])
+
+    def test_rename_takes_the_stricter_class_of_either_name(self):
+        got, _p = self.cls({"filename": "tests/auth_test.py", "previous_filename": "src/auth/login.py",
+                            "status": "renamed"})
+        self.assertIn("security", got)
+        got, _p = self.cls({"filename": "src/auth/login.py", "previous_filename": "tests/auth_test.py",
+                            "status": "copied"})
+        self.assertIn("security", got)
+
+    def test_excludes_apply_per_name(self):
+        p = apc.load_policy(POLICY)
+        # .env -> .env.example: the old name is a credentials file, its own name is not excluded
+        got, _p = self.cls({"filename": "config/.env.example", "previous_filename": "config/.env",
+                            "status": "renamed"}, p)
+        self.assertIn("owner-only", got)
+        # .env.example -> src/x: neither name is an owner-only path once each name's excludes apply
+        got, _p = self.cls({"filename": "src/x.ts", "previous_filename": "config/.env.example",
+                            "status": "renamed"}, p)
+        self.assertNotIn("owner-only", got)
+        self.assertIn("default", got)
+
+    def test_move_without_old_name_or_default_is_red(self):
+        _got, problems = self.cls({"filename": "docs/x.md", "status": "renamed"})
+        self.assertIn("renamed file without its old name: docs/x.md", " ".join(problems))
+        p = apc.load_policy(POLICY)
+        p["default_class"] = None
+        p["classes"] = [c for c in p["classes"] if c["name"] != "default"]
+        _got, problems = self.cls({"filename": "docs/x.md", "previous_filename": "src/x.ts", "status": "renamed"}, p)
+        joined = " ".join(problems)
+        self.assertIn("unclassified path: src/x.ts", joined)
+        self.assertIn("no default class matches it: docs/x.md", joined)
+
+    def test_sci_rename_into_docs_does_not_waive_ci(self):
+        p = self.sci_like()
+        moved = [{"filename": "docs/notes.md", "previous_filename": "src/importer.ts", "status": "renamed"}]
+        ok, msg = apc.ci_state(p, [], [], ["docs", "default"], moved)
+        self.assertFalse(ok)
+        self.assertIn("Typecheck + tests (required, not reported", msg)
+        # a skipped CI run (GitHub's paths-ignore) is not success either
+        skipped = [{"name": "Typecheck + tests", "status": "completed", "conclusion": "skipped", "app": "github-actions"}]
+        self.assertFalse(apc.ci_state(p, skipped, [], ["docs", "default"], moved)[0])
+        # the reverse direction too
+        rev = [{"filename": "src/importer.ts", "previous_filename": "docs/notes.md", "status": "renamed"}]
+        self.assertFalse(apc.ci_state(p, [], [], ["docs", "default"], rev)[0])
+        # every name docs: the waiver still mirrors paths-ignore
+        both = [{"filename": "docs/b.md", "previous_filename": "docs/a.md", "status": "renamed"}]
+        self.assertTrue(apc.ci_state(p, [], [], ["docs", "default"], both)[0])
+        plain = [{"filename": "docs/notes.md", "status": "modified"}]
+        self.assertTrue(apc.ci_state(p, [], [], ["docs"], plain)[0])
+
+    def test_class_waiver_never_applies_to_a_move(self):
+        p = apc.load_policy(POLICY)
+        p["ci"]["required_unless_only"] = ["docs-tests"]
+        moved = [{"filename": "docs/a.md", "previous_filename": "docs/b.md", "status": "renamed"}]
+        self.assertFalse(apc.ci_state(p, [], [], ["docs-tests"], moved)[0])
+        self.assertTrue(apc.ci_state(p, [], [], ["docs-tests"], [{"filename": "docs/a.md"}])[0])
+
+    def test_end_to_end_sci_rename_into_docs_needs_full_panel_and_ci(self):
+        p = self.sci_like()
+        c = base_case()
+        c["files"] = [{"filename": "docs/notes.md", "previous_filename": "src/importer.ts", "status": "renamed",
+                       "changes": 0, "patch": None, "content": "notes\n"}]
+        c["checks"] = []
+        c["comments"] = []
+        res = apc.evaluate(p, c["pr"], c["files"], [], c["comments"], [], [])
+        joined = " ".join(res["reasons"])
+        self.assertEqual(res["state"], "failure")
+        self.assertIn("default", res["classes"])
+        self.assertIn("from seat(s): sol", joined)
+        self.assertIn("Typecheck + tests", joined)
+        # with the seat and CI evidenced it goes green: the rule adds requirements, it does not wedge the PR
+        c["comments"] = [{"user": "lane-bot", "created_at": "t", "body": "REVIEW head %s | sol: APPROVE | reports: r/sol.md" % HEAD}]
+        ci = [{"name": "Typecheck + tests", "status": "completed", "conclusion": "success", "app": "github-actions"}]
+        res = apc.evaluate(p, c["pr"], c["files"], [], c["comments"], ci, [])
+        self.assertEqual(res["state"], "success", res["reasons"])
+
+    def test_fstring_downgrade_is_unknown(self):
+        mig = 'def run():\n    sql = f"""\ndef downgrade():\n    pass\n    """\n    conn.execute("DROP TABLE customers")\n'
+        text, why = apc.without_python_downgrade("migrations/versions/0052.py", mig)
+        self.assertIsNone(text)
+        self.assertIn("downgrade", why)
+        f = {"filename": "migrations/versions/0052.py", "patch": "+x", "content": mig}
+        res = run(apply_patch(base_case(), {"files": [f], "comments": [
+            {"user": "lane-bot", "created_at": "t1", "body": self.REV},
+            {"user": "lane-bot", "created_at": "t2", "body": self.GATE}]}))
+        self.assertIn("owner-only", " ".join(res["reasons"]))
+        one_line = 'def upgrade():\n    x = f"see downgrade {1}"\n\ndef downgrade():\n    pass\n'
+        self.assertIn("inside a string", apc.without_python_downgrade("m.py", one_line)[1])
+
+    def test_comment_mentioning_downgrade_outside_its_def_is_unknown(self):
+        text, why = apc.without_python_downgrade("m.py", "def upgrade():\n    pass\n# downgrade intentionally omitted\n")
+        self.assertIsNone(text)
+        self.assertIn("refers to downgrade outside its def", why)
+        text, why = apc.without_python_downgrade("m.py", "def upgrade():\n    pass  # see downgrade\n")
+        self.assertIsNone(text)
+        # a comment inside the downgrade block is part of that block
+        ok = "def upgrade():\n    op.add_column('t', 'c')\n\ndef downgrade():\n    # undo the downgrade-safe add\n" \
+             "    op.drop_column('t', 'c')\n"
+        text, why = apc.without_python_downgrade("m.py", ok)
+        self.assertIsNone(why)
+        self.assertNotIn("drop_column", text)
+
+    def test_seat_match_is_exact(self):
+        seats = apc.load_policy(POLICY)["seats"]
+        for lab in ("not-sol", "x/sol", "openai/sol", "notsol", "sol2", "unsolicited"):
+            self.assertIsNone(apc.seat_of(lab, seats), lab)
+        for lab in ("sol", " SOL ", "gpt-6.2-sol", "Opus", "claude-opus-5-5"):
+            self.assertIsNotNone(apc.seat_of(lab, seats), lab)
+        c = apply_patch(base_case(), {"comments": [{"user": "lane-bot", "created_at": "t",
+                                                    "body": "REVIEW head %s | not-sol: APPROVE | reports: r/x.md" % HEAD}]})
+        self.assertIn("from seat(s): sol", " ".join(run(c)["reasons"]))
+
+
 class FakeGitHub:
     """A local stand-in for api.github.com: routes[(method, path)] -> (code, body) or a callable(query) -> that.
     Records every POST to /statuses. Binds 127.0.0.1 only."""
