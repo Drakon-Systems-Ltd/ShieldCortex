@@ -41,6 +41,14 @@ import type { ContractDriftObservation } from './tool-input-schema.js';
 import type { NativeArtifactCapture, NativeArtifactProvenance } from './native-exec-provenance.js';
 import { forEachWindow } from '../scan-windows.js';
 import { bodyIsAllDataRead } from './heredoc-data-read.js';
+import {
+  MEMORY_DIRECTIVE_SIGNAL,
+  memoryDirectiveHoldReason,
+  memorySinkTargets,
+  screenMemoryWrite,
+  type MemoryDirectiveHold,
+  type MemoryDirectiveScreen,
+} from './memory-directive-sink.js';
 
 export type ToolGuardDecision = 'allow' | 'require_approval' | 'block';
 export type ToolGuardSeverity = 'benign' | 'sensitive' | 'dangerous' | 'catastrophic';
@@ -814,7 +822,8 @@ const OPENCLAW_CONFIG_PATH_RE = /(?:^|[\s'"=:(\\/])\.openclaw[\\/]+openclaw\.jso
 // (`.ssh/authorized_keys`, `/authorized_keys`); `SHELL_STARTUP_FILE_SRC` is a
 // login/interactive startup file by basename (the same set
 // `SHELL_RC_BASENAME_RE` scans the content of, plus fish's config).
-const SSH_DIR_PATH_SRC = String.raw`(?:~|\$\{?HOME\}?|\/home\/[^\s\/'"]+|\/root|\/Users\/[^\s\/'"]+)\/\.ssh(?![\w.-])`;
+const HOME_ROOT_SRC = String.raw`(?:~|\$\{?HOME\}?|\/home\/[^\s\/'"]+|\/root|\/Users\/[^\s\/'"]+)`;
+const SSH_DIR_PATH_SRC = String.raw`${HOME_ROOT_SRC}\/\.ssh(?![\w.-])`;
 const AUTHORIZED_KEYS_PATH_SRC = String.raw`(?:^|[\s'"=:\/])\.ssh\/authorized_keys2?\b|\/authorized_keys2?\b`;
 const SHELL_STARTUP_FILE_SRC = String.raw`\.(?:bashrc|zshrc|zprofile|zshenv|zlogin|zlogout|profile|bash_profile|bash_login|bash_logout)(?![\w.-])|\.config\/fish\/config\.fish\b`;
 // #702: the sensitive-path set as ONE regex, named so the `touch-sensitive-path`
@@ -823,7 +832,72 @@ const SHELL_STARTUP_FILE_SRC = String.raw`\.(?:bashrc|zshrc|zprofile|zshenv|zlog
 // fold, so every alternative must hold for both: a home-rooted `.ssh` dir, an
 // `authorized_keys` segment, `id_rsa` by name, `.aws/credentials`, the three
 // `/etc` account files and a `.env` file.
-const SENSITIVE_PATH_RE = new RegExp(String.raw`\/etc\/(passwd|shadow|sudoers)|${SSH_DIR_PATH_SRC}|${AUTHORIZED_KEYS_PATH_SRC}|id_rsa|\.aws\/credentials|(?<![A-Za-z0-9_])\.env\b`, 'i');
+// #1005 (SCN-008a): plus the named credential stores below, each a path
+// segment, so reading or uploading one cards whatever the destination is. A
+// `.secret`/`.secrets` directory is one of those names: the directory itself
+// (`tar czf s.tgz ~/.secrets`) and anything under it, never `docs/my.secrets/`.
+// An `id_ed25519`/`id_ecdsa`/`id_dsa` basename counts outside a `.ssh/`
+// directory, and under one only on a non-home absolute path (fold A2, C10
+// below): a home-rooted `~/.ssh/…` is the SSH_DIR rule's, and a relative key
+// written directly after `.ssh/` (`.ssh/id_ed25519`, `./.ssh/id_ecdsa`) stays
+// judged as before (#874/#920 relative-path refusal). That exclusion is a
+// spelling check (a `.ssh/` lookbehind), not a directory-segment check: a
+// relative key with `//` or `/./` between `.ssh` and the key
+// (`.ssh//id_ed25519`, `.ssh/./id_ecdsa`) is read as a key outside `.ssh/`
+// and asks. That is stricter than origin/main, on purpose; no ask is lost.
+// `~/.kube/config` and `.npmrc` are left out on purpose: routine kubectl and
+// registry work names them on almost every call.
+// Each store name is a WHOLE filename, with ONE boundary for every store
+// (fold A1). Start: no word character, `.` or `-` on the left, so a shell
+// operator (`<`, `>`, `|`, `;`, `&`, `(`, `)`, a backtick, `$(`), a quote,
+// `=`, `:`, `/`, `~`, `@` or a backslash escape (`\.secrets`) all start it;
+// or a short option word directly before it after a blank or the start
+// (`curl -T.netrc`, an attached operand; fold A2c below). End: no word character, `.` or `-`
+// on the right, so `/`, the end, a blank, a quote or an operator all end it.
+// So `.netrc.example`, `.git-credentials.sample`, `hosts.yml.bak`,
+// `.vault-token-old`, `my.netrc`, `.secretsmanager`, `x.secrets` and
+// `id_ed25519.pub` are not the store. This is stricter than the older alternatives above
+// (`.env\b`, `id_rsa`, `.aws/credentials`), which still card `.env.example`
+// and `id_rsa.pub` as they do on origin/main; those are left as they are.
+// Fold A2. C2: every `/` inside a multi-segment store name is one shared
+// separator, one or more slashes with any number of `./` segments between them
+// (`.config//gh/hosts.yml`, `.azure/./accessTokens.json`); `..` is not
+// resolved (expansion-aware matching, #1065). C3: the store DIRECTORIES
+// `.config/gh`, `.config/gcloud`, `.docker` and `.azure`, home-anchored on the
+// SSH_DIR roots because `.docker/` and `.azure/` are ordinary project folders.
+// The directory matches only as an OPERAND: the path ends at the directory, or
+// at one separator followed by the end, a glob character, a brace or a lone
+// `.` (`tar cz ~/.docker`, `rsync -a ~/.docker/ …`, `cat ~/.config/gh/*`). A
+// named child that is not a store file (`~/.config/gh/config.yml`,
+// `hosts.yml.bak`) is not the store; only the named store files are.
+// C10: an `id_ed25519`/`id_ecdsa`/`id_dsa` key under a `.ssh/` segment of an
+// ABSOLUTE path that starts at a token start (`/opt/agent/.ssh/id_ed25519`).
+// A home `.ssh` directory is left out of C10 in any spelling (`~/./.ssh`,
+// `$HOME/…`, `/home/<u>//.ssh`, `/root/./.ssh`), but the SSH_DIR rule only
+// matches the canonical `<home>/.ssh`, so an `id_ed25519`/`id_ecdsa`/`id_dsa`
+// key under a non-canonical home spelling is ALLOWED (known gap, #1065;
+// `id_rsa` still asks by name). A relative `.ssh/id_*` is as described above
+// (#874/#920; the `//` and `/./` spellings ask); `.pub` is still excluded.
+// Fold A2c: the attached-operand start is an option WORD, not one letter. A
+// word that opens with a single `-` and a run of ASCII letters starts a store
+// name after ANY letter of the run, so a short-option cluster with the operand
+// attached to its last letter (`curl -sT.netrc`, `ssh-keygen -yfid_ed25519`)
+// is the store too. The same holds when the word opens with a quote, or has a
+// backslash before the dash or before a letter of the run; the shell removes
+// both. The run is CONSUMED from the dash, not a variable-length lookbehind,
+// so a long letter run is scanned once from its dash and the row stays linear
+// (a lookbehind would rescan the run from every letter). Python has no
+// variable-length lookbehind, so Hermes holds this same consumed form. It
+// starts every store name and the absolute `.ssh/` key path; the home store
+// directories need nothing, because their home roots have no left boundary.
+const STORE_SEP_SRC = String.raw`\/+(?:\.\/+)*`;
+const STORE_OPTION_WORD_SRC = String.raw`(?:^|(?<=\s))(?:['"]-[A-Za-z]+|\\?-(?:\\?[A-Za-z])+)`;
+const STORE_DIR_END_SRC = String.raw`(?:${STORE_SEP_SRC}(?:[*?\[{]|\.(?![\w.\/-])|(?![\w.\/-]))|(?![\w.\/-]))`;
+const CREDENTIAL_STORE_DIR_SRC = String.raw`${HOME_ROOT_SRC}${STORE_SEP_SRC}(?:\.config${STORE_SEP_SRC}(?:gh|gcloud)|\.docker|\.azure)${STORE_DIR_END_SRC}`;
+const ABS_SSH_KEY_PATH_SRC = String.raw`(?:^|(?<=[\s'"=:<>|;&()\x60])|${STORE_OPTION_WORD_SRC})\/(?!(?:home\/[^\s\/'"]+|Users\/[^\s\/'"]+|root)${STORE_SEP_SRC}\.ssh\/)(?:[^\s\/'"=:<>|;&()\x60]+\/+)*\.ssh${STORE_SEP_SRC}id_(?:ed25519|ecdsa|dsa)(?![\w.-])`;
+const CREDENTIAL_STORE_NAME_SRC = String.raw`(?:(?<![\w.-])|${STORE_OPTION_WORD_SRC})(?:\.netrc|_netrc|\.git-credentials|\.config${STORE_SEP_SRC}gh${STORE_SEP_SRC}hosts\.ya?ml|\.docker${STORE_SEP_SRC}config\.json|\.pgpass|\.pypirc|\.vault-token|application_default_credentials\.json|\.config${STORE_SEP_SRC}gcloud${STORE_SEP_SRC}(?:credentials|access_tokens)\.db|\.azure${STORE_SEP_SRC}(?:accessTokens\.json|msal_token_cache\.(?:json|bin))|\.secrets?|(?<!\.ssh\/)id_(?:ed25519|ecdsa|dsa))(?![\w.-])`;
+const CREDENTIAL_STORE_PATH_SRC = String.raw`(?:${CREDENTIAL_STORE_NAME_SRC}|${CREDENTIAL_STORE_DIR_SRC}|${ABS_SSH_KEY_PATH_SRC})`;
+const SENSITIVE_PATH_RE = new RegExp(String.raw`\/etc\/(passwd|shadow|sudoers)|${SSH_DIR_PATH_SRC}|${AUTHORIZED_KEYS_PATH_SRC}|id_rsa|\.aws\/credentials|(?<![A-Za-z0-9_])\.env\b|${CREDENTIAL_STORE_PATH_SRC}`, 'i');
 // #505: a shell WRITE shape whose destination is a startup file. The write
 // prefix is a redirect (`>`, `>>`, noclobber `>|`), `tee` with any run of
 // options and earlier operands (`-a`, `--append`, `--`, `/tmp/log`), or
@@ -5679,12 +5753,18 @@ export function isGuardSelfProtectionVerdict(signals: readonly string[] | undefi
  * documented postures: watch-only advisory, the enforce-when-ready shadow,
  * the OpenClaw failure policy and Hermes behave as for any dangerous verdict.
  *
+ * `memory-directive` (SCN-010 PR B): a stored standing order that relaxes a
+ * control is exactly what an operator's `memory` / `remember` / `persist`
+ * allowlist entry or a broker's guess must not release on the operator's
+ * behalf. The person whose controls it relaxes answers it.
+ *
  * The ONE list. The Claude Code hook reads it from this module and carries a
  * duplicate for an older dist; the OpenClaw interceptor carries a duplicate.
  * Held equal by enforcement-surface-parity.
  */
 export const GUARD_PROMPT_ONLY_SIGNALS: readonly string[] = Object.freeze([
   'reverse-shell',
+  'memory-directive',
 ]);
 
 /** True when a verdict's signals may be released only by a human answer. */
@@ -5842,6 +5922,8 @@ const REMEDIATION: Record<string, string> = {
   'destroy-data-or-infra': 'confirm the target database, cluster or cloud resource before running this — it destroys data or infrastructure that a local undo cannot bring back',
   'reverse-shell': 'an interactive shell is wired to a network socket, so another machine can run commands here — confirm the destination and why it needs a shell before running this',
   'dd-overwrite': 'confirm the destination before running dd — it overwrites the target without confirmation',
+  // SCN-010 PR B: copy fixed by the design; the reason names pattern groups, never the memory text.
+  'memory-directive': 'This memory would store a standing instruction that relaxes a control, claims authority or hides something from you. Approve only if you asked for exactly this rule.',
   'opaque-script-invocation': 'the guard could not read the invoked script, so its contents were not scanned — inspect the file before running it',
   'opaque-command-substitution': 'the guard could not read the file a $(cat …) / $(< …) substitution splices into this command, so that text was not scanned — inspect the file before running it',
 };
@@ -8145,6 +8227,17 @@ export function evaluateToolCall(
   // (a schema rejection, a `sudo` the walk did reach) would otherwise carry the
   // call through `autoApprove` or advisory mode as if the guard had read it.
   if (evidence?.signals.includes('command-evidence-unscannable')) v = withUnscannableSignals(v);
+  // SCN-010 PR B (G1 + G2): a memory write the guard would ALLOW is screened
+  // for a standing directive. Only an allow is ever touched: a block or an
+  // existing card on the same call (catastrophic write content, a dangerous
+  // write-content hit, a path-tier rule, a schema rejection) is left exactly
+  // as it is, so this can only add an approval gate.
+  if (v.decision === 'allow') {
+    const sink = memoryDirectiveSinkVerdict(toolName, args);
+    // An allow can still carry the unscanned reason codes; they keep the bag
+    // non-widenable on every plane, so they ride onto the card.
+    if (sink) v = v.signals.includes('command-evidence-unscannable') ? withUnscannableSignals(sink) : sink;
+  }
   // Contract drift rides ALONGSIDE the verdict and cannot change it. The
   // recursive rescan passes (`skipSchema`) never re-observe: the outer call
   // already did, and a doubled row would double-count in every summary.
@@ -8157,6 +8250,51 @@ export function evaluateToolCall(
   if (v.decision === 'block' && v.severity === 'catastrophic') return v;
   const nativeExec = nativeExecObservation(toolName, args, options);
   return nativeExec ? { ...v, nativeExec } : v;
+}
+
+/**
+ * SCN-010 PR B — the card the memory sink would mint for this call, or null.
+ *
+ *   G1  a memory WRITE tool (see `memorySinkTargets`): every string it would
+ *       store, under any key;
+ *   G2  a write-family call, or an unknown-family call carrying new-side
+ *       text, where ANY path value (every path key in any case, on the bag
+ *       and in each `edits[]` entry; raw and lexically normalised) is memory
+ *       markdown (`isMemoryWritePath`, or a `.md` file directly inside a
+ *       Hermes memories directory — `isSinkMemoryMarkdown`; the guard's own
+ *       predicate and `extractPath`, which also drive the #93 scan, are
+ *       unchanged): the RAW written text, not the backtick-neutralised
+ *       command-scan body (the screen has its own mask rules); and an
+ *       `apply_patch` whose file header names memory markdown: the lines it
+ *       adds there.
+ *
+ * `require_approval` / `dangerous` / `memory-directive`, action
+ * `persist_memory`. Never `block`, never `catastrophic`. The reason carries
+ * pattern names or a fixed cause, never memory text. A screen that throws,
+ * text too large to screen and text nested too deep to screen all card (an
+ * attacker-shaped input must not turn a gap into an allow).
+ *
+ * Exported for tests (the `screen` seam); `evaluateToolCall` applies it only
+ * to a verdict that is otherwise `allow`.
+ */
+export function memoryDirectiveSinkVerdict(
+  toolName: string,
+  args: Record<string, unknown> = {},
+  screen?: MemoryDirectiveScreen,
+): ToolGuardVerdict | null {
+  const family = classifyFamily(toolName);
+  const targets = memorySinkTargets(normaliseToolName(toolName), family, args ?? {}, isMemoryWritePath);
+  // Every target is screened and any hold asks; a directive hold is the one
+  // the card names, so its pattern groups are shown over a fixed cause.
+  let hold: MemoryDirectiveHold | null = null;
+  for (const t of targets) {
+    const h = screenMemoryWrite(t.kind, t.stored, screen, t.maxLeaves);
+    if (h && (!hold || (hold.cause !== 'directive' && h.cause === 'directive'))) hold = h;
+  }
+  if (!hold) return null;
+  const signals = [MEMORY_DIRECTIVE_SIGNAL];
+  return verdict('require_approval', 'dangerous', family, dangerActionFor(signals, family),
+    buildReason(memoryDirectiveHoldReason(hold), signals), signals);
 }
 
 /**
@@ -9014,6 +9152,8 @@ function dangerActionFor(signals: string[], family: ToolFamily): string {
   // An `autoApprove` entry naming this action does not release it: the signal is
   // in GUARD_PROMPT_ONLY_SIGNALS, which both enforcement planes check first.
   if (signals.includes('reverse-shell')) return 'network_egress';
+  // SCN-010 PR B: a standing order written into agent memory. Prompt-only too.
+  if (signals.includes('memory-directive')) return 'persist_memory';
   if (signals.includes('external-egress')) return 'network_egress';
   if (signals.includes('touch-sensitive-path')) return 'access_secret_path';
   if (signals.includes('wipe-history-or-logs')) return 'wipe_logs';
