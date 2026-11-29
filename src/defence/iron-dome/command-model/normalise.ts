@@ -8,31 +8,32 @@
  *
  * For each word the lexer produced, the view gives one `text` to compare
  * against: quote and backslash segments joined, each character in its
- * Unicode compatibility form (NFKC), and zero-width or direction-control
- * characters taken out. The raw source is never changed and nothing is
- * dropped without a record:
+ * Unicode compatibility form (NFKC), and default-ignorable characters
+ * (zero-width, direction controls, variation selectors) taken out. The raw
+ * source is never changed and nothing is dropped without a record:
  *
  * - every part of `text` is a `Piece` with the source range it came from and
  *   the way it was written; `exact` says the piece equals its source slice;
  * - every character taken out is listed in `removed` with its range;
  * - an empty quote adds no piece; it stays in the token's own segments.
  *
- * The role is copied from the token. The view never lexes its own `text`, so
- * a joined or converted character cannot split a word or change its role.
+ * The role is the lexer's, copied. The view never lexes its own `text`, so a
+ * joined or converted character cannot split a word or change its role, and
+ * the shape of `text` (a reserved word, `name=`) is not checked again.
  *
  * It returns `unresolved`, with no words, for any lexer reason (passed through
  * unchanged) and when it cannot give that answer:
  *
  * - `unsupported-character`: a C0 or C1 control character or DEL (tab and
- *   newline excepted; carriage return included) or an unpaired surrogate, in
- *   any kind of segment;
- * - `ambiguous-normalisation`: a compatibility form that would add a
- *   character the lexer reads (a blank, an operator, a quote and so on) or a
- *   removable one; a `text` that is not stable under NFKC, such as a
- *   combining mark that would attach to a character from another piece; or a
- *   word that does not match the source given.
+ *   newline excepted; carriage return included), an unpaired surrogate, or a
+ *   format character that is not removed, in any kind of segment;
+ * - `ambiguous-normalisation`: NFKC would change a character group that
+ *   holds, or would gain, a character the lexer reads (a blank, an operator,
+ *   a quote and so on); a `text` with more than 30 combining marks in a
+ *   row; or a `text` that is not stable under NFKC (a mark that would attach
+ *   to a character from another piece, decomposed Hangul).
  *
- * COST. Linear: one pass per segment, one NFKC call per character group and one per word.
+ * COST. Linear: one pass per segment, one NFKC call per bounded group and one per word.
  */
 import type { Segment, SegmentKind, Span, UnresolvedReason, WordRole } from './ast.js';
 import { lex } from './lexer.js';
@@ -64,15 +65,16 @@ export interface ComparisonWord {
 export interface ComparisonView { kind: 'view'; words: ComparisonWord[] }
 export interface ViewUnresolved { kind: 'unresolved'; reason: ViewUnresolvedReason; span: Span }
 
-const IGNORABLE_CLASS = '[\\p{Cf}\\p{Default_Ignorable_Code_Point}]';
-const MARK = `(?:(?!${IGNORABLE_CLASS})\\p{M})`;
-/** One removable character (group 1), or a base character with its marks, or marks alone. */
-const GROUP = new RegExp(`(${IGNORABLE_CLASS})|\\P{M}${MARK}*|${MARK}+`, 'gu');
-const IGNORABLE = new RegExp(IGNORABLE_CLASS, 'u');
+const IGNORABLE = /\p{Default_Ignorable_Code_Point}/u;
+const MARK = `(?:(?!${IGNORABLE.source})\\p{M})`;
+/** One removable character (group 1), or a base character with up to 30 marks, or marks alone. */
+const GROUP = new RegExp(`(${IGNORABLE.source})|\\P{M}${MARK}{0,30}|${MARK}{1,30}`, 'gu');
 const BIDI_CONTROL = /\p{Bidi_Control}/u;
-const UNSUPPORTED = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\p{Cs}]/u;
-/** Characters the 1A lexer gives a meaning to. A compatibility form must not add one. */
-const LEXICAL = /[\s;&|<>'"\\$`*?[\]~(){}#=]/u;
+/** Longer than the Unicode stream-safe limit. Not normalised as one run, so the cost stays linear. */
+const LONG_MARK_RUN = /\p{M}{31}/u;
+const UNSUPPORTED = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\p{Cs}\p{Cf}]/u;
+/** NFKC must not change a group that holds, or would gain, one of these: what the 1A lexer reads, or a control or removable character. */
+const FRAGILE = /[\s;&|<>'"\\$`*?[\]~(){}#=+!\p{C}\p{Default_Ignorable_Code_Point}]/u;
 
 /** The source range of each UTF-16 code unit of `segment.text`, by the 1A quoting rules. */
 function unitSpans(source: string, segment: Segment): Span[] {
@@ -88,15 +90,14 @@ function unitSpans(source: string, segment: Segment): Span[] {
   return spans;
 }
 
-export function compareWord(source: string, word: WordToken): ComparisonWord | ViewUnresolved {
-  const stop = (reason: ViewUnresolvedReason, span: Span): ViewUnresolved => ({ kind: 'unresolved', reason, span });
+function compareWord(source: string, word: WordToken): ComparisonWord | ViewUnresolved {
+  const stop = (reason: ViewUnresolvedReason, span: Span): ViewUnresolved => ({ kind: 'unresolved', reason, span: { ...span } });
   const pieces: Piece[] = [];
   const removed: Removed[] = [];
   for (const segment of word.segments) {
     const units = unitSpans(source, segment);
+    // Defensive: the 1A quoting rules and `unitSpans` disagree about this segment.
     if (units.length !== segment.text.length) return stop('ambiguous-normalisation', segment.span);
-    const control = UNSUPPORTED.exec(segment.text);
-    if (control) return stop('unsupported-character', units[control.index]!);
     let open: Piece | undefined; // the last exact piece of this segment, while it can still grow
     for (const match of segment.text.matchAll(GROUP)) {
       const raw = match[0];
@@ -105,10 +106,9 @@ export function compareWord(source: string, word: WordToken): ComparisonWord | V
         removed.push({ kind: BIDI_CONTROL.test(raw) ? 'bidi-control' : 'ignorable', span, codePoint: raw.codePointAt(0)! });
         continue;
       }
+      if (UNSUPPORTED.test(raw)) return stop('unsupported-character', span);
       const text = raw.normalize('NFKC');
-      if (text !== raw && (LEXICAL.test(text) || IGNORABLE.test(text) || UNSUPPORTED.test(text))) {
-        return stop('ambiguous-normalisation', span);
-      }
+      if (text !== raw && FRAGILE.test(raw + text)) return stop('ambiguous-normalisation', span);
       const exact = text === source.slice(span.start, span.end);
       if (exact && open && open.span.end === span.start) {
         open.span.end = span.end;
@@ -121,14 +121,14 @@ export function compareWord(source: string, word: WordToken): ComparisonWord | V
     }
   }
   const text = pieces.map((piece) => piece.text).join('');
-  if (text.normalize('NFKC') !== text) return stop('ambiguous-normalisation', word.span);
-  return { kind: 'word', role: word.role, span: word.span, text, pieces, removed };
+  if (LONG_MARK_RUN.test(text) || text.normalize('NFKC') !== text) return stop('ambiguous-normalisation', word.span);
+  return { kind: 'word', role: word.role, span: { ...word.span }, text, pieces, removed };
 }
 
 /** Lex `source` and give the comparison view of its words, in source order. */
 export function comparisonView(source: string): ComparisonView | ViewUnresolved {
   const lexed = lex(source);
-  if (lexed.kind === 'unresolved') return { kind: 'unresolved', reason: lexed.reason, span: lexed.span };
+  if (lexed.kind === 'unresolved') return { kind: 'unresolved', reason: lexed.reason, span: { ...lexed.span } };
   const words: ComparisonWord[] = [];
   for (const token of lexed.tokens) {
     if (token.kind !== 'word') continue;

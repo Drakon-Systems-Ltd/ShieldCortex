@@ -12,7 +12,7 @@
 import { describe, expect, it } from '@jest/globals';
 import { lex } from '../lexer.js';
 import type { WordToken } from '../lexer.js';
-import { compareWord, comparisonView } from '../normalise.js';
+import { comparisonView } from '../normalise.js';
 import type { ComparisonWord, ViewUnresolved } from '../normalise.js';
 
 function wordsOf(source: string): ComparisonWord[] {
@@ -20,18 +20,14 @@ function wordsOf(source: string): ComparisonWord[] {
   if (view.kind !== 'view') throw new Error(`unresolved (${view.reason})`);
   return view.words;
 }
-
 function stopOf(source: string): ViewUnresolved {
   const view = comparisonView(source);
   if (view.kind !== 'unresolved') throw new Error('resolved');
   return view;
 }
 const texts = (source: string): string[] => wordsOf(source).map((w) => w.text);
-const ZWSP = '​'; // zero width space
-const LRM = '‎'; // left-to-right mark
-const IDEOGRAPHIC_SPACE = '　';
-const ACUTE = '́'; // combining acute accent
-
+// Zero width space, left-to-right mark, ideographic space, combining acute accent.
+const [ZWSP, LRM, IDEOGRAPHIC_SPACE, ACUTE] = ['\u200B', '\u200E', '\u3000', '\u0301'] as const;
 const ORDINARY_INPUTS = [
   '',
   'alpha',
@@ -44,7 +40,7 @@ const ORDINARY_INPUTS = [
   'alpha=beta gamma delta',
   'alpha ; beta && gamma || delta | one & two\nthree',
   'alpha 2> out.txt beta',
-  'ﬁle café cafe' + ACUTE,
+  '\uFB01le caf\u00E9 cafe' + ACUTE,
   `al${ZWSP}pha "be${LRM}ta"`,
 ];
 
@@ -55,6 +51,7 @@ describe('command-model comparison view (1B)', () => {
     const tokens = (lexed.kind === 'tokens' ? lexed.tokens : []).filter((t): t is WordToken => t.kind === 'word');
     const words = wordsOf(source);
     expect(words.map((w) => [w.role, w.span])).toEqual(tokens.map((t) => [t.role, t.span]));
+    words.forEach((w, i) => expect(w.span).not.toBe(tokens[i]!.span)); // a copy, never the lexer's own object
     for (const word of words) {
       expect(word.pieces.map((p) => p.text).join('')).toBe(word.text);
       expect(word.text.normalize('NFKC')).toBe(word.text);
@@ -117,14 +114,14 @@ describe('command-model comparison view (1B)', () => {
   });
 
   it('applies the compatibility form per character and keeps the source range', () => {
-    const [ligature, , decomposed] = wordsOf('ﬁle café cafe' + ACUTE);
+    const [ligature, , decomposed] = wordsOf('\uFB01le caf\u00E9 cafe' + ACUTE);
     expect(ligature!.pieces).toEqual([
       { kind: 'bare', span: { start: 0, end: 1 }, text: 'fi', exact: false },
       { kind: 'bare', span: { start: 1, end: 3 }, text: 'le', exact: true },
     ]);
-    expect(decomposed!.text).toBe('café');
-    expect(decomposed!.pieces[1]).toEqual({ kind: 'bare', span: { start: 12, end: 14 }, text: 'é', exact: false });
-    expect(texts('ａlpha Ｂeta')).toEqual(['alpha', 'Beta']);
+    expect(decomposed!.text).toBe('caf\u00E9');
+    expect(decomposed!.pieces[1]).toEqual({ kind: 'bare', span: { start: 12, end: 14 }, text: '\u00E9', exact: false });
+    expect(texts('\uFF41lpha \uFF22eta')).toEqual(['alpha', 'Beta']);
   });
 
   it('records every removed zero-width or direction mark with its range', () => {
@@ -142,7 +139,8 @@ describe('command-model comparison view (1B)', () => {
     ['a carriage return', "alpha 'beta\r'", { start: 11, end: 12 }],
     ['a NUL', 'alpha be\u0000ta', { start: 8, end: 9 }],
     ['a delete character', 'alpha\u007F', { start: 5, end: 6 }],
-  ])('returns unresolved for a control character in %s', (_name, source, span) => {
+    ['a format character that is not removed', 'alpha be\u0600ta', { start: 8, end: 9 }],
+  ])('returns unresolved for a control or format character: %s', (_name, source, span) => {
     expect(stopOf(source)).toEqual({ kind: 'unresolved', reason: 'unsupported-character', span });
   });
 
@@ -150,10 +148,19 @@ describe('command-model comparison view (1B)', () => {
     expect(texts("alpha 'one\ttwo' \"one\ntwo\"")).toEqual(['alpha', 'one\ttwo', 'one\ntwo']);
   });
 
-  it('returns unresolved when a compatibility form would add a character the lexer reads', () => {
+  it('returns unresolved when a compatibility form would add or change a character the lexer reads', () => {
     expect(stopOf(`alpha${IDEOGRAPHIC_SPACE}beta`)).toEqual({ kind: 'unresolved', reason: 'ambiguous-normalisation', span: { start: 5, end: 6 } });
-    expect(stopOf('alpha＝beta').reason).toBe('ambiguous-normalisation');
+    expect(stopOf('alpha\uFF1Dbeta').reason).toBe('ambiguous-normalisation');
     expect(stopOf(`alpha '${IDEOGRAPHIC_SPACE}'`).span).toEqual({ start: 7, end: 8 });
+    expect(stopOf('alpha=\u0338beta gamma')).toEqual({ kind: 'unresolved', reason: 'ambiguous-normalisation', span: { start: 5, end: 7 } });
+    expect(stopOf('alpha\uFF0B=beta').reason).toBe('ambiguous-normalisation');
+    expect(stopOf(`alpha${IDEOGRAPHIC_SPACE}be\u0001ta`).span).toEqual({ start: 5, end: 6 }); // the first problem in source order
+  });
+
+  it('returns unresolved when the text would hold more than 30 combining marks in a row', () => {
+    expect(texts('alpha e' + ACUTE.repeat(31))).toEqual(['alpha', '\u00E9' + ACUTE.repeat(30)]);
+    expect(stopOf('alpha e' + ACUTE.repeat(32))).toEqual({ kind: 'unresolved', reason: 'ambiguous-normalisation', span: { start: 6, end: 39 } });
+    expect(stopOf(`e${ACUTE.repeat(20)}${ZWSP}${ACUTE.repeat(20)}`).reason).toBe('ambiguous-normalisation');
   });
 
   it('returns unresolved when joining would combine characters from separate pieces', () => {
@@ -169,12 +176,5 @@ describe('command-model comparison view (1B)', () => {
   it('never changes a role or splits a word', () => {
     const shape = wordsOf("alpha=beta gamma 'one two' > out.txt").map((w) => `${w.role}:${w.text}`);
     expect(shape).toEqual(['assignment:alpha=beta', 'command:gamma', 'argument:one two', 'redirect-target:out.txt']);
-  });
-
-  it('returns unresolved for a word that does not belong to the given source', () => {
-    const lexed = lex('alpha "be\\"ta"');
-    const word = (lexed.kind === 'tokens' ? lexed.tokens[2] : undefined) as WordToken;
-    expect(compareWord('alpha "be\\"ta"', word)).toMatchObject({ kind: 'word', text: 'be"ta' });
-    expect(compareWord('alpha "be__ta"', word)).toMatchObject({ kind: 'unresolved', reason: 'ambiguous-normalisation' });
   });
 });
