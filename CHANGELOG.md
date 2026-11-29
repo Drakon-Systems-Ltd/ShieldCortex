@@ -7,6 +7,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.23.0] - 2026-11-29
+
+This release adds an internal command model lexer and tree types for future work. The lexer is not imported by the live classifier or exposed as a public package export; no parser uses the tree types yet. It does not change enforcement, defaults, or runtime policy. The other changes since 5.22.2 affect repository pull-request approval CI only, not packaged behavior.
+
+### Added
+- **Internal command model foundation (#1142).** A bounded lexer for a POSIX-shell subset returns tokens or an unresolved result, alongside inert tree types. These files are not wired into the live classifier and make no decisions.
+
+### Repository CI
+- **Pull-request approval policy checks (#1188, #1189, #1191).** Added repository approval-policy workflows, checker, fixtures and tests; subsequent commits pinned workflow step counts and refined the checker and its tests. These changes govern repository pull-request approval CI, not ShieldCortex's packaged approval behavior.
+
 ## [5.22.2] - 2026-11-29
 
 This 5.22.2 patch makes Action Guard, when you have turned it on, ask before an agent stores a standing memory rule through a memory tool or memory markdown (a lexical floor with stated limits, not a complete detector; Action Guard is still off by default). With an on-disk policy lock present, OpenClaw now takes the strict degraded posture when the lock applier returns a missing, non-object, array or unexpectedly empty `actionGuard` result, and still accepts a valid readiness-only partial lock. Host posture judgment keeps rejected reports beside current siblings and treats each of these as a trust rejection: an insecure or unlistable report directory, a config directory or path above it that is not private, an opened report descriptor that fails the type, owner, mode, size or identity checks, and a report whose timestamps change during the read. These checks read ownership, mode bits and file identity; they do not authenticate who wrote a report, and they are not atomic with every read. Capture hooks judge memory fullness against your configured caps. When the database is unavailable, the pre-compact hook reports a diagnostic, exits 0, captures nothing and stays silent on stdout; a successful capture still prints its reminder. `shieldcortex doctor` exits 1 when the optional embeddings package is missing or incomplete, unless `SHIELDCORTEX_SKIP_EMBEDDINGS=1`; a package that is present is reported as installed, not as a working model. Embeddings remain optional.
