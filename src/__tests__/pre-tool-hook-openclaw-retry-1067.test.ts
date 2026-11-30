@@ -78,7 +78,7 @@ it('#1067 retains the exact OpenClaw bridge retry identity in the same and resum
 
     const tool = 'mcp__openclaw__exec';
     const input = { command: 'true', title: 'Local retry fixture' };
-    function runHook(label: string, sessionId: string) {
+    function runHook(label: string, sessionId: string, harnessTool = tool) {
       const evidencePath = join(fixture, `${label}.jsonl`);
       const { error, status, signal, stderr, stdout } = spawnSync(process.execPath, ['--import', preload, HOOK], {
         cwd: fixture,
@@ -90,7 +90,7 @@ it('#1067 retains the exact OpenClaw bridge retry identity in the same and resum
         },
         input: JSON.stringify({
           hook_event_name: 'PreToolUse', permission_mode: 'dontAsk',
-          session_id: sessionId, cwd: fixture, tool_name: tool, tool_input: input,
+          session_id: sessionId, cwd: fixture, tool_name: harnessTool, tool_input: input,
         }),
         encoding: 'utf8',
         timeout: 2_000,
@@ -126,6 +126,9 @@ it('#1067 retains the exact OpenClaw bridge retry identity in the same and resum
       sameSession: same.fingerprint.tool,
       resumed: resumed.fingerprint.tool,
     }).toEqual({ original: tool, sameSession: tool, resumed: tool });
+
+    const unknown = runHook('unknown', 'fixture-session-1', 'LocalFixtureTool');
+    expect(unknown.fingerprint.tool).toBe('tool');
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
