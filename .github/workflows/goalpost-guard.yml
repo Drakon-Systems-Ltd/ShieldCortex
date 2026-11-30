@@ -1,0 +1,40 @@
+name: goalpost-guard
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  goalpost-guard:
+    name: goalpost-guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Inspect PR using the base branch's guard
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_BRANCH: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          path=.github/goalpost-guard/goalpost_guard.py
+          trusted_guard="$RUNNER_TEMP/goalpost_guard.py"
+          entry=$(git ls-tree "$BASE_SHA" -- "$path")
+          if [[ -z "$entry" ]]; then
+            if [[ "$HEAD_BRANCH" != ci/goalpost-guard || "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]]; then
+              echo "::error::The base commit is missing the vendored goalpost guard."
+              exit 1
+            fi
+            echo "::notice::Bootstrap PR. The base has no vendored guard yet. Review the script and historical replay before merging."
+            exit 0
+          fi
+          git show "$BASE_SHA:$path" > "$trusted_guard"
+          python3 -I "$trusted_guard" "$BASE_SHA" "$HEAD_SHA" --report-only
