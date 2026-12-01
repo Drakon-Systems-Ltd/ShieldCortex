@@ -1021,7 +1021,40 @@ class V32Rules(unittest.TestCase):
             self.line(self.T3, "REVIEW head %s | sol: APPROVE reports/x/a.md" % HEAD)]})
         res = run(bad)
         self.assertEqual(res["state"], "failure", res["reasons"])
-        self.assertIn("one report for seats opus, sol", " | ".join(res["reasons"]))
+        # r2 (Sol F5/F6): only the reusing APPROVE is disqualified; opus keeps its own newer report
+        self.assertIn("from seat(s): sol", " | ".join(res["reasons"]))
+        self.assertIn("one report for seats sol", " | ".join(res["reasons"]))
+
+    # panel round 2 -------------------------------------------------------------------------------------
+    def test_r9_a_later_reused_citation_does_not_undo_a_qualifying_approve(self):  # Sol r2 F5/F6
+        base = [self.line(self.T1, "REVIEW head %s | opus: APPROVE reports/x/a.md" % HEAD),
+                self.line(self.T2, "REVIEW head %s | opus: APPROVE reports/x/b.md | sol: APPROVE reports/x/c.md" % HEAD)]
+        reuse = self.line(self.T4, "REVIEW head %s | sol: APPROVE reports/x/a.md" % HEAD)
+        ok = apply_patch(base_case(), {"files": self.SEC, "comments": base + [reuse]})
+        self.assertEqual(run(ok)["state"], "success", run(ok)["reasons"])
+        # but a reused citation never lifts a block posted after the last qualifying APPROVE
+        cr = self.line(self.T3, "REVIEW head %s | sol: CHANGES_REQUESTED | reports: r/sol-cr.md" % HEAD)
+        bad = apply_patch(base_case(), {"files": self.SEC, "comments": base + [cr, reuse]})
+        self.assertIn("seat sol CHANGES_REQUESTED at head", self.reasons(bad))
+
+    def test_r10_inline_citations_are_parsed_whole(self):  # Sol r2 F7 / #287 F2, Opus r2 F5
+        ok = "REVIEW head %s | sol: APPROVE ./reports/p/1-s.md | opus: APPROVE (reports/p/1-o.md)" % HEAD
+        self.assertEqual(run(self.sec(ok))["state"], "success", run(self.sec(ok))["reasons"])
+        bad = "REVIEW head %s | sol: APPROVE reports/p/1-s.md-backup | opus: APPROVE reports/p/1-o.md" % HEAD
+        self.assertIn("seat sol APPROVE at aaaaaaa cites no report of its own", self.reasons(self.sec(bad)))
+        same = "REVIEW head %s | sol: APPROVE ./reports/x/1.md | opus: APPROVE reports/x/1.md" % HEAD
+        self.assertIn("one report for seats opus, sol", self.reasons(self.sec(same)))
+
+    def test_r11_placeholder_words_void_the_field_but_not_a_path(self):  # Sol #287 r2 F6
+        ok = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: reports/pending/1-sol.md, reports/pending/1-opus.md" % HEAD
+        self.assertEqual(run(self.sec(ok))["state"], "success", run(self.sec(ok))["reasons"])
+        bad = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: reports/p/1-sol.md, reports/p/1-opus.md (pending)" % HEAD
+        self.assertIn("from seat(s): opus, sol", self.reasons(self.sec(bad)))
+
+    def test_r12_listed_reports_need_a_directory(self):  # Opus #287 r2 F6
+        for val in ("sol-6.2, opus-5.5", "claude-opus-5.5 gpt-6.2-sol", "sol.md opus.md"):
+            body = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: %s" % (HEAD, val)
+            self.assertIn("from seat(s): opus, sol", self.reasons(self.sec(body)), val)
 
     # (c) ------------------------------------------------------------------------------------------------
     def test_c1_release_title_convention_is_the_full_panel_class(self):
