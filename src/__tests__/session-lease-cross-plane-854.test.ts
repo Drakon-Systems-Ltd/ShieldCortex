@@ -467,9 +467,9 @@ describe('#854 r2 — a failed identity derivation refuses; it never merges sess
     expect(heldRecord()?.holder).toBe(`anon-pid-${process.pid}`);
   });
 
-  it('the refusal is an explicit non-allow decision, not a throw, and names no salt, path or key', () => {
+  it('the refusal is an explicit non-allow decision, not a throw, and names no salt, path or key', async () => {
     corruptPrimary();
-    const gate = pinnedPlane(home).adapters.checkActionLease!('exec', { command: COMMAND }, 'session-a');
+    const gate = await pinnedPlane(home).adapters.checkActionLease!('exec', { command: COMMAND }, 'session-a');
     expect(gate?.scope).toBe('npm-publish');
     expect(gate?.decision.verdict).toBe('unknown');
     expect(gate?.acquired).toBeUndefined();
@@ -522,10 +522,10 @@ describe('#854 r2 — a failed identity derivation refuses; it never merges sess
     expect(heldRecord()).toBeUndefined();
   });
 
-  it('release with the acquiring gate reuses its identity; without it, a failed derivation releases nothing', () => {
+  it('release with the acquiring gate reuses its identity; without it, a failed derivation releases nothing', async () => {
     writeFileSync(join(stateDir, SALT_FILE), `${'ef'.repeat(32)}\n`);
     const { adapters } = pinnedPlane(home);
-    const gate = adapters.checkActionLease!('exec', { command: COMMAND }, 'session-a');
+    const gate = await adapters.checkActionLease!('exec', { command: COMMAND }, 'session-a');
     expect(gate?.acquired).toBe(true);
     corruptPrimary();
 

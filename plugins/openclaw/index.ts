@@ -40,7 +40,7 @@ import type { PluginProvenanceLabel } from './provenance.js';
 import { classifyConversationOrigin } from './conversation-trust.js';
 import type { ConversationTrustDecision } from './conversation-trust.js';
 import { createInterceptor, DEFAULT_CONFIG as DEFAULT_INTERCEPTOR_CONFIG, flattenPromptField } from './interceptor.js';
-import type { ApprovalPromptDetail, ApprovalDecisionAudit, ApprovalDecisionOutcome, InterceptorConfig, BrokerRuntime, ReadinessRuntime, ResolvedReadinessLike } from './interceptor.js';
+import type { ApprovalPromptDetail, ApprovalDecisionAudit, ApprovalDecisionOutcome, InterceptorConfig, BrokerRuntime, ReadinessRuntime, ResolvedReadinessLike, ActionLeaseGateResult } from './interceptor.js';
 import { syncInterceptEvent } from './intercept-ingest.js';
 import { cloudSync } from './cloud-sync.js';
 import { injectionPatternIds } from './audit-entry.js';
@@ -148,6 +148,15 @@ type DefenceModule = {
   /** #854 — the lease identity both planes act as. Optional: an older dist
    *  falls back to sessionKeyFor, which is the same formula. */
   leaseIdentityFor?: (rawSessionId: string | null | undefined, opts?: { home?: string; salt?: string }) => string | null;
+  /** #854 — proves, from host state only, that a hold on the other plane is
+   *  this same session's. Optional: an older dist never re-enters cross-plane. */
+  proveCrossPlaneHolder?: (input: {
+    held: { holder: string; pid?: number | null } | null | undefined;
+    host: { sessionId?: string; sessionKey?: string; agentId?: string };
+    store: unknown;
+    keyFor: (id: string) => string | null | undefined;
+    gatewayPid?: number;
+  }) => Promise<{ verdict: 'same'; holder: string } | { verdict: 'other' } | { verdict: 'unproven'; why: string }>;
   appendSessionGuardIndex?: (opts: { home?: string; entry: Record<string, unknown> }) => boolean;
   recordActionGuardDegraded?: (
     rawSessionId: string | undefined,
@@ -2955,7 +2964,7 @@ export function isInternalContent(text: string, sessionId?: string | null): bool
 }
 
 type InterceptorRuntimeOptions = NonNullable<Parameters<typeof createInterceptor>[2]>;
-type ActionLeaseGate = NonNullable<ReturnType<NonNullable<InterceptorRuntimeOptions['checkActionLease']>>>;
+type ActionLeaseGate = ActionLeaseGateResult;
 
 /**
  * #1025 — the audit-only native-exec provenance adapter, built from the
@@ -3029,14 +3038,35 @@ export function nativeProvenanceAdapter(defenceMod: unknown): InterceptorRuntime
  * lease was taken, so a salt lost or changed in between can never point the
  * release at a different holder. Without a captured identity it re-derives,
  * and does nothing when that fails.
+ *
+ * #854 (bridged ids): a Claude Code CLI this gateway launched leases on the
+ * hook plane as sc-HMAC(Claude's id), which this plane — keyed by OpenClaw's
+ * id — can never equal. When a NAMED session meets a `held` verdict, the hold
+ * is checked against HOST evidence (proveCrossPlaneHolder: the holder pid is
+ * a live process this gateway launched whose command line names the holder's
+ * session, AND the host's session store binds this session alone to it):
+ *   - proven  → re-enter the hold, never take it over;
+ *   - unproven (a CLI child of this gateway that cannot be bound, e.g. the
+ *     first run of a new CLI session) → still refused, but as `unknown`,
+ *     saying so, instead of blaming "another session";
+ *   - otherwise the ordinary "held by another session" refusal stands.
+ * Only a call that is already refused is examined, so this never touches the
+ * unscoped or free-scope hot path.
  */
 export function actionLeaseAdapters(
   defenceMod: DefenceModule | null | undefined,
+  hostRuntime: {
+    /** The host's plugin session runtime (`api.runtime.agent.session`), read lazily. */
+    sessionStore?: () => unknown;
+    gatewayPid?: number;
+  } = {},
 ): Pick<InterceptorRuntimeOptions, 'checkActionLease' | 'releaseActionLease'> {
   const mod = defenceMod as (DefenceModule & Record<string, unknown>) | null | undefined;
   const evaluate = mod?.evaluateToolCallLease as
-    | ((toolName: string, args: Record<string, unknown>, opts: { self: string }) => ActionLeaseGate | null)
+    | ((toolName: string, args: Record<string, unknown>, opts: { self: string; crossPlaneSelf?: string }) => ActionLeaseGate | null)
     | undefined;
+  const prove = mod?.proveCrossPlaneHolder;
+  const keyFor = mod?.sessionKeyFor;
   const release = mod?.releaseToolCallLease as
     | ((toolName: string, args: Record<string, unknown>, opts: { self: string }) => void)
     | undefined;
@@ -3057,7 +3087,7 @@ export function actionLeaseAdapters(
   const acquiredAs = new WeakMap<object, string>();
   return {
     checkActionLease: typeof evaluate === 'function'
-      ? (toolName, args, sessionId) => {
+      ? (toolName, args, sessionId, host) => {
           const self = identity(sessionId);
           if (self === null) {
             // Unscoped calls stay lease-free. Without a scope classifier there
@@ -3076,7 +3106,45 @@ export function actionLeaseAdapters(
           }
           const gate = evaluate(toolName, args, { self });
           if (gate?.acquired) acquiredAs.set(gate, self);
-          return gate;
+          if (
+            !gate || gate.decision.verdict !== 'held' || !gate.held || !self
+            || typeof prove !== 'function' || typeof keyFor !== 'function'
+          ) {
+            return gate;
+          }
+          const held = gate.held;
+          return (async () => {
+            let store: unknown;
+            try { store = hostRuntime.sessionStore?.(); } catch { store = undefined; }
+            const proof = await prove({
+              held,
+              host: { sessionId, sessionKey: host?.sessionKey, agentId: host?.agentId },
+              store,
+              keyFor: (id) => keyFor(id),
+              gatewayPid: hostRuntime.gatewayPid,
+            });
+            if (proof.verdict === 'same') {
+              const again = evaluate(toolName, args, { self, crossPlaneSelf: proof.holder });
+              if (again?.acquired) acquiredAs.set(again, self);
+              return again;
+            }
+            if (proof.verdict === 'unproven') {
+              return {
+                scope: gate.scope,
+                ...(gate.ledgerChanged ? { ledgerChanged: gate.ledgerChanged } : {}),
+                decision: {
+                  verdict: 'unknown',
+                  reason:
+                    `${gate.scope} is held by a Claude CLI session this gateway launched (${held.holder}` +
+                    (held.pid != null ? `, pid ${held.pid}` : '') +
+                    `), and ShieldCortex cannot prove whether that is this session's own CLI child: ${proof.why}. ` +
+                    `Refusing rather than guessing (#854) — it may be this session's own hold. It clears when ` +
+                    `that run ends or the hold expires; do not force it.`,
+                },
+              };
+            }
+            return gate;
+          })();
         }
       : undefined,
     releaseActionLease: typeof release === 'function'
@@ -4621,6 +4689,7 @@ async function handleTypedBeforeToolCall(
       toolName: event.toolName,
       arguments: event.params ?? {},
       sessionId,
+      ...(typeof ctx?.sessionKey === "string" && ctx.sessionKey.trim() ? { sessionKey: ctx.sessionKey.trim() } : {}),
       ...(typeof ctx?.agentId === "string" ? { agentId: ctx.agentId } : {}),
       ...(attended
         ? {
@@ -5080,7 +5149,12 @@ export default {
           // undefined (no lease plane — the capability-honesty surface says so).
           // #854: both adapters act as the SAME identity the Claude Code hook
           // leases as — see actionLeaseAdapters.
-          ...actionLeaseAdapters(defenceMod),
+          // #854: the host's session runtime lets a refused call prove that a
+          // hold on the Claude CLI plane is this same session's (read lazily:
+          // the getter throws in metadata load modes, #602).
+          ...actionLeaseAdapters(defenceMod, {
+            sessionStore: () => (api as { runtime?: { agent?: { session?: unknown } } }).runtime?.agent?.session,
+          }),
           // #1025: audit-only native-exec provenance. Same host-owned keying
           // as the session-guard index and the hook.
           nativeProvenance: nativeProvenanceAdapter(defenceMod),

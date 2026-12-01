@@ -68,7 +68,19 @@ export interface LeaseRecord {
   reason?: string;
   acquiredAtMs?: number;
   expiresAtMs?: number;
+  /**
+   * #854: the pid namespace `pid` belongs to (the writer's
+   * `/proc/self/ns/pid` link, e.g. `pid:[4026531836]`). A pid means nothing
+   * outside its own namespace, and a fresh container numbers from 1, so a
+   * reader in another namespace must not judge the holder's liveness by it.
+   */
+  pidNs?: string;
+  /** #854: the holder's start time (`/proc/<pid>/stat` field 22), so a REUSED pid reads as dead. */
+  pidStart?: number;
 }
+
+/** The salted session-key shape both planes lease as. */
+export const SESSION_KEY_RE = /^sc-[0-9a-f]{16}$/;
 
 export interface LeaseCheckInput {
   scope: LeaseScope;
@@ -89,6 +101,14 @@ export interface LeaseCheckInput {
    * A blank/missing PID is never a skeleton key even when this is false.
    */
   holderAlive?: boolean;
+  /**
+   * #854: this session's identity on the OTHER enforcement plane, PROVEN by
+   * the caller from host state (proveCrossPlaneHolder). A held record whose
+   * holder is exactly this key is this session's own hold: re-enter it, never
+   * take it over. Only an `sc-` session key is ever honoured here, so a blank,
+   * raw or per-process holder can never be named as an alias.
+   */
+  crossPlaneSelf?: string;
 }
 
 export type LeaseVerdict = 'allow' | 'frozen' | 'held' | 'unknown';
@@ -215,6 +235,13 @@ export function checkSessionLease(input: LeaseCheckInput): LeaseDecision {
       // same session, and emptiness must not become a skeleton key.
       if (held.holder === self && self.trim() !== '') {
         return { verdict: 'allow', reason: `${scope} lease already held by this session` };
+      }
+      const alias = input.crossPlaneSelf;
+      if (typeof alias === 'string' && SESSION_KEY_RE.test(alias) && held.holder === alias) {
+        return {
+          verdict: 'allow',
+          reason: `${scope} lease already held by this session's other enforcement plane (host-proven)`,
+        };
       }
       // #438: a crashed hook still wedges the scope for the full TTL unless
       // we reap a holder whose PID is present and confirmed dead. Missing /

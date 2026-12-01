@@ -48,6 +48,7 @@ import path from 'path';
 import {
   checkSessionLease,
   scopeForToolCall,
+  SESSION_KEY_RE,
   DEFAULT_LEASE_TTL_MS,
   type LeaseDecision,
   type LeaseRecord,
@@ -136,7 +137,9 @@ function liveRecord(rec: StoredLease | undefined, nowMs: number): StoredLease | 
   // #438: a crashed holder must not wedge the scope for the rest of the TTL.
   // Only reap when the recorded PID is present and confirmed dead. Blank /
   // non-positive / unconfirmed PIDs stay live — fail closed.
-  if (isHolderPidAlive(rec.pid) === false) return null;
+  // #854: and a pid from another namespace, or one since reused, is judged
+  // by holderLiveness rather than by whatever process now has that number.
+  if (holderLiveness(rec).alive === false) return null;
   return rec;
 }
 
@@ -182,6 +185,73 @@ export function isHolderPidAlive(
   return true;
 }
 
+/**
+ * #854: this process's pid namespace (`/proc/self/ns/pid`, e.g.
+ * `pid:[4026531836]`), or null where there is none to read (non-Linux).
+ */
+export function ownPidNamespace(): string | null {
+  try {
+    const ns = fs.readlinkSync('/proc/self/ns/pid');
+    return typeof ns === 'string' && ns ? ns : null;
+  } catch {
+    return null;
+  }
+}
+
+/** #854: start time of `pid` in clock ticks since boot (`/proc/<pid>/stat` field 22), or null. */
+export function pidStartTime(pid: number, readProcStat: ProcStatRead = defaultProcStat): number | null {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  const stat = readProcStat(pid);
+  if (stat == null) return null;
+  const rparen = stat.lastIndexOf(')');
+  if (rparen < 0) return null;
+  const start = Number(stat.slice(rparen + 2).split(' ')[19]);
+  return Number.isSafeInteger(start) && start >= 0 ? start : null;
+}
+
+export interface HolderLiveness {
+  /** As isHolderPidAlive: false = confirmed dead; true / undefined = binds. */
+  alive: boolean | undefined;
+  /** The record's pid belongs to a pid namespace this process cannot see into. */
+  foreignNs?: true;
+}
+
+/**
+ * #854: liveness of a recorded holder, judged in the holder's OWN terms.
+ *
+ * A pid is only meaningful inside the pid namespace that issued it, and a
+ * fresh container numbers its processes from 1 — so in a sandbox the pid of
+ * a dead holder routinely names a live process (often the very worker being
+ * refused), and a live holder in another namespace routinely reads as "no
+ * such pid" here. Both were wrong: the first wedged a scope behind a dead
+ * session for the whole TTL ("held by another session (sc-…, pid <my own
+ * pid>)"), the second freed a live holder.
+ *
+ *   - record names another namespace (or ours cannot be read): undefined —
+ *     liveness cannot be observed from here, so the hold binds (fail closed)
+ *     and the caller says why;
+ *   - same namespace, pid alive but its start time differs from the recorded
+ *     one: the pid was reused, the holder is dead → false;
+ *   - otherwise exactly isHolderPidAlive (records written before #854 carry
+ *     neither field and behave as before).
+ */
+export function holderLiveness(
+  rec: { pid?: number | null; pidNs?: unknown; pidStart?: unknown },
+  readProcStat: ProcStatRead = defaultProcStat,
+  ownNs: () => string | null = ownPidNamespace,
+): HolderLiveness {
+  if (typeof rec.pidNs === 'string' && rec.pidNs) {
+    const mine = ownNs();
+    if (mine === null || mine !== rec.pidNs) return { alive: undefined, foreignNs: true };
+  }
+  const alive = isHolderPidAlive(rec.pid, readProcStat);
+  if (alive === true && typeof rec.pidStart === 'number' && Number.isSafeInteger(rec.pidStart)) {
+    const now = pidStartTime(rec.pid as number, readProcStat);
+    if (now !== null && now !== rec.pidStart) return { alive: false };
+  }
+  return { alive };
+}
+
 /** Use an explicit session PID only when it can identify a reapable process. */
 export function resolveHolderPid(holderPid?: number): number {
   return typeof holderPid === 'number' && Number.isInteger(holderPid) && holderPid > 1
@@ -223,9 +293,16 @@ export function acquireOrRefreshLease(input: AcquireInput): AcquireResult {
     }
 
     const token = `${nowMs.toString(36)}-${randomBytes(6).toString('hex')}`;
+    const pid = resolveHolderPid(input.holderPid);
+    // #854: pin the pid to its namespace and start time, so a reader in
+    // another namespace, or after the pid is reused, does not misjudge it.
+    const pidNs = ownPidNamespace();
+    const pidStart = pidStartTime(pid);
     const record: StoredLease = {
       holder: input.self,
-      pid: resolveHolderPid(input.holderPid),
+      pid,
+      ...(pidNs ? { pidNs } : {}),
+      ...(pidStart !== null ? { pidStart } : {}),
       reason: input.reason,
       acquiredAtMs: current?.holder === input.self ? (current.acquiredAtMs ?? nowMs) : nowMs,
       expiresAtMs: nowMs + ttlMs,
@@ -289,6 +366,12 @@ export interface LeaseGateResult {
   /** Set when the ledger's content hash changed since the last evaluation —
    *  tamper EVIDENCE for the audit trail, not tamper proof. */
   ledgerChanged?: { fromHash: string; toHash: string };
+  /**
+   * #854: on a `held` verdict, the hold that refused this call — the salted
+   * holder key and its pid, nothing else — so a caller holding HOST evidence
+   * can try to prove the holder is this same session on the other plane.
+   */
+  held?: { holder: string; pid: number | null };
 }
 
 export interface LeaseGateOptions {
@@ -297,6 +380,14 @@ export interface LeaseGateOptions {
   nowMs?: number;
   ttlMs?: number;
   holderPid?: number;
+  /**
+   * #854: this session's identity on the OTHER enforcement plane, proven by
+   * the caller from host state (proveCrossPlaneHolder). A hold by exactly
+   * this key is re-entered as this session's own and NEVER taken over: the
+   * record is not rewritten and nothing is acquired. Only an `sc-` key is
+   * honoured.
+   */
+  crossPlaneSelf?: string;
 }
 
 function sha256(text: string): string {
@@ -350,25 +441,55 @@ export function evaluateToolCallLease(
       // Evidence recording must never affect the decision.
     }
 
+    const crossPlaneSelf =
+      typeof opts.crossPlaneSelf === 'string' && SESSION_KEY_RE.test(opts.crossPlaneSelf) ? opts.crossPlaneSelf : undefined;
     const held = liveRecord(readLeaseFile(dir).leases[scope] as StoredLease | undefined, nowMs);
-    const holderAlive = held ? isHolderPidAlive(held.pid) : undefined;
-    const decision = checkSessionLease({ scope, ledger, held, self, nowMs, holderAlive });
+    const liveness = held ? holderLiveness(held) : undefined;
+    const decision = checkSessionLease({ scope, ledger, held, self, nowMs, holderAlive: liveness?.alive, crossPlaneSelf });
 
     if (decision.verdict === 'allow') {
+      if (held && crossPlaneSelf && held.holder === crossPlaneSelf && held.holder !== self) {
+        // #854: this session's own hold on the other plane. Re-enter; the
+        // record stays exactly as that plane wrote it.
+        return { scope, decision, acquired: false, ledgerChanged };
+      }
       const acquired = acquireOrRefreshLease({ dir, scope, self, nowMs, ttlMs: opts.ttlMs, holderPid: opts.holderPid });
       if (!acquired.acquired && acquired.record && acquired.record.holder !== self) {
         // Lost a race between check and acquire — re-decide with the winner.
-        const winnerAlive = isHolderPidAlive(acquired.record.pid);
-        const raced = checkSessionLease({ scope, ledger, held: acquired.record, self, nowMs, holderAlive: winnerAlive });
-        return { scope, decision: raced, acquired: false, ledgerChanged };
+        const winner = holderLiveness(acquired.record);
+        const raced = checkSessionLease({
+          scope, ledger, held: acquired.record, self, nowMs, holderAlive: winner.alive, crossPlaneSelf,
+        });
+        return { scope, ...heldOutcome(raced, acquired.record, winner), acquired: false, ledgerChanged };
       }
       return { scope, decision, acquired: acquired.acquired, ledgerChanged };
     }
 
-    return { scope, decision, ledgerChanged };
+    return { scope, ...heldOutcome(decision, held, liveness), ledgerChanged };
   } catch {
     return null;
   }
+}
+
+/**
+ * #854: a `held` decision names the hold it refused on (so a caller with host
+ * evidence can try to prove it is its own), and says honestly when the
+ * holder's pid lives in a namespace whose liveness cannot be seen from here.
+ */
+function heldOutcome(
+  decision: LeaseDecision,
+  held: StoredLease | null,
+  liveness: HolderLiveness | undefined,
+): { decision: LeaseDecision; held?: LeaseGateResult['held'] } {
+  if (decision.verdict !== 'held' || !held) return { decision };
+  const reason = liveness?.foreignNs
+    ? `${decision.reason} Its pid belongs to a different pid namespace (another container or sandbox), so ` +
+      `ShieldCortex cannot check from here whether that session is still running; the hold binds until it expires.`
+    : decision.reason;
+  return {
+    decision: { ...decision, reason },
+    held: { holder: held.holder, pid: typeof held.pid === 'number' ? held.pid : null },
+  };
 }
 
 /**

@@ -348,8 +348,23 @@ export interface ToolCallContext {
   /** The gateway session this call belongs to (#233). Used to look up a
    *  conversation-level taint; absent means no escalation, never a default. */
   sessionId?: string;
+  /** #854: the host's session KEY (ctx.sessionKey), distinct from the
+   *  ephemeral sessionId. The lease plane reads the host's own session store
+   *  by it to prove a cross-plane pairing; absent means unproven, never a
+   *  default. */
+  sessionKey?: string;
   /** #648: the OpenClaw agent making the call, for the card's WHO line. */
   agentId?: string;
+}
+
+/** #227: what the session-lease gate returns for a scoped call. */
+export interface ActionLeaseGateResult {
+  scope: string;
+  decision: { verdict: string; reason: string };
+  acquired?: boolean;
+  ledgerChanged?: { fromHash: string; toHash: string };
+  /** #854: on a `held` verdict, the hold that refused the call. */
+  held?: { holder: string; pid: number | null };
 }
 
 /**
@@ -1847,12 +1862,9 @@ interface InterceptorOptions {
     toolName: string,
     args: Record<string, unknown>,
     sessionId: string | undefined,
-  ) => {
-    scope: string;
-    decision: { verdict: string; reason: string };
-    acquired?: boolean;
-    ledgerChanged?: { fromHash: string; toHash: string };
-  } | null;
+    /** #854: the host session the call arrived on (ctx.sessionKey / agentId). */
+    host?: { sessionKey?: string; agentId?: string },
+  ) => ActionLeaseGateResult | null | Promise<ActionLeaseGateResult | null>;
   /** #227: release a lease this call minted early, when the guard then blocks
    *  the action. Best-effort; a hold self-heals at its TTL if this is absent.
    *  #854: `gate` is the object checkActionLease returned for this call, so
@@ -2510,12 +2522,12 @@ export function createInterceptor(
     // calls return null and cost nothing; a THROW is treated as no-lease (a
     // broken lease layer must not deny everything); state unreadability fails
     // closed to 'unknown' inside the store.
-    let leaseGate: {
-      scope: string; decision: { verdict: string; reason: string };
-      acquired?: boolean; ledgerChanged?: { fromHash: string; toHash: string };
-    } | null = null;
+    let leaseGate: ActionLeaseGateResult | null = null;
     try {
-      leaseGate = options?.checkActionLease?.(context.toolName, context.arguments || {}, context.sessionId) ?? null;
+      leaseGate = (await options?.checkActionLease?.(context.toolName, context.arguments || {}, context.sessionId, {
+        ...(context.sessionKey ? { sessionKey: context.sessionKey } : {}),
+        ...(context.agentId ? { agentId: context.agentId } : {}),
+      })) ?? null;
       if (leaseGate?.ledgerChanged) {
         log.warn(
           `[shieldcortex] DECISIONS.md changed since last read (${leaseGate.ledgerChanged.fromHash.slice(0, 12)} → ${leaseGate.ledgerChanged.toHash.slice(0, 12)}) — tamper evidence, review the ledger`,
