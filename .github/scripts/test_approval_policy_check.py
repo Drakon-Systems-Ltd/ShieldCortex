@@ -937,7 +937,7 @@ class V32Rules(unittest.TestCase):
                      "reports/x/sub.md" % HEAD):
             res = run(self.sec(body))
             self.assertEqual(res["state"], "failure", body)
-            self.assertIn("one report for seats opus, sol", " | ".join(res["reasons"]), body)
+            self.assertIn("APPROVE of seat(s) opus, sol", " | ".join(res["reasons"]), body)
         # an inline report whose file name names ANOTHER seat binds nothing (panel r1, Opus F4)
         body = "REVIEW head %s | sol: APPROVE (opus substitute) reports/x/opus.md | opus: APPROVE | " \
                "reports: reports/x/opus.md" % HEAD
@@ -946,7 +946,7 @@ class V32Rules(unittest.TestCase):
         c = apply_patch(base_case(), {"files": self.SEC, "comments": [
             self.line(self.T1, "REVIEW head %s | opus: APPROVE reports/x/a.md" % HEAD),
             self.line(self.T2, "REVIEW head %s | sol: APPROVE reports/x/a.md" % HEAD)]})
-        self.assertIn("one report for seats opus, sol", self.reasons(c))
+        self.assertIn("APPROVE of seat(s) opus, sol", self.reasons(c))
 
     def test_b5_any_seats_counts_only_bound_seats(self):
         docs = [{"filename": "docs/a.md", "patch": "+x"}]
@@ -1023,7 +1023,7 @@ class V32Rules(unittest.TestCase):
         self.assertEqual(res["state"], "failure", res["reasons"])
         # r2 (Sol F5/F6): only the reusing APPROVE is disqualified; opus keeps its own newer report
         self.assertIn("from seat(s): sol", " | ".join(res["reasons"]))
-        self.assertIn("one report for seats sol", " | ".join(res["reasons"]))
+        self.assertIn("APPROVE of seat(s) sol", " | ".join(res["reasons"]))
 
     # panel round 2 -------------------------------------------------------------------------------------
     def test_r9_a_later_reused_citation_does_not_undo_a_qualifying_approve(self):  # Sol r2 F5/F6
@@ -1043,7 +1043,7 @@ class V32Rules(unittest.TestCase):
         bad = "REVIEW head %s | sol: APPROVE reports/p/1-s.md-backup | opus: APPROVE reports/p/1-o.md" % HEAD
         self.assertIn("seat sol APPROVE at aaaaaaa cites no report of its own", self.reasons(self.sec(bad)))
         same = "REVIEW head %s | sol: APPROVE ./reports/x/1.md | opus: APPROVE reports/x/1.md" % HEAD
-        self.assertIn("one report for seats opus, sol", self.reasons(self.sec(same)))
+        self.assertIn("APPROVE of seat(s) opus, sol", self.reasons(self.sec(same)))
 
     def test_r11_placeholder_words_void_the_field_but_not_a_path(self):  # Sol #287 r2 F6
         ok = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: reports/pending/1-sol.md, reports/pending/1-opus.md" % HEAD

@@ -528,10 +528,6 @@ def seat_of(label, seats):
     return None
 
 
-# v3.2 (SCI#277 b): a reports/... file named inside a seat's own field binds that seat ("sol: APPROVE (opus
-# substitute) reports/x/sol-sub.md"). It must name a file (an extension, no trailing slash): a directory binds no seat.
-
-
 def seats_named(path, seats):
     """Seats whose alias appears as a whole token in the file name of `path` ("1193-gpt-6.1-sol.md" -> {sol})."""
     if not path or path.endswith("/"):
@@ -1106,7 +1102,8 @@ def evaluate(policy, pr, files, reviews, comments, checks, statuses, load_conten
         for s in ev["unbound"]:
             fails.append("seat %s APPROVE at %s cites no report of its own" % (s, head[:7]))
         if ev["shared"]:
-            fails.append("one report for seats %s: each seat must cite its own report" % ", ".join(ev["shared"]))
+            fails.append("APPROVE of seat(s) %s cites a report another seat also cited: each seat must cite its own report"
+                         % ", ".join(ev["shared"]))
     if req["fable"] and not ev["fable"]:
         fails.append("needs FABLE GREEN-LIGHT at %s%s" % (
             head[:7], " (latest decision: %s)" % ev["fable_negative"] if ev["fable_negative"] else ""))
