@@ -9,10 +9,11 @@
  * ranges and joined text, so a later change cannot move them unnoticed. The
  * expected values were worked out by hand from the stated quoting rules.
  *
- * Not covered, by design, and still open: the corpus coverage and difference
- * report, and word-level parity with the production tokeniser (it is
- * private). Operators, redirects, assignments and the Unicode classes are
- * pinned by the 1A and 1B suites. Nothing here calls the live classifier.
+ * This is the neutral half of row 1C only. Still open, tracked on #1065: the
+ * corpus coverage and difference report, and word-level parity with the
+ * production tokeniser (it is private). Operators, redirects, assignments and
+ * the Unicode classes are left to the 1A and 1B suites; an operator character
+ * written inside quotes or after a backslash is not pinned here.
  */
 import { describe, expect, it } from '@jest/globals';
 import type { Span } from '../ast.js';
@@ -215,20 +216,18 @@ describe('command-model lexical regression (1C)', () => {
   });
 
   it('gives one text however an ordinary word is quoted', () => {
-    for (const source of ['alpha', "'alpha'", '"alpha"', 'al"ph"a', "'al'pha", "al''pha", 'alph\\a', '\\a\\l\\p\\h\\a']) {
-      expect(texts(source)).toEqual(['alpha']);
-    }
-    expect(texts("'one two'")).toEqual(texts('"one two"'));
-    expect(texts("'one two'")).toEqual(texts('one\\ two'));
+    for (const source of ['alpha', "'alpha'", '"alpha"', 'al"ph"a', "'al'pha", "al''pha", 'alph\\a', '\\a\\l\\p\\h\\a']) expect(texts(source)).toEqual(['alpha']);
+    for (const source of ["'one two'", '"one two"', 'one\\ two']) expect(texts(source)).toEqual(['one two']);
   });
 
   it('changes ranges only, never texts or roles, when a blank run changes width', () => {
-    const narrow = viewOf('alpha beta "one two"');
-    for (const source of ['alpha  beta   "one two"', '\talpha\tbeta\t"one two"\t', '  alpha \t beta \t "one two"  ']) {
-      const wide = viewOf(source);
-      expect(wide.words.map((w) => [w.role, w.text])).toEqual(narrow.words.map((w) => [w.role, w.text]));
+    const words = [['command', 'alpha'], ['argument', 'beta'], ['argument', 'one two']];
+    for (const source of ['alpha beta "one two"', 'alpha  beta   "one two"', '\talpha\tbeta\t"one two"\t', '  alpha \t beta \t "one two"  ']) {
+      expect(viewOf(source).words.map((w) => [w.role, w.text])).toEqual(words);
     }
-    expect(texts('alpha "one  two"')).not.toEqual(texts('alpha "one two"'));
+    expect(viewOf('alpha beta "one two"').words.map((w) => range(w.span))).toEqual(['0-5', '6-10', '11-20']);
+    expect(viewOf('alpha  beta   "one two"').words.map((w) => range(w.span))).toEqual(['0-5', '7-11', '14-23']);
+    expect(texts('alpha "one  two"')).toEqual(['alpha', 'one  two']);
   });
 
   it.each(OPEN_ENDED)('returns unresolved, with no tokens and no words, for %s', (_name, source, start, end) => {
