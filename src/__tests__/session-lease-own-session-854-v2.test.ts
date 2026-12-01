@@ -22,9 +22,11 @@ import { evaluateToolCallLease } from '../defence/iron-dome/session-lease-store.
  * of the SAME OpenClaw session then sees "held by another session (sc-…, pid
  * <its own claude child>)". The fix proves the holder is this session's own
  * CLI child from HOST state only: the gateway's session store binds this
- * OpenClaw session to the Claude id, AND the holder pid is a live process this
- * gateway launched whose command line names that Claude id. Ancestry alone is
- * never identity.
+ * OpenClaw session to the Claude id, AND the holder pid was launched by this
+ * gateway as that Claude session — directly, or through ONE shim — with every
+ * process on the launch path naming that id and no other. Ancestry alone is
+ * never identity: an agent-spawned process nested under some CLI child, or a
+ * shell the gateway runs, also descends from the gateway.
  *
  * Shape (b), sandbox: (1) in a sandbox whose salt cannot be persisted, the
  * in-process plane minted a NEW salt on every call, so one session got a new
@@ -101,7 +103,7 @@ const child = spawn(process.execPath, [process.env.FAKE_HOOK_PATH], { stdio: ['p
 let out = '', err = '';
 child.stdout.on('data', (c) => { out += c; });
 child.stderr.on('data', (c) => { err += c; });
-child.on('close', (code) => { process.stdout.write(JSON.stringify({ out, err, code }) + '\\n'); });
+child.on('close', (code) => { process.stdout.write(JSON.stringify({ out, err, code, chain: [process.pid] }) + '\\n'); });
 child.stdin.end(process.env.FAKE_HOOK_INPUT);
 setInterval(() => {}, 1 << 30);
 `;
@@ -122,7 +124,78 @@ function hookEnv(claudeId: string): NodeJS.ProcessEnv {
   };
 }
 
-type HookResult = { out: string; err: string; code: number };
+type HookResult = { out: string; err: string; code: number; chain?: number[] };
+
+/**
+ * A launcher hop: a real long-lived process with its OWN command line (the
+ * flags the test gives it), which starts the next hop of RELAY_CHAIN and
+ * relays the leaf's result line, prefixing its own pid to `chain`.
+ */
+const RELAY = `
+import { spawn } from 'node:child_process';
+const [next, ...rest] = JSON.parse(process.env.RELAY_CHAIN);
+const child = spawn(next[0], next.slice(1), {
+  stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, RELAY_CHAIN: JSON.stringify(rest) },
+});
+let buf = '', done = false;
+child.stdout.on('data', (c) => {
+  buf += c;
+  const nl = buf.indexOf('\\n');
+  if (nl < 0 || done) return;
+  done = true;
+  const r = JSON.parse(buf.slice(0, nl));
+  r.chain = [process.pid, ...(r.chain ?? [])];
+  process.stdout.write(JSON.stringify(r) + '\\n');
+});
+setInterval(() => {}, 1 << 30);
+`;
+
+function scripts(): { fake: string; relay: string } {
+  const fake = join(scratch, 'fake-claude.mjs');
+  const relay = join(scratch, 'relay.mjs');
+  writeFileSync(fake, FAKE_CLAUDE);
+  writeFileSync(relay, RELAY);
+  return { fake, relay };
+}
+
+/** argv of a fake claude hop (runs the real hook) / a launcher hop. */
+const claudeHop = (...flags: string[]) => [process.execPath, scripts().fake, '-p', '--output-format', 'stream-json', ...flags];
+const relayHop = (...flags: string[]) => [process.execPath, scripts().relay, ...flags];
+
+function ppidOf(pid: number): number {
+  const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+  return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+}
+
+/**
+ * The gateway (this process) starts layers[0]; each layer starts the next;
+ * the last runs the real hook for `claudeId`. Returns the hook's holder pid
+ * (the leaf) and the leaf's real ancestry up to this process.
+ */
+function launchVia(claudeId: string, layers: string[][]): Promise<{ pid: number; path: number[]; hook: HookResult }> {
+  const [top, ...rest] = layers;
+  const child = spawn(top[0], top.slice(1), {
+    stdio: ['ignore', 'pipe', 'pipe'], env: { ...hookEnv(claudeId), RELAY_CHAIN: JSON.stringify(rest) },
+  });
+  children.push(child);
+  return new Promise((res, reject) => {
+    let buf = '';
+    child.stdout!.on('data', (c) => {
+      buf += c.toString();
+      const nl = buf.indexOf('\n');
+      if (nl < 0) return;
+      const hook = JSON.parse(buf.slice(0, nl)) as HookResult;
+      const pid = hook.chain![hook.chain!.length - 1];
+      // The leaf's real launch path, holder first, up to (not including) us.
+      const path: number[] = [];
+      for (let p = pid; p !== process.pid && p > 1 && path.length < 8; p = ppidOf(p)) path.push(p);
+      detachedPids.push(...path);
+      res({ pid, path, hook });
+    });
+    child.on('error', reject);
+    child.on('exit', (code) => reject(new Error(`launcher exited early (${code})`)));
+  });
+}
 
 /** The gateway launches a claude child (a direct descendant of this process). */
 function launchClaudeChild(claudeId: string, sessionArgs: string[] = ['--session-id', claudeId]): Promise<{ pid: number; hook: HookResult }> {
@@ -253,9 +326,13 @@ describe('#854 v2 (a) — a genuinely different session is still refused', () =>
   });
 
   itLinux('a session with no CLI binding cannot ride a bound session\'s hold', async () => {
+    // The caller's own entry binds nothing, so the store is not listed (F5):
+    // the refusal cannot see that the hold is another session's and says
+    // "cannot prove" — still a refusal, and the hold is untouched.
     await launchClaudeChild(OTHER_CLAUDE_ID);
     const call = gatewayPlane([boundRow(OC_KEY, OC_SESSION), boundRow(OTHER_OC_KEY, OTHER_OC_SESSION, OTHER_CLAUDE_ID)]);
-    await expect(call(OC_SESSION, OC_KEY)).rejects.toThrow(/held by another session/);
+    await expect(call(OC_SESSION, OC_KEY)).rejects.toThrow(/cannot prove/);
+    expect(record()?.holder).toBe(keyFor(OTHER_CLAUDE_ID));
   });
 });
 
@@ -276,6 +353,15 @@ describe('#854 v2 (a) — identity that cannot be established fails closed, and 
     await launchClaudeChild(CLAUDE_ID);
     const call = gatewayPlane([boundRow(OC_KEY, OC_SESSION, CLAUDE_ID), boundRow(OTHER_OC_KEY, OTHER_OC_SESSION, CLAUDE_ID)]);
     await expect(call(OC_SESSION, OC_KEY)).rejects.toThrow(/cannot prove/);
+  });
+
+  itLinux('the store binding is mid-fork (forkNextResume): not proof, even though every other part proves', async () => {
+    const claude = await launchClaudeChild(CLAUDE_ID);
+    expect(record()?.pid).toBe(claude.pid);
+    const call = gatewayPlane([boundRow(OC_KEY, OC_SESSION, CLAUDE_ID, { forkNextResume: true })]);
+    await expect(call(OC_SESSION, OC_KEY)).rejects.toThrow(/cannot prove[^]*stale or pending/);
+    // Control: the same binding without the fork flag proves.
+    await expect(gatewayPlane([boundRow(OC_KEY, OC_SESSION, CLAUDE_ID)])(OC_SESSION, OC_KEY)).resolves.toBeUndefined();
   });
 
   itLinux('a --fork-session child is not proof even when the parent id is bound', async () => {
@@ -300,9 +386,18 @@ describe('#854 v2 (a) — forged or claimed identity without host proof is refus
 
   itLinux('a forged lease record names the bound id but points at a gateway child running a DIFFERENT session', async () => {
     const other = await launchClaudeChild(OTHER_CLAUDE_ID);
-    writeLease({ holder: keyFor(CLAUDE_ID), pid: other.pid });
-    await expect(gatewayPlane([boundRow(OC_KEY, OC_SESSION, CLAUDE_ID)])(OC_SESSION, OC_KEY)).rejects.toThrow(/ShieldCortex: tool call blocked/);
+    // Same namespace and start time as a real write, so ONLY the launch chain can refuse it.
+    writeLease({ holder: keyFor(CLAUDE_ID), pid: other.pid, pidNs: ownPidNs(), pidStart: startTimeOf(other.pid) });
+    await expect(gatewayPlane([boundRow(OC_KEY, OC_SESSION, CLAUDE_ID)])(OC_SESSION, OC_KEY)).rejects.toThrow(/held by another session/);
     expect(record()?.holder).toBe(keyFor(CLAUDE_ID));
+  });
+
+  itLinux('a forged lease record names the bound id but points at a gateway child with no session flag at all', async () => {
+    const plain = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30)'], { stdio: 'ignore' });
+    children.push(plain);
+    await new Promise((r) => setTimeout(r, 100));
+    writeLease({ holder: keyFor(CLAUDE_ID), pid: plain.pid, pidNs: ownPidNs(), pidStart: startTimeOf(plain.pid!) });
+    await expect(gatewayPlane([boundRow(OC_KEY, OC_SESSION, CLAUDE_ID)])(OC_SESSION, OC_KEY)).rejects.toThrow(/held by another session/);
   });
 
   itLinux('the Claude id claimed in the tool call\'s own arguments is ignored', async () => {
@@ -315,6 +410,87 @@ describe('#854 v2 (a) — forged or claimed identity without host proof is refus
   itLinux('a row whose sessionId is not the calling session (reset since binding) is not proof', async () => {
     await launchClaudeChild(CLAUDE_ID);
     await expect(gatewayPlane([boundRow(OC_KEY, 'an-older-session-id', CLAUDE_ID)])(OC_SESSION, OC_KEY)).rejects.toThrow(/ShieldCortex: tool call blocked/);
+  });
+});
+
+describe('#854 v2 (a) — the launch-chain rule: lineage is not identity', () => {
+  const store = () => [boundRow(OC_KEY, OC_SESSION, CLAUDE_ID), boundRow(OTHER_OC_KEY, OTHER_OC_SESSION, OTHER_CLAUDE_ID)];
+
+  itLinux('nested holder: a process naming CLAUDE_ID under ANOTHER session\'s claude child is refused', async () => {
+    // The middle hop stands in for session B's claude: its own argv names B.
+    const nested = await launchVia(CLAUDE_ID, [
+      relayHop('-p', '--output-format', 'stream-json', '--session-id', OTHER_CLAUDE_ID), claudeHop('--session-id', CLAUDE_ID),
+    ]);
+    expect(nested.hook.err).not.toContain('SESSION-LEASE refused');
+    expect(nested.path).toHaveLength(2); // gateway -> claude(OTHER) -> nested(CLAUDE_ID)
+    expect(record()?.holder).toBe(keyFor(CLAUDE_ID));
+    expect(record()?.pid).toBe(nested.pid);
+    await expect(gatewayPlane(store())(OC_SESSION, OC_KEY)).rejects.toThrow(/held by another session/);
+    expect(record()?.pid).toBe(nested.pid);
+  });
+
+  itLinux('exec-style chain: gateway -> /bin/sh -c "<claude --session-id CLAUDE_ID>" -> holder is refused', async () => {
+    const [node, fake, ...flags] = claudeHop('--session-id', CLAUDE_ID);
+    const line = `"${node}" "${fake}" ${flags.join(' ')} & wait`; // background + wait: the shell stays a hop
+    const viaShell = await launchVia(CLAUDE_ID, [['/bin/sh', '-c', line]]);
+    expect(viaShell.path).toHaveLength(2);
+    expect(readFileSync(`/proc/${viaShell.path[1]}/cmdline`, 'utf8').split('\0')[0]).toBe('/bin/sh');
+    expect(record()?.pid).toBe(viaShell.pid);
+    await expect(gatewayPlane(store())(OC_SESSION, OC_KEY)).rejects.toThrow(/held by another session/);
+  });
+
+  itLinux('shim layout: gateway -> shim naming CLAUDE_ID -> claude naming CLAUDE_ID is ALLOWED', async () => {
+    const shimmed = await launchVia(CLAUDE_ID, [relayHop('-p', '--session-id', CLAUDE_ID), claudeHop('--session-id', CLAUDE_ID)]);
+    expect(shimmed.path).toHaveLength(2);
+    expect(record()?.pid).toBe(shimmed.pid);
+    await expect(gatewayPlane(store())(OC_SESSION, OC_KEY)).resolves.toBeUndefined();
+    expect(record()?.holder).toBe(keyFor(CLAUDE_ID));
+    expect(record()?.pid).toBe(shimmed.pid);
+  });
+
+  itLinux('a shim naming a second id alongside CLAUDE_ID is refused', async () => {
+    await launchVia(CLAUDE_ID, [
+      relayHop('--session-id', CLAUDE_ID, '--resume', OTHER_CLAUDE_ID), claudeHop('--session-id', CLAUDE_ID),
+    ]);
+    await expect(gatewayPlane(store())(OC_SESSION, OC_KEY)).rejects.toThrow(/held by another session/);
+  });
+
+  itLinux('too deep: three hops, ALL naming CLAUDE_ID, are refused', async () => {
+    const deep = await launchVia(CLAUDE_ID, [
+      relayHop('--session-id', CLAUDE_ID), relayHop('--session-id', CLAUDE_ID), claudeHop('--session-id', CLAUDE_ID),
+    ]);
+    expect(deep.path).toHaveLength(3);
+    expect(record()?.pid).toBe(deep.pid);
+    await expect(gatewayPlane(store())(OC_SESSION, OC_KEY)).rejects.toThrow(/held by another session/);
+  });
+});
+
+describe('#854 v2 (a) — the hold\'s pid must be in this gateway\'s pid namespace', () => {
+  function patchRecord(patch: (rec: Record<string, unknown>) => void): void {
+    const file = leaseFile();
+    patch(file.leases['npm-publish']);
+    writeFileSync(join(stateDir, 'leases', 'leases.json'), JSON.stringify(file));
+  }
+
+  itLinux('the real hook records this namespace, and the pairing proves (control)', async () => {
+    await launchClaudeChild(CLAUDE_ID);
+    expect(record()?.pidNs).toBe(ownPidNs());
+    await expect(gatewayPlane([boundRow(OC_KEY, OC_SESSION, CLAUDE_ID)])(OC_SESSION, OC_KEY)).resolves.toBeUndefined();
+  });
+
+  itLinux('a hold from a DIFFERENT pid namespace is refused, even though its pid names our own CLI child', async () => {
+    await launchClaudeChild(CLAUDE_ID);
+    patchRecord((r) => { r.pidNs = 'pid:[1]'; });
+    const err = await gatewayPlane([boundRow(OC_KEY, OC_SESSION, CLAUDE_ID)])(OC_SESSION, OC_KEY).then(() => null, (e: Error) => e);
+    expect(err?.message).toMatch(/cannot prove[^]*different pid namespace/);
+    expect(err?.message).not.toContain('pid:[1]');
+  });
+
+  itLinux('a hold that records no pid namespace is refused on Linux (writer and reader ship together)', async () => {
+    await launchClaudeChild(CLAUDE_ID);
+    patchRecord((r) => { delete r.pidNs; });
+    await expect(gatewayPlane([boundRow(OC_KEY, OC_SESSION, CLAUDE_ID)])(OC_SESSION, OC_KEY))
+      .rejects.toThrow(/cannot prove[^]*does not record which pid namespace/);
   });
 });
 

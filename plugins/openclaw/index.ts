@@ -151,7 +151,7 @@ type DefenceModule = {
   /** #854 — proves, from host state only, that a hold on the other plane is
    *  this same session's. Optional: an older dist never re-enters cross-plane. */
   proveCrossPlaneHolder?: (input: {
-    held: { holder: string; pid?: number | null } | null | undefined;
+    held: { holder: string; pid?: number | null; pidNs?: string | null } | null | undefined;
     host: { sessionId?: string; sessionKey?: string; agentId?: string };
     store: unknown;
     keyFor: (id: string) => string | null | undefined;
@@ -3042,11 +3042,13 @@ export function nativeProvenanceAdapter(defenceMod: unknown): InterceptorRuntime
  * #854 (bridged ids): a Claude Code CLI this gateway launched leases on the
  * hook plane as sc-HMAC(Claude's id), which this plane — keyed by OpenClaw's
  * id — can never equal. When a NAMED session meets a `held` verdict, the hold
- * is checked against HOST evidence (proveCrossPlaneHolder: the holder pid is
- * a live process this gateway launched whose command line names the holder's
- * session, AND the host's session store binds this session alone to it):
+ * is checked against HOST evidence (proveCrossPlaneHolder: the hold's pid is
+ * in this gateway's pid namespace; the holder was launched by this gateway —
+ * directly or through one shim — with every process on that launch path
+ * naming the holder's Claude session and no other; AND the host's session
+ * store binds this session alone to it):
  *   - proven  → re-enter the hold, never take it over;
- *   - unproven (a CLI child of this gateway that cannot be bound, e.g. the
+ *   - unproven (the evidence cannot be read or does not settle it, e.g. the
  *     first run of a new CLI session) → still refused, but as `unknown`,
  *     saying so, instead of blaming "another session";
  *   - otherwise the ordinary "held by another session" refusal stands.
@@ -3135,9 +3137,9 @@ export function actionLeaseAdapters(
                 decision: {
                   verdict: 'unknown',
                   reason:
-                    `${gate.scope} is held by a Claude CLI session this gateway launched (${held.holder}` +
+                    `${gate.scope} is held (${held.holder}` +
                     (held.pid != null ? `, pid ${held.pid}` : '') +
-                    `), and ShieldCortex cannot prove whether that is this session's own CLI child: ${proof.why}. ` +
+                    `), and ShieldCortex cannot prove whether that hold is this session's own Claude CLI child: ${proof.why}. ` +
                     `Refusing rather than guessing (#854) — it may be this session's own hold. It clears when ` +
                     `that run ends or the hold expires; do not force it.`,
                 },

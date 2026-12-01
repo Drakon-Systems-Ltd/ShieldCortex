@@ -14,6 +14,7 @@ import { actionLeaseAdapters } from '../../plugins/openclaw/index.js';
 import * as defence from '../defence/index.js';
 import { leaseIdentityFor } from '../defence/iron-dome/session-lease-identity.js';
 import { releaseToolCallLease } from '../defence/iron-dome/session-lease-store.js';
+import { proveCrossPlaneHolder, type ProcessInfo } from '../defence/iron-dome/session-lease-cross-plane.js';
 
 /**
  * #854 — one session, two enforcement planes, ONE lease identity.
@@ -535,5 +536,208 @@ describe('#854 r2 — a failed identity derivation refuses; it never merges sess
     adapters.releaseActionLease!('exec', { command: COMMAND }, 'session-b', gate!);
     // The gate, not the passed id, decides who releases: the hold acquire took.
     expect(heldRecord()).toBeUndefined();
+  });
+});
+
+/**
+ * #854 r2 — proveCrossPlaneHolder against an INJECTED process table and host
+ * store: the launch-chain rule (F1), the pid-namespace gate (F2), the
+ * mid-fork binding (F3) and the staged, budgeted store reads (F5). The real
+ * processes behind these shapes are in session-lease-own-session-854-v2.
+ */
+describe('#854 r2 — proveCrossPlaneHolder: launch chain, namespace, store reads', () => {
+  const itLinux = process.platform === 'linux' ? it : it.skip;
+  const GATEWAY = 1000;
+  const NS = 'pid:[4026531836]';
+  const A = '197aad1c-fc24-4a75-90dc-2c57712a7090';
+  const B = '7a7a7a7a-1111-4111-8111-111111111111';
+  const SK = 'agent:main:cron:a:run:1';
+  const SID = '52bc8d3b-2aa5-42ff-a47b-83a5ee4e528c';
+  const keyFor = (id: string) => expectedKey(SALT, id);
+  const claude = (...flags: string[]) => ['node', '/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js', '-p', ...flags];
+
+  type Table = Record<number, ProcessInfo | null>;
+  const bound = (id: string | undefined, extra: Record<string, unknown> = {}) => ({
+    sessionId: SID,
+    ...(id ? { cliSessionBindings: { 'claude-cli': { sessionId: id, ...extra } } } : {}),
+  });
+
+  function storeOf(entry: unknown, rows: unknown[] = [{ sessionKey: SK, entry }]) {
+    const list = jest.fn(async (_p: { agentId: string }) => rows);
+    return { list, store: { getSessionEntryAsync: async () => entry, listSessionEntriesAsync: list } };
+  }
+
+  function prove(table: Table, opts: {
+    holder?: string; pid?: number; pidNs?: string | null; store?: unknown; ns?: () => string | null; ms?: number;
+  } = {}) {
+    const read = jest.fn((pid: number) => table[pid] ?? null);
+    const result = proveCrossPlaneHolder({
+      held: { holder: opts.holder ?? keyFor(A), pid: opts.pid ?? 1002, ...(opts.pidNs === null ? {} : { pidNs: opts.pidNs ?? NS }) },
+      host: { sessionId: SID, sessionKey: SK, agentId: 'main' },
+      store: (opts.store ?? storeOf(bound(A)).store) as never,
+      keyFor,
+      gatewayPid: GATEWAY,
+      readProcess: read,
+      pidNamespace: opts.ns ?? (() => NS),
+      storeTimeoutMs: opts.ms,
+    });
+    return { read, result };
+  }
+
+  const direct: Table = { 1002: { ppid: GATEWAY, argv: claude('--session-id', A) } };
+  const shim = (argv: string[]): Table => ({
+    1002: { ppid: 1001, argv: claude('--session-id', A) },
+    1001: { ppid: GATEWAY, argv },
+  });
+
+  describe('launch chain (F1)', () => {
+    it('direct CLI child of the gateway, bound in the store: same', async () => {
+      await expect(prove(direct).result).resolves.toEqual({ verdict: 'same', holder: keyFor(A) });
+    });
+
+    it('--resume and duplicated flags naming the one id are still one session', async () => {
+      const t: Table = { 1002: { ppid: GATEWAY, argv: claude('--resume', A, `--session-id=${A}`) } };
+      await expect(prove(t).result).resolves.toMatchObject({ verdict: 'same' });
+    });
+
+    it('shim (gateway -> shim -> claude), both naming the id: same', async () => {
+      await expect(prove(shim(['node', '/usr/bin/claude', '-p', '--session-id', A])).result).resolves.toMatchObject({ verdict: 'same' });
+    });
+
+    it('nested under ANOTHER session\'s claude (middle hop names B): other', async () => {
+      await expect(prove(shim(claude('--session-id', B))).result).resolves.toEqual({ verdict: 'other' });
+    });
+
+    it('middle hop with no flag of its own (sh -c "... --session-id A"): other', async () => {
+      const sh = ['/bin/sh', '-c', `node cli.js -p --session-id ${A}`];
+      await expect(prove(shim(sh)).result).resolves.toEqual({ verdict: 'other' });
+    });
+
+    it('a hop naming a second id besides the holder\'s: other', async () => {
+      await expect(prove(shim(claude('--session-id', A, '--resume', B))).result).resolves.toEqual({ verdict: 'other' });
+      const t: Table = { 1002: { ppid: GATEWAY, argv: claude('--session-id', A, '-r', B) } };
+      await expect(prove(t).result).resolves.toEqual({ verdict: 'other' });
+    });
+
+    it('too deep: three hops all naming the id: other, and the third ancestor is never read', async () => {
+      const t: Table = {
+        1003: { ppid: 1002, argv: claude('--session-id', A) },
+        1002: { ppid: 1001, argv: claude('--session-id', A) },
+        1001: { ppid: GATEWAY, argv: claude('--session-id', A) },
+      };
+      const { read, result } = prove(t, { pid: 1003 });
+      await expect(result).resolves.toEqual({ verdict: 'other' });
+      expect(read.mock.calls.map(([p]) => p)).toEqual([1003, 1002]);
+    });
+
+    it('the path reaches init before the gateway: other', async () => {
+      const t: Table = { 1002: { ppid: 1, argv: claude('--session-id', A) } };
+      await expect(prove(t).result).resolves.toEqual({ verdict: 'other' });
+    });
+
+    it('the holder IS the gateway: other', async () => {
+      const t: Table = { [GATEWAY]: { ppid: 1, argv: claude('--session-id', A) } };
+      await expect(prove(t, { pid: GATEWAY }).result).resolves.toEqual({ verdict: 'other' });
+    });
+
+    it('an unreadable hop on the path: unproven', async () => {
+      const t: Table = { 1002: { ppid: 1001, argv: claude('--session-id', A) }, 1001: null };
+      await expect(prove(t).result).resolves.toEqual({ verdict: 'unproven', why: 'the holder process could not be read' });
+    });
+
+    it('a --fork-session anywhere on the path: unproven (fork)', async () => {
+      const r = await prove(shim(claude('--session-id', A, '--fork-session'))).result;
+      expect(r).toMatchObject({ verdict: 'unproven', why: expect.stringMatching(/forked CLI session/) });
+    });
+
+    it('the launched id does not key to the holder (forged record): other', async () => {
+      await expect(prove(direct, { holder: keyFor(B) }).result).resolves.toEqual({ verdict: 'other' });
+    });
+  });
+
+  describe('pid namespace (F2)', () => {
+    itLinux('a hold that records no namespace is unproven, and no process is read', async () => {
+      const { read, result } = prove(direct, { pidNs: null });
+      await expect(result).resolves.toEqual({
+        verdict: 'unproven', why: 'the hold does not record which pid namespace its pid belongs to',
+      });
+      expect(read).not.toHaveBeenCalled();
+    });
+
+    itLinux('a hold from a different namespace is unproven, and no process is read', async () => {
+      const { read, result } = prove(direct, { pidNs: 'pid:[1]' });
+      await expect(result).resolves.toEqual({ verdict: 'unproven', why: 'the holder runs in a different pid namespace' });
+      expect(read).not.toHaveBeenCalled();
+    });
+
+    itLinux("this gateway's own namespace unreadable: unproven", async () => {
+      await expect(prove(direct, { ns: () => null }).result).resolves.toMatchObject({ verdict: 'unproven' });
+    });
+  });
+
+  describe('host store reads (F3, F5)', () => {
+    it('entry binds the id: the rows are listed exactly once and prove', async () => {
+      const { list, store } = storeOf(bound(A));
+      await expect(prove(direct, { store }).result).resolves.toMatchObject({ verdict: 'same' });
+      expect(list).toHaveBeenCalledTimes(1);
+    });
+
+    it('entry binds a DIFFERENT id: other, without listing', async () => {
+      const { list, store } = storeOf(bound(B));
+      await expect(prove(direct, { store }).result).resolves.toEqual({ verdict: 'other' });
+      expect(list).not.toHaveBeenCalled();
+    });
+
+    it('entry binds nothing yet (first run): unproven, without listing', async () => {
+      const { list, store } = storeOf(bound(undefined));
+      const r = await prove(direct, { store }).result;
+      expect(r).toMatchObject({ verdict: 'unproven', why: expect.stringMatching(/first run finishes/) });
+      expect(list).not.toHaveBeenCalled();
+    });
+
+    it('entry is a different incarnation (reset): unproven, without listing', async () => {
+      const { list, store } = storeOf({ ...bound(A), sessionId: 'older' });
+      await expect(prove(direct, { store }).result).resolves.toMatchObject({ verdict: 'unproven' });
+      expect(list).not.toHaveBeenCalled();
+    });
+
+    it('entry binding is mid-fork (forkNextResume): unproven, without listing', async () => {
+      const { list, store } = storeOf(bound(A, { forkNextResume: true }));
+      const r = await prove(direct, { store }).result;
+      expect(r).toMatchObject({ verdict: 'unproven', why: expect.stringMatching(/stale or pending/) });
+      expect(list).not.toHaveBeenCalled();
+    });
+
+    it('another session in the agent store names the id too (fork in progress): unproven', async () => {
+      const entry = bound(A);
+      const { store } = storeOf(entry, [{ sessionKey: SK, entry }, { sessionKey: 'agent:main:other', entry: bound(A) }]);
+      await expect(prove(direct, { store }).result).resolves.toMatchObject({ verdict: 'unproven', why: expect.stringMatching(/more than one/) });
+    });
+
+    it('the entry read times out: a distinct "did not answer in time" reason', async () => {
+      const store = { getSessionEntryAsync: () => new Promise(() => {}), listSessionEntriesAsync: jest.fn() };
+      await expect(prove(direct, { store, ms: 30 }).result)
+        .resolves.toEqual({ verdict: 'unproven', why: 'the host session store did not answer in time' });
+      expect(store.listSessionEntriesAsync).not.toHaveBeenCalled();
+    });
+
+    it('the listing times out: the same distinct reason', async () => {
+      const store = { getSessionEntryAsync: async () => bound(A), listSessionEntriesAsync: () => new Promise(() => {}) };
+      await expect(prove(direct, { store, ms: 30 }).result)
+        .resolves.toEqual({ verdict: 'unproven', why: 'the host session store did not answer in time' });
+    });
+
+    it('the budget is ONE budget across both reads, not one per read', async () => {
+      const slow = <T>(v: T) => new Promise<T>((r) => setTimeout(() => r(v), 60));
+      const store = { getSessionEntryAsync: () => slow(bound(A)), listSessionEntriesAsync: () => slow([{ sessionKey: SK, entry: bound(A) }]) };
+      await expect(prove(direct, { store, ms: 100 }).result)
+        .resolves.toEqual({ verdict: 'unproven', why: 'the host session store did not answer in time' });
+    });
+
+    it('a store that throws is "could not be read", not a timeout', async () => {
+      const store = { getSessionEntryAsync: async () => { throw new Error('boom'); } };
+      await expect(prove(direct, { store }).result)
+        .resolves.toEqual({ verdict: 'unproven', why: 'the host session store could not be read' });
+    });
   });
 });

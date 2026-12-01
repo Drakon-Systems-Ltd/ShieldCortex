@@ -364,7 +364,7 @@ export interface ActionLeaseGateResult {
   acquired?: boolean;
   ledgerChanged?: { fromHash: string; toHash: string };
   /** #854: on a `held` verdict, the hold that refused the call. */
-  held?: { holder: string; pid: number | null };
+  held?: { holder: string; pid: number | null; pidNs?: string };
 }
 
 /**

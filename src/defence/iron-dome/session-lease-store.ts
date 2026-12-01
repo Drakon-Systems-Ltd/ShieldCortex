@@ -368,10 +368,11 @@ export interface LeaseGateResult {
   ledgerChanged?: { fromHash: string; toHash: string };
   /**
    * #854: on a `held` verdict, the hold that refused this call — the salted
-   * holder key and its pid, nothing else — so a caller holding HOST evidence
+   * holder key, its pid and the pid namespace that pid belongs to (when the
+   * writer recorded one), nothing else — so a caller holding HOST evidence
    * can try to prove the holder is this same session on the other plane.
    */
-  held?: { holder: string; pid: number | null };
+  held?: { holder: string; pid: number | null; pidNs?: string };
 }
 
 export interface LeaseGateOptions {
@@ -488,7 +489,11 @@ function heldOutcome(
     : decision.reason;
   return {
     decision: { ...decision, reason },
-    held: { holder: held.holder, pid: typeof held.pid === 'number' ? held.pid : null },
+    held: {
+      holder: held.holder,
+      pid: typeof held.pid === 'number' ? held.pid : null,
+      ...(typeof held.pidNs === 'string' && held.pidNs ? { pidNs: held.pidNs } : {}),
+    },
   };
 }
 
