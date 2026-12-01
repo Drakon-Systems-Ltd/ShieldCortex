@@ -68,8 +68,9 @@ const GOALPOST_BASE_COPY = [
 
 /**
  * goalpost-guard.yml is two steps: a checkout pinned to a full commit SHA, then
- * the BASE commit's copy of the checker under isolated Python. It installs
- * nothing. A line-level pin of that shape, not a shell analysis.
+ * the BASE commit's copy of the checker under isolated Python, with no
+ * `npm ci`. A line-level pin of that shape against drift, not a shell analysis
+ * and not a replacement for reviewing the workflow.
  */
 function expectGoalpostGuardContract(text: string): void {
   // Counted on the parsed document too: the executable surface omits switched-off steps.
@@ -79,6 +80,9 @@ function expectGoalpostGuardContract(text: string): void {
   const declared = at(jobs.entries[0][1], 'steps');
   if (declared?.kind !== 'seq') throw new Error('goalpost-guard.yml: no steps sequence');
   expect(declared.items.length).toBe(2);
+  // A conditional job or inspection step could skip the check and still report green.
+  expect(at(jobs.entries[0][1], 'if')).toBeUndefined();
+  expect(at(declared.items[1], 'if')).toBeUndefined();
 
   const surfaced = workflowExecutableSteps(text);
   expect(surfaced.map((step) => step.kind)).toEqual(['uses', 'run']);
@@ -86,18 +90,22 @@ function expectGoalpostGuardContract(text: string): void {
   expect(checkout.value).toMatch(/^actions\/checkout@[0-9a-f]{40}$/);
   expect(inspection.value).not.toContain('npm ci');
 
-  expect(at(declared.items[1], 'env', 'BASE_SHA')).toEqual({
-    kind: 'scalar',
-    value: '${{ github.event.pull_request.base.sha }}',
-  });
+  for (const side of ['base', 'head']) {
+    expect(at(declared.items[1], 'env', `${side.toUpperCase()}_SHA`)).toEqual({
+      kind: 'scalar',
+      value: `\${{ github.event.pull_request.${side}.sha }}`,
+    });
+  }
   const lines = inspection.value.split('\n').map((line) => line.trim());
-  // Every line that sets one of the three names or starts Python must be a pinned one.
-  expect(lines.filter((line) => /\b(BASE_SHA|path|trusted_guard)=|\bpython/.test(line))).toEqual([
+  // Every line that sets one of these names or mentions the Python command must be a pinned one.
+  expect(lines.filter((line) => /\b(BASE_SHA|HEAD_SHA|path|trusted_guard)=|\bpython/.test(line))).toEqual([
     GOALPOST_BASE_COPY[0],
     GOALPOST_BASE_COPY[1],
     GOALPOST_BASE_COPY[3],
   ]);
   expect(lines.filter((line) => GOALPOST_BASE_COPY.includes(line))).toEqual(GOALPOST_BASE_COPY);
+  // Nothing between taking the copy and running it, and nothing after.
+  expect(lines.slice(-2)).toEqual(GOALPOST_BASE_COPY.slice(-2));
 }
 
 describe('#466 — comments are not code', () => {
@@ -422,6 +430,7 @@ describe('the goalpost-guard.yml contract, on synthetic documents', () => {
     '      - name: inspect',
     '        env:',
     '          BASE_SHA: ${{ github.event.pull_request.base.sha }}',
+    '          HEAD_SHA: ${{ github.event.pull_request.head.sha }}',
     '        run: |',
     ...GOALPOST_BASE_COPY.map((line) => `          ${line}`),
   ].join('\n');
@@ -446,6 +455,12 @@ describe('the goalpost-guard.yml contract, on synthetic documents', () => {
     ['a second Python command', inspect, `${inspect}\n          python3 other.py`],
     ['a copy taken from the head commit', '"$BASE_SHA:$path"', '"$HEAD_SHA:$path"'],
     ['a base SHA bound to the head', 'pull_request.base.sha', 'pull_request.head.sha'],
+    ['a head SHA bound to the base', 'pull_request.head.sha', 'pull_request.base.sha'],
+    ['a reassigned head SHA', inspect, `HEAD_SHA="$BASE_SHA"\n          ${inspect}`],
+    ['a conditional job', '    steps:', "    if: github.actor == 'example'\n    steps:"],
+    ['a conditional inspection step', '      - name: inspect', "      - if: github.actor == 'example'\n        name: inspect"],
+    ['a command between the copy and the run', inspect, `echo between\n          ${inspect}`],
+    ['a command after the run', inspect, `${inspect}\n          echo after`],
     ['a reassigned copy path', inspect, `trusted_guard="$path"\n          ${inspect}`],
     ['a run before the copy', `${copy}\n          ${inspect}`, `${inspect}\n          ${copy}`],
   ])('refuses %s', (_label, from, to) => {
