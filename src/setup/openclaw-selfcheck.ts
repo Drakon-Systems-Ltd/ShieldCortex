@@ -119,6 +119,12 @@ export interface SelfCheckVerdict {
    * it, when the proof failed on its source (`versionWrongSource`,
    * `versionProvenanceUnverified`) rather than on its version. A measurement
    * of the selected copy; never another copy's.
+   *
+   * #1180: and whenever the reader read an exact version at all (the proof
+   * passed, or failed on that version), so the report names the copy this
+   * proof judged — never a disk-scan build or the version an update step
+   * installed. Absent when nothing was read (`versionUnread`), or the read
+   * was not an exact version.
    */
   selectedCopyVersion?: string;
   reasons: string[];
@@ -305,9 +311,11 @@ export function evaluateSelfCheck(input: SelfCheckInput): SelfCheckVerdict {
 
   // #1179 r3 (Astra 2): when the proof failed on the copy's source, not its
   // version, the version the reader read is still the selected copy's.
+  // #1180: so is any exact version it read — one observation of the copy the
+  // proof judged, carried to the report rather than re-derived there.
   const selectedCopyVersion = versionWrongSource || versionProvenanceUnverified
     ? semver.valid(input.onDiskMeasuredVersion ?? '')
-    : null;
+    : input.expectedVersion ? semver.valid(input.onDiskVersion ?? '') : null;
   return {
     ok: rosterProof && canaryProof && versionProof,
     rosterProof,

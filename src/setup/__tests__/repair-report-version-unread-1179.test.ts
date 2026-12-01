@@ -187,18 +187,18 @@ describe('#1179 r1 controls: measured stale versions and real roster failures ke
     expect(v.nextCommand).toMatch(/npm i -g shieldcortex/);
   });
 
-  // r3 (Astra 2) replaces r1's row here: that older reading is another copy's,
-  // not the selected one. It keeps main's outcome class, but it is reported as
-  // the copy found on disk, and the next step is doctor, never an install.
-  it('the self-check read no version, but another layer read an older copy: main\'s class, worded as that copy, next doctor (r3)', () => {
+  // r3 (Astra 2) replaced r1's row here: that older reading is another
+  // copy's, not the selected one. #1180 (freeze 2-4): it no longer decides the
+  // class or appears in the headline at all — the selected version is unread.
+  it('the self-check read no version, but another layer read an older copy: the r1 unread headline, the other copy unnamed, next doctor (#1180)', () => {
     const v = summariseRepair({
       applied: true, canaryConsented: false, expectedVersion: CLI, onDiskVersion: '5.20.0',
       selfCheck: { ok: false, rosterState: 'unproven', canaryProof: false, versionProof: false, versionUnread: true },
     });
-    expect(v.outcome).toBe('protected-unproven');
-    expect(v.headline).toMatch(/A plugin copy found on disk is v5\.20\.0, older than 5\.22\.1/);
-    expect(v.headline).toMatch(/the version OpenClaw selected is unverified/);
-    expect(v.headline).not.toMatch(/installed plugin is behind|build OpenClaw selected is v5\.20\.0/);
+    expect(v.outcome).toBe('unknown');
+    expect(v.headline).toMatch(/^Could not read which plugin version OpenClaw uses/);
+    expect(v.headline).not.toMatch(/5\.20\.0/);
+    expect(v.headline).not.toMatch(DOWNGRADE);
     expect(v.nextCommand).toBe('shieldcortex doctor');
   });
 
@@ -218,6 +218,9 @@ describe('#1179 r1 controls: measured stale versions and real roster failures ke
     expect(versionProofUnmeasured({ versionProof: false, versionUnread: true }, null, CLI)).toBe(true);
     // A newer version from another layer is not "behind" evidence either.
     expect(versionProofUnmeasured({ versionProof: false, versionUnread: true }, '9.0.0', CLI)).toBe(true);
+    // #1180: nor is an older one — only the selected reading counts.
+    expect(versionProofUnmeasured({ versionProof: false, versionUnread: true }, '4.0.0', CLI)).toBe(true);
+    expect(versionProofUnmeasured({ versionProof: false, versionUnread: true }, null, CLI, '4.0.0')).toBe(false);
   });
 });
 
@@ -644,19 +647,22 @@ describe('#1179 r3 R3 (Astra 2): another copy never decides the headline or the 
   it.each([
     ['roster unread', null],
     ['roster loaded', [PLUGIN]],
-  ] as const)('the gather family (both selected files unreadable, 4.0.0 only elsewhere) — %s: a disk finding, the selected version unverified, next doctor, no install', (_l, roster) => {
+  ] as const)('the gather family (both selected files unreadable, 4.0.0 only elsewhere) — %s: the selected version unread, the other copy unnamed (#1180), next doctor, no install', (_l, roster) => {
     const post = unreadSelection('4.0.0', roster ? [...roster] : null);
     expect(post).toMatchObject({ state: 'version-regressed', versionUnverified: true, installedVersion: '4.0.0', installedVersionSource: 'disk' });
     const result = appliedSelfCheckOnly(post, unreadCheck({ liveRoster: roster ? [...roster] : null, onDiskReason: STRICT_UNREAD }));
     const full = formatReconcileReport(result);
     const compact = formatReconcileReport(result, { compact: true });
     const ledger = protectionLedgerFromReconcile(result);
-    // Main's class for a 4.x copy under a 5.x CLI (the major-upgrade lag).
-    expect(ledger.outcome).toBe('protected-unproven');
+    // #1180 (freeze 2-4): the 4.x copy is not the selected one, so it
+    // neither decides the class nor is named: the selected version is unread.
+    expect(ledger.outcome).toBe('unknown');
+    expect(ledger.facts.versionOk).toBeUndefined();
+    expect(ledger.facts.versionUnconfirmed).toBe(true);
     for (const text of [head(full), head(compact), ledger.detail.join('\n')]) {
-      expect(text).toMatch(/A plugin copy found on disk is v4\.0\.0, older than 5\.22\.1/);
-      expect(text).toMatch(/the version OpenClaw selected is unverified/);
-      expect(text).not.toMatch(/installed plugin is behind|build OpenClaw selected is v4/);
+      expect(text).toMatch(/Could not read which plugin version OpenClaw uses/);
+      expect(text).not.toMatch(/4\.0\.0/);
+      expect(text).not.toMatch(DOWNGRADE);
       expect(text).not.toMatch(INSTALL);
     }
     expect(full[1]).toBe('   Next: shieldcortex doctor');
@@ -665,12 +671,13 @@ describe('#1179 r3 R3 (Astra 2): another copy never decides the headline or the 
     expect(ledger.summary).not.toMatch(/\bv4\.0\.0\b/);
   });
 
-  it('the same with 5.20.0 elsewhere on a loaded gateway: main\'s class (unprotected) kept, worded as a disk finding, next doctor', () => {
+  it('the same with 5.20.0 elsewhere on a loaded gateway: never unprotected on another copy (#1180, CASE B2); unknown, the copy unnamed, next doctor', () => {
     const post = unreadSelection('5.20.0', [PLUGIN]);
     expect(post).toMatchObject({ installedVersion: '5.20.0', installedVersionSource: 'disk' });
     const ledger = protectionLedgerFromReconcile(appliedSelfCheckOnly(post, unreadCheck({ liveRoster: [PLUGIN], onDiskReason: STRICT_UNREAD })));
-    expect(ledger).toMatchObject({ outcome: 'unprotected', status: 'failed' });
-    expect(ledger.detail[0]).toMatch(/^Not proven protected by the build you expect: a plugin copy found on disk is v5\.20\.0, older than 5\.22\.1/);
+    expect(ledger).toMatchObject({ outcome: 'unknown', status: 'unproven' });
+    expect(ledger.detail[0]).toMatch(/^Could not read which plugin version OpenClaw uses/);
+    expect(ledger.detail.join('\n')).not.toMatch(/5\.20\.0/);
     expect(ledger.detail.join('\n')).not.toMatch(INSTALL);
     expect(ledger.facts.nextCommand).toBe('shieldcortex doctor');
   });

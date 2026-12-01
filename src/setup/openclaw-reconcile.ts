@@ -14,7 +14,7 @@ import {
 } from '../integrations/openclaw-plugin-index.js';
 import { runPluginSelfCheck, type SelfCheckRunResult } from './openclaw-selfcheck.js';
 import { waitForGatewayReady } from './gateway-readiness.js';
-import { summariseRepair, renderRepairHeadline, type RepairVerdictInput } from './repair-verdict.js';
+import { summariseRepair, renderRepairHeadline, readVersionFinding, type RepairVerdictInput } from './repair-verdict.js';
 import { resolveRepairConsent } from './repair-consent.js';
 import { resolveConversationAccessConsent } from './conversation-access-consent.js';
 import { summariseCommandOutput } from '../integrations/child-output.js';
@@ -764,32 +764,20 @@ function selectedBuildRead(result: ReconcileExecResult): string | null {
 }
 
 /**
- * #1179 r3: the self-check's version proof failed with no version of its
- * own — unread, a known wrong source, or a source recorded for another folder.
+ * #1179 r3 / #1180: the one plugin version the report names — the compact
+ * chip and the ledger's `facts.pluginVersion` — so neither can contradict the
+ * headline. When a self-check ran, it is the selected copy's version from
+ * `readVersionFinding` (the self-check reader's own reading, else the
+ * post-state's selected-build reading), or null when nothing identifies it.
+ * Never the version this run's update step installed, a disk-scan copy or an
+ * install record. With no self-check at all (a dry run), the step's version
+ * or the scan version stays, as before.
  */
-function selfCheckHadNoVersion(sc: ReconcileExecResult['selfCheck']): boolean {
-  return sc?.versionProof === false &&
-    (sc.versionUnread === true || sc.versionWrongSource === true || sc.versionProvenanceUnverified === true);
-}
-
-/**
- * #1179 r3 (Astra 1, 2c): the one plugin version the report names — the
- * compact chip and the ledger's `facts.pluginVersion` — so neither can
- * contradict the headline. In order: the version this run's update step
- * installed; the selected measurement (the post-state's selected-build
- * reading, else the self-check reader's own reading of the selected copy);
- * the disk scan's version, but only when the self-check did not fail for want
- * of a version of its own; otherwise none. Never another copy's version
- * standing in for the selected one. With no self-check at all (a dry run),
- * the scan version stays, as before.
- */
-function reportedPluginVersion(result: ReconcileExecResult): string | null {
+function reportedPluginVersion(result: ReconcileExecResult, input: RepairVerdictInput): string | null {
+  if (result.selfCheck) return readVersionFinding(input).version;
   const step = result.stepResults.find((s) => s.kind === 'openclaw-update' && s.ok);
   const fromStep = step?.detail.match(/(\d+\.\d+\.\d+)/)?.[1];
   if (fromStep) return fromStep;
-  const selected = selectedBuildRead(result) ?? result.selfCheck?.selectedCopyVersion ?? null;
-  if (selected) return selected;
-  if (selfCheckHadNoVersion(result.selfCheck)) return null;
   return (result.postVerdict ?? result.verdict).onDiskVersion ?? null;
 }
 
@@ -819,8 +807,8 @@ function repairVerdictInput(result: ReconcileExecResult): RepairVerdictInput {
           ...(result.selfCheck.versionUnread ? { versionUnread: true } : {}),
           // r2: a known wrong source is not an unread version.
           ...(result.selfCheck.versionWrongSource ? { versionWrongSource: true } : {}),
-          // r3: a source recorded for another folder, and the selected copy's
-          // own version when the proof failed on its source.
+          // r3: a source recorded for another folder; #1180: the selected
+          // copy's own version whenever the self-check's reader read one.
           ...(result.selfCheck.versionProvenanceUnverified ? { versionProvenanceUnverified: true } : {}),
           ...(result.selfCheck.selectedCopyVersion ? { selectedCopyVersion: result.selfCheck.selectedCopyVersion } : {}),
         },
@@ -837,7 +825,7 @@ function shortProofChips(result: ReconcileExecResult): string {
     if (sc.canaryProof) bits.push('guard live');
     else if (sc.canary?.ran) bits.push('guard unproven');
     // #1179 r3: the same version the ledger facts name (see reportedPluginVersion).
-    const version = reportedPluginVersion(result);
+    const version = reportedPluginVersion(result, repairVerdictInput(result));
     if (version) bits.push(`v${version}`);
     if (sc.rosterState === 'loaded') bits.push('roster ok');
     else if (sc.rosterState === 'absent') bits.push('roster absent');
@@ -947,8 +935,18 @@ export function formatReconcileReport(
 export interface ProtectionFacts {
   /** Plugin seen on the running gateway's load list: yes / no / unknown. */
   loaded: 'yes' | 'no' | 'unknown';
-  /** False only when the running build is proven older than expected. */
+  /**
+   * False only when the version proof failed on a measured version of the
+   * selected copy (#1180: never on an unread version, a source finding, or
+   * another copy's version).
+   */
   versionOk?: boolean;
+  /**
+   * #1180: the version proof failed and nothing measured the selected copy
+   * older — which build OpenClaw uses is unconfirmed. Never with `versionOk`.
+   */
+  versionUnconfirmed?: true;
+  /** The selected copy's version (see `reportedPluginVersion`), or null. */
   pluginVersion: string | null;
   /** The plugin version this CLI expects (its own version). */
   expectedVersion?: string | null;
@@ -1038,11 +1036,15 @@ export function protectionFactsFromReconcile(
     ? gatewayRestartCommand().command
     : null;
   const changesUnloaded = result.stepResults.some((s) => s.kind === 'gateway-reload' && s.changesUnloaded === true);
+  // #1180: the headline's own finding, carried — never re-derived here.
+  const input = repairVerdictInput(result);
+  const finding = readVersionFinding(input);
   return {
     loaded: sc?.rosterState === 'loaded' ? 'yes' : sc?.rosterState === 'absent' ? 'no' : 'unknown',
-    ...(sc && sc.versionProof === false ? { versionOk: false } : {}),
+    ...(sc && finding.failedMeasured ? { versionOk: false } : {}),
+    ...(sc && finding.unmeasured ? { versionUnconfirmed: true as const } : {}),
     // #1179 r3 (Astra 1): the version the headline and the chip go by.
-    pluginVersion: reportedPluginVersion(result),
+    pluginVersion: reportedPluginVersion(result, input),
     expectedVersion: (result.postVerdict ?? result.verdict).expectedVersion ?? null,
     gatewayReloaded: result.stepResults.some((s) => s.kind === 'gateway-reload' && s.ok),
     ...(restartOutcome ? { gatewayRestart: restartOutcome } : {}),
