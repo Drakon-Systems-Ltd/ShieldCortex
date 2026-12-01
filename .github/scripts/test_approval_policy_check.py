@@ -933,15 +933,19 @@ class V32Rules(unittest.TestCase):
 
     def test_b4_one_report_never_serves_two_seats(self):
         for body in ("REVIEW head %s | sol: APPROVE reports/x/a.md | opus: APPROVE reports/x/a.md" % HEAD,
-                     "REVIEW head %s | sol: APPROVE (opus substitute) reports/x/opus.md | opus: APPROVE | "
-                     "reports: reports/x/opus.md" % HEAD):
+                     "REVIEW head %s | sol: APPROVE (opus substitute) reports/x/sub.md | opus: APPROVE "
+                     "reports/x/sub.md" % HEAD):
             res = run(self.sec(body))
             self.assertEqual(res["state"], "failure", body)
             self.assertIn("one report for seats opus, sol", " | ".join(res["reasons"]), body)
+        # an inline report whose file name names ANOTHER seat binds nothing (panel r1, Opus F4)
+        body = "REVIEW head %s | sol: APPROVE (opus substitute) reports/x/opus.md | opus: APPROVE | " \
+               "reports: reports/x/opus.md" % HEAD
+        self.assertIn("seat sol APPROVE at aaaaaaa cites no report of its own", self.reasons(self.sec(body)))
         # across comments too: a later line may not reuse another seat's report
         c = apply_patch(base_case(), {"files": self.SEC, "comments": [
-            self.line(self.T1, "REVIEW head %s | opus: APPROVE | reports: reports/x/opus.md" % HEAD),
-            self.line(self.T2, "REVIEW head %s | sol: APPROVE reports/x/opus.md" % HEAD)]})
+            self.line(self.T1, "REVIEW head %s | opus: APPROVE reports/x/a.md" % HEAD),
+            self.line(self.T2, "REVIEW head %s | sol: APPROVE reports/x/a.md" % HEAD)]})
         self.assertIn("one report for seats opus, sol", self.reasons(c))
 
     def test_b5_any_seats_counts_only_bound_seats(self):
@@ -949,6 +953,75 @@ class V32Rules(unittest.TestCase):
         c = apply_patch(base_case(), {"files": docs, "comments": [
             self.line(self.T1, "REVIEW head %s | opus: APPROVE | reports: reports/panel/" % HEAD)]})
         self.assertIn("needs 1 reviewer APPROVE", self.reasons(c))
+
+    # panel round 1 on #287 / ShieldCortex#1198 (Sol + Opus) ---------------------------------------------
+    def test_r1_shared_report_approve_does_not_clear_a_seat_block(self):  # Sol F1
+        c = apply_patch(base_case(), {"files": self.SEC, "comments": [
+            self.line(self.T1, "REVIEW head %s | sol: CHANGES_REQUESTED | reports: r/sol.md" % OLD),
+            self.line(self.T2, "REVIEW head %s | sol: APPROVE reports/x/a.md | opus: APPROVE reports/x/a.md" % HEAD)],
+            "reviews": [self.tars_formal()]})
+        res = run(c)
+        self.assertEqual(res["state"], "failure", res["reasons"])
+        self.assertIn("seat sol CHANGES_REQUESTED at bbbbbbb", " | ".join(res["reasons"]))
+
+    def test_r2_listed_reports_must_be_files(self):  # Sol F2, Opus F1
+        for val in ("sol, opus", "reports/p/ (sol opus)", "reports/p-sol reports/p-opus", "reports/p/sol, reports/p/opus"):
+            body = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: %s" % (HEAD, val)
+            res = run(self.sec(body))
+            self.assertEqual(res["state"], "failure", val)
+            self.assertIn("from seat(s): opus, sol", " | ".join(res["reasons"]), val)
+        for val in ("`reports/p/1-sol.md`, `reports/p/1-opus.md`", "<reports/p/1-sol.md> reports/p/1-opus.md;"):
+            body = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: %s" % (HEAD, val)
+            self.assertEqual(run(self.sec(body))["state"], "success", (val, run(self.sec(body))["reasons"]))
+
+    def test_r3_one_report_spelt_two_ways_is_still_one_report(self):  # Sol F4, Opus F2
+        for body in ("REVIEW head %s | sol: APPROVE reports/x/1.md | opus: APPROVE reports/x/./1.md" % HEAD,
+                     "REVIEW head %s | sol: APPROVE reports/x/1.md | opus: APPROVE `reports/X/1.md`" % HEAD):
+            res = run(self.sec(body))
+            self.assertEqual(res["state"], "failure", body)
+
+    def test_r4_each_seat_field_binds_its_own_report(self):  # Sol F3
+        # a report-less APPROVE field does not borrow the report of another field for the same seat
+        body = "REVIEW head %s | sol: APPROVE | sol: NO VERDICT reports/x/s.md | opus: APPROVE reports/x/o.md" % HEAD
+        res = run(self.sec(body))
+        self.assertEqual(res["state"], "failure", res["reasons"])
+        self.assertIn("seat sol APPROVE at aaaaaaa cites no report of its own", " | ".join(res["reasons"]))
+        # and a later duplicate field does not strip a valid citation from an earlier APPROVE field
+        body = "REVIEW head %s | sol: APPROVE reports/x/s.md | sol: NO VERDICT | opus: APPROVE reports/x/o.md" % HEAD
+        self.assertEqual(run(self.sec(body))["state"], "success", run(self.sec(body))["reasons"])
+
+    def test_r5_inline_report_naming_another_seat_binds_nothing(self):  # Opus F4
+        body = "REVIEW head %s | sol: APPROVE reports/x/1193-opus.md | opus: APPROVE reports/x/o2.md" % HEAD
+        res = run(self.sec(body))
+        self.assertEqual(res["state"], "failure", res["reasons"])
+        self.assertIn("seat sol APPROVE at aaaaaaa cites no report of its own", " | ".join(res["reasons"]))
+
+    def test_r6_editing_an_older_approve_does_not_clear_a_later_block(self):  # Opus F5
+        old = self.line(self.T1, "REVIEW head %s | sol: APPROVE | reports: r/sol.md" % HEAD)
+        old["updated_at"] = self.T3
+        c = apply_patch(base_case(), {"comments": [
+            old, self.line(self.T2, "REVIEW head %s | sol: CHANGES_REQUESTED | reports: r/sol-2.md" % HEAD)],
+            "reviews": [self.tars_formal()]})
+        self.assertIn("seat sol CHANGES_REQUESTED at head", self.reasons(c))
+
+    def test_r7_later_no_verdict_keeps_an_earlier_qualifying_approve(self):  # Opus#1198 F1: pinned on purpose
+        c = apply_patch(base_case(), {"files": self.SEC, "comments": [
+            self.line(self.T1, "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: reports/p/1-sol.md, "
+                               "reports/p/1-opus.md" % HEAD),
+            self.line(self.T2, "REVIEW head %s | sol: NO VERDICT (timed out) | reports: reports/p/2-sol.md" % HEAD)]})
+        self.assertEqual(run(c)["state"], "success", run(c)["reasons"])
+
+    def test_r8_a_superseded_approve_report_is_not_reusable_by_another_seat(self):  # Opus#1198 F3
+        first = [self.line(self.T1, "REVIEW head %s | opus: APPROVE reports/x/a.md" % HEAD),
+                 self.line(self.T2, "REVIEW head %s | opus: APPROVE reports/x/b.md" % HEAD)]
+        ok = apply_patch(base_case(), {"files": self.SEC, "comments": first + [
+            self.line(self.T3, "REVIEW head %s | sol: APPROVE reports/x/c.md" % HEAD)]})
+        self.assertEqual(run(ok)["state"], "success", run(ok)["reasons"])  # control: own files only
+        bad = apply_patch(base_case(), {"files": self.SEC, "comments": first + [
+            self.line(self.T3, "REVIEW head %s | sol: APPROVE reports/x/a.md" % HEAD)]})
+        res = run(bad)
+        self.assertEqual(res["state"], "failure", res["reasons"])
+        self.assertIn("one report for seats opus, sol", " | ".join(res["reasons"]))
 
     # (c) ------------------------------------------------------------------------------------------------
     def test_c1_release_title_convention_is_the_full_panel_class(self):

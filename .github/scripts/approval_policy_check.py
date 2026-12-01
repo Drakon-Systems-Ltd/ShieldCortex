@@ -46,10 +46,20 @@ owner's Q3 clearance; an APPROVE without its own report, a NO VERDICT or an olde
 (b) each seat APPROVE is bound to its OWN report: a `reports/...` file named in that seat's field, else a file in
 the line's `reports:` field whose file name names that seat (an alias as a whole token) and no other seat. A
 directory, a shared file, or one report cited for two seats fills no seat.
+v3.2 panel round 1: every cited report must be a file path (an extension, no trailing slash; wrapping Markdown and
+trailing punctuation stripped) and is compared after one normalisation (`./`, `a/./b`, letter case). Each seat field
+binds only its own report; an inline report whose file name names another seat binds nothing. A report that one
+seat cited in any exact-head APPROVE is never another seat's, and an APPROVE that shares one lifts no block. A seat
+APPROVE is timed by its comment's creation, so editing an old comment never re-times it past a later
+CHANGES_REQUESTED. A later NO VERDICT or report-less APPROVE leaves an earlier qualifying APPROVE standing (only a
+CHANGES_REQUESTED replaces it). Known limits (owner threat model): editing a posted comment to delete a negative
+line removes that block, since the API gives no edit history (lanes never edit evidence lines; they post anew);
+and a REVIEW line must carry the full 40-character head SHA or it is not read at all.
 """
 import io
 import json
 import os
+import posixpath
 import re
 import sys
 import tokenize
@@ -529,29 +539,44 @@ def seats_named(path, seats):
             if re.search(r"(?<![A-Za-z0-9])" + re.escape(a) + r"(?![A-Za-z0-9])", base, re.I)}
 
 
-def seat_reports(parts, seats):
-    """{seat: set of its own report paths (empty: none)} for the seat fields of one REVIEW line. A seat's own
-    report is a reports/... file named in its own field, else a file in the line's `reports:` field whose file
-    name names that seat and no other seat. A directory, a shared file (r.md) or a file naming two seats binds
-    no seat (SCI#277 b)."""
-    listed = []
+# Panel r1 (Sol F2/F4, Opus F1/F2): an entry in the line's `reports:` field must be a FILE path too (an extension, no
+# trailing slash); wrapping Markdown (`x`, <x>, (x)) and trailing punctuation are stripped, and both citation forms
+# are compared after one normalisation, so `./a.md`, `a/./b.md` or a different letter case is the same report.
+REPORT_FILE_RX = re.compile(r"(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9_-][A-Za-z0-9._-]*\.[A-Za-z0-9]+")
+
+
+def report_path(token):
+    """The canonical (normalised, lower-case) form of one cited report file, or None when it is not a file path."""
+    t = token.strip().strip("`'\"<>()[]*").rstrip(".,;:").strip("`'\"<>()[]*")
+    if not REPORT_FILE_RX.fullmatch(t):
+        return None
+    n = posixpath.normpath(t)
+    if n.startswith("../") or n == ".." or not REPORT_FILE_RX.fullmatch(n):
+        return None
+    return n.lower()
+
+
+def listed_reports(parts):
+    """The report files in one REVIEW line's `reports:` field (canonical paths; non-file entries dropped)."""
+    out = []
     for p in parts:
         if ":" in p and p.split(":", 1)[0].strip().lower() == "reports":
             val = p.split(":", 1)[1].strip()
             if val and not EMPTY_EVIDENCE_RX.search(val):
-                listed += [x for x in re.split(r"[\s,]+", val) if x]
-    out = {}
-    for part in parts:
-        if ":" not in part:
-            continue
-        label, rest = part.split(":", 1)
-        s = seat_of(label, seats)
-        if not s:
-            continue
-        inline = SEAT_REPORT_RX.findall(rest)
-        own = inline or [x for x in listed if seats_named(x, seats) == {s}]
-        out[s] = {x.lower() for x in own}
+                out += [x for x in (report_path(t) for t in re.split(r"[\s,]+", val)) if x]
     return out
+
+
+def field_reports(s, rest, listed, seats):
+    """The own report files of seat `s` for ONE seat field (`rest` is the text after its label). A reports/... file
+    named in this field binds the seat unless its file name names another seat; else a listed file whose file
+    name names this seat and no other. Each field binds only its own reports (Sol F3: a duplicate field for the
+    same seat neither lends nor removes a citation). A directory, a shared file (r.md) or a file naming two
+    seats binds no seat (SCI#277 b)."""
+    inline = [x for x in (report_path(m) for m in SEAT_REPORT_RX.findall(rest)) if x]
+    if inline:
+        return {x for x in inline if not (seats_named(x, seats) - {s})}
+    return {x for x in listed if seats_named(x, seats) == {s}}
 
 
 def _norm_decision(d):
@@ -620,7 +645,7 @@ def gather_evidence(policy, pr, reviews, comments):
         for m in REVIEW_LINE_RX.finditer(body):
             sha, parts = m.group(1), m.group(2).split("|")
             # Q4 / P10 + SCI#277 b: a seat APPROVE counts only when it cites that reviewer's OWN output file
-            own = seat_reports(parts, seats)
+            listed = listed_reports(parts)
             for part in parts:
                 if ":" not in part:
                     continue
@@ -633,8 +658,11 @@ def gather_evidence(policy, pr, reviews, comments):
                     # SCI#277 a: sticky, at ANY head, like an account's negative review
                     seat_neg.setdefault(s, []).append((when(c) or NEWEST, sha))
                 elif v == "APPROVE" and _head_match(sha, head):
-                    if own.get(s):
-                        seat_pos.setdefault(s, []).append((when(c), own[s]))
+                    own = field_reports(s, rest, listed, seats)
+                    if own:
+                        # Opus r1 F5: timed by creation, so editing an old comment never re-times its APPROVE
+                        # past a later CHANGES_REQUESTED
+                        seat_pos.setdefault(s, []).append((c.get("created_at") or "", own))
                     else:
                         unbound.add(s)
         for m in FABLE_RX.finditer(body):
@@ -699,27 +727,37 @@ def gather_evidence(policy, pr, reviews, comments):
         elif u in stand and ("review" in kinds or (kinds and not formal_only)):
             ev["stand_ins"].append(orig)  # one-seat lanes: only the named accounts, formal reviews only
     # SCI#277 a: a seat's CHANGES_REQUESTED (any head) blocks until a qualifying APPROVE for that seat (exact head,
-    # its own report) strictly newer than its newest one, or the owner's Q3 clearance above (older blocks only).
-    approved = {}
-    for s in sorted(set(seat_neg) | set(seat_pos) | unbound):
+    # its own report, not shared) strictly newer than its newest one, or the owner's Q3 clearance above (older only).
+    newest_negs, cand = {}, {}
+    for s in set(seat_neg) | set(seat_pos) | unbound:
         negs = seat_neg.get(s, [])
         if owner_clear is not None:
             negs = [(t, sha) for t, sha in negs if t >= owner_clear]
-        newest_neg = max(negs, default=None)
-        live = [(t, paths) for t, paths in seat_pos.get(s, []) if newest_neg is None or t > newest_neg[0]]
-        if newest_neg is not None and not live:
+        newest_negs[s] = max(negs, default=None)
+        live = [(t, paths) for t, paths in seat_pos.get(s, []) if newest_negs[s] is None or t > newest_negs[s][0]]
+        if live:
+            cand[s] = max(live, key=lambda x: x[0])[1]  # the newest qualifying APPROVE and its own reports
+    # SCI#277 b: one report never serves two seats. A seat's newest APPROVE whose report any OTHER seat cited in an
+    # exact-head APPROVE (even a superseded one, Opus#1198 r1 F3) counts for neither seat; and (Sol r1 F1) such an
+    # APPROVE does not qualify, so it lifts no block either.
+    cited = {s: set().union(*[p for _t, p in seat_pos.get(s, [])]) for s in seat_pos}
+    shared = set()
+    for s in cand:
+        for o in cited:
+            if o != s and cand[s] & cited[o]:
+                shared |= {s, o}
+    ev["shared"] = sorted(shared)
+    for s in sorted(newest_negs):
+        if s in cand and s not in shared:
+            ev["seat"][s] = "APPROVE"
+        elif newest_negs[s] is not None:
             ev["seat"][s] = "CHANGES_REQUESTED"
-            sha = newest_neg[1]
+            sha = newest_negs[s][1]
             ev["blocks"].append("seat %s CHANGES_REQUESTED at %s" % (s, "head" if _head_match(sha, head) else sha[:7]))
-        elif live:
-            approved[s] = max(live, key=lambda x: x[0])[1]  # the newest qualifying APPROVE and its own reports
         else:
             ev["seat"][s] = "NO_VERDICT"
-            ev["unbound"].append(s)
-    # SCI#277 b: one report never serves two seats; seats whose reports overlap count for neither
-    ev["shared"] = sorted({s for s in approved for o in approved if o != s and approved[s] & approved[o]})
-    for s in approved:
-        ev["seat"][s] = "NO_VERDICT" if s in ev["shared"] else "APPROVE"
+            if s in unbound and s not in cand:
+                ev["unbound"].append(s)
     return ev
 
 
