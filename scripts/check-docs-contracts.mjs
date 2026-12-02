@@ -87,7 +87,26 @@ export function checkDocsContracts(dir) {
   return { errors, files };
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+/**
+ * True when this module is the entry point, however it was launched. Node gives
+ * `import.meta.url` as the module's REALPATH while argv[1] keeps the path as
+ * typed, so a raw comparison is false through any symlink (symlinked checkout,
+ * macOS /var -> /private/var) and the gate would exit 0 without checking.
+ * Compare realpaths; if argv[1] cannot be realpath'd, fall back to the plain
+ * resolved comparison. Never throws.
+ */
+function isEntryPoint() {
+  if (!process.argv[1]) return false;
+  const self = fileURLToPath(import.meta.url);
+  const argv1 = path.resolve(process.argv[1]);
+  try {
+    return fs.realpathSync(self) === fs.realpathSync(argv1);
+  } catch {
+    return self === argv1;
+  }
+}
+
+const isMain = isEntryPoint();
 if (isMain) {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const dir = process.argv[2] ?? path.join(here, 'docs-contract');
