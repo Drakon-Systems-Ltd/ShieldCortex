@@ -2,7 +2,7 @@
 /**
  * ADR-002 §5C (#594) — print one measurement-record revision for the
  * `openclaw.sessions_spawn` contract, read from an OpenClaw install's shipped
- * `dist` schema and its `package.json` version string.
+ * `dist` schema and its `package.json` version string. Executable entry.
  *
  *   node scripts/measure-native-contract.mjs --root <openclaw install root>
  *   node scripts/measure-native-contract.mjs --root <root> --check
@@ -12,58 +12,18 @@
  * revision for exactly this host version with exactly these fields — the
  * "re-measure, do not hand-widen" gate for the next host schema move.
  *
+ * This file is an ENTRY POINT, not an importable API: importing it runs the
+ * CLI. Import from `./measure-native-contract-lib.mjs`.
+ *
+ * It calls main() unconditionally, with no "am I main?" guard. Any such guard
+ * compares argv[1] with this module's identity, and both directions of that
+ * guess were wrong (#1205): through a symlink or `node --entry-url` it said
+ * "not main" and `--check` exited 0 with no output; with an alias of this file
+ * passed as an importer's data it said "main" and an import ran the CLI.
+ *
  * Node core only. Reads files; never executes host code, never spawns.
  */
 
-import { readFileSync } from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { measureInstalledHost } from './lib/native-contract-measure.mjs';
+import { main } from './measure-native-contract-lib.mjs';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-export const RECORD_PATH = path.join(HERE, 'native-contracts', 'openclaw-sessions-spawn.json');
-
-function usage(msg) {
-  if (msg) process.stderr.write(`${msg}\n`);
-  process.stderr.write('usage: measure-native-contract.mjs --root <openclaw install root> [--check]\n');
-  process.exit(2);
-}
-
-function main(argv) {
-  let root = null;
-  let check = false;
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--root') root = argv[++i];
-    else if (argv[i] === '--check') check = true;
-    else usage(`unknown argument ${argv[i]}`);
-  }
-  if (!root) usage('--root is required');
-  const revision = measureInstalledHost(path.resolve(root));
-  if (!check) {
-    process.stdout.write(`${JSON.stringify(revision, null, 2)}\n`);
-    return 0;
-  }
-  const record = JSON.parse(readFileSync(RECORD_PATH, 'utf8'));
-  const match = (record.revisions ?? []).find((r) => r.hostVersion === revision.hostVersion);
-  if (!match) {
-    process.stderr.write(`no recorded revision for host ${revision.hostVersion}; measured fields: ${revision.fields.join(', ')}\n`);
-    return 1;
-  }
-  const a = JSON.stringify([...match.fields].sort());
-  const b = JSON.stringify(revision.fields);
-  if (a !== b) {
-    process.stderr.write(`recorded revision ${revision.hostVersion} differs from the install\n  recorded: ${a}\n  measured: ${b}\n`);
-    return 1;
-  }
-  process.stdout.write(`record matches host ${revision.hostVersion}: ${revision.fields.length} declared fields\n`);
-  return 0;
-}
-
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    process.exit(main(process.argv.slice(2)));
-  } catch (err) {
-    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
-    process.exit(1);
-  }
-}
+main();

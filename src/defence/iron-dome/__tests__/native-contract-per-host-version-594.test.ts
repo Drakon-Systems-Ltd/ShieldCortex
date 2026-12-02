@@ -28,11 +28,16 @@
  *   6. the wire       — the interceptor's one-line warning names the judging
  *                       revision and the reason, still one physical line, and
  *                       the audit row carries the revision.
+ *   7. the CLI        — `measure-native-contract.mjs --check` runs however it
+ *                       is launched (#1205): a usage error is exit 2 through a
+ *                       symlink or `--entry-url`, never a silent exit 0.
  */
 import { afterEach, describe, expect, it } from '@jest/globals';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   enforceToolInput,
   contractDriftFor,
@@ -503,4 +508,53 @@ describe('6. the interceptor names the judging revision on one physical line', (
     await expect(h.interceptor.handleToolCall({ toolName: 'sessions_spawn', arguments: ORDINARY_DISPATCH })).resolves.toBeUndefined();
     expect(h.lines.filter((l) => l.includes('CONTRACT DRIFT'))).toHaveLength(0);
   });
+});
+
+/*
+ * #1205 — the CLI used to decide whether to run by comparing argv[1] with its
+ * own path, so `--check` through a symlinked path or `node --entry-url` exited
+ * 0 with no output. The entry now calls main() unconditionally. A missing
+ * `--root` is the cheapest failure that proves main() ran: exit 2 + usage.
+ */
+describe('7. measure-native-contract --check runs however it is launched (#1205)', () => {
+  const ENTRY = path.resolve(process.cwd(), 'scripts', 'measure-native-contract.mjs');
+  const linkRoots: string[] = [];
+  afterEach(() => {
+    for (const d of linkRoots.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+  const linked = () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'sc1205-measure-link-'));
+    linkRoots.push(root);
+    const fileLink = path.join(root, 'measure-native-contract.mjs');
+    symlinkSync(ENTRY, fileLink);
+    const dirLink = path.join(root, 'scripts');
+    symlinkSync(path.dirname(ENTRY), dirLink, 'dir');
+    return { fileLink, dirLinkEntry: path.join(dirLink, 'measure-native-contract.mjs') };
+  };
+  const runCli = (args: string[]) => {
+    const r = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 30_000 });
+    return { status: r.status, stderr: r.stderr ?? '' };
+  };
+
+  it('exits 2 on --check without --root when the script file is a symlink', () => {
+    const r = runCli([linked().fileLink, '--check']);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toMatch(/--root is required/);
+  });
+
+  it('exits 2 on --check without --root when a directory on the path is a symlink', () => {
+    const r = runCli([linked().dirLinkEntry, '--check']);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toMatch(/--root is required/);
+  });
+
+  const hasEntryUrl = process.allowedNodeEnvironmentFlags.has('--entry-url');
+  (hasEntryUrl ? it : it.skip)(
+    `exits 2 on --check without --root when launched with --entry-url${hasEntryUrl ? '' : ' (skipped: this Node has no --entry-url flag)'}`,
+    () => {
+      const r = runCli(['--entry-url', pathToFileURL(ENTRY).href, '--check']);
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/--root is required/);
+    },
+  );
 });
