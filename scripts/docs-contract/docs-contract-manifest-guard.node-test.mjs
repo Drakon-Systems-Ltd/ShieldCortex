@@ -41,7 +41,7 @@ function runChecker(dir, launch = [checker]) {
   return { status: r.status, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
 }
 
-/** A fresh temp dir holding a symlink to the checker and a symlink to scripts/. */
+/** A fresh temp dir holding a symlink to the checker and a symlink to scripts/, and paths through them. */
 function linkedLaunchPaths() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sc1205-docs-link-'));
   scratch.push(root);
@@ -49,7 +49,12 @@ function linkedLaunchPaths() {
   fs.symlinkSync(checker, fileLink);
   const dirLink = path.join(root, 'scripts');
   fs.symlinkSync(path.join(here, '..'), dirLink, 'dir');
-  return { root, fileLink, dirLinkChecker: path.join(dirLink, 'check-docs-contracts.mjs') };
+  return {
+    root,
+    fileLink,
+    dirLinkChecker: path.join(dirLink, 'check-docs-contracts.mjs'),
+    dirLinkLib: path.join(dirLink, 'check-docs-contracts-lib.mjs'),
+  };
 }
 
 const hasEntryUrl = process.allowedNodeEnvironmentFlags.has('--entry-url');
@@ -151,16 +156,21 @@ describe('docs-contract gate runs however it is launched (#1205)', () => {
     assert.match(r.out, /::error::docs-contract: cannot read /);
   });
 
-  it('importing the library with an alias of the entry in argv runs no gate', () => {
-    const { fileLink } = linkedLaunchPaths();
-    const lib = pathToFileURL(path.join(here, '..', 'check-docs-contracts-lib.mjs')).href;
-    const r = spawnSync(
-      process.execPath,
-      ['--input-type=module', '-e', `await import(${JSON.stringify(lib)}); console.log('IMPORTER_DONE');`, fileLink, '/no/such/dir'],
-      { encoding: 'utf8' },
-    );
-    assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
-    assert.match(r.stdout, /IMPORTER_DONE/);
-    assert.doesNotMatch(`${r.stdout}${r.stderr}`, /docs-contract|docs contracts:/);
-  });
+  for (const [label, aliasOf] of [
+    ['the entry', (p) => p.fileLink],
+    ['the library', (p) => p.dirLinkLib],
+  ]) {
+    it(`importing the library with an alias of ${label} in argv runs no gate`, () => {
+      const alias = aliasOf(linkedLaunchPaths());
+      const lib = pathToFileURL(path.join(here, '..', 'check-docs-contracts-lib.mjs')).href;
+      const r = spawnSync(
+        process.execPath,
+        ['--input-type=module', '-e', `await import(${JSON.stringify(lib)}); console.log('IMPORTER_DONE');`, alias, '/no/such/dir'],
+        { encoding: 'utf8' },
+      );
+      assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
+      assert.match(r.stdout, /IMPORTER_DONE/);
+      assert.doesNotMatch(`${r.stdout}${r.stderr}`, /docs-contract|docs contracts:/);
+    });
+  }
 });
