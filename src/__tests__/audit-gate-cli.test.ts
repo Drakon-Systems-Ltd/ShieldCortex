@@ -22,7 +22,7 @@
 
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -77,11 +77,12 @@ function runGate(
     delayMs = 0,
     extraArgs = [] as string[],
     timeoutMs = 0,
+    scriptPath = '',
   } = {},
 ): { status: number | null; stdout: string; stderr: string } {
   installFakeNpm(stdout, { code, stderr, delayMs });
 
-  const res = spawnSync(process.execPath, [AUDIT_SCRIPT, ...extraArgs], {
+  const res = spawnSync(process.execPath, [scriptPath || AUDIT_SCRIPT, ...extraArgs], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     env: {
@@ -371,6 +372,67 @@ describe('#466 CLI — a report the gate CAN read still decides on the merits', 
     expect(parsed.pass).toBe(true);
     expect(parsed.npmTotals.total).toBe(1);
     expect(parsed.waivedAdvisoryIdsHit.sort()).toEqual([...WAIVED].sort());
+  });
+});
+
+/**
+ * #1201 — the gate must run when launched through a symlink.
+ *
+ * Node hands the module its REALPATH in `import.meta.url`, while argv[1] keeps
+ * the path as typed. The entry guard compared those raw, so through any
+ * symlink — macOS's `/var` -> `/private/var` tmpdir, a symlinked checkout,
+ * `node_modules/.bin` — main() never ran and the release gate exited 0 without
+ * auditing anything. #1201 exposed it: its fixture copy lived under macOS's
+ * symlinked tmpdir. These cases launch the gate through a symlink on every
+ * platform, so the fail-open cannot hide behind a non-symlinked Linux tmpdir.
+ */
+describe('#1205 CLI — a symlinked launch path still runs the gate', () => {
+  let linkRoot: string;
+  let fileLink: string;
+  let dirLinkScript: string;
+
+  beforeAll(() => {
+    linkRoot = mkdtempSync(join(tmpdir(), 'sc1201-link-'));
+    // The script file itself is a symlink.
+    fileLink = join(linkRoot, 'audit-report.mjs');
+    symlinkSync(AUDIT_SCRIPT, fileLink);
+    // A directory on the path is a symlink (symlinked checkout, macOS tmpdir).
+    const dirLink = join(linkRoot, 'checkout');
+    symlinkSync(REPO_ROOT, dirLink, 'dir');
+    dirLinkScript = join(dirLink, 'scripts', 'lab', 'audit-report.mjs');
+  });
+
+  afterAll(() => {
+    rmSync(linkRoot, { recursive: true, force: true });
+  });
+
+  const unwaived = () => realisticReport({ lodash: { severity: 'high', via: [{ source: 999999 }] } });
+
+  it('fails with exit 1 on an unwaived advisory when the script file is a symlink', () => {
+    const res = runGate(unwaived(), { scriptPath: fileLink });
+    expect(res.status).toBe(1);
+    expect(res.stderr).toMatch(/\[audit:release\] FAIL — 1 unwaived production advisory node/);
+  });
+
+  it('fails with exit 1 on an unwaived advisory when a directory on the path is a symlink', () => {
+    const res = runGate(unwaived(), { scriptPath: dirLinkScript });
+    expect(res.status).toBe(1);
+    expect(res.stderr).toMatch(/\[audit:release\] FAIL — 1 unwaived production advisory node/);
+  });
+
+  it('refuses unreadable output with exit 2 through a symlinked script', () => {
+    const res = runGate('npm ERR! code ENOTFOUND\n', { code: 1, scriptPath: fileLink });
+    expect(res.status).toBe(2);
+    expect(res.stderr).toMatch(/\[audit:release\].*produced no JSON/);
+  });
+
+  it('still reads the waiver file next to the real script through a symlinked directory', () => {
+    const res = runGate(
+      realisticReport({ sharp: { severity: 'high', via: WAIVED.map((source) => ({ source })) } }),
+      { scriptPath: dirLinkScript, code: 1 },
+    );
+    expect(res.status).toBe(0);
+    expect(res.stderr).toMatch(/\[audit:release\] PASS/);
   });
 });
 
