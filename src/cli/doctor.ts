@@ -10198,7 +10198,8 @@ export async function checkOptionalMlStack(opts: OptionalMlProbe = {}): Promise<
         'Semantic recall, dedup and the semantic-analysis defence layer are unavailable on this machine; ' +
         'memories are still saved and found by keyword search. No model is downloaded: the import fails first.',
       fix: intelMac
-        ? 'No reinstall or cache repair restores this on an Intel Mac. To acknowledge it and quiet this row, set SHIELDCORTEX_SKIP_EMBEDDINGS=1.'
+        ? 'No reinstall or cache repair restores this on an Intel Mac. x64 Node under Rosetta on Apple silicon also reports darwin/x64: install arm64 Node to fix that case. ' +
+          'To acknowledge it and quiet this row, set SHIELDCORTEX_SKIP_EMBEDDINGS=1.'
         : `Reinstall so the optional package is complete. If ${gap.target} is still missing afterwards, onnxruntime-node does not ship it; ` +
           'set SHIELDCORTEX_SKIP_EMBEDDINGS=1 to acknowledge it. Do not repair the model cache or the database for this row.',
     };

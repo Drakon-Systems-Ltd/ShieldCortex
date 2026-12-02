@@ -83,6 +83,9 @@ describe('#1201 onnxruntime-node native build missing for this platform', () => 
     expect(row.message).not.toMatch(/will download/);
     expect(row.fix).toMatch(/SHIELDCORTEX_SKIP_EMBEDDINGS=1/);
     expect(row.fix).toMatch(/No reinstall/);
+    // x64 Node under Rosetta on Apple silicon reports darwin/x64 too, and arm64 Node fixes it.
+    expect(row.fix).toMatch(/Rosetta/);
+    expect(row.fix).toMatch(/arm64 Node/);
     expect(doctorExitCode([row])).toBe(0);
     expect(doctorExitCode([row], { strict: true })).toBe(1);
   });
