@@ -10156,9 +10156,19 @@ function optionalMlUseBlock(opts: OptionalMlProbe = {}): OptionalMlBlock | null 
   return gap ? { kind: 'no-native-build', ...gap } : null;
 }
 
+/**
+ * A bounded semver-shaped onnxruntime-node version. The value comes from the
+ * installed package.json and is display text only: anything else is omitted,
+ * never echoed, so junk or overlong metadata cannot swamp the warning.
+ */
+const DISPLAYABLE_ORT_VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[0-9A-Za-z.-]{1,40})?$/;
+
 /** Display text for a missing onnxruntime-node build. */
 function nativeBuildGapText(gap: { target: string; version: string | null }): string {
-  const ort = gap.version ? `onnxruntime-node ${gap.version}` : 'onnxruntime-node';
+  const ort =
+    gap.version !== null && DISPLAYABLE_ORT_VERSION.test(gap.version)
+      ? `onnxruntime-node ${gap.version}`
+      : 'onnxruntime-node';
   return `${ort} has no native build for ${gap.target}`;
 }
 

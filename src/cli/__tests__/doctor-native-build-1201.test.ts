@@ -157,6 +157,35 @@ describe('#1201 onnxruntime-node native build missing for this platform', () => 
     expect(row.message).not.toMatch(/embed-backfill|would download|INVISIBLE/);
   });
 
+  /**
+   * The version comes from onnxruntime-node's package.json and is display text
+   * only. A bounded semver-shaped value is shown; anything else is omitted, with
+   * no fallback that echoes the raw string, so junk metadata cannot swamp the
+   * warning.
+   */
+  it('shows a bounded semver version, and omits an overlong or junk one entirely', async () => {
+    const withVersion = (version: string): OptionalMlNativeBindingProbe =>
+      () => ({ state: 'absent', target: 'darwin/x64', version });
+
+    const pre = await checkOptionalMlStack({ env: {}, resolve: present, nativeBinding: withVersion('1.31.0-dev.20261201') });
+    expect(pre.message).toContain('onnxruntime-node 1.31.0-dev.20261201 has no native build for darwin/x64');
+
+    const overlong = '1.30.0-' + 'a'.repeat(5000);
+    const junk = ['latest', '1.30', '1.30.0 extra words', '1.30.0\nNEXT', '12345.0.0', '1.30.0-' + 'b'.repeat(41), overlong];
+    for (const version of junk) {
+      const row = await checkOptionalMlStack({ env: {}, resolve: present, nativeBinding: withVersion(version) });
+      expect(row.status).toBe('warn');
+      expect(row.message).toContain('onnxruntime-node has no native build for darwin/x64');
+      expect(row.message).not.toContain(version);
+      const cache = await checkModelCache({ env: {}, resolve: present, nativeBinding: withVersion(version) });
+      expect(cache.message).toContain('onnxruntime-node has no native build for darwin/x64');
+      expect(cache.message).not.toContain(version);
+    }
+    const long = await checkOptionalMlStack({ env: {}, resolve: present, nativeBinding: withVersion(overlong) });
+    expect(long.message).not.toContain('aaaa');
+    expect(long.message.length).toBeLessThan(2000);
+  });
+
   describe('default probe on a real-shaped install tree', () => {
     it('binding missing for this platform: warn with this platform named', async () => {
       const row = await checkOptionalMlStack({ env: {}, resolve: installTree([elsewhere]) });
