@@ -196,5 +196,10 @@
     "templates/work-lanes",
     "docs/UPGRADING-5.md",
     "docs/security/audit-waivers.md"
-  ]
+  ],
+  "overrides": {
+    "onnxruntime-node": {
+      "tar": "^8.0.5"
+    }
+  }
 }
