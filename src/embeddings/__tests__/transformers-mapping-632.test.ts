@@ -56,7 +56,7 @@ describe('#632 mapping onto the installed transformers.js', () => {
     const headers: Array<Headers | undefined> = [];
     fetchSpy = jest.spyOn(fetchTarget(), 'fetch').mockImplementation(async (input, init) => {
       urls.push(String(input));
-      headers.push(init?.headers as Headers | undefined);
+      headers.push((init as RequestInit | undefined)?.headers as Headers | undefined);
       return new Response('not found', { status: 404 });
     });
     applyEmbeddingModelConfig(tf.env, resolveEmbeddingModelConfig({
