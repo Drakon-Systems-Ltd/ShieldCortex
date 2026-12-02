@@ -1987,6 +1987,35 @@ async function checkMemoryStats(): Promise<CheckResult> {
  *
  * Exported for tests, in the style of runMemoryStatsCheck.
  */
+/** Total memories and how many carry no vector. Read-only; loads no model. */
+function countEmbeddings(db: { prepare(sql: string): { get(): unknown } }): { total: number; missing: number } {
+  const total = (db.prepare('SELECT COUNT(*) as count FROM memories').get() as { count: number }).count;
+  const missing = (db.prepare('SELECT COUNT(*) as count FROM memories WHERE embedding IS NULL').get() as { count: number }).count;
+  return { total, missing };
+}
+
+/**
+ * #1201: informational vectorless count for a Semantic coverage row that skips
+ * the coverage verdict. The same read-only count query as the full check; no
+ * model, no status change, no advice. Empty when the database is absent,
+ * unreadable, empty or the query fails, so the row never gets worse for it.
+ */
+function vectorlessNote(dbPath: string): string {
+  if (databasePrerequisite('Semantic coverage', dbPath)) return '';
+  try {
+    const Database = require('better-sqlite3');
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      const { total, missing } = countEmbeddings(db);
+      return total === 0 ? '' : ` ${missing} of ${total} memories have no vector (informational; keyword search still finds them).`;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return '';
+  }
+}
+
 export function runSemanticCoverageCheck(dbPath: string): CheckResult {
   const label = 'Semantic coverage';
   const prerequisite = databasePrerequisite(label, dbPath);
@@ -1996,12 +2025,11 @@ export function runSemanticCoverageCheck(dbPath: string): CheckResult {
     const Database = require('better-sqlite3');
     const db = new Database(dbPath, { readonly: true });
     try {
-      const total = (db.prepare('SELECT COUNT(*) as count FROM memories').get() as { count: number }).count;
+      const { total, missing } = countEmbeddings(db);
       if (total === 0) {
         return { label, status: 'pass', message: 'no memories stored yet' };
       }
 
-      const missing = (db.prepare('SELECT COUNT(*) as count FROM memories WHERE embedding IS NULL').get() as { count: number }).count;
       const embedded = total - missing;
       const pct = Math.round((missing / total) * 100);
 
@@ -2081,7 +2109,8 @@ export async function checkSemanticCoverageAt(
       ? 'embeddings are intentionally disabled via SHIELDCORTEX_SKIP_EMBEDDINGS=1 — coverage skipped (see the Optional ML stack row). A backfill cannot run while that flag is set.'
       : blocked.kind === 'missing'
         ? 'optional package is not installed — coverage skipped (see the Optional ML stack row). A backfill cannot load without that package.'
-        : `${nativeBuildGapText(blocked)} — coverage skipped (see the Optional ML stack row). A backfill cannot load the model on this machine.`;
+        : `${nativeBuildGapText(blocked)} — coverage skipped (see the Optional ML stack row). A backfill cannot load the model on this machine.` +
+          vectorlessNote(dbPath);
     return { label, status: 'pass', message };
   }
   try {

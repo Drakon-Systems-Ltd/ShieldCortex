@@ -8,6 +8,7 @@
  * onnxruntime-node layout (main: dist/index.js, bin/napi-v6/<platform>/<arch>/)
  * and drive the unmocked probe through it. Nothing is imported or loaded.
  */
+import Database from 'better-sqlite3';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -133,6 +134,27 @@ describe('#1201 onnxruntime-node native build missing for this platform', () => 
     expect(row.fix).toBeUndefined();
     expect(row.message).toContain('no native build for darwin/x64');
     expect(row.message).not.toMatch(/embed-backfill|would download/);
+    // No database: no count, and nothing worse than the skip.
+    expect(row.message).not.toMatch(/have no vector/);
+  });
+
+  it('Semantic coverage keeps the vectorless count, informational only, on an upgrade', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-1201-db-'));
+    scratch.push(dir);
+    const dbPath = path.join(dir, 'memories.db');
+    const db = new Database(dbPath);
+    db.exec('CREATE TABLE memories (id INTEGER PRIMARY KEY, embedding BLOB)');
+    const insert = db.prepare('INSERT INTO memories (embedding) VALUES (?)');
+    insert.run(Buffer.from([1, 2, 3, 4]));
+    for (let i = 0; i < 3; i++) insert.run(null);
+    db.close();
+
+    const row = await checkSemanticCoverageAt(dbPath, { env: {}, resolve: present, nativeBinding: intelMac });
+    expect(row.status).toBe('pass');
+    expect(row.fix).toBeUndefined();
+    expect(row.message).toContain('coverage skipped');
+    expect(row.message).toContain('3 of 4 memories have no vector');
+    expect(row.message).not.toMatch(/embed-backfill|would download|INVISIBLE/);
   });
 
   describe('default probe on a real-shaped install tree', () => {
