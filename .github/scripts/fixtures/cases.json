@@ -1,0 +1,3255 @@
+[
+ {
+  "name": "default: sol APPROVE + green CI",
+  "expect": "success",
+  "patch": {},
+  "reasons_contain": [],
+  "classes": [
+   "default"
+  ]
+ },
+ {
+  "name": "default: no review",
+  "expect": "failure",
+  "patch": {
+   "comments": []
+  },
+  "reasons_contain": [
+   "needs APPROVE",
+   "sol"
+  ],
+  "classes": []
+ },
+ {
+  "name": "review at older head is no review",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <OLD> | sol: APPROVE | reports: r/seat.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs APPROVE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "CI red",
+  "expect": "failure",
+  "patch": {
+   "checks": [
+    {
+     "name": "test",
+     "status": "completed",
+     "conclusion": "failure",
+     "app": "github-actions"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "CI red: test=failure"
+  ],
+  "classes": []
+ },
+ {
+  "name": "CI pending alone posts pending (not green)",
+  "expect": "pending",
+  "patch": {
+   "checks": [
+    {
+     "name": "test",
+     "status": "in_progress",
+     "conclusion": null,
+     "app": "github-actions"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "CI pending"
+  ],
+  "classes": []
+ },
+ {
+  "name": "no CI at all fails closed",
+  "expect": "failure",
+  "patch": {
+   "checks": []
+  },
+  "reasons_contain": [
+   "no CI result"
+  ],
+  "classes": []
+ },
+ {
+  "name": "ignored check does not count",
+  "expect": "success",
+  "patch": {
+   "checks": [
+    {
+     "name": "test",
+     "status": "completed",
+     "conclusion": "success",
+     "app": "github-actions"
+    },
+    {
+     "name": "approval-policy-evaluate",
+     "status": "completed",
+     "conclusion": "failure",
+     "app": "github-actions"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "own approval-policy status ignored, other status red",
+  "expect": "failure",
+  "patch": {
+   "statuses": [
+    {
+     "context": "approval-policy",
+     "state": "failure"
+    },
+    {
+     "context": "deploy/preview",
+     "state": "error"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "deploy/preview=error"
+  ],
+  "classes": []
+ },
+ {
+  "name": "own approval-policy status alone ignored",
+  "expect": "success",
+  "patch": {
+   "statuses": [
+    {
+     "context": "approval-policy",
+     "state": "failure"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "untrusted commenter cannot fake a seat",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "stranger",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/seat.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs APPROVE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "docs-only: one seat",
+  "expect": "success",
+  "patch": {
+   "files": [
+    {
+     "filename": "docs/guide.md",
+     "patch": "+x"
+    },
+    {
+     "filename": "README.md",
+     "patch": "+x"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": [
+   "docs-tests"
+  ]
+ },
+ {
+  "name": "docs-only: fleet APPROVE at head is one reviewer",
+  "expect": "success",
+  "patch": {
+   "files": [
+    {
+     "filename": "tests/a.test.ts",
+     "patch": "+x"
+    }
+   ],
+   "comments": [],
+   "reviews": [
+    {
+     "user": "CASE-Drakon",
+     "state": "APPROVED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": [
+   "docs-tests"
+  ]
+ },
+ {
+  "name": "docs-only: fleet APPROVE at older head",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "README.md",
+     "patch": "+x"
+    }
+   ],
+   "comments": [],
+   "reviews": [
+    {
+     "user": "CASE-Drakon",
+     "state": "APPROVED",
+     "commit_id": "<OLD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs 1 reviewer"
+  ],
+  "classes": []
+ },
+ {
+  "name": "docs + source: default rule also applies",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "README.md",
+     "patch": "+x"
+    },
+    {
+     "filename": "src/x.ts",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | opus: APPROVE | reports: r/seat.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs APPROVE",
+   "sol"
+  ],
+  "classes": [
+   "docs-tests",
+   "default"
+  ]
+ },
+ {
+  "name": "rule file without Fable",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": ".github/workflows/ci.yml",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs FABLE GREEN-LIGHT"
+  ],
+  "classes": [
+   "rule-files"
+  ]
+ },
+ {
+  "name": "rule file with both seats + Fable",
+  "expect": "success",
+  "patch": {
+   "files": [
+    {
+     "filename": ".github/workflows/ci.yml",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:05:00Z",
+     "body": "FABLE GREEN-LIGHT head <HEAD> | decision: MERGE | ref: reports/fable-greenlights/x.md"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": [
+   "rule-files"
+  ]
+ },
+ {
+  "name": "CLAUDE.md is a rule file even though it is .md",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "CLAUDE.md",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs FABLE",
+   "opus"
+  ],
+  "classes": [
+   "rule-files",
+   "docs-tests"
+  ]
+ },
+ {
+  "name": "Fable at older head",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "AGENTS.md",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "FABLE GREEN-LIGHT head <OLD> | decision: MERGE"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs FABLE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "Fable negative decision",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": ".claude/settings.json",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T11:00:00Z",
+     "body": "FABLE GREEN-LIGHT head <HEAD> | decision: HOLD until #161 | ref: x.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "latest decision: HOLD"
+  ],
+  "classes": []
+ },
+ {
+  "name": "Fable from untrusted user",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": ".github/CODEOWNERS",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    },
+    {
+     "user": "stranger",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "FABLE GREEN-LIGHT head <HEAD> | decision: MERGE"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs FABLE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "rename out of .github still a rule-file change",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/ci.yml",
+     "previous_filename": ".github/workflows/ci.yml",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs FABLE"
+  ],
+  "classes": [
+   "rule-files"
+  ]
+ },
+ {
+  "name": "security path: sol only",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/auth/session.ts",
+     "patch": "+x"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "opus"
+  ],
+  "classes": [
+   "security"
+  ]
+ },
+ {
+  "name": "security path: sol + opus",
+  "expect": "success",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/auth/session.ts",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "security path: fleet stand-in fills opus",
+  "expect": "success",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/billing/stripe.ts",
+     "patch": "+x"
+    }
+   ],
+   "reviews": [
+    {
+     "user": "TARSDrakon",
+     "state": "APPROVED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "security label on a docs change",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "docs/a.md",
+     "patch": "+x"
+    }
+   ],
+   "pr": {
+    "number": 7,
+    "head_sha": "<HEAD>",
+    "title": "docs",
+    "state": "open",
+    "labels": [
+     "Security"
+    ]
+   }
+  },
+  "reasons_contain": [
+   "opus"
+  ],
+  "classes": [
+   "security"
+  ]
+ },
+ {
+  "name": "release title needs second seat",
+  "expect": "failure",
+  "patch": {
+   "pr": {
+    "number": 7,
+    "head_sha": "<HEAD>",
+    "title": "release: 1.2.3",
+    "state": "open",
+    "labels": []
+   }
+  },
+  "reasons_contain": [
+   "opus"
+  ],
+  "classes": [
+   "security"
+  ]
+ },
+ {
+  "name": "migration: seats + gate",
+  "expect": "success",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/0042_add_col.sql",
+     "patch": "+ALTER TABLE x ADD COLUMN y int;",
+     "content": "ALTER TABLE x ADD COLUMN y int;\n"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: tested 0042->0041 ok | backward-compatible: yes | backup: bk-123"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": [
+   "migrations"
+  ]
+ },
+ {
+  "name": "migration: no gate comment",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/0042_add_col.sql",
+     "patch": "+ALTER TABLE x ADD COLUMN y int;"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs MIGRATION GATE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "migration: gate not backward-compatible",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/0042.sql",
+     "patch": "+ALTER TABLE x ADD y int;"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: ok | backward-compatible: no | backup: b1"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs MIGRATION GATE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "migration: destructive is owner-only",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/0043_drop.sql",
+     "patch": "+DROP TABLE old_things;",
+     "content": "DROP TABLE old_things;\n"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: tested 0042->0041 ok | backward-compatible: yes | backup: bk-123"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "destructive migration",
+   "owner-only"
+  ],
+  "classes": []
+ },
+ {
+  "name": "migration: removed DROP line is not destructive",
+  "expect": "success",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/0043.sql",
+     "patch": "-DROP TABLE x;\n+SELECT 1;",
+     "content": "SELECT 1;\n"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: tested 0042->0041 ok | backward-compatible: yes | backup: bk-123"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "migration: patch missing fails closed to owner",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/0044_big.sql"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: tested 0042->0041 ok | backward-compatible: yes | backup: bk-123"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "cannot read",
+   "owner-only"
+  ],
+  "classes": []
+ },
+ {
+  "name": "migration: destructive with owner APPROVE at head",
+  "expect": "success",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/0043_drop.sql",
+     "patch": "+TRUNCATE audit;"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: tested 0042->0041 ok | backward-compatible: yes | backup: bk-123"
+    }
+   ],
+   "reviews": [
+    {
+     "user": "owner-login",
+     "state": "APPROVED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "owner-only path: full panel is not enough",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "legal/terms.md",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:05:00Z",
+     "body": "FABLE GREEN-LIGHT head <HEAD> | decision: MERGE | ref: reports/fable-greenlights/x.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "owner-only"
+  ],
+  "classes": [
+   "owner-only"
+  ]
+ },
+ {
+  "name": "owner-only: .env file",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "deploy/.env.production",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "owner-only"
+  ],
+  "classes": []
+ },
+ {
+  "name": "owner-only label frozen",
+  "expect": "failure",
+  "patch": {
+   "pr": {
+    "number": 7,
+    "head_sha": "<HEAD>",
+    "title": "x",
+    "state": "open",
+    "labels": [
+     "frozen"
+    ]
+   }
+  },
+  "reasons_contain": [
+   "owner-only"
+  ],
+  "classes": []
+ },
+ {
+  "name": "owner APPROVE at older head does not count",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "pricing.json",
+     "patch": "+x"
+    }
+   ],
+   "reviews": [
+    {
+     "user": "owner-login",
+     "state": "APPROVED",
+     "commit_id": "<OLD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "owner-only"
+  ],
+  "classes": []
+ },
+ {
+  "name": "owner APPROVE at head clears owner-only",
+  "expect": "success",
+  "patch": {
+   "files": [
+    {
+     "filename": "pricing.json",
+     "patch": "+x"
+    }
+   ],
+   "reviews": [
+    {
+     "user": "owner-login",
+     "state": "APPROVED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "fleet CHANGES_REQUESTED at older head still blocks",
+  "expect": "failure",
+  "patch": {
+   "reviews": [
+    {
+     "user": "CASE-Drakon",
+     "state": "CHANGES_REQUESTED",
+     "commit_id": "<OLD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "CASE-Drakon CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "latest seat verdict wins: CHANGES after APPROVE",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T11:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: CHANGES_REQUESTED, F1 blocker | reports: r/seat.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "seat sol CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "latest seat verdict wins: APPROVE after CHANGES",
+  "expect": "success",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T09:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: CHANGES_REQUESTED | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r.md"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "NOT APPROVED is not an approval",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: NOT APPROVED | reports: r/seat.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "INDEPENDENT REVIEW PANEL format with model ids",
+  "expect": "success",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "INDEPENDENT REVIEW PANEL head <HEAD> | gpt-6.2-sol: APPROVE | grok: n/a | reports: x"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "v3.1: provider-prefixed seat label fills no seat (exact match only)",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "INDEPENDENT REVIEW PANEL head <HEAD> | openai/gpt-6.2-sol: APPROVE | grok: n/a | reports: x"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "from seat(s): sol"
+  ],
+  "classes": []
+ },
+ {
+  "name": "sha7 head prefix is NOT accepted (full SHA only)",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head aaaaaaa | sol: APPROVE | reports: r/seat.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs APPROVE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "'seat filled by X APPROVE' prose is no verdict",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: seat filled by CASE-Drakon APPROVE | reports: x"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs APPROVE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "draft PR",
+  "expect": "failure",
+  "patch": {
+   "pr": {
+    "number": 7,
+    "head_sha": "<HEAD>",
+    "title": "x",
+    "state": "open",
+    "draft": true,
+    "labels": []
+   }
+  },
+  "reasons_contain": [
+   "draft"
+  ],
+  "classes": []
+ },
+ {
+  "name": "truncated file list",
+  "expect": "failure",
+  "patch": {
+   "pr": {
+    "number": 7,
+    "head_sha": "<HEAD>",
+    "title": "x",
+    "state": "open",
+    "labels": [],
+    "changed_files": 5
+   }
+  },
+  "reasons_contain": [
+   "truncated"
+  ],
+  "classes": []
+ },
+ {
+  "name": "closed PR is skipped",
+  "expect": "skip",
+  "patch": {
+   "pr": {
+    "number": 7,
+    "head_sha": "<HEAD>",
+    "title": "x",
+    "state": "closed",
+    "labels": []
+   }
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "unknown seat label ignored",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | gemini: APPROVE | reports: r/seat.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs APPROVE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "alembic: drop_column in upgrade() is destructive",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/versions/0051.py",
+     "patch": "+x",
+     "content": "def upgrade():\n    op.drop_column('t', 'c')\n\ndef downgrade():\n    op.add_column('t', sa.Column('c', sa.Integer()))\n"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: round-trip log r1 | backward-compatible: yes | backup: b1"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "destructive migration",
+   "owner-only"
+  ],
+  "classes": []
+ },
+ {
+  "name": "logins compared case-insensitively",
+  "expect": "success",
+  "patch": {
+   "comments": [
+    {
+     "user": "LANE-BOT",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/seat.md"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "path globs case-insensitive (stricter)",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/Auth/Login.ts",
+     "patch": "+x"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "opus"
+  ],
+  "classes": [
+   "security"
+  ]
+ },
+ {
+  "name": "fleet comment verdict APPROVE at head fills a seat",
+  "expect": "success",
+  "patch": {
+   "comments": [
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "Astra source review: **APPROVE** at `<HEAD>`.\nFine."
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "fleet comment verdict at older head does not count",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "APPROVE at <OLD>"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs APPROVE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "fleet comment CHANGES_REQUESTED blocks until lifted",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "CASE-Drakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "CHANGES_REQUESTED at <OLD>: F1 blocker"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "CASE-Drakon comment CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "fleet comment CHANGES then APPROVE at head lifts it",
+  "expect": "success",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "CASE-Drakon",
+     "created_at": "2026-11-28T09:00:00Z",
+     "body": "CHANGES_REQUESTED at <OLD>"
+    },
+    {
+     "user": "CASE-Drakon",
+     "created_at": "2026-11-28T11:00:00Z",
+     "body": "APPROVE @ <HEAD>"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "author's own fleet comment cannot fill a seat when author_cannot_fill_seat",
+  "expect": "failure",
+  "patch": {
+   "pr": {
+    "number": 7,
+    "head_sha": "<HEAD>",
+    "title": "x",
+    "state": "open",
+    "labels": [],
+    "author": "TARSDrakon"
+   },
+   "comments": [
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "APPROVE at <HEAD>"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs APPROVE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "same fleet login twice fills only one seat",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/auth/x.ts",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "case-drakon",
+     "created_at": "2026-11-28T10:01:00Z",
+     "body": "APPROVE at <HEAD>"
+    }
+   ],
+   "reviews": [
+    {
+     "user": "CASE-Drakon",
+     "state": "APPROVED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    }
+   ],
+   "pr": {
+    "number": 7,
+    "head_sha": "<HEAD>",
+    "title": "x",
+    "state": "open",
+    "labels": [],
+    "author": "lane-bot"
+   }
+  },
+  "reasons_contain": [
+   "needs APPROVE"
+  ],
+  "classes": [
+   "security"
+  ]
+ },
+ {
+  "name": "CI pending plus missing seat is failure",
+  "expect": "failure",
+  "patch": {
+   "comments": [],
+   "checks": [
+    {
+     "name": "test",
+     "status": "queued",
+     "conclusion": null,
+     "app": "github-actions"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "CI pending",
+   "needs APPROVE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "negated verdict: NOT APPROVE",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: NOT APPROVE (blocking issue) | reports: r/seat.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "negated verdict: would not approve",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: would not approve | reports: r/seat.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs APPROVE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "negated verdict: won't approve",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: won't approve | reports: r/seat.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs APPROVE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "free prose before APPROVE on line 1 is not a verdict line",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "No findings. **APPROVE** at `<HEAD>`"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs APPROVE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "fleet 'do not APPROVE at' is a block",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "CASE-Drakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "I do not APPROVE at <HEAD>"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "CASE-Drakon comment CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "fleet comment mixing old CHANGES_REQUESTED and APPROVE fails closed",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "CASE-Drakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "was CHANGES_REQUESTED at <OLD>; now **APPROVE** at <HEAD>"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "CASE-Drakon comment CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "fleet comment CR lifted by a later formal APPROVE at head",
+  "expect": "success",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T08:00:00Z",
+     "body": "CHANGES_REQUESTED at <OLD>"
+    }
+   ],
+   "reviews": [
+    {
+     "user": "TARSDrakon",
+     "state": "APPROVED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "formal APPROVE then later comment CR: block",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T11:00:00Z",
+     "body": "CHANGES_REQUESTED at <HEAD>"
+    }
+   ],
+   "reviews": [
+    {
+     "user": "TARSDrakon",
+     "state": "APPROVED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "TARSDrakon comment CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "owner comment cannot stand in for owner GitHub APPROVE",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "pricing.json",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "owner-login",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "APPROVE at <HEAD>"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "owner-only"
+  ],
+  "classes": []
+ },
+ {
+  "name": "Fable decision must match exactly",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": ".github/workflows/ci.yml",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T11:00:00Z",
+     "body": "FABLE GREEN-LIGHT head <HEAD> | decision: MERGE BLOCKED pending owner | ref: x"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "latest decision: MERGE BLOCKED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "SQL comment '-- Down' does not hide a DROP",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/030_x.sql",
+     "patch": "+-- Down: not needed\n+DROP TABLE events;",
+     "content": "-- Down: not needed\nDROP TABLE events;\n"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: ok | backward-compatible: yes | backup: b1"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "destructive migration"
+  ],
+  "classes": []
+ },
+ {
+  "name": "alembic: later hunk inside upgrade() is scanned",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/versions/1.py",
+     "patch": "+x",
+     "content": "def downgrade():\n    op.drop_column('t','c')\n\ndef upgrade():\n    op.drop_table('x')\n"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: round-trip log r1 | backward-compatible: yes | backup: b1"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "destructive migration"
+  ],
+  "classes": []
+ },
+ {
+  "name": "alembic: function after downgrade() is scanned again",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/versions/2.py",
+     "patch": "+x",
+     "content": "def downgrade():\n    pass\n\ndef _helper():\n    op.drop_table('x')\n"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: round-trip log r1 | backward-compatible: yes | backup: b1"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "destructive migration"
+  ],
+  "classes": []
+ },
+ {
+  "name": "migration gate: 'not tested' downgrade rejected",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/31.sql",
+     "patch": "+ALTER TABLE t ADD c int;"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: not tested | backward-compatible: yes | backup: b1"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs MIGRATION GATE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "migration gate: 'backup: none' rejected",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/31.sql",
+     "patch": "+ALTER TABLE t ADD c int;"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: round-trip ok (log x) | backward-compatible: yes | backup: none"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs MIGRATION GATE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "alembic: batch.drop_column in upgrade() is destructive",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/versions/3.py",
+     "patch": "+x",
+     "content": "def upgrade():\n    with op.batch_alter_table('o') as batch:\n        batch.drop_column('plan')\n\ndef downgrade():\n    pass\n"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: round-trip log r1 | backward-compatible: yes | backup: b1"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "destructive migration"
+  ],
+  "classes": []
+ },
+ {
+  "name": "alembic: module-level code after downgrade() is scanned",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/versions/4.py",
+     "patch": "+x",
+     "content": "def upgrade():\n    pass\n\ndef downgrade():\n    pass\n\nop.get_bind().execute(text('DELETE FROM pupils'))\n"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: round-trip log r1 | backward-compatible: yes | backup: b1"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "destructive migration"
+  ],
+  "classes": []
+ },
+ {
+  "name": "python migration without content fails closed to owner",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/versions/6.py",
+     "patch": "+def upgrade():\n+    pass",
+     "unreadable": true
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: round-trip log r1 | backward-compatible: yes | backup: b1"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "cannot read",
+   "owner-only"
+  ],
+  "classes": []
+ },
+ {
+  "name": "removed migration file is owner-only",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/0001.sql",
+     "status": "removed",
+     "patch": "-CREATE TABLE x();"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: round-trip log r1 | backward-compatible: yes | backup: b1"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "migration file removed"
+  ],
+  "classes": []
+ },
+ {
+  "name": "quoted REVIEW line in a lane comment is not evidence",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "Example format:\n```\nREVIEW head <HEAD> | sol: APPROVE | reports: r/seat.md\n```"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs APPROVE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "'>' quoted REVIEW line is not evidence",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "> REVIEW head <HEAD> | sol: APPROVE"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs APPROVE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "Fable line without a verdict-file ref does not count",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": ".github/workflows/ci.yml",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T11:00:00Z",
+     "body": "FABLE GREEN-LIGHT head <HEAD> | decision: MERGE | ref: trust me"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs FABLE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "author fleet APPROVE alone cannot clear a one-seat PR",
+  "expect": "failure",
+  "patch": {
+   "pr": {
+    "number": 7,
+    "head_sha": "<HEAD>",
+    "title": "x",
+    "state": "open",
+    "labels": [],
+    "author": "TARSDrakon"
+   },
+   "comments": [
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "Astra source review: **APPROVE** at `<HEAD>`"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs APPROVE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "fleet withdrawal without a sha blocks",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T09:00:00Z",
+     "body": "**APPROVE** at `<HEAD>`"
+    },
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T11:00:00Z",
+     "body": "Found a race in X. REQUEST CHANGES, please fix."
+    }
+   ]
+  },
+  "reasons_contain": [
+   "TARSDrakon comment CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "fleet 'non-blocking' wording is not a block",
+  "expect": "success",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "Patrol note: one non-blocking nit; the deploy is blocked on Actions billing today."
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "fleet APPROVED (past tense) at head counts",
+  "expect": "success",
+  "patch": {
+   "comments": [
+    {
+     "user": "CASE-Drakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "**APPROVED** at `<HEAD>`"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "owner formal APPROVE fills a seat",
+  "expect": "success",
+  "patch": {
+   "comments": [],
+   "reviews": [
+    {
+     "user": "owner-login",
+     "state": "APPROVED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "head shared with another open PR fails",
+  "expect": "failure",
+  "patch": {
+   "pr": {
+    "number": 7,
+    "head_sha": "<HEAD>",
+    "title": "x",
+    "state": "open",
+    "labels": [],
+    "head_shared_with": [
+     9
+    ]
+   }
+  },
+  "reasons_contain": [
+   "also the head of PR(s) #9"
+  ],
+  "classes": []
+ },
+ {
+  "name": "price id in source is owner-only",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/config.ts",
+     "patch": "+export const PRO = 'price_1AbCdEfGhIjKlMnOp';"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "owner-only content in src/config.ts",
+   "owner-only"
+  ],
+  "classes": [
+   "owner-only"
+  ]
+ },
+ {
+  "name": "price id in tests is not owner-only",
+  "expect": "success",
+  "patch": {
+   "files": [
+    {
+     "filename": "tests/billing.test.ts",
+     "patch": "+const P = 'price_1AbCdEfGhIjKlMnOp';"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "no patch on a source file fails closed for content checks",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/big.ts"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "src/big.ts",
+   "removed lines not checked"
+  ],
+  "classes": []
+ },
+ {
+  "name": "migration gate needs a full head sha",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/31.sql",
+     "patch": "+ALTER TABLE t ADD c int;"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "MIGRATION GATE head aaaaaaa | downgrade: ok log | backward-compatible: yes | backup: b1"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs MIGRATION GATE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "file without a patch is read whole for content checks",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/big.ts",
+     "content": "const X='price_1AbCdEfGhIjKlMnOp'",
+     "status": "added"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "owner-only content in src/big.ts"
+  ],
+  "classes": []
+ },
+ {
+  "name": "fleet APPROVE line plus a later CHANGES REQUESTED in the body blocks",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "Opus review: APPROVE at <HEAD>\n\nUpdate after re-check: CHANGES REQUESTED, race in X"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "TARSDrakon comment CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "fleet withdrawal inside a code fence still blocks",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T09:00:00Z",
+     "body": "**APPROVE** at <HEAD>"
+    },
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T11:00:00Z",
+     "body": "Re-checked:\n```\nVerdict: CHANGES_REQUESTED\n```"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "TARSDrakon comment CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "fleet verdict-position BLOCK blocks",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "CASE-Drakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "Verdict: BLOCKER in auth path"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "CASE-Drakon comment CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "boot-time db module: only added lines are scanned",
+  "expect": "success",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/db.ts",
+     "patch": "+const q = 'SELECT 1';",
+     "content": "db.exec('DELETE FROM old_sessions WHERE ts < ?')\nconst q = 'SELECT 1';"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: round-trip log r1 | backward-compatible: yes | backup: b1"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "boot-time db module: an added DELETE FROM is destructive",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/db.ts",
+     "patch": "+db.exec('DELETE FROM messages')"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: round-trip log r1 | backward-compatible: yes | backup: b1"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "destructive migration"
+  ],
+  "classes": []
+ },
+ {
+  "name": "alembic: upgrade() calling downgrade() fails closed",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/versions/7.py",
+     "patch": "+x",
+     "content": "def downgrade():\n    op.drop_table('messages')\n\ndef upgrade():\n    downgrade()\n"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: round-trip log r1 | backward-compatible: yes | backup: b1"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "refers to downgrade outside its def",
+   "owner-only"
+  ],
+  "classes": []
+ },
+ {
+  "name": ".env.example is not owner-only",
+  "expect": "success",
+  "patch": {
+   "files": [
+    {
+     "filename": "deploy/.env.example",
+     "patch": "+FOO="
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "F1: a dismissed CHANGES_REQUESTED still blocks",
+  "expect": "failure",
+  "patch": {
+   "reviews": [
+    {
+     "user": "CASE-Drakon",
+     "state": "CHANGES_REQUESTED",
+     "commit_id": "<OLD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    },
+    {
+     "user": "CASE-Drakon",
+     "state": "DISMISSED",
+     "commit_id": "<OLD>",
+     "submitted_at": "2026-11-28T09:30:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "dismissed CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "Q2: drop_column only in downgrade() takes the panel + MIGRATION GATE path (not owner)",
+  "expect": "success",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/versions/0050_add.py",
+     "patch": "+x",
+     "content": "from alembic import op\nimport sqlalchemy as sa\n\ndef upgrade():\n    op.add_column('t', sa.Column('c', sa.Integer()))\n\ndef downgrade():\n    op.drop_column('t', 'c')\n"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: round-trip log r1 | backward-compatible: yes | backup: b1"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": [
+   "migrations"
+  ]
+ },
+ {
+  "name": "Q2: drop_table in upgrade() is destructive, owner-only",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/versions/0050_add.py",
+     "patch": "+x",
+     "content": "from alembic import op\n\ndef upgrade():\n    op.drop_table('customers')\n\ndef downgrade():\n    pass\n"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: round-trip log r1 | backward-compatible: yes | backup: b1"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "destructive migration",
+   "owner-only"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F6: an untokenizable Python migration is UNKNOWN (owner)",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/versions/5.py",
+     "patch": "+x",
+     "content": "def upgrade(:\n    op.drop_table('x')\n"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: round-trip log r1 | backward-compatible: yes | backup: b1"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "cannot tokenize",
+   "owner-only"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F5: a binary/patchless file outside content_exclude_paths is owner-only",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/logo.png",
+     "binary": true
+    }
+   ]
+  },
+  "reasons_contain": [
+   "removed lines not checked",
+   "owner-only"
+  ],
+  "classes": []
+ },
+ {
+  "name": "B2 probe 1: 'Please approve at <head8> once checked' is not a seat",
+  "expect": "failure",
+  "patch": {
+   "pr": {
+    "author": "CASE-Drakon"
+   },
+   "comments": [
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "Please approve at aaaaaaaa once you've checked it."
+    }
+   ]
+  },
+  "reasons_contain": [
+   "TARSDrakon"
+  ],
+  "classes": []
+ },
+ {
+  "name": "B2 probe 2: 'I will APPROVE at <head8> once fixed' is not a seat",
+  "expect": "failure",
+  "patch": {
+   "pr": {
+    "author": "CASE-Drakon"
+   },
+   "comments": [
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "I will APPROVE at aaaaaaaa once the flaky test is fixed."
+    }
+   ]
+  },
+  "reasons_contain": [
+   "TARSDrakon"
+  ],
+  "classes": []
+ },
+ {
+  "name": "B2 probe 3: 'Unable to approve at <head8>' blocks",
+  "expect": "failure",
+  "patch": {
+   "pr": {
+    "author": "CASE-Drakon"
+   },
+   "comments": [
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "Unable to approve at aaaaaaaa: the rate limit test fails."
+    }
+   ]
+  },
+  "reasons_contain": [
+   "TARSDrakon"
+  ],
+  "classes": []
+ },
+ {
+  "name": "B2 probe 4: 'Not yet. I'd approve at <head8> only after' blocks",
+  "expect": "failure",
+  "patch": {
+   "pr": {
+    "author": "CASE-Drakon"
+   },
+   "comments": [
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "Not yet. I'd approve at aaaaaaaa only after the retry fix."
+    }
+   ]
+  },
+  "reasons_contain": [
+   "TARSDrakon"
+  ],
+  "classes": []
+ },
+ {
+  "name": "B2 probe 5: 'Changes requested on <head>' + later sol APPROVE still blocks",
+  "expect": "failure",
+  "patch": {
+   "pr": {
+    "author": "CASE-Drakon"
+   },
+   "comments": [
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "Changes requested on <HEAD>"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T11:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "TARSDrakon comment CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "B2 probe 6: 'VERDICT: CHANGES REQUESTED' + sol APPROVE still blocks",
+  "expect": "failure",
+  "patch": {
+   "pr": {
+    "author": "CASE-Drakon"
+   },
+   "comments": [
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "VERDICT: CHANGES REQUESTED"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T11:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "TARSDrakon comment CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "B2: full-sha conditional 'APPROVE at <sha> once CI passes' blocks",
+  "expect": "failure",
+  "patch": {
+   "pr": {
+    "author": "CASE-Drakon"
+   },
+   "comments": [
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "APPROVE at <HEAD> once CI passes"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "TARSDrakon"
+  ],
+  "classes": []
+ },
+ {
+  "name": "B2: negated label 'Not yet: APPROVE at <sha>' blocks",
+  "expect": "failure",
+  "patch": {
+   "pr": {
+    "author": "CASE-Drakon"
+   },
+   "comments": [
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "Not yet: APPROVE at <HEAD>"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "TARSDrakon"
+  ],
+  "classes": []
+ },
+ {
+  "name": "B2: LOOP-REVIEW: APPROVE @<sha> fills a seat",
+  "expect": "success",
+  "patch": {
+   "comments": [
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "LOOP-REVIEW: APPROVE @<HEAD>"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "B2: formal COMMENTED review body with change-request wording blocks",
+  "expect": "failure",
+  "patch": {
+   "reviews": [
+    {
+     "user": "TARSDrakon",
+     "state": "COMMENTED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T11:00:00Z",
+     "body": "Request changes: the retry path drops errors."
+    }
+   ]
+  },
+  "reasons_contain": [
+   "TARSDrakon review comment CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "B2: 'follow-up on requested changes' in a fleet note blocks (fail closed)",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r.md"
+    },
+    {
+     "user": "TARSDrakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "Follow-up on requested changes done."
+    }
+   ]
+  },
+  "reasons_contain": [
+   "TARSDrakon"
+  ],
+  "classes": []
+ },
+ {
+  "name": "B2: plain 'BLOCK' in verdict position blocks",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r.md"
+    },
+    {
+     "user": "CASE-Drakon",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "Verdict: BLOCKED"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "CASE-Drakon"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F1: CR then APPROVE at an OLD sha still blocks",
+  "expect": "failure",
+  "patch": {
+   "reviews": [
+    {
+     "user": "CASE-Drakon",
+     "state": "CHANGES_REQUESTED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    },
+    {
+     "user": "CASE-Drakon",
+     "state": "APPROVED",
+     "commit_id": "<OLD>",
+     "submitted_at": "2026-11-28T10:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "CASE-Drakon CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F1: CR then APPROVE at the head lifts it",
+  "expect": "success",
+  "patch": {
+   "reviews": [
+    {
+     "user": "CASE-Drakon",
+     "state": "CHANGES_REQUESTED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    },
+    {
+     "user": "CASE-Drakon",
+     "state": "APPROVED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T10:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "F1: dismissed review with unknown original state blocks",
+  "expect": "failure",
+  "patch": {
+   "reviews": [
+    {
+     "id": 5,
+     "user": "CASE-Drakon",
+     "state": "DISMISSED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "dismissed CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F1: dismissed APPROVE is no evidence and no block",
+  "expect": "success",
+  "patch": {
+   "reviews": [
+    {
+     "id": 5,
+     "user": "CASE-Drakon",
+     "state": "DISMISSED",
+     "dismissed_state": "approved",
+     "commit_id": "<OLD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "F1: dismissed CR lifted only by that account's later exact-head APPROVE",
+  "expect": "success",
+  "patch": {
+   "reviews": [
+    {
+     "id": 5,
+     "user": "CASE-Drakon",
+     "state": "DISMISSED",
+     "dismissed_state": "changes_requested",
+     "commit_id": "<OLD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    },
+    {
+     "user": "CASE-Drakon",
+     "state": "APPROVED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T10:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "F1: CR lifted by ANOTHER account's APPROVE does not count",
+  "expect": "failure",
+  "patch": {
+   "reviews": [
+    {
+     "user": "CASE-Drakon",
+     "state": "CHANGES_REQUESTED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    },
+    {
+     "user": "TARSDrakon",
+     "state": "APPROVED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T10:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "CASE-Drakon CHANGES_REQUESTED"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F1: APPROVE at the same timestamp as the CR does not lift it",
+  "expect": "failure",
+  "patch": {
+   "reviews": [
+    {
+     "user": "CASE-Drakon",
+     "state": "CHANGES_REQUESTED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    },
+    {
+     "user": "CASE-Drakon",
+     "state": "APPROVED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "CASE-Drakon"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F1: negative with no timestamp counts as newest",
+  "expect": "failure",
+  "patch": {
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r.md"
+    },
+    {
+     "user": "CASE-Drakon",
+     "body": "CHANGES REQUESTED"
+    },
+    {
+     "user": "CASE-Drakon",
+     "created_at": "2026-11-28T12:00:00Z",
+     "body": "x: APPROVE at <HEAD>"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "CASE-Drakon"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F3: Fable ref shape 'reports/fable-greenlights' -> failure",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": ".github/x.yml",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "t1",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "t2",
+     "body": "FABLE GREEN-LIGHT head <HEAD> | decision: MERGE | ref: reports/fable-greenlights"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs FABLE GREEN-LIGHT"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F3: Fable ref shape 'reports/fable-greenlights/' -> failure",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": ".github/x.yml",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "t1",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "t2",
+     "body": "FABLE GREEN-LIGHT head <HEAD> | decision: MERGE | ref: reports/fable-greenlights/"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs FABLE GREEN-LIGHT"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F3: Fable ref shape 'x/reports/fable-greenlights/a.md' -> failure",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": ".github/x.yml",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "t1",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "t2",
+     "body": "FABLE GREEN-LIGHT head <HEAD> | decision: MERGE | ref: x/reports/fable-greenlights/a.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs FABLE GREEN-LIGHT"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F3: Fable ref shape 'reports/fable-greenlights/../secrets.md' -> failure",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": ".github/x.yml",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "t1",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "t2",
+     "body": "FABLE GREEN-LIGHT head <HEAD> | decision: MERGE | ref: reports/fable-greenlights/../secrets.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs FABLE GREEN-LIGHT"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F3: Fable ref shape 'reports/fable-greenlights/sub/a.md' -> failure",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": ".github/x.yml",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "t1",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "t2",
+     "body": "FABLE GREEN-LIGHT head <HEAD> | decision: MERGE | ref: reports/fable-greenlights/sub/a.md"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs FABLE GREEN-LIGHT"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F3: Fable ref shape 'reports/fable-greenlights/ekho-223-20261129T1000Z.md' -> success",
+  "expect": "success",
+  "patch": {
+   "files": [
+    {
+     "filename": ".github/x.yml",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "t1",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/seat.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "t2",
+     "body": "FABLE GREEN-LIGHT head <HEAD> | decision: MERGE | ref: reports/fable-greenlights/ekho-223-20261129T1000Z.md"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "F2: newline in a directory name is red, not a weaker class",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": ".github\n/workflows/x.yml",
+     "patch": "+x"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "unsupported character in path"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F2: rename from a control-char path is red",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/a.ts",
+     "previous_filename": "legal/\u0007x",
+     "status": "renamed",
+     "patch": "+x"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "unsupported character in path"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F4: a REMOVED price id is owner-only",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/plans.ts",
+     "patch": "-const P = 'price_ABCDEFGHIJKLMNOP';"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "owner-only content"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F4: a removed file's price content is owner-only",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/plans.ts",
+     "status": "removed",
+     "patch": "-const P = 'price_ABCDEFGHIJKLMNOP';"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "owner-only content"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F4: changed value under an unchanged key line (context) is owner-only",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/plans.ts",
+     "patch": "@@ -1,3 +1,3 @@\n const X = 'price_ABCDEFGHIJKLMNOP',\n-  2900,\n+  3900,"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "owner-only content"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F4: an added line starting '++' is still scanned",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/plans.ts",
+     "patch": "+++price_ABCDEFGHIJKLMNOP"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "owner-only content"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F5: excluded binary path is not a content hit",
+  "expect": "success",
+  "patch": {
+   "files": [
+    {
+     "filename": "tests/logo.png"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "F7: migration renamed out of migrations/ is scanned whole",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/old_0042.sql",
+     "previous_filename": "migrations/0042.sql",
+     "status": "renamed",
+     "patch": "@@ -1 +1 @@\n-SELECT 1;\n+SELECT 2;",
+     "content": "DROP TABLE users;\nSELECT 2;\n"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: tested 0042->0041 ok | backward-compatible: yes | backup: bk-123"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "destructive migration",
+   "owner-only"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F7: renamed boot-time db module is scanned whole",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "src/db2.ts",
+     "previous_filename": "src/db.ts",
+     "status": "renamed",
+     "patch": "+x",
+     "content": "db.exec('DELETE FROM t')\n"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: tested 0042->0041 ok | backward-compatible: yes | backup: bk-123"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "destructive migration"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F7: whole-file migration with no readable content is owner-only",
+  "expect": "failure",
+  "patch": {
+   "files": [
+    {
+     "filename": "migrations/0050.sql",
+     "patch": "+ALTER TABLE x ADD y int;",
+     "unreadable": true
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r.md"
+    },
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:06:00Z",
+     "body": "MIGRATION GATE head <HEAD> | downgrade: tested 0042->0041 ok | backward-compatible: yes | backup: bk-123"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "cannot read",
+   "owner-only"
+  ],
+  "classes": []
+ },
+ {
+  "name": "F11: later Case comment APPROVE does not erase Case's formal APPROVE",
+  "expect": "success",
+  "patch": {
+   "comments": [],
+   "reviews": [
+    {
+     "user": "CASE-Drakon",
+     "state": "APPROVED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [],
+  "classes": []
+ },
+ {
+  "name": "B3: author's own formal APPROVE fills no seat, even with two seats",
+  "expect": "failure",
+  "patch": {
+   "pr": {
+    "author": "CASE-Drakon"
+   },
+   "files": [
+    {
+     "filename": "src/auth/a.ts",
+     "patch": "+x"
+    }
+   ],
+   "comments": [
+    {
+     "user": "lane-bot",
+     "created_at": "2026-11-28T10:00:00Z",
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r.md"
+    }
+   ],
+   "reviews": [
+    {
+     "user": "CASE-Drakon",
+     "state": "APPROVED",
+     "commit_id": "<HEAD>",
+     "submitted_at": "2026-11-28T09:00:00Z"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "needs APPROVE"
+  ],
+  "classes": []
+ },
+ {
+  "name": "CASE nb2: a failing check merely named 'evaluate' is not ignored",
+  "expect": "failure",
+  "patch": {
+   "checks": [
+    {
+     "name": "test",
+     "status": "completed",
+     "conclusion": "success",
+     "app": "github-actions"
+    },
+    {
+     "name": "evaluate",
+     "status": "completed",
+     "conclusion": "failure",
+     "app": "github-actions"
+    }
+   ]
+  },
+  "reasons_contain": [
+   "evaluate=failure"
+  ],
+  "classes": []
+ }
+]
