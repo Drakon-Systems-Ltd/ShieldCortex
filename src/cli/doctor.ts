@@ -9998,7 +9998,7 @@ export interface OptionalMlProbe {
  * condition the worker loads (package exports `node.import` →
  * dist/transformers.node.mjs). `createRequire().resolve` is a different
  * contract: this package is `"type": "module"` and its `require` condition
- * points at dist/transformers.node.cjs. Both files exist in the pinned 3.8.1,
+ * points at dist/transformers.node.cjs. Both files exist in 3.8.1 and 4.3.2,
  * so a require-resolve would pass on a complete install, but a missing CJS
  * entry must not be reported as a missing package while the ESM entry the
  * runtime imports is a file on disk. Resolution is not presence:

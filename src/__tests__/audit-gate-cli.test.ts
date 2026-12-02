@@ -22,7 +22,7 @@
 
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,20 +32,45 @@ const REPO_ROOT = join(HERE, '..', '..');
 const AUDIT_SCRIPT = join(REPO_ROOT, 'scripts', 'lab', 'audit-report.mjs');
 const CLAIMS_SUITE = join('src', '__tests__', 'release-audit-claims.test.ts');
 
-/** The two advisory ids docs/security/audit-waivers.md waives. */
+/**
+ * The two advisory ids the FIXTURE waiver file waives. The repository's real
+ * waiver file has no active waivers since #1201 retired the sharp one, so the
+ * waived-path cases run the real script from a copy whose
+ * docs/security/audit-waivers.md carries a fixture waiver. The script resolves
+ * the waiver file next to itself, so the copy reads the fixture and nothing in
+ * the production gate is configurable to make this work.
+ */
 const WAIVED = [1124066, 1193725];
 
 let fakeBin: string;
 let home: string;
+let fixtureRoot: string;
+let fixtureScript: string;
 
 beforeAll(() => {
   fakeBin = mkdtempSync(join(tmpdir(), 'sc466-fakebin-'));
   home = mkdtempSync(join(tmpdir(), 'sc466-fakehome-'));
+  fixtureRoot = mkdtempSync(join(tmpdir(), 'sc466-gate-'));
+  mkdirSync(join(fixtureRoot, 'scripts', 'lab'), { recursive: true });
+  mkdirSync(join(fixtureRoot, 'docs', 'security'), { recursive: true });
+  fixtureScript = join(fixtureRoot, 'scripts', 'lab', 'audit-report.mjs');
+  copyFileSync(AUDIT_SCRIPT, fixtureScript);
+  const record = {
+    waivers: [{
+      id: 'SC-WAIVER-FIXTURE-sharp', package: 'sharp', advisories: WAIVED, severity: 'high',
+      reason: 'test fixture', reviewed: '2026-01-01', expires: '2099-12-31', owner: 'test',
+    }],
+  };
+  writeFileSync(
+    join(fixtureRoot, 'docs', 'security', 'audit-waivers.md'),
+    '# fixture\n\n```json audit-waivers\n' + JSON.stringify(record, null, 2) + '\n```\n',
+  );
 });
 
 afterAll(() => {
   rmSync(fakeBin, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });
+  rmSync(fixtureRoot, { recursive: true, force: true });
 });
 
 /**
@@ -77,11 +102,13 @@ function runGate(
     delayMs = 0,
     extraArgs = [] as string[],
     timeoutMs = 0,
+    realWaiverFile = false,
   } = {},
 ): { status: number | null; stdout: string; stderr: string } {
   installFakeNpm(stdout, { code, stderr, delayMs });
 
-  const res = spawnSync(process.execPath, [AUDIT_SCRIPT, ...extraArgs], {
+  const script = realWaiverFile ? AUDIT_SCRIPT : fixtureScript;
+  const res = spawnSync(process.execPath, [script, ...extraArgs], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     env: {
@@ -371,6 +398,23 @@ describe('#466 CLI — a report the gate CAN read still decides on the merits', 
     expect(parsed.pass).toBe(true);
     expect(parsed.npmTotals.total).toBe(1);
     expect(parsed.waivedAdvisoryIdsHit.sort()).toEqual([...WAIVED].sort());
+  });
+
+  it('the repository waiver file waives nothing: a former sharp advisory now fails the real gate', () => {
+    // #1201 retired SC-WAIVER-466-sharp. If a vulnerable sharp ever came back,
+    // the real gate must say so instead of quietly honouring a dead waiver.
+    const res = runGate(
+      realisticReport({ sharp: { severity: 'high', via: WAIVED.map((source) => ({ source })) } }),
+      { realWaiverFile: true },
+    );
+    expect(res.status).toBe(1);
+    expect(res.stderr).toMatch(/FAIL — 1 unwaived production advisory node/);
+  });
+
+  it('the repository waiver file passes a clean tree with 0 waived', () => {
+    const res = runGate(realisticReport({}), { realWaiverFile: true });
+    expect(res.status).toBe(0);
+    expect(res.stderr).toMatch(/PASS — 0 unwaived production advisories \(0 waived/);
   });
 });
 
