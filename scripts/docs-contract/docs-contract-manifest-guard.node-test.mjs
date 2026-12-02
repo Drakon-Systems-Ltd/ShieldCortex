@@ -16,8 +16,9 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { MANIFEST_NAME, checkDocsContracts } from '../check-docs-contracts.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+// The library, never the entry: importing check-docs-contracts.mjs runs the gate (#1205).
+import { MANIFEST_NAME, checkDocsContracts } from '../check-docs-contracts-lib.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const checker = path.join(here, '..', 'check-docs-contracts.mjs');
@@ -35,10 +36,24 @@ function copyOfHere() {
   return dir;
 }
 
-function runChecker(dir) {
-  const r = spawnSync(process.execPath, [checker, dir], { encoding: 'utf8' });
+function runChecker(dir, launch = [checker]) {
+  const r = spawnSync(process.execPath, [...launch, ...(dir === undefined ? [] : [dir])], { encoding: 'utf8' });
   return { status: r.status, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
 }
+
+/** A fresh temp dir holding a symlink to the checker and a symlink to scripts/. */
+function linkedLaunchPaths() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sc1205-docs-link-'));
+  scratch.push(root);
+  const fileLink = path.join(root, 'check-docs-contracts.mjs');
+  fs.symlinkSync(checker, fileLink);
+  const dirLink = path.join(root, 'scripts');
+  fs.symlinkSync(path.join(here, '..'), dirLink, 'dir');
+  return { root, fileLink, dirLinkChecker: path.join(dirLink, 'check-docs-contracts.mjs') };
+}
+
+const hasEntryUrl = process.allowedNodeEnvironmentFlags.has('--entry-url');
+const entryUrlSkip = hasEntryUrl ? false : 'this Node has no --entry-url flag';
 
 describe('docs-contract manifest guard (#847)', () => {
   it('passes on this directory, and the manifest lists this self-check', () => {
@@ -89,5 +104,63 @@ describe('docs-contract manifest guard (#847)', () => {
     fs.rmSync(path.join(bare, MANIFEST_NAME));
     assert.ok(checkDocsContracts(bare).errors.some((e) => e.startsWith(`${MANIFEST_NAME}: cannot read`)));
     assert.equal(runChecker(bare).status, 1);
+  });
+});
+
+/*
+ * #1205 — the gate used to decide whether to run by comparing argv[1] with its
+ * own path. Through a symlink, or with `node --entry-url file:///…` (argv[1] is
+ * then a URL), the comparison was false and the gate exited 0 having checked
+ * nothing. The entry now calls main() unconditionally; these cases pin the
+ * FAILURE path, because a gate that silently skips also "passes".
+ */
+describe('docs-contract gate runs however it is launched (#1205)', () => {
+  it('fails on a missing contract dir when the checker file is a symlink', () => {
+    const { root, fileLink } = linkedLaunchPaths();
+    const r = runChecker(path.join(root, 'no-such-contract-dir'), [fileLink]);
+    assert.equal(r.status, 1, r.out);
+    assert.match(r.out, /::error::docs-contract: cannot read /);
+  });
+
+  it('fails on a missing contract dir when a directory on the path is a symlink', () => {
+    const { root, dirLinkChecker } = linkedLaunchPaths();
+    const r = runChecker(path.join(root, 'no-such-contract-dir'), [dirLinkChecker]);
+    assert.equal(r.status, 1, r.out);
+    assert.match(r.out, /::error::docs-contract: cannot read /);
+  });
+
+  it('checks the real contract dir by default through a symlinked checker', () => {
+    const { fileLink } = linkedLaunchPaths();
+    const { files } = checkDocsContracts(here);
+    const r = runChecker(undefined, [fileLink]);
+    assert.equal(r.status, 0, r.out);
+    assert.match(r.out, new RegExp(`docs contracts: ${files.length} files match ${MANIFEST_NAME}`));
+  });
+
+  it('fails on a missing contract dir when launched with --entry-url', { skip: entryUrlSkip }, () => {
+    const missing = path.join(os.tmpdir(), `sc1205-no-such-dir-${process.pid}-${Date.now()}`);
+    const r = runChecker(missing, ['--entry-url', pathToFileURL(checker).href]);
+    assert.equal(r.status, 1, r.out);
+    assert.match(r.out, /::error::docs-contract: cannot read /);
+  });
+
+  it('fails on a missing contract dir via --entry-url through a symlinked directory', { skip: entryUrlSkip }, () => {
+    const { root, dirLinkChecker } = linkedLaunchPaths();
+    const r = runChecker(path.join(root, 'no-such-contract-dir'), ['--entry-url', pathToFileURL(dirLinkChecker).href]);
+    assert.equal(r.status, 1, r.out);
+    assert.match(r.out, /::error::docs-contract: cannot read /);
+  });
+
+  it('importing the library with an alias of the entry in argv runs no gate', () => {
+    const { fileLink } = linkedLaunchPaths();
+    const lib = pathToFileURL(path.join(here, '..', 'check-docs-contracts-lib.mjs')).href;
+    const r = spawnSync(
+      process.execPath,
+      ['--input-type=module', '-e', `await import(${JSON.stringify(lib)}); console.log('IMPORTER_DONE');`, fileLink, '/no/such/dir'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
+    assert.match(r.stdout, /IMPORTER_DONE/);
+    assert.doesNotMatch(`${r.stdout}${r.stderr}`, /docs-contract|docs contracts:/);
   });
 });
