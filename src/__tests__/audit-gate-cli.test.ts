@@ -22,14 +22,18 @@
 
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(HERE, '..', '..');
 const AUDIT_SCRIPT = join(REPO_ROOT, 'scripts', 'lab', 'audit-report.mjs');
+/** The gate's library: helpers and main(). The entry above runs the gate on import. */
+const AUDIT_LIB = join(REPO_ROOT, 'scripts', 'lab', 'audit-report-lib.mjs');
 const CLAIMS_SUITE = join('src', '__tests__', 'release-audit-claims.test.ts');
 
 /** The two advisory ids docs/security/audit-waivers.md waives. */
@@ -78,11 +82,19 @@ function runGate(
     extraArgs = [] as string[],
     timeoutMs = 0,
     scriptPath = '',
+    nodeArgs = null as string[] | null,
   } = {},
 ): { status: number | null; stdout: string; stderr: string } {
   installFakeNpm(stdout, { code, stderr, delayMs });
+  return spawnNode(nodeArgs ?? [scriptPath || AUDIT_SCRIPT, ...extraArgs], { timeoutMs });
+}
 
-  const res = spawnSync(process.execPath, [scriptPath || AUDIT_SCRIPT, ...extraArgs], {
+/** Run this process's node with `args` under the fixture PATH and HOME. */
+function spawnNode(
+  args: string[],
+  { timeoutMs = 0 } = {},
+): { status: number | null; stdout: string; stderr: string } {
+  const res = spawnSync(process.execPath, args, {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     env: {
@@ -376,7 +388,7 @@ describe('#466 CLI — a report the gate CAN read still decides on the merits', 
 });
 
 /**
- * #1201 — the gate must run when launched through a symlink.
+ * #1205 — the gate must run when launched through a symlink, or by file URL.
  *
  * Node hands the module its REALPATH in `import.meta.url`, while argv[1] keeps
  * the path as typed. The entry guard compared those raw, so through any
@@ -389,15 +401,16 @@ describe('#466 CLI — a report the gate CAN read still decides on the merits', 
 describe('#1205 CLI — a symlinked launch path still runs the gate', () => {
   let linkRoot: string;
   let fileLink: string;
+  let dirLink: string;
   let dirLinkScript: string;
 
   beforeAll(() => {
-    linkRoot = mkdtempSync(join(tmpdir(), 'sc1201-link-'));
+    linkRoot = mkdtempSync(join(tmpdir(), 'sc1205-link-'));
     // The script file itself is a symlink.
     fileLink = join(linkRoot, 'audit-report.mjs');
     symlinkSync(AUDIT_SCRIPT, fileLink);
     // A directory on the path is a symlink (symlinked checkout, macOS tmpdir).
-    const dirLink = join(linkRoot, 'checkout');
+    dirLink = join(linkRoot, 'checkout');
     symlinkSync(REPO_ROOT, dirLink, 'dir');
     dirLinkScript = join(dirLink, 'scripts', 'lab', 'audit-report.mjs');
   });
@@ -433,6 +446,64 @@ describe('#1205 CLI — a symlinked launch path still runs the gate', () => {
     );
     expect(res.status).toBe(0);
     expect(res.stderr).toMatch(/\[audit:release\] PASS/);
+  });
+
+  /*
+   * `node --entry-url file:///…` puts the URL itself in argv[1], so an entry
+   * guard that resolves argv[1] as a path can never match and the gate exits 0
+   * having audited nothing. The entry now calls main() with no guard at all.
+   */
+  const hasEntryUrl = process.allowedNodeEnvironmentFlags.has('--entry-url');
+  const itEntryUrl = hasEntryUrl ? it : it.skip;
+  const entryUrlNote = hasEntryUrl ? '' : ' (skipped: this Node has no --entry-url flag)';
+
+  itEntryUrl(`refuses unreadable output with exit 2 when launched with --entry-url${entryUrlNote}`, () => {
+    const res = runGate('npm ERR! code ENOTFOUND\n', {
+      code: 1,
+      nodeArgs: ['--entry-url', pathToFileURL(AUDIT_SCRIPT).href],
+    });
+    expect(res.status).toBe(2);
+    expect(res.stderr).toMatch(/\[audit:release\].*produced no JSON/);
+  });
+
+  itEntryUrl(`refuses unreadable output with exit 2 via --entry-url through a symlinked directory, with a query${entryUrlNote}`, () => {
+    const res = runGate('npm ERR! code ENOTFOUND\n', {
+      code: 1,
+      nodeArgs: ['--entry-url', `${pathToFileURL(dirLinkScript).href}?from=test`],
+    });
+    expect(res.status).toBe(2);
+    expect(res.stderr).toMatch(/\[audit:release\].*produced no JSON/);
+  });
+
+  /*
+   * The reverse mistake: an entry guard that matched an ALIAS of the script in
+   * argv ran the gate when a helper was merely imported. Importing the library
+   * must never run npm, whatever path is sitting in argv as data. The fake npm
+   * here only records that it was called.
+   */
+  it.each([
+    ['an alias of the entry file', () => fileLink],
+    ['an alias of the library', () => join(dirLink, 'scripts', 'lab', 'audit-report-lib.mjs')],
+  ])('importing the library with %s in argv runs no audit', (_label, alias) => {
+    const marker = join(linkRoot, `npm-called-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    const npmPath = join(fakeBin, 'npm');
+    writeFileSync(
+      npmPath,
+      `#!${process.execPath}\n` +
+        `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'called');\n` +
+        `process.stdout.write('{}');\n` +
+        `process.exit(1);\n`,
+    );
+    chmodSync(npmPath, 0o755);
+
+    const importer =
+      `await import(${JSON.stringify(pathToFileURL(AUDIT_LIB).href)});` +
+      ` console.log('IMPORTER_DONE');`;
+    const res = spawnNode(['--input-type=module', '-e', importer, alias()]);
+    expect(res.stdout).toContain('IMPORTER_DONE');
+    expect(res.status).toBe(0);
+    expect(existsSync(marker)).toBe(false);
+    expect(res.stderr).not.toMatch(/\[audit:release\]/);
   });
 });
 
