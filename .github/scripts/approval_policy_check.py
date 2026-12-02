@@ -556,23 +556,25 @@ def report_path(token):
 
 
 def _report_tokens(text):
-    """(token, canonical file path or None) for each whitespace/comma-separated token of `text`."""
-    return [(t, report_path(t)) for t in re.split(r"[\s,]+", text) if t]
+    """(token, canonical file path or None) for each whitespace/comma/semicolon-separated token of `text`."""
+    return [(t, report_path(t)) for t in re.split(r"[\s,;]+", text) if t]
 
 
 def listed_reports(parts):
-    """The report files in one REVIEW line's `reports:` field (canonical paths). The field holds report paths
-    ONLY: every whitespace/comma-separated entry must be a file path inside a directory (r2, Opus F6: `sol.md`
-    or `gpt-6.2-sol` is no report). ANY other entry (a placeholder such as `none`, `TBD?`, `(n/a)`, a bare word,
-    a note, a URL) voids the whole field, whatever its punctuation (r5, structural; DECISIONS 2026-12-01 08:37Z:
-    any entry that is not a real report link invalidates the seat list). A word inside a path is part of the
-    path (`reports/pending/1-sol.md` counts)."""
+    """The report files in one REVIEW line's `reports:` field(s) (canonical paths). The field holds report paths
+    ONLY: every whitespace/comma/semicolon-separated entry must be a file under `reports/` (r2, Opus F6: `sol.md`
+    or `gpt-6.2-sol` is no report; r6: like an inline report, so a path-shaped `n/a.md` or `tmp/1-sol.md` is none).
+    ANY other entry (a placeholder such as `none`, `TBD?`, `(n/a)`, a bare word, a note, a URL) voids the field,
+    whatever its punctuation (r5, structural; DECISIONS 2026-12-01 08:37Z: any entry that is not a real report link
+    invalidates the seat list). The seat list is per line: one void `reports:` field voids every `reports:` field
+    on the line (r6, Daybreak F1). A word inside a path is part of the path (`reports/pending/1-sol.md` counts)."""
     out = []
     for p in parts:
         if ":" in p and p.split(":", 1)[0].strip().lower() == "reports":
             toks = _report_tokens(p.split(":", 1)[1])
-            if toks and all(r and "/" in r for _t, r in toks):
-                out += [r for _t, r in toks]
+            if not (toks and all(r and r.startswith("reports/") for _t, r in toks)):
+                return []
+            out += [r for _t, r in toks]
     return out
 
 
@@ -1087,8 +1089,8 @@ def evaluate(policy, pr, files, reviews, comments, checks, statuses, load_conten
     if missing or (req["any_seats"] and have_any < req["any_seats"]):
         # why a posted APPROVE did not count (SCI#277 b)
         for s in ev["unbound"]:
-            fails.append("seat %s APPROVE at %s cites no report of its own (a `reports:` field holding anything but "
-                         "report paths counts for no seat)" % (s, head[:7]))
+            fails.append("seat %s APPROVE at %s cites no report of its own (cite a reports/ file naming that seat; "
+                         "a `reports:` field with any entry that is not such a path counts for no seat)" % (s, head[:7]))
         if ev["shared"]:
             fails.append("APPROVE of seat(s) %s cites a report another seat also cited: each seat must cite its own report"
                          % ", ".join(ev["shared"]))

@@ -28,7 +28,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <OLD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <OLD> | sol: APPROVE | reports: reports/r/sol.md"
     }
    ]
   },
@@ -148,7 +148,7 @@
     {
      "user": "stranger",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     }
    ]
   },
@@ -245,7 +245,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | opus: APPROVE | reports: r/opus.md"
+     "body": "REVIEW head <HEAD> | opus: APPROVE | reports: reports/r/opus.md"
     }
    ]
   },
@@ -272,7 +272,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     }
    ]
   },
@@ -297,7 +297,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -325,7 +325,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     }
    ]
   },
@@ -352,7 +352,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -380,7 +380,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -408,7 +408,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "stranger",
@@ -437,7 +437,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     }
    ]
   },
@@ -480,7 +480,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     }
    ]
   },
@@ -570,7 +570,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -598,7 +598,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     }
    ]
   },
@@ -621,7 +621,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -650,7 +650,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -680,7 +680,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -705,7 +705,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -734,7 +734,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -768,7 +768,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -798,7 +798,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     }
    ]
   },
@@ -898,12 +898,12 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     },
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T11:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: CHANGES_REQUESTED, F1 blocker | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: CHANGES_REQUESTED, F1 blocker | reports: reports/r/sol.md"
     }
    ]
   },
@@ -920,12 +920,12 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T09:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: CHANGES_REQUESTED | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: CHANGES_REQUESTED | reports: reports/r/sol.md"
     },
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     }
    ]
   },
@@ -940,7 +940,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: NOT APPROVED | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: NOT APPROVED | reports: reports/r/sol.md"
     }
    ]
   },
@@ -957,7 +957,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "INDEPENDENT REVIEW PANEL head <HEAD> | gpt-6.2-sol: APPROVE | grok: n/a | reports: r/sol.md"
+     "body": "INDEPENDENT REVIEW PANEL head <HEAD> | gpt-6.2-sol: APPROVE | grok: n/a | reports: reports/r/sol.md"
     }
    ]
   },
@@ -989,7 +989,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head aaaaaaa | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head aaaaaaa | sol: APPROVE | reports: reports/r/sol.md"
     }
    ]
   },
@@ -1006,7 +1006,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: seat filled by CASE-Drakon APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: seat filled by CASE-Drakon APPROVE | reports: reports/r/sol.md"
     }
    ]
   },
@@ -1074,7 +1074,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | gemini: APPROVE | reports: r/seat.md"
+     "body": "REVIEW head <HEAD> | gemini: APPROVE | reports: reports/r/seat.md"
     }
    ]
   },
@@ -1098,7 +1098,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -1121,7 +1121,7 @@
     {
      "user": "LANE-BOT",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     }
    ]
   },
@@ -1186,7 +1186,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     },
     {
      "user": "CASE-Drakon",
@@ -1208,7 +1208,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     },
     {
      "user": "CASE-Drakon",
@@ -1319,7 +1319,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: NOT APPROVE (blocking issue) | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: NOT APPROVE (blocking issue) | reports: reports/r/sol.md"
     }
    ]
   },
@@ -1336,7 +1336,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: would not approve | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: would not approve | reports: reports/r/sol.md"
     }
    ]
   },
@@ -1353,7 +1353,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: won't approve | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: won't approve | reports: reports/r/sol.md"
     }
    ]
   },
@@ -1387,7 +1387,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     },
     {
      "user": "CASE-Drakon",
@@ -1409,7 +1409,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     },
     {
      "user": "CASE-Drakon",
@@ -1431,7 +1431,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     },
     {
      "user": "TARSDrakon",
@@ -1459,7 +1459,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     },
     {
      "user": "TARSDrakon",
@@ -1495,7 +1495,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     },
     {
      "user": "owner-login",
@@ -1523,7 +1523,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -1552,7 +1552,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -1581,7 +1581,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -1610,7 +1610,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -1638,7 +1638,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -1666,7 +1666,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -1695,7 +1695,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -1724,7 +1724,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -1753,7 +1753,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -1783,7 +1783,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -1805,7 +1805,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "Example format:\n```\nREVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md\n```"
+     "body": "Example format:\n```\nREVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md\n```"
     }
    ]
   },
@@ -1845,7 +1845,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -1892,7 +1892,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     },
     {
      "user": "TARSDrakon",
@@ -1919,7 +1919,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     },
     {
      "user": "TARSDrakon",
@@ -2046,7 +2046,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -2085,7 +2085,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     },
     {
      "user": "TARSDrakon",
@@ -2107,7 +2107,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     },
     {
      "user": "TARSDrakon",
@@ -2134,7 +2134,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     },
     {
      "user": "CASE-Drakon",
@@ -2163,7 +2163,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -2189,7 +2189,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -2218,7 +2218,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -2286,7 +2286,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -2315,7 +2315,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -2345,7 +2345,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -2473,7 +2473,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T11:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     }
    ]
   },
@@ -2498,7 +2498,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T11:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     }
    ]
   },
@@ -2589,7 +2589,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     },
     {
      "user": "TARSDrakon",
@@ -2611,7 +2611,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     },
     {
      "user": "CASE-Drakon",
@@ -2788,7 +2788,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     },
     {
      "user": "CASE-Drakon",
@@ -2820,7 +2820,7 @@
     {
      "user": "lane-bot",
      "created_at": "t1",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -2848,7 +2848,7 @@
     {
      "user": "lane-bot",
      "created_at": "t1",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -2876,7 +2876,7 @@
     {
      "user": "lane-bot",
      "created_at": "t1",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -2904,7 +2904,7 @@
     {
      "user": "lane-bot",
      "created_at": "t1",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -2932,7 +2932,7 @@
     {
      "user": "lane-bot",
      "created_at": "t1",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -2960,7 +2960,7 @@
     {
      "user": "lane-bot",
      "created_at": "t1",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -3101,7 +3101,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -3133,7 +3133,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -3162,7 +3162,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md"
     },
     {
      "user": "lane-bot",
@@ -3211,7 +3211,7 @@
     {
      "user": "lane-bot",
      "created_at": "2026-11-28T10:00:00Z",
-     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: r/sol.md"
+     "body": "REVIEW head <HEAD> | sol: APPROVE | reports: reports/r/sol.md"
     }
    ],
    "reviews": [
