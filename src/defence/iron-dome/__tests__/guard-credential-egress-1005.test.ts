@@ -285,18 +285,8 @@ describe('#1005 — the other consumers of SENSITIVE_PATH_RE', () => {
 // stay under 25 ms at every N. `curl ` x N is ALREADY quadratic on origin/main
 // (32 / 115 / 453 / 1793 ms): `node --cpu-prof` puts the whole cost in three
 // pre-existing CATASTROPHIC pipe-download rows (`\b(?:curl|wget|fetch)\b[^|\n]*\|…`),
-// none of which this change touches.
-//
-// #1206: that shape used to carry absolute budgets (400 / 1000 / 3000 / 9000 ms),
-// a fixed multiple of ONE machine's baseline. The inherited cost scales with the
-// host, so a slow or loaded runner crossed them with no regression at all. It is
-// now timed against a control from the same run: the same fixture at the
-// smallest N, re-measured right before every sample, projected along the
-// inherited N^2 curve. Host speed cancels out; what is left is the growth order,
-// so the tripwire still fires on a NEW cost that outgrows the inherited one.
-// What it gives up: a cost of the SAME order with a larger constant no longer
-// trips an assertion here. Only the 60 s test timeout bounds that (about 25x
-// the arm64 baseline for the whole test).
+// none of which this change touches. Its budgets sit above that baseline so the
+// tripwire fires on a NEW super-linear cost, not on the inherited one.
 
 function timeOnce(command: string): { ms: number; decision: string; signals: string[] } {
   const t0 = performance.now();
@@ -308,42 +298,11 @@ describe('#1005 — timing tripwires', () => {
   const NS = [1000, 2000, 4000, 8000];
 
   it('repeated `curl ` tokens', () => {
-    const fixture = (n: number): string => 'curl '.repeat(n) + 'https://example.com';
-    const CONTROL_N = NS[0];
-    // Measured on arm64 (min of 3): a sample lands at 0.93-0.96x its projection
-    // at every N, so 3x is about 3x headroom on any host. A cubic cost is 8x
-    // over at N=8000 and 4x over at N=4000; anything past ~N^2.5 trips.
-    const TOLERANCE = 3;
-    // Noise only ever adds time. The control is the fastest of three so one
-    // slow run cannot loosen the budget, and a sample over budget is retried
-    // against a fresh control so one preempted run cannot fail the test.
-    const CONTROL_RUNS = 3;
-    const ATTEMPTS = 3;
-
-    const controlMs = (): number => {
-      let fastest = Infinity;
-      for (let i = 0; i < CONTROL_RUNS; i++) {
-        const c = timeOnce(fixture(CONTROL_N));
-        expect({ n: CONTROL_N, decision: c.decision, signals: c.signals })
-          .toEqual({ n: CONTROL_N, decision: 'allow', signals: [] });
-        fastest = Math.min(fastest, c.ms);
-      }
-      return fastest;
-    };
-
-    for (const n of NS.slice(1)) {
-      let under: true | string = '';
-      for (let attempt = 1; attempt <= ATTEMPTS && under !== true; attempt++) {
-        const control = controlMs();
-        const budget = control * (n / CONTROL_N) ** 2 * TOLERANCE;
-        const r = timeOnce(fixture(n));
-        expect({ n, decision: r.decision, signals: r.signals })
-          .toEqual({ n, decision: 'allow', signals: [] });
-        under = r.ms < budget
-          || `attempt ${attempt}/${ATTEMPTS}: ${r.ms.toFixed(0)} ms, budget ${budget.toFixed(0)} ms `
-            + `(${TOLERANCE}x the N^2 projection of ${control.toFixed(1)} ms at N=${CONTROL_N})`;
-      }
-      expect({ n, under }).toEqual({ n, under: true });
+    const budget: Record<number, number> = { 1000: 400, 2000: 1000, 4000: 3000, 8000: 9000 };
+    for (const n of NS) {
+      const r = timeOnce('curl '.repeat(n) + 'https://example.com');
+      expect({ n, decision: r.decision, signals: r.signals, under: r.ms < budget[n] })
+        .toEqual({ n, decision: 'allow', signals: [], under: true });
     }
   }, 60_000);
 
@@ -358,8 +317,18 @@ describe('#1005 — timing tripwires', () => {
 
   it('repeated `-H` options', () => {
     for (const n of NS) {
-      const r = timeOnce('curl ' + '-H "X: $X_TOKEN" '.repeat(n) + 'https://example.com');
+      const command = 'curl ' + '-H "X: $X_TOKEN" '.repeat(n) + 'https://example.com';
       const expected = n >= 4000 ? APPROVAL('oversized-command') : ALLOW_BENIGN;
+      // #1206: one wall-clock sample missed the bound at n=8000 on macOS CI
+      // while the decision and signals were correct. Noise only
+      // ever adds time, so a sample over the bound is measured once more and
+      // the second sample is the one held to the same 250 ms. The first
+      // sample's decision and signals are asserted before any retry, so a
+      // retry can never paper over a wrong verdict.
+      let r = timeOnce(command);
+      expect({ n, decision: r.decision, signals: r.signals })
+        .toEqual({ n, decision: expected.decision, signals: expected.signals });
+      if (!(r.ms < 250)) r = timeOnce(command);
       expect({ n, decision: r.decision, signals: r.signals, under: r.ms < 250 })
         .toEqual({ n, decision: expected.decision, signals: expected.signals, under: true });
     }
