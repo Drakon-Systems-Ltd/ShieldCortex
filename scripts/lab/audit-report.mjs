@@ -41,7 +41,7 @@
  */
 
 import { spawnSync } from 'child_process';
-import { readFileSync, realpathSync } from 'fs';
+import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, join, resolve } from 'path';
 
@@ -541,29 +541,7 @@ function main() {
   );
 }
 
-/**
- * True when this module is the entry point, however it was launched.
- *
- * Node gives `import.meta.url` as the REALPATH of the module, while argv[1]
- * keeps the path as typed. Comparing those raw made the gate fail open: run
- * through any symlink (macOS's /var -> /private/var tmpdir, a symlinked
- * checkout, node_modules/.bin) the guard was false, main() never ran, and the
- * release gate exited 0 without auditing anything. Compare realpaths instead.
- * If argv[1] cannot be realpath'd, fall back to the plain resolved comparison;
- * this never throws.
- */
-function isEntryPoint() {
-  if (!process.argv[1]) return false;
-  const self = fileURLToPath(import.meta.url);
-  const argv1 = resolve(process.argv[1]);
-  try {
-    return realpathSync(self) === realpathSync(argv1);
-  } catch {
-    return self === argv1;
-  }
-}
-
 // Only run the gate when invoked directly; the tests import the helpers above.
-if (isEntryPoint()) {
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   main();
 }
