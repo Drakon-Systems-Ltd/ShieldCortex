@@ -22,55 +22,81 @@
 
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(HERE, '..', '..');
 const AUDIT_SCRIPT = join(REPO_ROOT, 'scripts', 'lab', 'audit-report.mjs');
 const CLAIMS_SUITE = join('src', '__tests__', 'release-audit-claims.test.ts');
 
+const REAL_WAIVER_FILE = join(REPO_ROOT, 'docs', 'security', 'audit-waivers.md');
+
 /**
  * The two advisory ids the FIXTURE waiver file waives. The repository's real
  * waiver file has no active waivers since #1201 retired the sharp one, so the
- * waived-path cases run the real script from a copy whose
- * docs/security/audit-waivers.md carries a fixture waiver. The script resolves
- * the waiver file next to itself, so the copy reads the fixture and nothing in
- * the production gate is configurable to make this work.
+ * waived-path cases need a fixture waiver.
+ *
+ * Every case runs the REAL script in place, by its real repository path, so
+ * `process.argv[1]` is the same path as the script's own `import.meta.url` on
+ * every OS. (An earlier version copied the script into a tmp fixture; on macOS
+ * the tmpdir is /var -> /private/var, the script's entry guard compared the
+ * two spellings, and the copy exited 0 without running.)
+ *
+ * The production gate has no knob for its waiver file, and none is added for
+ * tests. Instead the waived-path cases preload a test-only module with
+ * `node --import` that answers reads of the real waiver path with the fixture
+ * text. Nothing on disk in the repository is written, and the real waiver file
+ * is never touched.
  */
 const WAIVED = [1124066, 1193725];
 
 let fakeBin: string;
 let home: string;
-let fixtureRoot: string;
-let fixtureScript: string;
+let fixtureDir: string;
+let waiverPreload: string;
 
 beforeAll(() => {
   fakeBin = mkdtempSync(join(tmpdir(), 'sc466-fakebin-'));
   home = mkdtempSync(join(tmpdir(), 'sc466-fakehome-'));
-  fixtureRoot = mkdtempSync(join(tmpdir(), 'sc466-gate-'));
-  mkdirSync(join(fixtureRoot, 'scripts', 'lab'), { recursive: true });
-  mkdirSync(join(fixtureRoot, 'docs', 'security'), { recursive: true });
-  fixtureScript = join(fixtureRoot, 'scripts', 'lab', 'audit-report.mjs');
-  copyFileSync(AUDIT_SCRIPT, fixtureScript);
+  fixtureDir = mkdtempSync(join(tmpdir(), 'sc466-waiver-'));
   const record = {
     waivers: [{
       id: 'SC-WAIVER-FIXTURE-sharp', package: 'sharp', advisories: WAIVED, severity: 'high',
       reason: 'test fixture', reviewed: '2026-01-01', expires: '2099-12-31', owner: 'test',
     }],
   };
+  const fixtureMarkdown =
+    '# fixture\n\n```json audit-waivers\n' + JSON.stringify(record, null, 2) + '\n```\n';
+  // Redirect only the real waiver path, compared by realpath so a symlinked
+  // checkout or tmpdir cannot make the redirect silently miss. Everything else
+  // reads through. `syncBuiltinESMExports` makes the script's own
+  // `import { readFileSync } from 'fs'` binding see the wrapper.
+  waiverPreload = join(fixtureDir, 'waiver-preload.mjs');
   writeFileSync(
-    join(fixtureRoot, 'docs', 'security', 'audit-waivers.md'),
-    '# fixture\n\n```json audit-waivers\n' + JSON.stringify(record, null, 2) + '\n```\n',
+    waiverPreload,
+    `import fs from 'node:fs';\n` +
+      `import { syncBuiltinESMExports } from 'node:module';\n` +
+      `const target = fs.realpathSync(${JSON.stringify(REAL_WAIVER_FILE)});\n` +
+      `const fixture = ${JSON.stringify(fixtureMarkdown)};\n` +
+      `const original = fs.readFileSync;\n` +
+      `const isTarget = (p) => {\n` +
+      `  if (typeof p !== 'string') return false;\n` +
+      `  try { return fs.realpathSync(p) === target; } catch { return false; }\n` +
+      `};\n` +
+      `fs.readFileSync = function (p, ...rest) {\n` +
+      `  return isTarget(p) ? fixture : original.call(this, p, ...rest);\n` +
+      `};\n` +
+      `syncBuiltinESMExports();\n`,
   );
 });
 
 afterAll(() => {
   rmSync(fakeBin, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });
-  rmSync(fixtureRoot, { recursive: true, force: true });
+  rmSync(fixtureDir, { recursive: true, force: true });
 });
 
 /**
@@ -107,8 +133,8 @@ function runGate(
 ): { status: number | null; stdout: string; stderr: string } {
   installFakeNpm(stdout, { code, stderr, delayMs });
 
-  const script = realWaiverFile ? AUDIT_SCRIPT : fixtureScript;
-  const res = spawnSync(process.execPath, [script, ...extraArgs], {
+  const preload = realWaiverFile ? [] : ['--import', pathToFileURL(waiverPreload).href];
+  const res = spawnSync(process.execPath, [...preload, AUDIT_SCRIPT, ...extraArgs], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     env: {
