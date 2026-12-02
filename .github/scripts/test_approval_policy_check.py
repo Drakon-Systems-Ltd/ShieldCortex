@@ -1067,6 +1067,27 @@ class V32Rules(unittest.TestCase):
         ok2 = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: (reports/p/1-sol.md), `reports/p/1-opus.md`." % HEAD
         self.assertEqual(run(self.sec(ok2))["state"], "success", run(self.sec(ok2))["reasons"])
 
+    def test_r14_any_non_path_entry_voids_the_reports_field(self):  # Daybreak #288 r4 F1, Sol #1200 r4 F1
+        # Structural rule (DECISIONS 2026-12-01 08:37Z): a `reports:` field holds report paths only; ANY entry
+        # that is not a report path cancels the whole field (fails closed), whatever its punctuation.
+        for word in ("TBD?", "none?", "(none?)", "n/a?", "TBD!", "none!!", "TBD…", "none...", "TBD？", "none‽",
+                     "¿n/a?", "«none»", "“TBD”", "none。", "blah", "and", "(no blockers)", "(daybreak skipped)",
+                     "see-thread", "sol", "—", "&", "reports/p/1-sol.md?", "https://x.test/reports/p/1.md"):
+            for where in ("%s, reports/p/1-sol.md, reports/p/1-opus.md", "reports/p/1-sol.md, reports/p/1-opus.md %s",
+                          "reports/p/1-sol.md %s reports/p/1-opus.md"):
+                val = where % word
+                body = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: %s" % (HEAD, val)
+                self.assertIn("from seat(s): opus, sol", self.reasons(self.sec(body)), val)
+            self.assertEqual(apc.listed_reports(["reports: reports/p/1-sol.md %s" % word]), [], word)
+        # path-only lines keep working, with commas, spaces, wrapping or a trailing full stop
+        for val in ("reports/p/1-sol.md, reports/p/1-opus.md", "reports/p/1-sol.md reports/p/1-opus.md",
+                    "`reports/p/1-sol.md`, (reports/p/1-opus.md).", "./reports/p/1-sol.md,reports/p/1-opus.md"):
+            body = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: %s" % (HEAD, val)
+            self.assertEqual(run(self.sec(body))["state"], "success", (val, run(self.sec(body))["reasons"]))
+        # a voided `reports:` field leaves a seat field's own inline report standing
+        ok = "REVIEW head %s | sol: APPROVE reports/p/1-sol.md | opus: APPROVE reports/p/1-opus.md | reports: TBD?" % HEAD
+        self.assertEqual(run(self.sec(ok))["state"], "success", run(self.sec(ok))["reasons"])
+
     def test_r12_listed_reports_need_a_directory(self):  # Opus #287 r2 F6
         for val in ("sol-6.2, opus-5.5", "claude-opus-5.5 gpt-6.2-sol", "sol.md opus.md"):
             body = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: %s" % (HEAD, val)

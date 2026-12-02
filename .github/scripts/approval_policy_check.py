@@ -48,8 +48,9 @@ the line's `reports:` field whose file name names that seat (an alias as a whole
 directory, a shared file, or one report cited for two seats fills no seat.
 v3.2 panel rounds 1-3: every cited report must be a file path (an extension, no trailing slash; wrapping Markdown
 and trailing punctuation stripped; a `reports:` entry also needs a directory), parsed as a whole token and compared
-after one normalisation (`./`, `a/./b`, letter case). Placeholder words in `reports:` void the field, also when
-wrapped or punctuated (`(none)`, `TBD.`, round 3); the same word inside a path does not. Each seat field binds
+after one normalisation (`./`, `a/./b`, letter case). A `reports:` field holds report paths ONLY: any entry that
+is not one (`TBD?`, `(none)`, a bare word, a note) voids the whole field (round 5, structural); a word inside a
+path is part of the path. Each seat field binds
 only its own report; an inline report whose file name names another seat binds nothing. A report that one seat
 cited in any exact-head APPROVE is never another seat's: each APPROVE citing it is disqualified (only those), and a
 disqualified APPROVE lifts no block. A seat
@@ -559,33 +560,19 @@ def _report_tokens(text):
     return [(t, report_path(t)) for t in re.split(r"[\s,]+", text) if t]
 
 
-def _bare_word(token):
-    """One non-path token with wrapping Markdown/brackets and trailing punctuation removed (r3, Sol F7/F8:
-    `(none)`, `TBD.`, `[n/a]` are the placeholders none, TBD, n/a)."""
-    w = token
-    for _ in range(4):
-        w2 = w.strip("`'\"<>()[]{}*_").rstrip(".,;:!").strip("`'\"<>()[]{}*_")
-        if w2 == w:
-            break
-        w = w2
-    return w if w else token
-
-
 def listed_reports(parts):
-    """The report files in one REVIEW line's `reports:` field (canonical paths). An entry counts only as a file path
-    inside a directory (r2, Opus F6: `sol.md` or `gpt-6.2-sol` is no report). Placeholder wording among the
-    other words (`pending`, `not run`, `none` ...) voids the whole field, but a word inside a path does not (r2).
-    Each other word is tested on its own after wrapping and punctuation are stripped, and the words together
-    for multi-word placeholders, so `(none)` or `TBD.` beside valid paths voids the field too (r3)."""
+    """The report files in one REVIEW line's `reports:` field (canonical paths). The field holds report paths
+    ONLY: every whitespace/comma-separated entry must be a file path inside a directory (r2, Opus F6: `sol.md`
+    or `gpt-6.2-sol` is no report). ANY other entry (a placeholder such as `none`, `TBD?`, `(n/a)`, a bare word,
+    a note, a URL) voids the whole field, whatever its punctuation (r5, structural; DECISIONS 2026-12-01 08:37Z:
+    any entry that is not a real report link invalidates the seat list). A word inside a path is part of the
+    path (`reports/pending/1-sol.md` counts)."""
     out = []
     for p in parts:
         if ":" in p and p.split(":", 1)[0].strip().lower() == "reports":
             toks = _report_tokens(p.split(":", 1)[1])
-            files = [r for _t, r in toks if r and "/" in r]
-            bare = [_bare_word(t) for t, r in toks if not (r and "/" in r)]
-            void = any(EMPTY_EVIDENCE_RX.search(w) for w in bare) or (bare and EMPTY_EVIDENCE_RX.search(" ".join(bare)))
-            if files and not void:
-                out += files
+            if toks and all(r and "/" in r for _t, r in toks):
+                out += [r for _t, r in toks]
     return out
 
 
@@ -1100,7 +1087,8 @@ def evaluate(policy, pr, files, reviews, comments, checks, statuses, load_conten
     if missing or (req["any_seats"] and have_any < req["any_seats"]):
         # why a posted APPROVE did not count (SCI#277 b)
         for s in ev["unbound"]:
-            fails.append("seat %s APPROVE at %s cites no report of its own" % (s, head[:7]))
+            fails.append("seat %s APPROVE at %s cites no report of its own (a `reports:` field holding anything but "
+                         "report paths counts for no seat)" % (s, head[:7]))
         if ev["shared"]:
             fails.append("APPROVE of seat(s) %s cites a report another seat also cited: each seat must cite its own report"
                          % ", ".join(ev["shared"]))
