@@ -1987,6 +1987,35 @@ async function checkMemoryStats(): Promise<CheckResult> {
  *
  * Exported for tests, in the style of runMemoryStatsCheck.
  */
+/** Total memories and how many carry no vector. Read-only; loads no model. */
+function countEmbeddings(db: { prepare(sql: string): { get(): unknown } }): { total: number; missing: number } {
+  const total = (db.prepare('SELECT COUNT(*) as count FROM memories').get() as { count: number }).count;
+  const missing = (db.prepare('SELECT COUNT(*) as count FROM memories WHERE embedding IS NULL').get() as { count: number }).count;
+  return { total, missing };
+}
+
+/**
+ * #1201: informational vectorless count for a Semantic coverage row that skips
+ * the coverage verdict. The same read-only count query as the full check; no
+ * model, no status change, no advice. Empty when the database is absent,
+ * unreadable, empty or the query fails, so the row never gets worse for it.
+ */
+function vectorlessNote(dbPath: string): string {
+  if (databasePrerequisite('Semantic coverage', dbPath)) return '';
+  try {
+    const Database = require('better-sqlite3');
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      const { total, missing } = countEmbeddings(db);
+      return total === 0 ? '' : ` ${missing} of ${total} memories have no vector (informational; keyword search still finds them).`;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return '';
+  }
+}
+
 export function runSemanticCoverageCheck(dbPath: string): CheckResult {
   const label = 'Semantic coverage';
   const prerequisite = databasePrerequisite(label, dbPath);
@@ -1996,12 +2025,11 @@ export function runSemanticCoverageCheck(dbPath: string): CheckResult {
     const Database = require('better-sqlite3');
     const db = new Database(dbPath, { readonly: true });
     try {
-      const total = (db.prepare('SELECT COUNT(*) as count FROM memories').get() as { count: number }).count;
+      const { total, missing } = countEmbeddings(db);
       if (total === 0) {
         return { label, status: 'pass', message: 'no memories stored yet' };
       }
 
-      const missing = (db.prepare('SELECT COUNT(*) as count FROM memories WHERE embedding IS NULL').get() as { count: number }).count;
       const embedded = total - missing;
       const pct = Math.round((missing / total) * 100);
 
@@ -2068,6 +2096,8 @@ export async function checkSemanticCoverageAt(
     home?: string;
     /** Injected package resolve. Default matches ESM import(), not require(). */
     resolve?: (spec: string) => string;
+    /** Injected onnxruntime-node binding probe (#1201). */
+    nativeBinding?: OptionalMlNativeBindingProbe;
   } = {},
 ): Promise<CheckResult> {
   const label = 'Semantic coverage';
@@ -2075,13 +2105,13 @@ export async function checkSemanticCoverageAt(
   // must not fall through to "that would download model.onnx".
   const blocked = optionalMlUseBlock(opts);
   if (blocked) {
-    return {
-      label,
-      status: 'pass',
-      message: blocked === 'disabled'
-        ? 'embeddings are intentionally disabled via SHIELDCORTEX_SKIP_EMBEDDINGS=1 — coverage skipped (see the Optional ML stack row). A backfill cannot run while that flag is set.'
-        : 'optional package is not installed — coverage skipped (see the Optional ML stack row). A backfill cannot load without that package.',
-    };
+    const message = blocked.kind === 'disabled'
+      ? 'embeddings are intentionally disabled via SHIELDCORTEX_SKIP_EMBEDDINGS=1 — coverage skipped (see the Optional ML stack row). A backfill cannot run while that flag is set.'
+      : blocked.kind === 'missing'
+        ? 'optional package is not installed — coverage skipped (see the Optional ML stack row). A backfill cannot load without that package.'
+        : `${nativeBuildGapText(blocked)} — coverage skipped (see the Optional ML stack row). A backfill cannot load the model on this machine.` +
+          vectorlessNote(dbPath);
+    return { label, status: 'pass', message };
   }
   try {
     const { inspectEmbeddingReadiness } = await import('../embeddings/model-cache.js');
@@ -9989,6 +10019,52 @@ export interface OptionalMlProbe {
   env?: Record<string, string | undefined>;
   /** Injected. Production uses {@link defaultResolveOptionalMlPackage}. */
   resolve?: OptionalMlResolve;
+  /** Injected. Production uses {@link defaultOptionalMlNativeBinding}. */
+  nativeBinding?: OptionalMlNativeBindingProbe;
+}
+
+/**
+ * #1201. Whether onnxruntime-node, as the resolved transformers entry would
+ * require it, has a native binding for this platform. 'unknown' means the
+ * probe could not see the layout it knows; doctor then claims nothing.
+ */
+export type OptionalMlNativeBinding =
+  | { state: 'present' }
+  | { state: 'absent'; target: string; version: string | null }
+  | { state: 'unknown' };
+
+export type OptionalMlNativeBindingProbe = (resolvedEntry: string) => OptionalMlNativeBinding;
+
+/**
+ * onnxruntime-node 1.24+ ships no darwin/x64 prebuild. On an Intel Mac the
+ * optional package installs, resolves and has every JS file, and still cannot
+ * load: transformers requires onnxruntime-node at import, and its
+ * dist/binding.js requires ../bin/napi-v6/<platform>/<arch>/onnxruntime_binding.node.
+ * That throws before any model download. This stats the same file from the
+ * same resolution point (transformers' own require). It does not import or
+ * load anything. No bin/napi-v6 directory at all means a layout this probe does
+ * not know, so it reports 'unknown' rather than a missing build on every host.
+ */
+function defaultOptionalMlNativeBinding(resolvedEntry: string): OptionalMlNativeBinding {
+  try {
+    const from = resolvedEntry.startsWith('file:') ? new URL(resolvedEntry) : resolvedEntry;
+    const ortMain = createRequire(from).resolve('onnxruntime-node');
+    const ortRoot = path.dirname(path.dirname(ortMain));
+    const napiDir = path.join(ortRoot, 'bin', 'napi-v6');
+    if (!fs.statSync(napiDir).isDirectory()) return { state: 'unknown' };
+    const binding = path.join(napiDir, process.platform, process.arch, 'onnxruntime_binding.node');
+    if (fs.existsSync(binding)) return { state: 'present' };
+    let version: string | null = null;
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(ortRoot, 'package.json'), 'utf8')) as { version?: unknown };
+      if (typeof pkg.version === 'string') version = pkg.version;
+    } catch {
+      // Version is only display text; the missing binding is the finding.
+    }
+    return { state: 'absent', target: `${process.platform}/${process.arch}`, version };
+  } catch {
+    return { state: 'unknown' };
+  }
 }
 
 /**
@@ -9998,7 +10074,7 @@ export interface OptionalMlProbe {
  * condition the worker loads (package exports `node.import` →
  * dist/transformers.node.mjs). `createRequire().resolve` is a different
  * contract: this package is `"type": "module"` and its `require` condition
- * points at dist/transformers.node.cjs. Both files exist in the pinned 3.8.1,
+ * points at dist/transformers.node.cjs. Both files exist in 3.8.1 and 4.3.2,
  * so a require-resolve would pass on a complete install, but a missing CJS
  * entry must not be reported as a missing package while the ESM entry the
  * runtime imports is a file on disk. Resolution is not presence:
@@ -10040,24 +10116,60 @@ function resolvedOptionalMlFileExists(resolved: string): boolean {
   }
 }
 
-function optionalMlPackagePresent(resolve?: OptionalMlResolve): boolean {
+/** The resolved ESM entry when it is a file on disk, else null. */
+function optionalMlPresentEntry(resolve?: OptionalMlResolve): string | null {
   try {
-    return resolvedOptionalMlFileExists(resolveOptionalMlPackage(resolve));
+    const resolved = resolveOptionalMlPackage(resolve);
+    return resolvedOptionalMlFileExists(resolved) ? resolved : null;
   } catch {
-    return false;
+    return null;
   }
 }
+
+/** #1201: the platform the native binding is missing for, or null. */
+function optionalMlNativeBuildGap(
+  entry: string,
+  opts: OptionalMlProbe,
+): { target: string; version: string | null } | null {
+  const probe = (opts.nativeBinding ?? defaultOptionalMlNativeBinding)(entry);
+  return probe.state === 'absent' ? { target: probe.target, version: probe.version } : null;
+}
+
+type OptionalMlBlock =
+  | { kind: 'missing' }
+  | { kind: 'disabled' }
+  | { kind: 'no-native-build'; target: string; version: string | null };
 
 /**
  * Shared gate for the cache and coverage rows. One presence helper, not a
  * second copy of the resolve call. 'disabled' wins over 'missing': an
  * intentional opt-out is not a failed install. A missing exported file is
- * 'missing', so those rows do not promise a download.
+ * 'missing', so those rows do not promise a download. A present package whose
+ * onnxruntime-node has no binding for this platform (#1201, Intel Macs) fails
+ * at import, before any download, so those rows must not promise one either.
  */
-function optionalMlUseBlock(opts: OptionalMlProbe = {}): 'missing' | 'disabled' | null {
-  if (embeddingsIntentionallyDisabled(opts.env)) return 'disabled';
-  if (!optionalMlPackagePresent(opts.resolve)) return 'missing';
-  return null;
+function optionalMlUseBlock(opts: OptionalMlProbe = {}): OptionalMlBlock | null {
+  if (embeddingsIntentionallyDisabled(opts.env)) return { kind: 'disabled' };
+  const entry = optionalMlPresentEntry(opts.resolve);
+  if (entry === null) return { kind: 'missing' };
+  const gap = optionalMlNativeBuildGap(entry, opts);
+  return gap ? { kind: 'no-native-build', ...gap } : null;
+}
+
+/**
+ * A bounded semver-shaped onnxruntime-node version. The value comes from the
+ * installed package.json and is display text only: anything else is omitted,
+ * never echoed, so junk or overlong metadata cannot swamp the warning.
+ */
+const DISPLAYABLE_ORT_VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[0-9A-Za-z.-]{1,40})?$/;
+
+/** Display text for a missing onnxruntime-node build. */
+function nativeBuildGapText(gap: { target: string; version: string | null }): string {
+  const ort =
+    gap.version !== null && DISPLAYABLE_ORT_VERSION.test(gap.version)
+      ? `onnxruntime-node ${gap.version}`
+      : 'onnxruntime-node';
+  return `${ort} has no native build for ${gap.target}`;
 }
 
 /**
@@ -10077,7 +10189,8 @@ function optionalMlUseBlock(opts: OptionalMlProbe = {}): 'missing' | 'disabled' 
 export async function checkOptionalMlStack(opts: OptionalMlProbe = {}): Promise<CheckResult> {
   const label = 'Optional ML stack';
   const skipped = embeddingsIntentionallyDisabled(opts.env);
-  const present = optionalMlPackagePresent(opts.resolve);
+  const entry = optionalMlPresentEntry(opts.resolve);
+  const present = entry !== null;
   if (!present && !skipped) {
     return {
       label,
@@ -10110,6 +10223,26 @@ export async function checkOptionalMlStack(opts: OptionalMlProbe = {}): Promise<
         'Package presence only — model cache and inference were not checked.',
     };
   }
+  // #1201: present is not loadable. WARN, not FAIL: nothing is broken that a
+  // repair would mend, memories are still saved and keyword search works.
+  const gap = entry === null ? null : optionalMlNativeBuildGap(entry, opts);
+  if (gap) {
+    const intelMac = gap.target === 'darwin/x64';
+    return {
+      label,
+      status: 'warn',
+      message:
+        `@huggingface/transformers is installed, but ${nativeBuildGapText(gap)}, so it cannot load` +
+        (intelMac ? ' (onnxruntime-node stopped shipping Intel Mac builds in 1.24)' : '') + '. ' +
+        'Semantic recall, dedup and the semantic-analysis defence layer are unavailable on this machine; ' +
+        'memories are still saved and found by keyword search. No model is downloaded: the import fails first.',
+      fix: intelMac
+        ? 'No reinstall or cache repair restores this on an Intel Mac. x64 Node under Rosetta on Apple silicon also reports darwin/x64: install arm64 Node to fix that case. ' +
+          'To acknowledge it and quiet this row, set SHIELDCORTEX_SKIP_EMBEDDINGS=1.'
+        : `Reinstall so the optional package is complete. If ${gap.target} is still missing afterwards, onnxruntime-node does not ship it; ` +
+          'set SHIELDCORTEX_SKIP_EMBEDDINGS=1 to acknowledge it. Do not repair the model cache or the database for this row.',
+    };
+  }
   return {
     label,
     status: 'pass',
@@ -10132,7 +10265,7 @@ export async function checkModelCache(
   // row; this row must not invent a second, and it must not relabel a missing
   // package as a corrupt cache.
   const blocked = optionalMlUseBlock(opts);
-  if (blocked === 'missing') {
+  if (blocked?.kind === 'missing') {
     return {
       label: 'Embeddings',
       status: 'info',
@@ -10141,13 +10274,22 @@ export async function checkModelCache(
         'This is not a corrupt cache. No download is offered from this row.',
     };
   }
-  if (blocked === 'disabled') {
+  if (blocked?.kind === 'disabled') {
     return {
       label: 'Embeddings',
       status: 'info',
       message:
         'model cache not inspected — embeddings are intentionally disabled via SHIELDCORTEX_SKIP_EMBEDDINGS=1 ' +
         '(see the Optional ML stack row). No download is offered while that flag is set.',
+    };
+  }
+  if (blocked?.kind === 'no-native-build') {
+    return {
+      label: 'Embeddings',
+      status: 'info',
+      message:
+        `model cache not inspected — ${nativeBuildGapText(blocked)} (see the Optional ML stack row), ` +
+        'so the package fails to load before any download. No download is offered from this row.',
     };
   }
   try {
