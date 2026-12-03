@@ -283,6 +283,18 @@ What this does not cover:
 - **Older copies still write unchained rows and still delete rows without a checkpoint.** An old copy that logs an audit event adds a row without chain columns, which `ledger verify` reports as `unchained-row-after-start`. An old copy that runs retention deletes rows without recording a checkpoint, which `ledger verify` reports as a gap. Neither is blocked. The fix is to update or remove old copies.
 - **`shieldcortex doctor` only looks in fixed install locations.** Its `Stale ShieldCortex copies` row reads the `package.json` version of each `shieldcortex` package in the global npm prefixes (`/usr/lib`, `/usr/local/lib`, `/opt/homebrew/lib`, `~/.npm-global/lib`, `~/.local/lib`, and the `lib` directory of each entry listed under `~/.nvm/versions/node`), the npx cache (`~/.npm/_npx/*`) and OpenClaw's npm tree and realtime-plugin copies (`~/.openclaw/npm/node_modules`, `~/.openclaw/npm/projects/*shieldcortex-realtime*`, `~/.openclaw/extensions/*shieldcortex-realtime*`). It warns on any copy at 5.2.1 or older, naming its path and version, and says how to update or remove it. A copy whose version cannot be read is listed as version unknown, and a location it cannot list is reported under "could not inspect". The scan is a read-only enumeration: it lists those directories, follows directory and file symlinks (copies that resolve to the same path are listed once), and reads only the `package.json` of each candidate `shieldcortex` directory. It does not run a copy or open its database, and it does not stop an old copy from starting. It does not search project dependency trees (`node_modules` inside your projects) or other custom locations, so check those yourself. Hermes plugin copies are not ShieldCortex package copies (the plugin reaches ShieldCortex through its local API), so they are not listed.
 
+<a id="legacy-unchained-hook-rows"></a>
+
+## Legacy unchained hook rows
+
+ShieldCortex 5.22.2 and earlier wrote the hook's audit row for a refused auto-capture (and for a hook whose defence pipeline could not run) without chain columns. On a database whose chain had started, `shieldcortex ledger verify` reports those rows as `unchained-row-after-start`.
+
+From the next release the hook writes those rows into the chain, and `ledger verify` recognises rows of the old writer's exact shape: every chain column empty, a `BLOCK` with the writer's fixed values, a hook source (`session-end-hook`, `pre-compact-hook`, `stop-hook` or `hook`), and a reason that starts `Refused auto-capture:`, `pipeline_error:` or is `defence_pipeline_unavailable: dist build missing`. It lists them with cause `legacy-unchained-hook-row` and their row ids.
+
+- **The ledger still reads INCONSISTENT and `ledger verify` still exits 1.** The rows are outside the chain, so they are not tamper-evident and the classification does not vouch for them. It only says which writer produced rows of that shape.
+- **`shieldcortex doctor` warns instead of failing** when every problem in the report has a named legacy cause. Any other unchained row, or any other problem, still fails the row.
+- **Do not delete or edit the rows.** They are refusal records with no memory content. Removing them would leave a different, unexplained trace, and editing the ledger to make it read consistent defeats the point of it. Update every ShieldCortex copy on the host so no new ones are written.
+
 <a id="policy-lock"></a>
 
 ## Policy lock

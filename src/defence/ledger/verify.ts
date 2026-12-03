@@ -49,8 +49,49 @@ export interface LedgerProblem {
   seq: number | null;
   kind: LedgerProblemKind;
   detail: string;
-  cause?: 'legacy-project-backfill';
+  cause?: LedgerProblemCause;
 }
+
+/**
+ * A named, documented explanation for a problem. A cause never clears a
+ * problem: the report stays INCONSISTENT and `ledger verify` still exits 1.
+ *   - legacy-project-backfill: an older copy (5.2.1 or earlier) filled in
+ *     `project` on chained rows (#795).
+ *   - legacy-unchained-hook-row: the hook block-audit writer in
+ *     scripts/lib/save-memory.mjs (5.22.2 and earlier) did a raw INSERT that
+ *     skipped the chain, for an auto-capture refusal or a pipeline fallback.
+ *     Those rows are refusal records with no memory content; they are outside
+ *     the chain, so they are not tamper-evident and nothing here vouches for
+ *     them. The rows are reported, never rewritten, re-chained or deleted.
+ */
+export type LedgerProblemCause = 'legacy-project-backfill' | 'legacy-unchained-hook-row';
+
+/**
+ * The exact row shape the pre-fix hook writer produced: every chain column
+ * NULL, a BLOCK with the writer's constant fields, a known hook identifier,
+ * and one of its three reason forms. Anything that differs in any field stays
+ * an unexplained `unchained-row-after-start`.
+ */
+export const LEGACY_UNCHAINED_HOOK_ROW_SQL = `(
+  ledger_id IS NULL AND epoch IS NULL AND seq IS NULL AND prev_hash IS NULL
+  AND content_digest IS NULL AND row_hash IS NULL
+  AND firewall_result = 'BLOCK' AND memory_id IS NULL
+  AND trust_score = 0 AND sensitivity_level = 'INTERNAL'
+  AND anomaly_score = 0 AND pipeline_duration_ms = 0 AND fragmentation_score IS NULL
+  AND operation IS NULL AND content_hash IS NULL
+  AND source_attested IS NULL AND risk_modifier IS NULL
+  AND source_identifier IN ('session-end-hook', 'pre-compact-hook', 'stop-hook', 'hook')
+  AND (
+    (source_type = 'memory_candidate' AND reason LIKE 'Refused auto-capture: %')
+    OR (source_type = 'hook' AND (reason = 'defence_pipeline_unavailable: dist build missing' OR reason LIKE 'pipeline_error: %'))
+  )
+)`;
+
+const LEGACY_IDS_SHOWN = 20;
+
+const LEGACY_HOOK_ROW_EXPLANATION =
+  'likely cause: the hook block-audit writer in ShieldCortex 5.22.2 or earlier wrote auto-capture refusal / fallback rows with a raw INSERT that skipped the chain; '
+  + 'the rows match that writer\'s exact shape, carry no memory content, and are not tamper-evident (outside the chain). Upgrade every copy on this host; do not delete or edit the rows.';
 
 export interface LedgerEpochInfo {
   epoch: number;
@@ -238,8 +279,33 @@ export function verifyLedger(
     const after = db.prepare('SELECT COUNT(*) AS c, MIN(id) AS m FROM defence_audit WHERE seq IS NULL AND id > ?')
       .get(meta.unchained_max_id) as { c: number; m: number | null };
     if (after.c > 0) {
-      problem(null, null, 'unchained-row-after-start',
-        `${after.c} defence_audit row(s) without chain columns were written after the chain started (first id ${after.m})`);
+      // Split off the rows that carry the exact shape of the hook block-audit
+      // writer that skipped the chain (scripts/lib/save-memory.mjs before this
+      // fix). They are still outside the chain — still a problem, still
+      // INCONSISTENT — but they get a named cause instead of reading as an
+      // edit. Rows that do not match the signature exactly stay unexplained.
+      const legacy = db.prepare(
+        `SELECT COUNT(*) AS c, MIN(id) AS m FROM defence_audit WHERE seq IS NULL AND id > ? AND ${LEGACY_UNCHAINED_HOOK_ROW_SQL}`,
+      ).get(meta.unchained_max_id) as { c: number; m: number | null };
+      const shown = legacy.c > 0
+        ? (db.prepare(
+          `SELECT id FROM defence_audit WHERE seq IS NULL AND id > ? AND ${LEGACY_UNCHAINED_HOOK_ROW_SQL} ORDER BY id LIMIT ${LEGACY_IDS_SHOWN}`,
+        ).all(meta.unchained_max_id) as { id: number }[]).map((r) => r.id)
+        : [];
+      const ids = `${shown.join(', ')}${legacy.c > shown.length ? `, … (${legacy.c - shown.length} more)` : ''}`;
+      const other = after.c - legacy.c;
+      if (other > 0) {
+        const firstOther = db.prepare(
+          `SELECT MIN(id) AS m FROM defence_audit WHERE seq IS NULL AND id > ? AND NOT (${LEGACY_UNCHAINED_HOOK_ROW_SQL})`,
+        ).get(meta.unchained_max_id) as { m: number | null };
+        problem(null, null, 'unchained-row-after-start',
+          `${other} defence_audit row(s) without chain columns were written after the chain started (first id ${firstOther.m})`);
+      }
+      if (legacy.c > 0) {
+        problem(null, null, 'unchained-row-after-start',
+          `${legacy.c} defence_audit row(s) without chain columns were written after the chain started (ids ${ids})`,
+          'legacy-unchained-hook-row');
+      }
     }
   }
 
@@ -499,6 +565,22 @@ export function allProblemsAreLegacyProjectBackfill(r: LedgerReport): boolean {
     r.problems.every((p) => p.cause === 'legacy-project-backfill');
 }
 
+/**
+ * True only when the report is inconsistent and EVERY problem carries a named
+ * legacy cause (any mix of them). Used to downgrade the doctor row from fail
+ * to warn; the CLI still reports INCONSISTENT and exits 1.
+ */
+export function allProblemsHaveLegacyCause(r: LedgerReport): boolean {
+  return r.status === 'inconsistent' && r.problems.length > 0 && r.problems.every((p) => p.cause !== undefined);
+}
+
+/** True when the report has at least one problem explained as a legacy unchained hook row. */
+export function hasLegacyUnchainedHookRows(r: LedgerReport): boolean {
+  return r.problems.some((p) => p.cause === 'legacy-unchained-hook-row');
+}
+
+export { LEGACY_HOOK_ROW_EXPLANATION };
+
 function displayDetail(p: LedgerProblem, wholeReportIsBackfill: boolean): string {
   return wholeReportIsBackfill && p.cause === 'legacy-project-backfill'
     ? 'row matches its digest once project is reset to NULL; likely cause: an older ShieldCortex copy (5.2.1 or earlier) filled in project; no digest field other than project changed'
@@ -514,10 +596,13 @@ export function summariseLedgerReport(r: LedgerReport): string {
   if (r.status === 'inconsistent') {
     const f = r.firstBad!;
     const wholeReportIsBackfill = allProblemsAreLegacyProjectBackfill(r);
+    const allExplained = !wholeReportIsBackfill && allProblemsHaveLegacyCause(r);
     return `inconsistent — first bad: ${where(f)} (${f.kind}: ${displayDetail(f, wholeReportIsBackfill)}); ${r.problems.length} problem(s)` +
       (wholeReportIsBackfill
         ? '; every problem is likely explained by a legacy project backfill (an older ShieldCortex copy, 5.2.1 or earlier, filled in project on chained rows; no digest field other than project changed)'
-        : '');
+        : allExplained
+          ? `; every problem has a named legacy cause (${[...new Set(r.problems.map((p) => p.cause))].join(', ')}); see \`shieldcortex ledger verify\``
+          : '');
   }
   const head = r.head ? `head epoch ${r.head.epoch} seq ${r.head.seq}` : 'no head';
   const extras: string[] = [];
@@ -542,9 +627,16 @@ export function formatLedgerReport(r: LedgerReport): string {
   if (r.problems.length) {
     out.push('  Problems:');
     const wholeReportIsBackfill = allProblemsAreLegacyProjectBackfill(r);
-    for (const p of r.problems) out.push(`    - ${where(p)}: ${p.kind}${wholeReportIsBackfill && p.cause ? ` [cause: ${p.cause}]` : ''} — ${displayDetail(p, wholeReportIsBackfill)}`);
+    // A legacy-unchained-hook-row cause is shown whatever else is wrong: it is
+    // decided per row from an exact shape, not inferred from the whole report.
+    const showCause = (p: LedgerProblem): boolean =>
+      (wholeReportIsBackfill && p.cause !== undefined) || p.cause === 'legacy-unchained-hook-row';
+    for (const p of r.problems) out.push(`    - ${where(p)}: ${p.kind}${showCause(p) ? ` [cause: ${p.cause}]` : ''} — ${displayDetail(p, wholeReportIsBackfill)}`);
     if (wholeReportIsBackfill) {
       out.push('  Likely cause: an older ShieldCortex copy (5.2.1 or earlier) filled in `project` on chained rows; no digest field other than `project` changed in those rows; find and remove or upgrade the old copy before any repair.');
+    }
+    if (hasLegacyUnchainedHookRows(r)) {
+      out.push(`  Legacy unchained hook rows: ${LEGACY_HOOK_ROW_EXPLANATION}`);
     }
   }
   const u = r.unchainedHistory;

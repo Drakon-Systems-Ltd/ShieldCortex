@@ -178,6 +178,8 @@ export async function saveAutoExtractedMemory(db, memory, project, opts = {}) {
   const source = { type: 'hook', identifier: sourceIdentifier };
 
   const defence = await loadDefenceModules(db);
+  // Every audit row below is a chained append (#617); see writeBlockAudit().
+  await loadChainModule();
 
   if (!defence) {
     writeFallbackAudit(db, memory, project, sourceIdentifier, 'defence_pipeline_unavailable: dist build missing');
@@ -625,34 +627,79 @@ function insertQuarantineRow(db, memory, project, source, result) {
  * it — attributing it to the hook would be the same mistake wearing a
  * different label. Leave NULL — do not "fix" these into accruing rows.
  */
-function writeBlockAudit(db, { project, sourceType, sourceIdentifier, reason, indicators, patterns }) {
-  try {
-    db.prepare(`
-      INSERT INTO defence_audit (
-        memory_id, project, timestamp,
-        source_type, source_identifier,
-        trust_score, sensitivity_level, firewall_result,
-        anomaly_score, threat_indicators, blocked_patterns,
-        reason, fragmentation_score, pipeline_duration_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'BLOCK', ?, ?, ?, ?, ?, ?)
-    `).run(
-      null,
-      project || null,
-      new Date().toISOString(),
-      sourceType,
-      sourceIdentifier,
-      0,
-      'INTERNAL',
-      0,
-      JSON.stringify(indicators ?? []),
-      JSON.stringify(patterns ?? []),
-      reason,
-      null,
-      0,
+function writeBlockAudit(db, { project, sourceType, sourceIdentifier, reason, indicators, patterns }, chain = _chainCache) {
+  const values = {
+    memory_id: null,
+    project: project || null,
+    timestamp: new Date().toISOString(),
+    source_type: sourceType,
+    source_identifier: sourceIdentifier,
+    trust_score: 0,
+    sensitivity_level: 'INTERNAL',
+    firewall_result: 'BLOCK',
+    anomaly_score: 0,
+    threat_indicators: JSON.stringify(indicators ?? []),
+    blocked_patterns: JSON.stringify(patterns ?? []),
+    reason,
+    fragmentation_score: null,
+    pipeline_duration_ms: 0,
+  };
+
+  // Chained append (#617): the SAME helper src/defence/audit/logger.ts uses, so
+  // seq, prev_hash, content_digest and row_hash are set inside one BEGIN
+  // IMMEDIATE transaction under the SQLite write lock. A raw INSERT here is what
+  // left `unchained-row-after-start` rows on clawdbot1 (ids 65980, 66102).
+  // On a database with no ledger tables the helper does a plain INSERT itself.
+  if (chain && typeof chain.insertChainedAuditRow === 'function') {
+    try {
+      chain.insertChainedAuditRow(db, values);
+    } catch (err) {
+      // Never raise into the hook. Count the loss the same way logAudit does so
+      // a later chained write in this process records a lost-coverage marker.
+      try { chain.noteAuditWriteFailure?.(err); } catch { /* best effort */ }
+      process.stderr.write('[shieldcortex save-memory] audit row not written (chained append failed)\n');
+    }
+    return;
+  }
+
+  // No chain writer (dist build missing or too old to have one). A raw row is
+  // only correct on a database whose chain has not started: written after the
+  // start it is, by definition, a row outside the chain and `ledger verify`
+  // would rightly call the ledger INCONSISTENT. So refuse to forge one and say
+  // so on stderr — the same stderr register as every other degrade line here.
+  if (hasChainStarted(db)) {
+    process.stderr.write(
+      '[shieldcortex save-memory] audit row not written: the chained ledger has started but the chain writer is unavailable (dist build missing?)\n',
     );
+    return;
+  }
+  try {
+    const cols = Object.keys(values);
+    db.prepare(
+      `INSERT INTO defence_audit (${cols.join(', ')}) VALUES (${cols.map((c) => `@${c}`).join(', ')})`,
+    ).run(values);
   } catch {
     // Schema may be older than the audit columns. Better silent here than
     // raising into the hook — the stderr line above carries the signal.
+  }
+}
+
+/**
+ * Test seam: writeBlockAudit with an explicit chain writer (`null` = none, as
+ * on a missing or pre-#617 dist). Not used by any hook.
+ */
+export function __writeBlockAuditForTests(db, fields, chain) {
+  writeBlockAudit(db, fields, chain);
+}
+
+/** True when this database has a ledger_meta row (the chain has started). */
+function hasChainStarted(db) {
+  try {
+    const t = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='ledger_meta'").get();
+    if (!t) return false;
+    return db.prepare('SELECT 1 FROM ledger_meta WHERE id = 1').get() !== undefined;
+  } catch {
+    return false;
   }
 }
 
@@ -1013,6 +1060,33 @@ async function disposeEmbedderWithinBudget() {
 let _defenceCache = null;
 let _defenceCacheKey = null;
 let _getDatabase = null;
+let _chainCache = null;
+
+/**
+ * The chained-ledger writer from dist (#617), loaded on its own so that every
+ * audit row this file writes — refusal AND fallback — goes through the same
+ * chained append as logAudit(), even when the pipeline itself failed to load.
+ * Imported AFTER loadDefenceModules() (never concurrently with it) for the
+ * reason given there: a second concurrent import of a half-linked graph can
+ * fail under a VM module loader. Same URL as the pipeline's own import of it,
+ * so it is the same module instance (one pending lost-coverage state).
+ */
+async function loadChainModule() {
+  if (_chainCache) return _chainCache;
+  const here = dirname(fileURLToPath(import.meta.url));
+  const chainUrl = pathToFileURL(resolve(here, '..', '..', 'dist', 'defence', 'ledger', 'chain.js')).href;
+  try {
+    const mod = await import(chainUrl);
+    if (typeof mod.insertChainedAuditRow !== 'function') return null;
+    _chainCache = {
+      insertChainedAuditRow: mod.insertChainedAuditRow,
+      noteAuditWriteFailure: typeof mod.noteAuditWriteFailure === 'function' ? mod.noteAuditWriteFailure : null,
+    };
+    return _chainCache;
+  } catch {
+    return null;
+  }
+}
 
 async function loadDefenceModules(db) {
   // Resolve the dist build relative to this file's location. save-memory.mjs

@@ -29,9 +29,12 @@ export {
   formatLedgerReport,
   summariseLedgerReport,
   allProblemsAreLegacyProjectBackfill,
+  allProblemsHaveLegacyCause,
+  hasLegacyUnchainedHookRows,
+  LEGACY_UNCHAINED_HOOK_ROW_SQL,
   LEDGER_LIMITS_STATEMENT,
   CHECKPOINT_COMMITMENT,
 } from './verify.js';
-export type { LedgerReport, LedgerProblem, LedgerStatus } from './verify.js';
+export type { LedgerReport, LedgerProblem, LedgerProblemCause, LedgerStatus } from './verify.js';
 export { resolveLedgerConfig, DEFAULT_HEARTBEAT_MINUTES } from './config.js';
 export type { LedgerConfig } from './config.js';

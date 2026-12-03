@@ -1284,7 +1284,9 @@ function missingTriggerFix(state: Exclude<ProjectImmutabilityTriggerState, 'ship
  */
 export async function checkChainedLedger(opts: { dbPath?: string } = {}): Promise<CheckResult> {
   const label = 'Chained ledger';
-  const { verifyLedger, summariseLedgerReport, allProblemsAreLegacyProjectBackfill } = await import('../defence/ledger/verify.js');
+  const {
+    verifyLedger, summariseLedgerReport, allProblemsAreLegacyProjectBackfill, allProblemsHaveLegacyCause, LEGACY_HOOK_ROW_EXPLANATION,
+  } = await import('../defence/ledger/verify.js');
   const { resolveLedgerConfig } = await import('../defence/ledger/config.js');
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const Database = require('better-sqlite3');
@@ -1317,6 +1319,17 @@ export async function checkChainedLedger(opts: { dbPath?: string } = {}): Promis
         return { label, status: triggerPresent ? 'warn' : 'fail', message, fix: triggerPresent
           ? `${fix} The cause cannot recur while the protecting trigger is present: the trigger now refuses those changes.`
           : `${fix} ${missingTriggerFix(triggerState as Exclude<ProjectImmutabilityTriggerState, 'shipped'>)}` };
+      }
+      if (allProblemsHaveLegacyCause(report)) {
+        // Every problem has a named cause, and at least one is a legacy
+        // unchained hook row (the whole-backfill case returned above). A
+        // backfill problem in the mix still needs its protecting trigger.
+        const backfillInMix = report.problems.some((p) => p.cause === 'legacy-project-backfill');
+        const triggerState = backfillInMix ? projectImmutabilityTriggerState(db) : 'shipped';
+        const fix = `Every problem has a named legacy cause. ${LEGACY_HOOK_ROW_EXPLANATION} \`shieldcortex ledger verify\` shows the row ids.`;
+        return triggerState === 'shipped'
+          ? { label, status: 'warn', message, fix }
+          : { label, status: 'fail', message, fix: `${fix} ${missingTriggerFix(triggerState as Exclude<ProjectImmutabilityTriggerState, 'shipped'>)}` };
       }
       return { label, status: 'fail', message, fix: 'Run `shieldcortex ledger verify` for the full report; the audit history in this database was edited or rows were removed' };
     }
