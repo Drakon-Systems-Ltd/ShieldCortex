@@ -614,9 +614,16 @@ describe('#854 r2 — proveCrossPlaneHolder: launch chain, namespace, store read
       await expect(prove(direct).result).resolves.toEqual({ verdict: 'same', holder: keyFor(A) });
     });
 
-    it('--resume and duplicated flags naming the one id are still one session', async () => {
-      const t: Table = { 1002: { ppid: GATEWAY, argv: claude('--resume', A, `--session-id=${A}`) } };
+    it('--resume naming the id is one session', async () => {
+      const t: Table = { 1002: { ppid: GATEWAY, argv: claude('--resume', A) } };
       await expect(prove(t).result).resolves.toMatchObject({ verdict: 'same' });
+    });
+
+    // r5 (Sol B-1): exactly ONE session option per hop — the backend never
+    // generates two, even naming the same id (this case was `same` before r5).
+    it('two session options, even naming the one id, are not the backend\'s argv: other', async () => {
+      const t: Table = { 1002: { ppid: GATEWAY, argv: claude('--resume', A, `--session-id=${A}`) } };
+      await expect(prove(t).result).resolves.toEqual({ verdict: 'other' });
     });
 
     it('shim (gateway -> shim -> claude), both naming the id: same', async () => {

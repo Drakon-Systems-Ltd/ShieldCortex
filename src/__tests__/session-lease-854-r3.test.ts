@@ -454,17 +454,15 @@ describe('#854 r3 B3 — Linux-only, lossless argv, real option tokens only', ()
       else await new Promise((r) => setTimeout(r, 10));
     }
     const holder = checkedPid(leaf);
-    try {
-      const res = await proveCrossPlaneHolder({
-        held: { holder: keyFor(A), pid: holder, pidNs: ownPidNs(), timeNs: ownTimeNs(), pidStart: startTimeOf(holder) },
-        host: { sessionId: SID, sessionKey: SK, agentId: AGENT },
-        store: storeOf(liveEntry(A), [{ sessionKey: SK, entry: liveEntry(A) }]) as never,
-        keyFor,
-      } as unknown as Parameters<typeof proveCrossPlaneHolder>[0]);
-      expect(res).not.toMatchObject({ verdict: 'same' });
-    } finally {
-      try { process.kill(holder, 'SIGKILL'); } catch { /* gone */ }
-    }
+    // Cleanup is the shell's process group (fixtureGroups), which the leaf
+    // belongs to — never a pid found by walking /proc (r5, Sol SF-3).
+    const res = await proveCrossPlaneHolder({
+      held: { holder: keyFor(A), pid: holder, pidNs: ownPidNs(), timeNs: ownTimeNs(), pidStart: startTimeOf(holder) },
+      host: { sessionId: SID, sessionKey: SK, agentId: AGENT },
+      store: storeOf(liveEntry(A), [{ sessionKey: SK, entry: liveEntry(A) }]) as never,
+      keyFor,
+    } as unknown as Parameters<typeof proveCrossPlaneHolder>[0]);
+    expect(res).not.toMatchObject({ verdict: 'same' });
   });
 });
 
@@ -539,7 +537,9 @@ describe('#854 r3 B4 — a start time proves death only where the comparison is 
     }
     const gate = evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('someone-else'), dir: stateDir });
     expect(gate?.decision.verdict).toBe('held');
-    expect(gate?.decision.reason).toMatch(/different pid namespace/);
+    // r5 (Sol N-1): an UNKNOWN namespace is said as such, not as "different".
+    expect(gate?.decision.reason).toMatch(/could not read its own pid namespace/);
+    expect(gate?.decision.reason).not.toMatch(/different pid namespace/);
     expect(record()?.holder).toBe(keyFor('writer'));
   });
 
@@ -779,14 +779,32 @@ describe('#854 r4 item 4 — only recognised Claude CLI launch shapes name a ses
     return { first, read };
   }
 
-  it('a hop whose argv changes between the first read and the post-store revalidation: other (original refusal)', async () => {
+  // r5 (Opus N-5): evidence that changed under the proof settles nothing —
+  // unproven (still refused), not `other` (r4 expected `other` here).
+  const PATH_CHANGED = { verdict: 'unproven', why: "the holder's launch path changed while it was being checked" };
+
+  it('a hop whose argv changes between the first read and the post-store revalidation: unproven (refused)', async () => {
     const { first, read } = rereadTable({ 1001: { ppid: GATEWAY, argv: ['node', '/usr/bin/claude', '-p', '--session-id', B] } });
-    await expect(prove(first, { read })).resolves.toEqual({ verdict: 'other' });
+    await expect(prove(first, { read })).resolves.toEqual(PATH_CHANGED);
   });
 
-  it('a hop whose parent link changes between the reads: other', async () => {
+  it('a hop whose parent link changes between the reads: unproven (refused)', async () => {
     const { first, read } = rereadTable({ 1001: { ppid: 4242, argv: ['node', '/usr/bin/claude', '-p', '--session-id', A] } });
-    await expect(prove(first, { read })).resolves.toEqual({ verdict: 'other' });
+    await expect(prove(first, { read })).resolves.toEqual(PATH_CHANGED);
+  });
+
+  it('a hop that is gone on re-read: unproven (refused)', async () => {
+    const first: Record<number, Hop> = {
+      1002: { ppid: 1001, argv: claudeArgv('--session-id', A) },
+      1001: { ppid: GATEWAY, argv: ['node', '/usr/bin/claude', '-p', '--session-id', A] },
+    };
+    let reads = 0;
+    const read = (pid: number) => {
+      if (pid === 1001 && ++reads > 1) return null;
+      const hop = first[pid];
+      return hop ? { uids: [UID, UID, UID, UID], start: START, ...hop } : null;
+    };
+    await expect(prove(first, { read })).resolves.toEqual(PATH_CHANGED);
   });
 
   it('control: an unchanged launch path on re-read proves', async () => {
@@ -802,5 +820,242 @@ describe('#854 r4 item 6 — honest reasons', () => {
     expect(res).toMatchObject({ verdict: 'unproven' });
     expect(res.why).toMatch(/older OpenClaw/);
     expect(res.why).not.toMatch(/stale or pending/);
+  });
+});
+
+// ── fold r5 (seat r3 findings at bbfeb1c9) ──────────────────────────────────
+
+/**
+ * The Claude CLI argv OpenClaw 2026.12.2's claude-cli backend spawns, copied
+ * VERBATIM from a run of the dist's own pipeline (session id, model and paths
+ * are the only substituted values):
+ *   - SUPERVISOR: buildCliArgs (helpers-4MjKwfUw.mjs) over CLAUDE_CLI_DEFAULT_ARGS
+ *     / resumeArgs (cli-backend-Dh_PQEWd.mjs) after injectClaudeMcpConfigArgs
+ *     (prompt-context-DfvD6HAr.mjs), the skills `--plugin-dir`
+ *     (prepare.runtime-XGO0kFGL.mjs) and resolveClaudeCliExecutionArgs
+ *     (cli-shared-ClMkET7D.mjs: hostOwnedTools exec -> `Bash` denied; effort;
+ *     fast mode; restricted tool availability; exclude-dynamic sections);
+ *   - TRANSPORT (the plugin agent-turn path): that argv through the dist's own
+ *     prepareClaudeCliTransportArgs (cli-runtime-args-Le1WFBBw.mjs), executed.
+ */
+const GEN_ID = A;
+const GEN_MCP = '/tmp/openclaw-cli-mcp-Ab12Cd/mcp.json';
+const GEN_SP = '/home/u/.openclaw/agents/main/cli/system-prompt-3f2a.md';
+const GEN_DENY = 'ScheduleWakeup,CronCreate,CronList,Bash(run_in_background:true),Monitor,Bash';
+const GEN_SETTINGS = '{"disableAllHooks":true,"enabledPlugins":{},"autoMemoryEnabled":false,"claudeMdExcludes":["**/CLAUDE.md","**/CLAUDE.local.md","**/.claude/rules/**"]}';
+const GENERATED: Array<[string, string[]]> = [
+  ['supervisor, new session', ['-p', '--output-format', 'stream-json', '--include-partial-messages', '--verbose', '--setting-sources', 'user',
+    '--allowedTools', 'mcp__openclaw__*', '--strict-mcp-config', '--mcp-config', GEN_MCP, '--disallowedTools', GEN_DENY,
+    '--model', 'claude-sonnet-5-5', '--append-system-prompt-file', GEN_SP, '--session-id', GEN_ID]],
+  ['transport, new session', ['--strict-mcp-config', '--mcp-config', GEN_MCP, '--disallowedTools', GEN_DENY, '--print', '--input-format',
+    'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--replay-user-messages',
+    '--permission-prompt-tool', 'stdio', '--permission-mode', 'default', '--setting-sources', 'user', '--model', 'claude-sonnet-5-5',
+    '--allowedTools', 'mcp__openclaw__*', '--session-id', GEN_ID]],
+  ['supervisor, resume + effort + fast + skills + exclude-dynamic', ['-p', '--output-format', 'stream-json', '--include-partial-messages',
+    '--verbose', '--setting-sources', 'user', '--allowedTools', 'mcp__openclaw__*', '--resume', GEN_ID, '--strict-mcp-config',
+    '--mcp-config', GEN_MCP, '--plugin-dir', '/tmp/openclaw-claude-skills-Zz9/plugin', '--disallowedTools', GEN_DENY, '--effort', 'high',
+    '--fast-mode', 'on', '--exclude-dynamic-system-prompt-sections', '--model', 'claude-sonnet-5-5', '--append-system-prompt-file', GEN_SP]],
+  ['transport, resume + effort + fast + skills', ['--strict-mcp-config', '--mcp-config', GEN_MCP, '--plugin-dir',
+    '/tmp/openclaw-claude-skills-Zz9/plugin', '--disallowedTools', GEN_DENY, '--effort', 'high', '--fast-mode', 'on', '--print',
+    '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--replay-user-messages',
+    '--permission-prompt-tool', 'stdio', '--permission-mode', 'default', '--setting-sources', 'user', '--model', 'claude-sonnet-5-5',
+    '--allowedTools', 'mcp__openclaw__*', '--resume', GEN_ID]],
+  ['supervisor, new session, restricted tools', ['-p', '--output-format', 'stream-json', '--include-partial-messages', '--verbose',
+    '--mcp-config', GEN_MCP, '--setting-sources', '', '--settings', GEN_SETTINGS, '--disable-slash-commands', '--no-chrome',
+    '--strict-mcp-config', '--tools', 'Read,Grep,ToolSearch', '--allowedTools', 'mcp__openclaw__message,mcp__openclaw__skill_library',
+    '--disallowedTools', 'Bash,Bash(run_in_background:true),CronCreate,CronList,Monitor,ScheduleWakeup', '--model', 'claude-sonnet-5-5',
+    '--append-system-prompt-file', GEN_SP, '--session-id', GEN_ID]],
+  ['transport, new session, restricted tools', ['--mcp-config', GEN_MCP, '--settings', GEN_SETTINGS, '--disable-slash-commands',
+    '--no-chrome', '--strict-mcp-config', '--disallowedTools', 'Bash,Bash(run_in_background:true),CronCreate,CronList,Monitor,ScheduleWakeup',
+    '--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+    '--replay-user-messages', '--permission-prompt-tool', 'stdio', '--permission-mode', 'default', '--setting-sources', '',
+    '--model', 'claude-sonnet-5-5', '--tools', 'Read,Grep,ToolSearch', '--allowedTools', 'mcp__openclaw__message,mcp__openclaw__skill_library',
+    '--session-id', GEN_ID]],
+];
+const cliArgv = (args: string[]) => ['node', '/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js', ...args];
+
+describe('#854 r5 item 1 — the hop\'s WHOLE argv must be the backend\'s generated grammar (Sol B-1)', () => {
+  const refused: Array<[string, string[]]> = [
+    ['an unknown option before the session flag, NOT adjacent to it', ['--frobnicate', '--verbose', '--session-id', A]],
+    ['an unknown option before the session flag, separated by a value option', ['--frobnicate', '--model', 'x', '--session-id', A]],
+    ['an unknown option directly AFTER the session flag', ['--session-id', A, '--frobnicate']],
+    ['an unknown option after the session flag, not adjacent', ['--session-id', A, '--verbose', '--frobnicate']],
+    ['an unknown inline option `--x=y`', ['--frobnicate=1', '--session-id', A]],
+    ['an unknown inline option after the session flag', ['--session-id', A, '--x=y']],
+    ['a flag given an inline value', ['--verbose=1', '--session-id', A]],
+    ['a stray positional token after the session flag', ['--session-id', A, 'hello']],
+    ['a stray positional token before the session flag', ['hello', '--session-id', A]],
+    ['`--` after the session flag', ['--session-id', A, '--']],
+    ['a value option with its value missing at the end', ['--session-id', A, '--model']],
+    ['two session options naming the one id', ['--resume', A, `--session-id=${A}`]],
+    ['the same session option twice', ['--session-id', A, '--session-id', A]],
+    ['a short-option cluster', ['-pr', A]],
+  ];
+  for (const [what, args] of refused) {
+    it(`${what}: other`, async () => {
+      await expect(prove({ 1002: { ppid: GATEWAY, argv: cliArgv(['-p', ...args]) } })).resolves.toEqual({ verdict: 'other' });
+    });
+  }
+
+  it('the same refusal on the middle (shim) hop of a two-hop path', async () => {
+    const t = {
+      1002: { ppid: 1001, argv: claudeArgv('--session-id', A) },
+      1001: { ppid: GATEWAY, argv: ['node', '/usr/bin/claude', '-p', '--session-id', A, '--frobnicate'] },
+    };
+    await expect(prove(t)).resolves.toEqual({ verdict: 'other' });
+  });
+
+  it('controls: `--tools` and a variadic `--mcp-config a b` are accepted as generated; inline values for value options', async () => {
+    await expect(prove({ 1002: { ppid: GATEWAY, argv: cliArgv(['--tools', 'Read,Grep', '--mcp-config', '/a.json', '/b.json', '--session-id', A]) } }))
+      .resolves.toMatchObject({ verdict: 'same' });
+    await expect(prove({ 1002: { ppid: GATEWAY, argv: cliArgv(['-p', '--permission-mode=default', '--setting-sources=user', `--session-id=${A}`]) } }))
+      .resolves.toMatchObject({ verdict: 'same' });
+  });
+
+  for (const [what, args] of GENERATED) {
+    it(`control: the REAL generated argv (${what}) proves, natively and through node`, async () => {
+      await expect(prove({ 1002: { ppid: GATEWAY, argv: ['/usr/local/bin/claude', ...args] } })).resolves.toMatchObject({ verdict: 'same' });
+      await expect(prove({ 1002: { ppid: GATEWAY, argv: cliArgv(args) } })).resolves.toMatchObject({ verdict: 'same' });
+    });
+  }
+
+  it('the generated transport argv with ONE unknown option appended anywhere is refused', async () => {
+    const [, transport] = GENERATED[1];
+    for (let at = 0; at <= transport.length; at++) {
+      // Only at option boundaries (never splitting an option from its value).
+      if (at > 0 && at < transport.length && !transport[at].startsWith('-')) continue;
+      const argv = [...transport.slice(0, at), '--bare', ...transport.slice(at)];
+      await expect(prove({ 1002: { ppid: GATEWAY, argv: cliArgv(argv) } })).resolves.toEqual({ verdict: 'other' });
+    }
+  });
+
+  itTimeNs('real process: the generated restricted transport argv (an EMPTY `--setting-sources` value) read from /proc proves', async () => {
+    const [, args] = GENERATED[5];
+    const holder = await idleChild(args, { asClaude: true });
+    const res = await proveCrossPlaneHolder({
+      held: { holder: keyFor(A), pid: holder, pidNs: ownPidNs(), timeNs: ownTimeNs(), pidStart: startTimeOf(holder) },
+      host: { sessionId: SID, sessionKey: SK, agentId: AGENT },
+      store: storeOf(liveEntry(A), [{ sessionKey: SK, entry: liveEntry(A) }]) as never,
+      keyFor,
+    } as unknown as Parameters<typeof proveCrossPlaneHolder>[0]);
+    expect(res).toMatchObject({ verdict: 'same' });
+  });
+});
+
+describe('#854 r5 item 2 — a hold recorded WITHOUT reapable pid evidence binds until it expires (Sol SF-1, Opus N-6)', () => {
+  itLinux('holderPidUnverified: the record carries the `unverified` marker and no start time', async () => {
+    const pid = await idleChild();
+    const took = evaluateToolCallLease('exec', { command: COMMAND },
+      { self: keyFor('hook'), dir: stateDir, holderPid: pid, holderPidUnverified: true } as never);
+    expect(took?.acquired).toBe(true);
+    expect(record()?.pidNs).toBe('unverified');
+    expect(record()?.timeNs).toBe('unverified');
+    expect(record()?.pidStart).toBeUndefined();
+  });
+
+  itLinux('such a hold is NOT freed when its recorded pid dies, and the refusal says why', async () => {
+    const pid = await idleChild();
+    evaluateToolCallLease('exec', { command: COMMAND },
+      { self: keyFor('hook'), dir: stateDir, holderPid: pid, holderPidUnverified: true } as never);
+    for (const g of fixtureGroups.splice(0)) { try { process.kill(-g, 'SIGKILL'); } catch { /* gone */ } }
+    for (let i = 0; i < 200; i++) {
+      try { process.kill(pid, 0); } catch { break; }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const gate = evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('someone-else'), dir: stateDir });
+    expect(gate?.decision.verdict).toBe('held');
+    expect(gate?.decision.reason).toMatch(/could not identify its long-lived holder process/);
+    expect(gate?.decision.reason).toMatch(/binds until it expires/);
+    expect(record()?.holder).toBe(keyFor('hook'));
+  });
+
+  itLinux('the same holder still re-enters its own unverified hold (identity is the holder string)', async () => {
+    const pid = await idleChild();
+    evaluateToolCallLease('exec', { command: COMMAND },
+      { self: keyFor('hook'), dir: stateDir, holderPid: pid, holderPidUnverified: true } as never);
+    const again = evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('hook'), dir: stateDir });
+    expect(again?.decision.verdict).toBe('allow');
+  });
+
+  it('the cross-plane proof is unproven for such a hold, and names why', async () => {
+    const res = await proveCrossPlaneHolder({
+      held: { holder: keyFor(A), pid: 1002, pidNs: 'unverified', timeNs: 'unverified' },
+      host: { sessionId: SID, sessionKey: SK, agentId: AGENT },
+      store: storeOf(liveEntry(A), [{ sessionKey: SK, entry: liveEntry(A) }]) as never,
+      keyFor,
+      gatewayPid: GATEWAY,
+      readProcess: (pid: number) => (direct[pid] ? { uids: [UID, UID, UID, UID], start: START, ...direct[pid] } : null),
+      procView: () => ({ pidNs: NS, timeNs: TNS, procfsOwn: true }),
+      platform: 'linux',
+      uid: UID,
+    } as unknown as Parameters<typeof proveCrossPlaneHolder>[0]);
+    expect(res).toEqual({ verdict: 'unproven', why: "the hold's writer could not identify its long-lived holder process" });
+  });
+});
+
+describe('#854 r5 item 5 — honest namespace wording (Sol N-1) and one tamper-evidence span (Opus N-4)', () => {
+  itLinux('a record whose WRITER could not read its pid namespace says so, not "different"', () => {
+    writeLease({ holder: keyFor('writer'), pid: process.pid, pidNs: 'unknown', timeNs: 'unknown' });
+    const gate = evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('someone-else'), dir: stateDir });
+    expect(gate?.decision.verdict).toBe('held');
+    expect(gate?.decision.reason).toMatch(/The process that took it could not read its own pid namespace/);
+    expect(gate?.decision.reason).not.toMatch(/different pid namespace/);
+  });
+
+  itLinux('a READER that cannot read its own pid namespace says so, not "different"', () => {
+    writeLease({ holder: keyFor('writer'), pid: process.pid, pidNs: ownPidNs(), timeNs: ownTimeNs() });
+    const realLink = fs.readlinkSync;
+    jest.spyOn(fs, 'readlinkSync').mockImplementation(((p: fs.PathLike, o?: unknown) => {
+      if (p === '/proc/self/ns/pid') throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      return (realLink as (...a: unknown[]) => unknown)(p, o);
+    }) as never);
+    const gate = evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('someone-else'), dir: stateDir });
+    jest.restoreAllMocks();
+    expect(gate?.decision.verdict).toBe('held');
+    expect(gate?.decision.reason).toMatch(/This process cannot read its own pid namespace/);
+    expect(gate?.decision.reason).not.toMatch(/different pid namespace/);
+  });
+
+  itLinux('control: a confirmed different pid namespace still says "different pid namespace"', () => {
+    writeLease({ holder: keyFor('writer'), pid: process.pid, pidNs: 'pid:[1]', timeNs: 'time:[1]' });
+    const gate = evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('someone-else'), dir: stateDir });
+    expect(gate?.decision.reason).toMatch(/different pid namespace/);
+  });
+
+  itTimeNs('the ledger changes twice (before the call AND during the proof): one span from the first old hash to the last new one', async () => {
+    writeFileSync(join(stateDir, 'DECISIONS.md'), '# decisions\n| OPEN | v0 |\n');
+    writeRealHold(await idleChild());
+    evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('baseline'), dir: stateDir });
+    writeFileSync(join(stateDir, 'DECISIONS.md'), '# decisions\n| OPEN | v1 |\n');
+    const { gates, check } = bridgedPlane({
+      duringProof: () => writeFileSync(join(stateDir, 'DECISIONS.md'), '# decisions\n| OPEN | v2 |\n'),
+    });
+    const res = await check() as (Gate & { ledgerChanged?: { fromHash: string; toHash: string } });
+    const first = (gates[0] as { ledgerChanged?: { fromHash: string; toHash: string } }).ledgerChanged;
+    const second = (gates[1] as { ledgerChanged?: { fromHash: string; toHash: string } }).ledgerChanged;
+    expect(first).toBeTruthy();
+    expect(second).toBeTruthy();
+    expect(second?.fromHash).toBe(first?.toHash);
+    expect(res?.decision.verdict).toBe('allow');
+    expect(res?.ledgerChanged).toEqual({ fromHash: first?.fromHash, toHash: second?.toHash });
+  });
+
+  itTimeNs('the same span travels with the ORIGINAL refusal when the retry fails', async () => {
+    writeFileSync(join(stateDir, 'DECISIONS.md'), '# decisions\n| OPEN | v0 |\n');
+    writeRealHold(await idleChild());
+    evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('baseline'), dir: stateDir });
+    writeFileSync(join(stateDir, 'DECISIONS.md'), '# decisions\n| OPEN | v1 |\n');
+    const { gates, check } = bridgedPlane({
+      duringProof: () => {
+        writeFileSync(join(stateDir, 'DECISIONS.md'), '# decisions\n| OPEN | v2 |\n');
+        patchRecord((r) => { r.token = 'tok-replacement'; });
+      },
+    });
+    const res = await check() as (Gate & { ledgerChanged?: { fromHash: string; toHash: string } });
+    const first = (gates[0] as { ledgerChanged?: { fromHash: string; toHash: string } }).ledgerChanged;
+    const second = (gates[1] as { ledgerChanged?: { fromHash: string; toHash: string } }).ledgerChanged;
+    expect(res?.decision.verdict).toBe('held');
+    expect(res?.decision.reason).toBe((gates[0] as Gate)?.decision.reason);
+    expect(res?.ledgerChanged).toEqual({ fromHash: first?.fromHash, toHash: second?.toHash });
   });
 });

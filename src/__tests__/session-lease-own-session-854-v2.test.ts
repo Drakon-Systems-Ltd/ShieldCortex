@@ -64,9 +64,13 @@ const OTHER_CLAUDE_ID = '7a7a7a7a-1111-4111-8111-111111111111';
 let home: string;
 let stateDir: string;
 let scratch: string;
+/** Direct, non-detached children (killed by their own ChildProcess handle). */
 const children: ChildProcess[] = [];
-const detachedPids: number[] = [];
-/** Process groups this file's fixtures lead (spawned detached): cleanup kills each WHOLE group, so a relay's grandchild cannot outlive a failed setup. */
+/**
+ * Process groups this file's fixtures lead (spawned detached): cleanup kills
+ * each WHOLE group and nothing else — never a pid seen on an ancestry walk,
+ * which need not belong to the fixture (a reparented leaf's new parent).
+ */
 const fixtureGroups: number[] = [];
 const savedEnv: Record<string, string | undefined> = {};
 const ENV_KEYS = ['SHIELDCORTEX_CONFIG_DIR', 'SHIELDCORTEX_SESSION_SALT'] as const;
@@ -86,7 +90,6 @@ beforeEach(() => {
 afterEach(() => {
   for (const g of fixtureGroups.splice(0)) { try { process.kill(-checkedPid(g), 'SIGKILL'); } catch { /* gone */ } }
   for (const c of children.splice(0)) { try { c.kill('SIGKILL'); } catch { /* gone */ } }
-  for (const pid of detachedPids.splice(0)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
   for (const k of ENV_KEYS) {
     if (savedEnv[k] === undefined) delete process.env[k];
     else process.env[k] = savedEnv[k];
@@ -191,7 +194,6 @@ function scripts(): { fake: string; relay: string } {
  */
 function spawnFixture(cmd: string, args: string[], env: NodeJS.ProcessEnv): ChildProcess {
   const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], env, detached: true });
-  children.push(child);
   if (typeof child.pid === 'number' && child.pid > 1) fixtureGroups.push(child.pid);
   return child;
 }
@@ -243,9 +245,9 @@ async function launchVia(claudeId: string, layers: string[][]): Promise<{ pid: n
   const hook = await firstLine<HookResult>(child, 'launcher');
   const pid = checkedPid(hook.chain?.[hook.chain.length - 1]);
   // The leaf's real launch path, holder first, up to (not including) us.
+  // Observed only; cleanup is the fixture's process group (fixtureGroups).
   const path: number[] = [];
   for (let p = pid; p !== process.pid && p > 1 && path.length < 8; p = ppidOf(p)) path.push(checkedPid(p));
-  detachedPids.push(...path);
   return { pid, path, hook };
 }
 
@@ -256,25 +258,44 @@ async function launchClaudeChild(claudeId: string, sessionArgs: string[] = ['--s
   return { pid: checkedPid(child.pid), hook };
 }
 
-/** A claude for the same id that this gateway did NOT launch (reparented away). */
-async function launchForeignClaude(claudeId: string): Promise<{ pid: number; hook: HookResult }> {
+/**
+ * A claude for the same id that this gateway did NOT launch (reparented
+ * away): a detached shell (its own process group, tracked before any wait)
+ * backgrounds the fake claude and exits, so the claude is re-parented off
+ * this process but stays in the fixture's group. Handshake on the shared
+ * stdout pipe: the shell's `$!` line and the claude's hook-result line, in
+ * either order. Settles once; the pipe closing first (the claude died before
+ * its result), a launch error or an unparseable line REJECTS.
+ */
+function launchForeignClaude(claudeId: string): Promise<{ pid: number; hook: HookResult }> {
   const script = scripts().fake;
-  const outFile = join(scratch, `foreign-${Date.now()}.out`);
-  const sh = spawnSync('/bin/sh', ['-c', `"${process.execPath}" "${script}" -p --session-id ${claudeId} > "${outFile}" 2>&1 < /dev/null & echo $!`], {
-    env: hookEnv(claudeId), encoding: 'utf8',
+  const sh = spawnFixture('/bin/sh', ['-c', `"${process.execPath}" "${script}" -p --session-id ${claudeId} < /dev/null & echo $!`], hookEnv(claudeId));
+  return new Promise((res, reject) => {
+    let buf = '';
+    let pid: number | undefined;
+    let hook: HookResult | undefined;
+    let settled = false;
+    const settle = (fn: () => void) => { if (!settled) { settled = true; fn(); } };
+    if (!sh.stdout) { reject(new Error('foreign claude: no stdout')); return; }
+    sh.stdout.on('data', (c) => {
+      buf += c.toString();
+      for (let nl = buf.indexOf('\n'); nl >= 0; nl = buf.indexOf('\n')) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (/^\d+$/.test(line)) {
+          try { pid = checkedPid(Number(line)); } catch (err) { settle(() => reject(err)); return; }
+        } else {
+          try { hook = JSON.parse(line) as HookResult; } catch (err) {
+            settle(() => reject(new Error(`foreign claude: unreadable line (${(err as Error).message})`)));
+            return;
+          }
+        }
+        if (pid !== undefined && hook !== undefined) { const r = { pid, hook }; settle(() => res(r)); return; }
+      }
+    });
+    sh.stdout.on('end', () => settle(() => reject(new Error('foreign claude: output closed before its pid and hook result'))));
+    sh.on('error', (err) => settle(() => reject(err)));
   });
-  // Only a successful launch that printed a real pid is tracked (an empty
-  // stdout would read as pid 0, and cleanup would signal the process group).
-  if (sh.status !== 0 || !/^\d+$/.test(sh.stdout.trim())) throw new Error(`foreign claude did not launch (${sh.status})`);
-  const pid = checkedPid(Number(sh.stdout.trim()));
-  detachedPids.push(pid);
-  for (let i = 0; i < 200; i++) {
-    const text = existsSync(outFile) ? readFileSync(outFile, 'utf8') : '';
-    const nl = text.indexOf('\n');
-    if (nl >= 0) return { pid, hook: JSON.parse(text.slice(0, nl)) as HookResult };
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  throw new Error('foreign claude produced no hook result');
 }
 
 type Row = { sessionKey: string; entry: Record<string, unknown> };

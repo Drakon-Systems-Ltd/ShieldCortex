@@ -1,9 +1,9 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, copyFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
 
 /**
@@ -65,14 +65,15 @@ function decisionOf(run: HookRun): { permissionDecision?: string; permissionDeci
   return {};
 }
 
-function startHarness(home: string): ChildProcess {
+function startHarness(home: string, hookEnv: Record<string, string> = {}): ChildProcess {
   const source = join(home, 'lease-harness.mjs');
   writeFileSync(source, `
     import { spawn } from 'node:child_process';
     process.on('message', ({ id, sessionId }) => {
       const child = spawn('/bin/sh', ['-c', ${JSON.stringify(INSTALLED_COMMAND)}], {
         env: { ...process.env, HOME: ${JSON.stringify(home)}, USERPROFILE: ${JSON.stringify(home)},
-          SHIELDCORTEX_CONFIG_DIR: ${JSON.stringify(join(home, '.shieldcortex'))}, SHIELDCORTEX_DIST_ROOT: ${JSON.stringify(DIST_ROOT)} },
+          SHIELDCORTEX_CONFIG_DIR: ${JSON.stringify(join(home, '.shieldcortex'))}, SHIELDCORTEX_DIST_ROOT: ${JSON.stringify(DIST_ROOT)},
+          ...${JSON.stringify(hookEnv)} },
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       let stdout = ''; let stderr = '';
@@ -217,6 +218,102 @@ describe('#553 — installed hook records the persistent harness', () => {
     } finally {
       firstHarness.kill();
       otherHarness.kill();
+    }
+  }, 30000);
+});
+
+/**
+ * #854 r5 (Sol SF-1, Opus N-6): the installed hook authenticates its procfs
+ * view (NSpid) BEFORE trusting its #553 ancestry walk. A preload, loaded into
+ * the hook's process tree ONLY (NODE_OPTIONS on the hook's environment; the
+ * harnesses and this runner are untouched), makes `/proc/self/status` show the
+ * NSpid of an ANCESTOR namespace's procfs (two entries). Every other /proc read
+ * is the real one, so the walk itself would still find the real harness: what
+ * changes is only whether its answer may be recorded as reapable evidence.
+ */
+const LINUX = process.platform === 'linux';
+const OWN_PROCFS = LINUX && (() => {
+  try {
+    const m = /^NSpid:[ \t]*(.*)$/m.exec(readFileSync('/proc/self/status', 'utf8'));
+    const ids = m ? m[1].trim().split(/\s+/) : [];
+    return ids.length === 1 && Number(ids[0]) === process.pid;
+  } catch { return false; }
+})();
+const itOwnProcfs = OWN_PROCFS ? it : it.skip;
+
+function ancestorProcfsPreload(home: string): Record<string, string> {
+  const preload = join(home, 'ancestor-procfs-view.mjs');
+  writeFileSync(preload, `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    const real = fs.readFileSync;
+    fs.readFileSync = function (p, ...rest) {
+      if (p === '/proc/self/status') {
+        const text = String(real.call(fs, p, 'utf8')).replace(/^NSpid:.*$/m, 'NSpid:\\t' + (process.pid + 100000) + '\\t' + process.pid);
+        const enc = typeof rest[0] === 'string' ? rest[0] : rest[0] && rest[0].encoding;
+        return enc ? text : Buffer.from(text);
+      }
+      return real.call(fs, p, ...rest);
+    };
+    syncBuiltinESMExports();
+  `);
+  return { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` };
+}
+
+describe('#854 r5 — the installed hook records no reapable pid through an unauthenticated /proc (SF-1)', () => {
+  it('the preload really shows the hook an ancestor-namespace NSpid (fixture check)', () => {
+    const env = ancestorProcfsPreload(home);
+    const r = spawnSync(process.execPath, ['-e', "process.stdout.write(require('fs').readFileSync('/proc/self/status','utf8'))"], {
+      env: { ...process.env, ...env }, encoding: 'utf8',
+    });
+    if (LINUX) expect(r.stdout).toMatch(/^NSpid:\t\d+\t\d+$/m);
+  });
+
+  (LINUX ? it : it.skip)('NSpid with two entries: the hold carries the `unverified` marker, no start time, not the walked harness pid — and outlives that harness', async () => {
+    const env = ancestorProcfsPreload(home);
+    const firstHarness = startHarness(home, env);
+    const otherHarness = startHarness(home, env);
+    try {
+      await Promise.all([once(firstHarness, 'spawn'), once(otherHarness, 'spawn')]);
+      const first = await throughHarness(firstHarness, 'session-a');
+      expect(decisionOf(first).permissionDecision).not.toBe('deny');
+      const leaseFile = join(home, '.shieldcortex', 'leases', 'leases.json');
+      if (!existsSync(leaseFile)) throw new Error(`installed hook did not write a lease: ${JSON.stringify(first)}`);
+      const record = JSON.parse(readFileSync(leaseFile, 'utf8')).leases['npm-publish'];
+      expect(record.pidNs).toBe('unverified');
+      expect(record.timeNs).toBe('unverified');
+      expect(record.pidStart).toBeUndefined();
+      expect(record.pid).not.toBe(firstHarness.pid);
+
+      // The same session still re-enters (identity is the holder string).
+      expect(decisionOf(await throughHarness(firstHarness, 'session-a')).permissionDecision).not.toBe('deny');
+
+      // The harness the walk found dies: the hold is NOT reaped by a pid it
+      // never proved — another session is refused until it expires.
+      firstHarness.kill();
+      await once(firstHarness, 'exit');
+      const afterDeath = await throughHarness(otherHarness, 'session-b');
+      expect(decisionOf(afterDeath).permissionDecision).toBe('deny');
+      expect(decisionOf(afterDeath).permissionDecisionReason).toMatch(/could not identify its long-lived holder process/);
+      expect(decisionOf(afterDeath).permissionDecisionReason).toMatch(/binds until it expires/);
+    } finally {
+      firstHarness.kill();
+      otherHarness.kill();
+    }
+  }, 30000);
+
+  itOwnProcfs('control (#553): an authenticated view records today\'s harness pid WITH reapable evidence', async () => {
+    const harness = startHarness(home);
+    try {
+      await once(harness, 'spawn');
+      const run = await throughHarness(harness, 'session-a');
+      expect(decisionOf(run).permissionDecision).not.toBe('deny');
+      const record = JSON.parse(readFileSync(join(home, '.shieldcortex', 'leases', 'leases.json'), 'utf8')).leases['npm-publish'];
+      expect(record.pid).toBe(harness.pid);
+      expect(record.pidNs).toMatch(/^pid:\[\d+\]$/);
+      expect(typeof record.pidStart).toBe('number');
+    } finally {
+      harness.kill();
     }
   }, 30000);
 });
