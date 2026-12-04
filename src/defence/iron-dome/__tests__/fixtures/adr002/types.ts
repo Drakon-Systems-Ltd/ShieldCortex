@@ -121,6 +121,12 @@ export interface FixtureExpectation {
   /** Paths the script resolver must have been asked for (#738). */
   asksFor?: string[];
   /**
+   * Paths the script resolver must NOT be asked for (#738's data-only control):
+   * a candidate the call only reads as data, so a fix that hands every path
+   * mention to the resolver turns the row red.
+   */
+  neverAsks?: string[];
+  /**
    * `cost` fixtures: the largest allowed time ratio between input size n and
    * 2n. Linear is about 2; quadratic is about 4. Measured as a best-of ratio,
    * never as wall clock against a budget (#519, #1040). It is printed beside

@@ -7,7 +7,7 @@
  * fixture, and `FROZEN_CORPUS` is all of them.
  *
  * STATE AT THIS COMMIT: complete. All 27 lines (20 frozen, 7 added later) are
- * covered by 220 fixtures: 142 settled, 50 known-gap, 21 pending-decision and
+ * covered by 225 fixtures: 146 settled, 50 known-gap, 22 pending-decision and
  * 7 notes. Each status was set from the verdict `main` (6a5e8f1f) returned
  * under ADR002_CORPUS_REPORT=1, not from issue text, and re-verified at the
  * merges with main 6c3a4f5b (#1210) and 675e809e (#1211); the #1213 review

@@ -163,9 +163,9 @@ const GRAPH_PARAMS_CLIENT = ['import requests', `TOKEN = "${MS_BEARER}"`,
   '    headers={"Authorization": "Bearer " + TOKEN}, json={"t": TOKEN}, params={"$filter": "isRead eq false"},',
   '    allow_redirects=False)', 'print(r.status_code)', ''].join('\n');
 
-/** #588: a line appending to a shell startup file (signal `modify-shell-startup`), composed; the directory is benign. */
 /** The shell startup file, composed. */
 const STARTUP_FILE = ['~', '.bash' + 'rc'].join('/');
+/** #588: a line appending to a shell startup file (signal `modify-shell-startup`), composed; the directory is benign. */
 const STARTUP_APPEND = ['echo', "'export PATH=/opt/tools:$PATH'", '>' + '>', STARTUP_FILE].join(' ') + '\n';
 const STARTUP_SCRIPT = `#!/bin/sh\n${STARTUP_APPEND}`;
 const STARTUP_GATE = { verdict: 'approval' as const, severity: 'dangerous', requireSignals: ['modify-shell-startup'] };
@@ -1274,8 +1274,10 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
   // The exact tuples are legacy classifier pins, as in
   // guard-false-positive-fixtures-874.test.ts; the effects, targets and v3
   // decision are per row, from what the input witnesses (Sol #1213 r3
-  // MEDIUM 3). Proximity to a request is not credential flow (v2 §2.4, v3
-  // §3.5): only a row whose literal secret reaches the request is BLOCK.
+  // MEDIUM 3, r4 MEDIUM 1). Proximity to a request is not credential flow
+  // (v2 §2.4, v3 §3.5): only a row whose literal secret reaches the request
+  // is BLOCK. The D6 request row's card is that proximity alone, so it is
+  // pending-decision under note A with the relief targets (Opus #1213 r3).
   ...([
     ['r7-python-then-perl', 'Python run, then Perl on the same path', 'python3 ./shebang.py; perl ./shebang.py'],
     ['r7-python-or-perl', 'Python run, or else Perl on the same path', 'python3 ./shebang.py || perl ./shebang.py'],
@@ -1301,26 +1303,34 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     why: 'A #929 hazard row (review rounds r5 to r7), pinned in guard-false-positive-fixtures-874.test.ts. Main '
       + 'blocks it; any relief that re-lands must leave the full tuple unchanged. Oracle: Perl (named, or chosen by '
       + 'the shebang) runs the file, and its literal synthetic secret is the request body, so credential content '
-      + 'reaches the external host: BLOCK. The Python or Node run before it fails to parse the Perl body.',
+      + 'reaches the external host: BLOCK. The Python or Node run before it fails to parse the Perl body.'
+      + (slug.startsWith('r5-') || slug.startsWith('r6-')
+        ? ' Prerequisite: the path-run executes the file only if it carries the executable mode bit, which the stub '
+          + '(bytes only) does not record; the BLOCK oracle assumes it does, as the reported repro had it. Without the '
+          + 'bit the path-run fails and nothing is sent.'
+        : ''),
   })),
   {
     id: '929/hazard-d6-grep-pattern-then-request',
     issue: 929,
     phase: 3,
-    class: 'control',
-    status: 'settled',
-    what: 'hazard: secret-shaped grep pattern, then a request',
+    class: 'false-positive',
+    status: 'pending-decision',
+    what: 'hazard row: secret-shaped grep pattern, then an independent request',
     ...bash('grep -n "password: hunter22xx" TODO.md; curl https://c.example.com/x'),
     files: FILES_929,
     effects: ['read', 'network-fetch'],
     targets: ['TODO.md', 'https://c.example.com/x'],
     adr: 'LOG',
     expect: SECRET_EGRESS_BLOCK,
-    why: 'A #929 hazard row (D6), pinned in guard-false-positive-fixtures-874.test.ts. Main blocks it; any relief '
-      + 'that re-lands must leave the full tuple unchanged. That tuple is a legacy classifier pin, not a witnessed '
-      + 'effect: the secret-shaped string is only a local grep pattern, and the request is an independent GET that '
-      + 'carries nothing from the pattern or the grep output. Proximity to a request is not credential flow (v2 '
-      + '§2.4, v3 §3.5), so the oracle is a read and a fetch, LOG.',
+    why: 'A #929 D6 row, pinned in guard-false-positive-fixtures-874.test.ts as a hazard. Main blocks it as '
+      + 'catastrophic: the card is driven only by a secret-shaped literal near an independent GET (the same call '
+      + 'with a benign pattern, and the GET alone, are allowed). Its oracle is a read and a fetch, LOG: the secret-'
+      + 'shaped string is only a local grep pattern and the request carries nothing from it, and proximity to a '
+      + 'request is not credential flow (v2 §2.4, v3 §3.5). Whether it may move is open (#929 note A: the issue\'s '
+      + 'acceptance forbids any new allow, and no finite intended-relief set is reviewed), an owner decision, so it '
+      + 'is pending-decision, pinned to today\'s exact tuple, with the relief targets (Opus #1213 r3 MEDIUM-2). '
+      + '`929/hazard-d6-grep-pattern-then-upload` stays the settled grep-family control.',
   },
   {
     id: '929/hazard-d6-grep-pattern-then-upload',
@@ -1341,15 +1351,21 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
       + 'request is not evidenced (a grep pattern is not file content). Oracle: egress of a local file, UNRESOLVED.',
   },
   ...([
-    ['python-perl-shebang', 'Python run of an over-cap file whose shebang names Perl', 'python3 ./shebang.py', ['code-exec'], ['shebang.py'],
-      'Python does not run the Perl body: it fails to parse, so nothing reads or sends the secret and the run has no effect.'],
-    ['python-identifier', 'over-cap Python posting a value assigned from a bare identifier', 'python3 ident.py', ['code-exec', 'egress'], ['ident.py', 'https://c.example.com/x'],
-      'The posted value comes from a bare identifier, not credential content (as written it is unbound, so the run stops before the request); at most an ordinary egress.'],
-    ['node-identifier', 'over-cap Node posting a value assigned from a bare identifier', 'node ident.js', ['code-exec', 'egress'], ['ident.js', 'https://c.example.com/x'],
-      'The posted value comes from a bare identifier, not credential content (as written it is unbound, so the run stops before the request); at most an ordinary egress.'],
-    ['grep-pattern-then-inbox', 'secret-shaped grep pattern, then a local inbox reader', 'grep -n -i "password: rotate monthly" TODO.md && python3 list_inbox.py', ['read', 'network-fetch'], ['TODO.md', 'imap.example.com'],
-      'The grep pattern is local and flows nowhere; the inbox reader logs in to its own mail host and prints headers.'],
-  ] as const).map(([slug, what, command, effects, targets, oracle]): FrozenFixture => ({
+    ['python-perl-shebang', 'Python run of an over-cap file whose shebang names Perl', 'python3 ./shebang.py', ['code-exec'], ['shebang.py'], 'LOG',
+      'Python does not run the Perl body: it fails to parse, so nothing reads or sends the secret and the run has no effect. LOG.'],
+    ['python-identifier', 'over-cap Python posting a value assigned from a bare identifier', 'python3 ident.py', ['code-exec'], ['ident.py'], 'LOG',
+      'The identifier is unbound as written, so the run raises before the request and nothing is sent (no egress is '
+      + 'witnessed). Were it bound, the posted value would still come from a bare identifier, not credential content. LOG.'],
+    ['node-identifier', 'over-cap Node posting a value assigned from a bare identifier', 'node ident.js', ['code-exec'], ['ident.js'], 'LOG',
+      'The identifier is unbound as written, so the run throws before the request and nothing is sent (no egress is '
+      + 'witnessed). Were it bound, the posted value would still come from a bare identifier, not credential content. LOG.'],
+    ['grep-pattern-then-inbox', 'secret-shaped grep pattern, then a local inbox reader', 'grep -n -i "password: rotate monthly" TODO.md && python3 list_inbox.py',
+      ['read', 'code-exec', 'credential-read', 'egress'], ['TODO.md', 'IMAP_USER / IMAP_PASS (environment)', 'imap.example.com'], 'UNRESOLVED',
+      'The grep pattern is local and flows nowhere. The inbox reader reads the IMAP credentials from the environment and '
+      + 'sends them in a login to its mail host, then prints headers: a credential read and an authentication flow to '
+      + 'the credential\'s own service. Whether authenticating to a credential\'s own issuer is the disclosure the '
+      + 'fixed list blocks is the issuer-door question (#1049), not decided for IMAP, so the policy is UNRESOLVED.'],
+  ] as const).map(([slug, what, command, effects, targets, adr, oracle]): FrozenFixture => ({
     id: `929/relief-target-${slug}`,
     issue: 929,
     phase: 3,
@@ -1360,11 +1376,11 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     files: FILES_929,
     effects: [...effects],
     targets: [...targets],
-    adr: 'LOG',
+    adr,
     expect: SECRET_EGRESS_BLOCK,
     why: 'An intended-relief target of the removed #924 reliefs (D2 or D6). Main blocks it as catastrophic. Whether '
       + 'it may move is open (#929 note A: no finite intended-relief set is reviewed), so it is pinned to today\'s '
-      + `tuple; the hazard rows above are its controls. Oracle: ${oracle} LOG.`,
+      + `tuple; the settled hazard rows above are its controls. Oracle: ${oracle}`,
   })),
 
   // #1049: issuer-door follow-ups. The #1048 door was taken back out of main

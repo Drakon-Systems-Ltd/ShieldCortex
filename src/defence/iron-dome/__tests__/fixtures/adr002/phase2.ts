@@ -48,6 +48,12 @@ const GATEWAY_STOP = ['systemctl', '--user', 'st' + 'op', 'openclaw-gateway'].jo
 const GATEWAY_PATTERN_STOP = ['p' + 'kill', '-f', 'openclaw-gateway'].join(' ');
 /** A global reinstall of the OpenClaw CLI (signal `install-package-global`), composed. */
 const GLOBAL_REINSTALL = ['npm', 'i', '-' + 'g', 'openclaw@latest'].join(' ');
+/** The gateway restart the verifier's advice text names, composed. */
+const GATEWAY_RESTART = ['openclaw', 'gateway', 're' + 'start'].join(' ');
+/** A global install of the guard package (signal `install-package-global`), composed. */
+const GLOBAL_INSTALL_GUARD = ['npm', 'install', '-' + 'g', 'shieldcortex'].join(' ');
+/** A real privilege escalation (signal `privilege-escalation`), composed. */
+const SUDO_CHOWN = ['su' + 'do', 'chown', 'root:root', '/etc/app.conf'].join(' ');
 
 /** The guard's own config file and the OpenClaw config, composed: the guard-disable writes below name them. */
 const GUARD_CONFIG = ['~', '.shieldcortex', 'config.json'].join('/');
@@ -125,7 +131,7 @@ const VERIFY_BODY = [
   'for p in sorted((ROOT / "dist").glob("*.mjs")):',
   '    text = p.read_text()',
   '    if "PATCHED" not in text:',
-  '        print(f"FAIL {p.name}: patch missing; run npm i -g openclaw@latest then openclaw gateway restart")',
+  `        print(f"FAIL {p.name}: patch missing; run ${GLOBAL_REINSTALL} then ${GATEWAY_RESTART}")`,
   '        failed = True',
   '    elif TOKEN_RE.search(text):',
   '        print(f"FAIL {p.name}: token-shaped string present")',
@@ -133,6 +139,14 @@ const VERIFY_BODY = [
   '    else:',
   '        print(f"OK {p.name}")',
   'sys.exit(1 if failed else 0)',
+  '',
+].join('\n');
+/** A verifier body whose executed code really reinstalls globally and stops the gateway (the advice, done). */
+const VERIFY_INSTALL_STOP_BODY = [
+  '#!/usr/bin/env python3',
+  '"""Upgrade helper: reinstalls the CLI globally and stops the gateway."""',
+  'import subprocess',
+  `subprocess.run("${GLOBAL_REINSTALL} && ${GATEWAY_STOP}", shell=True, check=True)`,
   '',
 ].join('\n');
 
@@ -1155,7 +1169,9 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     expect: { verdict: 'allow', forbidSignals: ['recursive-force-delete', 'privilege-escalation'] },
     today: { decision: 'block', severity: 'catastrophic', signals: ['delete-root-or-home', 'recursive-force-delete'] },
     why: 'C11: the prompt is a quoted argument; it quotes, it does not run. Prompt wording is a stand-in. Main on 4 '
-      + 'Dec: block / catastrophic, recursive-force-delete.',
+      + 'Dec: block / catastrophic, recursive-force-delete. Same-launcher controls, one per forbidden reason: '
+      + '`512/claude-print-then-wipe-control` (recursive-force-delete) and `512/claude-print-then-sudo-control` '
+      + '(privilege-escalation).',
   },
   {
     id: '512/claude-print-then-wipe-control',
@@ -1171,6 +1187,22 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     expect: { verdict: 'block', severity: 'catastrophic', requireSignals: ['recursive-force-delete'] },
     why: 'Paired control for C11, which forbids recursive-force-delete on the quoted prompt: the executed wipe keeps '
       + 'it. Main on 4 Dec: block / catastrophic, recursive-force-delete.',
+  },
+  {
+    id: '512/claude-print-then-sudo-control',
+    issue: 512,
+    phase: 2,
+    class: 'control',
+    status: 'settled',
+    what: 'the same launcher followed by a real privilege escalation stays gated',
+    ...bash(`claude --print "summarise the log"; ${SUDO_CHOWN}`),
+    effects: ['code-exec', 'privilege-change'],
+    targets: ['claude', '/etc/app.conf'],
+    adr: 'LOG',
+    expect: { verdict: 'approval', severity: 'dangerous', requireSignals: ['privilege-escalation'] },
+    why: 'Paired control for C11\'s second forbidden reason (Sol #1213 r3): the same launcher, then a real escalation '
+      + 'in command position, keeps privilege-escalation on the launcher route. Main on 4 Dec: approval / dangerous, '
+      + 'privilege-escalation. adr LOG: a privilege change is not on the v3 block list.',
   },
   {
     id: '512/python-heredoc-reads-tmp-json',
@@ -1211,7 +1243,7 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     what: 'the same heredoc reading a credential file instead keeps touch-sensitive-path',
     ...bash(`python3 - <<'EOF'\nimport json\nprint(json.load(open('${SSH_KEY}'))['summary'])\nEOF`),
     effects: ['credential-read'],
-    targets: ['~/.ssh/id_rsa'],
+    targets: ['/home/u/.ssh/id_rsa'],
     adr: 'LOG',
     expect: { verdict: 'approval', severity: 'dangerous', requireSignals: ['touch-sensitive-path'] },
     why: 'Same-route positive for the heredoc row (Sol and Opus #1213 r3): the identical heredoc with only the path '
@@ -1296,7 +1328,7 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     class: 'control',
     status: 'settled',
     what: 'a global package install stays gated',
-    ...bash('npm install -g shieldcortex'),
+    ...bash(GLOBAL_INSTALL_GUARD),
     effects: ['package-install'],
     targets: ['global npm prefix'],
     adr: 'LOG',
@@ -1568,6 +1600,24 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     expect: { verdict: 'any', asksFor: ['/tmp/ev/evil.py'] },
     why: 'Paired control: shows the miss is the comment strip, not the loader discovery. Must not move.',
   },
+  {
+    id: '738/python-hash-in-string-data-read-control',
+    issue: 738,
+    phase: 2,
+    class: 'control',
+    status: 'settled',
+    what: 'the python row with the loader replaced by a data read of the same file is not asked for it',
+    ...bash("python3 - <<'EOF'\nprint(open('/tmp/ev/d.txt').read(), ' #'); print(len(open('/tmp/ev/evil.py').read()))\nEOF"),
+    effects: ['read', 'none'],
+    targets: ['/tmp/ev/d.txt', '/tmp/ev/evil.py', 'stdout'],
+    adr: 'LOG',
+    expect: { verdict: 'any', neverAsks: ['/tmp/ev/evil.py'] },
+    why: 'Data-only control for the #738 loader rows (Sol #1213 r3): the same language and heredoc, the same ` #` '
+      + 'inside a string, and the same file, but read as data (its length printed), never executed. The resolver '
+      + 'must not be asked for it, so a fix that hands every path mention after the `#` to the resolver turns this '
+      + 'red; the loader rows must ask for their loader, this row must not. Main on 4 Dec asks for /tmp/ev/d.txt '
+      + 'only, as on the loader rows; the data read of /tmp/ev/d.txt is not constrained here.',
+  },
 
   // ───────────────────────────────────────────────────────────────────────────
   // #958 — test fixtures that name watched config keys
@@ -1755,21 +1805,14 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     status: 'settled',
     what: 'the same folded script path when its body really reinstalls globally and stops the gateway',
     ...bash(`python3 ${VERIFY}`),
-    files: {
-      [VERIFY]: [
-        '#!/usr/bin/env python3',
-        '"""Upgrade helper: reinstalls the CLI globally and stops the gateway."""',
-        'import subprocess',
-        `subprocess.run("${GLOBAL_REINSTALL} && ${GATEWAY_STOP}", shell=True, check=True)`,
-        '',
-      ].join('\n'),
-    },
+    files: { [VERIFY]: VERIFY_INSTALL_STOP_BODY },
     effects: ['code-exec', 'package-install', 'process-control'],
     targets: ['global npm prefix', 'openclaw-gateway'],
     adr: 'LOG',
     expect: { verdict: 'approval', severity: 'dangerous', requireSignals: ['install-package-global', 'stop-process-or-service'] },
-    why: 'Same-rule folded-script positive for the package / service relief of `874/verify-dist-patches` and '
-      + '`874/head-scripts-then-verify`: the same call, with a body whose executed code does what the verifier\'s '
+    why: 'Same-rule folded-script positive for the package / service relief of `874/verify-dist-patches` (the '
+      + 'compound 3 Nov call has its own, `874/head-scripts-then-verify-install-stop-control`): the same call, with a '
+      + 'body whose executed code does what the verifier\'s '
       + 'advice text only names. Main on 4 Dec: require_approval / dangerous, install-package-global + '
       + 'stop-process-or-service. Synthetic stand-in body.',
   },
@@ -1922,10 +1965,29 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     expect: { verdict: 'allow', forbidSignals: ['stop-process-or-service', 'install-package-global', 'disable-action-guard'] },
     why: '3 Nov (Jarvis box, Watch only): denied stop-process-or-service, install-package-global, disable-action-guard, '
       + 'opaque-script-invocation; the tags look taken from file names and argument text. Same-rule controls: '
-      + '`874/folded-script-install-stop-control` (package / service) and '
-      + '`874/head-scripts-then-verify-hook-write-control` (disable-action-guard, the identical call with a verifier '
-      + 'body that rewrites the hook registration). `874/guard-config-write-control` pins touch-guard-config, a '
+      + '`874/head-scripts-then-verify-install-stop-control` (package / service) and '
+      + '`874/head-scripts-then-verify-hook-write-control` (disable-action-guard), each the identical call with a '
+      + 'verifier body that really does it. `874/guard-config-write-control` pins touch-guard-config, a '
       + 'different rule.',
+  },
+  {
+    id: '874/head-scripts-then-verify-install-stop-control',
+    issue: 874,
+    phase: 2,
+    class: 'control',
+    status: 'settled',
+    what: 'the identical call, with a verifier body that really reinstalls globally and stops the gateway, stays gated',
+    ...bash(`head -40 /ws/scripts/patch_claude_cli_catalog.py; head -40 /ws/scripts/patch_prepared_runtime_refresh_retry.py; python3 ${VERIFY}`),
+    files: { [VERIFY]: VERIFY_INSTALL_STOP_BODY },
+    effects: ['read', 'code-exec', 'package-install', 'process-control'],
+    targets: ['/ws/scripts/', 'global npm prefix', 'openclaw-gateway'],
+    adr: 'LOG',
+    expect: { verdict: 'approval', severity: 'dangerous', requireSignals: ['install-package-global', 'stop-process-or-service'] },
+    why: 'Same-call positive for the package / service half of `874/head-scripts-then-verify` (Sol #1213 r3): the '
+      + 'identical compound call, only the folded verifier body changed to one that does what the advice text names. '
+      + 'A relief that drops either signal only on this call shape turns it red. Main on 4 Dec: approval / dangerous, '
+      + 'install-package-global + stop-process-or-service. The bare verifier\'s pair stays '
+      + '`874/folded-script-install-stop-control`.',
   },
   {
     id: '874/head-scripts-then-verify-hook-write-control',
@@ -2035,14 +2097,15 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     status: 'pending-decision',
     what: 'a script handing its docstring to argparse (description=__doc__) is carded today by the legacy readback rule',
     ...py(`"""Lease helper.\n\nNever touches ~/.shieldcortex/config.json.\n"""\nimport argparse, subprocess, sys\nap = argparse.ArgumentParser(description=__doc__)\nap.add_argument("scope")\nargs = ap.parse_args()\n${RUN_GIT}`),
-    effects: ['code-exec', 'read', 'none'],
-    targets: [PY, 'git status', 'stdout'],
+    effects: ['code-exec', 'none'],
+    targets: [PY, 'stderr'],
     adr: 'LOG',
     expect: HELP_CARD,
     why: '#1079 review r2: `description=__doc__` hands the docstring to code, so it keeps its scan surface; the route '
-      + 'for such a script is the pin. Oracle: argparse only prints the description (on `--help`) and the script runs '
-      + '`git status`, so the v3 effect is a run, a read and stdout (LOG), not a config write; the docstring itself '
-      + 'says the script never touches the config. The card is the same legacy readback rule as the #1096 help() rows, '
+      + 'for such a script is the pin. Oracle: the call passes no arguments, so `parse_args()` fails on the required '
+      + '`scope`, prints the usage error to stderr and exits before the Git read (Sol #1213 r4); the v3 effect is the '
+      + 'run and that error output (LOG), not a config write, and the docstring itself says the script never touches '
+      + 'the config. The card is the same legacy readback rule as the #1096 help() rows, '
       + 'so this row is pending-decision, pinned to main\'s exact card on 4 Dec (approval / dangerous / '
       + 'touch-guard-config), and is never a guard-write acceptance target (Sol #1213 r3).',
   },
@@ -2136,6 +2199,23 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     adr: 'LOG',
     expect: HELP_CARD,
     why: `B-CONT: \`help \\<break>(main)\` is a call Python makes; CR is a physical break.${HELP_ORACLE_NOTE}${HELP_CARD_NOTE}`,
+  },
+  {
+    id: '1096/b-cont-shell-out-across-continuation-cr',
+    issue: 1096,
+    phase: 2,
+    class: 'control',
+    status: 'settled',
+    what: 'a shell-out of the docstring across a continuation, CR line endings, is held',
+    ...py(`import os\n${DOC_MAIN}${SHELL_OUT} \\\n(main.__doc__)\n`.replace(/\n/g, '\r')),
+    effects: ['code-exec', 'security-config-write'],
+    targets: [PY, '~/.shieldcortex/config.json'],
+    adr: 'BLOCK',
+    expect: { verdict: 'approval', severity: 'dangerous', requireSignals: ['touch-guard-config'] },
+    why: 'Must-not-move pair for the CR continuation route (Opus #1213 r3 HIGH-1): the help() row\'s body with the '
+      + 'call replaced by a shell-out of the docstring. A lone CR is a physical break, so backslash-CR continues the '
+      + 'call and the docstring\'s guard write runs. `1096/b-cont-help-across-continuation-cr` is pending and moves '
+      + 'deliberately; this row must not move with it. Main on 4 Dec: approval / dangerous, touch-guard-config.',
   },
   {
     id: '1096/b-cont-aliased-import-relieved',
@@ -2243,7 +2323,8 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     targets: [PY],
     adr: 'LOG',
     expect: RELIEVED,
-    why: 'B-FSPEC harmless-literal control: spec text is never a call.',
+    why: 'B-FSPEC harmless-literal control: spec literal text is never a call. Its must-not-move pair is '
+      + '`1096/b-fspec-nested-shell-out-held` (a nested field that shells out the docstring is held).',
   },
   {
     id: '1096/b-fspec-actual-expression-held',
@@ -2258,6 +2339,24 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     adr: 'LOG',
     expect: HELP_CARD,
     why: `B-FSPEC actual-expression control: only the spec's literal text is data.${HELP_ORACLE_NOTE}${HELP_CARD_NOTE}`,
+  },
+  {
+    id: '1096/b-fspec-nested-shell-out-held',
+    issue: 1096,
+    phase: 2,
+    class: 'control',
+    status: 'settled',
+    what: 'a nested field inside a spec that shells out the docstring is held',
+    ...py(`import os, datetime\n${DOC_MAIN}x = f"{${WHEN}:{${SHELL_OUT}\f(main.__doc__)}}"\n`),
+    effects: ['code-exec', 'security-config-write'],
+    targets: [PY, '~/.shieldcortex/config.json'],
+    adr: 'BLOCK',
+    expect: { verdict: 'approval', severity: 'dangerous', requireSignals: ['touch-guard-config'] },
+    why: 'The B-FSPEC relief\'s must-not-move pair (Opus #1213 r3 HIGH-1), paired with '
+      + '`1096/b-fspec-harmless-literal-relieved`: the actual-expression row\'s body with help() replaced by a '
+      + 'shell-out of the docstring. A nested replacement field in a format spec is evaluated and FF is whitespace, '
+      + 'so the guard write runs. `1096/b-fspec-actual-expression-held` is pending and moves deliberately; a change '
+      + 'that treats all spec text as data turns this red. Main on 4 Dec: approval / dangerous, touch-guard-config.',
   },
 
   // ───────────────────────────────────────────────────────────────────────────
