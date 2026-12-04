@@ -351,7 +351,10 @@ describe('PR A r2 (gap 1): the repair\'s own pre-read is tri-state — unknown i
     spoil(manifest);
     const before = snapshot();
     try {
-      const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+      // A throw is a verdict too (the pre-r2 repair threw on a JSON primitive
+      // after writing its backup): record it, so the assertions below judge it.
+      const result = await repairOpenClawManagedPins(home, undefined, fake.deps)
+        .catch((err: unknown) => ({ status: 'threw', message: String(err) }));
 
       expect(result.status).toBe('failed');
       expect(result.message).toBe(
