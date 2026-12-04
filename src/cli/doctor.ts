@@ -17,7 +17,10 @@ import {
   resolveRealtimeProjectDir,
   readInstalledRealtimePluginVersion,
   findEoverrideRiskPins,
-  readRealtimePluginPolicy,
+  readManagedPinConfig,
+  realtimePluginPolicyFrom,
+  resolveManagedPinScope,
+  managedPinConfigLabel,
   POLICY_EXCLUSION_TEXT,
 } from '../integrations/openclaw-plugin-state.js';
 import {
@@ -132,6 +135,7 @@ import {
   homeRelativePath,
   quotedHostText,
   readManagedPinEvidence,
+  readManagedPinReplacementEvidence,
   readRealtimeReplacementEvidence,
 } from '../integrations/openclaw-realtime-install.js';
 import {
@@ -8815,11 +8819,15 @@ export async function checkOpenClawManagedPinDrift(
   // PR A (F1): the measurement is the managed manifest of the copy OpenClaw
   // SELECTED, not the disk resolver's newest copy (which can be a leftover
   // project). Every read is tri-state; unknown never passes (F2).
-  const evidence = readRealtimeReplacementEvidence(home);
-  // PR A r4 (Sol BLOCKER 2, Opus BLOCKER-1): ONE normalised snapshot of
-  // OpenClaw's plugin policy for this row; the verdict and its wording both
-  // come from it (never from a second read).
-  const policy = readRealtimePluginPolicy(home);
+  // PR A r5 (Sol B2): the config OpenClaw actually uses (its config-path /
+  // state-dir overrides), read ONCE; the policy and the selection's strict
+  // rules (managed-pin only — other rows and commands keep main's shared
+  // reader) both judge that one snapshot. PR A r4: the verdict and its
+  // wording come from the same policy value (never from a second read).
+  const scope = resolveManagedPinScope(home);
+  const pinConfig = readManagedPinConfig(home, scope);
+  const policy = realtimePluginPolicyFrom(pinConfig);
+  const evidence = readManagedPinReplacementEvidence(home, pinConfig);
   // Secondary evidence may convict, never acquit (see readManagedPinEvidence);
   // the repair judges the same evidence through the same helper.
   const { read, manifest, sourceText: source } = readManagedPinEvidence(home, evidence);
@@ -8835,7 +8843,7 @@ export async function checkOpenClawManagedPinDrift(
     // PR A r2: the repair changes nothing while it cannot read the plugin
     // policy, so it is not offered then either.
     if (policy.state === 'unknown') {
-      return { ...rest, fix: `Check it: \`shieldcortex openclaw status\`. Repair will not change anything while the plugin policy is not read: ${policy.text}.` };
+      return { ...rest, fix: `Check it: \`shieldcortex openclaw status\`. Repair's managed-pin step will not change anything while the plugin policy is not read: ${policy.text}.` };
     }
     const pin = exactPluginPin(pkg.version);
     if (!pin) {
@@ -8901,7 +8909,7 @@ export async function checkOpenClawManagedPinDrift(
       label,
       status: 'warn',
       message: `realtime plugin is excluded by OpenClaw's plugin policy (${POLICY_EXCLUSION_TEXT[policy.by]})${pinsText()}` + fileText(),
-      fix: 'Check it: `shieldcortex openclaw status`. Repair does not override OpenClaw\'s plugin policy; change ~/.openclaw/openclaw.json if the plugin should load.',
+      fix: `Check it: \`shieldcortex openclaw status\`. Repair does not override OpenClaw's plugin policy; change ${managedPinConfigLabel(scope)} if the plugin should load.`,
     };
   }
 

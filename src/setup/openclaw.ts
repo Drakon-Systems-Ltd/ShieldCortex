@@ -18,7 +18,10 @@ import { nextCausalSeq } from './causal-seq.js';
 import {
   resolveRealtimePluginInstallPath,
   resolveRealtimeProjectDir,
-  readRealtimePluginPolicy,
+  readManagedPinConfig,
+  realtimePluginPolicyFrom,
+  resolveManagedPinScope,
+  managedPinConfigLabel,
   POLICY_EXCLUSION_TEXT,
   type RealtimePluginPolicy,
   findEoverrideRiskPins,
@@ -64,6 +67,7 @@ import {
   noRecordPinDoor,
   describeUnmeasuredPins,
   readManagedPinEvidence,
+  readManagedPinReplacementEvidence,
   readSelectedManagedManifest,
   readBoundManifest,
   boundManifestUnchanged,
@@ -2786,14 +2790,26 @@ export async function repairOpenClawManagedPins(
   // copy may only convict, when the selection is unknown), read tri-state.
   // `projectDir` (the disk resolver) stays what the target check and the
   // no-record door compare and name, exactly as before.
-  const evidence = readRealtimeReplacementEvidence(home);
+  //
+  // PR A r5 (Sol B2): the env every OpenClaw child of this phase gets is fixed
+  // HERE, before any check, and the config the checks read is the one THAT
+  // env selects (its config-path / state-dir overrides,
+  // `resolveManagedPinScope`). The `enable` and install children below are
+  // launched with this same object, so they cannot use a different config
+  // from the one the pre-checks judged; a scope this check cannot follow is
+  // `unknown` and refuses before anything is written or launched.
+  const spawnEnv = openClawChildEnv({}, home);
+  const scope = resolveManagedPinScope(home, spawnEnv);
+  const configLabel = managedPinConfigLabel(scope);
+  // PR A r4/r5: ONE snapshot of that config for every pre-check below — the
+  // policy and the managed-pin selection's strict rules (which other commands
+  // do not use) both judge it; the verdicts and their wording come from it.
+  const pinConfig = readManagedPinConfig(home, scope);
+  const policy = realtimePluginPolicyFrom(pinConfig);
+  const evidence = readManagedPinReplacementEvidence(home, pinConfig);
   const pinEvidence = readManagedPinEvidence(home, evidence);
   const projectDir = resolveRealtimeProjectDir(home);
   const manifest = pinEvidence.manifest;
-  // PR A r4 (Sol BLOCKER 2, Opus BLOCKER-1): ONE normalised snapshot of
-  // OpenClaw's plugin policy for every pre-check below; the verdicts and
-  // their wording come from it.
-  const policy = readRealtimePluginPolicy(home);
   if (!manifest) {
     const read = pinEvidence.read;
     if (read.state === 'absent') {
@@ -2835,7 +2851,7 @@ export async function repairOpenClawManagedPins(
   // allow list and remove it from deny, so the repair would override that
   // policy. It refuses here — before any backup, manifest write or installer.
   if (policy.state === 'excluded') {
-    return { status: 'failed', message: `OpenClaw's plugin policy excludes the plugin (${POLICY_EXCLUSION_TEXT[policy.by]}); repair does not override that, so nothing was changed. Change ~/.openclaw/openclaw.json if the plugin should load, then run \`shieldcortex doctor\`.` };
+    return { status: 'failed', message: `OpenClaw's plugin policy excludes the plugin (${POLICY_EXCLUSION_TEXT[policy.by]}); repair does not override that, so nothing was changed. Change ${configLabel} if the plugin should load, then run \`shieldcortex doctor\`.` };
   }
 
   const risks = findEoverrideRiskPins(manifest);
@@ -2977,7 +2993,7 @@ export async function repairOpenClawManagedPins(
   if (!openclawBin) {
     return { status: 'failed', message: 'Manifest reconciled, but `openclaw` is not on PATH to reinstall. Run `' + installCommand + '` then `openclaw gateway restart`.' };
   }
-  const spawnEnv = openClawChildEnv({}, home);
+  // `spawnEnv` was fixed before the pre-checks (r5); every child below uses it.
 
   // 4. Re-enable if it was auto-disabled. PR A (F5): its result is kept — a
   //    failed enable is never reported as "re-enabled" (checked at the end,
@@ -3009,7 +3025,10 @@ export async function repairOpenClawManagedPins(
   // PR A r3 (Sol B3): ONE sample of which copy OpenClaw selects backs both
   // the version check and the pin check — no second read of the selection
   // between them.
-  const sample = readRealtimeReplacementEvidence(home);
+  // r5: one snapshot of the same effective config backs the post-install
+  // selection AND the post-install policy below.
+  const pinConfigAfter = readManagedPinConfig(home, scope);
+  const sample = readManagedPinReplacementEvidence(home, pinConfigAfter);
   const landed = landedVersionVerdict(selectedRealtimePluginVersion(sample.selected), pin);
   if (!landed.ok) {
     return { status: 'failed', message: `Reinstall exited 0, but ${landed.summary}. Run \`openclaw ${ranArgs.join(' ')}\` then \`openclaw gateway restart\`. Manifest backup: ${manifestPath}.repair-backup-${ts}` };
@@ -3042,14 +3061,14 @@ export async function repairOpenClawManagedPins(
   //    it by policy, or cannot be read is not a heal. (The pre-check already
   //    refused a policy exclusion, so this never certifies an install that
   //    overrode one.)
-  const policyAfter = readRealtimePluginPolicy(home);
+  const policyAfter = realtimePluginPolicyFrom(pinConfigAfter);
   if (enableFailed !== null || policyAfter.state !== 'enabled') {
     const why = enableFailed !== null
       ? `\`openclaw plugins enable ${pluginId}\` failed (${enableFailed})`
-      : notEnabledText(policyAfter);
+      : notEnabledText(policyAfter, configLabel);
     const policyBlock = enableFailed === null && policyAfter.state === 'excluded';
     const next = policyBlock
-      ? 'Change ~/.openclaw/openclaw.json if the plugin should load, then `openclaw gateway restart`, then `shieldcortex doctor` to confirm.'
+      ? `Change ${configLabel} if the plugin should load, then \`openclaw gateway restart\`, then \`shieldcortex doctor\` to confirm.`
       : `Run \`openclaw plugins enable ${pluginId}\`, then \`openclaw gateway restart\`, then \`shieldcortex doctor\` to confirm.`;
     return { status: 'failed', message: `Reconciled the pins and the plugin is at v${landed.version}, but it is not confirmed enabled: ${why}. ${next}` };
   }
@@ -3065,14 +3084,14 @@ export async function repairOpenClawManagedPins(
 const MANIFEST_NOT_PLAIN_REFUSAL = 'The managed project\'s package.json is not a plain file in the folder holding the copy OpenClaw selected (it is a link, or not a regular file)';
 
 /** PR A r3/r4 (Sol B1): why a post-install policy snapshot is not positive registration. */
-function notEnabledText(p: RealtimePluginPolicy): string {
+function notEnabledText(p: RealtimePluginPolicy, configLabel: string): string {
   switch (p.state) {
     case 'unknown': return `OpenClaw config could not be checked (${p.text})`;
     case 'entry-disabled': return 'OpenClaw config still disables the plugin';
     case 'excluded': return `OpenClaw's plugin policy excludes it (${POLICY_EXCLUSION_TEXT[p.by]}), which repair does not override`;
     case 'not-registered':
       return p.why === 'no-config'
-        ? '~/.openclaw/openclaw.json is missing, so nothing registers the plugin'
+        ? `${configLabel} is missing, so nothing registers the plugin`
         : p.why === 'no-entry'
           ? 'OpenClaw config has no entry for the plugin'
           : 'OpenClaw config neither enables nor allow-lists the plugin';

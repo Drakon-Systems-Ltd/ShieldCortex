@@ -350,11 +350,230 @@ export function stripManagedPinsFromManifest(
   return manifest;
 }
 
-// ── openclaw.json: the realtime plugin's policy, as one snapshot (PR A) ────
+// ── OpenClaw's effective config, for the managed-pin check ONLY (PR A r5) ──
+//
+// Everything below is read by doctor's `OpenClaw plugin pins` row and the
+// managed-pin repair phase, and by nothing else: `update`, setup install, the
+// metadata reconcile and the duplicate repair keep main's readers.
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === 'object' && !Array.isArray(v);
+const hasOwn = (o: unknown, key: string): boolean =>
+  isPlainObject(o) && Object.prototype.hasOwnProperty.call(o, key);
+/** OpenClaw's `normalizePluginPolicyId`: trimmed, lowercased; '' for anything else. */
+const policyId = (v: unknown): string => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+const REALTIME_POLICY_ID = policyId(PLUGIN_ID);
+/** Past this depth a walk below stops and answers "yes, can't tell" (fail closed). */
+const MAX_WALK_DEPTH = 64;
 
 /**
- * What OpenClaw's config says about loading the realtime plugin, read ONCE
- * and normalised the way OpenClaw 2026.12.2 does (config-state-*.mjs
+ * Which config file OpenClaw uses for this home, resolved as OpenClaw
+ * 2026.12.2 does for a child started with `OPENCLAW_HOME` = home (what
+ * `openClawChildEnv` passes): managed-handoff-runtime.mjs `resolveConfigPath`
+ * (:29171–29175), `resolveStateDir` (:27555–27569), `resolveProfileStateDir`
+ * (:27475–27479), `resolveUserPath` / `expandHomePrefix` (:27380–27446).
+ *
+ *  - The state dir is `OPENCLAW_STATE_DIR`, else `~/.openclaw-<profile>` for
+ *    a named `OPENCLAW_PROFILE`, else `~/.openclaw`. The config is
+ *    `OPENCLAW_CONFIG_PATH`, else `<state dir>/openclaw.json`.
+ *  - A leading `~` (`~`, `~/`, `~\`) is the home. Any other relative value
+ *    resolves against OpenClaw's own working base, which is not known here.
+ *
+ * Every other reader of this check (install index, npm projects, extensions)
+ * reads `~/.openclaw`, so a state dir anywhere else (and any named profile,
+ * conservatively) is `unknown`. A config file elsewhere is followed:
+ * `override` says the config is not `~/.openclaw/openclaw.json`.
+ */
+export type ManagedPinScope =
+  | { state: 'ok'; configPath: string; override: boolean }
+  | { state: 'unknown'; text: string };
+
+/** OpenClaw's `normalizePathForComparison`: the real path, else the resolved one. */
+function comparablePath(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+export function resolveManagedPinScope(home: string, env: NodeJS.ProcessEnv = process.env): ManagedPinScope {
+  const stateDir = path.join(home, '.openclaw');
+  const defaultConfig = path.join(stateDir, 'openclaw.json');
+  // `resolveUserPath` with the effective home known; null = relative to a base
+  // this check does not know.
+  const userPath = (raw: string): string | null => {
+    if (/^~(?=$|[\\/])/.test(raw)) return path.resolve(raw.replace(/^~(?=$|[\\/])/, () => home));
+    return path.isAbsolute(raw) ? path.resolve(raw) : null;
+  };
+  const notFollowed = (what: string): ManagedPinScope => ({
+    state: 'unknown',
+    text: `${what}, which this check does not follow, so the plugin policy was not verified`,
+  });
+  const stateOverride = env.OPENCLAW_STATE_DIR?.trim();
+  if (stateOverride) {
+    const resolved = userPath(stateOverride);
+    if (!resolved) return notFollowed('OPENCLAW_STATE_DIR is a relative path (OpenClaw resolves it against its own working directory)');
+    if (comparablePath(resolved) !== comparablePath(stateDir)) return notFollowed('OPENCLAW_STATE_DIR moves OpenClaw\'s state outside ~/.openclaw');
+  } else {
+    const profile = env.OPENCLAW_PROFILE?.trim();
+    if (profile && profile.toLowerCase() !== 'default') return notFollowed('OPENCLAW_PROFILE selects a profile whose state is outside ~/.openclaw');
+  }
+  const configOverride = env.OPENCLAW_CONFIG_PATH?.trim();
+  if (configOverride) {
+    const resolved = userPath(configOverride);
+    if (!resolved) return notFollowed('OPENCLAW_CONFIG_PATH is a relative path (OpenClaw resolves it against its own working directory)');
+    if (comparablePath(resolved) !== comparablePath(defaultConfig)) return { state: 'ok', configPath: resolved, override: true };
+  }
+  return { state: 'ok', configPath: defaultConfig, override: false };
+}
+
+/** The config file a scope reads, as fixed display text (no host path). */
+export function managedPinConfigLabel(scope: ManagedPinScope): string {
+  return scope.state === 'ok' && scope.override
+    ? 'the OpenClaw config OPENCLAW_CONFIG_PATH names'
+    : '~/.openclaw/openclaw.json';
+}
+
+/** Why the effective config could not be judged. */
+export type ManagedPinConfigDoubt = 'scope' | 'unreadable' | 'parse' | 'include' | 'substitution' | 'shape';
+
+/**
+ * One read of the effective config, shared by the policy and the selection
+ * checks of one phase. `unknown` carries fixed text (no host path).
+ */
+export type ManagedPinConfig =
+  | { state: 'ok'; scope: Extract<ManagedPinScope, { state: 'ok' }>; config: Record<string, unknown> }
+  | { state: 'missing'; scope: Extract<ManagedPinScope, { state: 'ok' }> }
+  | { state: 'unknown'; cause: ManagedPinConfigDoubt; text: string };
+
+/** Does `$include` appear on `o` or below it (arrays included)? Past the depth cap: yes. */
+function hasConfigInclude(o: unknown, depth = 0): boolean {
+  if (!o || typeof o !== 'object') return false;
+  if (depth > MAX_WALK_DEPTH) return true;
+  if (hasOwn(o, '$include')) return true;
+  return Object.values(o as Record<string, unknown>).some((v) => hasConfigInclude(v, depth + 1));
+}
+
+/** Does a `${…}` substitution appear in a string, key or value at or below `v`? Past the depth cap: yes. */
+function hasSubstitution(v: unknown, depth = 0): boolean {
+  if (typeof v === 'string') return v.includes('${');
+  if (!v || typeof v !== 'object') return false;
+  if (depth > MAX_WALK_DEPTH) return true;
+  return Object.entries(v as Record<string, unknown>).some(([k, x]) =>
+    (!Array.isArray(v) && k.includes('${')) || hasSubstitution(x, depth + 1));
+}
+
+/** The keys of `o` that name the realtime plugin (normalised as OpenClaw does). */
+function realtimeKeys(o: unknown): string[] {
+  return isPlainObject(o) ? Object.keys(o).filter((k) => policyId(k) === REALTIME_POLICY_ID) : [];
+}
+
+/**
+ * PR A r5 (Sol SF2, Opus NIT-1): `$include` where it can change THIS
+ * plugin's policy or selection. OpenClaw merges an include only into the
+ * object that holds it (managed-handoff-runtime.mjs :28838–28891), so these
+ * are: the root, `plugins` itself, `plugins.enabled` / `allow` / `deny` /
+ * `load` (anywhere inside, arrays included), `plugins.entries` and
+ * `plugins.installs` themselves, and the realtime plugin's own entry and
+ * install record. An include inside ANOTHER plugin's entry, or outside
+ * `plugins`, cannot.
+ */
+function includeAffectsRealtime(cfg: Record<string, unknown>): boolean {
+  if (hasOwn(cfg, '$include')) return true;
+  const p = cfg.plugins;
+  if (Array.isArray(p)) return hasConfigInclude(p);
+  if (!isPlainObject(p)) return false;
+  if (hasOwn(p, '$include')) return true;
+  if (['enabled', 'allow', 'deny', 'load'].some((k) => hasConfigInclude(p[k]))) return true;
+  for (const k of ['entries', 'installs']) {
+    const o = p[k];
+    if (Array.isArray(o) ? hasConfigInclude(o) : hasOwn(o, '$include')) return true;
+    if (realtimeKeys(o).some((key) => hasConfigInclude((o as Record<string, unknown>)[key]))) return true;
+  }
+  return false;
+}
+
+/**
+ * PR A r5 (Sol B2): OpenClaw resolves `${VAR}` in config strings before it
+ * uses them (managed-handoff-runtime.mjs :5248–5262, :70133–70147). This
+ * check does not, so a substitution where it can change this plugin's policy
+ * or selection — `plugins.enabled` / `allow` / `deny` / `load`, the keys of
+ * `plugins.entries`, the realtime entry's `enabled`, its install record — is
+ * not read as literal evidence. (Escaped `$${…}` is counted too: stricter.)
+ * The realtime entry's own `config` (where secrets may use `${…}`) is not
+ * policy and is not counted.
+ */
+function substitutionAffectsRealtime(cfg: Record<string, unknown>): boolean {
+  const p = cfg.plugins;
+  if (!isPlainObject(p)) return false;
+  if (['enabled', 'allow', 'deny', 'load'].some((k) => hasSubstitution(p[k]))) return true;
+  const entries = p.entries;
+  if (isPlainObject(entries)) {
+    if (Object.keys(entries).some((k) => k.includes('${'))) return true;
+    if (realtimeKeys(entries).some((k) => hasSubstitution((entries[k] as { enabled?: unknown } | null)?.enabled))) return true;
+  }
+  const installs = p.installs;
+  if (isPlainObject(installs)) {
+    if (Object.keys(installs).some((k) => k.includes('${'))) return true;
+    if (realtimeKeys(installs).some((k) => hasSubstitution(installs[k]))) return true;
+  }
+  return false;
+}
+
+/**
+ * Read the effective config once (see {@link resolveManagedPinScope}).
+ * Missing is `missing`; anything this check cannot judge as literal evidence
+ * for the realtime plugin is `unknown`, with wording that says which (PR A r5,
+ * Sol SF3): a file that could not be parsed is not claimed to be JSON5, a
+ * file that uses includes is not called broken, and what was not verified is
+ * the plugin POLICY. No rewrite advice.
+ */
+export function readManagedPinConfig(home: string, scope: ManagedPinScope = resolveManagedPinScope(home)): ManagedPinConfig {
+  if (scope.state === 'unknown') return { state: 'unknown', cause: 'scope', text: scope.text };
+  const label = managedPinConfigLabel(scope);
+  let raw: string;
+  try {
+    raw = fs.readFileSync(scope.configPath, 'utf-8');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'missing', scope };
+    return { state: 'unknown', cause: 'unreadable', text: `${label} cannot be read, so the plugin policy was not verified` };
+  }
+  let cfg: unknown;
+  try {
+    cfg = JSON.parse(raw);
+  } catch {
+    return {
+      state: 'unknown',
+      cause: 'parse',
+      text: `${label} could not be parsed as strict JSON (it may use JSON5 syntax, which OpenClaw also reads, or it may have a syntax error), so the plugin policy was not verified`,
+    };
+  }
+  if (!isPlainObject(cfg)) return { state: 'unknown', cause: 'unreadable', text: `${label} is not a JSON object, so the plugin policy was not verified` };
+  if (includeAffectsRealtime(cfg)) {
+    return {
+      state: 'unknown',
+      cause: 'include',
+      text: `${label} uses \`$include\` where this plugin's policy or load paths are set, and this check does not resolve includes, so the plugin policy was not verified. Nothing is wrong with the config because of this`,
+    };
+  }
+  if (substitutionAffectsRealtime(cfg)) {
+    return {
+      state: 'unknown',
+      cause: 'substitution',
+      text: `${label} uses a \`\${…}\` substitution in this plugin's policy or load paths, and this check does not resolve substitutions, so the plugin policy was not verified. Nothing is wrong with the config because of this`,
+    };
+  }
+  return { state: 'ok', scope, config: cfg };
+}
+
+// ── The realtime plugin's policy, as one snapshot (PR A) ────────────────────
+
+/**
+ * What OpenClaw's config says about loading the realtime plugin, normalised
+ * the way OpenClaw 2026.12.2 does (config-state-*.mjs
  * `resolvePluginActivationStateShared`, managed-handoff-runtime.mjs
  * `normalizePluginsConfigWithResolverCore` / `normalizePluginPolicyId`): ids in
  * `plugins.allow`, `plugins.deny` and the keys of `plugins.entries` are
@@ -364,9 +583,14 @@ export function stripManagedPinsFromManifest(
  *    false` (`all-plugins`), `plugins.deny` names it (`denied`), or a non-empty
  *    `plugins.allow` does not name it (`not-allowed`). OpenClaw's own install
  *    would add it to that allow list and remove it from deny, so a repair that
- *    reinstalls would override the policy; it never does.
- *  - `entry-disabled`: its own entry says `enabled: false` (what OpenClaw
- *    leaves after a failed install auto-disables it; the repair re-enables).
+ *    reinstalls would override the policy; it never does. PR A r5 (Sol B1,
+ *    Opus BLOCKER-1): every exclusion is judged BEFORE the entry flag — an
+ *    entry `enabled: false` never masks an allow-list exclusion (OpenClaw's
+ *    own activation may name the entry first, but the install edits the
+ *    allow and deny lists whatever the entry says).
+ *  - `entry-disabled`: nothing excludes it, and its own entry says
+ *    `enabled: false` (what OpenClaw leaves after a failed install
+ *    auto-disables it; the repair re-enables).
  *  - `enabled`: positive registration — its entry says `enabled: true`, or the
  *    allow list names it (OpenClaw's allow-only activation). This is config,
  *    not proof the gateway loaded it.
@@ -374,64 +598,31 @@ export function stripManagedPinsFromManifest(
  *    it either (no file, no entry, an entry with no flag). OpenClaw's default
  *    would load a non-bundled plugin here; this reader does not count that as
  *    positive evidence.
- *  - `unknown`: the file cannot be read, is not strict JSON (JSON5), is not a
- *    JSON object, has a field of a type this reader cannot judge, or uses
- *    `$include` at the root or anywhere under `plugins` (including
- *    `plugins.load.$include`), which this reader does not resolve.
+ *  - `unknown`: see {@link readManagedPinConfig}, plus a field of a type this
+ *    reader cannot judge (`shape`).
  */
 export type RealtimePluginPolicy =
   | { state: 'enabled'; via: 'entry' | 'allow' }
   | { state: 'not-registered'; why: 'no-config' | 'no-entry' | 'no-flag' }
   | { state: 'entry-disabled' }
   | { state: 'excluded'; by: 'all-plugins' | 'denied' | 'not-allowed' }
-  | { state: 'unknown'; cause: 'unreadable' | 'json5' | 'include' | 'shape'; text: string };
+  | { state: 'unknown'; cause: ManagedPinConfigDoubt; text: string };
 
-const CONFIG = '~/.openclaw/openclaw.json';
-/** Fixed text for a config this check cannot read for a reason that is not a fault in the config. */
-const notReadHere = (what: string): string =>
-  `this check reads strict JSON without includes; your config (${CONFIG}) uses ${what}, so the plugin pins were not verified. Nothing is wrong with the config because of this`;
-
-const isPlainObject = (v: unknown): v is Record<string, unknown> =>
-  !!v && typeof v === 'object' && !Array.isArray(v);
-/** OpenClaw's `normalizePluginPolicyId`: trimmed, lowercased; '' for anything else. */
-const policyId = (v: unknown): string => (typeof v === 'string' ? v.trim().toLowerCase() : '');
-
-/** Does `$include` appear on `o` or anywhere below it? */
-export function hasConfigInclude(o: unknown, depth = 0): boolean {
-  if (depth > 64 || !o || typeof o !== 'object') return false;
-  if (!Array.isArray(o) && Object.prototype.hasOwnProperty.call(o, '$include')) return true;
-  return Object.values(o as Record<string, unknown>).some((v) => hasConfigInclude(v, depth + 1));
+export function readRealtimePluginPolicy(home: string, scope: ManagedPinScope = resolveManagedPinScope(home)): RealtimePluginPolicy {
+  return realtimePluginPolicyFrom(readManagedPinConfig(home, scope));
 }
 
-/**
- * `$include` where plugins are configured: on the config root, or anywhere
- * under `plugins`. Shared with the selection reader.
- */
-export function configIncludeTouchesPlugins(cfg: Record<string, unknown>): boolean {
-  return Object.prototype.hasOwnProperty.call(cfg, '$include') || hasConfigInclude(cfg.plugins);
-}
-
-/** Fixed text for a config whose plugin section uses `$include`. */
-export const CONFIG_INCLUDE_NOT_READ = notReadHere('$include');
-
-export function readRealtimePluginPolicy(home: string): RealtimePluginPolicy {
-  let raw: string;
-  try {
-    raw = fs.readFileSync(path.join(home, '.openclaw', 'openclaw.json'), 'utf-8');
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'not-registered', why: 'no-config' };
-    return { state: 'unknown', cause: 'unreadable', text: `${CONFIG} cannot be read` };
-  }
-  let cfg: unknown;
-  try {
-    cfg = JSON.parse(raw);
-  } catch {
-    return { state: 'unknown', cause: 'json5', text: notReadHere('JSON5') };
-  }
-  if (!isPlainObject(cfg)) return { state: 'unknown', cause: 'unreadable', text: `${CONFIG} is not a JSON object` };
-  if (configIncludeTouchesPlugins(cfg)) return { state: 'unknown', cause: 'include', text: CONFIG_INCLUDE_NOT_READ };
-  const shape = (what: string): RealtimePluginPolicy => ({ state: 'unknown', cause: 'shape', text: `${CONFIG} has a ${what} this check cannot interpret` });
+/** The policy from a config snapshot already read (one snapshot per phase). */
+export function realtimePluginPolicyFrom(read: ManagedPinConfig): RealtimePluginPolicy {
+  if (read.state === 'unknown') return { state: 'unknown', cause: read.cause, text: read.text };
+  if (read.state === 'missing') return { state: 'not-registered', why: 'no-config' };
+  const label = managedPinConfigLabel(read.scope);
+  const cfg = read.config;
+  const shape = (what: string): RealtimePluginPolicy => ({
+    state: 'unknown',
+    cause: 'shape',
+    text: `${label} has a ${what} this check cannot interpret, so the plugin policy was not verified`,
+  });
   const plugins = cfg.plugins;
   if (plugins !== undefined && !isPlainObject(plugins)) return shape('`plugins` field');
   const p = (plugins ?? {}) as Record<string, unknown>;
@@ -439,13 +630,12 @@ export function readRealtimePluginPolicy(home: string): RealtimePluginPolicy {
   if (p.deny !== undefined && !Array.isArray(p.deny)) return shape('`plugins.deny` value');
   if (p.allow !== undefined && !Array.isArray(p.allow)) return shape('`plugins.allow` value');
   if (p.entries !== undefined && !isPlainObject(p.entries)) return shape('`plugins.entries` value');
-  const id = policyId(PLUGIN_ID);
   // Entry keys are normalised too; like OpenClaw, later keys for the same id
   // override earlier flags. A non-object or non-boolean value is not judged.
   let entry = false;
   let entryEnabled: boolean | undefined;
   for (const [key, value] of Object.entries((p.entries ?? {}) as Record<string, unknown>)) {
-    if (policyId(key) !== id) continue;
+    if (policyId(key) !== REALTIME_POLICY_ID) continue;
     if (!isPlainObject(value)) return shape(`\`plugins.entries.${PLUGIN_ID}\` value`);
     if (value.enabled !== undefined && typeof value.enabled !== 'boolean') return shape(`\`plugins.entries.${PLUGIN_ID}.enabled\` value`);
     entry = true;
@@ -453,11 +643,12 @@ export function readRealtimePluginPolicy(home: string): RealtimePluginPolicy {
   }
   const allow = ((p.allow ?? []) as unknown[]).map(policyId).filter(Boolean);
   const deny = ((p.deny ?? []) as unknown[]).map(policyId).filter(Boolean);
+  const allowed = allow.includes(REALTIME_POLICY_ID);
+  // Exclusion dominates (r5): all three before the entry flag.
   if (p.enabled === false) return { state: 'excluded', by: 'all-plugins' };
-  if (deny.includes(id)) return { state: 'excluded', by: 'denied' };
-  if (entryEnabled === false) return { state: 'entry-disabled' };
-  const allowed = allow.includes(id);
+  if (deny.includes(REALTIME_POLICY_ID)) return { state: 'excluded', by: 'denied' };
   if (allow.length > 0 && !allowed) return { state: 'excluded', by: 'not-allowed' };
+  if (entryEnabled === false) return { state: 'entry-disabled' };
   if (entryEnabled === true) return { state: 'enabled', via: 'entry' };
   if (allowed) return { state: 'enabled', via: 'allow' };
   return { state: 'not-registered', why: entry ? 'no-flag' : 'no-entry' };
