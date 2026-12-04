@@ -17,7 +17,7 @@
  *
  * Set ADR002_PARITY_REPORT=1 to print one JSON line per fixture plus a summary.
  */
-import { describe, expect, it } from '@jest/globals';
+import { beforeAll, describe, expect, it } from '@jest/globals';
 import { extractCommand, splitCommandStatements, tokeniseStatement } from '../tool-action-guard.js';
 import { comparisonView } from '../command-model/normalise.js';
 import { FROZEN_CORPUS } from './fixtures/adr002/index.js';
@@ -59,13 +59,22 @@ describe('#1065 Phase 1 word parity (benign corpus rows, measurement only)', () 
     expect(rows.length).toBeGreaterThan(0);
   });
 
-  const tally: Record<Verdict, number> = { match: 0, mismatch: 0, unresolved: 0 };
+  // Computed once up front so a `-t` filtered run still has every result.
+  const results = new Map<string, { verdict: Verdict; statements: number; reason?: string } | { error: string }>();
+  beforeAll(() => {
+    for (const f of rows) {
+      try {
+        results.set(f.id, compare(readCommand(f)));
+      } catch (e) {
+        results.set(f.id, { error: (e as Error).message });
+      }
+    }
+  });
 
   for (const f of rows) {
     it(`${f.id}: command is readable and comparable`, () => {
-      const cmd = readCommand(f); // throws = fail closed
-      const r = compare(cmd);
-      tally[r.verdict]++;
+      const r = results.get(f.id);
+      if (!r || 'error' in r) throw new Error(r ? r.error : `fixture ${f.id}: not measured`); // fail closed
       if (REPORT) {
         // ids and verdicts only, never row text
         console.log(JSON.stringify({ id: f.id, issue: f.issue, verdict: r.verdict, statements: r.statements, reason: r.reason ?? null }));
@@ -75,7 +84,10 @@ describe('#1065 Phase 1 word parity (benign corpus rows, measurement only)', () 
   }
 
   it('summary', () => {
+    const tally: Record<Verdict | 'unreadable', number> = { match: 0, mismatch: 0, unresolved: 0, unreadable: 0 };
+    for (const r of results.values()) tally['error' in r ? 'unreadable' : r.verdict]++;
     if (REPORT) console.log(JSON.stringify({ summary: true, rows: rows.length, ...tally }));
-    expect(tally.match + tally.mismatch + tally.unresolved).toBe(rows.length);
+    expect(tally.unreadable).toBe(0);
+    expect(results.size).toBe(rows.length);
   });
 });
