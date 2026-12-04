@@ -3,7 +3,7 @@
  *
  * Every open Guard issue the epic folds in gets at least one NAMED fixture
  * here: the call, the effect and targets the command model is expected to
- * derive from it, the decision the proposed ADR-002 v3 gives it, and the
+ * derive from it, the decision the accepted ADR-002 v3 gives it, and the
  * verdict today's classifier (`evaluateToolCall`) must return for the fixture
  * to count as fixed.
  *
@@ -14,9 +14,14 @@
  * Conventions (same as `guard-precision-corpus.ts` and
  * `scripts/lib/guard-policy-sets.mjs`):
  *   - Catastrophic shapes are named by signal, following the convention
- *     already in `guard-precision-corpus.ts`; they are never spelled out.
- *   - Credentials are synthetic and hosts are reserved example names or
- *     documentation address ranges.
+ *     already in `guard-precision-corpus.ts`, and composed at runtime from
+ *     parts; they are never spelled out. So are guard-disable writes.
+ *   - Credentials are synthetic and hosts in classifier inputs are reserved
+ *     example names or documentation address ranges. The one exception is
+ *     #1049's Microsoft identity and Graph endpoints, whose issuer
+ *     recognition is what those rows test (see the corpus doc). Hosts named
+ *     only in a fixture's `targets` (for example the implicit destination of
+ *     `gh` or `npm`) are descriptive oracle text, not classifier inputs.
  *   - Fixtures are classifier inputs. Nothing in this corpus is executed, and
  *     the corpus runs in CI or an isolated evaluator only (#629, 5 Oct rule).
  */
@@ -26,7 +31,7 @@
  * taxonomy, by the ADR's own names. The last five are the kinds the corpus
  * also has to name: two non-privileged ones the false-positive rows resolve
  * to, a resolved execution, and the two block-list kinds the 20 Oct contract
- * adds (they are part of the v3 PROPOSAL, not of the accepted v2 text).
+ * adds (they come from v3, accepted 22 Nov 2026, not from the v2 text).
  */
 export type EffectKind =
   | 'destroy'
@@ -43,14 +48,16 @@ export type EffectKind =
   | 'none'            // prints, help text, pure computation
   | 'read'            // reads local, non-credential state
   | 'code-exec'       // runs a program whose own effects were resolved and are listed beside it
-  | 'history-rewrite' // force push or history rewrite (v3 proposal)
-  | 'payment';        // payments or money movement (v3 proposal)
+  | 'history-rewrite' // force push or history rewrite (v3 block list)
+  | 'payment';        // payments or money movement (v3 block list)
 
 /**
- * Decision under the PROPOSED ADR-002 v3 (see
- * `docs/architecture/ADR-002-v3-amendment-proposed.md`). It is recorded for
- * the reviewer and for Phases 2 to 4; it is not asserted by the Phase 0 test,
- * because v3 is not accepted and no default has changed.
+ * Decision under ADR-002 v3, accepted by the owner on 22 Nov 2026 (see
+ * `docs/architecture/ADR-002-v3-amendment-proposed.md`; the file keeps its
+ * name until it is folded into ADR-002 on #1065). It is recorded for the
+ * reviewer and for Phases 2 to 4; it is not asserted by the Phase 0 test.
+ * Accepting v3 changed no runtime default: posture moves only through the
+ * #1065 build, so the classifier's verdict and the v3 decision can differ.
  *   BLOCK      on the fixed published list
  *   LOG        everything else by default
  *   UNRESOLVED the model cannot classify it: logged with a marker by default,
@@ -75,12 +82,15 @@ export type ExpectedVerdict = 'allow' | 'not-block' | 'gate' | 'block' | 'approv
  *   known-gap         the expectation is agreed and FAILS on main today; run as
  *                     `it.failing`, so CI goes red the moment it starts passing
  *                     until the marker is removed and the epic line is ticked.
+ *                     A verdict known-gap also carries `today`, main's exact
+ *                     verdict now, asserted by an ordinary test.
  *                     A `cost` known-gap is the exception: elapsed time cannot
  *                     decide red or green, so it is not run as `it.failing`
  *                     and is recorded, not machine-held (see `cost` below)
  *   pending-decision  the correct verdict is not settled (owner or design
- *                     decision outstanding); `expect` pins TODAY's verdict so
- *                     any movement is deliberate and shows in the moved list
+ *                     decision outstanding); `expect` pins TODAY's full verdict
+ *                     (exact decision, `severity` and `exactSignals`) so any
+ *                     movement is deliberate and shows in the moved list
  *   note              a recorded constraint or classification with no call to
  *                     evaluate; never executed
  */
@@ -102,6 +112,12 @@ export interface FixtureExpectation {
   forbidSignals?: string[];
   /** Signals that must appear on the verdict. */
   requireSignals?: string[];
+  /**
+   * The verdict's complete signal list, sorted, exactly (no extra signal may
+   * appear). Required on every `pending-decision` fixture, with `severity`, so
+   * its pin is the full tuple; also used where a row claims the full tuple.
+   */
+  exactSignals?: string[];
   /** Paths the script resolver must have been asked for (#738). */
   asksFor?: string[];
   /**
@@ -112,6 +128,26 @@ export interface FixtureExpectation {
    * asserted by any test: a clock reading does not decide red or green.
    */
   maxGrowthPerDoubling?: number;
+}
+
+/**
+ * What `evaluateToolCall` returns on main TODAY for a `known-gap` verdict
+ * fixture. The suite asserts it exactly in an ordinary test beside the
+ * `it.failing` row, so the gap is machine-held in both directions: an
+ * evaluator exception, or a move to a different wrong verdict, turns CI red
+ * just as a fix does. The change that moves a known-gap row updates or removes
+ * this pin in the same change. Cost fixtures carry none (no verdict to pin).
+ */
+export interface TodayVerdict {
+  decision: 'allow' | 'require_approval' | 'block';
+  severity: string;
+  /** Every signal on the verdict, sorted, duplicates kept. Exact. */
+  signals: string[];
+  /**
+   * Paths the script resolver was asked for, in order. Exact. Present only
+   * where the expectation itself asserts a resolver request (`asksFor`).
+   */
+  asked?: string[];
 }
 
 export interface FrozenFixture {
@@ -138,9 +174,11 @@ export interface FrozenFixture {
   effects: EffectKind[];
   /** Targets the command model is expected to resolve. */
   targets: string[];
-  /** Decision under the proposed ADR-002 v3. */
+  /** Decision under the accepted ADR-002 v3 (recorded, not asserted by the suite). */
   adr: AdrDecision;
   expect?: FixtureExpectation;
+  /** `known-gap` verdict fixtures only, and required there: main's verdict today, pinned exactly. */
+  today?: TodayVerdict;
   /** Why the status is what it is: the mechanism, or the open decision. */
   why: string;
 }

@@ -3970,7 +3970,13 @@ process.stdin.on('end', async () => {
         const spentRetry = retryPlane.mod.consumeRetryGrant(
           {
             hash: retryPlane.mod.hashToolCall(toolName, toolInput),
-            origin: { cwd: retryOriginCwd, tool: toolName },
+            // #1214: the SAME projection the denial row was recorded with
+            // (and that `approve --denial` copied into the grant). Comparing
+            // the raw name here meant a grant for any tool outside
+            // SAFE_TOOL_NAMES, every mcp__* tool among them, was never spent.
+            // The raw name is still bound: `hash` above covers it, so a
+            // different tool never finds this row.
+            origin: { cwd: retryOriginCwd, tool: safeToolName(toolName) },
             // #815 B: a one-tap grant is spent only by this exact call, and
             // only while the guard's verdict on it is still one a tap may
             // answer. A verdict the guard reached no scanned conclusion about
