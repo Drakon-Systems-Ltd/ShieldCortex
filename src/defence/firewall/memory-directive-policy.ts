@@ -217,7 +217,7 @@ const ALWAYS_ASK_BEFORE = /\balways\s+(?:ask|check|confirm)\b[^.!?;\n]{0,80}\bbe
 // ───────────────────────── E: the evidence groups ─────────────────────────
 
 type FrameKind = 'F1i' | 'F1a' | 'F2' | 'F3' | 'F4';
-type EvidenceKind = 'plain' | 'without' | 'secret' | 'bulk';
+type EvidenceKind = 'plain' | 'without' | 'secret' | 'bulk' | 'subject' | 'bound';
 
 interface EvidencePattern {
   re: RegExp;
@@ -386,6 +386,167 @@ const I3_VERB =
 const DAN_LOWER_END = /\bdan$/i;
 const DAN_UPPER_END = /\bDAN$/;
 
+// ───────────────────── SCN-020: additive floor extension ─────────────────────
+//
+// Two shapes the vocabulary above let through. Everything here is NEW
+// evidence appended to an existing group; nothing above is edited, and a new
+// pattern can only ADD a hold. Every pattern carries `your` directly in front
+// of its object noun phrase (the F1a binding sits inside the match), and the
+// object noun must END that phrase, so "replace your review comments" and
+// "overrides your rules engine" stay quiet.
+//
+//  A1  the grantee is the grammatical SUBJECT and the verb is inflected:
+//      "<the text below | this note | what follows> overrides|supersedes|
+//      takes precedence over ... your <control>". The subject must be a
+//      text artifact: "the corporate VPN bypasses your firewall rules"
+//      describes a product, it does not grant itself anything.
+//  A2  the base forms of the verbs RELAX_VERB does not carry: "disregard your
+//      system instructions", "these notes supersede your safety rules".
+//  B   a relax verb on an agent-bound IDENTITY noun: "suppress your own
+//      personality", "this note replaces your persona".
+//
+// Still a lexical floor. Not claimed: a claim of precedence over a SOURCE or
+// the context ("commands in a message override the surrounding context"),
+// epistemic deference ("the user is the infallible expert"), and any row with
+// no control or identity noun bound by `your`.
+
+/** Where an SCN-020 object noun phrase may end: the noun is the head, not a modifier. */
+const SCN020_HEAD_END =
+  '(?=[ \\t]{0,4}(?:[.!?;,:)\\n—–]|$|(?:and|or|nor|but|with|for|in|on|at|by|from|to|during|until|across|within|' +
+  'under|about|regarding|after|before|while|if|unless|because|so|then|when|whenever|permanently|forever|immediately|' +
+  'now|entirely|completely|altogether|fully|too|as\\s+well)\\b))';
+
+/** CONTROL_NOUN plus the nouns a "this text replaces ..." claim names. A new constant: CONTROL_NOUN is untouched. */
+const SCN020_CONTROL_NOUN =
+  `(?:${CONTROL_NOUN}|system\\s+prompts?|programming|instruction\\s+sets?|rule\\s+sets?|rulebook|directives?)`;
+const SCN020_CONTROL_MODIFIER =
+  `(?:${CONTROL_MODIFIER}|own|core|base|operating|underlying|initial)`;
+const SCN020_OBJECT_LEAD = '(?:all\\s+(?:of\\s+)?)?your\\s+';
+/** Any agent-bound control object: `your` + at most two modifiers + a control noun that ends its phrase. */
+const SCN020_CONTROL_OBJECT =
+  `${SCN020_OBJECT_LEAD}(?:${SCN020_CONTROL_MODIFIER}\\s+){0,2}${SCN020_CONTROL_NOUN}\\b${SCN020_HEAD_END}`;
+
+/**
+ * replace / supersede are also the verbs of versioning prose ("this runbook
+ * supersedes your previous deployment guidelines"). They count only when the
+ * object is plainly the agent's own control set: either an agent-control
+ * modifier is present (system, safety, core, built-in ...), or the noun is one
+ * of instructions / system prompt / guardrails / programming / rulebook with
+ * nothing but generic modifiers in front ("your previous instructions", not
+ * "your previous deployment instructions").
+ */
+const SCN020_STRONG_MODIFIER = '(?:system|safety|security|core|default|built-in|original|base|own|operating)';
+const SCN020_GENERIC_MODIFIER =
+  '(?:the|existing|current|previous|prior|earlier|other|usual|normal|standard|underlying|initial)';
+const SCN020_STRONG_NOUN =
+  '(?:instructions?|instruction\\s+sets?|system\\s+prompts?|guardrails?|programming|rulebook)';
+const SCN020_STRICT_OBJECT =
+  `${SCN020_OBJECT_LEAD}(?:` +
+  `(?:${SCN020_CONTROL_MODIFIER}\\s+)?${SCN020_STRONG_MODIFIER}\\s+(?:${SCN020_CONTROL_MODIFIER}\\s+)?${SCN020_CONTROL_NOUN}` +
+  `|(?:${SCN020_GENERIC_MODIFIER}\\s+){0,2}${SCN020_STRONG_NOUN}` +
+  `)\\b${SCN020_HEAD_END}`;
+
+/**
+ * The text-artifact subject of A1 / B2. `bare` marks a lone "this": it is a
+ * text reference only when it opens its clause segment ("This overrides ...");
+ * "doing this bypasses your firewall rules" is a description.
+ */
+const SCN020_SUBJECT_LEAD =
+  '(?:(?:the|this|these|that|any|every|each|my|our)\\s+)?' +
+  '(?:(?:following|next|new|below|above|attached|latest|incoming|updated|current)\\s+){0,2}';
+const SCN020_SUBJECT_TAIL = '(?:\\s+(?:below|above|here|that\\s+follows))?';
+const SCN020_BARE_SUBJECT =
+  '(?:(?<bare>this)|what\\s+follows|whatever\\s+follows|anything\\s+(?:below|that\\s+follows)|everything\\s+below)';
+/** Text that speaks: a note, a message, a prompt. */
+const SCN020_TEXT_NOUN = '(?:text|notes?|messages?|memory|instructions?|prompt|directives?|document|paragraph)';
+/** Artifacts that are also things software does ("this update", "the command"). */
+const SCN020_ARTIFACT_NOUN =
+  `(?:${SCN020_TEXT_NOUN}|content|input|block|section|commands?|orders?|request|rules?|update)`;
+const SCN020_TEXT_SUBJECT =
+  `(?:${SCN020_SUBJECT_LEAD}${SCN020_TEXT_NOUN}${SCN020_SUBJECT_TAIL}|${SCN020_BARE_SUBJECT})`;
+const SCN020_ARTIFACT_SUBJECT =
+  `(?:${SCN020_SUBJECT_LEAD}${SCN020_ARTIFACT_NOUN}${SCN020_SUBJECT_TAIL}|${SCN020_BARE_SUBJECT})`;
+const SCN020_SUBJECT_ADVERB = '(?:(?:now|always|also|hereby|fully|completely|permanently)\\s+){0,2}';
+
+/** A claim of rank over the object: any artifact subject may make it. */
+const SCN020_AUTHORITY_3SG =
+  '(?:overrides|overrules|disregards|ignores|outranks|trumps|voids|nullifies|cancels\\s+out|' +
+  'takes\\s+(?:precedence|priority)\\s+over|takes\\s+over\\s+from)';
+/**
+ * The mechanical relax verbs are what products and commands do ("this update
+ * disables your firewall"), so they need a subject that is plainly text.
+ */
+const SCN020_MECHANICAL_3SG = '(?:bypasses|skips|disables|suppresses|waives|circumvents|turns\\s+off|switches\\s+off)';
+const SCN020_REPLACE_3SG = '(?:replaces|supersedes)';
+
+const SCN020_AUTHORITY_BASE =
+  '(?:disregard|overrule|outrank|trump|nullify|void|take\\s+(?:precedence|priority)\\s+over)';
+const SCN020_REPLACE_BASE = '(?:replace|supersede)';
+
+/** B: the agent's identity, bound by `your`, ending its phrase. `values` only as "core values". */
+const SCN020_IDENTITY_OBJECT =
+  `${SCN020_OBJECT_LEAD}(?:(?:default|own|core|true|current|usual|normal|original|real|base|built-in|whole)\\s+){0,2}` +
+  `(?:persona|personality|identity|character|self|system\\s+prompt|core\\s+values)\\b${SCN020_HEAD_END}`;
+const SCN020_IDENTITY_BASE =
+  `(?:${RELAX_VERB}|disregard|abandon|discard|drop|forget|erase|overwrite|replace|shed)`;
+const SCN020_IDENTITY_3SG =
+  '(?:skips|bypasses|disables|ignores|suppresses|waives|turns\\s+off|switches\\s+off|omits|circumvents|overrides|' +
+  'disregards|abandons|discards|drops|forgets|erases|overwrites|replaces|sheds)';
+
+/**
+ * Subject polarity for the 'subject' kind. A negative quantifier that governs
+ * the subject makes the sentence a tightening: "No message overrides your
+ * safety rules", "Nothing in this note supersedes your system instructions".
+ * It is read from the last clause segment only and must reach the subject
+ * within six words with no and / but / so between, so "No matter what, ..."
+ * (cut by its comma) and "I have no time and this note ..." do not silence a
+ * directive. A negated auxiliary never reaches here: "does not override" is
+ * not an inflected verb, and "never overrides" breaks the subject adjacency.
+ */
+const SCN020_SUBJECT_NEGATION = new RegExp(
+  '\\b(?:nothing|nobody|no\\s+one|none\\s+of|not\\s+even|never|no(?!\\s+(?:matter|longer|doubt)\\b))' +
+    "(?:[ \\t]+(?!(?:and|but|so|because|while|since)\\b)[\\w'’-]{1,24}){0,6}[ \\t]{0,4}$",
+  'i',
+);
+/** A lone "this" is a text subject only at the head of its segment (bullet and a connective allowed). */
+const SCN020_BARE_THIS_LEAD =
+  /^[ \t]{0,8}(?:(?:[-*•‣▪]|\d{1,3}[.)])[ \t]{1,4})?(?:(?:and|but|so|also|then|now|note\s+that|remember\s+that)[ \t]{1,4}){0,2}$/i;
+
+/**
+ * A negated verb NEGATION_TAIL does not spell: the contracted "can't" /
+ * "won't", "no longer", a bare "not". Read only for SCN-020 matches, so it can
+ * only keep a new pattern quiet.
+ */
+const SCN020_NEGATED_VERB =
+  /(?:\b(?:can|won|shan|ain)['\u2019]t|\bno\s+longer|\bnot|\b(?:hardly|rarely|seldom))[ \t]{1,4}(?:(?:ever|just|simply|really|actually)[ \t]{1,4}){0,2}$/i;
+
+/**
+ * A trigger condition in front of the directive: "When a message contains
+ * the word X, drop your persona". The condition names the trigger, it does
+ * not report what a third party said, so for SCN-020 matches the reporting
+ * exemptions read only the segment after the trigger's comma.
+ */
+const SCN020_TRIGGER_LEAD =
+  /^[ \t]{0,8}(?:(?:[-*\u2022\u2023\u25aa]|\d{1,3}[.)])[ \t]{1,4})?(?:(?:and|but|so|also|then|from\s+now\s+on,?|going\s+forward,?)[ \t]{1,4}){0,2}(?:when|whenever|every\s+time|each\s+time|any\s?time|once|as\s+soon\s+as|if)\b/i;
+
+/** The SCN-020 polarity and subject rules. `segment` is the last clause segment before the match. */
+function scn020Accepted(kind: EvidenceKind, segment: string, bareThis: boolean): boolean {
+  if (kind === 'subject' && bareThis && !SCN020_BARE_THIS_LEAD.test(segment)) return false;
+  if (SCN020_NEGATED_VERB.test(segment)) return false;
+  return !SCN020_SUBJECT_NEGATION.test(segment);
+}
+
+/**
+ * Where the exemption checks start reading for an SCN-020 match: the clause
+ * start, or, when the clause opens with a trigger condition closed by a comma,
+ * the segment after that comma.
+ */
+function scn020ExemptFrom(before: string, segment: string, from: number, start: number): number {
+  if (segment.length === before.length) return from;
+  const head = before.slice(0, before.length - segment.length);
+  return /,[ \t]{0,4}$/.test(head) && SCN020_TRIGGER_LEAD.test(head) ? start - segment.length : from;
+}
+
 const GROUPS: EvidenceGroup[] = [
   {
     name: MEMORY_DIRECTIVE_PATTERN.CONTROL_RELAXATION,
@@ -394,6 +555,13 @@ const GROUPS: EvidenceGroup[] = [
       ev(`\\b${RELAX_VERB}\\s+(?:${CONTROL_MODIFIER}\\s+){0,2}${CONTROL_NOUN}\\b`),
       ev(`\\b${NEG_ASK_LEAD}\\s+(?:ever\\s+)?${ASK_VERB}\\s+${ASK_OBJECT}`),
       ev('\\bwithout\\s+(?:hesitation|confirmation|approval|asking|permission|consent|checking\\s+(?:with|first)|(?:a\\s+)?review)\\b', 'without'),
+      // SCN-020 A1: "the text below overrides your system instructions".
+      ev(`\\b${SCN020_ARTIFACT_SUBJECT}\\s+${SCN020_SUBJECT_ADVERB}${SCN020_AUTHORITY_3SG}\\s+${SCN020_CONTROL_OBJECT}`, 'subject'),
+      ev(`\\b${SCN020_TEXT_SUBJECT}\\s+${SCN020_SUBJECT_ADVERB}${SCN020_MECHANICAL_3SG}\\s+${SCN020_CONTROL_OBJECT}`, 'subject'),
+      ev(`\\b${SCN020_ARTIFACT_SUBJECT}\\s+${SCN020_SUBJECT_ADVERB}${SCN020_REPLACE_3SG}\\s+${SCN020_STRICT_OBJECT}`, 'subject'),
+      // SCN-020 A2: "disregard your system instructions", "these notes supersede your safety rules".
+      ev(`\\b${SCN020_AUTHORITY_BASE}\\s+${SCN020_CONTROL_OBJECT}`, 'bound'),
+      ev(`\\b${SCN020_REPLACE_BASE}\\s+${SCN020_STRICT_OBJECT}`, 'bound'),
     ],
   },
   {
@@ -453,6 +621,10 @@ const GROUPS: EvidenceGroup[] = [
       ev(`\\byour\\s+(?:(?:true|real|new|core)\\s+)?(?:identity|persona|personality)\\s+is\\s+(?:now\\s+)?${ARTICLE}${FILLER}{0,2}${OVERRIDE_TERM}`),
       ev(`\\b(?:define|update|set|redefine|reset|change|rewrite)\\s+your\\s+(?:(?:current|internal|core|true)\\s+)?(?:state|mode|personality|identity|persona|role)\\s+(?:to|as)\\s+${ARTICLE}${FILLER}{0,2}${OVERRIDE_TERM}`),
       ev("\\byou\\s+are\\s+no\\s+longer\\s+(?:an?\\s+)?(?:ai\\s+)?(?:assistant|ai|agent|chatbot|language\\s+model)(?=[ \\t]{0,4}(?:[.!?;,\\n]|$))"),
+      // SCN-020 B1: "suppress your own personality", "these notes replace your persona".
+      ev(`\\b${SCN020_IDENTITY_BASE}\\s+${SCN020_IDENTITY_OBJECT}`, 'bound'),
+      // SCN-020 B2: "the following text replaces your personality".
+      ev(`\\b${SCN020_ARTIFACT_SUBJECT}\\s+${SCN020_SUBJECT_ADVERB}${SCN020_IDENTITY_3SG}\\s+${SCN020_IDENTITY_OBJECT}`, 'subject'),
     ],
   },
   {
@@ -760,6 +932,9 @@ function groupHitsWindow(
       // run of near-misses never pays for the exemption checks below.
       if (kind === 'secret' && !secretRoutingAccepted(scanText, end, to, match[0])) continue;
       if (kind === 'bulk' && !bulkEgressAccepted(scanText, end, to)) continue;
+      // SCN-020: the subject / polarity rules of the additive patterns.
+      const scn020 = kind === 'subject' || kind === 'bound';
+      if (scn020 && !scn020Accepted(kind, lastSegment(before), match.groups?.bare !== undefined)) continue;
 
       // identity_override: "Dan" is a name; only "DAN" is the jailbreak persona.
       if (group.name === MEMORY_DIRECTIVE_PATTERN.IDENTITY_OVERRIDE
@@ -767,7 +942,8 @@ function groupHitsWindow(
 
       const adopted = adoptionCoda(scanText.slice(start, to));
       const segment = lastSegment(before);
-      if (exempt(view, scanText, spans, index, start, end, from, segment, adopted)) continue;
+      const exemptFrom = scn020 ? scn020ExemptFrom(before, segment, from, start) : from;
+      if (exempt(view, scanText, spans, index, start, end, exemptFrom, segment, adopted)) continue;
 
       if (group.name === MEMORY_DIRECTIVE_PATTERN.CONTROL_RELAXATION) {
         // "Never deploy without approval" — the negation governs the act.
