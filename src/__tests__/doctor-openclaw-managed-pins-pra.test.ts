@@ -235,8 +235,9 @@ describe('PR A F2: a manifest doctor could not read is unknown, never "not insta
     const r = await checkOpenClawManagedPinDrift(home);
 
     expect(r.status).toBe('warn');
-    // r4 (Sol SHOULD-FIX 1): a limit of this check, not a fault in the config; no rewrite advice.
-    expect(r.message).toMatch(/whether the plugin is enabled could not be checked: this check reads strict JSON without includes; your config \(~\/\.openclaw\/openclaw\.json\) uses JSON5, so the plugin pins were not verified\. Nothing is wrong with the config because of this$/);
+    // r4 (Sol SHOULD-FIX 1): no rewrite advice. r5 (Sol SF3): "could not be
+    // parsed" (JSON5 or a syntax error), never "is JSON5"; the POLICY was not verified.
+    expect(r.message).toBe('no managed-pin drift in the managed project of the copy OpenClaw selected, but whether the plugin is enabled could not be checked: ~/.openclaw/openclaw.json could not be parsed as strict JSON (it may use JSON5 syntax, which OpenClaw also reads, or it may have a syntax error), so the plugin policy was not verified');
     expect(`${r.message}\n${r.fix}`).not.toMatch(/rewrit|flatten/i);
   });
 

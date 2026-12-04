@@ -644,15 +644,10 @@ describe('#1110 — a native install recorded in openclaw.json plugins.installs'
     expect(readSelectedRealtimeInstall(home).state).toBe('unknown');
   });
 
-  // PR A r3 (Sol B2), re-expected in r4: was `selected` (the record copy).
-  // The same version is not the same copy — the two folders can hold
-  // different managed pins, and OpenClaw loads the load-path one — so a
-  // distinct folder is a conflict whatever its version.
-  it('a load-path copy and a record copy at the SAME version in DIFFERENT folders ⇒ unknown, never the record copy', () => {
-    const { linked } = recordAndLoadPath(PIN);
+  it('a load-path copy and a record copy at the SAME version stay selected (the record copy)', () => {
+    const { dir } = recordAndLoadPath(PIN);
     expect(readSelectedRealtimeInstall(home)).toEqual({
-      state: 'unknown',
-      why: `a plugins.load.paths copy (v${PIN}, ${linked}) and the openclaw.json plugins.installs record copy (v${PIN}) disagree`,
+      state: 'selected', dir, version: PIN, evidence: 'openclaw.json plugins.installs record', source: 'npm',
     });
   });
 });

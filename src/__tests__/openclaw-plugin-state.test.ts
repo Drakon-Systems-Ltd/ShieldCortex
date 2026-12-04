@@ -10,6 +10,7 @@ import {
   findLatentEoverridePins,
   stripManagedPinsFromManifest,
   readRealtimePluginPolicy,
+  resolveManagedPinScope,
 } from '../integrations/openclaw-plugin-state.js';
 import { readManagedManifestAt } from '../integrations/openclaw-realtime-install.js';
 
@@ -212,6 +213,8 @@ describe('realtime managed-project manifest + disabled-state helpers', () => {
     fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify(manifest, null, 2));
     return root;
   }
+  /** The policy in the default scope, whatever this process's env says. */
+  const policyOf = (h: string) => readRealtimePluginPolicy(h, resolveManagedPinScope(h, {}));
   function writeConfig(cfg: unknown): void {
     const dir = path.join(home, '.openclaw');
     fs.mkdirSync(dir, { recursive: true });
@@ -299,25 +302,51 @@ describe('realtime managed-project manifest + disabled-state helpers', () => {
       // Exact match only: no suffix / path matching.
       [{ plugins: { deny: ['npm/shieldcortex-realtime'] } }, { state: 'not-registered', why: 'no-entry' }],
       [{ plugins: { allow: ['npm/shieldcortex-realtime'], entries: { 'shieldcortex-realtime': { enabled: true } } } }, { state: 'excluded', by: 'not-allowed' }],
+      // PR A r5 (Sol B1, Opus BLOCKER-1): exclusion dominates the entry flag —
+      // an entry `enabled: false` never masks an allow-list, deny or global
+      // exclusion (OpenClaw's install edits allow/deny whatever the entry says).
+      [{ plugins: { allow: ['other'], entries: { 'shieldcortex-realtime': { enabled: false } } } }, { state: 'excluded', by: 'not-allowed' }],
+      [{ plugins: { deny: ['shieldcortex-realtime'], entries: { 'shieldcortex-realtime': { enabled: false } } } }, { state: 'excluded', by: 'denied' }],
+      [{ plugins: { enabled: false, entries: { 'shieldcortex-realtime': { enabled: false } } } }, { state: 'excluded', by: 'all-plugins' }],
+      // An allow list that names it, with the entry disabled: the re-enable case.
+      [{ plugins: { allow: ['shieldcortex-realtime'], entries: { 'shieldcortex-realtime': { enabled: false } } } }, { state: 'entry-disabled' }],
     ];
     for (const [cfg, want] of cases) {
       writeConfig(cfg);
-      expect({ cfg, got: readRealtimePluginPolicy(home) }).toEqual({ cfg, got: want });
+      expect({ cfg, got: policyOf(home) }).toEqual({ cfg, got: want });
     }
     fs.rmSync(path.join(home, '.openclaw', 'openclaw.json'));
-    expect(readRealtimePluginPolicy(home)).toEqual({ state: 'not-registered', why: 'no-config' });
+    expect(policyOf(home)).toEqual({ state: 'not-registered', why: 'no-config' });
   });
 
   it('readRealtimePluginPolicy: what cannot be read or interpreted is unknown, never an answer', () => {
     const dir = path.join(home, '.openclaw');
     fs.mkdirSync(dir, { recursive: true });
+    // PR A r5 (Sol SF3): a parse failure is "could not parse" — JSON5 OR a
+    // syntax error, never claimed to be valid JSON5 — and an include is "not
+    // resolved"; both say the plugin POLICY was not verified. No rewrite advice.
+    const parsed = /^~\/\.openclaw\/openclaw\.json could not be parsed as strict JSON \(it may use JSON5 syntax, which OpenClaw also reads, or it may have a syntax error\), so the plugin policy was not verified$/;
+    const included = /^~\/\.openclaw\/openclaw\.json uses `\$include` where this plugin's policy or load paths are set, and this check does not resolve includes, so the plugin policy was not verified\. Nothing is wrong with the config because of this$/;
+    const substituted = /uses a `\$\{…\}` substitution in this plugin's policy or load paths, and this check does not resolve substitutions, so the plugin policy was not verified/;
     const cases: Array<[string, string, RegExp]> = [
-      ['{ plugins: { entries: {} } }', 'json5', /your config \(~\/\.openclaw\/openclaw\.json\) uses JSON5, so the plugin pins were not verified\. Nothing is wrong with the config because of this$/],
-      ['[]', 'unreadable', /is not a JSON object/],
-      [JSON.stringify({ $include: './more.json' }), 'include', /uses \$include/],
-      [JSON.stringify({ plugins: { $include: './p.json' } }), 'include', /uses \$include/],
-      [JSON.stringify({ plugins: { load: { $include: './paths.json' } } }), 'include', /uses \$include/],
-      [JSON.stringify({ plugins: { entries: { other: { config: { $include: './x.json' } } } } }), 'include', /uses \$include/],
+      ['{ plugins: { entries: {} } }', 'parse', parsed],
+      ['{"plugins": {"entries": ', 'parse', parsed],
+      ['[]', 'unreadable', /is not a JSON object, so the plugin policy was not verified$/],
+      [JSON.stringify({ $include: './more.json' }), 'include', included],
+      [JSON.stringify({ plugins: { $include: './p.json' } }), 'include', included],
+      [JSON.stringify({ plugins: { load: { $include: './paths.json' } } }), 'include', included],
+      [JSON.stringify({ plugins: { load: { paths: [{ $include: './one.json' }] } } }), 'include', included],
+      [JSON.stringify({ plugins: { allow: [{ $include: './allow.json' }] } }), 'include', included],
+      [JSON.stringify({ plugins: { deny: [{ $include: './deny.json' }] } }), 'include', included],
+      [JSON.stringify({ plugins: { entries: { $include: './entries.json' } } }), 'include', included],
+      [JSON.stringify({ plugins: { entries: { ' ShieldCortex-Realtime ': { $include: './rt.json' } } } }), 'include', included],
+      [JSON.stringify({ plugins: { entries: { 'shieldcortex-realtime': { config: { $include: './rt.json' } } } } }), 'include', included],
+      [JSON.stringify({ plugins: { installs: { 'shieldcortex-realtime': { $include: './rec.json' } } } }), 'include', included],
+      [JSON.stringify({ plugins: { allow: ['${PLUGIN}'] } }), 'substitution', substituted],
+      [JSON.stringify({ plugins: { deny: ['${DENY}'] } }), 'substitution', substituted],
+      [JSON.stringify({ plugins: { load: { paths: ['${HOME}/plugins'] } } }), 'substitution', substituted],
+      [JSON.stringify({ plugins: { entries: { '${ID}': { enabled: true } } } }), 'substitution', substituted],
+      [JSON.stringify({ plugins: { installs: { 'shieldcortex-realtime': { installPath: '${ROOT}/x' } } } }), 'substitution', substituted],
       [JSON.stringify({ plugins: 'off' }), 'shape', /cannot interpret/],
       [JSON.stringify({ plugins: { enabled: 'false' } }), 'shape', /cannot interpret/],
       [JSON.stringify({ plugins: { allow: 'shieldcortex-realtime' } }), 'shape', /cannot interpret/],
@@ -325,13 +354,67 @@ describe('realtime managed-project manifest + disabled-state helpers', () => {
     ];
     for (const [raw, cause, text] of cases) {
       fs.writeFileSync(path.join(dir, 'openclaw.json'), raw);
-      const p = readRealtimePluginPolicy(home);
+      const p = policyOf(home);
       expect({ raw, state: p.state, cause: p.state === 'unknown' ? p.cause : null }).toEqual({ raw, state: 'unknown', cause });
       expect(p.state === 'unknown' ? p.text : '').toMatch(text);
-      expect(p.state === 'unknown' ? p.text : '').not.toMatch(/rewrit|flatten/i);
+      expect(p.state === 'unknown' ? p.text : '').not.toMatch(/rewrit|flatten|is JSON5|valid JSON5|plugin pins were not verified/i);
     }
-    // `$include` outside the plugin section cannot change plugin policy.
-    fs.writeFileSync(path.join(dir, 'openclaw.json'), JSON.stringify({ agents: { $include: './agents.json' }, plugins: { allow: ['shieldcortex-realtime'] } }));
-    expect(readRealtimePluginPolicy(home)).toEqual({ state: 'enabled', via: 'allow' });
+    // PR A r5 (Sol SF2, Opus NIT-1): an include or substitution where it
+    // cannot change THIS plugin's policy or selection is not a doubt —
+    // outside `plugins`, or inside ANOTHER plugin's own entry, or in the
+    // realtime entry's own `config` values (secrets), not its flag.
+    for (const cfg of [
+      { agents: { $include: './agents.json' }, plugins: { allow: ['shieldcortex-realtime'] } },
+      { plugins: { allow: ['shieldcortex-realtime'], entries: { other: { config: { $include: './x.json' } } } } },
+      { plugins: { allow: ['shieldcortex-realtime'], entries: { other: { $include: './other.json' } } } },
+      { plugins: { allow: ['shieldcortex-realtime'], entries: { 'shieldcortex-realtime': { config: { apiKey: '${SC_KEY}' } } } } },
+      { agents: { list: ['${AGENT}'] }, plugins: { allow: ['shieldcortex-realtime'] } },
+    ]) {
+      fs.writeFileSync(path.join(dir, 'openclaw.json'), JSON.stringify(cfg));
+      expect({ cfg, got: policyOf(home) }).toEqual({ cfg, got: { state: 'enabled', via: 'allow' } });
+    }
+  });
+
+  // PR A r5 (Sol B2): the config OpenClaw uses for this home, resolved as
+  // OpenClaw 2026.12.2 does (resolveConfigPath / resolveStateDir).
+  it('resolveManagedPinScope: follows OPENCLAW_CONFIG_PATH; a state dir or profile elsewhere, or a relative value, is unknown', () => {
+    const stateDir = path.join(home, '.openclaw');
+    const def = { state: 'ok', configPath: path.join(stateDir, 'openclaw.json'), override: false };
+    const unknown = (re: RegExp) => expect.objectContaining({ state: 'unknown', text: expect.stringMatching(re) });
+    const cases: Array<[NodeJS.ProcessEnv, unknown]> = [
+      [{}, def],
+      [{ OPENCLAW_CONFIG_PATH: '  ', OPENCLAW_STATE_DIR: '', OPENCLAW_PROFILE: ' ' }, def],
+      [{ OPENCLAW_CONFIG_PATH: ' ~/.openclaw/openclaw.json ' }, def],
+      [{ OPENCLAW_CONFIG_PATH: path.join(stateDir, 'openclaw.json') }, def],
+      [{ OPENCLAW_CONFIG_PATH: '~/alt/oc.json' }, { state: 'ok', configPath: path.join(home, 'alt', 'oc.json'), override: true }],
+      [{ OPENCLAW_CONFIG_PATH: '/etc/openclaw/oc.json' }, { state: 'ok', configPath: '/etc/openclaw/oc.json', override: true }],
+      [{ OPENCLAW_CONFIG_PATH: 'alt/oc.json' }, unknown(/^OPENCLAW_CONFIG_PATH is a relative path .*so the plugin policy was not verified$/)],
+      [{ OPENCLAW_STATE_DIR: stateDir }, def],
+      [{ OPENCLAW_STATE_DIR: '~/.openclaw' }, def],
+      [{ OPENCLAW_STATE_DIR: '/var/lib/openclaw' }, unknown(/^OPENCLAW_STATE_DIR moves OpenClaw's state outside ~\/\.openclaw, which this check does not follow/)],
+      [{ OPENCLAW_STATE_DIR: 'state' }, unknown(/^OPENCLAW_STATE_DIR is a relative path/)],
+      [{ OPENCLAW_PROFILE: 'work' }, unknown(/^OPENCLAW_PROFILE selects a profile whose state is outside ~\/\.openclaw/)],
+      [{ OPENCLAW_PROFILE: ' Default ' }, def],
+      // An explicit state dir wins over the profile, as in OpenClaw.
+      [{ OPENCLAW_STATE_DIR: stateDir, OPENCLAW_PROFILE: 'work' }, def],
+      [{ OPENCLAW_PROFILE: 'work', OPENCLAW_CONFIG_PATH: '~/.openclaw/openclaw.json' }, unknown(/^OPENCLAW_PROFILE/)],
+    ];
+    for (const [env, want] of cases) {
+      expect({ env, got: resolveManagedPinScope(home, env) }).toEqual({ env, got: want });
+    }
+
+    // The policy is read from THAT config: the default file denies the
+    // plugin, the one OPENCLAW_CONFIG_PATH names enables it.
+    writeConfig({ plugins: { deny: ['shieldcortex-realtime'] } });
+    const alt = path.join(home, 'alt', 'oc.json');
+    fs.mkdirSync(path.dirname(alt), { recursive: true });
+    fs.writeFileSync(alt, JSON.stringify({ plugins: { entries: { 'shieldcortex-realtime': { enabled: true } } } }));
+    expect(readRealtimePluginPolicy(home, resolveManagedPinScope(home, { OPENCLAW_CONFIG_PATH: '~/alt/oc.json' }))).toEqual({ state: 'enabled', via: 'entry' });
+    expect(policyOf(home)).toEqual({ state: 'excluded', by: 'denied' });
+    fs.rmSync(alt);
+    expect(readRealtimePluginPolicy(home, resolveManagedPinScope(home, { OPENCLAW_CONFIG_PATH: '~/alt/oc.json' }))).toEqual({ state: 'not-registered', why: 'no-config' });
+    expect(readRealtimePluginPolicy(home, resolveManagedPinScope(home, { OPENCLAW_STATE_DIR: '/var/lib/openclaw' }))).toEqual(
+      expect.objectContaining({ state: 'unknown', cause: 'scope' }),
+    );
   });
 });
