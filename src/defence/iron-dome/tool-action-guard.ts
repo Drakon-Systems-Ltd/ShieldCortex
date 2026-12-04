@@ -6779,7 +6779,7 @@ function isInlineProgramFlag(interp: string, flag: string): boolean {
 
 /** Split shell text into candidate statements. Command substitution, subshells
  *  and backticks open a new statement, exactly like `;`. */
-function splitCommandStatements(text: string): string[] {
+export function splitCommandStatements(text: string): string[] {
   return text.replace(/\$\(|[`()]/g, '\n').split(/[;&|\n\r]+/);
 }
 
@@ -6788,7 +6788,7 @@ function splitCommandStatements(text: string): string[] {
  * together. Hand-rolled (not a regex) so it is linear and cannot backtrack —
  * this runs on every tool call, on strings up to OVERSIZED_COMMAND_LENGTH.
  */
-function tokeniseStatement(stmt: string): string[] {
+export function tokeniseStatement(stmt: string): string[] {
   const out: string[] = [];
   let cur = '';
   let quote: string | null = null;
