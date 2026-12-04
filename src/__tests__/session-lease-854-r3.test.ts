@@ -454,7 +454,7 @@ describe('#854 r3 B4 — a start time proves death only where the comparison is 
   it('pure: time-namespace mismatch keeps the old isHolderPidAlive answer (alive)', () => {
     expect(holderLiveness(rec, read, view({ timeNs: 'time:[1]' })).alive).toBe(true);
     expect(holderLiveness(rec, read, view({ timeNs: null })).alive).toBe(true);
-    expect(holderLiveness({ ...rec, timeNs: 'unknown' }, read, view({})).alive).toBe(true);
+    expect(holderLiveness({ ...rec, timeNs: 'unknown' } as typeof rec, read, view({})).alive).toBe(true);
   });
 
   it('pure: a procfs that does not index the reader\'s pid namespace keeps the old answer (alive)', () => {
