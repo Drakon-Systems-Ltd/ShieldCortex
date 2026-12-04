@@ -171,7 +171,7 @@ describe('#1214 — TTY retry grant for an mcp__* tool, through the real hook', 
     return typeof rowFor(TOOL, CALL)?.grant?.consumedAt === 'number';
   }
 
-  it('a byte-identical retry spends the grant exactly once', () => {
+  it('a retry with exactly the same input spends the grant exactly once', () => {
     denyThenGrant();
 
     const retried = runHook(TOOL, CALL);
@@ -227,7 +227,8 @@ describe('#1214 — TTY retry grant for an mcp__* tool, through the real hook', 
 
   // Review fold (Sol): `hashToolCall` collapses whitespace inside every string
   // value. For an arbitrary MCP tool that can change what the call does, so an
-  // MCP grant is spent only by the byte-identical call (`exactCallDigest`).
+  // MCP grant is spent only by a call with exactly the same input, key order
+  // aside (`exactCallDigest`).
   it('a retry differing only in inner whitespace does not spend it', () => {
     denyThenGrant();
     // The premise: both calls share the tolerant hash, so they share the row.
@@ -272,5 +273,127 @@ describe('#1214 — TTY retry grant for an mcp__* tool, through the real hook', 
     expect(retried.stderr).toContain('consumed operator RETRY grant');
     expect(retried.decision).toBeUndefined();
     expect(grantSpent()).toBe(true);
+  });
+
+  // ── Review fold round 2: the grant is bound to the denial that was approved ──
+
+  /** Deny CALL (action id X), then deny its whitespace variant (action id Y).
+   *  Both land on one row: they share the tolerant hash and the directory. */
+  function denyBoth(): { x: string; y: string } {
+    expect(runHook(TOOL, CALL).decision).toBe('deny');
+    const x = rowFor(TOOL, CALL)!.actionIds.slice(-1)[0];
+    expect(runHook(TOOL, WHITESPACE_CALL).decision).toBe('deny');
+    const ids = rowFor(TOOL, CALL)!.actionIds;
+    const y = ids[ids.length - 1];
+    expect(rows()).toHaveLength(1);
+    expect(ids).toEqual([x, y]);
+    return { x, y };
+  }
+
+  it('approving the FIRST denial binds its call, though a whitespace variant was denied after it', () => {
+    const { x } = denyBoth();
+    expect(approveDenial(x).code).toBe(0);
+
+    // The variant, whose denial is the row's latest, does not spend it.
+    const spaced = runHook(TOOL, WHITESPACE_CALL);
+    expect(spaced.decision).toBe('deny');
+    expect(spaced.stderr).not.toContain('consumed operator RETRY grant');
+    expect(grantSpent()).toBe(false);
+
+    // The call that was approved does, once.
+    const retried = runHook(TOOL, CALL);
+    expect(retried.stderr).toContain('consumed operator RETRY grant');
+    expect(retried.decision).toBeUndefined();
+    expect(runHook(TOOL, CALL).decision).toBe('deny');
+  });
+
+  it('the same holds for an --any-origin grant', () => {
+    const { x } = denyBoth();
+    expect(approveDenial(x, ['--any-origin']).code).toBe(0);
+    expect(rowFor(TOOL, CALL)!.grant!.origin).toMatchObject({ anyOrigin: true });
+
+    for (const dir of [jobCwd, otherCwd]) {
+      const spaced = runHook(TOOL, WHITESPACE_CALL, dir);
+      expect(spaced.decision).toBe('deny');
+      expect(spaced.stderr).not.toContain('consumed operator RETRY grant');
+    }
+    expect(grantSpent()).toBe(false);
+
+    const retried = runHook(TOOL, CALL, otherCwd);
+    expect(retried.stderr).toContain('consumed operator RETRY grant');
+    expect(retried.decision).toBeUndefined();
+  });
+
+  it('approving the variant\'s action id while a grant for the first call is live says so, and grants nothing', () => {
+    const { x, y } = denyBoth();
+    expect(approveDenial(x).code).toBe(0);
+    const before = JSON.stringify(rowFor(TOOL, CALL)!.grant);
+
+    const second = approveDenial(y);
+    expect(second.code).toBe(1);
+    expect(second.text).not.toContain('Already authorised');
+    expect(second.text).toMatch(/different call is already live/);
+    expect(second.text).toMatch(/was not granted/);
+    expect(JSON.stringify(rowFor(TOOL, CALL)!.grant)).toBe(before);
+
+    // Re-approving the SAME denial is still the idempotent answer.
+    const again = approveDenial(x);
+    expect(again.code).toBe(0);
+    expect(again.text).toContain('Already authorised');
+  });
+
+  it('a denial with no exact call record is refused, and nothing is granted', () => {
+    expect(runHook(TOOL, CALL).decision).toBe('deny');
+    const actionId = rowFor(TOOL, CALL)!.actionIds.slice(-1)[0];
+    // What a ShieldCortex without exact digests would have written.
+    const file = fencedStateFile(join(home, '.shieldcortex', 'approvals', 'retry-control.json'));
+    const state = JSON.parse(readFileSync(file, 'utf8'));
+    delete state.rows[0].exactDigest;
+    delete state.rows[0].exactDigestVersion;
+    delete state.rows[0].actionDigests;
+    writeFileSync(file, JSON.stringify(state));
+
+    const refused = approveDenial(actionId);
+    expect(refused.code).toBe(1);
+    expect(refused.text).toContain(
+      "This block can't be approved because it has no exact call record (older ShieldCortex or a changed call). "
+      + 'Let the agent retry once to get a fresh block, then approve that one.',
+    );
+    expect(refused.text).not.toContain('Authorised ONE retry');
+    expect(rowFor(TOOL, CALL)!.grant).toBeUndefined();
+  });
+
+  // #1077 trade-off: `hashToolCall` leaves the label keys of
+  // `mcp__openclaw__exec` out, so a re-titled retry lands on the same row.
+  // The exact digest binds them, so on this plane it does not spend the grant.
+  it('a retry with a changed title does not spend it; the original title does', () => {
+    const titled = { ...CALL, title: 'load the watchdog module' };
+    const retitled = { ...CALL, title: 'load watchdog' };
+    expect(hashToolCall(TOOL, retitled)).toBe(hashToolCall(TOOL, titled));
+
+    expect(runHook(TOOL, titled).decision).toBe('deny');
+    const actionId = rowFor(TOOL, titled)!.actionIds.slice(-1)[0];
+    expect(approveDenial(actionId).code).toBe(0);
+
+    const other = runHook(TOOL, retitled);
+    expect(other.decision).toBe('deny');
+    expect(other.stderr).not.toContain('consumed operator RETRY grant');
+    expect(rowFor(TOOL, titled)!.grant!.consumedAt).toBeUndefined();
+
+    const retried = runHook(TOOL, titled);
+    expect(retried.stderr).toContain('consumed operator RETRY grant');
+    expect(retried.decision).toBeUndefined();
+  });
+
+  it('control: a Bash grant keeps the tolerant matching, whichever denial was approved', () => {
+    expect(runHook('Bash', CALL).decision).toBe('deny');
+    const x = rowFor('Bash', CALL)!.actionIds.slice(-1)[0];
+    expect(runHook('Bash', WHITESPACE_CALL).decision).toBe('deny');
+    expect(approveDenial(x).code).toBe(0);
+    expect(rowFor('Bash', CALL)!.grant).toMatchObject({ via: 'tty', origin: { tool: 'Bash' } });
+
+    const spaced = runHook('Bash', WHITESPACE_CALL);
+    expect(spaced.stderr).toContain('consumed operator RETRY grant');
+    expect(spaced.decision).toBeUndefined();
   });
 });

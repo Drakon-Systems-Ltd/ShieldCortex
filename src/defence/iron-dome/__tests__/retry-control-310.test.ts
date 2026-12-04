@@ -38,6 +38,7 @@ import {
   listRetryRows,
   normaliseRetryControlConfig,
   pruneRetryControl,
+  readCardBudget,
   recordDenialFingerprint,
   recordDenySuppression,
   releaseCardLaunch,
@@ -884,7 +885,7 @@ describe('#310 retry control — the one lock plane', () => {
 
     it('a TTY grant: a missing or mismatched digest does not spend, the exact one does, once', () => {
       mcpDenial();
-      const g = grantRetry({ hash: MCP_HASH, cwd }, { isInteractive: true }, { home, now: t0 + 1_000 });
+      const g = grantRetry({ hash: MCP_HASH, cwd, actionId: 'act-121400000000000a' }, { isInteractive: true }, { home, now: t0 + 1_000 });
       expect(g.ok).toBe(true);
       expect(liveGrant()).toMatchObject({ via: 'tty', exactDigest: EXACT });
 
@@ -914,7 +915,7 @@ describe('#310 retry control — the one lock plane', () => {
 
     it('a later denial of the whitespace variant remints the row but not the grant', () => {
       mcpDenial();
-      grantRetry({ hash: MCP_HASH, cwd }, { isInteractive: true }, { home, now: t0 + 1_000 });
+      grantRetry({ hash: MCP_HASH, cwd, actionId: 'act-121400000000000a' }, { isInteractive: true }, { home, now: t0 + 1_000 });
       // The variant is denied: same identity, the row now describes IT.
       mcpDenial({ now: t0 + 2_000, exactDigest: SPACED_EXACT, actionId: 'act-121400000000000b' });
       expect(getRetryRow({ hash: MCP_HASH, cwd }, { home })?.exactDigest).toBe(SPACED_EXACT);
@@ -923,18 +924,9 @@ describe('#310 retry control — the one lock plane', () => {
       expect(spend(EXACT, t0 + 3_000)).not.toBeNull();
     });
 
-    it('a row with no exact digest yields a grant that is never spent', () => {
-      mcpDenial({ exactDigest: null });
-      expect(grantRetry({ hash: MCP_HASH, cwd }, { isInteractive: true }, { home, now: t0 + 1_000 }).ok).toBe(true);
-      expect(liveGrant()?.exactDigest).toBeUndefined();
-      expect(spend(EXACT, t0 + 2_000)).toBeNull();
-      expect(spend(undefined, t0 + 2_000)).toBeNull();
-      expect(liveGrant()?.consumedAt).toBeUndefined();
-    });
-
     it('a digest recorded under another version is never spent', () => {
       mcpDenial();
-      grantRetry({ hash: MCP_HASH, cwd }, { isInteractive: true }, { home, now: t0 + 1_000 });
+      grantRetry({ hash: MCP_HASH, cwd, actionId: 'act-121400000000000a' }, { isInteractive: true }, { home, now: t0 + 1_000 });
       const file = fencedStateFile(retryControlPath(home));
       const state = JSON.parse(readFileSync(file, 'utf8'));
       state.rows[0].grant.exactDigestVersion -= 1;
@@ -945,6 +937,162 @@ describe('#310 retry control — the one lock plane', () => {
       expect(liveGrant()).toMatchObject({ exactDigest: EXACT, exactDigestVersion: stale });
       expect(spend(EXACT, t0 + 2_000)).toBeNull();
       expect(liveGrant()?.consumedAt).toBeUndefined();
+    });
+
+    // ── Round 2: the grant binds the denial that was approved ────────────
+
+    const X = 'act-121400000000000a';
+    const Y = 'act-121400000000000b';
+    /** A denied (X), then its whitespace variant denied (Y), on one row. */
+    function denyBoth() {
+      mcpDenial({ now: t0, actionId: X });
+      mcpDenial({ now: t0 + 100, exactDigest: SPACED_EXACT, actionId: Y });
+      expect(getRetryRow({ hash: MCP_HASH, cwd }, { home })?.exactDigest).toBe(SPACED_EXACT);
+    }
+
+    it('TTY race: approving X after the variant Y was denied binds X\'s call', () => {
+      denyBoth();
+      const g = grantRetry({ hash: MCP_HASH, cwd, actionId: X }, { isInteractive: true }, { home, now: t0 + 1_000 });
+      expect(g.ok).toBe(true);
+      expect(liveGrant()?.exactDigest).toBe(EXACT);
+      expect(spend(SPACED_EXACT, t0 + 2_000)).toBeNull();
+      expect(spend(EXACT, t0 + 3_000)).not.toBeNull();
+      expect(spend(EXACT, t0 + 4_000)).toBeNull();
+    });
+
+    it('TTY race, --any-origin: the same binding', () => {
+      denyBoth();
+      const g = grantRetry(
+        { hash: MCP_HASH, cwd, actionId: X }, { isInteractive: true, anyOrigin: true }, { home, now: t0 + 1_000 },
+      );
+      expect(g.ok).toBe(true);
+      expect(liveGrant()).toMatchObject({ exactDigest: EXACT, origin: { anyOrigin: true } });
+      const elsewhere = (exactDigest: string) => consumeRetryGrant(
+        { hash: MCP_HASH, origin: { cwd: otherCwd, tool: 'tool' }, exactDigest }, { home, now: t0 + 2_000 },
+      );
+      expect(elsewhere(SPACED_EXACT)).toBeNull();
+      expect(elsewhere(EXACT)).not.toBeNull();
+    });
+
+    it('TTY: approving Y binds Y\'s call, not X\'s', () => {
+      denyBoth();
+      grantRetry({ hash: MCP_HASH, cwd, actionId: Y }, { isInteractive: true }, { home, now: t0 + 1_000 });
+      expect(liveGrant()?.exactDigest).toBe(SPACED_EXACT);
+      expect(spend(EXACT, t0 + 2_000)).toBeNull();
+      expect(spend(SPACED_EXACT, t0 + 3_000)).not.toBeNull();
+    });
+
+    it('TTY: a live grant for X is not reported as "already granted" to an approval of Y', () => {
+      denyBoth();
+      grantRetry({ hash: MCP_HASH, cwd, actionId: X }, { isInteractive: true }, { home, now: t0 + 1_000 });
+      const other = grantRetry({ hash: MCP_HASH, cwd, actionId: Y }, { isInteractive: true }, { home, now: t0 + 2_000 });
+      expect(other).toMatchObject({ ok: false, reason: 'grant-live' });
+      expect(liveGrant()?.exactDigest).toBe(EXACT);
+      // The same denial again is the idempotent answer.
+      expect(grantRetry({ hash: MCP_HASH, cwd, actionId: X }, { isInteractive: true }, { home, now: t0 + 2_000 }))
+        .toMatchObject({ ok: true, alreadyGranted: true });
+    });
+
+    const claimFor = (actionId: string, now: number) => claimCardLaunch(
+      { hash: MCP_HASH, cwd, actionId }, { home, now, windowStartMs: t0, windowMs: 900_000, actionId },
+    );
+
+    it('card race: the variant is denied AFTER the card for X was claimed; the grant is X\'s call', () => {
+      mcpDenial({ now: t0, actionId: X });
+      const c = claimFor(X, t0 + 10);
+      expect(c.ok).toBe(true);
+      mcpDenial({ now: t0 + 100, exactDigest: SPACED_EXACT, actionId: Y });
+      const g = grantRetry({ hash: MCP_HASH, cwd }, { nonce: c.ok ? c.nonce : '' }, { home, now: t0 + 1_000 });
+      expect(g.ok).toBe(true);
+      expect(liveGrant()).toMatchObject({ via: 'card', exactDigest: EXACT });
+      expect(spend(SPACED_EXACT, t0 + 2_000)).toBeNull();
+      expect(spend(EXACT, t0 + 3_000)).not.toBeNull();
+    });
+
+    it('card race: the variant is denied BEFORE the card for X is claimed; the claim pins X\'s call', () => {
+      denyBoth();
+      const c = claimFor(X, t0 + 200);
+      expect(c.ok).toBe(true);
+      expect(getRetryRow({ hash: MCP_HASH, cwd }, { home })?.claim).toMatchObject({ actionId: X, exactDigest: EXACT });
+      grantRetry({ hash: MCP_HASH, cwd }, { nonce: c.ok ? c.nonce : '' }, { home, now: t0 + 1_000 });
+      expect(liveGrant()?.exactDigest).toBe(EXACT);
+      expect(spend(SPACED_EXACT, t0 + 2_000)).toBeNull();
+      expect(spend(EXACT, t0 + 3_000)).not.toBeNull();
+    });
+
+    it('card: a claim whose pinned digest no longer matches the row\'s record for its action id is refused', () => {
+      mcpDenial({ now: t0, actionId: X });
+      const c = claimFor(X, t0 + 10);
+      const file = fencedStateFile(retryControlPath(home));
+      const state = JSON.parse(readFileSync(file, 'utf8'));
+      state.rows[0].actionDigests[0].exactDigest = SPACED_EXACT;
+      writeFileSync(file, JSON.stringify(state));
+      expect(grantRetry({ hash: MCP_HASH, cwd }, { nonce: c.ok ? c.nonce : '' }, { home, now: t0 + 1_000 }))
+        .toMatchObject({ ok: false, reason: 'no-exact-record' });
+      expect(liveGrant()).toBeUndefined();
+    });
+
+    it('no exact record: a card is not claimed and the budget is not debited', () => {
+      mcpDenial({ exactDigest: null, actionId: X });
+      expect(claimFor(X, t0 + 10)).toMatchObject({ ok: false, reason: 'no-exact-record' });
+      expect(getRetryRow({ hash: MCP_HASH, cwd }, { home })?.claim).toBeUndefined();
+      expect(readCardBudget({ home })?.cards ?? 0).toBe(0);
+    });
+
+    it('no exact record: a TTY approval is refused before any grant, and an overridden Deny stays in force', () => {
+      mcpDenial({ exactDigest: null, actionId: X });
+      expect(recordDenySuppression({ hash: MCP_HASH, cwd }, { home, now: t0 + 100, suppressionMs: 900_000 }).ok).toBe(true);
+      const out = grantRetry(
+        { hash: MCP_HASH, cwd, actionId: X }, { isInteractive: true, overrideDeny: true }, { home, now: t0 + 1_000 },
+      );
+      expect(out).toMatchObject({ ok: false, reason: 'no-exact-record' });
+      expect(liveGrant()).toBeUndefined();
+      expect(isDenySuppressed({ hash: MCP_HASH, cwd }, { home, now: t0 + 2_000 }).suppressed).toBe(true);
+    });
+
+    it('an action id that is not on the row binds nothing', () => {
+      mcpDenial({ actionId: X });
+      expect(grantRetry({ hash: MCP_HASH, cwd }, { isInteractive: true }, { home, now: t0 + 1_000 }))
+        .toMatchObject({ ok: false, reason: 'no-exact-record' });
+      expect(grantRetry({ hash: MCP_HASH, cwd, actionId: Y }, { isInteractive: true }, { home, now: t0 + 1_000 }))
+        .toMatchObject({ ok: false, reason: 'no-exact-record' });
+      expect(liveGrant()).toBeUndefined();
+    });
+
+    it('per-action digests are bounded with the alias list, and a re-recorded action id keeps its first digest', () => {
+      for (let i = 0; i < 14; i += 1) {
+        mcpDenial({ now: t0 + i, actionId: `act-12140000000001${String(i).padStart(2, '0')}`, exactDigest: i % 2 ? SPACED_EXACT : EXACT });
+      }
+      const row = getRetryRow({ hash: MCP_HASH, cwd }, { home })!;
+      const digests = (row as unknown as { actionDigests: Array<{ actionId: string; exactDigest: string }> }).actionDigests;
+      expect(row.actionIds).toHaveLength(10);
+      expect(digests.map((d) => d.actionId)).toEqual(row.actionIds);
+      // Same action id, different digest: the first record stands.
+      const kept = digests[9];
+      mcpDenial({ now: t0 + 50, actionId: kept.actionId, exactDigest: kept.exactDigest === EXACT ? SPACED_EXACT : EXACT });
+      const after = (getRetryRow({ hash: MCP_HASH, cwd }, { home }) as unknown as { actionDigests: typeof digests }).actionDigests;
+      expect(after[9]).toMatchObject(kept);
+    });
+
+    it('control: a Bash row is granted and spent tolerantly whichever denial is approved, digest or none', () => {
+      const bashExact = exactCallDigest('Bash', { command: 'sudo modprobe softdog' });
+      const bashSpaced = exactCallDigest('Bash', { command: 'sudo modprobe  softdog' });
+      const bashDenial = (actionId: string, exactDigest: string | undefined, now: number) => recordDenialFingerprint(
+        { hash: HASH, tool: 'Bash', actionId, signals: ['privilege-escalation'], redactedSurface: 'Bash: [redacted]', cwd,
+          ...(exactDigest ? { exactDigest } : {}) },
+        { home, now },
+      );
+      bashDenial(X, bashExact, t0);
+      bashDenial(Y, bashSpaced, t0 + 100);
+      expect(grantRetry({ hash: HASH, cwd, actionId: X }, { isInteractive: true }, { home, now: t0 + 1_000 }).ok).toBe(true);
+      expect(getRetryRow({ hash: HASH, cwd }, { home })?.grant?.exactDigest).toBeUndefined();
+      expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' }, exactDigest: bashSpaced }, { home, now: t0 + 2_000 }))
+        .not.toBeNull();
+
+      // No digest on the row at all, and no action id on the grant call.
+      bashDenial('act-121400000000000c', undefined, t0 + 10_000);
+      expect(grantRetry({ hash: HASH, cwd }, { isInteractive: true }, { home, now: t0 + 11_000 }).ok).toBe(true);
+      expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 12_000 })).not.toBeNull();
     });
 
     it('a named-tool row (Bash) keeps the tolerant #310 behaviour: no digest needed, none stamped', () => {
