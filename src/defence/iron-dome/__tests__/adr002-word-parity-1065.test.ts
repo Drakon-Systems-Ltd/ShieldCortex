@@ -40,7 +40,6 @@ type ErrorCode =
   | 'E_NO_ARGS'          // args missing or not a plain object
   | 'E_BAD_COMMAND'      // a command key is present with a blank or non-string value
   | 'E_NO_COMMAND'       // exec-family row with no command key at all
-  | 'E_MISTAGGED'        // non-exec family row that carries a command key
   | 'E_UNKNOWN_FAMILY'   // tool family is neither exec nor a known non-exec family
   | 'E_COMPARE';         // the tokeniser or comparison view threw while measuring the row
 
@@ -71,8 +70,13 @@ function presentCommandKeys(args: Record<string, unknown>): string[] {
  * A row is out of scope ONLY when it is positively non-shell: a string tool in
  * a known non-exec family, args a plain object, and no command key present at
  * all (key presence, not value). Anything else is measured or fails.
+ *
+ * A non-exec row that carries a command key is measured, not failed: the guard
+ * reads that key as a command today (an `input` patch body, for example), so the
+ * old tokeniser runs on it and parity must cover it. Such rows are named in the
+ * summary as `misread` so they stay visible.
  */
-function classify(f: FrozenFixture): { kind: 'nonShell' } | { kind: 'shell'; cmd: string } {
+function classify(f: FrozenFixture): { kind: 'nonShell' } | { kind: 'shell'; cmd: string; misread: boolean } {
   if (typeof f.tool !== 'string' || f.tool === '') throw new RowError('E_NO_TOOL', f.id);
   if (!isPlainObject(f.args)) throw new RowError('E_NO_ARGS', f.id);
   const family = classifyFamily(f.tool);
@@ -81,15 +85,13 @@ function classify(f: FrozenFixture): { kind: 'nonShell' } | { kind: 'shell'; cmd
     const v = f.args[k];
     if (typeof v !== 'string' || v.trim() === '') throw new RowError('E_BAD_COMMAND', f.id);
   }
-  if (NON_EXEC_FAMILIES.has(family)) {
-    if (keys.length === 0) return { kind: 'nonShell' };
-    throw new RowError('E_MISTAGGED', f.id);
-  }
-  if (family !== 'exec') throw new RowError('E_UNKNOWN_FAMILY', f.id);
+  const misread = NON_EXEC_FAMILIES.has(family);
+  if (misread && keys.length === 0) return { kind: 'nonShell' };
+  if (!misread && family !== 'exec') throw new RowError('E_UNKNOWN_FAMILY', f.id);
   if (keys.length === 0) throw new RowError('E_NO_COMMAND', f.id);
   const cmd = extractCommand(f.args);
   if (cmd.trim() === '') throw new RowError('E_BAD_COMMAND', f.id);
-  return { kind: 'shell', cmd };
+  return { kind: 'shell', cmd, misread };
 }
 
 function compare(cmd: string): Result {
@@ -109,7 +111,7 @@ function compare(cmd: string): Result {
 }
 
 /** Scope-rule self-check on synthetic shapes. No command text: only blank,
- *  non-string or absent command values, so it cannot carry a payload. */
+ *  non-string, absent or one-letter command values, so it cannot carry a payload. */
 describe('#1065 parity scope rules (synthetic shapes, no command text)', () => {
   const row = (tool: unknown, args: unknown): FrozenFixture => ({ id: 'synthetic', tool, args } as unknown as FrozenFixture);
   const code = (f: FrozenFixture): string => {
@@ -117,6 +119,10 @@ describe('#1065 parity scope rules (synthetic shapes, no command text)', () => {
   };
   it('positively non-shell only when no command key is present', () => {
     expect(code(row('Read', { file_path: 'x' }))).toBe('nonShell');
+  });
+  it('a non-exec row with a command key is measured, not dropped', () => {
+    expect(code(row('Write', { input: 'x' }))).toBe('shell');
+    expect(code(row('Read', { command: 'x' }))).toBe('shell');
   });
   it('a present command key with a blank or non-string value fails', () => {
     expect(code(row('Read', { command: '  ' }))).toBe('E_BAD_COMMAND');
@@ -150,12 +156,16 @@ describe('#1065 Phase 1 word parity (LOG corpus rows, measurement only)', () => 
   // non-shell, or recorded as an error. No row can leave the denominator.
   const results = new Map<string, Result | { error: string }>();
   const nonShellIds: string[] = [];
+  const misreadIds: string[] = [];
   const measured: FrozenFixture[] = [];
   for (const f of logRows) {
     try {
       const c = classify(f);
       if (c.kind === 'nonShell') nonShellIds.push(f.id);
-      else measured.push(f);
+      else {
+        measured.push(f);
+        if (c.misread) misreadIds.push(f.id);
+      }
     } catch (e) {
       measured.push(f);
       results.set(f.id, { error: e instanceof RowError ? e.message : `E_INTERNAL ${f.id}` });
@@ -206,7 +216,7 @@ describe('#1065 Phase 1 word parity (LOG corpus rows, measurement only)', () => 
     // Counts and ids only, always printed so the default CI log carries the tally.
     console.log(`ADR002_PARITY_SUMMARY ${JSON.stringify({
       logRows: logRows.length, shellRows: measured.length, ...tally,
-      nonShell: nonShellIds.length, nonShellIds, buildIds, noteIds,
+      nonShell: nonShellIds.length, nonShellIds, misread: misreadIds.length, misreadIds, buildIds, noteIds,
     })}`);
     expect(tally.unreadable).toBe(0);
     expect(results.size).toBe(measured.length);
