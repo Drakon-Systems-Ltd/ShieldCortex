@@ -19,7 +19,7 @@
  * Set ADR002_PARITY_REPORT=1 to also print one JSON line per fixture.
  */
 import { beforeAll, describe, expect, it } from '@jest/globals';
-import { extractCommand, splitCommandStatements, tokeniseStatement } from '../tool-action-guard.js';
+import { classifyFamily, extractCommand, splitCommandStatements, tokeniseStatement } from '../tool-action-guard.js';
 import { comparisonView } from '../command-model/normalise.js';
 import { FROZEN_CORPUS } from './fixtures/adr002/index.js';
 import type { FrozenFixture } from './fixtures/adr002/types.js';
@@ -30,6 +30,13 @@ type Verdict = 'match' | 'mismatch' | 'unresolved';
 
 function benignRows(): FrozenFixture[] {
   return FROZEN_CORPUS.filter((f) => f.adr === 'LOG' && f.class !== 'note' && !f.build);
+}
+
+/** Word parity only applies to shell commands. A benign row on another tool
+ *  (Read, Write, ...) is out of scope: counted and named, never silently
+ *  dropped. A shell row with no command still fails closed. */
+function isShellRow(f: FrozenFixture): boolean {
+  return typeof f.tool === 'string' && classifyFamily(f.tool) === 'exec';
 }
 
 function readCommand(f: FrozenFixture): string {
@@ -54,7 +61,9 @@ function compare(cmd: string): { verdict: Verdict; statements: number; reason?: 
 }
 
 describe('#1065 Phase 1 word parity (benign corpus rows, measurement only)', () => {
-  const rows = benignRows();
+  const all = benignRows();
+  const rows = all.filter(isShellRow);
+  const outOfScope = all.filter((f) => !isShellRow(f)).map((f) => f.id);
 
   it('has benign rows to measure', () => {
     expect(rows.length).toBeGreaterThan(0);
@@ -88,7 +97,7 @@ describe('#1065 Phase 1 word parity (benign corpus rows, measurement only)', () 
     const tally: Record<Verdict | 'unreadable', number> = { match: 0, mismatch: 0, unresolved: 0, unreadable: 0 };
     for (const r of results.values()) tally['error' in r ? 'unreadable' : r.verdict]++;
     // Counts only, always printed so the default CI log carries the tally.
-    console.log(`ADR002_PARITY_SUMMARY ${JSON.stringify({ rows: rows.length, ...tally })}`);
+    console.log(`ADR002_PARITY_SUMMARY ${JSON.stringify({ benign: all.length, shellRows: rows.length, ...tally, nonShell: outOfScope.length, nonShellIds: outOfScope })}`);
     expect(tally.unreadable).toBe(0);
     expect(results.size).toBe(rows.length);
   });
