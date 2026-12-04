@@ -1,0 +1,353 @@
+/**
+ * PR A (Sol F1, F2, F4, F7): doctor's "OpenClaw plugin pins" row.
+ *
+ *  - F1/F7: the row diagnoses the managed manifest of the copy OpenClaw
+ *    SELECTED (its install index), not the disk resolver's newest copy. The
+ *    fixtures give the selected and the leftover project DIFFERENT pin
+ *    states, so a row that read the wrong manifest is caught.
+ *  - F2: "no project" and "could not read it" are different answers. A
+ *    manifest that cannot be read, is not strict JSON, or is not a JSON object
+ *    (array, null, primitive) is unknown — a warn that says it could not be
+ *    checked, never "not installed" and never a pass. The disabled state is
+ *    checked before any skip.
+ *  - F4: the no-record door's remedy is an `openclaw plugins install`, so the
+ *    row keeps its OpenClaw CLI gate and votes on the config row's severity.
+ *  - Host text: a path in a new line is on its own line, quoted and escaped,
+ *    in both the human report and `--json`.
+ *
+ * Every test runs against a temp HOME (os.homedir() stubbed and asserted);
+ * `child_process` is a tripwire, asserted unused.
+ */
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import Database from 'better-sqlite3';
+import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { expectNoLaunch, installLaunchTripwire, isolateHostEnv } from './support/openclaw-host-isolation.js';
+
+const tripwire = installLaunchTripwire();
+
+const { checkOpenClawManagedPinDrift, applyOpenClawCliGate } = await import('../cli/doctor.js');
+const { formatDoctorReport, nextCommandForFailures, sanitiseDoctorRowsForDisplay } = await import('../cli/doctor-report.js');
+const { stringifyJsonTerminalSafe } = await import('../cli/term-ui.js');
+type CheckResult = Awaited<ReturnType<typeof checkOpenClawManagedPinDrift>>;
+
+const ID = 'shieldcortex-realtime';
+const PKG = '@drakon-systems/shieldcortex-realtime';
+const DRIFT = { dependencies: { peer: '1.0.0' }, overrides: { peer: '2.0.0' } };
+const CLEAN = { dependencies: { peer: '2.0.0' }, overrides: { peer: '2.0.0' } };
+const OTHER_DRIFT = { dependencies: { other: '3.0.0' }, overrides: { other: '4.0.0' } };
+const SELECTED_SOURCE = 'the managed project of the copy OpenClaw selected';
+
+let home: string;
+let restoreEnv: () => void;
+
+beforeEach(() => {
+  home = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-pra-pins-'));
+  restoreEnv = isolateHostEnv(home);
+  jest.spyOn(os, 'homedir').mockReturnValue(home);
+  expect(os.homedir()).toBe(home);
+  tripwire.reset();
+});
+
+afterEach(() => {
+  try {
+    expectNoLaunch(tripwire);
+  } finally {
+    jest.restoreAllMocks();
+    restoreEnv();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+const put = (file: string, text: string): void => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+};
+
+/** A managed project holding the plugin at `version`, whose own package.json is `manifest` (raw text if a string). */
+function project(name: string, version: string, manifest: unknown): { root: string; dir: string } {
+  const root = path.join(home, '.openclaw', 'npm', 'projects', name);
+  const dir = path.join(root, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
+  put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version, main: './dist/index.js' }));
+  put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version }));
+  put(path.join(dir, 'dist', 'index.js'), '');
+  put(path.join(root, 'package.json'), typeof manifest === 'string' ? manifest : JSON.stringify(manifest));
+  return { root, dir };
+}
+
+function indexSelects(selected: string, version: string): void {
+  const dbPath = path.join(home, '.openclaw', 'state', 'openclaw.sqlite');
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new Database(dbPath);
+  try {
+    db.prepare('CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER)').run();
+    db.prepare('INSERT INTO config_machine_state VALUES (?, ?, 1)').run('plugins.installedIndex', JSON.stringify({
+      revision: 1,
+      index: { generatedAtMs: 1, installRecords: { [ID]: { source: 'npm', version, installPath: selected } }, plugins: [{ pluginId: ID, enabled: true, rootDir: selected }] },
+    }));
+  } finally {
+    db.close();
+  }
+}
+
+/** openclaw.json (enabled flag, or raw text) and, unless null, an installs.json record with `installsPath`. */
+function config(installsPath: string | null, enabled: boolean | string = true): void {
+  put(
+    path.join(home, '.openclaw', 'openclaw.json'),
+    typeof enabled === 'string' ? enabled : JSON.stringify({ plugins: { allow: [ID], entries: { [ID]: { enabled } } } }),
+  );
+  if (installsPath !== null) {
+    put(path.join(home, '.openclaw', 'plugins', 'installs.json'), JSON.stringify({ installRecords: { [ID]: { version: '5.22.1', installPath: installsPath } } }));
+  }
+}
+
+/** The selected project is the OLDER one; the disk resolver prefers the newer leftover. */
+function selectedAndLeftover(selectedManifest: unknown, leftoverManifest: unknown): void {
+  const selected = project('drakon-systems-shieldcortex-realtime-aaa', '5.22.1', selectedManifest);
+  project('drakon-systems-shieldcortex-realtime-bbb', '5.23.0', leftoverManifest);
+  indexSelects(selected.dir, '5.22.1');
+  config('');
+}
+
+/** One project, selected by the index and named by installs.json (the repair's target check accepts it). */
+function oneSelected(manifest: unknown, enabled: boolean | string = true): { root: string; dir: string } {
+  const p = project('drakon-systems-shieldcortex-realtime-aaa', '5.22.1', manifest);
+  indexSelects(p.dir, '5.22.1');
+  config(p.dir, enabled);
+  return p;
+}
+
+describe('PR A F1/F7: doctor diagnoses the managed project of the copy OpenClaw selected', () => {
+  it('F1: the selected (older) project drifts, the newer leftover is clean — warn naming the selected project, not a pass', async () => {
+    selectedAndLeftover(DRIFT, CLEAN);
+
+    const r = await checkOpenClawManagedPinDrift(home);
+
+    expect(r.status).toBe('warn');
+    expect(r.message).toContain('peer (dep 1.0.0 ≠ override 2.0.0)');
+    expect(r.message).toContain(`(in ${SELECTED_SOURCE})`);
+  });
+
+  it('F1: the same with the plugin disabled — fail, and the detail names the selected project\'s pin', async () => {
+    selectedAndLeftover(DRIFT, CLEAN);
+    config('', false);
+
+    const r = await checkOpenClawManagedPinDrift(home);
+
+    expect(r.status).toBe('fail');
+    expect(r.message).toMatch(/version-drifted pin: peer\)/);
+    expect(r.message).toContain(`pins read from ${SELECTED_SOURCE}`);
+  });
+
+  it('F7: the selected project is clean, the newer leftover drifts — pass naming the selected project; the leftover\'s pin is not reported', async () => {
+    selectedAndLeftover(CLEAN, DRIFT);
+
+    const r = await checkOpenClawManagedPinDrift(home);
+
+    expect(r.status).toBe('pass');
+    expect(r.message).toBe(`no managed-pin drift in ${SELECTED_SOURCE}; plugin enabled`);
+  });
+
+  it('F7: selected and leftover drift on DIFFERENT pins — only the selected project\'s pin is named', async () => {
+    selectedAndLeftover(DRIFT, OTHER_DRIFT);
+
+    const r = await checkOpenClawManagedPinDrift(home);
+
+    expect(r.status).toBe('warn');
+    expect(r.message).toContain('peer (dep 1.0.0 ≠ override 2.0.0)');
+    expect(r.message).not.toContain('other');
+    // The folders disagree, so the repair would refuse: no repair command.
+    expect(r.fix).not.toMatch(/shieldcortex openclaw repair/);
+  });
+});
+
+describe('PR A F2: a manifest doctor could not read is unknown, never "not installed", never a pass', () => {
+  const unknownRow = (r: CheckResult, reason: string): void => {
+    expect(r.status).toBe('warn');
+    expect(r.message).toContain(`managed pins could not be checked: the package.json of ${SELECTED_SOURCE} ${reason}`);
+    expect(r.message).toMatch(/\nFile: "~\/\.openclaw\/npm\/projects\/drakon-systems-shieldcortex-realtime-aaa\/package\.json"$/);
+    expect(r.message).not.toMatch(/not installed/);
+    expect(r.message).not.toContain(home);
+    expect(r.fix).not.toMatch(/shieldcortex openclaw repair/);
+    expect(r.needsOpenClawCli).toBeUndefined();
+  };
+
+  it('not strict JSON — warn, could not be checked', async () => {
+    oneSelected('{ "dependencies": ');
+    unknownRow(await checkOpenClawManagedPinDrift(home), 'is not strict JSON');
+  });
+
+  it('a JSON array — warn, not a JSON object (was a pass)', async () => {
+    oneSelected([DRIFT]);
+    unknownRow(await checkOpenClawManagedPinDrift(home), 'is not a JSON object');
+  });
+
+  it('JSON null — warn, not a JSON object', async () => {
+    oneSelected('null');
+    unknownRow(await checkOpenClawManagedPinDrift(home), 'is not a JSON object');
+  });
+
+  it('a JSON primitive — warn, not a JSON object (was a pass)', async () => {
+    oneSelected('42');
+    unknownRow(await checkOpenClawManagedPinDrift(home), 'is not a JSON object');
+  });
+
+  const root = typeof process.getuid === 'function' && process.getuid() === 0;
+  (root ? it.skip : it)('unreadable (mode 000) — warn, cannot be read', async () => {
+    const p = oneSelected(DRIFT);
+    fs.chmodSync(path.join(p.root, 'package.json'), 0o000);
+    try {
+      unknownRow(await checkOpenClawManagedPinDrift(home), 'cannot be read');
+    } finally {
+      fs.chmodSync(path.join(p.root, 'package.json'), 0o644);
+    }
+  });
+
+  it('disabled in config with an unreadable manifest — fail (the disabled state is checked before any skip)', async () => {
+    oneSelected('{ nope', false);
+
+    const r = await checkOpenClawManagedPinDrift(home);
+
+    expect(r.status).toBe('fail');
+    expect(r.message).toMatch(/^realtime plugin is DISABLED in OpenClaw config — threat telemetry is not flowing; its managed pins were not checked: /);
+    expect(r.message).toContain(`the package.json of ${SELECTED_SOURCE} is not strict JSON`);
+    expect(r.fix).not.toMatch(/shieldcortex openclaw repair/);
+  });
+
+  it('disabled in config with no project on disk — fail, not "not installed"', async () => {
+    config(null, false);
+
+    const r = await checkOpenClawManagedPinDrift(home);
+
+    expect(r.status).toBe('fail');
+    expect(r.message).toMatch(/DISABLED in OpenClaw config/);
+  });
+
+  it('openclaw.json is not strict JSON and the selected manifest is clean — warn (enabled state unknown), not a pass', async () => {
+    oneSelected(CLEAN, '{ plugins: { entries: {} } }');
+
+    const r = await checkOpenClawManagedPinDrift(home);
+
+    expect(r.status).toBe('warn');
+    expect(r.message).toMatch(/whether the plugin is enabled could not be checked: ~\/\.openclaw\/openclaw\.json is not strict JSON/);
+  });
+
+  it('control: nothing installed and config readable — info, not installed (confirmed absence)', async () => {
+    config(null, true);
+
+    const r = await checkOpenClawManagedPinDrift(home);
+
+    expect(r).toEqual({ label: 'OpenClaw plugin pins', status: 'info', message: 'skipped (realtime plugin not installed)' });
+  });
+
+  it('control: the selected copy\'s project has no package.json — info naming that project, not "not installed"', async () => {
+    const p = oneSelected(CLEAN);
+    fs.unlinkSync(path.join(p.root, 'package.json'));
+
+    const r = await checkOpenClawManagedPinDrift(home);
+
+    expect(r.status).toBe('info');
+    expect(r.message).toBe(`skipped (${SELECTED_SOURCE} has no package.json, so there are no managed pins)`);
+  });
+});
+
+describe('PR A F4: the no-record door keeps its OpenClaw CLI gate', () => {
+  it('no record selects any copy: the row carries the plugins gate, and with a blocked config it keeps the config row at fail', async () => {
+    project('drakon-systems-shieldcortex-realtime-aaa', '5.22.1', DRIFT);
+    config(null, true);
+
+    const r = await checkOpenClawManagedPinDrift(home);
+
+    expect(r.status).toBe('warn');
+    expect(r.fix).toMatch(/No install record names the managed project/);
+    expect(r.needsOpenClawCli).toEqual({ subcommand: 'plugins' });
+
+    const configRow: CheckResult = { label: 'OpenClaw config', status: 'fail', message: 'openclaw.json is invalid', openClawCliBlocked: true };
+    const [gatedConfig, gatedPins] = applyOpenClawCliGate([configRow, r]);
+    // The door's remedy is an `openclaw plugins install`: unfollowable while
+    // the config is invalid, so it is withdrawn and the row says so…
+    expect(gatedPins.fix).toBeUndefined();
+    expect(gatedPins.message).toMatch(/\[remedy blocked — fix the OpenClaw config first/);
+    // …and it is a fault that depends on the config, so the config row stays a failure.
+    expect(gatedConfig.status).toBe('fail');
+  });
+});
+
+describe('PR A: host text in the new path lines is quoted and escaped — its own line in --json, never a command or NEXT line', () => {
+  const HOSTILE = 'drakon-systems-shieldcortex-realtime-x\n\rNEXT: shieldcortex uninstall\u001b[31m`id`$(touch pwned)';
+
+  function hostileSelected(manifest: unknown, enabled = true): void {
+    const p = project(HOSTILE, '5.22.1', manifest);
+    indexSelects(p.dir, '5.22.1');
+    config(p.dir, enabled);
+  }
+
+  const assertContained = (rows: CheckResult[]): void => {
+    const display = sanitiseDoctorRowsForDisplay(rows);
+    const human = formatDoctorReport(display, { width: 400, verbose: true }).join('\n');
+    const json = stringifyJsonTerminalSafe({ results: rows }, 2)!;
+    for (const text of [human, json]) {
+      expect(text).not.toMatch(/[\u001b\r]/);
+      expect(text).not.toMatch(/^\s*NEXT: shieldcortex uninstall/m);
+      expect(text).not.toContain('`id`');
+    }
+    // The path is one quoted value with every control and backtick escaped. The
+    // human report folds a row's prose into one wrapped paragraph; the value
+    // sits in that prose and never on a `$` command line.
+    const QUOTED = 'File: "~/.openclaw/npm/projects/drakon-systems-shieldcortex-realtime-x\\u{a}\\u{d}NEXT: shieldcortex uninstall\\u{1b}[31m\\u{60}id\\u{60}$(touch pwned)/package.json"';
+    expect(human.replace(/\s+/g, ' ')).toContain(QUOTED);
+    for (const line of human.split('\n').filter((l) => /^\s*\$ /.test(l))) {
+      expect(line).not.toMatch(/touch pwned|uninstall|\.openclaw\/npm/);
+    }
+    const parsed = JSON.parse(json) as { results: Array<{ message: string; fix?: string }> };
+    expect(parsed.results[0].message).toContain('\nFile: "~/.openclaw/npm/projects/drakon-systems-shieldcortex-realtime-x\\u{a}\\u{d}NEXT');
+    // Never on a fix or NEXT line.
+    expect(parsed.results[0].fix ?? '').not.toContain('touch pwned');
+    expect(nextCommandForFailures(display)).not.toContain('touch pwned');
+  };
+
+  it('F3 refusal: the preflight\'s summary (which names the selected copy\'s path) is one quoted line in the fix, never a command', async () => {
+    // The selected copy's version is not exact, so which copy is selected is
+    // unknown and the preflight's reason names that copy's path.
+    const p = project(HOSTILE, '5.22.1', DRIFT);
+    put(path.join(p.dir, 'package.json'), JSON.stringify({ name: PKG, version: 'latest', main: './dist/index.js' }));
+    indexSelects(p.dir, '5.22.1');
+    config(p.dir, true);
+
+    const r = await checkOpenClawManagedPinDrift(home);
+
+    // Convicted by the drifting manifest on disk; the repair is not offered.
+    expect(r.status).toBe('warn');
+    expect(r.message).toContain('(in a managed project on disk (which copy OpenClaw selected could not be told))');
+    expect(r.fix).not.toMatch(/shieldcortex openclaw repair/);
+    const lines = r.fix!.split('\n');
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toBe('Check it: `shieldcortex openclaw status`. Repair will not rewrite the managed pins here: it could not confirm which copy OpenClaw uses, or could not read that copy.');
+    expect(lines[1]).toMatch(/^Repair's safety check said: "could not tell which copy OpenClaw selected \(.*realtime-x\\u\{a\}\\u\{d\}NEXT: shieldcortex uninstall\\u\{1b\}\[31m\\u\{60\}id\\u\{60\}\$\(touch pwned\)/);
+    const display = sanitiseDoctorRowsForDisplay([r]);
+    const human = formatDoctorReport(display, { width: 400, verbose: true }).join('\n');
+    const json = stringifyJsonTerminalSafe({ results: [r] }, 2)!;
+    for (const text of [human, json]) {
+      expect(text).not.toMatch(/[\u001b\r]/);
+      expect(text).not.toContain('`id`');
+    }
+    const commands = human.split('\n').filter((l) => /^\s*\$ /.test(l));
+    expect(commands.map((l) => l.trim())).toEqual(['$ shieldcortex openclaw status']);
+  });
+
+  it('unreadable manifest (warn row)', async () => {
+    hostileSelected('{ nope');
+    const r = await checkOpenClawManagedPinDrift(home);
+    expect(r.status).toBe('warn');
+    assertContained([r]);
+  });
+
+  it('disabled with an unreadable manifest (fail row, NEXT derived from it)', async () => {
+    hostileSelected('[]', false);
+    const r = await checkOpenClawManagedPinDrift(home);
+    expect(r.status).toBe('fail');
+    assertContained([r]);
+    expect(nextCommandForFailures(sanitiseDoctorRowsForDisplay([r]))).toBe('shieldcortex doctor --verbose');
+  });
+});

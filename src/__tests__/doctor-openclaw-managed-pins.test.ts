@@ -99,14 +99,14 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, text);
   };
-  /** A managed project holding the plugin at `version`, its manifest drifting (`peer` 1.0.0 vs override 2.0.0). */
-  function project(name: string, version: string): { root: string; dir: string } {
+  /** A managed project holding the plugin at `version`, its manifest drifting (`peer` 1.0.0 vs override 2.0.0 by default). */
+  function project(name: string, version: string, pin = 'peer'): { root: string; dir: string } {
     const root = path.join(home, '.openclaw', 'npm', 'projects', name);
     const dir = path.join(root, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
     put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version, main: './dist/index.js' }));
     put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version }));
     put(path.join(dir, 'dist', 'index.js'), '');
-    put(path.join(root, 'package.json'), JSON.stringify({ dependencies: { peer: '1.0.0' }, overrides: { peer: '2.0.0' } }));
+    put(path.join(root, 'package.json'), JSON.stringify({ dependencies: { [pin]: '1.0.0' }, overrides: { [pin]: '2.0.0' } }));
     return { root, dir };
   }
   function indexSelects(selected: string, version: string): void {
@@ -137,26 +137,32 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
 
   it('Sol\'s mismatch fixture (empty installs.json path; the index selects 5.22.1, the resolver a 5.23.0 project) — warn, no repair command', async () => {
     const selected = project('drakon-systems-shieldcortex-realtime-aaa', '5.22.1');
-    project('drakon-systems-shieldcortex-realtime-bbb', '5.23.0');
+    // PR A (F7): the leftover drifts on a DIFFERENT pin, so the row shows which project it read.
+    project('drakon-systems-shieldcortex-realtime-bbb', '5.23.0', 'leftover');
     indexSelects(selected.dir, '5.22.1');
     config('');
 
     const r = await checkOpenClawManagedPinDrift(home);
 
     expect(r.status).toBe('warn');
+    expect(r.message).toContain('peer (dep 1.0.0 ≠ override 2.0.0) (in the managed project of the copy OpenClaw selected)');
+    expect(r.message).not.toContain('leftover');
     expectDiagnosticOnly(r.fix, /not the one holding the copy OpenClaw selected/);
     expect(r.needsOpenClawCli).toBeUndefined();
   });
 
   it('the same mismatch with the plugin disabled — fail, no repair command', async () => {
     const selected = project('drakon-systems-shieldcortex-realtime-aaa', '5.22.1');
-    project('drakon-systems-shieldcortex-realtime-bbb', '5.23.0');
+    project('drakon-systems-shieldcortex-realtime-bbb', '5.23.0', 'leftover');
     indexSelects(selected.dir, '5.22.1');
     config('', false);
 
     const r = await checkOpenClawManagedPinDrift(home);
 
     expect(r.status).toBe('fail');
+    expect(r.message).toContain('version-drifted pin: peer)');
+    expect(r.message).toContain('pins read from the managed project of the copy OpenClaw selected');
+    expect(r.message).not.toContain('leftover');
     expectDiagnosticOnly(r.fix, /not the one holding the copy OpenClaw selected/);
   });
 
