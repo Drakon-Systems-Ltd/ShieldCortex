@@ -41,6 +41,7 @@ type ErrorCode =
   | 'E_BAD_COMMAND'      // a command key is present with a blank or non-string value
   | 'E_NO_COMMAND'       // exec-family row with no command key at all
   | 'E_UNKNOWN_FAMILY'   // tool family is neither exec nor a known non-exec family
+  | 'E_MISTAGGED'        // non-exec row with a command key that is not on EXPECTED_MISREAD
   | 'E_COMPARE';         // the tokeniser or comparison view threw while measuring the row
 
 class RowError extends Error {
@@ -56,6 +57,14 @@ const noteIds = logFixtures.filter((f) => !f.build && f.class === 'note').map((f
 const logRows = logFixtures.filter((f) => !f.build && f.class !== 'note');
 
 const NON_EXEC_FAMILIES = new Set(['read', 'write', 'delete', 'network', 'git', 'memory']);
+
+/**
+ * The only non-exec rows allowed to carry a command key. The guard reads that
+ * key as a command today, so these are measured as `misread`. Any other
+ * non-exec row with a command key fails with E_MISTAGGED, so a wrongly tagged
+ * fixture cannot be measured quietly: each new entry is a deliberate edit here.
+ */
+const EXPECTED_MISREAD: readonly string[] = ['629/apply-patch-log-git-prose'];
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
@@ -73,8 +82,9 @@ function presentCommandKeys(args: Record<string, unknown>): string[] {
  *
  * A non-exec row that carries a command key is measured, not failed: the guard
  * reads that key as a command today (an `input` patch body, for example), so the
- * old tokeniser runs on it and parity must cover it. Such rows are named in the
- * summary as `misread` so they stay visible.
+ * old tokeniser runs on it and parity must cover it. Only rows listed in
+ * EXPECTED_MISREAD may do this; any other fails with E_MISTAGGED. They are
+ * named in the summary as `misread`, and the summary asserts the list exactly.
  */
 function classify(f: FrozenFixture): { kind: 'nonShell' } | { kind: 'shell'; cmd: string; misread: boolean } {
   if (typeof f.tool !== 'string' || f.tool === '') throw new RowError('E_NO_TOOL', f.id);
@@ -87,6 +97,7 @@ function classify(f: FrozenFixture): { kind: 'nonShell' } | { kind: 'shell'; cmd
   }
   const misread = NON_EXEC_FAMILIES.has(family);
   if (misread && keys.length === 0) return { kind: 'nonShell' };
+  if (misread && !EXPECTED_MISREAD.includes(f.id)) throw new RowError('E_MISTAGGED', f.id);
   if (!misread && family !== 'exec') throw new RowError('E_UNKNOWN_FAMILY', f.id);
   if (keys.length === 0) throw new RowError('E_NO_COMMAND', f.id);
   const cmd = extractCommand(f.args);
@@ -113,16 +124,19 @@ function compare(cmd: string): Result {
 /** Scope-rule self-check on synthetic shapes. No command text: only blank,
  *  non-string, absent or one-letter command values, so it cannot carry a payload. */
 describe('#1065 parity scope rules (synthetic shapes, no command text)', () => {
-  const row = (tool: unknown, args: unknown): FrozenFixture => ({ id: 'synthetic', tool, args } as unknown as FrozenFixture);
+  const row = (tool: unknown, args: unknown, id = 'synthetic'): FrozenFixture => ({ id, tool, args } as unknown as FrozenFixture);
   const code = (f: FrozenFixture): string => {
     try { return classify(f).kind; } catch (e) { return (e as RowError).code; }
   };
   it('positively non-shell only when no command key is present', () => {
     expect(code(row('Read', { file_path: 'x' }))).toBe('nonShell');
   });
-  it('a non-exec row with a command key is measured, not dropped', () => {
-    expect(code(row('Write', { input: 'x' }))).toBe('shell');
-    expect(code(row('Read', { command: 'x' }))).toBe('shell');
+  it('a non-exec row with a command key is measured only when listed in EXPECTED_MISREAD', () => {
+    expect(code(row('apply_patch', { input: 'x' }, EXPECTED_MISREAD[0]))).toBe('shell');
+  });
+  it('an unlisted non-exec row with a command key fails as mistagged', () => {
+    expect(code(row('Read', { command: 'x' }))).toBe('E_MISTAGGED');
+    expect(code(row('Write', { input: 'x' }))).toBe('E_MISTAGGED');
   });
   it('a present command key with a blank or non-string value fails', () => {
     expect(code(row('Read', { command: '  ' }))).toBe('E_BAD_COMMAND');
@@ -220,5 +234,6 @@ describe('#1065 Phase 1 word parity (LOG corpus rows, measurement only)', () => 
     })}`);
     expect(tally.unreadable).toBe(0);
     expect(results.size).toBe(measured.length);
+    expect([...misreadIds].sort()).toEqual([...EXPECTED_MISREAD].sort());
   });
 });
