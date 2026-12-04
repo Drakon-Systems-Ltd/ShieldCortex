@@ -18,7 +18,9 @@ import { nextCausalSeq } from './causal-seq.js';
 import {
   resolveRealtimePluginInstallPath,
   resolveRealtimeProjectDir,
-  readRealtimePluginEnabledState,
+  readRealtimePluginDisabledState,
+  readRealtimePluginEnabledEvidence,
+  type RealtimePluginEnabledEvidence,
   findEoverrideRiskPins,
   findLatentEoverridePins,
   stripManagedPinsFromManifest,
@@ -56,6 +58,7 @@ import {
   readRealtimeReplacementEvidence,
   readSelectedRealtimeInstall,
   readSelectedRealtimePluginVersion,
+  selectedRealtimePluginVersion,
   managedManifestTarget,
   managedManifestTargetStillHolds,
   noRecordPinDoor,
@@ -2739,7 +2742,12 @@ function defaultRunOpenClaw(bin: string, args: string[], options: { env: NodeJS.
   return spawnSync(bin, args, { encoding: 'utf-8', env: options.env, timeout: options.timeout });
 }
 
-export type ManagedPinRepairStatus = 'not-installed' | 'clean' | 'healed' | 'failed';
+/**
+ * `no-managed-pins` (PR A r3): a copy is installed, but it is in no managed
+ * npm project, or that project has no package.json — there are no managed
+ * pins, which is not "not installed".
+ */
+export type ManagedPinRepairStatus = 'not-installed' | 'no-managed-pins' | 'clean' | 'healed' | 'failed';
 export interface ManagedPinRepairResult {
   status: ManagedPinRepairStatus;
   message: string;
@@ -2782,16 +2790,29 @@ export async function repairOpenClawManagedPins(
   const pinEvidence = readManagedPinEvidence(home, evidence);
   const projectDir = resolveRealtimeProjectDir(home);
   const manifest = pinEvidence.manifest;
+  // PR A r3 (Sol B1): BEFORE the repair the question is "does openclaw.json
+  // disable the plugin?" — `not-disabled` is not evidence it is enabled. The
+  // heal below is judged on positive evidence, read after the reinstall.
+  const configState = readRealtimePluginDisabledState(home);
   if (!manifest) {
     const read = pinEvidence.read;
     if (read.state === 'absent') {
+      if (read.why === 'not-installed') {
+        return { status: 'not-installed', message: 'Realtime plugin not installed; no managed pins to reconcile.' };
+      }
       const why = describeUnmeasuredPins(read);
-      return {
-        status: 'not-installed',
-        message: read.why === 'not-installed'
-          ? 'Realtime plugin not installed; no managed pins to reconcile.'
-          : `${why.charAt(0).toUpperCase()}${why.slice(1)}; nothing to reconcile.`,
-      };
+      const said = `${why.charAt(0).toUpperCase()}${why.slice(1)}`;
+      // PR A r3 (Sol S3): installed with no managed pins is not "not
+      // installed", and a config that could not be read is not hidden by it.
+      if (configState.state === 'unknown') {
+        return { status: 'failed', message: `${said}, but could not tell whether the plugin is enabled: ~/.openclaw/openclaw.json ${configState.reason}, so nothing was changed. Check it: \`shieldcortex openclaw status\`.` };
+      }
+      return { status: 'no-managed-pins', message: `${said}; nothing to reconcile.` };
+    }
+    // r12 wording for a manifest that is not the selected project's own
+    // regular file (PR A r3, Sol B3: now judged before any verdict).
+    if (read.state === 'unknown' && read.kind === 'not-plain') {
+      return { status: 'failed', message: `${MANIFEST_NOT_PLAIN_REFUSAL}, so nothing was changed. To reinstall it cleanly: \`${realtimePluginInstallCommand(exactPluginPin(readSelfVersion()))}\`, then \`openclaw gateway restart\`.` };
     }
     // Unknown is never "not installed": nothing is changed, and doctor says
     // the same ("managed pins could not be checked").
@@ -2799,9 +2820,13 @@ export async function repairOpenClawManagedPins(
   }
   // An openclaw.json that cannot be read says nothing about whether the
   // plugin is enabled: never "clean … the plugin is enabled", never a rewrite.
-  const enabledState = readRealtimePluginEnabledState(home);
-  if (enabledState.state === 'unknown') {
-    return { status: 'failed', message: `Could not tell whether the plugin is enabled: ~/.openclaw/openclaw.json ${enabledState.reason}, so nothing was changed. Check it: \`shieldcortex openclaw status\`.` };
+  if (configState.state === 'unknown') {
+    return { status: 'failed', message: `Could not tell whether the plugin is enabled: ~/.openclaw/openclaw.json ${configState.reason}, so nothing was changed. Check it: \`shieldcortex openclaw status\`.` };
+  }
+  // PR A r3 (Sol B1): a global disable or a deny list is the operator's
+  // policy. The repair never overrides it, so it changes nothing.
+  if (configState.state === 'disabled' && configState.scope !== 'entry') {
+    return { status: 'failed', message: `OpenClaw's plugin policy disables the plugin (${configState.scope === 'all-plugins' ? 'plugins.enabled is false' : 'plugins.deny names it'}); repair does not override that, so nothing was changed. Change ~/.openclaw/openclaw.json if the plugin should load, then run \`shieldcortex doctor\`.` };
   }
 
   const risks = findEoverrideRiskPins(manifest);
@@ -2812,7 +2837,7 @@ export async function repairOpenClawManagedPins(
   // (edith, 2026-06-14). Stripping the co-present dep pin lets the reinstall
   // re-derive it at the current override version.
   const latentPins = findLatentEoverridePins(manifest);
-  const disabled = enabledState.state === 'disabled';
+  const disabled = configState.state === 'disabled';
   const selfVersion = readSelfVersion();
   const pin = exactPluginPin(selfVersion);
   const installCommand = realtimePluginInstallCommand(pin);
@@ -2823,7 +2848,11 @@ export async function repairOpenClawManagedPins(
     typeof deps.shieldcortex === 'string' && !!selfVersion && deps.shieldcortex !== selfVersion;
 
   if (risks.length === 0 && !disabled && !staleShieldcortex) {
-    return { status: 'clean', message: 'Realtime plugin pins are consistent and the plugin is enabled. Nothing to reconcile.' };
+    // "enabled" only on positive evidence (PR A r3, Sol B1).
+    const enabledText = readRealtimePluginEnabledEvidence(home).state === 'enabled'
+      ? 'the plugin is enabled'
+      : 'OpenClaw config does not disable the plugin';
+    return { status: 'clean', message: `Realtime plugin pins are consistent and ${enabledText}. Nothing to reconcile.` };
   }
 
   // #1109 review: the heal ends in a forced reinstall. Without an exact pin
@@ -2852,7 +2881,7 @@ export async function repairOpenClawManagedPins(
   if (!target.ok) {
     const why = target.why === 'folders-disagree'
       ? 'The plugin folders disagree: the managed project this repair would rewrite is not the one holding the copy OpenClaw selected'
-      : 'The managed project\'s package.json is not a plain file in the folder holding the copy OpenClaw selected (it is a link, or not a regular file)';
+      : MANIFEST_NOT_PLAIN_REFUSAL;
     return { status: 'failed', message: `${why}, so nothing was changed. To reinstall it cleanly: \`${installCommand}\`, then \`openclaw gateway restart\`.` };
   }
 
@@ -2967,34 +2996,55 @@ export async function repairOpenClawManagedPins(
   }
   // Exit 0 is not the pinned build: the copy OpenClaw SELECTED must be the
   // pin (#1109 round 2 — not the highest version anywhere on disk).
-  const landed = landedVersionVerdict(readSelectedRealtimePluginVersion(home), pin);
+  // PR A r3 (Sol B3): ONE sample of which copy OpenClaw selects backs both
+  // the version check and the pin check — no second read of the selection
+  // between them.
+  const sample = readRealtimeReplacementEvidence(home);
+  const landed = landedVersionVerdict(selectedRealtimePluginVersion(sample.selected), pin);
   if (!landed.ok) {
     return { status: 'failed', message: `Reinstall exited 0, but ${landed.summary}. Run \`openclaw ${ranArgs.join(' ')}\` then \`openclaw gateway restart\`. Manifest backup: ${manifestPath}.repair-backup-${ts}` };
   }
 
   // 6. Verify no residual drift. PR A (F6): in the managed manifest of the
-  //    copy OpenClaw now selects, read tri-state — a manifest that is missing
-  //    or cannot be read is "not verified", never "no residual drift".
-  const after = readSelectedManagedManifest(home);
-  if (after.state !== 'present') {
-    return { status: 'failed', message: `Reinstall landed v${landed.version}, but the managed pins could not be verified afterwards: the package.json of the managed project holding the copy OpenClaw selected ${after.state === 'unknown' && after.why === 'manifest' ? after.reason : 'could not be found'}. The manifest backup from this run is kept beside it. Check it: \`shieldcortex doctor\`.` };
+  //    copy OpenClaw now selects, read tri-state — a manifest that is missing,
+  //    cannot be read, or is not that project's own regular file is "not
+  //    verified", never "no residual drift"; nor is any other project's.
+  const after = readSelectedManagedManifest(home, sample);
+  if (after.state !== 'present' || after.source !== 'selected') {
+    const why = after.state === 'unknown' && after.why === 'manifest'
+      ? `the package.json of the managed project holding the copy OpenClaw selected ${after.reason}`
+      : after.state === 'absent' && after.why === 'no-manifest'
+        ? 'the managed project holding the copy OpenClaw selected has no package.json'
+        : after.state === 'absent' && after.why === 'not-managed'
+          ? 'the copy OpenClaw selected is not in a managed npm project'
+          : 'could not tell which copy OpenClaw selected, so which managed project to check is unknown';
+    return { status: 'failed', message: `Reinstall landed v${landed.version}, but the managed pins could not be verified afterwards: ${why}. The manifest backup from this run is kept beside it. Check it: \`shieldcortex doctor\`.` };
   }
   const residual = findEoverrideRiskPins(after.manifest);
   if (residual.length > 0) {
     return { status: 'failed', message: `Reinstall succeeded but pins still drift: ${residual.map((r) => r.name).join(', ')}. Backup: ${manifestPath}.repair-backup-${ts}` };
   }
 
-  // 7. PR A (F5): the plugin must not be disabled now. A failed enable, a
-  //    config that still disables it, or a config that cannot be read is not
-  //    a heal.
-  const config = readRealtimePluginEnabledState(home);
-  if (enableFailed !== null || config.state !== 'not-disabled') {
+  // 7. PR A (F5): the plugin must be enabled now. PR A r3 (Sol B1): on
+  //    POSITIVE evidence, read after the reinstall — a failed enable, a config
+  //    that is gone, empty, has no entry for the plugin, still disables it, or
+  //    cannot be read is not a heal. A global disable or deny/allow policy is
+  //    named, never overridden.
+  const config = readRealtimePluginEnabledEvidence(home);
+  if (enableFailed !== null || config.state !== 'enabled') {
     const why = enableFailed !== null
       ? `\`openclaw plugins enable ${pluginId}\` failed (${enableFailed})`
       : config.state === 'unknown'
         ? `OpenClaw config could not be checked (~/.openclaw/openclaw.json ${config.reason})`
-        : 'OpenClaw config still disables the plugin';
-    return { status: 'failed', message: `Reconciled the pins and the plugin is at v${landed.version}, but it is not confirmed enabled: ${why}. Run \`openclaw plugins enable ${pluginId}\`, then \`openclaw gateway restart\`, then \`shieldcortex doctor\` to confirm.` };
+        : config.state === 'not-enabled'
+          ? NOT_ENABLED_TEXT[config.why]
+          : 'OpenClaw config does not enable the plugin';
+    const policy = enableFailed === null && config.state === 'not-enabled' &&
+      (config.why === 'all-plugins-disabled' || config.why === 'denied' || config.why === 'not-allowed');
+    const next = policy
+      ? 'Change ~/.openclaw/openclaw.json if the plugin should load, then `openclaw gateway restart`, then `shieldcortex doctor` to confirm.'
+      : `Run \`openclaw plugins enable ${pluginId}\`, then \`openclaw gateway restart\`, then \`shieldcortex doctor\` to confirm.`;
+    return { status: 'failed', message: `Reconciled the pins and the plugin is at v${landed.version}, but it is not confirmed enabled: ${why}. ${next}` };
   }
 
   const parts = [`Reconciled ${latentPins.length} override-shadowed pin(s)`];
@@ -3003,6 +3053,20 @@ export async function repairOpenClawManagedPins(
   if (disabled) parts.push('re-enabled the plugin');
   return { status: 'healed', message: `${parts.join(', ')}. Restart to load it: openclaw gateway restart` };
 }
+
+/** r12 refusal text for a manifest that is not the selected project's own regular file. */
+const MANIFEST_NOT_PLAIN_REFUSAL = 'The managed project\'s package.json is not a plain file in the folder holding the copy OpenClaw selected (it is a link, or not a regular file)';
+
+/** PR A r3 (Sol B1): why openclaw.json gives no positive evidence the plugin is enabled. */
+const NOT_ENABLED_TEXT: Record<Extract<RealtimePluginEnabledEvidence, { state: 'not-enabled' }>['why'], string> = {
+  'no-config': '~/.openclaw/openclaw.json is missing, so nothing registers the plugin',
+  'no-entry': 'OpenClaw config has no entry for the plugin',
+  'not-registered': 'OpenClaw config neither enables nor allow-lists the plugin',
+  'entry-disabled': 'OpenClaw config still disables the plugin',
+  'all-plugins-disabled': 'OpenClaw config disables every plugin (plugins.enabled is false), which repair does not override',
+  denied: 'plugins.deny names the plugin, which repair does not override',
+  'not-allowed': 'plugins.allow does not name the plugin, which repair does not override',
+};
 
 export async function repairOpenClawPlugin(): Promise<void> {
   const home = resolveUserHome();

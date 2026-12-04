@@ -366,8 +366,12 @@ export function readSelectedRealtimeInstall(home: string, options: SelectedReadO
       if (config.state === 'ok') {
         const l = readLinkedCopy(home, index);
         if (l.state === 'unknown') return l;
-        if (l.state === 'ok' && !sameDir(l.dir, present[0].dir) && l.version !== present[0].version) {
-          return { state: 'unknown', why: `a plugins.load.paths copy (v${l.version}, ${l.dir}) and the ${present[0].evidence} copy (v${present[0].version}) disagree` };
+        // PR A r3 (Sol B2): a DISTINCT folder is a conflict whatever its
+        // version. The same version is not the same copy: the record's folder
+        // and the linked one can hold different managed pins, and the load
+        // path wins in OpenClaw, so the record's folder is not the evidence.
+        if (l.state === 'ok' && !sameDir(l.dir, present[0].dir)) {
+          return { state: 'unknown', why: `a plugins.load.paths copy (v${l.version}, ${l.dir}) and the ${present[0].evidence} copy (v${present[0].version}) are different folders` };
         }
       }
       return { state: 'selected', ...present[0] };
@@ -432,7 +436,17 @@ export function readSelectedRealtimePluginVersion(
   home: string,
   options: SelectedReadOptions = {},
 ): { version: string } | { version: null; reason: string } {
-  const s = readSelectedRealtimeInstall(home, options);
+  return selectedRealtimePluginVersion(readSelectedRealtimeInstall(home, options));
+}
+
+/**
+ * The same answer from a selection already read — PR A r3 (Sol B3): the
+ * repair's post-install check takes ONE selection sample and judges both the
+ * version and the managed pins from it.
+ */
+export function selectedRealtimePluginVersion(
+  s: SelectedRealtimeInstall,
+): { version: string } | { version: null; reason: string } {
   if (s.state === 'selected') {
     // #1109 round 4 (npm provenance): OpenClaw <= 2026.4.25 resolves the bare
     // compatibility retry's plain package name on ClawHub FIRST
@@ -555,25 +569,110 @@ export function verifiedRealtimeProjectDir(
 
 /**
  * What a managed project's `package.json` says, as one of three answers:
- * `present` (read, strict JSON, a JSON object), `absent` (ENOENT/ENOTDIR — it
- * is not there), or `unknown` (there, but it cannot be read, is not strict
- * JSON, or is an array, `null` or a primitive). `reason` is fixed text.
+ * `present` (read, strict JSON, a JSON object whose pin fields have the
+ * shapes npm and OpenClaw write), `absent` (ENOENT/ENOTDIR — it is not
+ * there), or `unknown`. `reason` is fixed text; `kind` says which doubt:
+ *  - `unreadable`: it cannot be read, is not strict JSON, or is an array,
+ *    `null` or a primitive;
+ *  - `not-plain` (PR A r3, Sol B3): it is not the project's OWN regular file —
+ *    a link (to another project's clean manifest, say), not a regular file,
+ *    or a path that resolves outside that project folder;
+ *  - `malformed` (PR A r3, Sol S3): a pin field is there but not a shape
+ *    this reader can judge (`dependencies: false`, a non-string dependency
+ *    version, `overrides` that is not an object of strings / nested override
+ *    objects, `openclaw.managedPeerDependencies` that is not a list of names).
+ *    An absent field is valid: it pins nothing.
  *
  * The one rule for this evidence, shared by doctor's pin check and the
- * repair's post-install verification: `unknown` is never "not installed",
- * never a pass, never `healed`.
+ * repair's verification: `unknown` is never "not installed", never a pass,
+ * never `clean` or `healed`.
  */
 export type ManagedManifestRead =
   | { state: 'present'; file: string; manifest: Record<string, unknown> }
   | { state: 'absent'; file: string }
-  | { state: 'unknown'; file: string; reason: string };
+  | { state: 'unknown'; file: string; reason: string; kind: ManagedManifestDoubt };
+
+export type ManagedManifestDoubt = 'unreadable' | 'not-plain' | 'malformed';
+
+/** Fixed text for a `not-plain` manifest. */
+export const MANIFEST_NOT_PLAIN_TEXT = 'is not a plain file in that project folder (it is a link, not a regular file, or resolves outside the folder)';
 
 export function readManagedManifestAt(projectDir: string): ManagedManifestRead {
   const file = path.join(projectDir, 'package.json');
-  const r = readJsonObject(file);
-  if (r.state === 'ok') return { state: 'present', file, manifest: r.value };
-  if (r.state === 'missing') return { state: 'absent', file };
-  return { state: 'unknown', file, reason: r.reason };
+  const unknown = (reason: string, kind: ManagedManifestDoubt): ManagedManifestRead => ({ state: 'unknown', file, reason, kind });
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(file);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'absent', file };
+    return unknown('cannot be read', 'unreadable');
+  }
+  if (st.isSymbolicLink() || !st.isFile()) return unknown(MANIFEST_NOT_PLAIN_TEXT, 'not-plain');
+  try {
+    if (fs.realpathSync(file) !== path.join(fs.realpathSync(projectDir), 'package.json')) {
+      return unknown(MANIFEST_NOT_PLAIN_TEXT, 'not-plain');
+    }
+  } catch {
+    return unknown('cannot be read', 'unreadable');
+  }
+  // Read through a no-follow descriptor and confirm it is still a regular
+  // file, so a link swapped in after the lstat is refused, not followed.
+  let raw: string;
+  try {
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+      if (!fs.fstatSync(fd).isFile()) return unknown(MANIFEST_NOT_PLAIN_TEXT, 'not-plain');
+      raw = fs.readFileSync(fd, 'utf-8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'absent', file };
+    if (code === 'ELOOP') return unknown(MANIFEST_NOT_PLAIN_TEXT, 'not-plain');
+    return unknown('cannot be read', 'unreadable');
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return unknown('is not strict JSON', 'unreadable');
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return unknown('is not a JSON object', 'unreadable');
+  const bad = malformedPinField(value as Record<string, unknown>);
+  if (bad) return unknown(`has ${bad}, so its pins cannot be judged`, 'malformed');
+  return { state: 'present', file, manifest: value as Record<string, unknown> };
+}
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === 'object' && !Array.isArray(v);
+
+/** An npm override value: a version string, or a nested override object of the same. */
+function validOverride(v: unknown, depth = 0): boolean {
+  if (typeof v === 'string') return true;
+  if (!isPlainObject(v) || depth > 32) return false;
+  return Object.values(v).every((x) => validOverride(x, depth + 1));
+}
+
+/** Fixed text naming the first pin field of the wrong shape, or null. */
+function malformedPinField(m: Record<string, unknown>): string | null {
+  if (m.dependencies !== undefined) {
+    if (!isPlainObject(m.dependencies)) return 'a `dependencies` field that is not an object';
+    if (!Object.values(m.dependencies).every((v) => typeof v === 'string')) return 'a `dependencies` version that is not a string';
+  }
+  if (m.overrides !== undefined) {
+    if (!isPlainObject(m.overrides)) return 'an `overrides` field that is not an object';
+    if (!Object.values(m.overrides).every((v) => validOverride(v))) return 'an `overrides` value that is neither a version string nor a nested override object';
+  }
+  if (m.openclaw !== undefined) {
+    if (!isPlainObject(m.openclaw)) return 'an `openclaw` field that is not an object';
+    const mpd = m.openclaw.managedPeerDependencies;
+    if (mpd !== undefined && (!Array.isArray(mpd) || !mpd.every((x) => typeof x === 'string'))) {
+      return 'an `openclaw.managedPeerDependencies` field that is not a list of names';
+    }
+  }
+  return null;
 }
 
 /**
@@ -650,7 +749,7 @@ export type SelectedManagedManifest =
   /** Confirmed: nothing installed, the selected copy is in no managed project, or that project has no package.json. */
   | { state: 'absent'; why: 'not-installed' | 'not-managed' | 'no-manifest'; source?: ManagedManifestSource; file?: string }
   /** `selection`: which copy OpenClaw selected is unknown. `project`: its project could not be located. `manifest`: its package.json could not be read. */
-  | { state: 'unknown'; why: 'selection' | 'project' | 'manifest'; reason: string; source?: ManagedManifestSource; file?: string };
+  | { state: 'unknown'; why: 'selection' | 'project' | 'manifest'; reason: string; source?: ManagedManifestSource; file?: string; kind?: ManagedManifestDoubt };
 
 /**
  * PR A (F1/F2/F6): read the managed manifest of the copy OpenClaw SELECTED,
@@ -668,7 +767,7 @@ export function readSelectedManagedManifest(
     const r = readManagedManifestAt(projectDir);
     if (r.state === 'present') return { state: 'present', source, projectDir, file: r.file, manifest: r.manifest };
     if (r.state === 'absent') return { state: 'absent', why: 'no-manifest', source, file: r.file };
-    return { state: 'unknown', why: 'manifest', reason: r.reason, source, file: r.file };
+    return { state: 'unknown', why: 'manifest', reason: r.reason, source, file: r.file, kind: r.kind };
   };
   if (s.state === 'unknown') {
     return { state: 'unknown', why: 'selection', reason: 'could not tell which copy OpenClaw selected' };
@@ -681,6 +780,16 @@ export function readSelectedManagedManifest(
   }
   const named = danglingRecordProjectDir(home, evidence);
   if (named) return at(named, 'dangling-record');
+  // PR A r3 (Sol B2): install records name copies that are gone, but not one
+  // managed project (they disagree, or one is in none). Which folder OpenClaw
+  // would use is unknown — an unrelated project on disk is never the primary
+  // evidence (it may still convict, see readManagedPinEvidence). With no
+  // realtime project on disk at all there is nothing to measure.
+  if (s.dangling) {
+    const scan = realtimeProjectsOnDisk(home);
+    if (scan === 'none') return { state: 'absent', why: 'not-installed' };
+    return { state: 'unknown', why: 'selection', reason: 'OpenClaw\'s install records name copies that are gone, and not in one managed project, so which project OpenClaw uses is unknown' };
+  }
   const onDisk = resolveRealtimeProjectDir(home);
   if (onDisk) return at(onDisk, 'on-disk');
   const scan = realtimeProjectsOnDisk(home);
@@ -820,11 +929,37 @@ export function managedManifestTarget(
  */
 export function noRecordPinDoor(home: string, projectDir: string, manifest: unknown, version: string | null): string {
   const pins = findLatentEoverridePins(manifest);
-  const file = path.join(projectDir, 'package.json');
-  const shown = file.startsWith(home + path.sep) ? `~${file.slice(home.length)}` : file;
+  const shown = homeRelativePath(home, path.join(projectDir, 'package.json'));
   return 'No install record names the managed project holding these pins, so repair will not rewrite it (an owner decision), and a reinstall alone keeps them. ' +
     (pins.length ? `Remove ${pins.map((p) => `dependencies.${p}`).join(', ')} (and the same names from openclaw.managedPeerDependencies, if listed) from that project's package.json, then run` : 'Run') +
-    ` \`${realtimePluginInstallCommand(version)}\`, then \`openclaw gateway restart\`, then \`shieldcortex doctor\` to confirm.\nFile: ${safeForReason(shown)}`;
+    ` \`${realtimePluginInstallCommand(version)}\`, then \`openclaw gateway restart\`, then \`shieldcortex doctor\` to confirm.\nFile: ${quotedHostText(shown)}`;
+}
+
+/**
+ * PR A r3 (Sol B4): `file` shown `~`-relative when it is under the home —
+ * the lexical home OR its real path. A path read back through `realpath`
+ * (macOS `/var` → `/private/var`, a linked home) is still under the home.
+ */
+export function homeRelativePath(home: string, file: string): string {
+  const roots = [path.resolve(home)];
+  try {
+    const real = fs.realpathSync(home);
+    if (real !== roots[0]) roots.push(real);
+  } catch { /* the lexical home only */ }
+  for (const root of roots) {
+    if (root === path.sep) continue;
+    if (file.startsWith(root + path.sep)) return `~${file.slice(root.length)}`;
+  }
+  return file;
+}
+
+/**
+ * Host text for a fix or detail line: one line, quoted, with backticks and
+ * quotes escaped — nothing a command-span or line parser can pick up. Shared
+ * by doctor's rows and the no-record door (PR A r3, Sol S2).
+ */
+export function quotedHostText(text: string): string {
+  return `"${safeForReason(text).replace(/[`"]/g, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`)}"`;
 }
 
 /**

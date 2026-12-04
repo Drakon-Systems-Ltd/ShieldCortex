@@ -254,17 +254,6 @@ export function resolveRealtimeProjectDir(home: string): string | null {
   return null;
 }
 
-/** Read+parse the realtime managed-project manifest, or null. */
-export function readRealtimeProjectManifest(home: string): Record<string, unknown> | null {
-  const dir = resolveRealtimeProjectDir(home);
-  if (!dir) return null;
-  try {
-    return JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf-8')) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
-}
-
 /** A package pinned in BOTH `dependencies` and `overrides` at DIFFERENT
  * versions — the exact shape that makes npm's `assertRootOverrides` throw
  * `EOVERRIDE` on the next `openclaw plugins install` / `openclaw update`. */
@@ -361,44 +350,136 @@ export function stripManagedPinsFromManifest(
   return manifest;
 }
 
-/**
- * Whether openclaw.json disables the realtime plugin, as one of three answers:
- * `disabled` (`plugins.entries.shieldcortex-realtime.enabled === false`, the
- * state OpenClaw leaves it in after an install failure auto-disables it),
- * `not-disabled` (the file says otherwise, or there is no file), or `unknown`
- * (the file is there but cannot be read, is not strict JSON — OpenClaw also
- * accepts JSON5, which this reader does not — or is not a JSON object). A
- * file that cannot be read is never evidence that the plugin is enabled.
- */
-export type RealtimePluginEnabledState =
-  | { state: 'disabled' }
-  | { state: 'not-disabled' }
+// ── openclaw.json: is the realtime plugin disabled / enabled? (PR A) ───────
+
+/** Fixed text for an openclaw.json this reader cannot parse, with how to clear it. */
+export const OPENCLAW_CONFIG_NOT_STRICT_JSON =
+  'is not strict JSON (JSON5 is not read here; rewriting it as strict JSON clears this)';
+
+type PluginPolicy =
+  | {
+    state: 'ok';
+    /** `plugins.enabled === false`: OpenClaw loads no plugin at all. */
+    allPluginsDisabled: boolean;
+    /** `plugins.deny` names the realtime plugin. */
+    denied: boolean;
+    /** `plugins.allow` when it is a list, else null. */
+    allow: string[] | null;
+    /** `plugins.entries[id]`, when present. */
+    entry: Record<string, unknown> | null;
+    /** `plugins.entries[id].enabled`, when it is set. */
+    entryEnabled: boolean | undefined;
+  }
+  | { state: 'missing' }
   | { state: 'unknown'; reason: string };
 
-export function readRealtimePluginEnabledState(home: string): RealtimePluginEnabledState {
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === 'object' && !Array.isArray(v);
+/** The same id match `readConfigEnable` uses for `plugins.allow`. */
+const namesPlugin = (e: unknown): boolean =>
+  typeof e === 'string' && (e === PLUGIN_ID || e.endsWith(`/${PLUGIN_ID}`) || e.includes(`/${PLUGIN_ID}/`));
+
+/**
+ * Read the parts of openclaw.json that decide whether the realtime plugin may
+ * load, keeping "no file" (`missing`) apart from "could not tell"
+ * (`unknown`): unreadable, not strict JSON, not an object, a field of the
+ * wrong type, or `$include` indirection this reader does not resolve.
+ */
+function readPluginPolicy(home: string): PluginPolicy {
   let raw: string;
   try {
     raw = fs.readFileSync(path.join(home, '.openclaw', 'openclaw.json'), 'utf-8');
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'not-disabled' };
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'missing' };
     return { state: 'unknown', reason: 'cannot be read' };
   }
   let cfg: unknown;
   try {
     cfg = JSON.parse(raw);
   } catch {
-    return { state: 'unknown', reason: 'is not strict JSON (JSON5 configs are not read here)' };
+    return { state: 'unknown', reason: OPENCLAW_CONFIG_NOT_STRICT_JSON };
   }
-  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return { state: 'unknown', reason: 'is not a JSON object' };
-  const entries = (cfg as { plugins?: { entries?: Record<string, { enabled?: unknown } | undefined> } }).plugins?.entries;
-  return entries?.[PLUGIN_ID]?.enabled === false ? { state: 'disabled' } : { state: 'not-disabled' };
+  if (!isPlainObject(cfg)) return { state: 'unknown', reason: 'is not a JSON object' };
+  const included = (o: Record<string, unknown>): boolean => Object.prototype.hasOwnProperty.call(o, '$include');
+  const shape = (what: string): PluginPolicy => ({ state: 'unknown', reason: `has a ${what} this reader cannot interpret` });
+  if (included(cfg)) return { state: 'unknown', reason: 'uses $include, which is not resolved here' };
+  const plugins = cfg.plugins;
+  if (plugins === undefined) return { state: 'ok', allPluginsDisabled: false, denied: false, allow: null, entry: null, entryEnabled: undefined };
+  if (!isPlainObject(plugins)) return shape('`plugins` field');
+  if (included(plugins)) return { state: 'unknown', reason: 'uses $include, which is not resolved here' };
+  if (plugins.enabled !== undefined && typeof plugins.enabled !== 'boolean') return shape('`plugins.enabled` value');
+  if (plugins.deny !== undefined && !Array.isArray(plugins.deny)) return shape('`plugins.deny` value');
+  if (plugins.allow !== undefined && !Array.isArray(plugins.allow)) return shape('`plugins.allow` value');
+  const entries = plugins.entries;
+  if (entries !== undefined && !isPlainObject(entries)) return shape('`plugins.entries` value');
+  if (entries && included(entries)) return { state: 'unknown', reason: 'uses $include, which is not resolved here' };
+  const entry = entries?.[PLUGIN_ID];
+  if (entry !== undefined && !isPlainObject(entry)) return shape(`\`plugins.entries.${PLUGIN_ID}\` value`);
+  if (entry && included(entry)) return { state: 'unknown', reason: 'uses $include, which is not resolved here' };
+  const entryEnabled = entry?.enabled;
+  if (entryEnabled !== undefined && typeof entryEnabled !== 'boolean') return shape(`\`plugins.entries.${PLUGIN_ID}.enabled\` value`);
+  return {
+    state: 'ok',
+    allPluginsDisabled: plugins.enabled === false,
+    denied: Array.isArray(plugins.deny) && plugins.deny.some(namesPlugin),
+    allow: Array.isArray(plugins.allow) ? (plugins.allow as unknown[]).filter((e): e is string => typeof e === 'string') : null,
+    entry: entry ?? null,
+    entryEnabled: entryEnabled as boolean | undefined,
+  };
 }
 
-/** True when openclaw.json explicitly disables the realtime plugin
- * (`plugins.entries.shieldcortex-realtime.enabled === false`). An unreadable
- * config is `false` here; callers that must not treat that as "enabled" use
- * {@link readRealtimePluginEnabledState}. */
-export function isRealtimePluginDisabledInConfig(home: string): boolean {
-  return readRealtimePluginEnabledState(home).state === 'disabled';
+/**
+ * BEFORE a repair: is the realtime plugin disabled in openclaw.json?
+ *  - `disabled` — `scope: 'entry'` for `plugins.entries.<id>.enabled === false`
+ *    (what OpenClaw leaves after an install failure auto-disables it; the
+ *    repair re-enables it), `'all-plugins'` for `plugins.enabled === false`,
+ *    `'denied'` for `plugins.deny` naming it. The last two are the operator's
+ *    policy: the repair never overrides them.
+ *  - `not-disabled` — the file does not disable it, or there is no file. This
+ *    is NOT evidence that it is enabled; see {@link readRealtimePluginEnabledEvidence}.
+ *  - `unknown` — see the reader above. Never treated as either answer.
+ */
+export type RealtimePluginDisabledState =
+  | { state: 'disabled'; scope: 'entry' | 'all-plugins' | 'denied' }
+  | { state: 'not-disabled' }
+  | { state: 'unknown'; reason: string };
+
+export function readRealtimePluginDisabledState(home: string): RealtimePluginDisabledState {
+  const p = readPluginPolicy(home);
+  if (p.state === 'missing') return { state: 'not-disabled' };
+  if (p.state === 'unknown') return p;
+  if (p.allPluginsDisabled) return { state: 'disabled', scope: 'all-plugins' };
+  if (p.denied) return { state: 'disabled', scope: 'denied' };
+  if (p.entryEnabled === false) return { state: 'disabled', scope: 'entry' };
+  return { state: 'not-disabled' };
+}
+
+/**
+ * AFTER a repair: is there POSITIVE evidence that openclaw.json enables the
+ * realtime plugin? Only `enabled` may back a "re-enabled" / healed verdict:
+ * the file is there and readable, plugins are not globally disabled, the
+ * plugin is not denied, any non-empty `plugins.allow` list names it, and its
+ * entry is present and either `enabled: true` or — with no flag — allow-listed
+ * (the registration rule `readConfigEnable` / the reconciler use). A missing
+ * file, a missing entry, or any of the policy blocks is `not-enabled`; what
+ * cannot be read is `unknown`.
+ */
+export type RealtimePluginEnabledEvidence =
+  | { state: 'enabled' }
+  | { state: 'not-enabled'; why: 'no-config' | 'no-entry' | 'not-registered' | 'entry-disabled' | 'all-plugins-disabled' | 'denied' | 'not-allowed' }
+  | { state: 'unknown'; reason: string };
+
+export function readRealtimePluginEnabledEvidence(home: string): RealtimePluginEnabledEvidence {
+  const p = readPluginPolicy(home);
+  if (p.state === 'missing') return { state: 'not-enabled', why: 'no-config' };
+  if (p.state === 'unknown') return p;
+  if (p.allPluginsDisabled) return { state: 'not-enabled', why: 'all-plugins-disabled' };
+  if (p.denied) return { state: 'not-enabled', why: 'denied' };
+  if (p.entryEnabled === false) return { state: 'not-enabled', why: 'entry-disabled' };
+  const allowed = p.allow !== null && p.allow.some(namesPlugin);
+  if (p.allow !== null && p.allow.length > 0 && !allowed) return { state: 'not-enabled', why: 'not-allowed' };
+  if (!p.entry) return { state: 'not-enabled', why: 'no-entry' };
+  if (p.entryEnabled === true || allowed) return { state: 'enabled' };
+  return { state: 'not-enabled', why: 'not-registered' };
 }
