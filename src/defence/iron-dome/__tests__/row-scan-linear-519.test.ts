@@ -204,7 +204,8 @@ describe('#519 row scan: work grows linearly (no clock)', () => {
 
   const steps = (cmd: string): number => {
     __rowScanForTest.reset();
-    evaluateToolCall('Bash', { command: cmd }, { enabled: true, enforce: true });
+    // Default config, as the frozen corpus runs it.
+    evaluateToolCall('Bash', { command: cmd });
     const c = __rowScanForTest.counters();
     expect(c.fallbacks).toBe(0);
     return c.steps;
