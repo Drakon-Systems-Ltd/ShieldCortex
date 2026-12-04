@@ -20,35 +20,40 @@
  *      sandbox names some unrelated process out here. Off Linux there is no
  *      lossless argv to read (`ps args` joins argv with spaces), so the
  *      proof is `unproven` and the old refusal stands.
- *   1. The holder pid is a CLI child this gateway launched AS ONE SESSION —
- *      the launch-chain rule. Walking parent links from the holder up to the
- *      gateway, the path (holder included, gateway excluded) is at most
- *      MAX_LAUNCH_CHAIN processes long: the claude child, or one launcher
- *      (a shim) in front of it. EVERY process on that path runs as this
- *      gateway's user, has a recognised Claude CLI launch shape (claudeArgs:
- *      the native `claude`, or `node <claude script>`; a shell, another
- *      interpreter or any other program is `other`), and carries, as an
- *      OPTION of that CLI's own grammar (argv read NUL-split from /proc,
- *      empty positions kept; never inside another option's value, never
- *      after an option the parser does not know, nothing after `--`), a
- *      Claude session flag (`--session-id X` / `--resume X` / `-r X`) naming
- *      exactly one id, the SAME id X on every hop; none carries
+ *   1. The holder pid CURRENTLY looks like a CLI child this gateway runs AS
+ *      ONE SESSION — the launch-chain rule. Walking parent links from the
+ *      holder up to the gateway, the path (holder included, gateway
+ *      excluded) is at most MAX_LAUNCH_CHAIN processes long: the claude
+ *      child, or one launcher (a shim) in front of it. EVERY process on that
+ *      path runs as this gateway's user, has a recognised Claude CLI launch
+ *      shape (claudeArgs: the native `claude`, or `node <claude script>`; a
+ *      shell, another interpreter or any other program is `other`), and its
+ *      whole argv (read NUL-split from /proc, empty positions kept) is the
+ *      Claude CLI argv the `claude-cli` backend generates
+ *      (CLAUDE_GENERATED_OPTIONS: every token consumed by a known option of
+ *      its exact arity; any unknown option or stray token anywhere is
+ *      `other`), with exactly ONE session option (`--session-id X` /
+ *      `--resume X` / `-r X`), the SAME id X on every hop; none carries
  *      `--fork-session`; and sc-HMAC(X) is exactly the lease holder. These
- *      are CURRENT process observations, not launch provenance; they are
- *      re-read after the store reads and must not have changed. Lineage
- *      alone proves nothing —
- *      everything an agent runs (a tool's shell, a process a claude child
- *      spawns) also descends from the gateway; what it cannot have is a
- *      launch path on which every hop was started as that one session.
+ *      are CURRENTLY SAMPLED process observations, not launch provenance:
+ *      nothing here proves who started a process or with what argv, only
+ *      what /proc shows now. They are re-read after the store reads and must
+ *      not have changed. Lineage alone proves nothing — everything an agent
+ *      runs (a tool's shell, a process a claude child spawns) also descends
+ *      from the gateway; what it cannot have, short of the known limit
+ *      below, is a launch path on which every hop shows that one session.
  *   2. The gateway's own session store (api.runtime.agent.session) binds THIS
  *      OpenClaw session — its live incarnation (`entry.sessionId` equals the
  *      calling session), in its CURRENT `cliSessionBindings` binding, not
- *      mid-fork — to X, and no other session in the agent's store names X (a
- *      fork copies its parent's id until its own run settles). The store is
- *      listed only when the caller's own entry already binds X, the only path
- *      that can end in `same`, and the listing must be a complete, validated
- *      snapshot in which the caller's own row passes the same checks again;
- *      a malformed row anywhere makes the uniqueness read inconclusive.
+ *      mid-fork — to X, and no other row the caller's AGENT store returns
+ *      names X: per-agent uniqueness over the returned, validated rows. It
+ *      is not global: another agent's store is not listed. And it is not
+ *      proven complete: OpenClaw 2026.12.2's listing silently omits rows it
+ *      cannot decode (pinned by the known-limit test). The store is listed
+ *      only when the caller's own entry already binds X, the only path that
+ *      can end in `same`; the caller's own row must appear exactly once and
+ *      pass the same checks again, and a malformed returned row makes the
+ *      uniqueness read inconclusive.
  *
  * A `same` proof describes ONE generation of the hold (holder, pid instance,
  * namespaces, write token). The caller re-enters only through
@@ -57,31 +62,41 @@
  *
  * Nothing a tool call supplies (arguments, model output) is read.
  *
- * Known limit (same-user forgery, not fixed here): argv is self-reported. A
- * process the gateway itself launched that controls its own argv and runs a
- * program named `claude` (or a script so named) — e.g. the gateway's exec
- * tool running `sh -c 'exec node ./claude --session-id A'` — has a one-hop
- * launch path of a recognised shape naming A and passes rule 1. Such a
- * process runs as the same user and can rewrite the lease file (and so the
- * holder and pid) directly anyway; rule 2 still requires the caller's own
- * store entry to bind A.
+ * Known limits (not fixed here):
+ *   - argv is self-reported. A process the gateway itself launched that
+ *     controls its own argv and runs a program named `claude` (or a script
+ *     so named) with the backend's argv — e.g. the gateway's exec tool
+ *     running `sh -c 'exec node ./claude -p --session-id A'` — has a one-hop
+ *     launch path of a recognised shape naming A and passes rule 1. Such a
+ *     process runs as the same user and can rewrite the lease file (and so
+ *     the holder and pid) directly anyway; rule 2 still requires the
+ *     caller's own store entry to bind A.
+ *   - a CLI session id may legitimately appear in more than one session: a
+ *     host fork copies the parent's binding into the child (pending,
+ *     `forkNextResume`) — including, through the gateway's ordinary
+ *     create-session path, into a session of ANOTHER agent, whose store this
+ *     check does not list. A caller that is itself the pending fork still
+ *     refuses (rule 2: a pending fork is stale); a parent whose fork sits in
+ *     another agent's store is not seen.
  *
  * Outcomes:
  *   - `same`: proven — the caller may re-enter (never take over) the hold;
- *   - `other`: the evidence says the holder is NOT this session (another
- *     session's CLI child, or not a CLI child this gateway launched as the
- *     holder's session) — the ordinary "held by another session" refusal is
- *     the truth;
- *   - `unproven`: the evidence cannot be read or does not settle it (the
- *     commonest case: the FIRST run of a new CLI session, whose binding the
- *     host records only when the run finishes). The caller must still
- *     refuse, but must not blame "another session".
+ *   - `other`: the evidence as read says the holder is NOT this session:
+ *     another session's CLI child, or a launch path that is not the
+ *     backend's (a hop of another program shape, an argv outside the
+ *     generated grammar, no or several session options, another id) — the
+ *     ordinary "held by another session" refusal stands, unchanged;
+ *   - `unproven`: the evidence cannot be read, changed while it was being
+ *     read, or does not settle it (the commonest case: the FIRST run of a
+ *     new CLI session, whose binding the host records only when the run
+ *     finishes). The caller must still refuse, but must not blame "another
+ *     session". Only this outcome gets the "cannot prove" wording.
  */
 import fs from 'fs';
 import path from 'path';
 
 import { SESSION_KEY_RE } from './session-lease.js';
-import { NS_UNKNOWN, readProcView, type ProcView } from './session-lease-store.js';
+import { NS_UNKNOWN, PID_UNVERIFIED, readProcView, type ProcView } from './session-lease-store.js';
 
 export interface ProcessInfo {
   ppid: number;
@@ -143,11 +158,14 @@ const SESSION_FLAGS = ['--session-id', '--resume', '-r'];
  * The longest launch path, in processes, from the lease holder up to (not
  * including) the gateway: the claude child itself (gateway -> claude), or ONE
  * launcher in front of it (gateway -> shim -> claude, e.g. a node wrapper
- * that re-spawns the CLI with the same argv). The gateway's claude-cli
- * backend builds nothing deeper. Every process on the path must itself carry
- * the session flag (launchChain); keeping the path this short means a
- * process an agent runs — a tool's shell, anything a claude child spawns —
- * cannot borrow a CLI child's place in the tree by sitting below it.
+ * that re-spawns the CLI with the same argv). This is the owner-ruled rule,
+ * not a description of every path OpenClaw uses: 2026.12.2 starts an agent
+ * turn's CLI through its own process relay (and on many hosts a spawn
+ * broker), whose hops name no session — that path is refused. Every process
+ * on the path must itself carry the session flag (launchChain); keeping the
+ * path this short means a process an agent runs — a tool's shell, anything a
+ * claude child spawns — cannot borrow a CLI child's place in the tree by
+ * sitting below it.
  */
 const MAX_LAUNCH_CHAIN = 2;
 
@@ -239,70 +257,91 @@ function claudeArgs(argv: string[]): string[] | null {
 }
 
 /**
- * Claude CLI options that take a value (commander: a required option-argument
- * consumes the NEXT token whatever it looks like; the variadic ones then keep
- * consuming until the next option-like token). A session flag inside such a
- * value is data, not an option.
+ * The COMPLETE grammar of the Claude CLI argv OpenClaw 2026.12.2's
+ * `claude-cli` backend generates — every option, with its arity, that can
+ * appear on a CLI child it starts, on either launch path:
+ *   - the supervisor path: `buildCliArgs` (helpers-*.mjs) over the backend's
+ *     `args`/`resumeArgs` (CLAUDE_CLI_DEFAULT_ARGS, cli-backend-*.mjs) after
+ *     the bundle-MCP injection (`--strict-mcp-config --mcp-config <file>`,
+ *     merged `--disallowedTools`; prompt-context-*.mjs), the skills plugin
+ *     (`--plugin-dir <dir>`; prepare.runtime-*.mjs) and
+ *     `resolveClaudeCliExecutionArgs` (cli-shared-*.mjs: `--setting-sources`,
+ *     `--permission-mode`, `--effort`, `--fast-mode`, the restricted
+ *     `--settings`/`--disable-slash-commands`/`--no-chrome`/`--tools`,
+ *     `--exclude-dynamic-system-prompt-sections`), then `--model`,
+ *     `--append-system-prompt-file` (`--system-prompt-file` for a compaction),
+ *     `--session-id`, `--fork-session`, `--resume-session-at`;
+ *   - the plugin (agent-turn) path: the same, rewritten by
+ *     `prepareClaudeCliTransportArgs` (cli-runtime-args-*.mjs), which adds
+ *     `--print --input-format --output-format --verbose
+ *     --include-partial-messages --replay-user-messages
+ *     --permission-prompt-tool --permission-mode --setting-sources --model`,
+ *     `--tools`, `--allowedTools` and the session flag (`--session-id` or
+ *     `--resume`).
+ * Arity is the CLI's (commander): 0 takes no value; 1 takes the NEXT token
+ * whatever it looks like; 'n' (variadic: `--mcp-config` and the tool lists,
+ * as OpenClaw itself treats them — NODE_CLI_OMIT_VARIADIC_ARGS,
+ * execute.runtime-*.mjs) takes the next token and then every following token
+ * that is not option-like. The backend generates no positional (the prompt
+ * goes over stdin; `@` images are not argv).
  */
-const CLAUDE_VALUE_OPTIONS = new Set([
-  '--output-format', '--input-format', '--setting-sources', '--model', '--fallback-model',
-  '--append-system-prompt', '--append-system-prompt-file', '--system-prompt', '--system-prompt-file',
-  '--permission-mode', '--permission-prompt-tool', '--mcp-config', '--settings', '--max-turns',
-  '--resume-session-at', '--agents', '--agent', '--debug-file',
+type Arity = 0 | 1 | 'n';
+const CLAUDE_GENERATED_OPTIONS: ReadonlyMap<string, Arity> = new Map<string, Arity>([
+  ['-p', 0], ['--print', 0], ['--verbose', 0], ['--include-partial-messages', 0], ['--replay-user-messages', 0],
+  ['--strict-mcp-config', 0], ['--fork-session', 0], ['--disable-slash-commands', 0], ['--no-chrome', 0],
+  ['--exclude-dynamic-system-prompt-sections', 0],
+  ['--output-format', 1], ['--input-format', 1], ['--setting-sources', 1], ['--permission-mode', 1],
+  ['--permission-prompt-tool', 1], ['--model', 1], ['--append-system-prompt-file', 1], ['--system-prompt-file', 1],
+  ['--settings', 1], ['--effort', 1], ['--fast-mode', 1], ['--resume-session-at', 1], ['--plugin-dir', 1],
+  ['--session-id', 1], ['--resume', 1], ['-r', 1],
+  ['--allowedTools', 'n'], ['--allowed-tools', 'n'], ['--disallowedTools', 'n'], ['--tools', 'n'], ['--mcp-config', 'n'],
 ]);
-const CLAUDE_VARIADIC_OPTIONS = new Set([
-  '--allowedTools', '--allowed-tools', '--disallowedTools', '--disallowed-tools', '--add-dir', '--betas', '--plugin-dir',
-]);
-/** Claude CLI options that take no value. */
-const CLAUDE_FLAG_OPTIONS = new Set([
-  '-p', '--print', '--verbose', '--include-partial-messages', '--fork-session', '--dangerously-skip-permissions',
-  '--strict-mcp-config', '--replay-user-messages', '-c', '--continue', '-d', '--debug', '--ide',
-]);
+
+/** commander's "looks like an option" (ends a variadic value list). */
+const optionLike = (t: string) => t.length > 1 && t.startsWith('-');
 
 /** An id as an option value: a non-empty token, not itself an option, no padding. */
 const validIdToken = (v: string | undefined): v is string =>
   typeof v === 'string' && v !== '' && !v.startsWith('-') && v === v.trim();
 
 /**
- * Claude session ids a hop names, and whether it forks. Null: the hop is not
- * a recognised Claude CLI shape (claudeArgs). `bad`: the command line is
- * ambiguous or does not name a session the way the backend launches one — a
- * session flag whose value is missing, empty, padded or an option, or one
- * that follows an option this parser does not know (which might consume it
- * as its value). `--` ends the options.
+ * Claude session ids a hop names (one entry per session OPTION, so a repeated
+ * option counts twice), and whether it forks. Null: the hop is not a
+ * recognised Claude CLI shape (claudeArgs). `bad`: the argv is not entirely
+ * the backend's grammar — every token must be consumed by an option of
+ * CLAUDE_GENERATED_OPTIONS with its exact arity (`--opt=value` only for a
+ * long option that takes a value), and anything else ANYWHERE (an unknown
+ * option, `--`, a flag given a value, a missing value, a token no option
+ * consumes) makes the whole hop bad, before or after the session flag. A
+ * session flag whose value is empty, padded or option-like is bad too.
  */
 function claudeSessionArgs(argv: string[]): { ids: string[]; fork: boolean; bad: boolean } | null {
   const tokens = claudeArgs(argv);
   if (!tokens) return null;
   const ids: string[] = [];
   let fork = false;
-  let bad = false;
-  let afterUnknownOption = false;
+  const bad = () => ({ ids, fork, bad: true });
   for (let i = 0; i < tokens.length; i++) {
     const arg = tokens[i];
-    if (arg === '--') break;
-    const flag = SESSION_FLAGS.find((f) => arg === f || arg.startsWith(`${f}=`));
-    if (flag) {
-      if (afterUnknownOption) bad = true;
-      let value: string | undefined;
-      if (arg === flag) { value = tokens[i + 1]; i++; } else value = arg.slice(flag.length + 1);
-      if (validIdToken(value)) ids.push(value);
-      else bad = true;
-      afterUnknownOption = false;
-      continue;
+    const eq = arg.startsWith('--') ? arg.indexOf('=') : -1;
+    const inline = eq > 2;
+    const name = inline ? arg.slice(0, eq) : arg;
+    const arity = CLAUDE_GENERATED_OPTIONS.get(name);
+    if (arity === undefined || (inline && arity === 0)) return bad();
+    let value: string | undefined;
+    if (inline) value = arg.slice(eq + 1);
+    else if (arity !== 0) {
+      if (i + 1 >= tokens.length) return bad();
+      value = tokens[++i];
+      if (arity === 'n') while (i + 1 < tokens.length && !optionLike(tokens[i + 1])) i++;
     }
-    afterUnknownOption = false;
-    if (arg === '--fork-session') { fork = true; continue; }
-    if (CLAUDE_FLAG_OPTIONS.has(arg) || arg.includes('=')) continue;
-    if (CLAUDE_VALUE_OPTIONS.has(arg)) { i++; continue; }
-    if (CLAUDE_VARIADIC_OPTIONS.has(arg)) {
-      i++;
-      while (i + 1 < tokens.length && !tokens[i + 1].startsWith('-')) i++;
-      continue;
+    if (SESSION_FLAGS.includes(name)) {
+      if (!validIdToken(value)) return bad();
+      ids.push(value);
     }
-    if (arg.startsWith('-')) afterUnknownOption = true;
+    if (name === '--fork-session') fork = true;
   }
-  return { ids, fork, bad };
+  return { ids, fork, bad: false };
 }
 
 type Hop = { pid: number; info: ProcessInfo };
@@ -320,8 +359,9 @@ type LaunchChain =
  *
  *   - the path does not reach the gateway within MAX_LAUNCH_CHAIN processes
  *     (or reaches pid 1 first): not-launched — not this gateway's CLI child;
- *   - a hop on the path names no session (as its own argv tokens), names two,
- *     or names a different one than another hop: not-launched. This is
+ *   - a hop on the path names no session (as its own argv tokens), has two
+ *     session options, or names a different one than another hop:
+ *     not-launched. This is
  *     `other`, not `unproven`, on purpose: the claude-cli backend puts the
  *     flag on every CLI child it starts, so such a hop is something the
  *     gateway did NOT start as that session — an agent's shell, another
@@ -338,7 +378,10 @@ type LaunchChain =
  *
  * Only recognised Claude CLI shapes count (claudeArgs); a hop of any other
  * shape is not-launched. A `node -r preload cli.js …` launcher is not one
- * (interpreter options before the script) and is refused.
+ * (interpreter options before the script) and is refused. So is a hop whose
+ * argv is not entirely the backend's grammar (claudeSessionArgs `bad`): with
+ * an option the grammar does not know, the parse cannot say which tokens are
+ * options, so it is not the argv the backend generates.
  */
 function launchChain(pid: number, gatewayPid: number, read: ReadProcess, holderStart: number, uid: number): LaunchChain {
   if (!validPid(gatewayPid) || pid === gatewayPid) return { kind: 'not-launched' };
@@ -360,9 +403,10 @@ function launchChain(pid: number, gatewayPid: number, read: ReadProcess, holderS
   for (const hop of chain) {
     const parsed = claudeSessionArgs(hop.info.argv);
     if (!parsed) return { kind: 'not-launched' };
-    const own = new Set(parsed.ids);
-    if (parsed.bad || own.size !== 1) return { kind: 'not-launched' };
-    for (const id of own) named.add(id);
+    // Exactly ONE session option per hop (a repeated option, even naming the
+    // same id, is not what the backend generates).
+    if (parsed.bad || parsed.ids.length !== 1) return { kind: 'not-launched' };
+    named.add(parsed.ids[0]);
     if (parsed.fork) fork = true;
   }
   if (named.size !== 1) return { kind: 'not-launched' };
@@ -502,6 +546,7 @@ const INCONCLUSIVE = 'the host session store listing was incomplete or malformed
 
 const STALE = "this session's record of that CLI session is stale or pending (a reset or fork since it was written)";
 const LEGACY = "this session's CLI session was recorded by an older OpenClaw in a field this check does not trust";
+const PATH_CHANGED = "the holder's launch path changed while it was being checked";
 
 export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promise<CrossPlaneProof> {
   try {
@@ -524,6 +569,7 @@ export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promis
     const recorded = nonBlank(held.pidNs);
     if (!recorded) return unproven('the hold does not record which pid namespace its pid belongs to');
     if (recorded === NS_UNKNOWN) return unproven("the hold's writer could not read its pid namespace");
+    if (recorded === PID_UNVERIFIED) return unproven("the hold's writer could not identify its long-lived holder process");
     const view = (input.procView ?? readProcView)();
     if (!view.pidNs) return unproven("this gateway's pid namespace could not be read");
     if (view.pidNs !== recorded) return unproven('the holder runs in a different pid namespace');
@@ -581,23 +627,25 @@ export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promis
     // launched as one this session is not.
     if (live.id !== launchedAs) return OTHER;
 
-    // 2b. A complete, validated snapshot of the agent's rows: the caller's own
-    //     row must appear exactly once and pass the SAME checks as 2a (the
-    //     store may have changed between the reads: a reset, a pending fork,
-    //     an id kept only in a historical field), and no OTHER session may
+    // 2b. The agent's rows AS RETURNED, each validated: the caller's own row
+    //     must appear exactly once and pass the SAME checks as 2a (the store
+    //     may have changed between the reads: a reset, a pending fork, an id
+    //     kept only in a historical field), and no OTHER returned row may
     //     name the same CLI session (a fork copies its parent's id until its
-    //     own first run settles). A row that is malformed or missing fields
-    //     makes uniqueness unknowable: inconclusive, never "names nothing".
+    //     own first run settles). A returned row that is malformed or missing
+    //     fields makes uniqueness unknowable: inconclusive, never "names
+    //     nothing". This is per-agent uniqueness over returned rows, not a
+    //     complete snapshot: OpenClaw 2026.12.2's listing drops rows it
+    //     cannot decode without saying so, and no plugin API reports that
+    //     (known-limit test).
     //
     //     This lists the CALLER's agent store only (agentId). A duplicate
-    //     binding in another agent's store is not seen. Acceptable: OpenClaw
-    //     keeps one session store per agent and forks a session within its
-    //     own agent, so the duplicate this check exists for (a fork in
-    //     progress) is always in the same store; a CLI session id named in
-    //     another agent's store is not produced by the host, only by a
-    //     same-user write to the store files — the forgery class this module
-    //     does not claim to stop (header, known limit). Listing every agent's
-    //     store would multiply the cost bounded above.
+    //     binding in another agent's store is not seen by this check, and the
+    //     host can legitimately produce one: its ordinary create-session path
+    //     resolves the parent and the destination agent separately and can
+    //     copy the parent's binding into a pending fork elsewhere. A caller
+    //     that is itself the pending fork still refuses (2a, stale). Listing
+    //     every agent's store would multiply the cost bounded above.
     const rows = await readRows(store, agentId, budget);
     if (rows === TIMED_OUT) return unproven(STORE_SLOW);
     if (rows === UNREADABLE || !Array.isArray(rows)) return unproven(STORE_UNREADABLE);
@@ -618,9 +666,11 @@ export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promis
     if (own !== 1) return own === 0 ? unproven(STALE) : unproven(INCONCLUSIVE);
     if (others > 0) return unproven('more than one session names that CLI session (a fork in progress)');
     // 3. The launch path is re-read after the (asynchronous) store reads: a
-    //    hop whose parent, argv, uids or start time changed meanwhile is not
-    //    the process that was checked — the original refusal stands.
-    if (!unchangedHops(chain.hops, read)) return OTHER;
+    //    hop whose parent, argv, uids or start time changed meanwhile (or
+    //    that is gone) is not the process that was checked. The evidence
+    //    changed under the proof, so it settles nothing either way: unproven
+    //    (a refusal that does not blame another session).
+    if (!unchangedHops(chain.hops, read)) return unproven(PATH_CHANGED);
     return { verdict: 'same', holder: held.holder };
   } catch {
     return unproven('the host evidence could not be evaluated');

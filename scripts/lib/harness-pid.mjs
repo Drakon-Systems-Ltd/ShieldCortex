@@ -48,3 +48,61 @@ export function resolveHarnessPid(parentPid = process.ppid, read = readAncestor,
   }
   return pid;
 }
+
+/**
+ * #854 (SF-1): is this process's /proc the one that indexes its OWN pid
+ * namespace? The store's rule (session-lease-store procfsIndexesOwnPidNs):
+ * the `NSpid:` line of /proc/self/status lists the pid at every level from
+ * the procfs mount's namespace down to ours, so exactly ONE entry, equal to
+ * process.pid, is our own view. Anything else (an ancestor namespace's
+ * procfs, no NSpid line, an unreadable file) is not.
+ */
+export function procfsViewIsOwn(readStatus = () => readFileSync('/proc/self/status', 'utf8'), pid = process.pid) {
+  try {
+    const line = /^NSpid:[ \t]*(.*)$/m.exec(String(readStatus()));
+    if (!line) return false;
+    const ids = line[1].trim().split(/\s+/);
+    return ids.length === 1 && /^\d+$/.test(ids[0]) && Number(ids[0]) === pid;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * #854 (SF-1): the harness pid the hook records as its lease holder, and
+ * whether it is EVIDENCE. `pid` is exactly resolveHarnessPid's answer (the
+ * hook's identity fallback keeps using it). `verified` is true only when
+ * that answer can be trusted to name the long-lived harness:
+ *   - off Linux: today's #553 walk (no namespaces; the store keeps legacy
+ *     liveness) — true;
+ *   - on Linux, only when this process's procfs is its own pid namespace's
+ *     (procfsViewIsOwn) AND the walk stopped at a readable, persistent
+ *     (non-transient) ancestor. A view of another namespace's numbering, an
+ *     ancestor that cannot be read, a transient one with no valid parent, or
+ *     a walk that ran out of hops: the harness cannot be identified — false,
+ *     and the caller must not record the pid as reapable evidence.
+ */
+export function resolveHarnessHolder({
+  parentPid = process.ppid,
+  read = readAncestor,
+  maxHops = 8,
+  platform = process.platform,
+  viewIsOwn = procfsViewIsOwn,
+} = {}) {
+  const linux = platform === 'linux';
+  // The view is authenticated BEFORE any ancestor is read through it.
+  const own = !linux || viewIsOwn();
+  // One walk, the same steps as resolveHarnessPid; only a stop at a readable,
+  // persistent ancestor through our own view is evidence on Linux.
+  const unidentified = (pid) => ({ pid, verified: !linux });
+  if (!validPid(parentPid)) return unidentified(process.pid);
+  let pid = parentPid;
+  for (let hop = 0; hop < maxHops; hop++) {
+    const ancestor = read(pid);
+    if (!ancestor) return unidentified(pid);
+    if (!isTransientAncestor(ancestor.argv)) return { pid, verified: own };
+    if (!validPid(ancestor.ppid)) return unidentified(pid);
+    pid = ancestor.ppid;
+  }
+  return unidentified(pid);
+}

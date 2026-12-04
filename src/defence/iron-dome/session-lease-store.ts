@@ -202,6 +202,16 @@ export function isHolderPidAlive(
  * field, which only a writer from before #854 (or off Linux) produces.
  */
 export const NS_UNKNOWN = 'unknown';
+/**
+ * #854 (SF-1): the namespace marker a writer stamps when it could NOT
+ * identify its long-lived holder process through an authenticated procfs
+ * (the installed hook: its /proc view is not its own pid namespace's, or the
+ * ancestor walk did not reach a persistent harness). The recorded pid is
+ * then not evidence of anything: no start time is recorded, every reader
+ * binds the hold until its TTL (holderLiveness), and the cross-plane proof is
+ * unproven. Never a guessed pid presented as the holder.
+ */
+export const PID_UNVERIFIED = 'unverified';
 
 /**
  * #854: what a Linux writer records in `timeNs` when its kernel has no time
@@ -308,8 +318,10 @@ export function pidStartTime(pid: number, readProcStat: ProcStatRead = defaultPr
 export interface HolderLiveness {
   /** As isHolderPidAlive: false = confirmed dead; true / undefined = binds. */
   alive: boolean | undefined;
-  /** The record's pid belongs to a pid namespace this process cannot see into. */
+  /** The record's pid cannot be judged from this pid namespace (binds until TTL). */
   foreignNs?: true;
+  /** Why: a confirmed different pid namespace, or one side's namespace unknown. */
+  nsWhy?: 'different' | 'writer-unknown' | 'reader-unknown' | 'pid-unverified';
 }
 
 /**
@@ -345,9 +357,10 @@ export function holderLiveness(
   // pre-#854 answer, exactly.
   if (!(typeof rec.pidNs === 'string' && rec.pidNs)) return { alive: isHolderPidAlive(rec.pid, readProcStat) };
   const seen = view();
-  if (rec.pidNs === NS_UNKNOWN || seen.pidNs === null || seen.pidNs !== rec.pidNs) {
-    return { alive: undefined, foreignNs: true };
-  }
+  if (rec.pidNs === NS_UNKNOWN) return { alive: undefined, foreignNs: true, nsWhy: 'writer-unknown' };
+  if (rec.pidNs === PID_UNVERIFIED) return { alive: undefined, foreignNs: true, nsWhy: 'pid-unverified' };
+  if (seen.pidNs === null) return { alive: undefined, foreignNs: true, nsWhy: 'reader-unknown' };
+  if (seen.pidNs !== rec.pidNs) return { alive: undefined, foreignNs: true, nsWhy: 'different' };
   // Same pid namespace, but our /proc is not authenticated as indexing it:
   // NO pid-indexed procfs observation (no Z/X state, no start time). The
   // signal result alone — the pid is addressable here, so ESRCH is death.
@@ -381,9 +394,18 @@ function signalAlive(pid: number | null | undefined): boolean | undefined {
  * this writer's procfs indexes its own pid namespace; otherwise it would
  * describe some other task. Off Linux there are no namespaces and nothing is
  * recorded (legacy #438 behaviour).
+ *
+ * `unverified`: the CALLER could not identify the holder pid soundly (it says
+ * so; see PID_UNVERIFIED). On Linux the record then carries the marker in
+ * both namespace fields and no start time: binds until TTL.
  */
-function pinHolder(pid: number, platform: NodeJS.Platform = process.platform): Pick<LeaseRecord, 'pidNs' | 'timeNs' | 'pidStart'> {
+function pinHolder(
+  pid: number,
+  unverified = false,
+  platform: NodeJS.Platform = process.platform,
+): Pick<LeaseRecord, 'pidNs' | 'timeNs' | 'pidStart'> {
   if (platform !== 'linux') return {};
+  if (unverified) return { pidNs: PID_UNVERIFIED, timeNs: PID_UNVERIFIED };
   const view = readProcView();
   const pidStart = view.procfsOwn ? pidStartTime(pid) : null;
   return {
@@ -408,6 +430,8 @@ export interface AcquireInput {
   ttlMs?: number;
   reason?: string;
   holderPid?: number;
+  /** The caller could not identify `holderPid` soundly (pinHolder). */
+  holderPidUnverified?: boolean;
 }
 
 export interface AcquireResult {
@@ -437,7 +461,7 @@ export function acquireOrRefreshLease(input: AcquireInput): AcquireResult {
     const pid = resolveHolderPid(input.holderPid);
     // #854: pin the pid to its namespaces and start time, so a reader in
     // another namespace, or after the pid is reused, does not misjudge it.
-    const pinned = pinHolder(pid);
+    const pinned = pinHolder(pid, input.holderPidUnverified === true);
     const record: StoredLease = {
       holder: input.self,
       pid,
@@ -542,6 +566,12 @@ export interface LeaseGateOptions {
   ttlMs?: number;
   holderPid?: number;
   /**
+   * #854 (SF-1): the caller could not identify `holderPid` as its long-lived
+   * holder through an authenticated procfs — record it without reapable pid
+   * evidence (PID_UNVERIFIED; binds until TTL). Ignored off Linux.
+   */
+  holderPidUnverified?: boolean;
+  /**
    * #854: the hold a caller PROVED, from host state (proveCrossPlaneHolder),
    * to be this session's own on the OTHER enforcement plane — exactly the
    * `held` an earlier call of this function returned. Re-entry is honoured
@@ -621,7 +651,9 @@ export function evaluateToolCallLease(
     const decision = checkSessionLease({ scope, ledger, held, self, nowMs, holderAlive: liveness?.alive });
 
     if (decision.verdict === 'allow') {
-      const acquired = acquireOrRefreshLease({ dir, scope, self, nowMs, ttlMs: opts.ttlMs, holderPid: opts.holderPid });
+      const acquired = acquireOrRefreshLease({
+        dir, scope, self, nowMs, ttlMs: opts.ttlMs, holderPid: opts.holderPid, holderPidUnverified: opts.holderPidUnverified,
+      });
       if (!acquired.acquired && acquired.record && acquired.record.holder !== self) {
         // Lost a race between check and acquire — re-decide with the winner.
         const winner = holderLiveness(acquired.record);
@@ -650,9 +682,14 @@ function heldOutcome(
   liveness: HolderLiveness | undefined,
 ): { decision: LeaseDecision; held?: LeaseGateResult['held'] } {
   if (decision.verdict !== 'held' || !held) return { decision };
-  const reason = liveness?.foreignNs
-    ? `${decision.reason} Its pid belongs to a different pid namespace (another container or sandbox), so ` +
-      `ShieldCortex cannot check from here whether that session is still running; the hold binds until it expires.`
+  const why = !liveness?.foreignNs ? null
+    : liveness.nsWhy === 'writer-unknown' ? 'The process that took it could not read its own pid namespace'
+    : liveness.nsWhy === 'reader-unknown' ? 'This process cannot read its own pid namespace'
+    : liveness.nsWhy === 'pid-unverified' ? 'The process that took it could not identify its long-lived holder process'
+    : 'Its pid belongs to a different pid namespace (another container or sandbox)';
+  const reason = why
+    ? `${decision.reason} ${why}, so ShieldCortex cannot check from here whether that session is still running; ` +
+      `the hold binds until it expires.`
     : decision.reason;
   return {
     decision: { ...decision, reason },
@@ -678,8 +715,8 @@ function sameGeneration(rec: StoredLease, hold: HeldLease): boolean {
   return (
     typeof hold.holder === 'string' && SESSION_KEY_RE.test(hold.holder) && rec.holder === hold.holder
     && typeof hold.pid === 'number' && Number.isInteger(hold.pid) && hold.pid > 1 && rec.pid === hold.pid
-    && typeof hold.pidNs === 'string' && hold.pidNs !== NS_UNKNOWN && rec.pidNs === hold.pidNs
-    && typeof hold.timeNs === 'string' && hold.timeNs !== NS_UNKNOWN && rec.timeNs === hold.timeNs
+    && typeof hold.pidNs === 'string' && hold.pidNs !== NS_UNKNOWN && hold.pidNs !== PID_UNVERIFIED && rec.pidNs === hold.pidNs
+    && typeof hold.timeNs === 'string' && hold.timeNs !== NS_UNKNOWN && hold.timeNs !== PID_UNVERIFIED && rec.timeNs === hold.timeNs
     && typeof hold.pidStart === 'number' && Number.isSafeInteger(hold.pidStart) && rec.pidStart === hold.pidStart
     && typeof hold.token === 'string' && hold.token !== '' && rec.token === hold.token
     && typeof hold.acquiredAtMs === 'number' && rec.acquiredAtMs === hold.acquiredAtMs

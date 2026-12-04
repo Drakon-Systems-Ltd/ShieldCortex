@@ -3044,11 +3044,17 @@ export function nativeProvenanceAdapter(defenceMod: unknown): InterceptorRuntime
  * #854 (bridged ids): a Claude Code CLI this gateway launched leases on the
  * hook plane as sc-HMAC(Claude's id), which this plane — keyed by OpenClaw's
  * id — can never equal. When a NAMED session meets a `held` verdict, the hold
- * is checked against HOST evidence (proveCrossPlaneHolder: the hold's pid is
- * in this gateway's pid namespace; the holder was launched by this gateway —
- * directly or through one shim — with every process on that launch path
- * naming the holder's Claude session and no other; AND the host's session
- * store binds this session alone to it):
+ * is checked against host state (proveCrossPlaneHolder: the hold's pid is
+ * in this gateway's pid namespace and time namespace, read through a procfs
+ * authenticated as this namespace's, and still the process instance that
+ * took the hold; the process path from the holder to this gateway — the
+ * holder directly, or through one shim — CURRENTLY shows, on every hop, a
+ * recognised Claude CLI shape whose whole argv is the backend's generated
+ * grammar with exactly one session option, the holder's Claude session (a
+ * sampled observation, not launch provenance); AND the caller's own store
+ * entry binds this session to it, with no other row the caller's AGENT
+ * store returns naming it — per-agent uniqueness over returned, validated
+ * rows, not a complete or global listing):
  *   - proven  → re-enter the hold, never take it over — and only through a
  *     second, STRICT evaluation (`crossPlaneHold`) that confirms the record
  *     on disk is still exactly the proven generation (holder, pid instance,
@@ -3056,10 +3062,12 @@ export function nativeProvenanceAdapter(defenceMod: unknown): InterceptorRuntime
  *     seen there wins; ANY other outcome of that retry (a changed or
  *     replaced hold, an unreadable lease file, null, a throw) and any
  *     failure of the proof itself returns the ORIGINAL refusal unchanged;
- *   - unproven (the evidence cannot be read or does not settle it, e.g. the
- *     first run of a new CLI session) → still refused, but as `unknown`,
- *     saying so, instead of blaming "another session";
- *   - otherwise the ordinary "held by another session" refusal stands.
+ *   - unproven (the evidence cannot be read, changed while it was read, or
+ *     does not settle it, e.g. the first run of a new CLI session) → still
+ *     refused, but as `unknown`, saying so, instead of blaming "another
+ *     session". Only this outcome gets that wording;
+ *   - `other`, or a proof whose strict retry fails → the ordinary "held by
+ *     another session" refusal stands, unchanged.
  * Only a call that is already refused is examined, so this never touches the
  * unscoped or free-scope hot path.
  */
@@ -3142,9 +3150,14 @@ export function actionLeaseAdapters(
                 // Tamper evidence (DECISIONS.md changed) seen by EITHER gate
                 // travels with whatever is returned: the first gate already
                 // recorded the new hash, so nothing later would report it.
-                const evidence = again?.ledgerChanged ?? gate.ledgerChanged;
+                // Seen by BOTH (two edits inside one proof): one span from
+                // the first gate's old hash to the retry's new one, so the
+                // first transition is not dropped from the trail.
+                const first = gate.ledgerChanged;
+                const second = again?.ledgerChanged;
+                const evidence = first && second ? { fromHash: first.fromHash, toHash: second.toHash } : second ?? first;
                 const withEvidence = (g: ActionLeaseGate): ActionLeaseGate =>
-                  (evidence && !g.ledgerChanged ? { ...g, ledgerChanged: evidence } : g);
+                  (evidence ? { ...g, ledgerChanged: evidence } : g);
                 if (again?.decision.verdict === 'frozen') return withEvidence(again);
                 if (again?.decision.verdict === 'allow' && again.crossPlaneReentered === true && again.acquired !== true) {
                   return withEvidence(again);
@@ -3155,7 +3168,7 @@ export function actionLeaseAdapters(
                 if (again?.acquired) {
                   try { release?.(toolName, args, { self }); } catch { /* best-effort; self-heals at TTL */ }
                 }
-                return gate.ledgerChanged || !again?.ledgerChanged ? gate : { ...gate, ledgerChanged: again.ledgerChanged };
+                return withEvidence(gate);
               }
               if (proof?.verdict === 'unproven') {
                 return {
