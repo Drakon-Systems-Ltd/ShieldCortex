@@ -7,16 +7,21 @@
  * fixture, and `FROZEN_CORPUS` is all of them.
  *
  * STATE AT THIS COMMIT: complete. All 27 lines (20 frozen, 7 added later) are
- * covered by 191 fixtures: 117 settled, 52 known-gap, 15 pending-decision and
+ * covered by 207 fixtures: 132 settled, 52 known-gap, 16 pending-decision and
  * 7 notes. Each status was set from the verdict `main` (6a5e8f1f) returned
- * under ADR002_CORPUS_REPORT=1, not from issue text. The coverage test is an
- * ordinary test now: a line with no fixture turns CI red.
+ * under ADR002_CORPUS_REPORT=1, not from issue text, and re-verified at the
+ * merge with main 6c3a4f5b (#1210); the #1213 review fold's new and changed
+ * rows took theirs from the same in-process run. The coverage test is an
+ * ordinary test now: a line with no fixture turns CI red, and only the lines
+ * in the suite's NOTE_ONLY_LINES (#556, #885) may be covered by notes alone.
  *
  * What is left is the build, not the corpus. The known-gap rows are the
  * acceptance targets of Phases 1 to 4: the change that makes one pass removes
- * its marker. The two cost rows (#519, #755) are measured by the opt-in report
- * and are not machine-held. The pending-decision rows are pinned to today's
- * verdict until the owner or the design settles them. See
+ * its marker and its `today` pin. The 50 verdict gaps fail their assertions
+ * and are pinned to main's exact verdict today; the two cost rows (#519, #755)
+ * are out-of-bound observations in the opt-in report and are not
+ * machine-held. The pending-decision rows are pinned to today's verdict until
+ * the owner or the design settles them. See
  * `docs/architecture/ADR-002-frozen-corpus.md`.
  *
  * Phase 2 to 4 authoring resumed on the owner's direction of 4 Dec 2026

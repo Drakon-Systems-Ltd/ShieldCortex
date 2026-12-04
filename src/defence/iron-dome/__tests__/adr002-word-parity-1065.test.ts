@@ -63,6 +63,8 @@ const NON_EXEC_FAMILIES = new Set(['read', 'write', 'delete', 'network', 'git', 
  * key as a command today, so these are measured as `misread`. Any other
  * non-exec row with a command key fails with E_MISTAGGED, so a wrongly tagged
  * fixture cannot be measured quietly: each new entry is a deliberate edit here.
+ * The list is exact: `beforeAll` fails every test, filtered runs included, when
+ * an entry is stale or unused.
  */
 const EXPECTED_MISREAD: readonly string[] = ['629/apply-patch-log-git-prose'];
 
@@ -204,6 +206,14 @@ describe('#1065 Phase 1 word parity (LOG corpus rows, measurement only)', () => 
     const errs = errorIds();
     if (errs.length > 0) throw new Error(`unreadable LOG rows: ${errs.join(', ')}`);
     if (results.size !== measured.length) throw new Error(`measured ${results.size} of ${measured.length} rows`);
+    // EXPECTED_MISREAD is exact in both directions, here too, so a filtered run
+    // holds it: an unlisted misread already failed above as E_MISTAGGED, and a
+    // stale or unused entry fails here. Ids only in the message.
+    const misread = [...misreadIds].sort();
+    const expected = [...EXPECTED_MISREAD].sort();
+    if (JSON.stringify(misread) !== JSON.stringify(expected)) {
+      throw new Error(`EXPECTED_MISREAD mismatch: measured [${misread.join(', ')}], listed [${expected.join(', ')}]`);
+    }
   });
 
   it('has LOG rows to measure', () => {

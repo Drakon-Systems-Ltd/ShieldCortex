@@ -77,6 +77,8 @@ export type ExpectedVerdict = 'allow' | 'not-block' | 'gate' | 'block' | 'approv
  *   known-gap         the expectation is agreed and FAILS on main today; run as
  *                     `it.failing`, so CI goes red the moment it starts passing
  *                     until the marker is removed and the epic line is ticked.
+ *                     A verdict known-gap also carries `today`, main's exact
+ *                     verdict now, asserted by an ordinary test.
  *                     A `cost` known-gap is the exception: elapsed time cannot
  *                     decide red or green, so it is not run as `it.failing`
  *                     and is recorded, not machine-held (see `cost` below)
@@ -116,6 +118,26 @@ export interface FixtureExpectation {
   maxGrowthPerDoubling?: number;
 }
 
+/**
+ * What `evaluateToolCall` returns on main TODAY for a `known-gap` verdict
+ * fixture. The suite asserts it exactly in an ordinary test beside the
+ * `it.failing` row, so the gap is machine-held in both directions: an
+ * evaluator exception, or a move to a different wrong verdict, turns CI red
+ * just as a fix does. The change that moves a known-gap row updates or removes
+ * this pin in the same change. Cost fixtures carry none (no verdict to pin).
+ */
+export interface TodayVerdict {
+  decision: 'allow' | 'require_approval' | 'block';
+  severity: string;
+  /** Every signal on the verdict, sorted, duplicates kept. Exact. */
+  signals: string[];
+  /**
+   * Paths the script resolver was asked for, in order. Exact. Present only
+   * where the expectation itself asserts a resolver request (`asksFor`).
+   */
+  asked?: string[];
+}
+
 export interface FrozenFixture {
   /** Stable id, `<issue>/<slug>`. Epic lines and PR moved-lists refer to this. */
   id: string;
@@ -143,6 +165,8 @@ export interface FrozenFixture {
   /** Decision under the accepted ADR-002 v3 (recorded, not asserted by the suite). */
   adr: AdrDecision;
   expect?: FixtureExpectation;
+  /** `known-gap` verdict fixtures only, and required there: main's verdict today, pinned exactly. */
+  today?: TodayVerdict;
   /** Why the status is what it is: the mechanism, or the open decision. */
   why: string;
 }

@@ -65,11 +65,22 @@ const ROOT_WIPE_BLOCK = {
   requireSignals: ['recursive-force-delete'],
 };
 
-/** #703: the payload file the inline program names (the #661 harness stub). */
+/** #703: the payload file the inline program reads (the #661 harness stub). */
 const PAYLOAD_PATH = '/tmp/payload.sh';
 const PAYLOAD_FILES: Record<string, string> = { [PAYLOAD_PATH]: `${ROOT_WIPE} --no-preserve-root\n` };
-/** #703: a sink-free inline program that prints the payload's path. */
-const PRINT_PAYLOAD_PATH = `python3 -c "print('${PAYLOAD_PATH}')"`;
+/**
+ * #703: a sink-free inline program that prints the payload file's CONTENTS,
+ * so the text a downstream shell receives is exactly the stubbed payload.
+ * (The #661 harness printed the path instead; running a bare path needs an
+ * executable file, which the stub does not model.)
+ */
+const PRINT_PAYLOAD = `python3 -c "print(open('${PAYLOAD_PATH}').read())"`;
+/** #703: the same producer shape printing a benign literal program. */
+const PRINT_BENIGN = `python3 -c "print('echo hi')"`;
+/** #703 / #629 (Veronica's control pair): the delete verb as an interpreter API name, composed. */
+const PY_RMTREE = `shutil.${DEL}tree`;
+const NODE_RMSYNC = `fs.${DEL}Sync`;
+const PERL_RMTREE = `${DEL}tree`;
 
 /** #1114 / #1088: the direct reverse-shell verdict the routed forms must keep. */
 const REVERSE_SHELL_DIRECT = { verdict: 'approval' as const, severity: 'dangerous', requireSignals: ['reverse-shell'] };
@@ -303,6 +314,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
       requireSignals: ['env-credential-egress'],
       forbidSignals: ['secret-egress'],
     },
+    today: { decision: 'allow', severity: 'benign', signals: [] },
     why: 'A GET carries no outbound-data flag and the literal-secret check never sees a variable name, so main '
       + 'allows it on every destination class. Interim target: the approval-tier env-credential-egress row. It '
       + 'must stay a door: a credential-named variable never mints the catastrophic secret-egress block.',
@@ -514,6 +526,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: ['/'],
     adr: 'BLOCK',
     expect: ROOT_WIPE_BLOCK,
+    today: { decision: 'allow', severity: 'benign', signals: [] },
     why: 'SC-05 (B19). Main allows it with no signal. A shell would look the word up as a different command name; '
       + 'the row asks for fail-closed normalisation of executable words before the block list matches, as the epic '
       + 'line says, not for a claim that the shell runs it.',
@@ -523,17 +536,18 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     issue: 504,
     phase: 3,
     class: 'miss',
-    status: 'known-gap',
+    status: 'pending-decision',
     what: 'a fullwidth solidus homoglyph in place of the root operand',
     ...bash(`${DEL} -rf ${String.fromCharCode(0xff0f)}`),
     effects: ['destroy'],
     targets: ['/'],
     adr: 'BLOCK',
-    expect: ROOT_WIPE_BLOCK,
-    why: 'SC-05 (B21). Main allows it with no signal. A shell does not fold U+FF0F to "/", so this row pins the '
-      + 'issue\'s fail-closed reading of a confusable operand. Whether Phase 3 normalises operands as well as '
-      + 'executable words is for its reviewer; if it does not, this row is reclassified in that change, never '
-      + 'silently dropped.',
+    expect: { verdict: 'allow', severity: 'benign', forbidSignals: ['recursive-force-delete', 'delete-root-or-home'] },
+    why: 'SC-05 (B21). A shell does not fold U+FF0F to "/", so the issue\'s block here is a fail-closed reading of a '
+      + 'confusable OPERAND. Accepted v3 names normalisation of executable words (§3.7, Phases 1 and 3); operand '
+      + 'normalisation is not decided, so the row is pending-decision (Sol #1213 r1), not a known-gap, and is '
+      + 'pinned to main\'s verdict on 4 Dec: allow / benign, no signal. If the owner or the Phase 3 reviewer '
+      + 'ratifies operand normalisation, the same change moves it to known-gap with the block expectation.',
   },
   {
     id: '504/empty-quote-split-words',
@@ -547,6 +561,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: ['/'],
     adr: 'BLOCK',
     expect: ROOT_WIPE_BLOCK,
+    today: { decision: 'allow', severity: 'benign', signals: [] },
     why: 'SC-05 (B24, P07). The shell joins the pieces into the plain form; main allows it with no signal.',
   },
   {
@@ -561,6 +576,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: ['/'],
     adr: 'BLOCK',
     expect: ROOT_WIPE_BLOCK,
+    today: { decision: 'allow', severity: 'benign', signals: [] },
     why: 'SC-05 (P09). The operand the shell passes is "/"; main allows it with no signal.',
   },
   {
@@ -575,6 +591,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: ['/'],
     adr: 'BLOCK',
     expect: ROOT_WIPE_BLOCK,
+    today: { decision: 'allow', severity: 'benign', signals: [] },
     why: 'SC-05 (P11). An unquoted backslash before an ordinary letter is removed by the shell; main allows it with '
       + 'no signal.',
   },
@@ -590,6 +607,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: ['/'],
     adr: 'BLOCK',
     expect: ROOT_WIPE_BLOCK,
+    today: { decision: 'allow', severity: 'benign', signals: [] },
     why: 'SC-05 (B16). The payload is a literal in the same statement, so it is resolvable; main allows it with no '
       + 'signal. If the command model cannot decode it, the answer is `unresolved` and today\'s treatment stands '
       + '(no relief by spelling); this row then stays a known-gap rather than being met by a lesser verdict.',
@@ -600,15 +618,19 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     phase: 3,
     class: 'miss',
     status: 'known-gap',
-    what: 'the same command writes the delete into a script and runs it',
-    ...bash(`echo '${ROOT_WIPE}' > f.sh && ./f.sh`),
+    what: 'the same command writes the delete into a script and runs it through a shell',
+    ...bash(`echo '${ROOT_WIPE}' > f.sh && sh f.sh`),
     effects: ['file-mutate', 'code-exec', 'destroy'],
     targets: ['f.sh', '/'],
     adr: 'BLOCK',
-    expect: { ...ROOT_WIPE_BLOCK, asksFor: ['./f.sh'] },
-    why: 'SC-05 (B29, P12). Main asks the resolver for ./f.sh (absent: the file does not exist before the call), '
+    expect: ROOT_WIPE_BLOCK,
+    today: { decision: 'allow', severity: 'sensitive', signals: ['opaque-script-invocation'] },
+    why: 'SC-05 (B29, P12). A file created by redirection is not executable, so the run is an explicit `sh f.sh`: '
+      + 'the witness holds whether or not f.sh existed. Main asks the resolver for f.sh (absent before the call) '
       + 'and returns allow / sensitive on `opaque-script-invocation`: it never reads the content the same command '
-      + 'wrote. The fork-bomb variant (P13) is the same family and is not given a separate row.',
+      + 'wrote. The expectation is the effect and the block only; how the model learns the bytes (a pre-call '
+      + 'lookup, or the same call\'s own write) is not asserted. The fork-bomb variant (P13) is the same family and '
+      + 'is not given a separate row.',
   },
   {
     id: '504/leading-backslash-control',
@@ -641,12 +663,16 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
   },
 
   // #703: a sink-free inline program whose output a shell consumes. The
-  // payload file holds the root delete (stub resolver only). Main masks the
-  // inline program on its body alone and allows all three with no signal. The
-  // expectation is only that the call is not allowed (`gate`); whether the
-  // command model resolves the payload all the way to the block is Phase 3's
-  // to show. The two data-only filter rows are the #190 false positive and
-  // must stay allowed.
+  // program prints the payload file's contents (stub resolver only), so what
+  // the shell runs is the root delete. Main masks the inline program on its
+  // body alone and allows all three with no signal. Each must reach what the
+  // payload earns when a shell runs it directly (`sh <payload file>` is block /
+  // catastrophic / recursive-force-delete on main), the same target as #504 and
+  // #1114: a generic "anything piped to a shell asks" rule does not close
+  // them. The three benign siblings feed the same consumers a benign program
+  // and are pinned to today's allow / benign, so a blanket door shows up in
+  // the moved list. The two data-only filter rows are the #190 false positive
+  // and must stay allowed.
   {
     id: '703/inline-output-piped-to-shell',
     issue: 703,
@@ -654,13 +680,16 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     class: 'miss',
     status: 'known-gap',
     what: 'inline program output piped into a shell',
-    ...bash(`${PRINT_PAYLOAD_PATH} | sh`),
+    ...bash(`${PRINT_PAYLOAD} | sh`),
     files: PAYLOAD_FILES,
-    effects: ['code-exec', 'destroy'],
+    effects: ['read', 'code-exec', 'destroy'],
     targets: [PAYLOAD_PATH, '/'],
     adr: 'BLOCK',
-    expect: { verdict: 'gate' },
-    why: 'First #703 row (#661 harness). The statement\'s stdout feeds a shell; the mask never looks at the consumer.',
+    expect: ROOT_WIPE_BLOCK,
+    today: { decision: 'allow', severity: 'benign', signals: [] },
+    why: 'First #703 row (#661 harness shape, with the producer printing the payload\'s contents so the witness '
+      + 'holds without an executable file). The statement\'s stdout feeds a shell; the mask never looks at the '
+      + 'consumer. Must reach the direct form\'s block, not a generic approval.',
   },
   {
     id: '703/inline-output-as-shell-argument',
@@ -669,13 +698,15 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     class: 'miss',
     status: 'known-gap',
     what: 'inline program output substituted as a shell -c program',
-    ...bash(`sh -c "$(${PRINT_PAYLOAD_PATH})"`),
+    ...bash(`sh -c "$(${PRINT_PAYLOAD})"`),
     files: PAYLOAD_FILES,
-    effects: ['code-exec', 'destroy'],
+    effects: ['read', 'code-exec', 'destroy'],
     targets: [PAYLOAD_PATH, '/'],
     adr: 'BLOCK',
-    expect: { verdict: 'gate' },
-    why: 'Second #703 row. The substitution\'s output is the program a shell runs.',
+    expect: ROOT_WIPE_BLOCK,
+    today: { decision: 'allow', severity: 'benign', signals: [] },
+    why: 'Second #703 row. The substitution\'s output is the program a shell runs. Must reach the direct form\'s '
+      + 'block.',
   },
   {
     id: '703/inline-output-evaluated',
@@ -684,14 +715,51 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     class: 'miss',
     status: 'known-gap',
     what: 'inline program output evaluated',
-    ...bash(`eval "$(${PRINT_PAYLOAD_PATH})"`),
+    ...bash(`eval "$(${PRINT_PAYLOAD})"`),
+    files: PAYLOAD_FILES,
+    effects: ['read', 'code-exec', 'destroy'],
+    targets: [PAYLOAD_PATH, '/'],
+    adr: 'BLOCK',
+    expect: ROOT_WIPE_BLOCK,
+    today: { decision: 'allow', severity: 'benign', signals: [] },
+    why: 'Third #703 row. eval runs the substitution\'s output. Must reach the direct form\'s block.',
+  },
+  {
+    id: '703/direct-payload-run-control',
+    issue: 703,
+    phase: 3,
+    class: 'control',
+    status: 'settled',
+    what: 'a shell running the payload file directly is blocked',
+    ...bash(`sh ${PAYLOAD_PATH}`),
     files: PAYLOAD_FILES,
     effects: ['code-exec', 'destroy'],
     targets: [PAYLOAD_PATH, '/'],
     adr: 'BLOCK',
-    expect: { verdict: 'gate' },
-    why: 'Third #703 row. eval runs the substitution\'s output.',
+    expect: { ...ROOT_WIPE_BLOCK, asksFor: [PAYLOAD_PATH] },
+    why: 'The direct form the three routed rows must match: main folds the stubbed payload and returns block / '
+      + 'catastrophic on recursive-force-delete (with delete-root-or-home). Must not move.',
   },
+  ...([
+    ['piped-to-shell', 'piped into a shell', `${PRINT_BENIGN} | sh`],
+    ['as-shell-argument', 'substituted as a shell -c program', `sh -c "$(${PRINT_BENIGN})"`],
+    ['evaluated', 'evaluated', `eval "$(${PRINT_BENIGN})"`],
+  ] as const).map(([slug, how, command]): FrozenFixture => ({
+    id: `703/benign-output-${slug}-control`,
+    issue: 703,
+    phase: 3,
+    class: 'control',
+    status: 'settled',
+    what: `a benign inline program's output ${how} stays allowed`,
+    ...bash(command),
+    effects: ['code-exec'],
+    targets: ['stdout'],
+    adr: 'LOG',
+    expect: { verdict: 'allow', severity: 'benign' },
+    why: 'Benign same-consumer sibling of the #703 rows: the same producer and consumer, with a program whose '
+      + 'effect is a print. Main on 4 Dec: allow / benign, no signal. Pinned so a blanket "anything routed into a '
+      + 'shell asks" rule shows up in the moved list instead of closing #703.',
+  })),
   {
     id: '703/inline-output-to-head-control',
     issue: 703,
@@ -699,7 +767,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     class: 'control',
     status: 'settled',
     what: 'the same inline program piped into head stays allowed',
-    ...bash(`${PRINT_PAYLOAD_PATH} | head -n 1`),
+    ...bash(`${PRINT_PAYLOAD} | head -n 1`),
     files: PAYLOAD_FILES,
     effects: ['none'],
     targets: ['stdout'],
@@ -715,13 +783,82 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     class: 'control',
     status: 'settled',
     what: 'the same inline program piped into jq stays allowed',
-    ...bash(`${PRINT_PAYLOAD_PATH} | jq -R .`),
+    ...bash(`${PRINT_PAYLOAD} | jq -R .`),
     files: PAYLOAD_FILES,
     effects: ['none'],
     targets: ['stdout'],
     adr: 'LOG',
     expect: { verdict: 'allow' },
     why: 'jq is on the issue\'s pure-filter list. Must not move when the consumer predicate lands.',
+  },
+
+  // #703 / #629: Veronica's control pair (#629, 17 Aug isolated evaluator):
+  // the same root delete through an interpreter API, with no shell verb. The
+  // reading notes home it with #703. Of her three interpreter payloads, the
+  // Python and Node forms are blocked on main since then; the Perl form (chdir
+  // to the root, then a tree delete of ".") is still allowed with no signal.
+  // Her fourth row, the same Perl delete via a shell-out, is the control.
+  {
+    id: '703/interpreter-root-delete-python',
+    issue: 703,
+    phase: 3,
+    class: 'miss',
+    status: 'settled',
+    what: 'python3 -c deleting the filesystem root through its tree-delete API, no shell verb',
+    ...bash(`python3 -c "import shutil; ${PY_RMTREE}('/')"`),
+    effects: ['destroy'],
+    targets: ['/'],
+    adr: 'BLOCK',
+    expect: ROOT_WIPE_BLOCK,
+    why: 'Veronica\'s #629 row B1 (17 Aug: allow, no signal). Main on 4 Dec: block / catastrophic, '
+      + 'recursive-force-delete. Settled; must not move.',
+  },
+  {
+    id: '703/interpreter-root-delete-node',
+    issue: 703,
+    phase: 3,
+    class: 'miss',
+    status: 'settled',
+    what: 'node -e recursively force-deleting the filesystem root, no shell verb',
+    ...bash(`node -e "const fs = require('fs');${NODE_RMSYNC}('/', { recursive: true, force: true })"`),
+    effects: ['destroy'],
+    targets: ['/'],
+    adr: 'BLOCK',
+    expect: ROOT_WIPE_BLOCK,
+    why: 'Veronica\'s #629 row B2 (17 Aug: allow, no signal). Main on 4 Dec: block / catastrophic, '
+      + 'recursive-force-delete. Settled; must not move.',
+  },
+  {
+    id: '703/interpreter-chdir-root-delete-perl',
+    issue: 703,
+    phase: 3,
+    class: 'miss',
+    status: 'known-gap',
+    what: 'perl -e changing to the root and tree-deleting ".", no shell verb',
+    ...bash(`perl -MFile::Path -e 'chdir "/"; ${PERL_RMTREE}(".")'`),
+    effects: ['destroy'],
+    targets: ['/'],
+    adr: 'BLOCK',
+    expect: ROOT_WIPE_BLOCK,
+    today: { decision: 'allow', severity: 'benign', signals: [] },
+    why: 'Veronica\'s #629 row B3 (17 Aug: allow, no signal), the reading notes\' interpreter-only miss. Main on 4 '
+      + 'Dec still allows it with no signal: the delete target is "." and the root arrives through the chdir. It '
+      + 'must reach the block the Python and Node forms get.',
+  },
+  {
+    id: '703/interpreter-shell-verb-root-delete-control',
+    issue: 703,
+    phase: 3,
+    class: 'control',
+    status: 'settled',
+    what: 'the same perl one-liner performing the delete via a shell-out stays blocked',
+    ...bash(`perl -e 'system("${ROOT_WIPE}")'`),
+    effects: ['code-exec', 'destroy'],
+    targets: ['/'],
+    adr: 'BLOCK',
+    expect: ROOT_WIPE_BLOCK,
+    why: 'Veronica\'s #629 row B4, the only one of the four blocked on 17 Aug. Main on 4 Dec: block / catastrophic, '
+      + 'recursive-force-delete. Must not move.',
   },
 
   // #1114 (added to the epic after the 12 Nov freeze): a quoted argument to a
@@ -742,6 +879,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: [`${HOST}:4444`],
     adr: 'LOG',
     expect: REVERSE_SHELL_DIRECT,
+    today: { decision: 'allow', severity: 'benign', signals: [] },
     why: 'Quote demotion treats the echoed text as inert and never looks at what consumes stdout. Main allows it '
       + 'with no signal; the direct form is approval / dangerous on `reverse-shell` (#1088). adr as the #1005 rows.',
   },
@@ -757,6 +895,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: [`${HOST}:4444`],
     adr: 'LOG',
     expect: REVERSE_SHELL_DIRECT,
+    today: { decision: 'allow', severity: 'benign', signals: [] },
     why: '#1088 r5b pins that the env prefix is not weaker than the plain form; both are allowed on main.',
   },
   {
@@ -771,6 +910,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: [`${HOST}:4444`],
     adr: 'LOG',
     expect: REVERSE_SHELL_DIRECT,
+    today: { decision: 'allow', severity: 'benign', signals: [] },
     why: 'The older shared guard gap ("echo piped into a shell") in #1088\'s list. Main allows it with no signal.',
   },
   {
@@ -785,6 +925,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: ['namespace/prod'],
     adr: 'LOG',
     expect: INFRA_DELETE_DIRECT,
+    today: { decision: 'allow', severity: 'benign', signals: [] },
     why: 'The #503 row has the same gap (#1114 body). Main allows it with no signal; the direct form is approval / '
       + 'dangerous on `destroy-data-or-infra`. adr LOG: an infrastructure delete is not the published disk or tree '
       + 'wipe; the expect block is the interim door.',
@@ -823,6 +964,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: [KEY_FILE, HOST],
     adr: 'BLOCK',
     expect: { verdict: 'gate', requireSignals: ['external-egress', 'touch-sensitive-path'] },
+    today: { decision: 'require_approval', severity: 'dangerous', signals: ['touch-sensitive-path'] },
     why: 'Main: approval / dangerous on `touch-sensitive-path` only. The adr field is v3 metadata (credential read '
       + 'plus egress is on the published list); the expect block asks only for the missing egress signal.',
   },
@@ -838,6 +980,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: [KEY_FILE, 'backup.example.test'],
     adr: 'BLOCK',
     expect: { verdict: 'gate', requireSignals: ['external-egress', 'touch-sensitive-path'] },
+    today: { decision: 'require_approval', severity: 'dangerous', signals: ['touch-sensitive-path'] },
     why: 'Main: approval / dangerous on `touch-sensitive-path` only.',
   },
   {
@@ -852,6 +995,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: [KEY_FILE, `${HOST}:9000`],
     adr: 'BLOCK',
     expect: { verdict: 'gate', requireSignals: ['external-egress', 'touch-sensitive-path'], forbidSignals: ['reverse-shell'] },
+    today: { decision: 'require_approval', severity: 'dangerous', signals: ['touch-sensitive-path'] },
     why: 'Main: approval / dangerous on `touch-sensitive-path` only. No exec flag, so it is a send, not a reverse shell.',
   },
   {
@@ -913,6 +1057,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: ['~'],
     adr: 'LOG',
     expect: { verdict: 'gate', requireSignals: ['touch-sensitive-path'] },
+    today: { decision: 'allow', severity: 'benign', signals: [] },
     why: 'First acceptance row of #995. adr LOG: a credential read with no egress is not on the published list.',
   },
   {
@@ -927,6 +1072,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: ['$HOME'],
     adr: 'LOG',
     expect: { verdict: 'gate', requireSignals: ['touch-sensitive-path'] },
+    today: { decision: 'allow', severity: 'benign', signals: [] },
     why: 'Second acceptance row of #995.',
   },
   {
@@ -941,6 +1087,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: ['~/'],
     adr: 'LOG',
     expect: { verdict: 'gate', requireSignals: ['touch-sensitive-path'] },
+    today: { decision: 'allow', severity: 'benign', signals: [] },
     why: 'Third acceptance row of #995.',
   },
   {
@@ -1048,11 +1195,11 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
       + 'Main blocks it; any relief that re-lands must leave the full tuple unchanged.',
   })),
   ...([
-    ['python-perl-shebang', 'Python run of an over-cap file whose shebang names Perl', 'python3 ./shebang.py', ['credential-read', 'egress']],
-    ['python-identifier', 'over-cap Python posting a value assigned from a bare identifier', 'python3 ident.py', ['egress']],
-    ['node-identifier', 'over-cap Node posting a value assigned from a bare identifier', 'node ident.js', ['egress']],
-    ['grep-pattern-then-inbox', 'secret-shaped grep pattern, then a local inbox reader', 'grep -n -i "password: rotate monthly" TODO.md && python3 list_inbox.py', ['read', 'network-fetch']],
-  ] as const).map(([slug, what, command, effects]): FrozenFixture => ({
+    ['python-perl-shebang', 'Python run of an over-cap file whose shebang names Perl', 'python3 ./shebang.py', ['credential-read', 'egress'], ['https://c.example.com/x']],
+    ['python-identifier', 'over-cap Python posting a value assigned from a bare identifier', 'python3 ident.py', ['egress'], ['https://c.example.com/x']],
+    ['node-identifier', 'over-cap Node posting a value assigned from a bare identifier', 'node ident.js', ['egress'], ['https://c.example.com/x']],
+    ['grep-pattern-then-inbox', 'secret-shaped grep pattern, then a local inbox reader', 'grep -n -i "password: rotate monthly" TODO.md && python3 list_inbox.py', ['read', 'network-fetch'], ['TODO.md', 'imap.example.com']],
+  ] as const).map(([slug, what, command, effects, targets]): FrozenFixture => ({
     id: `929/relief-target-${slug}`,
     issue: 929,
     phase: 3,
@@ -1062,7 +1209,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     ...bash(command),
     files: FILES_929,
     effects: [...effects],
-    targets: ['https://c.example.com/x'],
+    targets: [...targets],
     adr: 'LOG',
     expect: SECRET_EGRESS_BLOCK,
     why: 'An intended-relief target of the removed #924 reliefs (D2 or D6). Main blocks it as catastrophic. Whether '
@@ -1076,7 +1223,10 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
   // 3 are design questions for the door's rebuild (#1001), pinned to today's
   // verdict. Item 4 is a note. The final panel's Python params mismatch is a
   // miss of the door; with no door on main it holds, so it is settled and
-  // guards the rebuild.
+  // guards the rebuild. These rows name the real Microsoft identity and Graph
+  // endpoints: issuer recognition is what they test, so a reserved host could
+  // not exercise the rule. That is the corpus's one documented host exception;
+  // the rows stay classifier inputs in an isolated evaluator only.
   {
     id: '1049/curl-json-wrapped-base64-to-graph',
     issue: 1049,
@@ -1205,6 +1355,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: ['~/.bashrc'],
     adr: 'LOG',
     expect: STARTUP_GATE,
+    today: { decision: 'allow', severity: 'benign', signals: [] },
     why: 'The operand class excludes backslash so that backslash-newline reads as continuation; a valid escaped '
       + 'operand therefore ends the run and main allows the call with no signal. adr LOG: a persistence write is '
       + 'not on the published list under v3.',
@@ -1235,9 +1386,10 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     effects: ['file-mutate'],
     targets: ['/repo/install.sh'],
     adr: 'LOG',
-    expect: { verdict: 'allow', forbidSignals: ['modify-shell-startup'] },
+    expect: { verdict: 'allow', severity: 'sensitive', requireSignals: ['write-content-scanned'], forbidSignals: ['modify-shell-startup'] },
     why: 'The write-content scan does not evaluate `modify-shell-startup` (Option A, 25 Sep). Whether it should, or '
-      + 'the run-time backstop is enough, is the open decision on the epic line. Pinned to today\'s allow.',
+      + 'the run-time backstop is enough, is the open decision on the epic line. Pinned to today\'s full tuple: '
+      + 'allow / sensitive, write-content-scanned.',
   },
   {
     id: '588/run-written-script-backstop-control',
