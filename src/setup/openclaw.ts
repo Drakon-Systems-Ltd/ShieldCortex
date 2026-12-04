@@ -18,9 +18,9 @@ import { nextCausalSeq } from './causal-seq.js';
 import {
   resolveRealtimePluginInstallPath,
   resolveRealtimeProjectDir,
-  readRealtimePluginDisabledState,
-  readRealtimePluginEnabledEvidence,
-  type RealtimePluginEnabledEvidence,
+  readRealtimePluginPolicy,
+  POLICY_EXCLUSION_TEXT,
+  type RealtimePluginPolicy,
   findEoverrideRiskPins,
   findLatentEoverridePins,
   stripManagedPinsFromManifest,
@@ -2790,22 +2790,28 @@ export async function repairOpenClawManagedPins(
   const pinEvidence = readManagedPinEvidence(home, evidence);
   const projectDir = resolveRealtimeProjectDir(home);
   const manifest = pinEvidence.manifest;
-  // PR A r3 (Sol B1): BEFORE the repair the question is "does openclaw.json
-  // disable the plugin?" — `not-disabled` is not evidence it is enabled. The
-  // heal below is judged on positive evidence, read after the reinstall.
-  const configState = readRealtimePluginDisabledState(home);
+  // PR A r4 (Sol BLOCKER 2, Opus BLOCKER-1): ONE normalised snapshot of
+  // OpenClaw's plugin policy for every pre-check below; the verdicts and
+  // their wording come from it.
+  const policy = readRealtimePluginPolicy(home);
   if (!manifest) {
     const read = pinEvidence.read;
     if (read.state === 'absent') {
-      if (read.why === 'not-installed') {
-        return { status: 'not-installed', message: 'Realtime plugin not installed; no managed pins to reconcile.' };
-      }
+      // PR A r3/r4 (Sol S3, BLOCKER 3): a config that could not be read is
+      // never hidden behind "not installed" (it may name the copy) or "no
+      // managed pins".
       const why = describeUnmeasuredPins(read);
       const said = `${why.charAt(0).toUpperCase()}${why.slice(1)}`;
-      // PR A r3 (Sol S3): installed with no managed pins is not "not
-      // installed", and a config that could not be read is not hidden by it.
-      if (configState.state === 'unknown') {
-        return { status: 'failed', message: `${said}, but could not tell whether the plugin is enabled: ~/.openclaw/openclaw.json ${configState.reason}, so nothing was changed. Check it: \`shieldcortex openclaw status\`.` };
+      if (policy.state === 'unknown') {
+        return {
+          status: 'failed',
+          message: read.why === 'not-installed'
+            ? `The managed pins could not be checked, so nothing was changed: no install record or copy was found, but the plugin config, which can name one, was not read (${policy.text}). Check it: \`shieldcortex openclaw status\`.`
+            : `${said}, but could not tell whether the plugin is enabled, so nothing was changed: ${policy.text}. Check it: \`shieldcortex openclaw status\`.`,
+        };
+      }
+      if (read.why === 'not-installed') {
+        return { status: 'not-installed', message: 'Realtime plugin not installed; no managed pins to reconcile.' };
       }
       return { status: 'no-managed-pins', message: `${said}; nothing to reconcile.` };
     }
@@ -2816,17 +2822,20 @@ export async function repairOpenClawManagedPins(
     }
     // Unknown is never "not installed": nothing is changed, and doctor says
     // the same ("managed pins could not be checked").
-    return { status: 'failed', message: `The managed pins could not be checked: ${describeUnmeasuredPins(read)}, so nothing was changed. Check it: \`shieldcortex openclaw status\`, then \`shieldcortex doctor\`.` };
+    const configNote = read.state === 'unknown' && read.why === 'selection' && policy.state === 'unknown' ? ` (${policy.text})` : '';
+    return { status: 'failed', message: `The managed pins could not be checked: ${describeUnmeasuredPins(read)}${configNote}, so nothing was changed. Check it: \`shieldcortex openclaw status\`, then \`shieldcortex doctor\`.` };
   }
-  // An openclaw.json that cannot be read says nothing about whether the
-  // plugin is enabled: never "clean … the plugin is enabled", never a rewrite.
-  if (configState.state === 'unknown') {
-    return { status: 'failed', message: `Could not tell whether the plugin is enabled: ~/.openclaw/openclaw.json ${configState.reason}, so nothing was changed. Check it: \`shieldcortex openclaw status\`.` };
+  // A config that cannot be read says nothing about whether the plugin is
+  // enabled: never "clean … the plugin is enabled", never a rewrite.
+  if (policy.state === 'unknown') {
+    return { status: 'failed', message: `Could not tell whether the plugin is enabled, so nothing was changed: ${policy.text}. Check it: \`shieldcortex openclaw status\`.` };
   }
-  // PR A r3 (Sol B1): a global disable or a deny list is the operator's
-  // policy. The repair never overrides it, so it changes nothing.
-  if (configState.state === 'disabled' && configState.scope !== 'entry') {
-    return { status: 'failed', message: `OpenClaw's plugin policy disables the plugin (${configState.scope === 'all-plugins' ? 'plugins.enabled is false' : 'plugins.deny names it'}); repair does not override that, so nothing was changed. Change ~/.openclaw/openclaw.json if the plugin should load, then run \`shieldcortex doctor\`.` };
+  // PR A r3/r4: the operator's policy keeps the plugin out (global disable,
+  // deny, or an allow list without it). OpenClaw's install would add it to the
+  // allow list and remove it from deny, so the repair would override that
+  // policy. It refuses here — before any backup, manifest write or installer.
+  if (policy.state === 'excluded') {
+    return { status: 'failed', message: `OpenClaw's plugin policy excludes the plugin (${POLICY_EXCLUSION_TEXT[policy.by]}); repair does not override that, so nothing was changed. Change ~/.openclaw/openclaw.json if the plugin should load, then run \`shieldcortex doctor\`.` };
   }
 
   const risks = findEoverrideRiskPins(manifest);
@@ -2837,7 +2846,7 @@ export async function repairOpenClawManagedPins(
   // (edith, 2026-06-14). Stripping the co-present dep pin lets the reinstall
   // re-derive it at the current override version.
   const latentPins = findLatentEoverridePins(manifest);
-  const disabled = configState.state === 'disabled';
+  const disabled = policy.state === 'entry-disabled';
   const selfVersion = readSelfVersion();
   const pin = exactPluginPin(selfVersion);
   const installCommand = realtimePluginInstallCommand(pin);
@@ -2848,9 +2857,10 @@ export async function repairOpenClawManagedPins(
     typeof deps.shieldcortex === 'string' && !!selfVersion && deps.shieldcortex !== selfVersion;
 
   if (risks.length === 0 && !disabled && !staleShieldcortex) {
-    // "enabled" only on positive evidence (PR A r3, Sol B1).
-    const enabledText = readRealtimePluginEnabledEvidence(home).state === 'enabled'
-      ? 'the plugin is enabled'
+    // "enabled" only on positive registration (PR A r3, Sol B1), from the
+    // same snapshot as every check above (r4).
+    const enabledText = policy.state === 'enabled'
+      ? 'the plugin is enabled in OpenClaw config'
       : 'OpenClaw config does not disable the plugin';
     return { status: 'clean', message: `Realtime plugin pins are consistent and ${enabledText}. Nothing to reconcile.` };
   }
@@ -3025,23 +3035,20 @@ export async function repairOpenClawManagedPins(
     return { status: 'failed', message: `Reinstall succeeded but pins still drift: ${residual.map((r) => r.name).join(', ')}. Backup: ${manifestPath}.repair-backup-${ts}` };
   }
 
-  // 7. PR A (F5): the plugin must be enabled now. PR A r3 (Sol B1): on
-  //    POSITIVE evidence, read after the reinstall — a failed enable, a config
-  //    that is gone, empty, has no entry for the plugin, still disables it, or
-  //    cannot be read is not a heal. A global disable or deny/allow policy is
-  //    named, never overridden.
-  const config = readRealtimePluginEnabledEvidence(home);
-  if (enableFailed !== null || config.state !== 'enabled') {
+  // 7. PR A (F5): the plugin must be enabled now. PR A r3/r4 (Sol B1/B2):
+  //    on POSITIVE registration, read after the reinstall with the same
+  //    snapshot semantics as the pre-check — a failed enable, a config that is
+  //    gone, empty, has no entry for the plugin, still disables it, excludes
+  //    it by policy, or cannot be read is not a heal. (The pre-check already
+  //    refused a policy exclusion, so this never certifies an install that
+  //    overrode one.)
+  const policyAfter = readRealtimePluginPolicy(home);
+  if (enableFailed !== null || policyAfter.state !== 'enabled') {
     const why = enableFailed !== null
       ? `\`openclaw plugins enable ${pluginId}\` failed (${enableFailed})`
-      : config.state === 'unknown'
-        ? `OpenClaw config could not be checked (~/.openclaw/openclaw.json ${config.reason})`
-        : config.state === 'not-enabled'
-          ? NOT_ENABLED_TEXT[config.why]
-          : 'OpenClaw config does not enable the plugin';
-    const policy = enableFailed === null && config.state === 'not-enabled' &&
-      (config.why === 'all-plugins-disabled' || config.why === 'denied' || config.why === 'not-allowed');
-    const next = policy
+      : notEnabledText(policyAfter);
+    const policyBlock = enableFailed === null && policyAfter.state === 'excluded';
+    const next = policyBlock
       ? 'Change ~/.openclaw/openclaw.json if the plugin should load, then `openclaw gateway restart`, then `shieldcortex doctor` to confirm.'
       : `Run \`openclaw plugins enable ${pluginId}\`, then \`openclaw gateway restart\`, then \`shieldcortex doctor\` to confirm.`;
     return { status: 'failed', message: `Reconciled the pins and the plugin is at v${landed.version}, but it is not confirmed enabled: ${why}. ${next}` };
@@ -3057,16 +3064,21 @@ export async function repairOpenClawManagedPins(
 /** r12 refusal text for a manifest that is not the selected project's own regular file. */
 const MANIFEST_NOT_PLAIN_REFUSAL = 'The managed project\'s package.json is not a plain file in the folder holding the copy OpenClaw selected (it is a link, or not a regular file)';
 
-/** PR A r3 (Sol B1): why openclaw.json gives no positive evidence the plugin is enabled. */
-const NOT_ENABLED_TEXT: Record<Extract<RealtimePluginEnabledEvidence, { state: 'not-enabled' }>['why'], string> = {
-  'no-config': '~/.openclaw/openclaw.json is missing, so nothing registers the plugin',
-  'no-entry': 'OpenClaw config has no entry for the plugin',
-  'not-registered': 'OpenClaw config neither enables nor allow-lists the plugin',
-  'entry-disabled': 'OpenClaw config still disables the plugin',
-  'all-plugins-disabled': 'OpenClaw config disables every plugin (plugins.enabled is false), which repair does not override',
-  denied: 'plugins.deny names the plugin, which repair does not override',
-  'not-allowed': 'plugins.allow does not name the plugin, which repair does not override',
-};
+/** PR A r3/r4 (Sol B1): why a post-install policy snapshot is not positive registration. */
+function notEnabledText(p: RealtimePluginPolicy): string {
+  switch (p.state) {
+    case 'unknown': return `OpenClaw config could not be checked (${p.text})`;
+    case 'entry-disabled': return 'OpenClaw config still disables the plugin';
+    case 'excluded': return `OpenClaw's plugin policy excludes it (${POLICY_EXCLUSION_TEXT[p.by]}), which repair does not override`;
+    case 'not-registered':
+      return p.why === 'no-config'
+        ? '~/.openclaw/openclaw.json is missing, so nothing registers the plugin'
+        : p.why === 'no-entry'
+          ? 'OpenClaw config has no entry for the plugin'
+          : 'OpenClaw config neither enables nor allow-lists the plugin';
+    default: return 'OpenClaw config does not enable the plugin';
+  }
+}
 
 export async function repairOpenClawPlugin(): Promise<void> {
   const home = resolveUserHome();

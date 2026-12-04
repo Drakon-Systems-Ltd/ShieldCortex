@@ -4,7 +4,14 @@ import { createHash } from 'crypto';
 import semver from 'semver';
 import { REALTIME_PLUGIN_PACKAGE, realtimePluginInstallCommand } from '../setup/openclaw-plugin-spec.js';
 import { indexPathField, readPluginInstallIndexState, safeForReason, type PluginInstallIndexState } from './openclaw-plugin-index.js';
-import { findEoverrideRiskPins, findLatentEoverridePins, resolveLocalExtensionInstall, resolveRealtimeProjectDir } from './openclaw-plugin-state.js';
+import {
+  CONFIG_INCLUDE_NOT_READ,
+  configIncludeTouchesPlugins,
+  findEoverrideRiskPins,
+  findLatentEoverridePins,
+  resolveLocalExtensionInstall,
+  resolveRealtimeProjectDir,
+} from './openclaw-plugin-state.js';
 
 /**
  * Two questions every forced realtime-plugin install has to answer from
@@ -256,6 +263,14 @@ export function readSelectedRealtimeInstall(home: string, options: SelectedReadO
   if (index.state === 'unreadable') {
     return { state: 'unknown', why: `OpenClaw's plugin install index could not be read (${index.why})` };
   }
+  // PR A r4 (Sol BLOCKER 3): `$include` where plugins are configured can add
+  // load paths or records this reader never sees (OpenClaw expands includes
+  // before discovery), so which copy it selects is unknown — with or without
+  // an index, and never "none".
+  const rootConfig = readJsonObject(path.join(home, '.openclaw', 'openclaw.json'));
+  if (rootConfig.state === 'ok' && configIncludeTouchesPlugins(rootConfig.value)) {
+    return { state: 'unknown', why: `which copy OpenClaw selected is unknown: ${CONFIG_INCLUDE_NOT_READ}` };
+  }
   // Set when a record names a copy that is not on disk (see the doc above).
   let dangling: string | null = null;
   const danglingDirs: string[] = [];
@@ -305,6 +320,19 @@ export function readSelectedRealtimeInstall(home: string, options: SelectedReadO
         // record's own copy is there (same version as the roster's, above).
         const recordPresent = present.some((r) => r.evidence === 'install index record');
         const source = recordPresent && typeof record?.source === 'string' ? record.source : undefined;
+        // PR A r4 (Sol BLOCKER 3): OpenClaw ranks a configured
+        // `plugins.load.paths` copy above a record-matched one, and a saved
+        // index does not prove the configured copy cannot supersede it. A
+        // literal load path naming a DIFFERENT folder (any version) is a
+        // folder conflict. (A config that cannot be read is judged by the
+        // policy reader, which never lets it pass.)
+        if (rootConfig.state === 'ok') {
+          const l = readLinkedCopy(home, index);
+          if (l.state === 'unknown') return l;
+          if (l.state === 'ok' && !sameDir(l.dir, present[0].dir)) {
+            return { state: 'unknown', why: `a plugins.load.paths copy (v${l.version}, ${l.dir}) and the ${present[0].evidence} copy (v${versions[0]}) disagree` };
+          }
+        }
         return { state: 'selected', dir: present[0].dir, version: versions[0], evidence: present[0].evidence, ...(source ? { source } : {}) };
       }
     }
@@ -371,7 +399,7 @@ export function readSelectedRealtimeInstall(home: string, options: SelectedReadO
         // and the linked one can hold different managed pins, and the load
         // path wins in OpenClaw, so the record's folder is not the evidence.
         if (l.state === 'ok' && !sameDir(l.dir, present[0].dir)) {
-          return { state: 'unknown', why: `a plugins.load.paths copy (v${l.version}, ${l.dir}) and the ${present[0].evidence} copy (v${present[0].version}) are different folders` };
+          return { state: 'unknown', why: `a plugins.load.paths copy (v${l.version}, ${l.dir}) and the ${present[0].evidence} copy (v${present[0].version}) disagree` };
         }
       }
       return { state: 'selected', ...present[0] };
