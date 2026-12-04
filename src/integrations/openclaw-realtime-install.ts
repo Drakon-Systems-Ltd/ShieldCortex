@@ -4,7 +4,7 @@ import { createHash } from 'crypto';
 import semver from 'semver';
 import { REALTIME_PLUGIN_PACKAGE, realtimePluginInstallCommand } from '../setup/openclaw-plugin-spec.js';
 import { indexPathField, readPluginInstallIndexState, safeForReason, type PluginInstallIndexState } from './openclaw-plugin-index.js';
-import { findLatentEoverridePins, resolveLocalExtensionInstall, resolveRealtimeProjectDir } from './openclaw-plugin-state.js';
+import { findEoverrideRiskPins, findLatentEoverridePins, resolveLocalExtensionInstall, resolveRealtimeProjectDir } from './openclaw-plugin-state.js';
 
 /**
  * Two questions every forced realtime-plugin install has to answer from
@@ -686,6 +686,65 @@ export function readSelectedManagedManifest(
   const scan = realtimeProjectsOnDisk(home);
   if (scan === 'none') return { state: 'absent', why: 'not-installed' };
   return { state: 'unknown', why: 'project', reason: 'a managed project on disk could not be read', source: 'on-disk' };
+}
+
+/** Where a measured managed manifest came from, as row and message text. */
+export const MANAGED_MANIFEST_SOURCE_TEXT: Record<ManagedManifestSource, string> = {
+  selected: 'the managed project of the copy OpenClaw selected',
+  'dangling-record': 'the managed project OpenClaw\'s install record names',
+  'on-disk': 'the managed project on disk (no install record selects a copy)',
+};
+
+/**
+ * PR A: the managed-pin evidence doctor's row AND the repair it recommends
+ * both judge, so they reach the same verdict from the same evidence.
+ *
+ * `manifest` is the selected copy's project manifest. Only when which copy
+ * OpenClaw selected is unknown may another manifest stand in, and only to
+ * CONVICT: a drifting manifest the disk resolver finds is analysed (the
+ * replacement preflight then refuses, since the selection is unknown); a
+ * clean or unreadable one proves nothing and leaves `manifest` null.
+ */
+export interface ManagedPinEvidence {
+  read: SelectedManagedManifest;
+  manifest: Record<string, unknown> | null;
+  /** Where `manifest` came from ('' when null). */
+  sourceText: string;
+}
+
+export function readManagedPinEvidence(
+  home: string,
+  evidence: { selected: SelectedRealtimeInstall } = readRealtimeReplacementEvidence(home),
+): ManagedPinEvidence {
+  const read = readSelectedManagedManifest(home, evidence);
+  if (read.state === 'present') return { read, manifest: read.manifest, sourceText: MANAGED_MANIFEST_SOURCE_TEXT[read.source] };
+  if (read.state === 'unknown' && read.why === 'selection') {
+    const onDisk = resolveRealtimeProjectDir(home);
+    const alt = onDisk ? readManagedManifestAt(onDisk) : null;
+    if (alt?.state === 'present' && findEoverrideRiskPins(alt.manifest).length > 0) {
+      return { read, manifest: alt.manifest, sourceText: 'a managed project on disk (which copy OpenClaw selected could not be told)' };
+    }
+  }
+  return { read, manifest: null, sourceText: '' };
+}
+
+/**
+ * Why no managed manifest was measured, as fixed text naming the evidence
+ * source (no path). '' when one was.
+ */
+export function describeUnmeasuredPins(read: SelectedManagedManifest): string {
+  if (read.state === 'absent') {
+    if (read.why === 'no-manifest') return `${MANAGED_MANIFEST_SOURCE_TEXT[read.source ?? 'selected']} has no package.json, so there are no managed pins`;
+    return read.why === 'not-installed'
+      ? 'realtime plugin not installed'
+      : 'the copy OpenClaw selected is not in a managed npm project, so it has no managed pins';
+  }
+  if (read.state === 'unknown') {
+    return read.why === 'manifest'
+      ? `the package.json of ${MANAGED_MANIFEST_SOURCE_TEXT[read.source ?? 'selected']} ${read.reason}`
+      : read.reason;
+  }
+  return '';
 }
 
 /** Where a managed-pin repair may write, or why it may not. */
