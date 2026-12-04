@@ -12,8 +12,8 @@
  *   - Output names fixture ids, verdicts and fixed error codes only, never
  *     the command text.
  *   - Fail closed: a LOG row that is not provably non-shell and has no
- *     readable command fails EVERY test in this suite, including a `-t`
- *     filtered run. It is never skipped.
+ *     readable command fails every parity test, including a `-t` filtered
+ *     run. It is never skipped.
  *   - Nothing here changes guard verdicts or logic. It asserts only on
  *     readability; match / mismatch / unresolved are reported, not asserted,
  *     because the parity gap is what Phase 1 still has to close.
@@ -41,7 +41,8 @@ type ErrorCode =
   | 'E_BAD_COMMAND'      // a command key is present with a blank or non-string value
   | 'E_NO_COMMAND'       // exec-family row with no command key at all
   | 'E_MISTAGGED'        // non-exec family row that carries a command key
-  | 'E_UNKNOWN_FAMILY';  // tool family is neither exec nor a known non-exec family
+  | 'E_UNKNOWN_FAMILY'   // tool family is neither exec nor a known non-exec family
+  | 'E_COMPARE';         // the tokeniser or comparison view threw while measuring the row
 
 class RowError extends Error {
   constructor(readonly code: ErrorCode, readonly id: string) {
@@ -98,6 +99,7 @@ function compare(cmd: string): Result {
   for (const stmt of stmts) {
     const old = tokeniseStatement(stmt);
     const view = comparisonView(stmt);
+    // Unresolved takes precedence: it can hide a mismatch in an earlier statement.
     if (view.kind !== 'view') return { verdict: 'unresolved', statements: stmts.length, reason: view.reason };
     const neu = view.words.map((w) => w.text);
     const same = old.length === neu.length && old.every((t, i) => t === neu[i]);
@@ -120,6 +122,17 @@ describe('#1065 parity scope rules (synthetic shapes, no command text)', () => {
     expect(code(row('Read', { command: '  ' }))).toBe('E_BAD_COMMAND');
     expect(code(row('Read', { command: 42 }))).toBe('E_BAD_COMMAND');
     expect(code(row('Bash', { command: '' }))).toBe('E_BAD_COMMAND');
+    expect(code(row('Read', { command: null }))).toBe('E_BAD_COMMAND');
+    expect(code(row('Read', { command: undefined }))).toBe('E_BAD_COMMAND');
+    expect(code(row('Read', { command: {} }))).toBe('E_BAD_COMMAND');
+    // alias command keys count the same as `command`
+    expect(code(row('Read', { cmd: '' }))).toBe('E_BAD_COMMAND');
+    expect(code(row('Read', { input: {} }))).toBe('E_BAD_COMMAND');
+  });
+  it('args that are not a plain object fail', () => {
+    expect(code(row('Read', null))).toBe('E_NO_ARGS');
+    expect(code(row('Read', []))).toBe('E_NO_ARGS');
+    expect(code(row('Read', 's'))).toBe('E_NO_ARGS');
   });
   it('missing args, missing tool, unknown family and no command key fail', () => {
     expect(code(row('Read', undefined))).toBe('E_NO_ARGS');
@@ -154,8 +167,13 @@ describe('#1065 Phase 1 word parity (LOG corpus rows, measurement only)', () => 
   beforeAll(() => {
     for (const f of measured) {
       if (results.has(f.id)) continue;
-      const c = classify(f);
-      if (c.kind === 'shell') results.set(f.id, compare(c.cmd));
+      try {
+        const c = classify(f);
+        if (c.kind === 'shell') results.set(f.id, compare(c.cmd));
+      } catch {
+        // Never forward the callee's message or stack: a code and the id only.
+        results.set(f.id, { error: `E_COMPARE ${f.id}` });
+      }
     }
     // Fail closed for every test, so a `-t` run that selects one passing row
     // still fails when any other row is unreadable.
