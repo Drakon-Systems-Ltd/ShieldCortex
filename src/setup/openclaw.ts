@@ -19,6 +19,7 @@ import {
   resolveRealtimePluginInstallPath,
   resolveRealtimeProjectDir,
   readRealtimeProjectManifest,
+  readRealtimePluginEnabledState,
   findEoverrideRiskPins,
   findLatentEoverridePins,
   stripManagedPinsFromManifest,
@@ -60,6 +61,7 @@ import {
   managedManifestTarget,
   managedManifestTargetStillHolds,
   noRecordPinDoor,
+  readSelectedManagedManifest,
   readBoundManifest,
   boundManifestUnchanged,
   type BoundManifestRead,
@@ -2914,9 +2916,16 @@ export async function repairOpenClawManagedPins(
   }
   const spawnEnv = openClawChildEnv({}, home);
 
-  // 4. Re-enable if it was auto-disabled.
+  // 4. Re-enable if it was auto-disabled. PR A (F5): its result is kept — a
+  //    failed enable is never reported as "re-enabled" (checked at the end,
+  //    after the reinstall, together with a fresh read of the config).
+  let enableFailed: string | null = null;
   if (disabled) {
-    runOpenClaw(openclawBin, ['plugins', 'enable', pluginId], { env: spawnEnv, timeout: 30000 });
+    const enabled = runOpenClaw(openclawBin, ['plugins', 'enable', pluginId], { env: spawnEnv, timeout: 30000 });
+    if (enabled.status !== 0) {
+      // Fixed text only: the child's output can carry host text.
+      enableFailed = enabled.error ? 'it could not be run' : enabled.signal ? `stopped by ${enabled.signal}` : `exit ${String(enabled.status)}`;
+    }
   }
 
   // 5. Reinstall so OpenClaw recomputes a consistent manifest (re-derives the
@@ -2939,11 +2948,29 @@ export async function repairOpenClawManagedPins(
     return { status: 'failed', message: `Reinstall exited 0, but ${landed.summary}. Run \`openclaw ${ranArgs.join(' ')}\` then \`openclaw gateway restart\`. Manifest backup: ${manifestPath}.repair-backup-${ts}` };
   }
 
-  // 6. Verify no residual drift.
-  const after = readRealtimeProjectManifest(home);
-  const residual = after ? findEoverrideRiskPins(after) : [];
+  // 6. Verify no residual drift. PR A (F6): in the managed manifest of the
+  //    copy OpenClaw now selects, read tri-state — a manifest that is missing
+  //    or cannot be read is "not verified", never "no residual drift".
+  const after = readSelectedManagedManifest(home);
+  if (after.state !== 'present') {
+    return { status: 'failed', message: `Reinstall landed v${landed.version}, but the managed pins could not be verified afterwards: the package.json of the managed project holding the copy OpenClaw selected ${after.state === 'unknown' && after.why === 'manifest' ? after.reason : 'could not be found'}. The manifest backup from this run is kept beside it. Check it: \`shieldcortex doctor\`.` };
+  }
+  const residual = findEoverrideRiskPins(after.manifest);
   if (residual.length > 0) {
     return { status: 'failed', message: `Reinstall succeeded but pins still drift: ${residual.map((r) => r.name).join(', ')}. Backup: ${manifestPath}.repair-backup-${ts}` };
+  }
+
+  // 7. PR A (F5): the plugin must not be disabled now. A failed enable, a
+  //    config that still disables it, or a config that cannot be read is not
+  //    a heal.
+  const config = readRealtimePluginEnabledState(home);
+  if (enableFailed !== null || config.state !== 'not-disabled') {
+    const why = enableFailed !== null
+      ? `\`openclaw plugins enable ${pluginId}\` failed (${enableFailed})`
+      : config.state === 'unknown'
+        ? `OpenClaw config could not be checked (~/.openclaw/openclaw.json ${config.reason})`
+        : 'OpenClaw config still disables the plugin';
+    return { status: 'failed', message: `Reconciled the pins and the plugin is at v${landed.version}, but it is not confirmed enabled: ${why}. Run \`openclaw plugins enable ${pluginId}\`, then \`openclaw gateway restart\`, then \`shieldcortex doctor\` to confirm.` };
   }
 
   const parts = [`Reconciled ${latentPins.length} override-shadowed pin(s)`];
