@@ -14,7 +14,7 @@ All notable changes to this project will be documented in this file.
 - **Intel Macs no longer get local embeddings (#1201).** `onnxruntime-node` stopped shipping a macOS x64 build in 1.24, so on an Intel Mac the optional embeddings package installs but cannot load: the import fails before any model download. Memories are still saved and found by keyword search. `shieldcortex doctor` now says so on every Intel Mac, fresh install or upgrade: the Optional ML stack row warns that `onnxruntime-node` has no native build for darwin/x64 (exit 0; exit 1 under `--strict`), and the Embeddings and Semantic coverage rows no longer promise a model download or an embed-backfill that cannot run (Semantic coverage still shows how many memories have no vector, as information only). Doctor finds this by checking for the platform's binding file inside `onnxruntime-node`; it does not load it. Setting `SHIELDCORTEX_SKIP_EMBEDDINGS=1` acknowledges it and turns the row into an info line. Apple silicon Macs, Linux x64 and arm64, and Windows x64 and arm64 are unaffected; the exception is x64 Node running under Rosetta on Apple silicon, which also reports darwin/x64 and is fixed by installing arm64 Node.
 
 ### Performance
-- perf(guard): linear scan for two package-install rows; no verdict change (refs #519, #1065)
+- **Action Guard: long commands made of package-manager words no longer take time that grows with the square of their length (#519).** No verdict changes.
 
 ## [5.22.2] - 2026-11-29
 
