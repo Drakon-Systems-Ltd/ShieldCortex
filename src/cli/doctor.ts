@@ -1279,13 +1279,17 @@ function missingTriggerFix(state: Exclude<ProjectImmutabilityTriggerState, 'ship
  * the first bad seq), or unchained (warn: this database has no chain yet).
  * An inconsistent ledger is a warning only when every problem is the legacy
  * project backfill and the database has the trigger that prevents recurrence.
+ * Rows with the old hook writer's shape stay a fail (shape cannot prove the
+ * fault is historical). A count of hook audit rows that were not written
+ * makes an otherwise clean row a warning.
  * A pass is local only: it never claims completeness or that the whole chain
  * was not rewritten; `ledger verify` prints the full limits statement.
  */
 export async function checkChainedLedger(opts: { dbPath?: string } = {}): Promise<CheckResult> {
   const label = 'Chained ledger';
   const {
-    verifyLedger, summariseLedgerReport, allProblemsAreLegacyProjectBackfill, allProblemsHaveLegacyCause, LEGACY_HOOK_ROW_EXPLANATION,
+    verifyLedger, summariseLedgerReport, allProblemsAreLegacyProjectBackfill, hasLegacyUnchainedHookRows, LEGACY_HOOK_ROW_EXPLANATION,
+    unwrittenHookAuditRowCount, UNWRITTEN_HOOK_AUDIT_ROWS_EXPLANATION,
   } = await import('../defence/ledger/verify.js');
   const { resolveLedgerConfig } = await import('../defence/ledger/config.js');
   // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -1320,18 +1324,17 @@ export async function checkChainedLedger(opts: { dbPath?: string } = {}): Promis
           ? `${fix} The cause cannot recur while the protecting trigger is present: the trigger now refuses those changes.`
           : `${fix} ${missingTriggerFix(triggerState as Exclude<ProjectImmutabilityTriggerState, 'shipped'>)}` };
       }
-      if (allProblemsHaveLegacyCause(report)) {
-        // Every problem has a named cause, and at least one is a legacy
-        // unchained hook row (the whole-backfill case returned above). A
-        // backfill problem in the mix still needs its protecting trigger.
-        const backfillInMix = report.problems.some((p) => p.cause === 'legacy-project-backfill');
-        const triggerState = backfillInMix ? projectImmutabilityTriggerState(db) : 'shipped';
-        const fix = `Every problem has a named legacy cause. ${LEGACY_HOOK_ROW_EXPLANATION} \`shieldcortex ledger verify\` shows the row ids.`;
-        return triggerState === 'shipped'
-          ? { label, status: 'warn', message, fix }
-          : { label, status: 'fail', message, fix: `${fix} ${missingTriggerFix(triggerState as Exclude<ProjectImmutabilityTriggerState, 'shipped'>)}` };
-      }
-      return { label, status: 'fail', message, fix: 'Run `shieldcortex ledger verify` for the full report; the audit history in this database was edited or rows were removed' };
+      // A legacy-unchained-hook-row cause is matched on row shape alone, and a
+      // row written today by an old copy has the same shape. It explains the
+      // failure; it never downgrades it.
+      const fullReport = 'Run `shieldcortex ledger verify` for the full report; the audit history in this database was edited or rows were removed';
+      return { label, status: 'fail', message, fix: hasLegacyUnchainedHookRows(report)
+        ? `${fullReport}. Rows with the old hook writer's shape: ${LEGACY_HOOK_ROW_EXPLANATION} \`shieldcortex ledger verify\` shows the row ids.`
+        : fullReport };
+    }
+    // Lost hook audit coverage never reads as a clean pass.
+    if (unwrittenHookAuditRowCount(report) !== null) {
+      return { label, status: 'warn', message, fix: `Hook audit rows not written: ${UNWRITTEN_HOOK_AUDIT_ROWS_EXPLANATION} \`shieldcortex ledger verify\` shows the count by reason.` };
     }
     if (report.status === 'unchained') return { label, status: 'warn', message };
     return { label, status: 'pass', message };

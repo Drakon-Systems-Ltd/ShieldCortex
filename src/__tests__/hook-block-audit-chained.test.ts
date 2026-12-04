@@ -14,10 +14,15 @@
  *     CONSISTENT, through the real `ledger verify` command too;
  *   - with no chain writer available and the chain started, the hook does not
  *     forge an unchained row; before the chain starts it still writes one;
- *   - historical rows of the exact pre-fix shape are reported as
+ *   - every hook audit row that is NOT written (no writer with the chain
+ *     started, unreadable chain state, failed fallback insert, failed chained
+ *     append) is counted once in a durable record that `ledger verify` and
+ *     doctor show, and the hook never throws;
+ *   - rows of the exact pre-fix shape are reported as
  *     `unchained-row-after-start` with cause `legacy-unchained-hook-row`
- *     (still INCONSISTENT, exit 1, doctor warn), never rewritten; a row of
- *     any other shape stays an unexplained problem (doctor fail).
+ *     (still INCONSISTENT, exit 1, doctor FAIL: shape cannot prove the fault
+ *     is historical), never rewritten; a row of any other shape, including
+ *     one with a NULL reason, stays an unexplained problem.
  *
  * Hermetic: isolated HOME + SHIELDCORTEX_CONFIG_DIR + SHIELDCORTEX_AUDIT_DIR,
  * temp DBs, netguard on fetch. Payloads are synthetic. Needs `npm run build:ts`
@@ -37,6 +42,12 @@ import {
   summariseLedgerReport,
   allProblemsHaveLegacyCause,
   allProblemsAreLegacyProjectBackfill,
+  insertChainedAuditRow,
+  noteAuditWriteFailure,
+  unwrittenHookAuditRowCount,
+  HOOK_AUDIT_LOSS_TABLE,
+  __setLedgerFaultForTests,
+  __resetLedgerStateForTests,
 } from '../defence/ledger/index.js';
 import { runLedgerCommand } from '../cli/ledger.js';
 import { checkChainedLedger } from '../cli/doctor.js';
@@ -106,6 +117,7 @@ describe('hook block-audit rows go through the chained append', () => {
   });
 
   afterEach(() => {
+    __resetLedgerStateForTests();
     restoreStderr?.();
     restoreStderr = null;
     if (realFetch) globalThis.fetch = realFetch;
@@ -121,6 +133,17 @@ describe('hook block-audit rows go through the chained append', () => {
   function auditRows(): Array<Record<string, unknown>> {
     return db.prepare('SELECT * FROM defence_audit ORDER BY id').all() as Array<Record<string, unknown>>;
   }
+
+  function lossRecord(): Array<{ reason_class: string; count: number }> {
+    const t = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(HOOK_AUDIT_LOSS_TABLE);
+    if (!t) return [];
+    return db.prepare(`SELECT reason_class, count FROM ${HOOK_AUDIT_LOSS_TABLE} ORDER BY reason_class`).all() as Array<{ reason_class: string; count: number }>;
+  }
+
+  const FALLBACK_FIELDS = {
+    project: 'shieldcortex', sourceType: 'hook', sourceIdentifier: 'session-end-hook',
+    reason: 'defence_pipeline_unavailable: dist build missing', indicators: [], patterns: [],
+  };
 
   function cli(args: string[]): { code: number; out: string } {
     let out = '';
@@ -190,6 +213,138 @@ describe('hook block-audit rows go through the chained append', () => {
     expect(verifyLedger(db).status).toBe('consistent');
   });
 
+  it('with no chain writer and the chain started, the lost row is counted durably and shown by verify and doctor', async () => {
+    initDatabase(dbPath);
+    closeDatabase();
+    const headBefore = db.prepare('SELECT head_seq, head_hash FROM ledger_meta WHERE id = 1').get();
+    expect(() => __writeBlockAuditForTests(db, FALLBACK_FIELDS, null)).not.toThrow();
+    expect(() => __writeBlockAuditForTests(db, FALLBACK_FIELDS, null)).not.toThrow();
+
+    // No raw row, the chain did not move, and each loss was counted once.
+    expect(auditRows()).toHaveLength(0);
+    expect(db.prepare('SELECT head_seq, head_hash FROM ledger_meta WHERE id = 1').get()).toEqual(headBefore);
+    expect(lossRecord()).toEqual([{ reason_class: 'chain-writer-unavailable', count: 2 }]);
+
+    // Durable: a fresh connection (the hook process has exited) still sees it.
+    const reader = new Database(dbPath, { readonly: true });
+    try {
+      const report = verifyLedger(reader);
+      expect(report.status).toBe('consistent');
+      expect(report.unwrittenHookAuditRows).toHaveLength(1);
+      expect(report.unwrittenHookAuditRows[0]).toMatchObject({ reasonClass: 'chain-writer-unavailable', count: 2 });
+      expect(unwrittenHookAuditRowCount(report)).toBe(2);
+      expect(summariseLedgerReport(report)).toContain('2 hook audit row(s) not written');
+      expect(formatLedgerReport(report)).toContain('chain-writer-unavailable: 2 row(s) not written');
+    } finally {
+      reader.close();
+    }
+
+    // Exit code stays tied to chain consistency; the text shows the loss.
+    const { code, out } = cli([]);
+    expect(code).toBe(0);
+    expect(out).toContain('Hook audit rows not written');
+
+    const doctor = await checkChainedLedger({ dbPath });
+    expect(doctor.status).toBe('warn');
+    expect(doctor.message).toContain('2 hook audit row(s) not written');
+  });
+
+  it('a failed chained append does not throw, changes nothing in the ledger, and the loss is counted once', async () => {
+    initDatabase(dbPath);
+    closeDatabase();
+    const chain = { insertChainedAuditRow, noteAuditWriteFailure };
+    // One good chained row first, so there is a head to compare against.
+    __writeBlockAuditForTests(db, FALLBACK_FIELDS, chain);
+    const rowsBefore = auditRows();
+    expect(rowsBefore).toHaveLength(1);
+    const metaBefore = db.prepare('SELECT * FROM ledger_meta WHERE id = 1').get();
+    const markersBefore = db.prepare('SELECT * FROM ledger_marker ORDER BY seq').all();
+
+    // Synthetic writer failure between the INSERT and the chain finalise.
+    __setLedgerFaultForTests(() => { throw new Error('synthetic audit write failure'); });
+    expect(() => __writeBlockAuditForTests(db, FALLBACK_FIELDS, chain)).not.toThrow();
+    __setLedgerFaultForTests(null);
+
+    // No partial ledger change: the append rolled back as a whole.
+    expect(auditRows()).toEqual(rowsBefore);
+    expect(db.prepare('SELECT * FROM ledger_meta WHERE id = 1').get()).toEqual(metaBefore);
+    expect(db.prepare('SELECT * FROM ledger_marker ORDER BY seq').all()).toEqual(markersBefore);
+    expect(stderr.join('')).toContain('audit row not written (chained append failed)');
+    expect(lossRecord()).toEqual([{ reason_class: 'chained-append-failed', count: 1 }]);
+
+    // Counted exactly once: the next good chained write in this process does
+    // NOT also add a lost-coverage marker for the same event.
+    __writeBlockAuditForTests(db, FALLBACK_FIELDS, chain);
+    const report = verifyLedger(db);
+    expect(report.status).toBe('consistent');
+    expect(report.lostCoverage).toEqual([]);
+    expect(unwrittenHookAuditRowCount(report)).toBe(1);
+    expect(auditRows()).toHaveLength(2);
+
+    const doctor = await checkChainedLedger({ dbPath });
+    expect(doctor.status).toBe('warn');
+  });
+
+  it('an unreadable chain state writes no raw row and records the loss', () => {
+    // A database whose ledger_meta cannot be inspected the way the hook reads
+    // it (no `id` column): the state is unknown, not "not started".
+    const oddPath = path.join(tempDir, 'odd.db');
+    const odd = new Database(oddPath);
+    try {
+      odd.exec(fs.readFileSync(schemaPath, 'utf-8'));
+      odd.exec('DROP TABLE ledger_meta; CREATE TABLE ledger_meta (note TEXT);');
+      expect(() => __writeBlockAuditForTests(odd, FALLBACK_FIELDS, null)).not.toThrow();
+      expect((odd.prepare('SELECT COUNT(*) AS c FROM defence_audit').get() as { c: number }).c).toBe(0);
+      expect(odd.prepare(`SELECT reason_class, count FROM ${HOOK_AUDIT_LOSS_TABLE}`).all())
+        .toEqual([{ reason_class: 'chain-state-unknown', count: 1 }]);
+      expect(stderr.join('')).toContain('audit row not written (chain-state-unknown)');
+    } finally {
+      odd.close();
+    }
+  });
+
+  it('a missing ledger_meta row with surviving marker rows still counts as a started chain', () => {
+    initDatabase(dbPath);
+    closeDatabase();
+    db.prepare('DELETE FROM ledger_meta').run();
+    expect((db.prepare('SELECT COUNT(*) AS c FROM ledger_marker').get() as { c: number }).c).toBeGreaterThan(0);
+    expect(() => __writeBlockAuditForTests(db, FALLBACK_FIELDS, null)).not.toThrow();
+    expect(auditRows()).toHaveLength(0);
+    expect(lossRecord()).toEqual([{ reason_class: 'chain-writer-unavailable', count: 1 }]);
+  });
+
+  it('a failed fallback insert before the chain starts records the loss', () => {
+    // No ledger tables and a defence_audit too old for the audit columns.
+    const oldPath = path.join(tempDir, 'old.db');
+    const old = new Database(oldPath);
+    try {
+      old.exec('CREATE TABLE defence_audit (id INTEGER PRIMARY KEY, timestamp TEXT)');
+      expect(() => __writeBlockAuditForTests(old, FALLBACK_FIELDS, null)).not.toThrow();
+      expect((old.prepare('SELECT COUNT(*) AS c FROM defence_audit').get() as { c: number }).c).toBe(0);
+      expect(old.prepare(`SELECT reason_class, count FROM ${HOOK_AUDIT_LOSS_TABLE}`).all())
+        .toEqual([{ reason_class: 'fallback-insert-failed', count: 1 }]);
+      const report = verifyLedger(old);
+      expect(report.status).toBe('unchained');
+      expect(unwrittenHookAuditRowCount(report)).toBe(1);
+    } finally {
+      old.close();
+    }
+  });
+
+  it('a database that cannot be written at all leaves stderr as the only signal, and still does not throw', () => {
+    initDatabase(dbPath);
+    closeDatabase();
+    const readOnly = new Database(dbPath, { readonly: true });
+    try {
+      expect(() => __writeBlockAuditForTests(readOnly, FALLBACK_FIELDS, null)).not.toThrow();
+      expect(stderr.join('')).toContain('audit row not written (fallback-transaction-failed (loss not recorded))');
+    } finally {
+      readOnly.close();
+    }
+    expect(auditRows()).toHaveLength(0);
+    expect(lossRecord()).toEqual([]);
+  });
+
   it('with no chain writer and no chain yet, the raw row is still written (it becomes unchained history)', () => {
     __writeBlockAuditForTests(db, {
       project: null, sourceType: 'hook', sourceIdentifier: 'stop-hook',
@@ -225,8 +380,12 @@ describe('hook block-audit rows go through the chained append', () => {
       const { code } = cli([]);
       expect(code).toBe(1);
 
+      // Shape cannot prove the fault is historical: doctor keeps failing, and
+      // its fix text says what the rows are and what to do.
       const doctor = await checkChainedLedger({ dbPath });
-      expect(doctor.status).toBe('warn');
+      expect(doctor.status).toBe('fail');
+      expect(doctor.fix).toContain('do not delete or edit the rows');
+      expect(doctor.fix).toContain('Shape does not identify the writer');
 
       // Verify and doctor are read-only: the rows are exactly as they were.
       expect(db.prepare('SELECT * FROM defence_audit ORDER BY id').all()).toEqual(before);
@@ -268,6 +427,35 @@ describe('hook block-audit rows go through the chained append', () => {
 
       const doctor = await checkChainedLedger({ dbPath });
       expect(doctor.status).toBe('fail');
+    });
+
+    it('a NULL reason on an otherwise matching row is unexplained, with a real first id', () => {
+      initDatabase(dbPath);
+      closeDatabase();
+      const legacyId = insertPreFixHookRow(db);
+      const nullId = insertPreFixHookRow(db);
+      db.prepare('UPDATE defence_audit SET reason = NULL WHERE id = ?').run(nullId);
+
+      const report = verifyLedger(db);
+      const unexplained = report.problems.filter((p) => p.cause === undefined);
+      expect(unexplained).toHaveLength(1);
+      expect(unexplained[0].detail).toBe(
+        `1 defence_audit row(s) without chain columns were written after the chain started (first id ${nullId})`,
+      );
+      const legacy = report.problems.filter((p) => p.cause === 'legacy-unchained-hook-row');
+      expect(legacy).toHaveLength(1);
+      expect(legacy[0].detail).toContain(`(ids ${legacyId})`);
+      expect(allProblemsHaveLegacyCause(report)).toBe(false);
+    });
+
+    it('the reason prefixes are case-exact', () => {
+      initDatabase(dbPath);
+      closeDatabase();
+      const id = insertPreFixHookRow(db, { reason: 'refused AUTO-capture: memory_directive (x)' });
+      const report = verifyLedger(db);
+      expect(report.problems).toHaveLength(1);
+      expect(report.problems[0].cause).toBeUndefined();
+      expect(report.problems[0].detail).toContain(`first id ${id}`);
     });
   });
 });

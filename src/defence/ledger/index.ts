@@ -31,7 +31,9 @@ export {
   allProblemsAreLegacyProjectBackfill,
   allProblemsHaveLegacyCause,
   hasLegacyUnchainedHookRows,
+  unwrittenHookAuditRowCount,
   LEGACY_UNCHAINED_HOOK_ROW_SQL,
+  HOOK_AUDIT_LOSS_TABLE,
   LEDGER_LIMITS_STATEMENT,
   CHECKPOINT_COMMITMENT,
 } from './verify.js';

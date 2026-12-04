@@ -289,11 +289,20 @@ What this does not cover:
 
 ShieldCortex 5.22.2 and earlier wrote the hook's audit row for a refused auto-capture (and for a hook whose defence pipeline could not run) without chain columns. On a database whose chain had started, `shieldcortex ledger verify` reports those rows as `unchained-row-after-start`.
 
-From the next release the hook writes those rows into the chain, and `ledger verify` recognises rows of the old writer's exact shape: every chain column empty, a `BLOCK` with the writer's fixed values, a hook source (`session-end-hook`, `pre-compact-hook`, `stop-hook` or `hook`), and a reason that starts `Refused auto-capture:`, `pipeline_error:` or is `defence_pipeline_unavailable: dist build missing`. It lists them with cause `legacy-unchained-hook-row` and their row ids.
+From the next release the hook writes those rows into the chain, and `ledger verify` recognises rows of the old writer's exact shape: every chain column empty, a `BLOCK` with the writer's fixed values, a hook source (`session-end-hook`, `pre-compact-hook`, `stop-hook` or `hook`), and a reason that starts `Refused auto-capture:`, `pipeline_error:` or is `defence_pipeline_unavailable: dist build missing`. The reason prefixes are matched case-exactly, and a row with no reason is not matched. It lists them with cause `legacy-unchained-hook-row` and their row ids.
 
-- **The ledger still reads INCONSISTENT and `ledger verify` still exits 1.** The rows are outside the chain, so they are not tamper-evident and the classification does not vouch for them. It only says which writer produced rows of that shape.
-- **`shieldcortex doctor` warns instead of failing** when every problem in the report has a named legacy cause. Any other unchained row, or any other problem, still fails the row.
+- **The ledger still reads INCONSISTENT and `ledger verify` still exits 1.** The rows are outside the chain, so they are not tamper-evident and the classification does not vouch for them. It only says the rows have that writer's shape. Shape does not identify the writer or the time: an old copy still on the host writes rows of the same shape today.
+- **`shieldcortex doctor` still fails the `Chained ledger` row.** Its fix text names the shape and says what to do. Any other unchained row, or any other problem, fails the row as before.
 - **Do not delete or edit the rows.** They are refusal records with no memory content. Removing them would leave a different, unexplained trace, and editing the ledger to make it read consistent defeats the point of it. Update every ShieldCortex copy on the host so no new ones are written.
+
+### Hook audit rows that could not be written
+
+A hook never fails because its audit row could not be written, and it never writes a row outside a chain that has started. When the row is not written, the hook counts it in a small table in the same database, `ledger_pending_loss`: one row per reason (`chain-writer-unavailable`, `chain-state-unknown`, `fallback-insert-failed`, `chained-append-failed`, `fallback-transaction-failed`) with a count and the first and last time. It holds no memory content and no error text. The hook creates the table the first time it needs it.
+
+- `shieldcortex ledger verify` lists the counts under `Hook audit rows not written` (`unwrittenHookAuditRows` in `--json`). They do not change its status or exit code, the same as lost-coverage markers.
+- `shieldcortex doctor` warns on the `Chained ledger` row while a count is present.
+- The table is outside the chain, so the count is not tamper-evident, and nothing clears it yet.
+- If the database cannot be written at all (read-only, full, or locked past the timeout), the count cannot be recorded either. The hook's stderr line is then the only signal.
 
 <a id="policy-lock"></a>
 

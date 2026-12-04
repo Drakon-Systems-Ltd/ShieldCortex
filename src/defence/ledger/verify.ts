@@ -63,6 +63,9 @@ export interface LedgerProblem {
  *     Those rows are refusal records with no memory content; they are outside
  *     the chain, so they are not tamper-evident and nothing here vouches for
  *     them. The rows are reported, never rewritten, re-chained or deleted.
+ *     The match is on row SHAPE alone. A row written today by an old copy has
+ *     the same shape, so the cause does not prove the fault is historical and
+ *     never lowers a severity (doctor still fails).
  */
 export type LedgerProblemCause = 'legacy-project-backfill' | 'legacy-unchained-hook-row';
 
@@ -71,6 +74,11 @@ export type LedgerProblemCause = 'legacy-project-backfill' | 'legacy-unchained-h
  * NULL, a BLOCK with the writer's constant fields, a known hook identifier,
  * and one of its three reason forms. Anything that differs in any field stays
  * an unexplained `unchained-row-after-start`.
+ *
+ * The reason prefixes use GLOB, which is case-exact (LIKE is not). The
+ * expression is NULL for a row with a NULL `reason`: callers must test it
+ * with `IS TRUE` / `IS NOT TRUE`, never with a bare NOT, so such a row counts
+ * as unexplained.
  */
 export const LEGACY_UNCHAINED_HOOK_ROW_SQL = `(
   ledger_id IS NULL AND epoch IS NULL AND seq IS NULL AND prev_hash IS NULL
@@ -82,8 +90,8 @@ export const LEGACY_UNCHAINED_HOOK_ROW_SQL = `(
   AND source_attested IS NULL AND risk_modifier IS NULL
   AND source_identifier IN ('session-end-hook', 'pre-compact-hook', 'stop-hook', 'hook')
   AND (
-    (source_type = 'memory_candidate' AND reason LIKE 'Refused auto-capture: %')
-    OR (source_type = 'hook' AND (reason = 'defence_pipeline_unavailable: dist build missing' OR reason LIKE 'pipeline_error: %'))
+    (source_type = 'memory_candidate' AND reason GLOB 'Refused auto-capture: *')
+    OR (source_type = 'hook' AND (reason = 'defence_pipeline_unavailable: dist build missing' OR reason GLOB 'pipeline_error: *'))
   )
 )`;
 
@@ -91,7 +99,15 @@ const LEGACY_IDS_SHOWN = 20;
 
 const LEGACY_HOOK_ROW_EXPLANATION =
   'likely cause: the hook block-audit writer in ShieldCortex 5.22.2 or earlier wrote auto-capture refusal / fallback rows with a raw INSERT that skipped the chain; '
-  + 'the rows match that writer\'s exact shape, carry no memory content, and are not tamper-evident (outside the chain). Upgrade every copy on this host; do not delete or edit the rows.';
+  + 'the rows match that writer\'s exact shape, carry no memory content, and are not tamper-evident (outside the chain). '
+  + 'Shape does not identify the writer or the time: an old copy still on this host writes the same rows today. Upgrade every copy on this host; do not delete or edit the rows.';
+
+/**
+ * The table the hook writer (scripts/lib/save-memory.mjs) counts unwritten
+ * audit rows in. It is outside `defence_audit` and outside the chain; the hook
+ * creates it on first use, so it is absent on most databases.
+ */
+export const HOOK_AUDIT_LOSS_TABLE = 'ledger_pending_loss';
 
 export interface LedgerEpochInfo {
   epoch: number;
@@ -135,6 +151,12 @@ export interface LedgerReport {
   gaps: Array<{ epoch: number; fromSeq: number; toSeq: number }>;
   missingIntervals: Array<{ from: string; to: string | null; open: boolean; afterSeq: number; epoch: number }>;
   lostCoverage: Array<{ epoch: number; seq: number; from: string; to: string; reason: string; eventsLost: number | 'unknown' }>;
+  /**
+   * Hook audit rows that were not written, from the durable record the hook
+   * keeps (HOOK_AUDIT_LOSS_TABLE). Not chained: it is a count the hook left
+   * behind, not evidence. Like `lostCoverage` it never changes `status`.
+   */
+  unwrittenHookAuditRows: Array<{ reasonClass: string; firstAt: string | null; lastAt: string | null; count: number | 'unknown' }>;
   checkpoints: LedgerCheckpointInfo[];
   heartbeatIntervalMs: number;
   verifiedAt: string;
@@ -193,6 +215,24 @@ function unchainedStats(db: Database.Database, maxId: number | null): LedgerRepo
   return { count: u.c, maxId: maxId ?? u.m ?? 0, firstTimestamp: u.f, lastTimestamp: u.l, coverageStartsAt: null };
 }
 
+/** Read the hook's durable loss record. Never writes; an unreadable record is itself reported. */
+function readUnwrittenHookAuditRows(db: Database.Database): LedgerReport['unwrittenHookAuditRows'] {
+  if (!tableExists(db, HOOK_AUDIT_LOSS_TABLE)) return [];
+  try {
+    const rows = db.prepare(
+      `SELECT reason_class, first_at, last_at, count FROM ${HOOK_AUDIT_LOSS_TABLE} ORDER BY first_at, reason_class`,
+    ).all() as Array<{ reason_class: unknown; first_at: unknown; last_at: unknown; count: unknown }>;
+    return rows.map((r) => ({
+      reasonClass: String(r.reason_class),
+      firstAt: typeof r.first_at === 'string' ? r.first_at : null,
+      lastAt: typeof r.last_at === 'string' ? r.last_at : null,
+      count: typeof r.count === 'number' && Number.isInteger(r.count) && r.count > 0 ? r.count : 'unknown',
+    }));
+  } catch {
+    return [{ reasonClass: 'record-unreadable', firstAt: null, lastAt: null, count: 'unknown' }];
+  }
+}
+
 function emptyReport(heartbeatIntervalMs: number, now: number): LedgerReport {
   return {
     status: 'unchained',
@@ -207,6 +247,7 @@ function emptyReport(heartbeatIntervalMs: number, now: number): LedgerReport {
     gaps: [],
     missingIntervals: [],
     lostCoverage: [],
+    unwrittenHookAuditRows: [],
     checkpoints: [],
     heartbeatIntervalMs,
     verifiedAt: new Date(now).toISOString(),
@@ -226,6 +267,7 @@ export function verifyLedger(
   const now = opts.now ?? Date.now();
   const heartbeatIntervalMs = opts.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_MS;
   const report = emptyReport(heartbeatIntervalMs, now);
+  report.unwrittenHookAuditRows = readUnwrittenHookAuditRows(db);
   const problems = report.problems;
   const problem = (epoch: number | null, seq: number | null, kind: LedgerProblemKind, detail: string, cause?: LedgerProblem['cause']): void => {
     problems.push({ epoch, seq, kind, detail, ...(cause ? { cause } : {}) });
@@ -276,34 +318,38 @@ export function verifyLedger(
   if (meta) {
     const u = unchainedStats(db, meta.unchained_max_id);
     report.unchainedHistory = u ? { ...u, coverageStartsAt: meta.chain_started_at } : null;
-    const after = db.prepare('SELECT COUNT(*) AS c, MIN(id) AS m FROM defence_audit WHERE seq IS NULL AND id > ?')
-      .get(meta.unchained_max_id) as { c: number; m: number | null };
+    // One statement, so the total, the legacy count, the listed ids and the
+    // first unexplained id all come from the same rows. Rows with the exact
+    // shape of the hook block-audit writer that skipped the chain
+    // (scripts/lib/save-memory.mjs before this fix) get a named cause. They
+    // are still outside the chain — still a problem, still INCONSISTENT.
+    // `IS TRUE` / `IS NOT TRUE` are NULL-safe: a row the signature cannot
+    // decide (a NULL `reason`) is unexplained and gets a real first id.
+    const scope = 'seq IS NULL AND id > @maxId';
+    // Gate only (no number is taken from it): a database with no such rows
+    // never runs the signature, so one whose defence_audit predates a column
+    // the signature names verifies as before.
+    const anyAfter = db.prepare(`SELECT 1 FROM defence_audit WHERE ${scope} LIMIT 1`).get({ maxId: meta.unchained_max_id }) !== undefined;
+    const after = !anyAfter ? { c: 0, legacy: 0, firstOther: null, legacyIds: null } : db.prepare(`
+      SELECT COUNT(*) AS c,
+        COALESCE(SUM(CASE WHEN ${LEGACY_UNCHAINED_HOOK_ROW_SQL} IS TRUE THEN 1 ELSE 0 END), 0) AS legacy,
+        MIN(CASE WHEN ${LEGACY_UNCHAINED_HOOK_ROW_SQL} IS NOT TRUE THEN id END) AS firstOther,
+        (SELECT group_concat(id) FROM (
+          SELECT id FROM defence_audit WHERE ${scope} AND ${LEGACY_UNCHAINED_HOOK_ROW_SQL} IS TRUE ORDER BY id LIMIT ${LEGACY_IDS_SHOWN}
+        )) AS legacyIds
+      FROM defence_audit WHERE ${scope}
+    `).get({ maxId: meta.unchained_max_id }) as { c: number; legacy: number; firstOther: number | null; legacyIds: string | null };
     if (after.c > 0) {
-      // Split off the rows that carry the exact shape of the hook block-audit
-      // writer that skipped the chain (scripts/lib/save-memory.mjs before this
-      // fix). They are still outside the chain — still a problem, still
-      // INCONSISTENT — but they get a named cause instead of reading as an
-      // edit. Rows that do not match the signature exactly stay unexplained.
-      const legacy = db.prepare(
-        `SELECT COUNT(*) AS c, MIN(id) AS m FROM defence_audit WHERE seq IS NULL AND id > ? AND ${LEGACY_UNCHAINED_HOOK_ROW_SQL}`,
-      ).get(meta.unchained_max_id) as { c: number; m: number | null };
-      const shown = legacy.c > 0
-        ? (db.prepare(
-          `SELECT id FROM defence_audit WHERE seq IS NULL AND id > ? AND ${LEGACY_UNCHAINED_HOOK_ROW_SQL} ORDER BY id LIMIT ${LEGACY_IDS_SHOWN}`,
-        ).all(meta.unchained_max_id) as { id: number }[]).map((r) => r.id)
-        : [];
-      const ids = `${shown.join(', ')}${legacy.c > shown.length ? `, … (${legacy.c - shown.length} more)` : ''}`;
-      const other = after.c - legacy.c;
+      const other = after.c - after.legacy;
       if (other > 0) {
-        const firstOther = db.prepare(
-          `SELECT MIN(id) AS m FROM defence_audit WHERE seq IS NULL AND id > ? AND NOT (${LEGACY_UNCHAINED_HOOK_ROW_SQL})`,
-        ).get(meta.unchained_max_id) as { m: number | null };
         problem(null, null, 'unchained-row-after-start',
-          `${other} defence_audit row(s) without chain columns were written after the chain started (first id ${firstOther.m})`);
+          `${other} defence_audit row(s) without chain columns were written after the chain started (first id ${after.firstOther})`);
       }
-      if (legacy.c > 0) {
+      if (after.legacy > 0) {
+        const shown = (after.legacyIds ?? '').split(',').filter(Boolean).map(Number).sort((x, y) => x - y);
+        const ids = `${shown.join(', ')}${after.legacy > shown.length ? `, … (${after.legacy - shown.length} more)` : ''}`;
         problem(null, null, 'unchained-row-after-start',
-          `${legacy.c} defence_audit row(s) without chain columns were written after the chain started (ids ${ids})`,
+          `${after.legacy} defence_audit row(s) without chain columns were written after the chain started (ids ${ids})`,
           'legacy-unchained-hook-row');
       }
     }
@@ -567,8 +613,10 @@ export function allProblemsAreLegacyProjectBackfill(r: LedgerReport): boolean {
 
 /**
  * True only when the report is inconsistent and EVERY problem carries a named
- * legacy cause (any mix of them). Used to downgrade the doctor row from fail
- * to warn; the CLI still reports INCONSISTENT and exits 1.
+ * legacy cause (any mix of them). Wording only: it adds a clause to the
+ * one-line summary. It never lowers a severity — a legacy unchained hook row
+ * is matched on shape, which cannot prove the fault is historical, so doctor
+ * keeps failing and the CLI still reports INCONSISTENT and exits 1.
  */
 export function allProblemsHaveLegacyCause(r: LedgerReport): boolean {
   return r.status === 'inconsistent' && r.problems.length > 0 && r.problems.every((p) => p.cause !== undefined);
@@ -587,11 +635,32 @@ function displayDetail(p: LedgerProblem, wholeReportIsBackfill: boolean): string
     : p.detail;
 }
 
+/** Total of the hook's durable loss record, or null when there is none. */
+export function unwrittenHookAuditRowCount(r: LedgerReport): number | 'unknown' | null {
+  if (r.unwrittenHookAuditRows.length === 0) return null;
+  let total = 0;
+  for (const u of r.unwrittenHookAuditRows) {
+    if (u.count === 'unknown') return 'unknown';
+    total += u.count;
+  }
+  return total;
+}
+
+export const UNWRITTEN_HOOK_AUDIT_ROWS_EXPLANATION =
+  'a hook could not write these audit rows (the chain writer was unavailable, the chain state could not be read, or the write failed); '
+  + 'the events were counted, not recorded, and are not reconstructed. The count is kept outside the chain, so it is not tamper-evident. '
+  + 'Check that the installed ShieldCortex build is complete (`dist/` present) and that the database is writable.';
+
+function unwrittenSuffix(r: LedgerReport): string {
+  const n = unwrittenHookAuditRowCount(r);
+  return n === null ? '' : `; ${n} hook audit row(s) not written (lost coverage)`;
+}
+
 /** One-line summary used by the doctor row. */
 export function summariseLedgerReport(r: LedgerReport): string {
   if (r.status === 'unchained') {
     const n = r.unchainedHistory?.count ?? 0;
-    return `unchained — no chain in this database yet (${n} audit row(s) of unchained history); the chain starts the next time ShieldCortex opens it`;
+    return `unchained — no chain in this database yet (${n} audit row(s) of unchained history); the chain starts the next time ShieldCortex opens it${unwrittenSuffix(r)}`;
   }
   if (r.status === 'inconsistent') {
     const f = r.firstBad!;
@@ -602,7 +671,7 @@ export function summariseLedgerReport(r: LedgerReport): string {
         ? '; every problem is likely explained by a legacy project backfill (an older ShieldCortex copy, 5.2.1 or earlier, filled in project on chained rows; no digest field other than project changed)'
         : allExplained
           ? `; every problem has a named legacy cause (${[...new Set(r.problems.map((p) => p.cause))].join(', ')}); see \`shieldcortex ledger verify\``
-          : '');
+          : '') + unwrittenSuffix(r);
   }
   const head = r.head ? `head epoch ${r.head.epoch} seq ${r.head.seq}` : 'no head';
   const extras: string[] = [];
@@ -610,7 +679,7 @@ export function summariseLedgerReport(r: LedgerReport): string {
   if (r.missingIntervals.length) extras.push(`${r.missingIntervals.length} missing interval(s)`);
   if (r.lostCoverage.length) extras.push(`${r.lostCoverage.length} lost-coverage marker(s)`);
   if (r.epochs.length > 1) extras.push(`${r.epochs.length} epochs`);
-  return `consistent — ${r.chainedRows} chained row(s), ${head}${extras.length ? `; ${extras.join(', ')}` : ''}; local only, not independently committed`;
+  return `consistent — ${r.chainedRows} chained row(s), ${head}${extras.length ? `; ${extras.join(', ')}` : ''}${unwrittenSuffix(r)}; local only, not independently committed`;
 }
 
 /** Human-readable report (the CLI's default output). */
@@ -670,6 +739,12 @@ export function formatLedgerReport(r: LedgerReport): string {
   if (r.lostCoverage.length) {
     out.push('  Lost coverage (audit writes failed; the events were not recorded and are not reconstructed):');
     for (const l of r.lostCoverage) out.push(`    - ${l.from} → ${l.to}: ${l.eventsLost} event(s) lost — ${l.reason}`);
+  }
+  if (r.unwrittenHookAuditRows.length) {
+    out.push(`  Hook audit rows not written: ${UNWRITTEN_HOOK_AUDIT_ROWS_EXPLANATION}`);
+    for (const u of r.unwrittenHookAuditRows) {
+      out.push(`    - ${u.reasonClass}: ${u.count} row(s) not written, first ${u.firstAt ?? 'unknown'}, last ${u.lastAt ?? 'unknown'}`);
+    }
   }
   if (r.checkpoints.length) {
     out.push('  Retention checkpoints:');
