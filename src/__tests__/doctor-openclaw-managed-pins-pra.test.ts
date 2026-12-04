@@ -215,13 +215,17 @@ describe('PR A F2: a manifest doctor could not read is unknown, never "not insta
     expect(r.fix).not.toMatch(/shieldcortex openclaw repair/);
   });
 
-  it('disabled in config with no project on disk — fail, not "not installed"', async () => {
+  // r3 (Opus SHOULD-FIX-1): was `fail`. Confirmed nothing installed is the
+  // info skip whatever the config says, as the `OpenClaw plugin loaded` row
+  // reports it; disabled + unknown stays a fail (the test above).
+  it('disabled in config with CONFIRMED no project on disk — info skip, as the plugin-loaded row says', async () => {
     config(null, false);
 
     const r = await checkOpenClawManagedPinDrift(home);
 
-    expect(r.status).toBe('fail');
-    expect(r.message).toMatch(/DISABLED in OpenClaw config/);
+    expect(r.status).toBe('info');
+    expect(r.message).toBe('skipped (realtime plugin not installed)');
+    expect(r.fix).toBeUndefined();
   });
 
   it('openclaw.json is not strict JSON and the selected manifest is clean — warn (enabled state unknown), not a pass', async () => {
@@ -349,5 +353,95 @@ describe('PR A: host text in the new path lines is quoted and escaped — its ow
     expect(r.status).toBe('fail');
     assertContained([r]);
     expect(nextCommandForFailures(sanitiseDoctorRowsForDisplay([r]))).toBe('shieldcortex doctor --verbose');
+  });
+});
+
+describe('PR A r3 (Sol B4 / Opus BLOCKER-1): a symlinked HOME still shows `~/…` paths', () => {
+  /**
+   * The fixture HOME is a LINK to the temp dir and is never realpath'd — the
+   * macOS shape (`/var/folders/…` → `/private/var/folders/…`). The selected
+   * copy's project is located through real paths, so its File: line used to
+   * print the absolute real path.
+   */
+  let real: string;
+  let link: string;
+  beforeEach(() => {
+    real = home;
+    link = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sc-pra-link-')), 'home');
+    fs.symlinkSync(real, link);
+    home = link;
+    jest.spyOn(os, 'homedir').mockReturnValue(link);
+    expect(os.homedir()).toBe(link);
+    expect(fs.realpathSync(link)).not.toBe(link);
+  });
+  afterEach(() => {
+    fs.rmSync(path.dirname(link), { recursive: true, force: true });
+    home = real;
+  });
+
+  it('an unreadable selected manifest: the File: line is `~`-relative, never the real path', async () => {
+    oneSelected('{ nope');
+
+    const r = await checkOpenClawManagedPinDrift(home);
+
+    expect(r.status).toBe('warn');
+    expect(r.message).toContain('\nFile: "~/.openclaw/npm/projects/drakon-systems-shieldcortex-realtime-aaa/package.json"');
+    expect(r.message).not.toContain(fs.realpathSync(link));
+    expect(r.message).not.toContain(link);
+  });
+
+  it('the no-record door: its File: line is `~`-relative too', async () => {
+    project('drakon-systems-shieldcortex-realtime-aaa', '5.22.1', DRIFT);
+    config(null, true);
+
+    const r = await checkOpenClawManagedPinDrift(home);
+
+    expect(r.fix).toMatch(/\nFile: "~\/\.openclaw\/npm\/projects\/drakon-systems-shieldcortex-realtime-aaa\/package\.json"$/);
+    expect(r.fix).not.toContain(fs.realpathSync(link));
+  });
+});
+
+describe('PR A r3 (Sol S2): the no-record door\'s path can never form a command span', () => {
+  it('a backtick and $(…) in the project folder name: quoted and escaped in the fix; no `$` line and no NEXT carries it', async () => {
+    const name = 'drakon-systems-shieldcortex-realtime-`touch pwned`$(id)';
+    project(name, '5.22.1', DRIFT);
+    config(null, true);
+
+    const r = await checkOpenClawManagedPinDrift(home);
+
+    expect(r.status).toBe('warn');
+    expect(r.fix).toMatch(/No install record names the managed project/);
+    expect(r.fix!.split('\n')[1]).toBe('File: "~/.openclaw/npm/projects/drakon-systems-shieldcortex-realtime-\\u{60}touch pwned\\u{60}$(id)/package.json"');
+    const display = sanitiseDoctorRowsForDisplay([r]);
+    const human = formatDoctorReport(display, { width: 400, verbose: true }).join('\n');
+    const json = stringifyJsonTerminalSafe({ results: [r] }, 2)!;
+    for (const text of [human, json]) expect(text).not.toContain('`touch pwned`');
+    const commands = human.split('\n').filter((l) => /^\s*\$ /.test(l)).map((l) => l.trim());
+    expect(commands.length).toBeGreaterThan(0);
+    for (const c of commands) expect(c).not.toMatch(/touch pwned|\$\(id\)|\.openclaw\/npm/);
+    expect(nextCommandForFailures(display) ?? '').not.toMatch(/touch pwned|\$\(id\)/);
+  });
+});
+
+describe('PR A r3 (Opus SHOULD-FIX-1): disabled with nothing to measure is the info skip; disabled with unknowns stays a fail', () => {
+  it('disabled, and the selected copy\'s project has no package.json (confirmed) — info, as the plugin-loaded row says', async () => {
+    const p = oneSelected(CLEAN, false);
+    fs.unlinkSync(path.join(p.root, 'package.json'));
+
+    const r = await checkOpenClawManagedPinDrift(home);
+
+    expect(r).toEqual({ label: 'OpenClaw plugin pins', status: 'info', message: `skipped (${SELECTED_SOURCE} has no package.json, so there are no managed pins)` });
+  });
+
+  it('control: disabled with a manifest that is a link into another project — fail, the not-plain fix, no repair', async () => {
+    const p = oneSelected(DRIFT, false);
+    const other = project('other-managed-project', '5.22.1', CLEAN);
+    fs.unlinkSync(path.join(p.root, 'package.json'));
+    fs.symlinkSync(path.join(other.root, 'package.json'), path.join(p.root, 'package.json'));
+
+    const r = await checkOpenClawManagedPinDrift(home);
+
+    expect(r.status).toBe('fail');
+    expect(r.fix).toBe('Check it: `shieldcortex openclaw status`. Repair will not rewrite the managed pins here: the managed project\'s package.json is not a plain file in the folder holding the copy OpenClaw selected.');
   });
 });

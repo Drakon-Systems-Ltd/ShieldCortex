@@ -192,7 +192,8 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
     expect(r.fix).not.toMatch(/shieldcortex openclaw repair/);
     expect(r.fix).toMatch(/No install record names the managed project/);
     expect(r.fix).toMatch(/Remove dependencies\.peer .*then run `openclaw plugins install .*`, then `openclaw gateway restart`, then `shieldcortex doctor` to confirm/);
-    expect(r.fix).toMatch(/\nFile: ~\/\.openclaw\/npm\/projects\/drakon-systems-shieldcortex-realtime-aaa\/package\.json$/);
+    // PR A r3 (Sol S2): the path is quoted like every other host-text line.
+    expect(r.fix).toMatch(/\nFile: "~\/\.openclaw\/npm\/projects\/drakon-systems-shieldcortex-realtime-aaa\/package\.json"$/);
     expect(r.fix).not.toContain(home);
   });
 

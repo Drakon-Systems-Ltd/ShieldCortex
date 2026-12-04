@@ -237,7 +237,8 @@ describe('#260 r11: no verified copy in a managed project — refused, nothing w
     // are no managed pins of ITS to reconcile; the leftover managed project's
     // drift is not analysed (doctor: info, "not in a managed npm project").
     // (It used to analyse the leftover and refuse: "plugin folders disagree".)
-    expect(result.status).toBe('not-installed');
+    // r3: the honest status (was 'not-installed' in r2): a copy IS installed.
+    expect(result.status).toBe('no-managed-pins');
     expect(result.message).toBe('The copy OpenClaw selected is not in a managed npm project, so it has no managed pins; nothing to reconcile.');
     expect(fs.readFileSync(path.join(managed.root, 'package.json'))).toEqual(before);
     expect(backups(managed.root)).toEqual([]);
@@ -800,7 +801,8 @@ describe.each(['new', 'legacy'] as const)('#260 r15: dangling record heals, no r
     // The path is on its own detail line, `~`-relative; never on the command line.
     const lines = result.message.split('\n');
     expect(lines).toHaveLength(2);
-    expect(lines[1]).toBe('File: ~/.openclaw/npm/projects/drakon-systems-shieldcortex-realtime-aaa/package.json');
+    // PR A r3 (Sol S2): the path is quoted like every other host-text line.
+    expect(lines[1]).toBe('File: "~/.openclaw/npm/projects/drakon-systems-shieldcortex-realtime-aaa/package.json"');
     expect(lines[0]).not.toContain('.openclaw/npm');
     expect(result.message).not.toContain(home);
     // Doctor's advice is the same door.

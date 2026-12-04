@@ -6,12 +6,14 @@ import {
   resolveRealtimePluginInstallPath,
   readInstalledRealtimePluginVersion,
   resolveRealtimeProjectDir,
-  readRealtimeProjectManifest,
   findEoverrideRiskPins,
   findLatentEoverridePins,
   stripManagedPinsFromManifest,
-  isRealtimePluginDisabledInConfig,
+  readRealtimePluginDisabledState,
+  readRealtimePluginEnabledEvidence,
+  OPENCLAW_CONFIG_NOT_STRICT_JSON,
 } from '../integrations/openclaw-plugin-state.js';
+import { readManagedManifestAt } from '../integrations/openclaw-realtime-install.js';
 
 /**
  * Regression (2026-06-09): OpenClaw 2026.6.1 moved authoritative plugin state
@@ -224,29 +226,118 @@ describe('realtime managed-project manifest + disabled-state helpers', () => {
     expect(resolveRealtimeProjectDir(home)).toBe(root);
   });
 
-  it('readRealtimeProjectManifest reads the managed manifest (deps + overrides)', () => {
+  // PR A r3 (Opus NIT-3): the nullable / boolean readers these tests once
+  // covered had no production caller and were deleted; the same cases now
+  // run through the tri-state readers doctor and repair use.
+  it('readManagedManifestAt reads the managed manifest (deps + overrides)', () => {
     writeInstalledPackage(home, '4.32.8');
     writeProjectManifest({ dependencies: { hono: '4.12.23' }, overrides: { hono: '4.12.21' } });
-    const m = readRealtimeProjectManifest(home);
+    const r = readManagedManifestAt(resolveRealtimeProjectDir(home)!);
+    expect(r.state).toBe('present');
+    const m = r.state === 'present' ? r.manifest : null;
     expect(m?.dependencies).toEqual({ hono: '4.12.23' });
     expect(findEoverrideRiskPins(m)).toEqual([{ name: 'hono', dependencyVersion: '4.12.23', overrideVersion: '4.12.21' }]);
   });
 
-  it('readRealtimeProjectManifest returns null when nothing is installed', () => {
-    expect(readRealtimeProjectManifest(home)).toBeNull();
+  it('nothing installed: no project dir, and a project without package.json is absent (not unknown)', () => {
     expect(resolveRealtimeProjectDir(home)).toBeNull();
+    const root = projectRoot();
+    fs.mkdirSync(root, { recursive: true });
+    expect(readManagedManifestAt(root).state).toBe('absent');
   });
 
-  it('isRealtimePluginDisabledInConfig is true only when enabled===false', () => {
+  it('readManagedManifestAt: present-but-malformed pin maps are unknown; absent keys and nested overrides stay valid', () => {
+    const root = projectRoot();
+    const at = (m: unknown) => { writeProjectManifest(m); return readManagedManifestAt(root); };
+    for (const bad of [
+      { dependencies: false, overrides: { peer: '2.0.0' } },
+      { dependencies: ['hono'] },
+      { dependencies: { hono: 4 } },
+      { overrides: 'hono@4' },
+      { overrides: { hono: 4 } },
+      { openclaw: 'x' },
+      { openclaw: { managedPeerDependencies: 'hono' } },
+      { openclaw: { managedPeerDependencies: [1] } },
+    ]) {
+      const r = at(bad);
+      expect({ bad, state: r.state, kind: r.state === 'unknown' ? r.kind : null }).toEqual({ bad, state: 'unknown', kind: 'malformed' });
+    }
+    for (const ok of [{}, { name: 'x' }, { dependencies: {} }, { overrides: { hono: { '.': '4.12.21', zod: '3.0.0' } } }, { openclaw: {} }]) {
+      expect({ ok, state: at(ok).state }).toEqual({ ok, state: 'present' });
+    }
+  });
+
+  it('readManagedManifestAt: a link, a non-file, or a manifest resolving outside the project is not-plain', () => {
+    const root = projectRoot();
+    const other = writeProjectManifest({ dependencies: {} }, 'other');
+    fs.mkdirSync(root, { recursive: true });
+    fs.symlinkSync(path.join(other, 'package.json'), path.join(root, 'package.json'));
+    const linked = readManagedManifestAt(root);
+    expect(linked.state === 'unknown' ? linked.kind : linked.state).toBe('not-plain');
+    fs.unlinkSync(path.join(root, 'package.json'));
+    fs.mkdirSync(path.join(root, 'package.json'));
+    const dir = readManagedManifestAt(root);
+    expect(dir.state === 'unknown' ? dir.kind : dir.state).toBe('not-plain');
+  });
+
+  it('readRealtimePluginDisabledState: disabled with a scope only on an explicit disable', () => {
     writeConfig({ plugins: { entries: { 'shieldcortex-realtime': { enabled: false } } } });
-    expect(isRealtimePluginDisabledInConfig(home)).toBe(true);
+    expect(readRealtimePluginDisabledState(home)).toEqual({ state: 'disabled', scope: 'entry' });
+    writeConfig({ plugins: { enabled: false, entries: { 'shieldcortex-realtime': { enabled: true } } } });
+    expect(readRealtimePluginDisabledState(home)).toEqual({ state: 'disabled', scope: 'all-plugins' });
+    writeConfig({ plugins: { deny: ['shieldcortex-realtime'] } });
+    expect(readRealtimePluginDisabledState(home)).toEqual({ state: 'disabled', scope: 'denied' });
   });
 
-  it('isRealtimePluginDisabledInConfig is false when enabled, absent, or no config', () => {
-    expect(isRealtimePluginDisabledInConfig(home)).toBe(false); // no config file
+  it('readRealtimePluginDisabledState: not-disabled when enabled, absent, or no config (not evidence of enablement)', () => {
+    expect(readRealtimePluginDisabledState(home)).toEqual({ state: 'not-disabled' }); // no config file
+    expect(readRealtimePluginEnabledEvidence(home)).toEqual({ state: 'not-enabled', why: 'no-config' });
     writeConfig({ plugins: { entries: { 'shieldcortex-realtime': { enabled: true } } } });
-    expect(isRealtimePluginDisabledInConfig(home)).toBe(false);
+    expect(readRealtimePluginDisabledState(home)).toEqual({ state: 'not-disabled' });
     writeConfig({ plugins: { entries: {} } });
-    expect(isRealtimePluginDisabledInConfig(home)).toBe(false);
+    expect(readRealtimePluginDisabledState(home)).toEqual({ state: 'not-disabled' });
+  });
+
+  it('readRealtimePluginEnabledEvidence: enabled only on positive registration', () => {
+    const cases: Array<[unknown, unknown]> = [
+      [{}, { state: 'not-enabled', why: 'no-entry' }],
+      [{ plugins: { entries: {} } }, { state: 'not-enabled', why: 'no-entry' }],
+      [{ plugins: { entries: { 'shieldcortex-realtime': {} } } }, { state: 'not-enabled', why: 'not-registered' }],
+      [{ plugins: { entries: { 'shieldcortex-realtime': { enabled: true } } } }, { state: 'enabled' }],
+      [{ plugins: { allow: ['shieldcortex-realtime'], entries: { 'shieldcortex-realtime': {} } } }, { state: 'enabled' }],
+      [{ plugins: { entries: { 'shieldcortex-realtime': { enabled: false } } } }, { state: 'not-enabled', why: 'entry-disabled' }],
+      [{ plugins: { enabled: false, entries: { 'shieldcortex-realtime': { enabled: true } } } }, { state: 'not-enabled', why: 'all-plugins-disabled' }],
+      [{ plugins: { deny: ['shieldcortex-realtime'], entries: { 'shieldcortex-realtime': { enabled: true } } } }, { state: 'not-enabled', why: 'denied' }],
+      [{ plugins: { allow: ['other'], entries: { 'shieldcortex-realtime': { enabled: true } } } }, { state: 'not-enabled', why: 'not-allowed' }],
+    ];
+    for (const [cfg, want] of cases) {
+      writeConfig(cfg);
+      expect({ cfg, got: readRealtimePluginEnabledEvidence(home) }).toEqual({ cfg, got: want });
+    }
+  });
+
+  it('both config readers: what cannot be read or interpreted is unknown, never an answer', () => {
+    const dir = path.join(home, '.openclaw');
+    fs.mkdirSync(dir, { recursive: true });
+    const cases: Array<[string, RegExp]> = [
+      ['{ plugins: { entries: {} } }', /is not strict JSON/],
+      ['[]', /is not a JSON object/],
+      [JSON.stringify({ $include: './more.json' }), /\$include/],
+      [JSON.stringify({ plugins: { $include: './p.json' } }), /\$include/],
+      [JSON.stringify({ plugins: 'off' }), /cannot interpret/],
+      [JSON.stringify({ plugins: { enabled: 'false' } }), /cannot interpret/],
+      [JSON.stringify({ plugins: { entries: { 'shieldcortex-realtime': { enabled: 0 } } } }), /cannot interpret/],
+    ];
+    for (const [raw, reason] of cases) {
+      fs.writeFileSync(path.join(dir, 'openclaw.json'), raw);
+      const a = readRealtimePluginDisabledState(home);
+      const b = readRealtimePluginEnabledEvidence(home);
+      expect({ raw, a: a.state, b: b.state }).toEqual({ raw, a: 'unknown', b: 'unknown' });
+      expect(a.state === 'unknown' ? a.reason : '').toMatch(reason);
+    }
+    fs.writeFileSync(path.join(dir, 'openclaw.json'), '{ plugins: {} }');
+    const json5 = readRealtimePluginDisabledState(home);
+    expect(json5.state === 'unknown' ? json5.reason : '').toBe(OPENCLAW_CONFIG_NOT_STRICT_JSON);
+    expect(OPENCLAW_CONFIG_NOT_STRICT_JSON).toMatch(/rewriting it as strict JSON clears this/);
   });
 });
