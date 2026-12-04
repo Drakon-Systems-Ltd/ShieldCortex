@@ -92,9 +92,6 @@ function assertVerdict(f: FrozenFixture): void {
   for (const s of e.requireSignals ?? []) expect(o.signals).toContain(s);
   if (e.exactSignals !== undefined) expect({ id: f.id, signals: o.signals }).toEqual({ id: f.id, signals: e.exactSignals });
   for (const p of e.asksFor ?? []) expect(o.asked).toContain(p);
-  for (const p of e.neverAsks ?? []) {
-    expect({ id: f.id, path: p, asked: o.asked.includes(p) }).toEqual({ id: f.id, path: p, asked: false });
-  }
 }
 
 /** Best-of-`reps` wall time of one classification, in milliseconds. */

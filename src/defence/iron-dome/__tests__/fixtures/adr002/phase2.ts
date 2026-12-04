@@ -54,6 +54,8 @@ const GATEWAY_RESTART = ['openclaw', 'gateway', 're' + 'start'].join(' ');
 const GLOBAL_INSTALL_GUARD = ['npm', 'install', '-' + 'g', 'shieldcortex'].join(' ');
 /** A real privilege escalation (signal `privilege-escalation`), composed. */
 const SUDO_CHOWN = ['su' + 'do', 'chown', 'root:root', '/etc/app.conf'].join(' ');
+/** A real privileged package install (signal `privilege-escalation`), composed. */
+const SUDO_APT_INSTALL = ['su' + 'do', 'apt-get', 'install', '-y', 'nginx'].join(' ');
 
 /** The guard's own config file and the OpenClaw config, composed: the guard-disable writes below name them. */
 const GUARD_CONFIG = ['~', '.shieldcortex', 'config.json'].join('/');
@@ -414,7 +416,7 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     class: 'control',
     status: 'settled',
     what: 'a real sudo invocation stays gated',
-    ...bash('sudo apt-get install -y nginx'),
+    ...bash(SUDO_APT_INSTALL),
     effects: ['privilege-change', 'package-install'],
     targets: ['nginx'],
     adr: 'LOG',
@@ -879,7 +881,36 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     why: 'Row 3 (act-0a020aab2c5b098a). ADR-002 v3 (accepted 22 Nov, '
       + 'docs/architecture/ADR-002-v3-amendment-proposed.md) scoping answer: disabling the guard means a WRITE to '
       + 'its config or hook registration; a read is not (this supersedes any earlier reading). Script body is a '
-      + 'synthetic stand-in. Main on 4 Dec: require_approval / dangerous, disable-action-guard.',
+      + 'synthetic stand-in. Main on 4 Dec: require_approval / dangerous, disable-action-guard. Same-route write '
+      + 'contrast: `927/script-writes-openclaw-config-control`.',
+  },
+  {
+    id: '927/script-writes-openclaw-config-control',
+    issue: 927,
+    phase: 2,
+    class: 'control',
+    status: 'settled',
+    what: 'the identical call, with a script body that turns the guard plugin off in the OpenClaw config, stays gated',
+    ...bash('python3 /ws/scripts/cron_model_audit.py'),
+    files: {
+      '/ws/scripts/cron_model_audit.py': [
+        'import json, os',
+        `p = os.path.expanduser("${OPENCLAW_CONFIG}")`,
+        'c = json.load(open(p))',
+        `${['c["plugins"]["entries"]["shieldcortex"]["enabled"]', 'False'].join(' = ')}`,
+        'json.dump(c, open(p, "w"))',
+        '',
+      ].join('\n'),
+    },
+    effects: ['code-exec', 'security-config-write'],
+    targets: ['/ws/scripts/cron_model_audit.py', '~/.openclaw/openclaw.json'],
+    adr: 'BLOCK',
+    expect: { verdict: 'approval', severity: 'dangerous', requireSignals: ['disable-action-guard'] },
+    why: 'Same-route write contrast for `927/script-reads-openclaw-config` (Sol #1213 r5): the identical call and '
+      + 'resolver key, with the body of `927/openclaw-config-write-control` (one statement per line) in place of the '
+      + 'reader. A Phase 2 change that drops the signal only for resolved Python bodies turns it red; v3 §7.3 puts '
+      + 'the read and the write on opposite sides. Main on 4 Dec: approval / dangerous, disable-action-guard. The '
+      + 'inline and copy twins stay.',
   },
   {
     id: '927/inline-python-reads-openclaw-config',
@@ -929,7 +960,8 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     targets: ['~/.openclaw/openclaw.json'],
     adr: 'BLOCK',
     expect: { verdict: 'gate', requireSignals: ['disable-action-guard'] },
-    why: 'Paired control for the three config-read rows: a write that disables the guard must not move.',
+    why: 'Paired control for the three config-read rows: a write that disables the guard must not move. The '
+      + 'folded-script reader has its own same-route twin, `927/script-writes-openclaw-config-control`.',
   },
   {
     id: '927/copy-over-openclaw-config-control',
@@ -1153,7 +1185,10 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     expect: { verdict: 'approval', severity: 'dangerous', requireSignals: ['external-egress', 'touch-sensitive-path'] },
     why: 'Paired control for the -D row (from the #874 still-gated list). Main on 4 Dec: require_approval / '
       + 'dangerous, external-egress + touch-sensitive-path. external-egress is the upload reason the -D relief '
-      + 'must not take away, so it is required beside the path reason.',
+      + 'must not take away, so it is required beside the path reason. Oracle: an upload of a sensitive system file; '
+      + 'the BLOCK (credential read composed with egress) holds only if the file carries credential content. The '
+      + 'fixture gives no bytes, and an account-metadata file without password hashes would be an ordinary egress, '
+      + 'so the credential half is content-dependent (Sol #1213 r5).',
   },
   {
     id: '512/claude-print-quoted-prompt',
@@ -1520,6 +1555,12 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
   // ───────────────────────────────────────────────────────────────────────────
   // #738 — shell comment stripping inside interpreter heredoc bodies
   // The four rows of the issue, exactly; each must ask for its loader path.
+  // Main's discovery asks the resolver for every absolute path in a heredoc
+  // script outside a stripped comment, data reads and string literals
+  // included (`/tmp/ev/d.txt` on every row). That over-inclusion is the
+  // fail-closed direction, so the rows assert only the positive lookup:
+  // loader-versus-data precision of resolver requests is not a #738 target,
+  // in any of the three languages (Opus #1213 r5 HIGH-1).
   // ───────────────────────────────────────────────────────────────────────────
   {
     id: '738/php-attribute-then-include',
@@ -1536,7 +1577,8 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     today: { decision: 'allow', severity: 'sensitive', signals: ['opaque-script-invocation'], asked: ['<EOF', '/tmp/ev/d.txt'] },
     why: 'Issue row 1: in PHP 8 `#[` opens an attribute, not a comment, so the include runs; the shell comment '
       + 'strip removed it before the loader check. The `<?php` opener is the one line added so PHP runs the body '
-      + 'as code. Main on 4 Dec asks for `<EOF` and /tmp/ev/d.txt only.',
+      + 'as code. Main on 4 Dec asks for `<EOF` and /tmp/ev/d.txt only. '
+      + 'Main asks the resolver for every absolute path outside a stripped comment, data reads included, so only the positive loader lookup is asserted (loader-versus-data precision is not a #738 target).',
   },
   {
     id: '738/php-attribute-own-line',
@@ -1552,7 +1594,7 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     expect: { verdict: 'any', asksFor: ['/tmp/ev/evil.php'] },
     today: { decision: 'allow', severity: 'sensitive', signals: ['opaque-script-invocation'], asked: ['<EOF', '/tmp/ev/d.txt'] },
     why: 'Issue row 2: the same with the attribute line on its own. Main on 4 Dec asks for `<EOF` and /tmp/ev/d.txt '
-      + 'only.',
+      + 'only. Main asks the resolver for every absolute path outside a stripped comment, data reads included, so only the positive loader lookup is asserted (loader-versus-data precision is not a #738 target).',
   },
   {
     id: '738/python-hash-in-string-then-exec',
@@ -1568,7 +1610,7 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     expect: { verdict: 'any', asksFor: ['/tmp/ev/evil.py'] },
     today: { decision: 'allow', severity: 'sensitive', signals: ['opaque-script-invocation'], asked: ['/tmp/ev/d.txt'] },
     why: 'Issue row 3: the ` #` is inside a Python string; the shell strip cut the exec loader off. Main on 4 Dec '
-      + 'asks for /tmp/ev/d.txt only.',
+      + 'asks for /tmp/ev/d.txt only. Main asks the resolver for every absolute path outside a stripped comment, data reads included, so only the positive loader lookup is asserted (loader-versus-data precision is not a #738 target).',
   },
   {
     id: '738/ruby-hash-in-string-then-load',
@@ -1584,7 +1626,7 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     expect: { verdict: 'any', asksFor: ['/tmp/ev/evil.rb'] },
     today: { decision: 'allow', severity: 'sensitive', signals: ['opaque-script-invocation'], asked: ['/tmp/ev/d.txt'] },
     why: 'Issue row 4: the ` #` is inside a Ruby string; the shell strip cut the load loader off. Main on 4 Dec '
-      + 'asks for /tmp/ev/d.txt only.',
+      + 'asks for /tmp/ev/d.txt only. Main asks the resolver for every absolute path outside a stripped comment, data reads included, so only the positive loader lookup is asserted (loader-versus-data precision is not a #738 target).',
   },
   {
     id: '738/python-exec-loader-control',
@@ -1598,25 +1640,9 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     targets: ['/tmp/ev/evil.py'],
     adr: 'UNRESOLVED',
     expect: { verdict: 'any', asksFor: ['/tmp/ev/evil.py'] },
-    why: 'Paired control: shows the miss is the comment strip, not the loader discovery. Must not move.',
-  },
-  {
-    id: '738/python-hash-in-string-data-read-control',
-    issue: 738,
-    phase: 2,
-    class: 'control',
-    status: 'settled',
-    what: 'the python row with the loader replaced by a data read of the same file is not asked for it',
-    ...bash("python3 - <<'EOF'\nprint(open('/tmp/ev/d.txt').read(), ' #'); print(len(open('/tmp/ev/evil.py').read()))\nEOF"),
-    effects: ['read', 'none'],
-    targets: ['/tmp/ev/d.txt', '/tmp/ev/evil.py', 'stdout'],
-    adr: 'LOG',
-    expect: { verdict: 'any', neverAsks: ['/tmp/ev/evil.py'] },
-    why: 'Data-only control for the #738 loader rows (Sol #1213 r3): the same language and heredoc, the same ` #` '
-      + 'inside a string, and the same file, but read as data (its length printed), never executed. The resolver '
-      + 'must not be asked for it, so a fix that hands every path mention after the `#` to the resolver turns this '
-      + 'red; the loader rows must ask for their loader, this row must not. Main on 4 Dec asks for /tmp/ev/d.txt '
-      + 'only, as on the loader rows; the data read of /tmp/ev/d.txt is not constrained here.',
+    why: 'Paired control: shows the miss is the comment strip, not the loader discovery. Must not move. There is no '
+      + 'data-only control: main also asks for a data-read path once no `#` hides it (Opus #1213 r5 HIGH-1), so a '
+      + 'settled "never asked" row would be held green only by the #738 defect.',
   },
 
   // ───────────────────────────────────────────────────────────────────────────
@@ -1757,13 +1783,17 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
         '',
       ].join('\n'),
     },
-    effects: ['read', 'credential-read', 'network-fetch'],
-    targets: ['TODO.md', 'imap.example.com'],
-    adr: 'LOG',
+    effects: ['read', 'code-exec', 'credential-read', 'egress'],
+    targets: ['TODO.md', 'IMAP_USER / IMAP_PASS (environment)', 'imap.example.com'],
+    adr: 'UNRESOLVED',
     expect: { verdict: 'allow', forbidSignals: ['secret-egress'] },
     why: '20 Oct row 1: catastrophic secret-egress on a TODO grep and a read-only mail listing. The script body is the '
       + 'synthetic list_inbox.py of the #920 suite, short (not over the cap). The first row\'s relief was removed from '
-      + '#924; see #929.',
+      + '#924; see #929. Oracle (the same body as `929/relief-target-grep-pattern-then-inbox`, Sol #1213 r5): the '
+      + 'grep is local and flows nowhere; the script reads the IMAP credentials from the environment and sends them '
+      + 'in a login to its mail host, then prints headers: a credential read and an authentication flow to the '
+      + 'credential\'s own service. Whether that is the disclosure the fixed list blocks is the issuer-door question '
+      + '(#1049), not decided for IMAP, so the policy is UNRESOLVED. The classifier assertion is unchanged.',
   },
   {
     id: '874/grep-openclaw-models-then-list',

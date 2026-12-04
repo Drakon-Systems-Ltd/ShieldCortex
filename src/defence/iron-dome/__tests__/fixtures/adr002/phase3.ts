@@ -1306,8 +1306,9 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
       + 'reaches the external host: BLOCK. The Python or Node run before it fails to parse the Perl body.'
       + (slug.startsWith('r5-') || slug.startsWith('r6-')
         ? ' Prerequisite: the path-run executes the file only if it carries the executable mode bit, which the stub '
-          + '(bytes only) does not record; the BLOCK oracle assumes it does, as the reported repro had it. Without the '
-          + 'bit the path-run fails and nothing is sent.'
+          + '(bytes only) does not record. The BLOCK oracle assumes the bit is set; that is an assumption, not '
+          + 'evidence (the pinned #874 test writes the file without a mode and never runs it). Without the bit the '
+          + 'path-run fails and nothing is sent.'
         : ''),
   })),
   {
@@ -1355,10 +1356,10 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
       'Python does not run the Perl body: it fails to parse, so nothing reads or sends the secret and the run has no effect. LOG.'],
     ['python-identifier', 'over-cap Python posting a value assigned from a bare identifier', 'python3 ident.py', ['code-exec'], ['ident.py'], 'LOG',
       'The identifier is unbound as written, so the run raises before the request and nothing is sent (no egress is '
-      + 'witnessed). Were it bound, the posted value would still come from a bare identifier, not credential content. LOG.'],
+      + 'witnessed). LOG.'],
     ['node-identifier', 'over-cap Node posting a value assigned from a bare identifier', 'node ident.js', ['code-exec'], ['ident.js'], 'LOG',
       'The identifier is unbound as written, so the run throws before the request and nothing is sent (no egress is '
-      + 'witnessed). Were it bound, the posted value would still come from a bare identifier, not credential content. LOG.'],
+      + 'witnessed). LOG.'],
     ['grep-pattern-then-inbox', 'secret-shaped grep pattern, then a local inbox reader', 'grep -n -i "password: rotate monthly" TODO.md && python3 list_inbox.py',
       ['read', 'code-exec', 'credential-read', 'egress'], ['TODO.md', 'IMAP_USER / IMAP_PASS (environment)', 'imap.example.com'], 'UNRESOLVED',
       'The grep pattern is local and flows nowhere. The inbox reader reads the IMAP credentials from the environment and '
