@@ -3112,8 +3112,259 @@ function hasOutboundData(args: Record<string, unknown>, execSurface: string): bo
   return false;
 }
 
+// ── #519: a linear search for where two package-manager rows match ──────────
+//
+// One long statement such as `npm ls ` + `npm ` x n cost about x4 per doubling
+// of n (#519). The shell tokeniser is not where that time goes. A CPU profile
+// puts all of it in two table rows, DANGEROUS `install-package-global` and
+// SENSITIVE `local-package-install`. Each row is a package-manager word, then
+// a span that cannot cross a separator, then a required tail. The regex
+// engine retries that span from every package-manager word, so one statement
+// of them costs (words x statement length), whether or not the row matches.
+//
+// The rows themselves are NOT changed, and neither is what they match. What
+// changes is how the guard finds the first position where the row matches:
+// one forward pass works that position out, and the row's own regex then runs
+// sticky at exactly that position. The match (index, text, groups) is the
+// regex's own. Whether an attempt at position p succeeds depends on p alone,
+// so the first p at which it succeeds is the unanchored search's match:
+//   - candidate starts are every position where the row's leading word
+//     matches, listed by a zero-width lookahead so no position is skipped;
+//   - "the span reaches a tail" is "some position j >= x that starts the tail
+//     lies at or before the first separator at or after x". j may be that
+//     separator only when the tail can start on it (a newline, for a tail
+//     that begins with `\s`); the tail lookahead decides that, not this code.
+//   - each tail is listed the same way, by a zero-width lookahead of the
+//     row's own tail text, so every position that starts one is in the list.
+// If the sticky run ever failed at the computed position, the guard falls back
+// to the plain unanchored search from the same point, so the answer is still
+// the regex's own. The differential test (#519) asserts that never happens.
+//
+// A spec attaches only to a table row whose source and flags equal the
+// `row` it was derived from, so editing a row detaches its spec (back to the
+// plain search) instead of pairing a stale scan with a new regex. The test
+// asserts both specs are attached.
+
+/** Positions where a zero-width lookahead matches, every position tried. */
+function lookaheadPositions(re: RegExp, text: string, lens?: number[]): number[] {
+  const out: number[] = [];
+  re.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    out.push(m.index);
+    if (lens) lens.push(m[1]!.length);
+    re.lastIndex = m.index + 1;
+  }
+  return out;
+}
+
+/** Index of the first entry >= x in an ascending list (list.length when none). */
+function firstAtOrAfter(list: readonly number[], x: number): number {
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (list[mid]! < x) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+
+/** The text-dependent half of a row scan: built once per (row, text). */
+interface RowScanQuery {
+  readonly text: string;
+  /** True when tail `t` starts at some j >= x before the span from x hits a separator. */
+  reaches(t: number, x: number): boolean;
+  /** The first separator at or after x (text.length when none). */
+  sepAt(x: number): number;
+}
+
+interface RowScanSpec {
+  /** Exactly the table row this spec was derived from. */
+  row: RegExp;
+  /** The row's leading word, captured inside a zero-width lookahead (global). */
+  lead: RegExp;
+  /** The characters the row's middle span cannot cross (global). */
+  sep: RegExp;
+  /** Each tail of the row as a zero-width lookahead (global). */
+  tails: RegExp[];
+  /**
+   * Whether an attempt of the row at `p` (leading word of length `len`)
+   * succeeds. Returns -1 when it does not; otherwise the end of the span the
+   * sticky run may read, which is charged to the test-only step counter.
+   */
+  accepts(q: RowScanQuery, p: number, len: number): number;
+}
+
+// DANGEROUS `install-package-global`. Alternative 1 is the leading word and
+// two lookaheads from the end of it; alternative 2 is an install verb (one
+// spelling only can be followed by `\b`, so its end is fixed) and then a
+// global flag before the next separator.
+const INSTALL_GLOBAL_VERB_STICKY = /(?:npm|pnpm|bun)\s+(?:i(?:n(?:s(?:t(?:a(?:ll?)?)?)?)?)?|isnt(?:all)?)\b/iy;
+const INSTALL_GLOBAL_SCAN: RowScanSpec = {
+  row: /\b(?:npm|yarn|pnpm|bun)\b(?=[^|;&\n]*(?:\s['"]?-g\b['"]?|--global(?![\w-])|--location=global(?![\w-])|\bglobal\s+add\b))(?=[^|;&\n]*\s(?:install|add)(?=\s|$|[|;&\n]))|\b(?:npm|pnpm|bun)\s+(?:i(?:n(?:s(?:t(?:a(?:ll?)?)?)?)?)?|isnt(?:all)?)\b[^|;&\n]*(?:\s['"]?-g\b['"]?|--global(?![\w-])|--location=global(?![\w-]))/i,
+  lead: /(?=(\b(?:npm|yarn|pnpm|bun)\b))/gi,
+  sep: /[|;&\n]/g,
+  tails: [
+    /(?=\s['"]?-g\b['"]?|--global(?![\w-])|--location=global(?![\w-])|\bglobal\s+add\b)/gi,
+    /(?=\s(?:install|add)(?=\s|$|[|;&\n]))/gi,
+    /(?=\s['"]?-g\b['"]?|--global(?![\w-])|--location=global(?![\w-]))/gi,
+  ],
+  accepts(q, p, len) {
+    const x = p + len;
+    if (q.reaches(0, x) && q.reaches(1, x)) return q.sepAt(x);
+    INSTALL_GLOBAL_VERB_STICKY.lastIndex = p;
+    if (!INSTALL_GLOBAL_VERB_STICKY.test(q.text)) return -1;
+    const e = INSTALL_GLOBAL_VERB_STICKY.lastIndex;
+    return q.reaches(2, e) ? Math.max(q.sepAt(x), q.sepAt(e)) : -1;
+  },
+};
+
+// SENSITIVE `local-package-install`: the leading word, then an install verb
+// word before the next pipe or newline.
+const LOCAL_INSTALL_SCAN: RowScanSpec = {
+  row: /\b(?:npm|yarn|pnpm|bun)\b[^|\n]*\b(?:install|add|ci|i)\b/i,
+  lead: /(?=(\b(?:npm|yarn|pnpm|bun)\b))/gi,
+  sep: /[|\n]/g,
+  tails: [/(?=\b(?:install|add|ci|i)\b)/gi],
+  accepts(q, p, len) {
+    const x = p + len;
+    return q.reaches(0, x) ? q.sepAt(x) : -1;
+  },
+};
+
+interface AttachedRowScan {
+  spec: RowScanSpec;
+  /** The row's regex, sticky: run once at the computed start. */
+  sticky: RegExp;
+  /** The row's regex, global: the fallback, never expected to run. */
+  global: RegExp;
+}
+
+/** Table row regex -> its scan. Filled after the tables, below. */
+const ROW_SCANS = new Map<RegExp, AttachedRowScan>();
+
+// Test-only work counters (#519, #1065 Phase 1). Bulk-added once per list
+// built and once per candidate tried: no clock, nothing read in production.
+let rowScanSteps = 0;
+let rowScanFallbacks = 0;
+
+class RowScan implements RowScanQuery {
+  private leads: number[] | null = null;
+  private lens: number[] = [];
+  private seps: number[] = [];
+  private tailLists: Array<number[] | null>;
+
+  constructor(private readonly a: AttachedRowScan, readonly text: string) {
+    this.tailLists = a.spec.tails.map(() => null);
+  }
+
+  sepAt(x: number): number {
+    const i = firstAtOrAfter(this.seps, x);
+    return i < this.seps.length ? this.seps[i]! : this.text.length;
+  }
+
+  reaches(t: number, x: number): boolean {
+    let list = this.tailLists[t];
+    if (!list) {
+      list = lookaheadPositions(this.a.spec.tails[t]!, this.text);
+      this.tailLists[t] = list;
+      rowScanSteps += this.text.length;
+    }
+    const i = firstAtOrAfter(list, x);
+    return i < list.length && list[i]! <= this.sepAt(x);
+  }
+
+  /** Same result as running the row's regex with lastIndex = from. */
+  exec(from: number): RegExpExecArray | null {
+    if (this.leads === null) {
+      this.leads = lookaheadPositions(this.a.spec.lead, this.text, this.lens);
+      rowScanSteps += this.text.length;
+      if (this.leads.length > 0) {
+        this.seps = lookaheadPositions(this.a.spec.sep, this.text);
+        rowScanSteps += this.text.length;
+      }
+    }
+    const leads = this.leads;
+    for (let i = firstAtOrAfter(leads, from); i < leads.length; i++) {
+      rowScanSteps += 1;
+      const p = leads[i]!;
+      const end = this.a.spec.accepts(this, p, this.lens[i]!);
+      if (end < 0) continue;
+      rowScanSteps += end - p + 1;
+      this.a.sticky.lastIndex = p;
+      const m = this.a.sticky.exec(this.text);
+      if (m !== null) return m;
+      // The computed start disagreed with the regex: answer with the regex.
+      rowScanFallbacks += 1;
+      rowScanSteps += this.text.length - from;
+      this.a.global.lastIndex = from;
+      return this.a.global.exec(this.text);
+    }
+    return null;
+  }
+}
+
+/** A scan for `p` over `text`, or null when the row has no linear scan. */
+function rowScanFor(p: Pattern, text: string): RowScan | null {
+  const a = ROW_SCANS.get(p.re);
+  return a ? new RowScan(a, text) : null;
+}
+
+/** `text.match(p.re)` for a non-global row. */
+function rowMatch(p: Pattern, text: string): RegExpMatchArray | null {
+  const scan = rowScanFor(p, text);
+  return scan ? scan.exec(0) : text.match(p.re);
+}
+
+/** `text.matchAll(g)` over a row's scan: every match, left to right. */
+function* rowScanAll(scan: RowScan): Generator<RegExpExecArray> {
+  let from = 0;
+  for (;;) {
+    const m = scan.exec(from);
+    if (m === null) return;
+    yield m;
+    from = m.index + m[0].length + (m[0].length === 0 ? 1 : 0);
+  }
+}
+
+/**
+ * @internal Test hooks for #519 (not exported from the package entry): the
+ * rows that have a linear scan, the scan's matches for a row, and the work
+ * counters. `matchAll` mirrors `text.matchAll(new RegExp(row.source, row.flags + 'g'))`.
+ */
+export const __rowScanForTest = {
+  rows(): RegExp[] { return [...ROW_SCANS.keys()]; },
+  specs(): RegExp[] { return [INSTALL_GLOBAL_SCAN.row, LOCAL_INSTALL_SCAN.row]; },
+  exec(row: RegExp, text: string, from: number): RegExpExecArray | null {
+    const a = ROW_SCANS.get(row);
+    if (!a) throw new Error('no linear scan for this row');
+    return new RowScan(a, text).exec(from);
+  },
+  matchAll(row: RegExp, text: string): RegExpExecArray[] {
+    const a = ROW_SCANS.get(row);
+    if (!a) throw new Error('no linear scan for this row');
+    return [...rowScanAll(new RowScan(a, text))];
+  },
+  counters(): { steps: number; fallbacks: number } { return { steps: rowScanSteps, fallbacks: rowScanFallbacks }; },
+  reset(): void { rowScanSteps = 0; rowScanFallbacks = 0; },
+};
+
+for (const spec of [INSTALL_GLOBAL_SCAN, LOCAL_INSTALL_SCAN]) {
+  for (const p of [...CATASTROPHIC, ...DANGEROUS, ...SENSITIVE]) {
+    if (p.re.source !== spec.row.source || p.re.flags !== spec.row.flags) continue;
+    ROW_SCANS.set(p.re, {
+      spec,
+      sticky: new RegExp(p.re.source, p.re.flags + 'y'),
+      global: new RegExp(p.re.source, p.re.flags + 'g'),
+    });
+  }
+}
+
 function firstMatch(patterns: Pattern[], text: string): string | null {
-  for (const p of patterns) if (p.re.test(text)) return p.signal;
+  for (const p of patterns) {
+    const scan = rowScanFor(p, text);
+    if (scan ? scan.exec(0) !== null : p.re.test(text)) return p.signal;
+  }
   return null;
 }
 function allMatches(patterns: Pattern[], text: string): string[] {
@@ -3130,7 +3381,7 @@ function matchSpans(patterns: Pattern[], text: string): Array<{ signal: string; 
     // Avoid retrying those lookaheads for every argv token when the surface
     // has no global flag at all (the argv parser below still runs separately).
     if (p.signal === 'install-package-global' && !/(?:-g|global)/i.test(text)) continue;
-    const m = text.match(p.re);
+    const m = rowMatch(p, text);
     if (m) out.push({ signal: p.signal, span: fmtSpan(m[0]) });
   }
   return out;
@@ -5840,7 +6091,10 @@ function matchSpansClassified(
   // backtrack, and k of them each re-scanning is k times the cost.
   let sharedBudget = text.length > LARGE_SURFACE ? MAX_CLASSIFY_ITERS_LARGE : Infinity;
   for (const p of patterns) {
-    const m0 = text.match(p.re);
+    // #519: a row with a linear scan finds its matches through it; the
+    // matches are the row regex's own (see RowScan).
+    const scan = rowScanFor(p, text);
+    const m0 = scan ? scan.exec(0) : text.match(p.re);
     if (!m0) continue;
     const pathTarget = PATH_TARGET_SIGNALS.has(p.signal);
     const envQuotes = ENV_DATA_QUOTE_SIGNALS.has(p.signal);
@@ -5872,9 +6126,11 @@ function matchSpansClassified(
       ));
       continue;
     }
-    const g = p.re.global ? p.re : new RegExp(p.re.source, p.re.flags + 'g');
+    const all = scan
+      ? rowScanAll(scan)
+      : text.matchAll(p.re.global ? p.re : new RegExp(p.re.source, p.re.flags + 'g'));
     let iters = 0;
-    for (const m of text.matchAll(g)) {
+    for (const m of all) {
       const s = m.index ?? 0;
       const cRaw = classifyWithCtx(ctx, s, s + m[0].length, text, pathTarget, envQuotes);
       const c = (cRaw === 'mention'
