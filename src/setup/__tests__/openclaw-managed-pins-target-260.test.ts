@@ -141,7 +141,7 @@ function baseConfig(installsPath?: string): void {
 const backups = (root: string): string[] => fs.readdirSync(root).filter((f) => f.includes('.repair-backup-'));
 
 describe.each(['new', 'legacy'] as const)('#260 r11: managed-pin repair writes only the verified copy\'s project (%s index layout)', (layout) => {
-  it('Sol repro: empty installs.json path, the index selects the current copy, the resolver a newer project — refused, nothing written', async () => {
+  it('Sol repro: empty installs.json path, the index selects the current copy, the resolver a newer project — nothing written', async () => {
     const selected = project('drakon-systems-shieldcortex-realtime-aaa', SELF(), '2.0.0');
     const newer = project('drakon-systems-shieldcortex-realtime-bbb', semver.inc(SELF(), 'minor')!, '1.0.0');
     writeIndex(layout, selected.dir, SELF());
@@ -150,11 +150,13 @@ describe.each(['new', 'legacy'] as const)('#260 r11: managed-pin repair writes o
 
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
 
-    expect(result.status).toBe('failed');
-    expect(result.message).toMatch(/plugin folders disagree/);
-    expect(result.message).toMatch(/nothing was changed/);
-    // Round 8: no raw path in the guidance.
-    expect(result.message).not.toContain(home);
+    // PR A r2: the repair judges the SELECTED copy's project (pins consistent
+    // here), not the newer leftover's drift — so it is clean, as doctor says.
+    // (It used to read the leftover and refuse: "plugin folders disagree".)
+    // A drifting selected project behind a leftover is still refused with
+    // nothing written: openclaw-managed-pins-repair-pra.test.ts.
+    expect(result.status).toBe('clean');
+    expect(fake.lookups).toBe(0);
     expect([selected.root, newer.root].map((r) => fs.readFileSync(path.join(r, 'package.json')))).toEqual(before);
     expect(backups(selected.root)).toEqual([]);
     expect(backups(newer.root)).toEqual([]);
@@ -219,7 +221,7 @@ describe('#260 r11: no verified copy in a managed project — refused, nothing w
     expect(backups(onlyOnDisk.root)).toEqual([]);
   });
 
-  it('the selected copy lives outside every managed project — refused', async () => {
+  it('the selected copy lives outside every managed project — nothing written', async () => {
     const managed = project('drakon-systems-shieldcortex-realtime-aaa', SELF(), '1.0.0');
     const elsewhere = path.join(home, 'elsewhere', 'shieldcortex-realtime');
     put(path.join(elsewhere, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), main: './dist/index.js' }));
@@ -227,11 +229,17 @@ describe('#260 r11: no verified copy in a managed project — refused, nothing w
     put(path.join(elsewhere, 'dist', 'index.js'), '');
     writeIndex('new', elsewhere, SELF());
     baseConfig();
+    const before = fs.readFileSync(path.join(managed.root, 'package.json'));
 
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
 
-    expect(result.status).toBe('failed');
-    expect(result.message).toMatch(/plugin folders disagree/);
+    // PR A r2: the copy OpenClaw selected has no managed project, so there
+    // are no managed pins of ITS to reconcile; the leftover managed project's
+    // drift is not analysed (doctor: info, "not in a managed npm project").
+    // (It used to analyse the leftover and refuse: "plugin folders disagree".)
+    expect(result.status).toBe('not-installed');
+    expect(result.message).toBe('The copy OpenClaw selected is not in a managed npm project, so it has no managed pins; nothing to reconcile.');
+    expect(fs.readFileSync(path.join(managed.root, 'package.json'))).toEqual(before);
     expect(backups(managed.root)).toEqual([]);
   });
 });

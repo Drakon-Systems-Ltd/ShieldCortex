@@ -18,12 +18,10 @@ import { nextCausalSeq } from './causal-seq.js';
 import {
   resolveRealtimePluginInstallPath,
   resolveRealtimeProjectDir,
-  readRealtimeProjectManifest,
   readRealtimePluginEnabledState,
   findEoverrideRiskPins,
   findLatentEoverridePins,
   stripManagedPinsFromManifest,
-  isRealtimePluginDisabledInConfig,
 } from '../integrations/openclaw-plugin-state.js';
 import { summariseCommandOutput } from '../integrations/child-output.js';
 import { invokingUserHome, OPENCLAW_HOME_MARKERS } from './user-home.js';
@@ -61,6 +59,8 @@ import {
   managedManifestTarget,
   managedManifestTargetStillHolds,
   noRecordPinDoor,
+  describeUnmeasuredPins,
+  readManagedPinEvidence,
   readSelectedManagedManifest,
   readBoundManifest,
   boundManifestUnchanged,
@@ -2773,10 +2773,35 @@ export async function repairOpenClawManagedPins(
   const home = homeArg ?? resolveUserHome();
   const pluginId = 'shieldcortex-realtime';
 
+  // PR A r2: judge the same evidence doctor's pin row judges, through the
+  // same helper — the managed manifest of the copy OpenClaw SELECTED (another
+  // copy may only convict, when the selection is unknown), read tri-state.
+  // `projectDir` (the disk resolver) stays what the target check and the
+  // no-record door compare and name, exactly as before.
+  const evidence = readRealtimeReplacementEvidence(home);
+  const pinEvidence = readManagedPinEvidence(home, evidence);
   const projectDir = resolveRealtimeProjectDir(home);
-  const manifest = readRealtimeProjectManifest(home);
-  if (!projectDir || !manifest) {
-    return { status: 'not-installed', message: 'Realtime plugin not installed; no managed pins to reconcile.' };
+  const manifest = pinEvidence.manifest;
+  if (!manifest) {
+    const read = pinEvidence.read;
+    if (read.state === 'absent') {
+      const why = describeUnmeasuredPins(read);
+      return {
+        status: 'not-installed',
+        message: read.why === 'not-installed'
+          ? 'Realtime plugin not installed; no managed pins to reconcile.'
+          : `${why.charAt(0).toUpperCase()}${why.slice(1)}; nothing to reconcile.`,
+      };
+    }
+    // Unknown is never "not installed": nothing is changed, and doctor says
+    // the same ("managed pins could not be checked").
+    return { status: 'failed', message: `The managed pins could not be checked: ${describeUnmeasuredPins(read)}, so nothing was changed. Check it: \`shieldcortex openclaw status\`, then \`shieldcortex doctor\`.` };
+  }
+  // An openclaw.json that cannot be read says nothing about whether the
+  // plugin is enabled: never "clean … the plugin is enabled", never a rewrite.
+  const enabledState = readRealtimePluginEnabledState(home);
+  if (enabledState.state === 'unknown') {
+    return { status: 'failed', message: `Could not tell whether the plugin is enabled: ~/.openclaw/openclaw.json ${enabledState.reason}, so nothing was changed. Check it: \`shieldcortex openclaw status\`.` };
   }
 
   const risks = findEoverrideRiskPins(manifest);
@@ -2787,7 +2812,7 @@ export async function repairOpenClawManagedPins(
   // (edith, 2026-06-14). Stripping the co-present dep pin lets the reinstall
   // re-derive it at the current override version.
   const latentPins = findLatentEoverridePins(manifest);
-  const disabled = isRealtimePluginDisabledInConfig(home);
+  const disabled = enabledState.state === 'disabled';
   const selfVersion = readSelfVersion();
   const pin = exactPluginPin(selfVersion);
   const installCommand = realtimePluginInstallCommand(pin);
@@ -2807,7 +2832,6 @@ export async function repairOpenClawManagedPins(
   if (!pin) {
     return { status: 'failed', message: `Could not read this CLI's exact version, so nothing was changed. Run \`${installCommand}\` then \`openclaw gateway restart\`.` };
   }
-  const evidence = readRealtimeReplacementEvidence(home);
   const keep = assessRealtimeReplacement(evidence, pin);
   if (!keep.replace) {
     return { status: 'failed', message: `Realtime plugin ${keep.summary}; nothing was changed. To replace it with v${pin}: \`${installCommand}\`.` };
@@ -2822,7 +2846,7 @@ export async function repairOpenClawManagedPins(
   // r15: refusing to write a project no install record names is an OWNER
   // DECISION (writing one would be the r11 fail-open); the door it prints
   // names the pins to remove by hand, because the reinstall keeps them.
-  if (!target.ok && target.why === 'no-record') {
+  if (!target.ok && target.why === 'no-record' && projectDir) {
     return { status: 'failed', message: noRecordPinDoor(home, projectDir, manifest, selfVersion) };
   }
   if (!target.ok) {
