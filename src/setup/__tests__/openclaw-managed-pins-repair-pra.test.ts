@@ -380,8 +380,10 @@ describe('PR A r2 (gap 1): the repair\'s own pre-read is tri-state — unknown i
 
 describe('PR A r2 (gap 2): an openclaw.json that cannot be read is never "clean … the plugin is enabled"', () => {
   it.each([
-    ['not strict JSON (JSON5)', '{ plugins: { entries: {} } }', 'is not strict JSON (JSON5 is not read here; rewriting it as strict JSON clears this)'],
-    ['not a JSON object', '[]', 'is not a JSON object'],
+    // r4 (Sol SHOULD-FIX 1): a JSON5 config is a limit of this check, not a
+    // fault in the config, and no advice to rewrite it.
+    ['not strict JSON (JSON5)', '{ plugins: { entries: {} } }', 'this check reads strict JSON without includes; your config (~/.openclaw/openclaw.json) uses JSON5, so the plugin pins were not verified. Nothing is wrong with the config because of this'],
+    ['not a JSON object', '[]', '~/.openclaw/openclaw.json is not a JSON object'],
   ])('openclaw.json is %s, pins consistent — failed, nothing changed', async (_name, text, reason) => {
     matching(CONSISTENT);
     put(path.join(home, '.openclaw', 'openclaw.json'), text);
@@ -390,8 +392,8 @@ describe('PR A r2 (gap 2): an openclaw.json that cannot be read is never "clean 
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
 
     expect(result.status).toBe('failed');
-    expect(result.message).toBe(`Could not tell whether the plugin is enabled: ~/.openclaw/openclaw.json ${reason}, so nothing was changed. Check it: \`shieldcortex openclaw status\`.`);
-    expect(result.message).not.toMatch(/the plugin is enabled\./);
+    expect(result.message).toBe(`Could not tell whether the plugin is enabled, so nothing was changed: ${reason}. Check it: \`shieldcortex openclaw status\`.`);
+    expect(result.message).not.toMatch(/the plugin is enabled\.|rewrit|flatten/i);
     expect(snapshot()).toEqual(before);
   });
 
@@ -404,7 +406,8 @@ describe('PR A r2 (gap 2): an openclaw.json that cannot be read is never "clean 
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
 
     expect(row.status).toBe('warn');
-    expect(row.fix).toBe('Check it: `shieldcortex openclaw status`. Repair will not change anything while ~/.openclaw/openclaw.json is not strict JSON (JSON5 is not read here; rewriting it as strict JSON clears this).');
+    expect(row.fix).toBe('Check it: `shieldcortex openclaw status`. Repair will not change anything while the plugin policy is not read: this check reads strict JSON without includes; your config (~/.openclaw/openclaw.json) uses JSON5, so the plugin pins were not verified. Nothing is wrong with the config because of this.');
+    expect(`${row.message}\n${row.fix}`).not.toMatch(/rewrit|flatten/i);
     expect(result.status).toBe('failed');
     expect(snapshot()).toEqual(before);
   });
@@ -417,7 +420,7 @@ describe('PR A r2 (gap 2): an openclaw.json that cannot be read is never "clean 
       try {
         const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
         expect(result.status).toBe('failed');
-        expect(result.message).toMatch(/^Could not tell whether the plugin is enabled: ~\/\.openclaw\/openclaw\.json cannot be read, so nothing was changed/);
+        expect(result.message).toMatch(/^Could not tell whether the plugin is enabled, so nothing was changed: ~\/\.openclaw\/openclaw\.json cannot be read\./);
       } finally {
         fs.chmodSync(cfg, 0o644);
       }
@@ -542,9 +545,11 @@ describe('PR A r3 (Sol B1): "re-enabled" / healed needs POSITIVE evidence after 
     ['openclaw.json replaced by {}', () => put(cfg(), '{}'), /OpenClaw config has no entry for the plugin/],
     ['the plugin\'s entry removed', () => put(cfg(), JSON.stringify({ plugins: { entries: {} } })), /OpenClaw config has no entry for the plugin/],
     ['an entry with no flag, not allow-listed', () => put(cfg(), JSON.stringify({ plugins: { entries: { [ID]: {} } } })), /neither enables nor allow-lists the plugin/],
-    ['plugins.enabled: false', () => openclawJson(true, { enabled: false }), /disables every plugin \(plugins\.enabled is false\), which repair does not override/],
-    ['plugins.deny names it', () => openclawJson(true, { deny: [ID] }), /plugins\.deny names the plugin, which repair does not override/],
-    ['$include indirection', () => put(cfg(), JSON.stringify({ plugins: { $include: './plugins.json' } })), /could not be checked \(~\/\.openclaw\/openclaw\.json uses \$include, which is not resolved here\)/],
+    ['plugins.enabled: false', () => openclawJson(true, { enabled: false }), /OpenClaw's plugin policy excludes it \(plugins\.enabled is false, so no plugin loads\), which repair does not override/],
+    ['plugins.deny names it', () => openclawJson(true, { deny: [ID] }), /OpenClaw's plugin policy excludes it \(plugins\.deny names it\), which repair does not override/],
+    // r4 (Opus NIT-1): OpenClaw matches policy ids trimmed and lowercased.
+    ['plugins.deny names it in upper case', () => openclawJson(true, { deny: [` ${ID.toUpperCase()} `] }), /OpenClaw's plugin policy excludes it \(plugins\.deny names it\)/],
+    ['plugins.allow does not name it', () => openclawJson(true, { allow: ['other-plugin'] }), /OpenClaw's plugin policy excludes it \(plugins\.allow does not name it\)/],
   ] as const)('post-install: %s — failed, never "re-enabled"', async (_name, effect, why) => {
     matching(DRIFT, false);
     install(effect);
@@ -554,6 +559,20 @@ describe('PR A r3 (Sol B1): "re-enabled" / healed needs POSITIVE evidence after 
     expect(result.status).toBe('failed');
     expect(result.message).toMatch(/but it is not confirmed enabled: /);
     expect(result.message).toMatch(why);
+    expect(result.message).not.toMatch(/re-enabled/);
+  });
+
+  // r4: `$include` under plugins makes the SELECTION unknown too (Sol
+  // BLOCKER 3), so the post-install check stops at the version (was: the
+  // enablement reason).
+  it('post-install: $include indirection — failed, never "re-enabled" (which copy is selected is unknown)', async () => {
+    matching(DRIFT, false);
+    install(() => put(cfg(), JSON.stringify({ plugins: { $include: './plugins.json' } })));
+
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^Reinstall exited 0, but could not tell which copy OpenClaw selected — .*uses \$include, so the plugin pins were not verified/);
     expect(result.message).not.toMatch(/re-enabled/);
   });
 
@@ -567,25 +586,83 @@ describe('PR A r3 (Sol B1): "re-enabled" / healed needs POSITIVE evidence after 
     expect(result.message).toMatch(/is missing, so nothing registers the plugin/);
   });
 
+  // r4 (Opus SHOULD-FIX-1): was `fail`; a policy exclusion is the operator's
+  // deliberate choice, so `warn` (exit 0), still with no repair offer.
+  // r4 (Opus BLOCKER-1, Sol BLOCKER 2): an allow list without the plugin is
+  // the same exclusion, and ids are matched as OpenClaw does.
   it.each([
-    ['plugins.enabled: false', { enabled: false }, 'plugins.enabled is false'],
+    ['plugins.enabled: false', { enabled: false }, 'plugins.enabled is false, so no plugin loads'],
     ['plugins.deny names it', { deny: [ID] }, 'plugins.deny names it'],
-  ] as const)('pre-repair policy disable (%s): doctor fails without offering the repair; the repair changes nothing', async (_name, extra, text) => {
+    ['plugins.deny names it, upper case and padded', { deny: [`  ${ID.toUpperCase()} `] }, 'plugins.deny names it'],
+    ['plugins.allow does not name it', { allow: ['other-plugin'] }, 'plugins.allow does not name it'],
+  ] as const)('pre-repair policy exclusion (%s), pins drift: doctor warns without offering the repair; the repair refuses before any write or launch', async (_name, extra, text) => {
     matching(DRIFT, true);
     openclawJson(true, extra);
+    fake.bin = path.join(home, 'fake-bin', 'openclaw');
     const before = snapshot();
 
     const row = await checkOpenClawManagedPinDrift(home);
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
 
-    expect(row.status).toBe('fail');
-    expect(row.message).toContain(`DISABLED by OpenClaw's plugin policy (${text}`);
+    expect(row.status).toBe('warn');
+    expect(row.message).toContain(`realtime plugin is excluded by OpenClaw's plugin policy (${text})`);
     expect(row.fix).toBe('Check it: `shieldcortex openclaw status`. Repair does not override OpenClaw\'s plugin policy; change ~/.openclaw/openclaw.json if the plugin should load.');
     expect(row.needsOpenClawCli).toBeUndefined();
     expect(result.status).toBe('failed');
-    expect(result.message).toBe(`OpenClaw's plugin policy disables the plugin (${text}); repair does not override that, so nothing was changed. Change ~/.openclaw/openclaw.json if the plugin should load, then run \`shieldcortex doctor\`.`);
+    expect(result.message).toBe(`OpenClaw's plugin policy excludes the plugin (${text}); repair does not override that, so nothing was changed. Change ~/.openclaw/openclaw.json if the plugin should load, then run \`shieldcortex doctor\`.`);
     expect(snapshot()).toEqual(before);
     expect(fake.lookups).toBe(0);
+    expect(fake.runs).toEqual([]);
+  });
+
+  it('an allow list without the plugin, pins consistent: doctor warns (not pass), the repair is not clean', async () => {
+    matching(CONSISTENT, true);
+    openclawJson(true, { allow: ['other-plugin'] });
+
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+
+    expect(row.status).toBe('warn');
+    expect(row.message).not.toMatch(/does not disable/);
+    expect(result.status).toBe('failed');
+  });
+
+  it('an installer that would add the plugin to the operator\'s allow list (as OpenClaw\'s install does) never runs: refused pre-write', async () => {
+    matching(DRIFT, true);
+    openclawJson(true, { allow: ['other-plugin'] });
+    install(() => openclawJson(true, { allow: ['other-plugin', ID] }));
+    const before = snapshot();
+
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^OpenClaw's plugin policy excludes the plugin \(plugins\.allow does not name it\)/);
+    expect(fake.runs).toEqual([]);
+    expect(snapshot()).toEqual(before);
+  });
+
+  it.each([
+    ['allow names it, no entry (allow-only activation)', { plugins: { allow: [ID] } }],
+    ['allow names it in upper case, padded, no entry', { plugins: { allow: [` ${ID.toUpperCase()}`] } }],
+    ['entry key in upper case, enabled', { plugins: { entries: { [ID.toUpperCase()]: { enabled: true } } } }],
+  ])('positive registration: %s — pass "plugin enabled in OpenClaw config" / clean', async (_name, config) => {
+    matching(CONSISTENT);
+    put(cfg(), JSON.stringify(config));
+
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+
+    expect(row).toEqual({ label: 'OpenClaw plugin pins', status: 'pass', message: `no managed-pin drift in ${SELECTED_SOURCE}; plugin enabled in OpenClaw config` });
+    expect(result).toEqual({ status: 'clean', message: 'Realtime plugin pins are consistent and the plugin is enabled in OpenClaw config. Nothing to reconcile.' });
+  });
+
+  it('a suffix match is not OpenClaw\'s id match: deny ["npm/shieldcortex-realtime"] does not exclude the plugin', async () => {
+    matching(CONSISTENT);
+    openclawJson(true, { deny: [`npm/${ID}`] });
+
+    const row = await checkOpenClawManagedPinDrift(home);
+
+    expect(row.status).toBe('pass');
   });
 
   it('pins consistent, config has no entry for the plugin: clean, but not "the plugin is enabled"', async () => {
@@ -605,8 +682,9 @@ describe('PR A r3 (Sol B1): "re-enabled" / healed needs POSITIVE evidence after 
     const row = await checkOpenClawManagedPinDrift(home);
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
 
-    expect(row.message).toBe(`no managed-pin drift in ${SELECTED_SOURCE}; plugin enabled`);
-    expect(result.message).toBe('Realtime plugin pins are consistent and the plugin is enabled. Nothing to reconcile.');
+    // r4: "in OpenClaw config" — positive registration, not proof the gateway loaded it.
+    expect(row.message).toBe(`no managed-pin drift in ${SELECTED_SOURCE}; plugin enabled in OpenClaw config`);
+    expect(result.message).toBe('Realtime plugin pins are consistent and the plugin is enabled in OpenClaw config. Nothing to reconcile.');
   });
 });
 
@@ -656,6 +734,71 @@ describe('PR A r3 (Sol B2): folder identity is never substituted by version or b
     expect(result.status).toBe('failed');
     expect(result.message).toMatch(/^The managed pins could not be checked: OpenClaw's install records name copies that are gone, and not in one managed project/);
     expect(snapshot()).toEqual(before);
+  });
+
+  // r4 (Sol BLOCKER 3): with an index too — a saved index does not prove a
+  // configured load path cannot supersede it.
+  it('indexed host: a clean indexed project A and a drifting configured plugins.load.paths project B (same version) — not pass / clean', async () => {
+    const a = project('drakon-systems-shieldcortex-realtime-aaa', SELF(), CONSISTENT);
+    const b = project('drakon-systems-shieldcortex-realtime-bbb', SELF(), DRIFT);
+    writeIndex(a.dir, SELF());
+    baseConfig(a.dir);
+    openclawJson(true, { load: { paths: [b.dir] } });
+    const before = snapshot();
+
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+
+    expect(row.status).toBe('warn');
+    expect(row.fix).not.toMatch(/shieldcortex openclaw repair/);
+    expect(result.status).toBe('failed');
+    expect(snapshot()).toEqual(before);
+  });
+
+  it('indexed host: plugins.load uses $include — which copy is selected is unknown: warn / failed, nothing changed', async () => {
+    const a = project('drakon-systems-shieldcortex-realtime-aaa', SELF(), CONSISTENT);
+    writeIndex(a.dir, SELF());
+    baseConfig(a.dir);
+    openclawJson(true, { load: { $include: './paths.json' } });
+    const before = snapshot();
+
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+
+    expect(row.status).toBe('warn');
+    expect(row.message).toMatch(/uses \$include, so the plugin pins were not verified\. Nothing is wrong with the config because of this/);
+    expect(row.fix).not.toMatch(/shieldcortex openclaw repair/);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/nothing was changed/);
+    expect(snapshot()).toEqual(before);
+  });
+
+  it('$include is the only selection evidence (no index, no record; the copy lives where the include points) — warn / failed, never info / not-installed', async () => {
+    const outside = project('outside-project', SELF(), DRIFT);
+    put(path.join(home, '.openclaw', 'paths.json'), JSON.stringify({ load: { paths: [outside.dir] } }));
+    put(path.join(home, '.openclaw', 'openclaw.json'), JSON.stringify({ plugins: { $include: './paths.json', entries: { [ID]: { enabled: true } } } }));
+    fs.rmSync(projects(), { recursive: true, force: true });
+    const before = snapshot();
+
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+
+    expect(row.status).toBe('warn');
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/nothing was changed/);
+    expect(snapshot()).toEqual(before);
+  });
+
+  it('nothing installed and openclaw.json is JSON5 — warn / failed (the config may name a copy), never info / not-installed', async () => {
+    put(path.join(home, '.openclaw', 'openclaw.json'), '{ plugins: { load: { paths: ["/somewhere"] } } }');
+
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+
+    expect(row.status).toBe('warn');
+    expect(row.message).toMatch(/^managed pins could not be checked: could not tell which copy OpenClaw selected \(this check reads strict JSON without includes; your config \(~\/\.openclaw\/openclaw\.json\) uses JSON5/);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^The managed pins could not be checked: could not tell which copy OpenClaw selected \(this check reads strict JSON without includes.*\), so nothing was changed/);
   });
 
   it('control: dangling records with no realtime project left on disk — not installed', async () => {
@@ -797,7 +940,7 @@ describe('PR A r3 (Sol S3 / Opus NIT-1): malformed pin maps and a config gap beh
     expect(row.status).toBe('warn');
     expect(row.message).toBe('the copy OpenClaw selected is not in a managed npm project, so it has no managed pins, but whether the plugin is enabled could not be checked: ~/.openclaw/openclaw.json is not a JSON object');
     expect(result.status).toBe('failed');
-    expect(result.message).toBe('The copy OpenClaw selected is not in a managed npm project, so it has no managed pins, but could not tell whether the plugin is enabled: ~/.openclaw/openclaw.json is not a JSON object, so nothing was changed. Check it: `shieldcortex openclaw status`.');
+    expect(result.message).toBe('The copy OpenClaw selected is not in a managed npm project, so it has no managed pins, but could not tell whether the plugin is enabled, so nothing was changed: ~/.openclaw/openclaw.json is not a JSON object. Check it: `shieldcortex openclaw status`.');
     expect(snapshot()).toEqual(before);
   });
 

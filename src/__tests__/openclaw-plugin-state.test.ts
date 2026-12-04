@@ -9,9 +9,7 @@ import {
   findEoverrideRiskPins,
   findLatentEoverridePins,
   stripManagedPinsFromManifest,
-  readRealtimePluginDisabledState,
-  readRealtimePluginEnabledEvidence,
-  OPENCLAW_CONFIG_NOT_STRICT_JSON,
+  readRealtimePluginPolicy,
 } from '../integrations/openclaw-plugin-state.js';
 import { readManagedManifestAt } from '../integrations/openclaw-realtime-install.js';
 
@@ -280,64 +278,60 @@ describe('realtime managed-project manifest + disabled-state helpers', () => {
     expect(dir.state === 'unknown' ? dir.kind : dir.state).toBe('not-plain');
   });
 
-  it('readRealtimePluginDisabledState: disabled with a scope only on an explicit disable', () => {
-    writeConfig({ plugins: { entries: { 'shieldcortex-realtime': { enabled: false } } } });
-    expect(readRealtimePluginDisabledState(home)).toEqual({ state: 'disabled', scope: 'entry' });
-    writeConfig({ plugins: { enabled: false, entries: { 'shieldcortex-realtime': { enabled: true } } } });
-    expect(readRealtimePluginDisabledState(home)).toEqual({ state: 'disabled', scope: 'all-plugins' });
-    writeConfig({ plugins: { deny: ['shieldcortex-realtime'] } });
-    expect(readRealtimePluginDisabledState(home)).toEqual({ state: 'disabled', scope: 'denied' });
-  });
-
-  it('readRealtimePluginDisabledState: not-disabled when enabled, absent, or no config (not evidence of enablement)', () => {
-    expect(readRealtimePluginDisabledState(home)).toEqual({ state: 'not-disabled' }); // no config file
-    expect(readRealtimePluginEnabledEvidence(home)).toEqual({ state: 'not-enabled', why: 'no-config' });
-    writeConfig({ plugins: { entries: { 'shieldcortex-realtime': { enabled: true } } } });
-    expect(readRealtimePluginDisabledState(home)).toEqual({ state: 'not-disabled' });
-    writeConfig({ plugins: { entries: {} } });
-    expect(readRealtimePluginDisabledState(home)).toEqual({ state: 'not-disabled' });
-  });
-
-  it('readRealtimePluginEnabledEvidence: enabled only on positive registration', () => {
+  // PR A r4: one normalised policy snapshot (OpenClaw 2026.12.2 semantics:
+  // ids trimmed, lowercased, matched exactly in allow / deny / entries).
+  it('readRealtimePluginPolicy: excluded / entry-disabled / enabled / not-registered', () => {
     const cases: Array<[unknown, unknown]> = [
-      [{}, { state: 'not-enabled', why: 'no-entry' }],
-      [{ plugins: { entries: {} } }, { state: 'not-enabled', why: 'no-entry' }],
-      [{ plugins: { entries: { 'shieldcortex-realtime': {} } } }, { state: 'not-enabled', why: 'not-registered' }],
-      [{ plugins: { entries: { 'shieldcortex-realtime': { enabled: true } } } }, { state: 'enabled' }],
-      [{ plugins: { allow: ['shieldcortex-realtime'], entries: { 'shieldcortex-realtime': {} } } }, { state: 'enabled' }],
-      [{ plugins: { entries: { 'shieldcortex-realtime': { enabled: false } } } }, { state: 'not-enabled', why: 'entry-disabled' }],
-      [{ plugins: { enabled: false, entries: { 'shieldcortex-realtime': { enabled: true } } } }, { state: 'not-enabled', why: 'all-plugins-disabled' }],
-      [{ plugins: { deny: ['shieldcortex-realtime'], entries: { 'shieldcortex-realtime': { enabled: true } } } }, { state: 'not-enabled', why: 'denied' }],
-      [{ plugins: { allow: ['other'], entries: { 'shieldcortex-realtime': { enabled: true } } } }, { state: 'not-enabled', why: 'not-allowed' }],
+      [{}, { state: 'not-registered', why: 'no-entry' }],
+      [{ plugins: { entries: {} } }, { state: 'not-registered', why: 'no-entry' }],
+      [{ plugins: { entries: { 'shieldcortex-realtime': {} } } }, { state: 'not-registered', why: 'no-flag' }],
+      [{ plugins: { entries: { 'shieldcortex-realtime': { enabled: true } } } }, { state: 'enabled', via: 'entry' }],
+      [{ plugins: { entries: { ' ShieldCortex-Realtime ': { enabled: true } } } }, { state: 'enabled', via: 'entry' }],
+      [{ plugins: { allow: ['shieldcortex-realtime'] } }, { state: 'enabled', via: 'allow' }],
+      [{ plugins: { allow: ['  SHIELDCORTEX-REALTIME'] } }, { state: 'enabled', via: 'allow' }],
+      [{ plugins: { entries: { 'shieldcortex-realtime': { enabled: false } } } }, { state: 'entry-disabled' }],
+      // Later keys for the same normalised id override earlier ones, as in OpenClaw.
+      [{ plugins: { entries: { 'shieldcortex-realtime': { enabled: true }, 'SHIELDCORTEX-REALTIME': { enabled: false } } } }, { state: 'entry-disabled' }],
+      [{ plugins: { enabled: false, entries: { 'shieldcortex-realtime': { enabled: true } } } }, { state: 'excluded', by: 'all-plugins' }],
+      [{ plugins: { deny: ['shieldcortex-realtime'], entries: { 'shieldcortex-realtime': { enabled: true } } } }, { state: 'excluded', by: 'denied' }],
+      [{ plugins: { deny: [' SHIELDCORTEX-REALTIME '] } }, { state: 'excluded', by: 'denied' }],
+      [{ plugins: { allow: ['other'], entries: { 'shieldcortex-realtime': { enabled: true } } } }, { state: 'excluded', by: 'not-allowed' }],
+      // Exact match only: no suffix / path matching.
+      [{ plugins: { deny: ['npm/shieldcortex-realtime'] } }, { state: 'not-registered', why: 'no-entry' }],
+      [{ plugins: { allow: ['npm/shieldcortex-realtime'], entries: { 'shieldcortex-realtime': { enabled: true } } } }, { state: 'excluded', by: 'not-allowed' }],
     ];
     for (const [cfg, want] of cases) {
       writeConfig(cfg);
-      expect({ cfg, got: readRealtimePluginEnabledEvidence(home) }).toEqual({ cfg, got: want });
+      expect({ cfg, got: readRealtimePluginPolicy(home) }).toEqual({ cfg, got: want });
     }
+    fs.rmSync(path.join(home, '.openclaw', 'openclaw.json'));
+    expect(readRealtimePluginPolicy(home)).toEqual({ state: 'not-registered', why: 'no-config' });
   });
 
-  it('both config readers: what cannot be read or interpreted is unknown, never an answer', () => {
+  it('readRealtimePluginPolicy: what cannot be read or interpreted is unknown, never an answer', () => {
     const dir = path.join(home, '.openclaw');
     fs.mkdirSync(dir, { recursive: true });
-    const cases: Array<[string, RegExp]> = [
-      ['{ plugins: { entries: {} } }', /is not strict JSON/],
-      ['[]', /is not a JSON object/],
-      [JSON.stringify({ $include: './more.json' }), /\$include/],
-      [JSON.stringify({ plugins: { $include: './p.json' } }), /\$include/],
-      [JSON.stringify({ plugins: 'off' }), /cannot interpret/],
-      [JSON.stringify({ plugins: { enabled: 'false' } }), /cannot interpret/],
-      [JSON.stringify({ plugins: { entries: { 'shieldcortex-realtime': { enabled: 0 } } } }), /cannot interpret/],
+    const cases: Array<[string, string, RegExp]> = [
+      ['{ plugins: { entries: {} } }', 'json5', /your config \(~\/\.openclaw\/openclaw\.json\) uses JSON5, so the plugin pins were not verified\. Nothing is wrong with the config because of this$/],
+      ['[]', 'unreadable', /is not a JSON object/],
+      [JSON.stringify({ $include: './more.json' }), 'include', /uses \$include/],
+      [JSON.stringify({ plugins: { $include: './p.json' } }), 'include', /uses \$include/],
+      [JSON.stringify({ plugins: { load: { $include: './paths.json' } } }), 'include', /uses \$include/],
+      [JSON.stringify({ plugins: { entries: { other: { config: { $include: './x.json' } } } } }), 'include', /uses \$include/],
+      [JSON.stringify({ plugins: 'off' }), 'shape', /cannot interpret/],
+      [JSON.stringify({ plugins: { enabled: 'false' } }), 'shape', /cannot interpret/],
+      [JSON.stringify({ plugins: { allow: 'shieldcortex-realtime' } }), 'shape', /cannot interpret/],
+      [JSON.stringify({ plugins: { entries: { 'shieldcortex-realtime': { enabled: 0 } } } }), 'shape', /cannot interpret/],
     ];
-    for (const [raw, reason] of cases) {
+    for (const [raw, cause, text] of cases) {
       fs.writeFileSync(path.join(dir, 'openclaw.json'), raw);
-      const a = readRealtimePluginDisabledState(home);
-      const b = readRealtimePluginEnabledEvidence(home);
-      expect({ raw, a: a.state, b: b.state }).toEqual({ raw, a: 'unknown', b: 'unknown' });
-      expect(a.state === 'unknown' ? a.reason : '').toMatch(reason);
+      const p = readRealtimePluginPolicy(home);
+      expect({ raw, state: p.state, cause: p.state === 'unknown' ? p.cause : null }).toEqual({ raw, state: 'unknown', cause });
+      expect(p.state === 'unknown' ? p.text : '').toMatch(text);
+      expect(p.state === 'unknown' ? p.text : '').not.toMatch(/rewrit|flatten/i);
     }
-    fs.writeFileSync(path.join(dir, 'openclaw.json'), '{ plugins: {} }');
-    const json5 = readRealtimePluginDisabledState(home);
-    expect(json5.state === 'unknown' ? json5.reason : '').toBe(OPENCLAW_CONFIG_NOT_STRICT_JSON);
-    expect(OPENCLAW_CONFIG_NOT_STRICT_JSON).toMatch(/rewriting it as strict JSON clears this/);
+    // `$include` outside the plugin section cannot change plugin policy.
+    fs.writeFileSync(path.join(dir, 'openclaw.json'), JSON.stringify({ agents: { $include: './agents.json' }, plugins: { allow: ['shieldcortex-realtime'] } }));
+    expect(readRealtimePluginPolicy(home)).toEqual({ state: 'enabled', via: 'allow' });
   });
 });

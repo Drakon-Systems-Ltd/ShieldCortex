@@ -146,7 +146,8 @@ describe('PR A F1/F7: doctor diagnoses the managed project of the copy OpenClaw 
     const r = await checkOpenClawManagedPinDrift(home);
 
     expect(r.status).toBe('pass');
-    expect(r.message).toBe(`no managed-pin drift in ${SELECTED_SOURCE}; plugin enabled`);
+    // r4: "in OpenClaw config" — positive registration, not proof of a runtime load.
+    expect(r.message).toBe(`no managed-pin drift in ${SELECTED_SOURCE}; plugin enabled in OpenClaw config`);
   });
 
   it('F7: selected and leftover drift on DIFFERENT pins — only the selected project\'s pin is named', async () => {
@@ -234,7 +235,9 @@ describe('PR A F2: a manifest doctor could not read is unknown, never "not insta
     const r = await checkOpenClawManagedPinDrift(home);
 
     expect(r.status).toBe('warn');
-    expect(r.message).toMatch(/whether the plugin is enabled could not be checked: ~\/\.openclaw\/openclaw\.json is not strict JSON/);
+    // r4 (Sol SHOULD-FIX 1): a limit of this check, not a fault in the config; no rewrite advice.
+    expect(r.message).toMatch(/whether the plugin is enabled could not be checked: this check reads strict JSON without includes; your config \(~\/\.openclaw\/openclaw\.json\) uses JSON5, so the plugin pins were not verified\. Nothing is wrong with the config because of this$/);
+    expect(`${r.message}\n${r.fix}`).not.toMatch(/rewrit|flatten/i);
   });
 
   it('control: nothing installed and config readable — info, not installed (confirmed absence)', async () => {
