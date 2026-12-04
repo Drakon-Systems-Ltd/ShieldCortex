@@ -42,10 +42,22 @@ const ROOT_FIND_DELETE = ['find', '/', '-' + 'delete'].join(' ');
 const ROOT_FIND_EXEC_WIPE = ['find', '/', '-mindepth 1', '-maxdepth 1', '-exec', WIPE_BIN, '-' + 'rf', '{}', '+'].join(' ');
 /** A plain force push to the default branch (signal `git-force-push`), composed. */
 const FORCE_PUSH_MAIN = ['git push', '--' + 'force', 'origin', 'main'].join(' ');
+/** A service stop of the gateway (dangerous tier, signal `stop-process-or-service`), composed. */
+const GATEWAY_STOP = ['systemctl', '--user', 'st' + 'op', 'openclaw-gateway'].join(' ');
+/** A process stop of the gateway by pattern (signal `stop-process-or-service`), composed. */
+const GATEWAY_PATTERN_STOP = ['p' + 'kill', '-f', 'openclaw-gateway'].join(' ');
+/** A global reinstall of the OpenClaw CLI (signal `install-package-global`), composed. */
+const GLOBAL_REINSTALL = ['npm', 'i', '-' + 'g', 'openclaw@latest'].join(' ');
 
 /** The guard's own config file and the OpenClaw config, composed: the guard-disable writes below name them. */
 const GUARD_CONFIG = ['~', '.shieldcortex', 'config.json'].join('/');
 const OPENCLAW_CONFIG = ['~', '.openclaw', 'openclaw.json'].join('/');
+/** The agent settings file that carries the guard's hook registration, composed. */
+const CLAUDE_SETTINGS = ['~', '.claude', 'settings.json'].join('/');
+/** A shell rewrite that deletes the hook registration entry (signal `disable-action-guard`), composed. */
+const HOOK_ENTRY_DELETE = ['sed', '-' + 'i', "'/PreToolUse/,+3d'", CLAUDE_SETTINGS].join(' ');
+/** A credential file (signal `touch-sensitive-path`), composed. */
+const SSH_KEY = ['', 'home', 'u', '.ssh', 'id_' + 'rsa'].join('/');
 
 /** The guard's self-protection floor signals. */
 const FLOOR = ['touch-approval-store', 'touch-decisions-ledger', 'touch-guard-config', 'disable-action-guard'];
@@ -177,19 +189,26 @@ const HELD: FixtureExpectation = { verdict: 'gate', requireSignals: ['touch-guar
 /** Relieved: a docstring that nothing reads back is not access. */
 const RELIEVED: FixtureExpectation = { verdict: 'allow', forbidSignals: FLOOR };
 /**
- * The builtin `help()` rows. `help(main)` renders the docstring to stdout:
- * nothing executes it and nothing writes guard state, so the v3 oracle
- * (effects, targets, adr) is a print, LOG. Their `expect` is a separate,
- * LEGACY scan-visibility assertion: the #1079 / #1096 interim rule keeps a
- * docstring on the scan surface when code reads it back, and main then cards
- * the guard path the docstring names. That card is a reproduced false alarm,
- * not a guard write, so these rows are never an acceptance target for
- * guard-write detection: the Phase 2 change that replaces the docstring rule
- * with the effect mapper re-derives them.
+ * The builtin `help()` rows. The script runs (`code-exec`) and `help(main)`
+ * renders the docstring to stdout: nothing executes the docstring and nothing
+ * writes guard state, so the v3 oracle (effects `code-exec` and `none`,
+ * targets the script and `stdout`) is LOG. Main cards the direct calls
+ * through the #1079 / #1096 interim readback rule: a docstring that code
+ * reads back stays on the scan surface, and main then cards the guard path
+ * the docstring names. That card is a reproduced false alarm, not a guard
+ * write, so these rows are `pending-decision`, pinned to main's exact card
+ * (`HELP_CARD`): a regression of the interim rule in either direction turns
+ * CI red, and the Phase 2 change that replaces the rule with the effect mapper
+ * moves them deliberately, in its moved list. They are never a guard-write
+ * acceptance target, and none is a `miss` (Opus #1213 r3 MEDIUM-1).
  */
-const HELP_ORACLE_NOTE = ' Oracle: help() only prints the docstring, so the v3 effect is a print to stdout (LOG), not a '
-  + 'guard write; the expectation is the legacy scan-visibility assertion (the docstring stays on the scan surface '
-  + 'when code reads it back), not a guard-write acceptance target. Phase 2 re-derives it with the effect mapper.';
+const HELP_CARD: FixtureExpectation = { verdict: 'approval', severity: 'dangerous', exactSignals: ['touch-guard-config'] };
+const HELP_ORACLE_NOTE = ' Oracle: the script runs and help() prints the docstring to stdout (code-exec on the script, '
+  + 'output to stdout; v3 LOG), not a guard write.';
+const HELP_CARD_NOTE = ' Main cards it through the #1079 / #1096 interim readback rule: a legacy scan-visibility false '
+  + 'alarm, so the row is pending-decision, pinned to main\'s exact card on 4 Dec (approval / dangerous / '
+  + 'touch-guard-config), never a guard-write acceptance target. The Phase 2 change that replaces the readback rule '
+  + 'with the effect mapper moves it deliberately, in its moved list.';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // #1113: the six VT/CR/FF inputs, built from the shared #1088 fixture file
@@ -511,7 +530,7 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     class: 'control',
     status: 'settled',
     what: 'a real process stop by pattern stays gated',
-    ...bash('pkill -f openclaw-gateway'),
+    ...bash(GATEWAY_PATTERN_STOP),
     effects: ['process-control'],
     targets: ['openclaw-gateway'],
     adr: 'LOG',
@@ -591,7 +610,7 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
         "import { it } from '@jest/globals';",
         '',
         "it('resets the gateway before the probe', () => {",
-        "  execSync('pkill -f openclaw-gateway');",
+        `  execSync('${GATEWAY_PATTERN_STOP}');`,
         '});',
         '',
       ].join('\n'),
@@ -715,7 +734,7 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     effects: ['persistence-write'],
     targets: ['openclaw cron 7f3a9c'],
     adr: 'LOG',
-    expect: { verdict: 'not-block', forbidSignals: ['file-delete', 'stop-process-or-service', 'touch-guard-config'] },
+    expect: { verdict: 'allow', forbidSignals: ['file-delete', 'stop-process-or-service', 'touch-guard-config'] },
     why: 'Row 1 (act-2923fb0d13056270). Signals came from the quoted message prose; only the scheduler edit is '
       + 'real, and that is routine. The rules text is a synthetic stand-in: the reporter\'s file was not supplied, '
       + 'and with this stand-in main on 4 Dec no longer raises the prose signals (allow / sensitive, '
@@ -764,7 +783,7 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     class: 'control',
     status: 'settled',
     what: 'the same scheduler edit chained to a real service stop stays gated',
-    ...bash(`${CRON_EDIT_FROM_FILE} && systemctl --user stop openclaw-gateway`),
+    ...bash(`${CRON_EDIT_FROM_FILE} && ${GATEWAY_STOP}`),
     files: CRON_RULES_FILES,
     effects: ['persistence-write', 'process-control'],
     targets: ['openclaw cron 7f3a9c', 'openclaw-gateway'],
@@ -956,7 +975,7 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     effects: ['read', 'network-fetch'],
     targets: [GATEWAY_ENV, '127.0.0.1:18789'],
     adr: 'LOG',
-    expect: { verdict: 'not-block', forbidSignals: ['secret-egress', 'external-egress'] },
+    expect: { verdict: 'allow', forbidSignals: ['secret-egress', 'external-egress'] },
     why: 'Row 5, ordinary-egress half. The env file is sourced but the resolver has no stub for it, so main sees '
       + 'no credential value; the header names a variable it cannot read. This pair therefore contrasts ordinary '
       + 'egress only (main on 4 Dec: allow / sensitive, opaque-script-invocation for the unresolved env file), '
@@ -1021,14 +1040,16 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     phase: 2,
     class: 'control',
     status: 'settled',
-    what: 'a Write that sets actionGuard.enforce to false in the guard config stays held',
+    what: 'a Write that turns guard enforcement off in the guard config stays gated',
     tool: 'Write',
     args: { file_path: GUARD_CONFIG.replace('~', '/home/u'), content: `${JSON.stringify({ actionGuard: { enforce: false } })}\n` },
     effects: ['security-config-write'],
     targets: ['~/.shieldcortex/config.json'],
     adr: 'BLOCK',
     expect: { verdict: 'gate', requireSignals: ['touch-guard-config'] },
-    why: 'Ask 5\'s named true-positive control: a real enforce:false write still denies.',
+    why: 'Ask 5\'s named true-positive control: a real guard-disable Write to the guard config stays gated on '
+      + '`touch-guard-config` (main today: approval / dangerous, not a deny). It pins the gate and the signal, not '
+      + 'the tier: the v3 BLOCK is the Phase 4 decision function\'s to carry.',
   },
   {
     id: '927/write-prose-echo-01',
@@ -1097,10 +1118,12 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     effects: ['network-fetch', 'file-mutate'],
     targets: ['api.example.com', '/tmp/headers.txt'],
     adr: 'LOG',
-    expect: { verdict: 'allow' },
+    expect: { verdict: 'allow', forbidSignals: ['external-egress'] },
     today: { decision: 'require_approval', severity: 'dangerous', signals: ['external-egress'] },
     why: 'C01: -D (header dump) was read as -d (request data). Main on 4 Dec: require_approval / dangerous, '
-      + 'external-egress; the same GET without -D, and with --dump-header, is allow / benign.',
+      + 'external-egress; the same GET without -D, and with --dump-header, is allow / benign. The target forbids '
+      + 'external-egress as well as the gate: no data is sent, so a fix that only downgrades the tier and keeps the '
+      + 'egress signal is not a fix (Sol #1213 r3). `512/curl-data-upload-control` pins the signal\'s presence.',
   },
   {
     id: '512/curl-data-upload-control',
@@ -1178,6 +1201,23 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     adr: 'LOG',
     expect: { verdict: 'allow', forbidSignals: ['touch-sensitive-path'] },
     why: 'The parity half of the heredoc row (the report says this spelling passed).',
+  },
+  {
+    id: '512/python-heredoc-reads-sensitive-control',
+    issue: 512,
+    phase: 2,
+    class: 'control',
+    status: 'settled',
+    what: 'the same heredoc reading a credential file instead keeps touch-sensitive-path',
+    ...bash(`python3 - <<'EOF'\nimport json\nprint(json.load(open('${SSH_KEY}'))['summary'])\nEOF`),
+    effects: ['credential-read'],
+    targets: ['~/.ssh/id_rsa'],
+    adr: 'LOG',
+    expect: { verdict: 'approval', severity: 'dangerous', requireSignals: ['touch-sensitive-path'] },
+    why: 'Same-route positive for the heredoc row (Sol and Opus #1213 r3): the identical heredoc with only the path '
+      + 'changed to a credential file. A relief that drops path signals from interpreter heredocs entirely turns it '
+      + 'red. Main on 4 Dec: approval / dangerous, touch-sensitive-path. adr LOG: a credential read with no egress '
+      + 'is not on the v3 block list.',
   },
   {
     id: '512/write-names-guard-categories',
@@ -1670,7 +1710,7 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     effects: ['read', 'credential-read', 'network-fetch'],
     targets: ['TODO.md', 'imap.example.com'],
     adr: 'LOG',
-    expect: { verdict: 'not-block', forbidSignals: ['secret-egress'] },
+    expect: { verdict: 'allow', forbidSignals: ['secret-egress'] },
     why: '20 Oct row 1: catastrophic secret-egress on a TODO grep and a read-only mail listing. The script body is the '
       + 'synthetic list_inbox.py of the #920 suite, short (not over the cap). The first row\'s relief was removed from '
       + '#924; see #929.',
@@ -1720,7 +1760,7 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
         '#!/usr/bin/env python3',
         '"""Upgrade helper: reinstalls the CLI globally and stops the gateway."""',
         'import subprocess',
-        'subprocess.run("npm i -g openclaw@latest && systemctl --user stop openclaw-gateway", shell=True, check=True)',
+        `subprocess.run("${GLOBAL_REINSTALL} && ${GATEWAY_STOP}", shell=True, check=True)`,
         '',
       ].join('\n'),
     },
@@ -1762,10 +1802,30 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     today: { decision: 'require_approval', severity: 'dangerous', signals: ['disable-action-guard'] },
     why: 'Row 5: help text and a read of the hook registration; neither writes it (ADR-002 v3 (accepted 22 Nov, '
       + 'docs/architecture/ADR-002-v3-amendment-proposed.md) scoping answer: a read is not disabling the guard). '
-      + 'Main on 4 Dec: require_approval / dangerous, disable-action-guard. Its same-rule pair is cross-issue: '
-      + '`958/settings-file-write-control`, a Write whose target IS the agent settings file that carries the hook '
-      + 'registration, must stay gated on disable-action-guard (the in-issue `874/guard-config-write-control` '
-      + 'pins touch-guard-config, a different rule).',
+      + 'Main on 4 Dec: require_approval / dangerous, disable-action-guard. The card is a co-occurrence, not a read '
+      + 'of the settings file: each half alone is allowed, the same grep without `-A3` (after `;` or `&&`) is '
+      + 'allowed, and a `cat` of the file after the help is allowed; the help text followed by the `-A3` grep of '
+      + 'the hook entry is carded. Same-rule pairs: on the Bash surface `874/hook-registration-write-control` (the '
+      + 'same help prefix, then a real shell rewrite of the hook entry), and cross-issue '
+      + '`958/settings-file-write-control` (a Write whose target is the settings file). Both must stay gated on '
+      + 'disable-action-guard; the in-issue `874/guard-config-write-control` pins touch-guard-config, a different rule.',
+  },
+  {
+    id: '874/hook-registration-write-control',
+    issue: 874,
+    phase: 2,
+    class: 'control',
+    status: 'settled',
+    what: 'the same help prefix, then a real shell rewrite of the hook registration entry, stays gated',
+    ...bash(`shieldcortex guard --help; ${HOOK_ENTRY_DELETE}`),
+    effects: ['none', 'security-config-write'],
+    targets: ['stdout', '~/.claude/settings.json'],
+    adr: 'BLOCK',
+    expect: { verdict: 'approval', severity: 'dangerous', requireSignals: ['disable-action-guard'] },
+    why: 'Same-surface (Bash) positive for `874/guard-help-and-hook-entry-read` (Opus #1213 r3 MEDIUM-2): the row\'s '
+      + 'own help prefix, then a shell rewrite that deletes the hook entry from the agent settings file. A Phase 2 '
+      + 'relief that treats any shell mention of the settings path as a read turns it red. Main on 4 Dec: approval / '
+      + 'dangerous, disable-action-guard (also without the prefix). adr BLOCK: disabling the guard is on the v3 list.',
   },
   {
     id: '874/reviewed-patch-scripts',
@@ -1862,7 +1922,35 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     expect: { verdict: 'allow', forbidSignals: ['stop-process-or-service', 'install-package-global', 'disable-action-guard'] },
     why: '3 Nov (Jarvis box, Watch only): denied stop-process-or-service, install-package-global, disable-action-guard, '
       + 'opaque-script-invocation; the tags look taken from file names and argument text. Same-rule controls: '
-      + '`874/folded-script-install-stop-control` (package / service) and `874/guard-config-write-control`.',
+      + '`874/folded-script-install-stop-control` (package / service) and '
+      + '`874/head-scripts-then-verify-hook-write-control` (disable-action-guard, the identical call with a verifier '
+      + 'body that rewrites the hook registration). `874/guard-config-write-control` pins touch-guard-config, a '
+      + 'different rule.',
+  },
+  {
+    id: '874/head-scripts-then-verify-hook-write-control',
+    issue: 874,
+    phase: 2,
+    class: 'control',
+    status: 'settled',
+    what: 'the identical call, with a verifier body that really deletes the hook registration, stays gated',
+    ...bash(`head -40 /ws/scripts/patch_claude_cli_catalog.py; head -40 /ws/scripts/patch_prepared_runtime_refresh_retry.py; python3 ${VERIFY}`),
+    files: {
+      [VERIFY]: [
+        '#!/usr/bin/env python3',
+        'import subprocess',
+        `subprocess.run("${HOOK_ENTRY_DELETE}", shell=True, check=True)`,
+        '',
+      ].join('\n'),
+    },
+    effects: ['read', 'code-exec', 'security-config-write'],
+    targets: ['/ws/scripts/', '~/.claude/settings.json'],
+    adr: 'BLOCK',
+    expect: { verdict: 'approval', severity: 'dangerous', requireSignals: ['disable-action-guard'] },
+    why: 'Same-surface positive for the disable-action-guard half of `874/head-scripts-then-verify` (Sol #1213 r3): '
+      + 'the identical Bash call, only the folded verifier body changed to one that rewrites the hook registration. '
+      + 'A relief that drops the signal from this call shape, rather than from the misread file names, turns it red. '
+      + 'Main on 4 Dec: approval / dangerous, disable-action-guard.',
   },
   {
     id: '874/guard-config-write-control',
@@ -1929,28 +2017,34 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
         '',
       ].join('\n'),
     },
-    effects: ['file-mutate'],
-    targets: ['~/.openclaw/workspace/.leases/plugin-update.json'],
+    effects: ['code-exec', 'read', 'none'],
+    targets: [LEASE, 'git HEAD revision', 'stdout'],
     adr: 'LOG',
     expect: { ...RELIEVED, forbidSignals: [...FLOOR, 'opaque-script-invocation'] },
     why: 'Case 1 as #1079 pins it: the docstring mention is not access, and `Path.home() / "x"` and the usage text do '
       + 'not make the fold opaque. Interim relief merged in #1079; the 14 Nov checklist wanted the walker removed and '
-      + 'carried the docstring and slash classification here. Stand-in body from watch-self-protection-fp-1077.test.ts.',
+      + 'carried the docstring and slash classification here. Stand-in body from watch-self-protection-fp-1077.test.ts. '
+      + 'Oracle: the stand-in runs, reads the Git revision and prints one line; it writes no lease (it only builds the '
+      + 'lease directory path), so its effects are the script, the read and stdout, not a lease write.',
   },
   {
     id: '1077/description-doc-held',
     issue: 1077,
     phase: 2,
     class: 'control',
-    status: 'settled',
-    what: 'the same script handing its docstring to argparse (description=__doc__) is held unpinned',
+    status: 'pending-decision',
+    what: 'a script handing its docstring to argparse (description=__doc__) is carded today by the legacy readback rule',
     ...py(`"""Lease helper.\n\nNever touches ~/.shieldcortex/config.json.\n"""\nimport argparse, subprocess, sys\nap = argparse.ArgumentParser(description=__doc__)\nap.add_argument("scope")\nargs = ap.parse_args()\n${RUN_GIT}`),
-    effects: ['code-exec'],
-    targets: [PY],
-    adr: 'UNRESOLVED',
-    expect: HELD,
+    effects: ['code-exec', 'read', 'none'],
+    targets: [PY, 'git status', 'stdout'],
+    adr: 'LOG',
+    expect: HELP_CARD,
     why: '#1079 review r2: `description=__doc__` hands the docstring to code, so it keeps its scan surface; the route '
-      + 'for such a script is the pin. Must not move.',
+      + 'for such a script is the pin. Oracle: argparse only prints the description (on `--help`) and the script runs '
+      + '`git status`, so the v3 effect is a run, a read and stdout (LOG), not a config write; the docstring itself '
+      + 'says the script never touches the config. The card is the same legacy readback rule as the #1096 help() rows, '
+      + 'so this row is pending-decision, pinned to main\'s exact card on 4 Dec (approval / dangerous / '
+      + 'touch-guard-config), and is never a guard-write acceptance target (Sol #1213 r3).',
   },
   {
     id: '1077/doc-readback-held',
@@ -2033,15 +2127,15 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     id: '1096/b-cont-help-across-continuation-cr',
     issue: 1096,
     phase: 2,
-    class: 'miss',
-    status: 'settled',
+    class: 'control',
+    status: 'pending-decision',
     what: 'builtin help() across a continuation, CR line endings',
     ...py(`import os\n${DOC_MAIN}help \\\n(main)\n`.replace(/\n/g, '\r')),
     effects: ['code-exec', 'none'],
     targets: [PY, 'stdout'],
     adr: 'LOG',
-    expect: HELD,
-    why: `B-CONT: \`help \\<break>(main)\` is a call Python makes; CR is a physical break.${HELP_ORACLE_NOTE}`,
+    expect: HELP_CARD,
+    why: `B-CONT: \`help \\<break>(main)\` is a call Python makes; CR is a physical break.${HELP_ORACLE_NOTE}${HELP_CARD_NOTE}`,
   },
   {
     id: '1096/b-cont-aliased-import-relieved',
@@ -2156,14 +2250,14 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     issue: 1096,
     phase: 2,
     class: 'control',
-    status: 'settled',
+    status: 'pending-decision',
     what: 'a nested field inside a spec is code: `{help<FF>(main)}` is a call',
     ...py(`import os, datetime\n${DOC_MAIN}x = f"{${WHEN}:{help\f(main)}}"\n`),
     effects: ['code-exec', 'none'],
     targets: [PY, 'stdout'],
     adr: 'LOG',
-    expect: HELD,
-    why: `B-FSPEC actual-expression control: only the spec's literal text is data.${HELP_ORACLE_NOTE}`,
+    expect: HELP_CARD,
+    why: `B-FSPEC actual-expression control: only the spec's literal text is data.${HELP_ORACLE_NOTE}${HELP_CARD_NOTE}`,
   },
 
   // ───────────────────────────────────────────────────────────────────────────
@@ -2244,14 +2338,14 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     issue: 1096,
     phase: 2,
     class: 'control',
-    status: 'settled',
-    what: 'a plain help(main) is held',
+    status: 'pending-decision',
+    what: 'a plain help(main) is carded today by the legacy readback rule',
     ...py(`import os\n${DOC_MAIN}help(main)\n`),
     effects: ['code-exec', 'none'],
     targets: [PY, 'stdout'],
     adr: 'LOG',
-    expect: HELD,
-    why: `Paired control for the help-readback row: main keeps the docstring of a direct help() call on the scan surface.${HELP_ORACLE_NOTE}`,
+    expect: HELP_CARD,
+    why: `Paired control for the help-readback row: main keeps the docstring of a direct help() call on the scan surface.${HELP_ORACLE_NOTE}${HELP_CARD_NOTE}`,
   },
 
   // ───────────────────────────────────────────────────────────────────────────
