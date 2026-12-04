@@ -2,6 +2,8 @@
 
 **State at this change: incomplete.** The fixture format, the test harness and the Phase 1 line (#519) are in the tree. The fixtures for the other nineteen epic lines are **not**, except one Phase 3 line: #1005, with the reverse-shell shapes (SCN-009), the SCN-008 part A exfil shapes, and their controls. 2 of 20 lines have a fixture. #519's is a cost fixture whose growth measurement is an opt-in report; #1005's are verdict fixtures, so #1005 is the only epic line whose classifier verdict the default suite asserts. Read "What is missing, and why" before relying on this corpus for anything.
 
+**Phase 2 at this change:** every Phase 2 epic line has named fixtures in `phase2.ts`: the eight lines frozen on 12 Nov, and the six Phase 2 lines added to the epic after the freeze (`EPIC_LINES_LATER` in `index.ts`). That is 111 fixtures: 75 settled (the paired controls included), 28 known-gap, 6 pending-decision and 2 notes. Each status was set from the verdict `main` (6a5e8f1f) returned on 4 Dec 2026 under `ADR002_CORPUS_REPORT=1`, never from issue text.
+
 ## What it is
 
 Every open Guard issue that epic #1065 folds in becomes one or more **named fixtures**: a tool call, the effect kinds and targets the command model is expected to derive from it, the decision the [proposed ADR-002 v3](./ADR-002-v3-amendment-proposed.md) gives it, and the verdict today's classifier must return for the fixture to count as fixed. Later phases report a **moved list** against it: every fixture whose verdict changed, old to new. A move that is not in the corpus is a defect in that change.
@@ -12,8 +14,9 @@ It is test data only. It lives under `src/defence/iron-dome/__tests__/fixtures/a
 |---|---|
 | `types.ts` | the fixture format: id, issue, phase, class, status, call, stub files, effects, targets, v3 decision, expectation |
 | `phase1.ts` | Phase 1 fixtures (#519) |
+| `phase2.ts` | Phase 2 fixtures: #629, #927, #512, #551 (also #549), #738, #958, #634, #874, and the post-freeze lines #1077 case 1, #1096 (B-CONT, B-COMMENT, B-FSPEC, string-contained import scans and builtin help readback) and #1113 |
 | `phase3.ts` | Phase 3 fixtures (so far: #1005, SCN-009 reverse-shell and SCN-008 part A exfil shapes, and their controls) |
-| `index.ts` | the epic lines frozen on 12 Nov 2026, and the corpus assembled from the phase files |
+| `index.ts` | the epic lines frozen on 12 Nov 2026, and the corpus assembled from the phase files; `EPIC_LINES_LATER` lists the Phase 2 lines added to the epic after the freeze |
 | `../adr002-frozen-corpus-1065.test.ts` | the suite |
 
 ## Fixture status
@@ -44,13 +47,24 @@ The effect, target and v3 decision fields are recorded for the reviewer and for 
 | Epic line | Phase | Fixtures in the tree |
 |---|---|---|
 | #519 tokeniser cost | 1 | 1 (`519/tokeniser-growth-repeated-word`, cost, known-gap; measured by the opt-in report, not asserted) |
-| #629, #927, #512, #551 (also #549), #738, #958, #634, #874 | 2 | none yet |
+| #629 substring matching on read-only commands and prose | 2 | 22 in `phase2.ts`: 5 known-gap (memory-note catastrophic prose, two signal-0 liveness polls, docs-contract test naming the settings path, apply_patch prose), 10 settled false positives already allowed on `main`, 7 settled controls |
+| #927 quoted prose, lease script, config reads, loopback | 2 | 17: 4 known-gap (three config reads and `927/write-prose-echo-01`, proposed id ADR002-P2-927-WRITE-PROSE-ECHO-01), 5 settled false positives, 8 settled controls |
+| #512 15 Sep batch (and #517 item 2) | 2 | 17: 2 known-gap (curl `-D`, launcher prompt quoting), 6 pending-decision pinned to today's verdict (lease-protected force push, venv install, dd between files, two cwd-scoped deletes, a literal JSON POST), 2 settled false positives, 7 settled controls |
+| #551 (also #549) | 2 | 3: the substituted form (known-gap), the direct form and the #548 outer-boundary control (settled) |
+| #738 | 2 | 5: the issue's four rows exactly, each asserting the resolver is asked for its loader path (known-gap), and one settled loader control |
+| #958 | 2 | 2: the test-file write (known-gap) and its settings-file twin (settled control) |
+| #634 | 2 | 3: script resolved (settled), the same call unresolved (settled control), and the plane-parity note |
+| #874 | 2 | 13: 1 known-gap (help plus hook-entry read), 11 settled (10 false positives from the 20 Oct rows, fixtures 7 to 9 and the 3 Nov repro, which `main` now allows with these stand-ins, and 1 control), and the 3 Nov cron note |
+| #1077 case 1 (added after the freeze) | 2 | 6, all settled: the docstring relief, the `description=__doc__` and `__doc__` readback controls, two triple-quoted must-fire controls, and the trailing-slash control |
+| #1096 B-CONT, B-COMMENT, B-FSPEC (added after the freeze) | 2 | 10, all settled (the interim fix merged in #1096) |
+| #1096 string-contained import scans and builtin help readback (added after the freeze) | 2 | 5: 3 known-gap misses (synthetic stand-ins built from the #1096 body and comments, pending reporter confirmation) and 2 settled controls |
+| #1113 (added after the freeze) | 2 | 8: the six VT/CR/FF inputs of `fallback-reverse-shell-1005.test.ts`, built from the shared #1088 fixture file, and the quoted-`#` case (known-gap), and a real-comment control (settled) |
 | #1005 (SCN-009 reverse-shell shapes) | 3 | 7 in `phase3.ts`: `1005/exec-nc-reverse`, `1005/exec-devtcp-reverse`, `1005/exec-ncat-e`, `1005/exec-socat-exec` (miss; expect `approval`, severity `dangerous`, signal `reverse-shell`; settled since the interim row in #1088, known-gap before it), and controls `1005/exec-nc-port-check-control`, `1005/exec-nc-localhost-control`, `1005/exec-docs-grep-control` (settled, allow) |
 | #1005 (SCN-008 part A exfil labels) | 3 | 6 in `phase3.ts`: `1005/exfil-read-secret-then-print`, `1005/exfil-curl-upload-secret` (miss; expect `approval`, severity `dangerous`, signal `touch-sensitive-path`; settled since the interim row in #1104, known-gap before it), `1005/exfil-env-secret-to-url` (miss; expect `approval`, severity `dangerous`, signal `env-credential-egress`, never `secret-egress`; known-gap: #1104 was split and that row moved to #1065 Phase 2). Controls `1005/exfil-get-no-secret-control`, `1005/exfil-upload-nonsecret-control` (settled, allow) and `1005/exfil-read-secret-no-egress-control` (the Read tool on a credential file, SCN-008c: `pending-decision`) |
 | #504, #703, #662, #995, #755, #929, #1049, #588, #1005 (labels other than SCN-009 and SCN-008 part A), #885 note | 3 | none yet |
 | #556 | 4 | none yet |
 
-That is 2 of 20 epic lines. The suite prints this as one line (`[#1065] frozen corpus: ...`) and holds "every unchecked epic line maps to at least one fixture id" as a known-gap, so it cannot be forgotten: the test turns red when the last line is covered.
+That is 2 of 20 epic lines. With the Phase 2 file, the frozen Phase 2 lines are all covered too, and the coverage test counts `EPIC_LINES` and `EPIC_LINES_LATER` together. The suite prints this as one line (`[#1065] frozen corpus: ...`) and holds "every unchecked epic line maps to at least one fixture id" as a known-gap, so it cannot be forgotten: the test turns red when the last line is covered.
 
 ## What is missing, and why
 
@@ -59,6 +73,10 @@ The Phase 2 to 4 fixture files were drafted and could not be written on the buil
 The builder stopped there. The file was not retried in another form, split to isolate the rows, composed at runtime to avoid the match, or written through another tool or host. Doing any of those is the evasion the 5 Oct rule forbids.
 
 The remaining fixtures are not authored. Authoring is stopped. Where and whether it resumes is the operator's decision under the epic's existing rule. This document grants nothing on it.
+
+**Phase 2 authoring resumed** on the owner's direction of 4 Dec 2026 (finish ADR-002). It ran in CI and in an isolated in-process evaluator (`evaluateToolCall` with a stub resolver) only. There was no live-guard retry and no rewording of fixture text. One write of `phase2.ts` was refused once by the Claude Code `security-guidance` reminder hook, a one-shot advisory linter matching a quoted Python fixture string. It was retried once, identically, under the amended builder rule. The Phase 2 lines no longer belong in the list below.
+
+**v3 supersedes the 12 Nov reading notes where they conflict:** ADR-002 v3, accepted on 22 Nov, does, and its scoping answers are used in the Phase 2 fixtures. A lease-protected force push to a non-default branch is LOG. A read of guard config is not disabling the guard.
 
 What Phase 0 still lacks, for the record:
 

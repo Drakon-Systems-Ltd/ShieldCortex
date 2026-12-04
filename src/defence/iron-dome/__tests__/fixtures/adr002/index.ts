@@ -18,9 +18,16 @@
  * unchecked: the credential-named-variable exfil fixture is still `known-gap`
  * (#1065 Phase 2), its other labels have no fixture yet, and the Read-tool
  * credential control (SCN-008c) is `pending-decision`.
+ *
+ * PHASE 2: every Phase 2 line has named fixtures in `phase2.ts`, both the
+ * eight frozen lines and the six added after the freeze (`EPIC_LINES_LATER`).
+ * Authoring resumed on the owner's direction of 4 Dec 2026, in CI and an
+ * isolated in-process evaluator only. Statuses come from main's verdicts
+ * (6a5e8f1f): 75 settled, 28 known-gap, 6 pending-decision, 2 notes.
  */
 import type { FrozenFixture } from './types.js';
 import { PHASE1_FIXTURES } from './phase1.js';
+import { PHASE2_FIXTURES } from './phase2.js';
 import { PHASE3_FIXTURES } from './phase3.js';
 
 export interface EpicLine {
@@ -28,6 +35,11 @@ export interface EpicLine {
   phase: 1 | 2 | 3 | 4;
   /** The epic's own one-line description. */
   line: string;
+  /**
+   * Only where several lines live on one issue: the fixture-id slug prefix
+   * (after `<issue>/`) that maps a fixture to this line.
+   */
+  idPrefix?: string;
 }
 
 export const EPIC_LINES: EpicLine[] = [
@@ -53,8 +65,23 @@ export const EPIC_LINES: EpicLine[] = [
   { issue: 556, phase: 4, line: 'ADR-002 tracker; closes with a one-page go-live decision for the owner' },
 ];
 
+/**
+ * Phase 2 lines added to the epic AFTER the 12 Nov freeze. They are not part of
+ * the frozen list above; each still needs a named fixture. The four B-* and
+ * older-bypass lines all live on #1096, so each carries its fixture-id prefix.
+ */
+export const EPIC_LINES_LATER: EpicLine[] = [
+  { issue: 1077, phase: 2, line: 'case 1 docstring and trailing-slash classification, plus the triple-quoted-string must-fire control' },
+  { issue: 1096, phase: 2, idPrefix: 'b-cont-', line: 'B-CONT: #1079/#1093/#1096 continuation cases' },
+  { issue: 1096, phase: 2, idPrefix: 'b-comment-', line: 'B-COMMENT: comment/string logical-line separators' },
+  { issue: 1096, phase: 2, idPrefix: 'b-fspec-', line: 'B-FSPEC: format-spec literal gap, with actual-expression and harmless-literal controls' },
+  { issue: 1096, phase: 2, idPrefix: 'older-', line: 'string-contained import scans and builtin help readback (older bypasses named in the #1096 body)' },
+  { issue: 1113, phase: 2, line: 'primary comment stripper quote/control-character boundaries' },
+];
+
 export const FROZEN_CORPUS: FrozenFixture[] = [
   ...PHASE1_FIXTURES,
+  ...PHASE2_FIXTURES,
   ...PHASE3_FIXTURES,
 ];
 
