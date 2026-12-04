@@ -15,7 +15,8 @@
  *     match / mismatch / unresolved are reported, not asserted, because the
  *     parity gap is what Phase 1 still has to close.
  *
- * Set ADR002_PARITY_REPORT=1 to print one JSON line per fixture plus a summary.
+ * The summary line (counts only) always prints as `ADR002_PARITY_SUMMARY`.
+ * Set ADR002_PARITY_REPORT=1 to also print one JSON line per fixture.
  */
 import { beforeAll, describe, expect, it } from '@jest/globals';
 import { extractCommand, splitCommandStatements, tokeniseStatement } from '../tool-action-guard.js';
@@ -86,7 +87,8 @@ describe('#1065 Phase 1 word parity (benign corpus rows, measurement only)', () 
   it('summary', () => {
     const tally: Record<Verdict | 'unreadable', number> = { match: 0, mismatch: 0, unresolved: 0, unreadable: 0 };
     for (const r of results.values()) tally['error' in r ? 'unreadable' : r.verdict]++;
-    if (REPORT) console.log(JSON.stringify({ summary: true, rows: rows.length, ...tally }));
+    // Counts only, always printed so the default CI log carries the tally.
+    console.log(`ADR002_PARITY_SUMMARY ${JSON.stringify({ rows: rows.length, ...tally })}`);
     expect(tally.unreadable).toBe(0);
     expect(results.size).toBe(rows.length);
   });
