@@ -2,36 +2,25 @@
  * ADR-002 frozen corpus (#1065, Phase 0): the index.
  *
  * `EPIC_LINES` is the list of issue lines that were unchecked on the epic when
- * the corpus was frozen (12 Nov 2026). Every one of them must end up with at
- * least one named fixture. `FROZEN_CORPUS` is what has been authored so far.
+ * the corpus was frozen (12 Nov 2026). `EPIC_LINES_LATER` is the lines added
+ * to the epic after that date. Every line in both has at least one named
+ * fixture, and `FROZEN_CORPUS` is all of them.
  *
- * STATE AT THIS COMMIT: the Phase 1 line (#519), every Phase 3 line and the
- * Phase 4 line have fixtures. The Phase 2 fixtures are not in the tree yet;
- * see `docs/architecture/ADR-002-frozen-corpus.md` for why and for what each
- * missing line needs. The test holds that gap as a known-gap, so CI goes red
- * when the last line is covered and the marker has not been removed.
- * #519's is a cost fixture, whose growth measurement is an opt-in report. The
- * SCN-009 reverse-shell fixtures are `settled` since #1088 and the two SCN-008
- * part A credential-store exfil fixtures since #1104. #1005's epic line stays
- * unchecked: the credential-named-variable exfil fixture is still `known-gap`
- * (#1065 Phase 2), and the Read-tool credential control (SCN-008c) is
- * `pending-decision`.
+ * STATE AT THIS COMMIT: complete. All 27 lines (20 frozen, 7 added later) are
+ * covered by 191 fixtures: 117 settled, 52 known-gap, 15 pending-decision and
+ * 7 notes. Each status was set from the verdict `main` (6a5e8f1f) returned
+ * under ADR002_CORPUS_REPORT=1, not from issue text. The coverage test is an
+ * ordinary test now: a line with no fixture turns CI red.
  *
- * PHASE 3 AND 4: authoring resumed on the owner's direction of 4 Dec 2026
- * (finish ADR-002), in an isolated in-process evaluator, with no live-guard
- * retry or rewording of the earlier refused write. Added: #504, #703, #662,
- * #995, #755 (a cost fixture and its long positive), #929, #1049, #588, the
- * remaining #1005 labels (three notes), the #885 note, and the #556 note in
- * `phase4.ts`. Each status was set from the verdict `main` returned in that
- * run, not from the issue text. #1114 joined the epic after the freeze: it is
- * listed in `EPIC_LINES_LATER_P3`, not in `EPIC_LINES`, and its fixtures are
- * in `phase3.ts`.
+ * What is left is the build, not the corpus. The known-gap rows are the
+ * acceptance targets of Phases 1 to 4: the change that makes one pass removes
+ * its marker. The two cost rows (#519, #755) are measured by the opt-in report
+ * and are not machine-held. The pending-decision rows are pinned to today's
+ * verdict until the owner or the design settles them. See
+ * `docs/architecture/ADR-002-frozen-corpus.md`.
  *
- * PHASE 2: every Phase 2 line has named fixtures in `phase2.ts`, both the
- * eight frozen lines and the six added after the freeze (`EPIC_LINES_LATER`).
- * Authoring resumed on the owner's direction of 4 Dec 2026, in CI and an
- * isolated in-process evaluator only. Statuses come from main's verdicts
- * (6a5e8f1f): 75 settled, 28 known-gap, 6 pending-decision, 2 notes.
+ * Phase 2 to 4 authoring resumed on the owner's direction of 4 Dec 2026
+ * (finish ADR-002), in CI and an isolated in-process evaluator only.
  */
 import type { FrozenFixture } from './types.js';
 import { PHASE1_FIXTURES } from './phase1.js';
@@ -75,9 +64,11 @@ export const EPIC_LINES: EpicLine[] = [
 ];
 
 /**
- * Phase 2 lines added to the epic AFTER the 12 Nov freeze. They are not part of
- * the frozen list above; each still needs a named fixture. The four B-* and
- * older-bypass lines all live on #1096, so each carries its fixture-id prefix.
+ * Lines added to the epic AFTER the 12 Nov freeze. They are not part of the
+ * frozen list above, and the coverage test counts both lists. A line is keyed
+ * by issue plus `idPrefix`, and that pair is unique across both lists. The
+ * four B-* and older-bypass lines all live on #1096, so each carries its
+ * fixture-id prefix.
  */
 export const EPIC_LINES_LATER: EpicLine[] = [
   { issue: 1077, phase: 2, line: 'case 1 docstring and trailing-slash classification, plus the triple-quoted-string must-fire control' },
@@ -86,14 +77,6 @@ export const EPIC_LINES_LATER: EpicLine[] = [
   { issue: 1096, phase: 2, idPrefix: 'b-fspec-', line: 'B-FSPEC: format-spec literal gap, with actual-expression and harmless-literal controls' },
   { issue: 1096, phase: 2, idPrefix: 'older-', line: 'string-contained import scans and builtin help readback (older bypasses named in the #1096 body)' },
   { issue: 1113, phase: 2, line: 'primary comment stripper quote/control-character boundaries' },
-];
-
-/**
- * Phase 3 epic lines added AFTER the 12 Nov 2026 freeze, so they are not in
- * `EPIC_LINES`. The coverage test counts them as well. (To be merged with the
- * Phase 2 builder's `EPIC_LINES_LATER` when the two changes are integrated.)
- */
-export const EPIC_LINES_LATER_P3: EpicLine[] = [
   { issue: 1114, phase: 3, line: 'quoted data output consumed by an executing pipeline (same class as #703)' },
 ];
 

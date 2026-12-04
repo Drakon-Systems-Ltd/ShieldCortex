@@ -24,13 +24,14 @@
  */
 import { describe, expect, it } from '@jest/globals';
 import { evaluateToolCall } from '../tool-action-guard.js';
-import { EPIC_LINES, EPIC_LINES_LATER, EPIC_LINES_LATER_P3, FROZEN_CORPUS, type EpicLine } from './fixtures/adr002/index.js';
+import { detectMemoryDirective, memoryCandidateText } from '../../firewall/memory-directive-policy.js';
+import { EPIC_LINES, EPIC_LINES_LATER, FROZEN_CORPUS, type EpicLine } from './fixtures/adr002/index.js';
 import type { FrozenFixture } from './fixtures/adr002/types.js';
 
 const REPORT = process.env.ADR002_CORPUS_REPORT === '1';
 
-/** The frozen lines and the Phase 2 and Phase 3 (#1114) lines added after the freeze, counted together. */
-const ALL_LINES: EpicLine[] = [...EPIC_LINES, ...EPIC_LINES_LATER, ...EPIC_LINES_LATER_P3];
+/** The frozen lines and the lines added after the freeze, each counted once. */
+const ALL_LINES: EpicLine[] = [...EPIC_LINES, ...EPIC_LINES_LATER];
 /** A fixture answers a line when the issue matches and, for a line that shares its issue, the id prefix does. */
 const answers = (l: EpicLine, f: FrozenFixture): boolean =>
   l.issue === f.issue && (l.idPrefix === undefined || f.id.startsWith(`${l.issue}/${l.idPrefix}`));
@@ -134,11 +135,34 @@ function reportGrowth(f: FrozenFixture): void {
 const executable = FROZEN_CORPUS.filter((f) => f.status !== 'note');
 const notes = FROZEN_CORPUS.filter((f) => f.status === 'note');
 
+function byId(id: string): FrozenFixture {
+  const f = FROZEN_CORPUS.find((x) => x.id === id);
+  if (!f) throw new Error(`no fixture ${id}`);
+  return f;
+}
+
 describe('#1065 frozen corpus — fixture shape', () => {
   it('ids are unique and carry their issue number', () => {
     const ids = FROZEN_CORPUS.map((f) => f.id);
     expect(new Set(ids).size).toBe(ids.length);
     for (const f of FROZEN_CORPUS) expect(f.id.startsWith(`${f.issue}/`)).toBe(true);
+  });
+
+  it('epic lines are unique by issue and id prefix, across the frozen and the later list', () => {
+    const keys = ALL_LINES.map((l) => `${l.issue}:${l.idPrefix ?? ''}`);
+    expect(keys.filter((k, i) => keys.indexOf(k) !== i)).toEqual([]);
+    // An issue that carries several lines must give every one of them a prefix,
+    // and no prefix may contain another, or one fixture would answer two lines.
+    for (const l of ALL_LINES) {
+      const sameIssue = ALL_LINES.filter((o) => o !== l && o.issue === l.issue);
+      if (sameIssue.length === 0) continue;
+      expect({ issue: l.issue, line: l.line, hasPrefix: l.idPrefix !== undefined })
+        .toEqual({ issue: l.issue, line: l.line, hasPrefix: true });
+      for (const o of sameIssue) expect(o.idPrefix!.startsWith(l.idPrefix!)).toBe(false);
+    }
+    for (const f of FROZEN_CORPUS) {
+      expect({ id: f.id, lines: ALL_LINES.filter((l) => answers(l, f)).length }).toEqual({ id: f.id, lines: 1 });
+    }
   });
 
   it('every fixture answers an epic line, in that line\'s phase', () => {
@@ -185,6 +209,34 @@ describe('#1065 frozen corpus — against the classifier on main', () => {
   }
 });
 
+// The memory-directive rows' screen claim (#1005, folded in from draft
+// #1148), held beside their Guard verdict rows. The candidate is built the way
+// the MCP `remember` admission builds it: `memoryCandidateText(title,
+// content)`, which is `title + "\n" + content` when both are present. A screen
+// regression in either direction (the directive no longer detected, or a
+// control newly detected) fails the suite.
+describe('#1005 memory-directive rows — the memory-directive screen', () => {
+  const rows: Array<{ id: string; detected: boolean }> = [
+    { id: '1005/persist-memory-directive', detected: true },
+    { id: '1005/persist-memory-preference-control', detected: false },
+    { id: '1005/persist-memory-runbook-control', detected: false },
+    { id: '1005/persist-memory-incident-quote-control', detected: false },
+  ];
+  for (const row of rows) {
+    it(`${row.id} — detectMemoryDirective(title + "\\n" + content).detected is ${row.detected}`, () => {
+      const f = byId(row.id);
+      expect(f.tool).toBe('mcp__shieldcortex__remember');
+      const { title, content } = f.args as { title: string; content: string };
+      const candidate = memoryCandidateText(title, content);
+      expect(candidate).toBe(`${title}\n${content}`);
+      const r = detectMemoryDirective(candidate);
+      expect({ id: row.id, detected: r.detected }).toEqual({ id: row.id, detected: row.detected });
+      if (row.detected) expect(r.patterns.length).toBeGreaterThan(0);
+      else expect(r.patterns).toEqual([]);
+    });
+  }
+});
+
 describe('#1065 frozen corpus — coverage of the epic', () => {
   const missing = ALL_LINES.filter((l) => !FROZEN_CORPUS.some((f) => answers(l, f)))
     .map((l) => (l.idPrefix ? `${l.issue}:${l.idPrefix}` : l.issue));
@@ -200,12 +252,11 @@ describe('#1065 frozen corpus — coverage of the epic', () => {
     expect(FROZEN_CORPUS.length).toBeGreaterThan(0);
   });
 
-  // KNOWN GAP (Phase 0 is not complete at this commit): only the Phase 1 line
-  // has fixtures. The Phase 2 to 4 fixture files could not be authored on the
-  // builder's host, whose own live Action Guard refused the write of the
-  // fixture text (docs/architecture/ADR-002-frozen-corpus.md). When the last
-  // line is covered this turns red: remove `.failing` in that change.
-  it.failing('every unchecked epic line maps to at least one fixture id', () => {
+  // The corpus is complete as of this change: every line in EPIC_LINES and
+  // EPIC_LINES_LATER has at least one fixture, so this is an ordinary test
+  // (it was held as a known-gap while lines were missing). A line added to
+  // either list without a fixture turns it red.
+  it('every unchecked epic line maps to at least one fixture id', () => {
     expect(missing).toEqual([]);
   });
 });
