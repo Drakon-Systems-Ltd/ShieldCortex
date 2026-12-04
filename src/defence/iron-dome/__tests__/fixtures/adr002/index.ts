@@ -12,7 +12,10 @@
  * missing line needs. The test holds that gap as a known-gap, so CI goes red
  * when the last line is covered and the marker has not been removed.
  * 2 of 20 epic lines have a fixture. #519's is a cost fixture, whose growth
- * measurement is an opt-in report; #1005's are verdict fixtures. The SCN-009
+ * measurement is an opt-in report; it is `settled` since the #519 linear row
+ * scan (the cost was two package-install regex rows, not the tokeniser), and
+ * CI holds that scan's step count in row-scan-linear-519.test.ts.
+ * #1005's are verdict fixtures. The SCN-009
  * reverse-shell fixtures are `settled` since #1088 and the two SCN-008 part A
  * credential-store exfil fixtures since #1104. #1005's epic line stays
  * unchecked: the credential-named-variable exfil fixture is still `known-gap`
