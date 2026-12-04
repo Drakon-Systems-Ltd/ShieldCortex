@@ -4,7 +4,7 @@ import { createHash } from 'crypto';
 import semver from 'semver';
 import { REALTIME_PLUGIN_PACKAGE, realtimePluginInstallCommand } from '../setup/openclaw-plugin-spec.js';
 import { indexPathField, readPluginInstallIndexState, safeForReason, type PluginInstallIndexState } from './openclaw-plugin-index.js';
-import { findLatentEoverridePins, resolveLocalExtensionInstall } from './openclaw-plugin-state.js';
+import { findLatentEoverridePins, resolveLocalExtensionInstall, resolveRealtimeProjectDir } from './openclaw-plugin-state.js';
 
 /**
  * Two questions every forced realtime-plugin install has to answer from
@@ -32,7 +32,8 @@ const REALTIME_PLUGIN_ID = 'shieldcortex-realtime';
 
 type JsonRead =
   | { state: 'missing' }
-  | { state: 'unreadable'; why: string }
+  /** `reason` is fixed text (no path, no OS message) for display. */
+  | { state: 'unreadable'; why: string; reason: string }
   | { state: 'ok'; value: Record<string, unknown> };
 
 function readJsonObject(file: string): JsonRead {
@@ -42,16 +43,16 @@ function readJsonObject(file: string): JsonRead {
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'missing' };
-    return { state: 'unreadable', why: `cannot read ${file}: ${(err as Error).message}` };
+    return { state: 'unreadable', why: `cannot read ${file}: ${(err as Error).message}`, reason: 'cannot be read' };
   }
   try {
     const v = JSON.parse(raw) as unknown;
     if (v && typeof v === 'object' && !Array.isArray(v)) return { state: 'ok', value: v as Record<string, unknown> };
-    return { state: 'unreadable', why: `${file} is not a JSON object` };
+    return { state: 'unreadable', why: `${file} is not a JSON object`, reason: 'is not a JSON object' };
   } catch {
     // OpenClaw itself accepts JSON5 in openclaw.json; this reader does not, so
     // such a file is "could not tell", never "says nothing".
-    return { state: 'unreadable', why: `${file} is not strict JSON` };
+    return { state: 'unreadable', why: `${file} is not strict JSON`, reason: 'is not strict JSON' };
   }
 }
 
@@ -548,6 +549,143 @@ export function verifiedRealtimeProjectDir(
   } catch {
     return null;
   }
+}
+
+// ── The managed-project manifest that was actually measured (PR A) ──────────
+
+/**
+ * What a managed project's `package.json` says, as one of three answers:
+ * `present` (read, strict JSON, a JSON object), `absent` (ENOENT/ENOTDIR — it
+ * is not there), or `unknown` (there, but it cannot be read, is not strict
+ * JSON, or is an array, `null` or a primitive). `reason` is fixed text.
+ *
+ * The one rule for this evidence, shared by doctor's pin check and the
+ * repair's post-install verification: `unknown` is never "not installed",
+ * never a pass, never `healed`.
+ */
+export type ManagedManifestRead =
+  | { state: 'present'; file: string; manifest: Record<string, unknown> }
+  | { state: 'absent'; file: string }
+  | { state: 'unknown'; file: string; reason: string };
+
+export function readManagedManifestAt(projectDir: string): ManagedManifestRead {
+  const file = path.join(projectDir, 'package.json');
+  const r = readJsonObject(file);
+  if (r.state === 'ok') return { state: 'present', file, manifest: r.value };
+  if (r.state === 'missing') return { state: 'absent', file };
+  return { state: 'unknown', file, reason: r.reason };
+}
+
+/**
+ * The `~/.openclaw/npm/projects/<dir>` (real path) that physically holds
+ * `dir`, as one of three answers: `project`, `none` (there is no projects
+ * folder, or `dir` is not inside it), or `unknown` (a real path could not be
+ * read). Unlike {@link verifiedRealtimeProjectDir}, "could not read" is kept
+ * apart from "not in one".
+ */
+function managedProjectHolding(
+  home: string,
+  dir: string,
+): { state: 'project'; dir: string } | { state: 'none' } | { state: 'unknown' } {
+  let projects: string;
+  try {
+    projects = fs.realpathSync(path.join(home, '.openclaw', 'npm', 'projects'));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? { state: 'none' } : { state: 'unknown' };
+  }
+  let real: string;
+  try {
+    real = fs.realpathSync(dir);
+  } catch {
+    return { state: 'unknown' };
+  }
+  const rel = path.relative(projects, real);
+  if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return { state: 'none' };
+  return { state: 'project', dir: path.join(projects, rel.split(path.sep)[0]) };
+}
+
+/**
+ * Whether any realtime managed project with a `package.json` is on disk —
+ * the confirmation behind "not installed" when the disk resolver finds none.
+ * `unknown` when the projects folder or an entry cannot be read.
+ */
+function realtimeProjectsOnDisk(home: string): 'none' | 'some' | 'unknown' {
+  const projects = path.join(home, '.openclaw', 'npm', 'projects');
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(projects);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? 'none' : 'unknown';
+  }
+  let found: 'none' | 'some' | 'unknown' = 'none';
+  for (const entry of entries) {
+    if (!entry.includes(REALTIME_PLUGIN_ID)) continue;
+    try {
+      fs.statSync(path.join(projects, entry, 'package.json'));
+      return 'some';
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') found = 'unknown';
+    }
+  }
+  return found;
+}
+
+/**
+ * Which managed project's manifest describes the realtime plugin, and where
+ * that answer came from:
+ *  - `selected`: the project holding the copy OpenClaw selected (its install
+ *    index / records — not the newest copy on disk);
+ *  - `dangling-record`: the project an install record still names after its
+ *    copy was removed (the same project the repair's target check binds);
+ *  - `on-disk`: no record selects any copy, so the only measurement is the
+ *    disk resolver's project (the one the no-record door names).
+ */
+export type ManagedManifestSource = 'selected' | 'dangling-record' | 'on-disk';
+
+export type SelectedManagedManifest =
+  | { state: 'present'; source: ManagedManifestSource; projectDir: string; file: string; manifest: Record<string, unknown> }
+  /** Confirmed: nothing installed, the selected copy is in no managed project, or that project has no package.json. */
+  | { state: 'absent'; why: 'not-installed' | 'not-managed' | 'no-manifest'; source?: ManagedManifestSource; file?: string }
+  /** `selection`: which copy OpenClaw selected is unknown. `project`: its project could not be located. `manifest`: its package.json could not be read. */
+  | { state: 'unknown'; why: 'selection' | 'project' | 'manifest'; reason: string; source?: ManagedManifestSource; file?: string };
+
+/**
+ * PR A (F1/F2/F6): read the managed manifest of the copy OpenClaw SELECTED,
+ * as one tri-state answer. The disk resolver (`resolveRealtimeProjectDir`)
+ * prefers the newest on-disk install, which can be a leftover project; it is
+ * consulted only when no record selects any copy. Every failure to read is
+ * `unknown`, never `absent`.
+ */
+export function readSelectedManagedManifest(
+  home: string,
+  evidence: { selected: SelectedRealtimeInstall } = readRealtimeReplacementEvidence(home),
+): SelectedManagedManifest {
+  const s = evidence.selected;
+  const at = (projectDir: string, source: ManagedManifestSource): SelectedManagedManifest => {
+    const r = readManagedManifestAt(projectDir);
+    if (r.state === 'present') return { state: 'present', source, projectDir, file: r.file, manifest: r.manifest };
+    if (r.state === 'absent') return { state: 'absent', why: 'no-manifest', source, file: r.file };
+    return { state: 'unknown', why: 'manifest', reason: r.reason, source, file: r.file };
+  };
+  if (s.state === 'unknown') {
+    return { state: 'unknown', why: 'selection', reason: 'could not tell which copy OpenClaw selected' };
+  }
+  if (s.state === 'selected') {
+    const holder = managedProjectHolding(home, s.dir);
+    if (holder.state === 'project') return at(holder.dir, 'selected');
+    if (holder.state === 'none') return { state: 'absent', why: 'not-managed', source: 'selected' };
+    return { state: 'unknown', why: 'project', reason: 'the managed project of the copy OpenClaw selected could not be located', source: 'selected' };
+  }
+  const named = danglingRecordProjectDir(home, evidence);
+  if (named) return at(named, 'dangling-record');
+  const onDisk = resolveRealtimeProjectDir(home);
+  if (onDisk) return at(onDisk, 'on-disk');
+  const scan = realtimeProjectsOnDisk(home);
+  if (scan === 'none') return { state: 'absent', why: 'not-installed' };
+  return { state: 'unknown', why: 'project', reason: 'a managed project on disk could not be read', source: 'on-disk' };
 }
 
 /** Where a managed-pin repair may write, or why it may not. */

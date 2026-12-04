@@ -361,16 +361,44 @@ export function stripManagedPinsFromManifest(
   return manifest;
 }
 
-/** True when openclaw.json explicitly disables the realtime plugin
- * (`plugins.entries.shieldcortex-realtime.enabled === false`) — the state
- * OpenClaw leaves it in after an install failure auto-disables it. */
-export function isRealtimePluginDisabledInConfig(home: string): boolean {
+/**
+ * Whether openclaw.json disables the realtime plugin, as one of three answers:
+ * `disabled` (`plugins.entries.shieldcortex-realtime.enabled === false`, the
+ * state OpenClaw leaves it in after an install failure auto-disables it),
+ * `not-disabled` (the file says otherwise, or there is no file), or `unknown`
+ * (the file is there but cannot be read, is not strict JSON — OpenClaw also
+ * accepts JSON5, which this reader does not — or is not a JSON object). A
+ * file that cannot be read is never evidence that the plugin is enabled.
+ */
+export type RealtimePluginEnabledState =
+  | { state: 'disabled' }
+  | { state: 'not-disabled' }
+  | { state: 'unknown'; reason: string };
+
+export function readRealtimePluginEnabledState(home: string): RealtimePluginEnabledState {
+  let raw: string;
   try {
-    const cfg = JSON.parse(fs.readFileSync(path.join(home, '.openclaw', 'openclaw.json'), 'utf-8')) as {
-      plugins?: { entries?: Record<string, { enabled?: unknown }> };
-    };
-    return cfg.plugins?.entries?.[PLUGIN_ID]?.enabled === false;
-  } catch {
-    return false;
+    raw = fs.readFileSync(path.join(home, '.openclaw', 'openclaw.json'), 'utf-8');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'not-disabled' };
+    return { state: 'unknown', reason: 'cannot be read' };
   }
+  let cfg: unknown;
+  try {
+    cfg = JSON.parse(raw);
+  } catch {
+    return { state: 'unknown', reason: 'is not strict JSON (JSON5 configs are not read here)' };
+  }
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return { state: 'unknown', reason: 'is not a JSON object' };
+  const entries = (cfg as { plugins?: { entries?: Record<string, { enabled?: unknown } | undefined> } }).plugins?.entries;
+  return entries?.[PLUGIN_ID]?.enabled === false ? { state: 'disabled' } : { state: 'not-disabled' };
+}
+
+/** True when openclaw.json explicitly disables the realtime plugin
+ * (`plugins.entries.shieldcortex-realtime.enabled === false`). An unreadable
+ * config is `false` here; callers that must not treat that as "enabled" use
+ * {@link readRealtimePluginEnabledState}. */
+export function isRealtimePluginDisabledInConfig(home: string): boolean {
+  return readRealtimePluginEnabledState(home).state === 'disabled';
 }
