@@ -1,25 +1,30 @@
 /**
  * #1065 Phase 1 — production word parity, MEASUREMENT ONLY.
  *
- * For every frozen-corpus fixture whose ADR-002 decision is LOG (the benign
- * rows), compare the live guard's statement tokeniser with the words of the
- * new command model's comparison view, statement by statement.
+ * For every frozen-corpus fixture whose ADR-002 decision is LOG (the LOG
+ * rows; several are must-log miss rows, not harmless ones), compare the live
+ * guard's statement tokeniser with the words of the new command model's
+ * comparison view, statement by statement.
  *
  * Rules (agreed with the gate owner, 4 Dec 2026):
  *   - Inputs come ONLY from fixtures already committed in the corpus. No row
  *     is typed here.
- *   - Output names fixture ids and verdicts only, never the command text.
- *   - Fail closed: a LOG fixture with no readable command fails the suite; it
- *     is never skipped.
- *   - Nothing here changes guard behaviour. It asserts only on readability;
- *     match / mismatch / unresolved are reported, not asserted, because the
- *     parity gap is what Phase 1 still has to close.
+ *   - Output names fixture ids, verdicts and fixed error codes only, never
+ *     the command text.
+ *   - Fail closed: a LOG row that is not provably non-shell and has no
+ *     readable command fails EVERY test in this suite, including a `-t`
+ *     filtered run. It is never skipped.
+ *   - Nothing here changes guard verdicts or logic. It asserts only on
+ *     readability; match / mismatch / unresolved are reported, not asserted,
+ *     because the parity gap is what Phase 1 still has to close.
  *
- * The summary line (counts only) always prints as `ADR002_PARITY_SUMMARY`.
- * Set ADR002_PARITY_REPORT=1 to also print one JSON line per fixture.
+ * The summary line (counts and ids only) always prints as
+ * `ADR002_PARITY_SUMMARY`. Set ADR002_PARITY_REPORT=1 to also print one JSON
+ * line per fixture.
  */
 import { beforeAll, describe, expect, it } from '@jest/globals';
 import { classifyFamily, extractCommand, splitCommandStatements, tokeniseStatement } from '../tool-action-guard.js';
+import { COMMAND_KEYS } from '../tool-input-schema.js';
 import { comparisonView } from '../command-model/normalise.js';
 import { FROZEN_CORPUS } from './fixtures/adr002/index.js';
 import type { FrozenFixture } from './fixtures/adr002/types.js';
@@ -27,44 +32,68 @@ import type { FrozenFixture } from './fixtures/adr002/types.js';
 const REPORT = process.env.ADR002_PARITY_REPORT === '1';
 
 type Verdict = 'match' | 'mismatch' | 'unresolved';
+type Result = { verdict: Verdict; statements: number; reason?: string };
 
-function benignRows(): FrozenFixture[] {
-  return FROZEN_CORPUS.filter((f) => f.adr === 'LOG' && f.class !== 'note' && !f.build);
+/** Fixed error codes. Messages carry a code and the fixture id, nothing else. */
+type ErrorCode =
+  | 'E_NO_TOOL'          // tool missing or not a string
+  | 'E_NO_ARGS'          // args missing or not a plain object
+  | 'E_BAD_COMMAND'      // a command key is present with a blank or non-string value
+  | 'E_NO_COMMAND'       // exec-family row with no command key at all
+  | 'E_MISTAGGED'        // non-exec family row that carries a command key
+  | 'E_UNKNOWN_FAMILY';  // tool family is neither exec nor a known non-exec family
+
+class RowError extends Error {
+  constructor(readonly code: ErrorCode, readonly id: string) {
+    super(`${code} ${id}`);
+  }
 }
 
-/** Word parity only applies to shell commands. A benign row is out of scope
- *  ONLY when it names a tool whose family is a known non-exec family and its
- *  args carry no command. Everything else is measured, so a missing tool, an
- *  unknown family or a mis-tagged row fails the suite instead of quietly
- *  leaving the denominator. */
+const logFixtures = FROZEN_CORPUS.filter((f) => f.adr === 'LOG');
+/** Rows excluded by construction, named in the summary so nothing leaves silently. */
+const buildIds = logFixtures.filter((f) => f.build).map((f) => f.id);
+const noteIds = logFixtures.filter((f) => !f.build && f.class === 'note').map((f) => f.id);
+const logRows = logFixtures.filter((f) => !f.build && f.class !== 'note');
+
 const NON_EXEC_FAMILIES = new Set(['read', 'write', 'delete', 'network', 'git', 'memory']);
 
-function hasCommand(f: FrozenFixture): boolean {
-  if (!f.args) return false;
-  const cmd = extractCommand(f.args);
-  return typeof cmd === 'string' && cmd.trim() !== '';
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
 }
 
-function isOutOfScope(f: FrozenFixture): boolean {
-  return typeof f.tool === 'string' && NON_EXEC_FAMILIES.has(classifyFamily(f.tool)) && !hasCommand(f);
+/** Command keys PRESENT on the args, regardless of their value. */
+function presentCommandKeys(args: Record<string, unknown>): string[] {
+  return COMMAND_KEYS.filter((k) => Object.prototype.hasOwnProperty.call(args, k));
 }
 
-function scopeError(f: FrozenFixture): string | null {
-  if (typeof f.tool !== 'string') return `fixture ${f.id}: no tool (unreadable)`;
+/**
+ * A row is out of scope ONLY when it is positively non-shell: a string tool in
+ * a known non-exec family, args a plain object, and no command key present at
+ * all (key presence, not value). Anything else is measured or fails.
+ */
+function classify(f: FrozenFixture): { kind: 'nonShell' } | { kind: 'shell'; cmd: string } {
+  if (typeof f.tool !== 'string' || f.tool === '') throw new RowError('E_NO_TOOL', f.id);
+  if (!isPlainObject(f.args)) throw new RowError('E_NO_ARGS', f.id);
   const family = classifyFamily(f.tool);
-  if (family !== 'exec') return `fixture ${f.id}: tool family '${family}' is neither exec nor a known non-exec family without a command (mis-tagged)`;
-  return null;
-}
-
-function readCommand(f: FrozenFixture): string {
-  if (!f.args) throw new Error(`fixture ${f.id}: no args (unreadable)`);
+  const keys = presentCommandKeys(f.args);
+  for (const k of keys) {
+    const v = f.args[k];
+    if (typeof v !== 'string' || v.trim() === '') throw new RowError('E_BAD_COMMAND', f.id);
+  }
+  if (NON_EXEC_FAMILIES.has(family)) {
+    if (keys.length === 0) return { kind: 'nonShell' };
+    throw new RowError('E_MISTAGGED', f.id);
+  }
+  if (family !== 'exec') throw new RowError('E_UNKNOWN_FAMILY', f.id);
+  if (keys.length === 0) throw new RowError('E_NO_COMMAND', f.id);
   const cmd = extractCommand(f.args);
-  if (typeof cmd !== 'string' || cmd.trim() === '') throw new Error(`fixture ${f.id}: no command (unreadable)`);
-  return cmd;
+  if (cmd.trim() === '') throw new RowError('E_BAD_COMMAND', f.id);
+  return { kind: 'shell', cmd };
 }
 
-function compare(cmd: string): { verdict: Verdict; statements: number; reason?: string } {
+function compare(cmd: string): Result {
   const stmts = splitCommandStatements(cmd).filter((s) => s.trim() !== '');
+  if (stmts.length === 0) return { verdict: 'unresolved', statements: 0, reason: 'no-statements' };
   let verdict: Verdict = 'match';
   for (const stmt of stmts) {
     const old = tokeniseStatement(stmt);
@@ -77,35 +106,76 @@ function compare(cmd: string): { verdict: Verdict; statements: number; reason?: 
   return { verdict, statements: stmts.length };
 }
 
-describe('#1065 Phase 1 word parity (benign corpus rows, measurement only)', () => {
-  const all = benignRows();
-  const rows = all.filter((f) => !isOutOfScope(f));
-  const outOfScope = all.filter(isOutOfScope).map((f) => f.id);
-
-  it('has benign rows to measure', () => {
-    expect(rows.length).toBeGreaterThan(0);
+/** Scope-rule self-check on synthetic shapes. No command text: only blank,
+ *  non-string or absent command values, so it cannot carry a payload. */
+describe('#1065 parity scope rules (synthetic shapes, no command text)', () => {
+  const row = (tool: unknown, args: unknown): FrozenFixture => ({ id: 'synthetic', tool, args } as unknown as FrozenFixture);
+  const code = (f: FrozenFixture): string => {
+    try { return classify(f).kind; } catch (e) { return (e as RowError).code; }
+  };
+  it('positively non-shell only when no command key is present', () => {
+    expect(code(row('Read', { file_path: 'x' }))).toBe('nonShell');
   });
+  it('a present command key with a blank or non-string value fails', () => {
+    expect(code(row('Read', { command: '  ' }))).toBe('E_BAD_COMMAND');
+    expect(code(row('Read', { command: 42 }))).toBe('E_BAD_COMMAND');
+    expect(code(row('Bash', { command: '' }))).toBe('E_BAD_COMMAND');
+  });
+  it('missing args, missing tool, unknown family and no command key fail', () => {
+    expect(code(row('Read', undefined))).toBe('E_NO_ARGS');
+    expect(code(row(undefined, {}))).toBe('E_NO_TOOL');
+    expect(code(row('Zzqqv', {}))).toBe('E_UNKNOWN_FAMILY');
+    expect(code(row('Bash', {}))).toBe('E_NO_COMMAND');
+  });
+  it('a command with no statements is unresolved, not a vacuous match', () => {
+    expect(compare(' ; ').verdict).toBe('unresolved');
+  });
+});
 
-  // Computed once up front so a `-t` filtered run still has every result.
-  const results = new Map<string, { verdict: Verdict; statements: number; reason?: string } | { error: string }>();
-  beforeAll(() => {
-    for (const f of rows) {
-      try {
-        const bad = scopeError(f);
-        if (bad) throw new Error(bad);
-        results.set(f.id, compare(readCommand(f)));
-      } catch (e) {
-        results.set(f.id, { error: (e as Error).message });
-      }
+describe('#1065 Phase 1 word parity (LOG corpus rows, measurement only)', () => {
+  // Classified once at collection so every row is either measured, named as
+  // non-shell, or recorded as an error. No row can leave the denominator.
+  const results = new Map<string, Result | { error: string }>();
+  const nonShellIds: string[] = [];
+  const measured: FrozenFixture[] = [];
+  for (const f of logRows) {
+    try {
+      const c = classify(f);
+      if (c.kind === 'nonShell') nonShellIds.push(f.id);
+      else measured.push(f);
+    } catch (e) {
+      measured.push(f);
+      results.set(f.id, { error: e instanceof RowError ? e.message : `E_INTERNAL ${f.id}` });
     }
+  }
+
+  const errorIds = (): string[] => [...results.values()].filter((r): r is { error: string } => 'error' in r).map((r) => r.error);
+
+  beforeAll(() => {
+    for (const f of measured) {
+      if (results.has(f.id)) continue;
+      const c = classify(f);
+      if (c.kind === 'shell') results.set(f.id, compare(c.cmd));
+    }
+    // Fail closed for every test, so a `-t` run that selects one passing row
+    // still fails when any other row is unreadable.
+    const errs = errorIds();
+    if (errs.length > 0) throw new Error(`unreadable LOG rows: ${errs.join(', ')}`);
+    if (results.size !== measured.length) throw new Error(`measured ${results.size} of ${measured.length} rows`);
   });
 
-  for (const f of rows) {
+  it('has LOG rows to measure', () => {
+    expect(measured.length).toBeGreaterThan(0);
+  });
+
+  for (const f of measured) {
     it(`${f.id}: command is readable and comparable`, () => {
+      expect(errorIds()).toEqual([]);
+      expect(results.size).toBe(measured.length);
       const r = results.get(f.id);
-      if (!r || 'error' in r) throw new Error(r ? r.error : `fixture ${f.id}: not measured`); // fail closed
+      if (!r || 'error' in r) throw new Error(r ? r.error : `E_NOT_MEASURED ${f.id}`); // fail closed
       if (REPORT) {
-        // ids and verdicts only, never row text
+        // ids, verdicts and enum reasons only, never row text
         console.log(JSON.stringify({ id: f.id, issue: f.issue, verdict: r.verdict, statements: r.statements, reason: r.reason ?? null }));
       }
       expect(['match', 'mismatch', 'unresolved']).toContain(r.verdict);
@@ -115,9 +185,12 @@ describe('#1065 Phase 1 word parity (benign corpus rows, measurement only)', () 
   it('summary', () => {
     const tally: Record<Verdict | 'unreadable', number> = { match: 0, mismatch: 0, unresolved: 0, unreadable: 0 };
     for (const r of results.values()) tally['error' in r ? 'unreadable' : r.verdict]++;
-    // Counts only, always printed so the default CI log carries the tally.
-    console.log(`ADR002_PARITY_SUMMARY ${JSON.stringify({ benign: all.length, shellRows: rows.length, ...tally, nonShell: outOfScope.length, nonShellIds: outOfScope })}`);
+    // Counts and ids only, always printed so the default CI log carries the tally.
+    console.log(`ADR002_PARITY_SUMMARY ${JSON.stringify({
+      logRows: logRows.length, shellRows: measured.length, ...tally,
+      nonShell: nonShellIds.length, nonShellIds, buildIds, noteIds,
+    })}`);
     expect(tally.unreadable).toBe(0);
-    expect(results.size).toBe(rows.length);
+    expect(results.size).toBe(measured.length);
   });
 });
