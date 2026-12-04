@@ -16,6 +16,7 @@ All notable changes to this project will be documented in this file.
 
 ### Performance
 - **Action Guard: long commands made of package-manager words no longer take time that grows with the square of their length (#519).** No verdict changes.
+- **Action Guard: bound guard evaluation cost: linear scan for more table rows (refs #1065).** No verdict changes.
 
 ## [5.22.2] - 2026-11-29
 
