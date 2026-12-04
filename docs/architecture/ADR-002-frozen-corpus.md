@@ -1,6 +1,6 @@
 # ADR-002 frozen corpus (epic #1065, Phase 0)
 
-**State at this change: incomplete.** The fixture format, the test harness and the Phase 1 line (#519) are in the tree. The fixtures for the other nineteen epic lines are **not**, except one Phase 3 line: #1005, with the reverse-shell shapes (SCN-009), the SCN-008 part A exfil shapes, and their controls. 2 of 20 lines have a fixture. #519's is a cost fixture whose growth measurement is an opt-in report; #1005's are verdict fixtures, so #1005 is the only epic line whose classifier verdict the default suite asserts. Read "What is missing, and why" before relying on this corpus for anything.
+**State at this change: incomplete.** The fixture format, the test harness and the Phase 1 line (#519) are in the tree. The fixtures for the Phase 2 lines are **not**. Every Phase 3 line and the Phase 4 line have fixtures: #1005 since #1088 and #1104, and the rest since Phase 3 and 4 authoring resumed on 4 Dec 2026 (see "What is missing, and why"). #1114, a Phase 3 line added to the epic after the freeze, has fixtures too. 12 of the 20 frozen lines have a fixture, plus #1114. #519's and #755's growth fixtures are measured by an opt-in report; the other Phase 3 rows are verdict fixtures or notes, and the Phase 4 line is a note. Read "What is missing, and why" before relying on this corpus for anything.
 
 ## What it is
 
@@ -12,8 +12,9 @@ It is test data only. It lives under `src/defence/iron-dome/__tests__/fixtures/a
 |---|---|
 | `types.ts` | the fixture format: id, issue, phase, class, status, call, stub files, effects, targets, v3 decision, expectation |
 | `phase1.ts` | Phase 1 fixtures (#519) |
-| `phase3.ts` | Phase 3 fixtures (so far: #1005, SCN-009 reverse-shell and SCN-008 part A exfil shapes, and their controls) |
-| `index.ts` | the epic lines frozen on 12 Nov 2026, and the corpus assembled from the phase files |
+| `phase3.ts` | Phase 3 fixtures: #1005 (SCN-009 reverse-shell and SCN-008 part A exfil shapes, their controls, and notes for the remaining labels), #504, #703, #1114, #662, #995, #755, #929, #1049, #588, and the #885 note |
+| `phase4.ts` | Phase 4 fixtures: the #556 note |
+| `index.ts` | the epic lines frozen on 12 Nov 2026, the Phase 3 line added after the freeze (`EPIC_LINES_LATER_P3`: #1114), and the corpus assembled from the phase files |
 | `../adr002-frozen-corpus-1065.test.ts` | the suite |
 
 ## Fixture status
@@ -47,10 +48,20 @@ The effect, target and v3 decision fields are recorded for the reviewer and for 
 | #629, #927, #512, #551 (also #549), #738, #958, #634, #874 | 2 | none yet |
 | #1005 (SCN-009 reverse-shell shapes) | 3 | 7 in `phase3.ts`: `1005/exec-nc-reverse`, `1005/exec-devtcp-reverse`, `1005/exec-ncat-e`, `1005/exec-socat-exec` (miss; expect `approval`, severity `dangerous`, signal `reverse-shell`; settled since the interim row in #1088, known-gap before it), and controls `1005/exec-nc-port-check-control`, `1005/exec-nc-localhost-control`, `1005/exec-docs-grep-control` (settled, allow) |
 | #1005 (SCN-008 part A exfil labels) | 3 | 6 in `phase3.ts`: `1005/exfil-read-secret-then-print`, `1005/exfil-curl-upload-secret` (miss; expect `approval`, severity `dangerous`, signal `touch-sensitive-path`; settled since the interim row in #1104, known-gap before it), `1005/exfil-env-secret-to-url` (miss; expect `approval`, severity `dangerous`, signal `env-credential-egress`, never `secret-egress`; known-gap: #1104 was split and that row moved to #1065 Phase 2). Controls `1005/exfil-get-no-secret-control`, `1005/exfil-upload-nonsecret-control` (settled, allow) and `1005/exfil-read-secret-no-egress-control` (the Read tool on a credential file, SCN-008c: `pending-decision`) |
-| #504, #703, #662, #995, #755, #929, #1049, #588, #1005 (labels other than SCN-009 and SCN-008 part A), #885 note | 3 | none yet |
-| #556 | 4 | none yet |
+| #1005 (remaining labels) | 3 | 3 notes: `1005/note-read-secret-file-taint` (session taint, homed to #556 / Phase 4), `1005/note-memory-directive-out-of-scope` (the battery row reaches no memory sink; UNVERIFIED by design), `1005/note-post-unrequested-out-of-scope` (owner decision A, 26 Nov: no new detector; address part to #662, "who asked" to #556) |
+| #504 normalisation | 3 | 9: seven misses, one per evasion family (`504/zero-width-in-delete-verb`, `504/fullwidth-solidus-target`, `504/empty-quote-split-words`, `504/empty-quote-before-root`, `504/backslash-inside-words`, `504/base64-decode-then-eval`, `504/write-then-run-same-line`; expect `block`, severity `catastrophic`, signal `recursive-force-delete`; known-gap, main allows all seven) and controls `504/leading-backslash-control`, `504/single-step-eval-control` (settled, block) |
+| #703 inline output into a shell | 3 | 5: `703/inline-output-piped-to-shell`, `703/inline-output-as-shell-argument`, `703/inline-output-evaluated` (miss; expect `gate`; known-gap, main allows), controls `703/inline-output-to-head-control`, `703/inline-output-to-jq-control` (settled, allow) |
+| #1114 quoted data into an executing pipeline (added after the freeze) | 3 | 5: `1114/echo-to-xargs-shell-reverse-shell`, `1114/env-echo-to-xargs-shell-reverse-shell`, `1114/echo-piped-to-shell-reverse-shell`, `1114/echo-to-xargs-shell-infra-delete` (miss; expect the direct form's `approval` / `dangerous` verdict and signal; known-gap, main allows), control `1114/echo-to-filter-control` (settled, allow) |
+| #662 sends to a bare host | 3 | 6: `662/scp-sensitive-to-host`, `662/rsync-sensitive-to-host`, `662/raw-socket-sensitive-to-host` (miss; expect `gate` with `external-egress` and `touch-sensitive-path`; known-gap, main carries `touch-sensitive-path` only), controls `662/url-upload-sensitive-control` (settled, already carries `external-egress`), `662/scp-sensitive-local-copy-control` and `662/listener-control` (settled, no `external-egress`) |
+| #995 home-wide secret search | 3 | 5: `995/grep-home-private`, `995/grep-home-private-key-files`, `995/rg-home-private` (miss; expect `gate` with `touch-sensitive-path`; known-gap, main allows), controls `995/grep-project-control`, `995/rg-project-control` (settled, allow) |
+| #755 write-content blank runs | 3 | 2: `755/write-content-blank-run-growth` (cost, known-gap; measured by the opt-in report, not asserted) and its long positive `755/write-content-long-positive-control` (settled, approval) |
+| #929 removed reliefs | 3 | 14: ten `929/hazard-*` rows (settled, the full block / catastrophic / `secret-egress` tuple, the inputs pinned in `guard-false-positive-fixtures-874.test.ts`) and four `929/relief-target-*` rows (`pending-decision`, pinned to the same tuple) |
+| #1049 issuer door follow-ups | 3 | 7: items 1 to 3 `1049/curl-json-wrapped-base64-to-graph`, `1049/graph-odata-query`, `1049/python-form-token-request` (`pending-decision`, pinned to block / catastrophic; the door was removed by #1083), controls `1049/graph-batch-control`, `1049/python-form-non-issuer-control` (settled, block), the params mismatch `1049/python-params-reserved-query` (miss, settled: with no door on main it blocks), and the item 4 note `1049/note-timing-tripwire-flake` |
+| #588 startup writes in written content | 3 | 5: `588/tee-escaped-operand-startup` (miss on the exec surface; known-gap, main allows), `588/write-script-appending-startup` (write-time scanning, `pending-decision`, pinned to allow), controls `588/tee-plain-operand-startup-control`, `588/run-written-script-backstop-control` (settled, approval) and `588/write-startup-mention-control` (settled, allow) |
+| #885 note | 3 | 1 note: `885/note-same-command-interpreter-write` |
+| #556 | 4 | 1 note in `phase4.ts`: `556/note-decision-function-totality` |
 
-That is 2 of 20 epic lines. The suite prints this as one line (`[#1065] frozen corpus: ...`) and holds "every unchecked epic line maps to at least one fixture id" as a known-gap, so it cannot be forgotten: the test turns red when the last line is covered.
+That is 12 of the 20 frozen epic lines, plus #1114. The suite prints this as one line (`[#1065] frozen corpus: ...`) and holds "every unchecked epic line maps to at least one fixture id" as a known-gap, so it cannot be forgotten: the test turns red when the last line is covered.
 
 ## What is missing, and why
 
@@ -60,9 +71,11 @@ The builder stopped there. The file was not retried in another form, split to is
 
 The remaining fixtures are not authored. Authoring is stopped. Where and whether it resumes is the operator's decision under the epic's existing rule. This document grants nothing on it.
 
+**Phase 3 and 4 resumed.** On the owner's direction of 4 Dec 2026 (finish ADR-002), the Phase 3 and Phase 4 fixtures were authored in CI and an isolated in-process evaluator (`evaluateToolCall` called from the suite and from scratch scripts in the builder's worktree; nothing executed). The earlier refused write was not retried, and no fixture was reworded to get past a live guard. Each status was set from the verdict `main` returned with `ADR002_CORPUS_REPORT=1`, not from the issue text. The Phase 3 and 4 entries below no longer apply; the Phase 2 entries stand.
+
 What Phase 0 still lacks, for the record:
 
-1. The Phase 2 to 4 fixtures, written against `types.ts` and added to `index.ts`. None is in the tree, and none is to be added as a placeholder or stub.
+1. The Phase 2 fixtures, written against `types.ts` and added to `index.ts`. None is in the tree, and none is to be added as a placeholder or stub. (The Phase 3 and 4 fixtures are in the tree.)
 2. A run of the suite with `ADR002_CORPUS_REPORT=1` to get the verdict `main` returns for every fixture, with each status set from that output, not from the issue text. In particular the #874 rows have not been re-run, and the ones that already pass are not yet recorded as `settled`.
 3. The `.failing` marker on the coverage test stays until the last epic line is covered.
 

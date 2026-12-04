@@ -24,7 +24,7 @@
  */
 import { describe, expect, it } from '@jest/globals';
 import { evaluateToolCall } from '../tool-action-guard.js';
-import { EPIC_LINES, FROZEN_CORPUS } from './fixtures/adr002/index.js';
+import { EPIC_LINES, EPIC_LINES_LATER_P3, FROZEN_CORPUS } from './fixtures/adr002/index.js';
 import type { FrozenFixture } from './fixtures/adr002/types.js';
 
 const REPORT = process.env.ADR002_CORPUS_REPORT === '1';
@@ -125,6 +125,9 @@ function reportGrowth(f: FrozenFixture): void {
   })}`);
 }
 
+/** The frozen lines plus the Phase 3 lines added after the 12 Nov freeze (#1114). */
+const ALL_LINES = [...EPIC_LINES, ...EPIC_LINES_LATER_P3];
+
 const executable = FROZEN_CORPUS.filter((f) => f.status !== 'note');
 const notes = FROZEN_CORPUS.filter((f) => f.status === 'note');
 
@@ -137,7 +140,7 @@ describe('#1065 frozen corpus — fixture shape', () => {
 
   it('every fixture answers an epic line, in that line\'s phase', () => {
     for (const f of FROZEN_CORPUS) {
-      const line = EPIC_LINES.find((l) => l.issue === f.issue);
+      const line = ALL_LINES.find((l) => l.issue === f.issue);
       expect({ id: f.id, line: line?.issue }).toEqual({ id: f.id, line: f.issue });
       expect({ id: f.id, phase: f.phase }).toEqual({ id: f.id, phase: line!.phase });
     }
@@ -181,7 +184,7 @@ describe('#1065 frozen corpus — against the classifier on main', () => {
 
 describe('#1065 frozen corpus — coverage of the epic', () => {
   const covered = new Set(FROZEN_CORPUS.map((f) => f.issue));
-  const missing = EPIC_LINES.filter((l) => !covered.has(l.issue)).map((l) => l.issue);
+  const missing = ALL_LINES.filter((l) => !covered.has(l.issue)).map((l) => l.issue);
 
   it('reports counts by status and the epic lines still without a fixture', () => {
     const count = (s: FrozenFixture['status']) => FROZEN_CORPUS.filter((f) => f.status === s).length;
@@ -189,7 +192,7 @@ describe('#1065 frozen corpus — coverage of the epic', () => {
     console.log(
       `[#1065] frozen corpus: fixtures=${FROZEN_CORPUS.length} `
       + `(settled=${count('settled')}, known-gap=${count('known-gap')}, pending-decision=${count('pending-decision')}, note=${count('note')}) | `
-      + `epic lines covered=${EPIC_LINES.length - missing.length}/${EPIC_LINES.length} | missing=[${missing.map((n) => `#${n}`).join(', ')}]`,
+      + `epic lines covered=${ALL_LINES.length - missing.length}/${ALL_LINES.length} | missing=[${missing.map((n) => `#${n}`).join(', ')}]`,
     );
     expect(FROZEN_CORPUS.length).toBeGreaterThan(0);
   });

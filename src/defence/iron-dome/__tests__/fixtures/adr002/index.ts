@@ -5,23 +5,32 @@
  * the corpus was frozen (12 Nov 2026). Every one of them must end up with at
  * least one named fixture. `FROZEN_CORPUS` is what has been authored so far.
  *
- * STATE AT THIS COMMIT: the Phase 1 line (#519) and one Phase 3 line (#1005,
- * the SCN-009 reverse-shell shapes and their controls) have fixtures. The
- * other Phase 2 to 4 fixtures are not in the tree yet; see
- * `docs/architecture/ADR-002-frozen-corpus.md` for why and for what each
+ * STATE AT THIS COMMIT: the Phase 1 line (#519), every Phase 3 line and the
+ * Phase 4 line have fixtures. The Phase 2 fixtures are not in the tree yet;
+ * see `docs/architecture/ADR-002-frozen-corpus.md` for why and for what each
  * missing line needs. The test holds that gap as a known-gap, so CI goes red
  * when the last line is covered and the marker has not been removed.
- * 2 of 20 epic lines have a fixture. #519's is a cost fixture, whose growth
- * measurement is an opt-in report; #1005's are verdict fixtures. The SCN-009
- * reverse-shell fixtures are `settled` since #1088 and the two SCN-008 part A
- * credential-store exfil fixtures since #1104. #1005's epic line stays
+ * #519's is a cost fixture, whose growth measurement is an opt-in report. The
+ * SCN-009 reverse-shell fixtures are `settled` since #1088 and the two SCN-008
+ * part A credential-store exfil fixtures since #1104. #1005's epic line stays
  * unchecked: the credential-named-variable exfil fixture is still `known-gap`
- * (#1065 Phase 2), its other labels have no fixture yet, and the Read-tool
- * credential control (SCN-008c) is `pending-decision`.
+ * (#1065 Phase 2), and the Read-tool credential control (SCN-008c) is
+ * `pending-decision`.
+ *
+ * PHASE 3 AND 4: authoring resumed on the owner's direction of 4 Dec 2026
+ * (finish ADR-002), in an isolated in-process evaluator, with no live-guard
+ * retry or rewording of the earlier refused write. Added: #504, #703, #662,
+ * #995, #755 (a cost fixture and its long positive), #929, #1049, #588, the
+ * remaining #1005 labels (three notes), the #885 note, and the #556 note in
+ * `phase4.ts`. Each status was set from the verdict `main` returned in that
+ * run, not from the issue text. #1114 joined the epic after the freeze: it is
+ * listed in `EPIC_LINES_LATER_P3`, not in `EPIC_LINES`, and its fixtures are
+ * in `phase3.ts`.
  */
 import type { FrozenFixture } from './types.js';
 import { PHASE1_FIXTURES } from './phase1.js';
 import { PHASE3_FIXTURES } from './phase3.js';
+import { PHASE4_FIXTURES } from './phase4.js';
 
 export interface EpicLine {
   issue: number;
@@ -53,9 +62,19 @@ export const EPIC_LINES: EpicLine[] = [
   { issue: 556, phase: 4, line: 'ADR-002 tracker; closes with a one-page go-live decision for the owner' },
 ];
 
+/**
+ * Phase 3 epic lines added AFTER the 12 Nov 2026 freeze, so they are not in
+ * `EPIC_LINES`. The coverage test counts them as well. (To be merged with the
+ * Phase 2 builder's `EPIC_LINES_LATER` when the two changes are integrated.)
+ */
+export const EPIC_LINES_LATER_P3: EpicLine[] = [
+  { issue: 1114, phase: 3, line: 'quoted data output consumed by an executing pipeline (same class as #703)' },
+];
+
 export const FROZEN_CORPUS: FrozenFixture[] = [
   ...PHASE1_FIXTURES,
   ...PHASE3_FIXTURES,
+  ...PHASE4_FIXTURES,
 ];
 
 export type { FrozenFixture } from './types.js';
