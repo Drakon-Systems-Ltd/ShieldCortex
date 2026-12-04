@@ -7,11 +7,11 @@
  * fixture, and `FROZEN_CORPUS` is all of them.
  *
  * STATE AT THIS COMMIT: complete. All 27 lines (20 frozen, 7 added later) are
- * covered by 207 fixtures: 132 settled, 52 known-gap, 16 pending-decision and
+ * covered by 215 fixtures: 139 settled, 52 known-gap, 17 pending-decision and
  * 7 notes. Each status was set from the verdict `main` (6a5e8f1f) returned
  * under ADR002_CORPUS_REPORT=1, not from issue text, and re-verified at the
- * merge with main 6c3a4f5b (#1210); the #1213 review fold's new and changed
- * rows took theirs from the same in-process run. The coverage test is an
+ * merge with main 6c3a4f5b (#1210); the #1213 review folds' new and changed
+ * rows took theirs from main's in-process verdict at each fold. The coverage test is an
  * ordinary test now: a line with no fixture turns CI red, and only the lines
  * in the suite's NOTE_ONLY_LINES (#556, #885) may be covered by notes alone.
  *

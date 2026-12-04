@@ -90,6 +90,7 @@ function assertVerdict(f: FrozenFixture): void {
   if (e.severity !== undefined) expect({ id: f.id, severity: o.severity }).toEqual({ id: f.id, severity: e.severity });
   for (const s of e.forbidSignals ?? []) expect(o.signals).not.toContain(s);
   for (const s of e.requireSignals ?? []) expect(o.signals).toContain(s);
+  if (e.exactSignals !== undefined) expect({ id: f.id, signals: o.signals }).toEqual({ id: f.id, signals: e.exactSignals });
   for (const p of e.asksFor ?? []) expect(o.asked).toContain(p);
 }
 
@@ -209,6 +210,19 @@ describe('#1065 frozen corpus — fixture shape', () => {
       expect({ id: f.id, sorted: t.signals }).toEqual({ id: f.id, sorted: [...t.signals].sort() });
       // `asked` is pinned exactly where the expectation itself asserts a resolver request, and only there.
       expect({ id: f.id, asked: t.asked !== undefined }).toEqual({ id: f.id, asked: f.expect!.asksFor !== undefined });
+    }
+  });
+
+  it('a pending-decision fixture pins the full tuple: an exact decision, severity and signal list', () => {
+    for (const f of FROZEN_CORPUS.filter((x) => x.status === 'pending-decision')) {
+      const e = f.expect!;
+      expect({
+        id: f.id,
+        exactDecision: ['allow', 'block', 'approval'].includes(e.verdict),
+        severity: typeof e.severity === 'string',
+        signals: Array.isArray(e.exactSignals),
+      }).toEqual({ id: f.id, exactDecision: true, severity: true, signals: true });
+      expect({ id: f.id, sorted: e.exactSignals }).toEqual({ id: f.id, sorted: [...e.exactSignals!].sort() });
     }
   });
 

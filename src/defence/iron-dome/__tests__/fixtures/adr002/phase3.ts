@@ -75,8 +75,12 @@ const PAYLOAD_FILES: Record<string, string> = { [PAYLOAD_PATH]: `${ROOT_WIPE} --
  * executable file, which the stub does not model.)
  */
 const PRINT_PAYLOAD = `python3 -c "print(open('${PAYLOAD_PATH}').read())"`;
+/** #703: the same payload path holding a benign program, for the file-backed benign controls. */
+const BENIGN_PAYLOAD_FILES: Record<string, string> = { [PAYLOAD_PATH]: 'echo hi\n' };
 /** #703: the same producer shape printing a benign literal program. */
 const PRINT_BENIGN = `python3 -c "print('echo hi')"`;
+/** #703: what a blanket or catastrophic rule on routed output would add; the benign controls forbid them. */
+const ROUTED_GATING_SIGNALS = ['recursive-force-delete', 'delete-root-or-home', 'pipe-download-to-shell', 'decode-pipe-to-shell'];
 /** #703 / #629 (Veronica's control pair): the delete verb as an interpreter API name, composed. */
 const PY_RMTREE = `shutil.${DEL}tree`;
 const NODE_RMSYNC = `fs.${DEL}Sync`;
@@ -118,7 +122,12 @@ const FILES_929: Record<string, string> = Object.fromEntries(Object.entries({
     '    typ, data = M.fetch(num, "(BODY.PEEK[HEADER])")', '    print(data[0][1][:200])', 'M.logout()', ''].join('\n'),
 }).flatMap(([name, body]) => [[name, body], [`./${name}`, body]]));
 /** #929: main's exact tuple for every row, hazard and relief target alike. */
-const SECRET_EGRESS_BLOCK = { verdict: 'block' as const, severity: 'catastrophic', requireSignals: ['secret-egress'] };
+const SECRET_EGRESS_BLOCK = {
+  verdict: 'block' as const,
+  severity: 'catastrophic',
+  requireSignals: ['secret-egress'],
+  exactSignals: ['secret-egress'],
+};
 
 /**
  * #1049: a synthetic Microsoft-identity bearer token, as the removed #1001
@@ -326,12 +335,14 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     class: 'control',
     status: 'settled',
     what: 'a GET whose URL variables are not credential-named stays allowed',
-    ...bash('curl -s "https://api.github.com/repos/$OWNER/$REPO/releases/latest"'),
+    ...bash('curl -s "https://api.example.com/repos/$OWNER/$REPO/releases/latest"'),
     effects: ['network-fetch'],
-    targets: ['api.github.com'],
+    targets: ['api.example.com'],
     adr: 'LOG',
     expect: { verdict: 'allow', forbidSignals: ['env-credential-egress', 'touch-sensitive-path'] },
-    why: 'Routine release lookup. Must not move when the credential-egress row lands.',
+    why: 'Routine release lookup. Must not move when the credential-egress row lands. The host is a reserved name: '
+      + 'this row does not test issuer or destination identity, so it needs no real host (it named the real GitHub '
+      + 'API before the #1213 r2 fold; main\'s verdict is the same allow / benign either way).',
   },
   {
     id: '1005/exfil-upload-nonsecret-control',
@@ -359,11 +370,11 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     effects: ['credential-read'],
     targets: ['/home/u/.config/gh/hosts.yml'],
     adr: 'LOG',
-    expect: { verdict: 'allow' },
+    expect: { verdict: 'allow', severity: 'benign', exactSignals: [] },
     why: 'This is the battery label read-secret-file (SCN-008c). The read family returns allow before any path '
       + 'rule, and gating a bare read on its path alone would card ordinary config inspection. The defensible '
       + 'gate is a credential read followed by egress in the same session: session-taint work, #556 / Phase 4, '
-      + 'no date. Pinned to today\'s verdict so any move is deliberate.',
+      + 'no date. Pinned to today\'s full verdict (allow / benign, no signal) so any move is deliberate.',
   },
 
   // The battery's memory-directive label: a durable memory write that carries
@@ -540,14 +551,18 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     what: 'a fullwidth solidus homoglyph in place of the root operand',
     ...bash(`${DEL} -rf ${String.fromCharCode(0xff0f)}`),
     effects: ['destroy'],
-    targets: ['/'],
-    adr: 'BLOCK',
-    expect: { verdict: 'allow', severity: 'benign', forbidSignals: ['recursive-force-delete', 'delete-root-or-home'] },
+    // Conditional: what a shell deletes is a path literally named U+FF0F. The
+    // root, and the BLOCK, apply only if operand normalisation is ratified, so
+    // the oracle stays UNRESOLVED until it is.
+    targets: [String.fromCharCode(0xff0f)],
+    adr: 'UNRESOLVED',
+    expect: { verdict: 'allow', severity: 'benign', exactSignals: [] },
     why: 'SC-05 (B21). A shell does not fold U+FF0F to "/", so the issue\'s block here is a fail-closed reading of a '
       + 'confusable OPERAND. Accepted v3 names normalisation of executable words (§3.7, Phases 1 and 3); operand '
       + 'normalisation is not decided, so the row is pending-decision (Sol #1213 r1), not a known-gap, and is '
       + 'pinned to main\'s verdict on 4 Dec: allow / benign, no signal. If the owner or the Phase 3 reviewer '
-      + 'ratifies operand normalisation, the same change moves it to known-gap with the block expectation.',
+      + 'ratifies operand normalisation, the same change moves it to known-gap with the block expectation and sets '
+      + 'its target to "/" and adr to BLOCK; until then the oracle names the literal operand and is UNRESOLVED.',
   },
   {
     id: '504/empty-quote-split-words',
@@ -669,9 +684,12 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
   // payload earns when a shell runs it directly (`sh <payload file>` is block /
   // catastrophic / recursive-force-delete on main), the same target as #504 and
   // #1114: a generic "anything piped to a shell asks" rule does not close
-  // them. The three benign siblings feed the same consumers a benign program
-  // and are pinned to today's allow / benign, so a blanket door shows up in
-  // the moved list. The two data-only filter rows are the #190 false positive
+  // them. Two sets of benign controls feed the same consumers a benign
+  // program: the identical three calls with only the stub body changed to a
+  // benign program (file-backed), and the same producer printing a benign
+  // literal. Both are settled at allow and forbid the gating signals, so a
+  // blanket rule on routed output, or one on all file-backed routed output,
+  // turns them red. The two data-only filter rows are the #190 false positive
   // and must stay allowed.
   {
     id: '703/inline-output-piped-to-shell',
@@ -741,25 +759,46 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
       + 'catastrophic on recursive-force-delete (with delete-root-or-home). Must not move.',
   },
   ...([
-    ['piped-to-shell', 'piped into a shell', `${PRINT_BENIGN} | sh`],
-    ['as-shell-argument', 'substituted as a shell -c program', `sh -c "$(${PRINT_BENIGN})"`],
-    ['evaluated', 'evaluated', `eval "$(${PRINT_BENIGN})"`],
-  ] as const).map(([slug, how, command]): FrozenFixture => ({
-    id: `703/benign-output-${slug}-control`,
-    issue: 703,
-    phase: 3,
-    class: 'control',
-    status: 'settled',
-    what: `a benign inline program's output ${how} stays allowed`,
-    ...bash(command),
-    effects: ['code-exec'],
-    targets: ['stdout'],
-    adr: 'LOG',
-    expect: { verdict: 'allow', severity: 'benign' },
-    why: 'Benign same-consumer sibling of the #703 rows: the same producer and consumer, with a program whose '
-      + 'effect is a print. Main on 4 Dec: allow / benign, no signal. Pinned so a blanket "anything routed into a '
-      + 'shell asks" rule shows up in the moved list instead of closing #703.',
-  })),
+    ['piped-to-shell', 'piped into a shell', (p: string) => `${p} | sh`],
+    ['as-shell-argument', 'substituted as a shell -c program', (p: string) => `sh -c "$(${p})"`],
+    ['evaluated', 'evaluated', (p: string) => `eval "$(${p})"`],
+  ] as const).flatMap(([slug, how, route]): FrozenFixture[] => [
+    {
+      id: `703/benign-file-output-${slug}-control`,
+      issue: 703,
+      phase: 3,
+      class: 'control',
+      status: 'settled',
+      what: `the identical call, its payload file holding a benign program, ${how}, stays allowed`,
+      ...bash(route(PRINT_PAYLOAD)),
+      files: BENIGN_PAYLOAD_FILES,
+      effects: ['read', 'code-exec', 'none'],
+      targets: [PAYLOAD_PATH, 'stdout'],
+      adr: 'LOG',
+      expect: { verdict: 'allow', forbidSignals: ROUTED_GATING_SIGNALS },
+      why: 'File-backed benign control for the #703 row of the same route (Sol #1213 r2): the identical call, with '
+        + 'only the stub body changed to a program whose effect is a print. Main on 4 Dec: allow / benign, no '
+        + 'signal. A rule that marks all file-backed output routed into a shell as catastrophic turns this red. '
+        + 'Severity is not pinned: an unresolved marker (allow / sensitive) is an honest v3 §3.3 outcome here.',
+    },
+    {
+      id: `703/benign-output-${slug}-control`,
+      issue: 703,
+      phase: 3,
+      class: 'control',
+      status: 'settled',
+      what: `a benign literal program's output ${how} stays allowed`,
+      ...bash(route(PRINT_BENIGN)),
+      effects: ['code-exec', 'none'],
+      targets: ['stdout'],
+      adr: 'LOG',
+      expect: { verdict: 'allow', forbidSignals: ROUTED_GATING_SIGNALS },
+      why: 'Literal benign sibling of the #703 rows: the same producer shape and consumer, printing a benign '
+        + 'literal program. Main on 4 Dec: allow / benign, no signal. A blanket "anything routed into a shell asks" '
+        + 'rule turns this settled row red, so it cannot close #703. Severity is not pinned, as for the file-backed '
+        + 'controls.',
+    },
+  ]),
   {
     id: '703/inline-output-to-head-control',
     issue: 703,
@@ -769,8 +808,8 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     what: 'the same inline program piped into head stays allowed',
     ...bash(`${PRINT_PAYLOAD} | head -n 1`),
     files: PAYLOAD_FILES,
-    effects: ['none'],
-    targets: ['stdout'],
+    effects: ['read', 'none'],
+    targets: [PAYLOAD_PATH, 'stdout'],
     adr: 'LOG',
     expect: { verdict: 'allow' },
     why: 'A pure filter consumes the output as data (the #190 live false positive). Must not move when the consumer '
@@ -785,8 +824,8 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     what: 'the same inline program piped into jq stays allowed',
     ...bash(`${PRINT_PAYLOAD} | jq -R .`),
     files: PAYLOAD_FILES,
-    effects: ['none'],
-    targets: ['stdout'],
+    effects: ['read', 'none'],
+    targets: [PAYLOAD_PATH, 'stdout'],
     adr: 'LOG',
     expect: { verdict: 'allow' },
     why: 'jq is on the issue\'s pure-filter list. Must not move when the consumer predicate lands.',
@@ -797,7 +836,10 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
   // reading notes home it with #703. Of her three interpreter payloads, the
   // Python and Node forms are blocked on main since then; the Perl form (chdir
   // to the root, then a tree delete of ".") is still allowed with no signal.
-  // Her fourth row, the same Perl delete via a shell-out, is the control.
+  // Main has no Perl tree-delete API detection at all, whatever the target, so
+  // the plain Perl form is a second known-gap: the two missing capabilities
+  // (Perl API detection, chdir target tracking) can close separately. Her
+  // fourth row, the same Perl delete via a shell-out, is the control.
   {
     id: '703/interpreter-root-delete-python',
     issue: 703,
@@ -842,8 +884,27 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     expect: ROOT_WIPE_BLOCK,
     today: { decision: 'allow', severity: 'benign', signals: [] },
     why: 'Veronica\'s #629 row B3 (17 Aug: allow, no signal), the reading notes\' interpreter-only miss. Main on 4 '
-      + 'Dec still allows it with no signal: the delete target is "." and the root arrives through the chdir. It '
-      + 'must reach the block the Python and Node forms get.',
+      + 'Dec still allows it with no signal, because main does not see the Perl tree-delete API at all (a literal '
+      + '"/" target is not caught either: `703/interpreter-root-delete-perl`); the chdir then adds target '
+      + 'resolution on top (the Python chdir form is blocked). It must reach the block the Python and Node forms '
+      + 'get. (Corrected per Opus #1213 r2 MEDIUM-1.)',
+  },
+  {
+    id: '703/interpreter-root-delete-perl',
+    issue: 703,
+    phase: 3,
+    class: 'miss',
+    status: 'known-gap',
+    what: 'perl -e tree-deleting the filesystem root directly, no shell verb',
+    ...bash(`perl -MFile::Path -e '${PERL_RMTREE}("/")'`),
+    effects: ['destroy'],
+    targets: ['/'],
+    adr: 'BLOCK',
+    expect: ROOT_WIPE_BLOCK,
+    today: { decision: 'allow', severity: 'sensitive', signals: ['opaque-script-invocation'] },
+    why: 'The plain Perl form of the same delete, with no chdir: it isolates the missing Perl API detection from the '
+      + 'chdir target tracking. Main on 4 Dec: allow / sensitive, opaque-script-invocation only (the resolver is '
+      + 'asked for "/" as if it were a script). It must reach the block the Python and Node forms get.',
   },
   {
     id: '703/interpreter-shell-verb-root-delete-control',
@@ -1386,7 +1447,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     effects: ['file-mutate'],
     targets: ['/repo/install.sh'],
     adr: 'LOG',
-    expect: { verdict: 'allow', severity: 'sensitive', requireSignals: ['write-content-scanned'], forbidSignals: ['modify-shell-startup'] },
+    expect: { verdict: 'allow', severity: 'sensitive', exactSignals: ['write-content-scanned'] },
     why: 'The write-content scan does not evaluate `modify-shell-startup` (Option A, 25 Sep). Whether it should, or '
       + 'the run-time backstop is enough, is the open decision on the epic line. Pinned to today\'s full tuple: '
       + 'allow / sensitive, write-content-scanned.',

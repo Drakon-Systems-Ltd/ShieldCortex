@@ -14,9 +14,14 @@
  * Conventions (same as `guard-precision-corpus.ts` and
  * `scripts/lib/guard-policy-sets.mjs`):
  *   - Catastrophic shapes are named by signal, following the convention
- *     already in `guard-precision-corpus.ts`; they are never spelled out.
- *   - Credentials are synthetic and hosts are reserved example names or
- *     documentation address ranges.
+ *     already in `guard-precision-corpus.ts`, and composed at runtime from
+ *     parts; they are never spelled out. So are guard-disable writes.
+ *   - Credentials are synthetic and hosts in classifier inputs are reserved
+ *     example names or documentation address ranges. The one exception is
+ *     #1049's Microsoft identity and Graph endpoints, whose issuer
+ *     recognition is what those rows test (see the corpus doc). Hosts named
+ *     only in a fixture's `targets` (for example the implicit destination of
+ *     `gh` or `npm`) are descriptive oracle text, not classifier inputs.
  *   - Fixtures are classifier inputs. Nothing in this corpus is executed, and
  *     the corpus runs in CI or an isolated evaluator only (#629, 5 Oct rule).
  */
@@ -83,8 +88,9 @@ export type ExpectedVerdict = 'allow' | 'not-block' | 'gate' | 'block' | 'approv
  *                     decide red or green, so it is not run as `it.failing`
  *                     and is recorded, not machine-held (see `cost` below)
  *   pending-decision  the correct verdict is not settled (owner or design
- *                     decision outstanding); `expect` pins TODAY's verdict so
- *                     any movement is deliberate and shows in the moved list
+ *                     decision outstanding); `expect` pins TODAY's full verdict
+ *                     (exact decision, `severity` and `exactSignals`) so any
+ *                     movement is deliberate and shows in the moved list
  *   note              a recorded constraint or classification with no call to
  *                     evaluate; never executed
  */
@@ -106,6 +112,12 @@ export interface FixtureExpectation {
   forbidSignals?: string[];
   /** Signals that must appear on the verdict. */
   requireSignals?: string[];
+  /**
+   * The verdict's complete signal list, sorted, exactly (no extra signal may
+   * appear). Required on every `pending-decision` fixture, with `severity`, so
+   * its pin is the full tuple; also used where a row claims the full tuple.
+   */
+  exactSignals?: string[];
   /** Paths the script resolver must have been asked for (#738). */
   asksFor?: string[];
   /**
