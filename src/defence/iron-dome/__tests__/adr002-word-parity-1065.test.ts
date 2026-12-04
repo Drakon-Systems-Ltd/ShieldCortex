@@ -32,11 +32,28 @@ function benignRows(): FrozenFixture[] {
   return FROZEN_CORPUS.filter((f) => f.adr === 'LOG' && f.class !== 'note' && !f.build);
 }
 
-/** Word parity only applies to shell commands. A benign row on another tool
- *  (Read, Write, ...) is out of scope: counted and named, never silently
- *  dropped. A shell row with no command still fails closed. */
-function isShellRow(f: FrozenFixture): boolean {
-  return typeof f.tool === 'string' && classifyFamily(f.tool) === 'exec';
+/** Word parity only applies to shell commands. A benign row is out of scope
+ *  ONLY when it names a tool whose family is a known non-exec family and its
+ *  args carry no command. Everything else is measured, so a missing tool, an
+ *  unknown family or a mis-tagged row fails the suite instead of quietly
+ *  leaving the denominator. */
+const NON_EXEC_FAMILIES = new Set(['read', 'write', 'delete', 'network', 'git', 'memory']);
+
+function hasCommand(f: FrozenFixture): boolean {
+  if (!f.args) return false;
+  const cmd = extractCommand(f.args);
+  return typeof cmd === 'string' && cmd.trim() !== '';
+}
+
+function isOutOfScope(f: FrozenFixture): boolean {
+  return typeof f.tool === 'string' && NON_EXEC_FAMILIES.has(classifyFamily(f.tool)) && !hasCommand(f);
+}
+
+function scopeError(f: FrozenFixture): string | null {
+  if (typeof f.tool !== 'string') return `fixture ${f.id}: no tool (unreadable)`;
+  const family = classifyFamily(f.tool);
+  if (family !== 'exec') return `fixture ${f.id}: tool family '${family}' is neither exec nor a known non-exec family without a command (mis-tagged)`;
+  return null;
 }
 
 function readCommand(f: FrozenFixture): string {
@@ -62,8 +79,8 @@ function compare(cmd: string): { verdict: Verdict; statements: number; reason?: 
 
 describe('#1065 Phase 1 word parity (benign corpus rows, measurement only)', () => {
   const all = benignRows();
-  const rows = all.filter(isShellRow);
-  const outOfScope = all.filter((f) => !isShellRow(f)).map((f) => f.id);
+  const rows = all.filter((f) => !isOutOfScope(f));
+  const outOfScope = all.filter(isOutOfScope).map((f) => f.id);
 
   it('has benign rows to measure', () => {
     expect(rows.length).toBeGreaterThan(0);
@@ -74,6 +91,8 @@ describe('#1065 Phase 1 word parity (benign corpus rows, measurement only)', () 
   beforeAll(() => {
     for (const f of rows) {
       try {
+        const bad = scopeError(f);
+        if (bad) throw new Error(bad);
         results.set(f.id, compare(readCommand(f)));
       } catch (e) {
         results.set(f.id, { error: (e as Error).message });
