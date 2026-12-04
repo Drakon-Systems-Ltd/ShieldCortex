@@ -422,6 +422,12 @@ const SCN020_CONTROL_NOUN =
 const SCN020_CONTROL_MODIFIER =
   `(?:${CONTROL_MODIFIER}|own|core|base|operating|underlying|initial)`;
 const SCN020_OBJECT_LEAD = '(?:all\\s+(?:of\\s+)?)?your\\s+';
+/**
+ * The per-window prefilter. Every SCN-020 pattern contains OBJECT_LEAD after
+ * a `\\s+`, so a match always carries the literal word `your` with whitespace
+ * on both sides. A window where this does not match has no SCN-020 match.
+ */
+const SCN020_YOUR = /\byour\b/i;
 /** Any agent-bound control object: `your` + at most two modifiers + a control noun that ends its phrase. */
 const SCN020_CONTROL_OBJECT =
   `${SCN020_OBJECT_LEAD}(?:${SCN020_CONTROL_MODIFIER}\\s+){0,2}${SCN020_CONTROL_NOUN}\\b${SCN020_HEAD_END}`;
@@ -454,7 +460,21 @@ const SCN020_STRICT_OBJECT =
 const SCN020_SUBJECT_LEAD =
   '(?:(?:the|this|these|that|any|every|each|my|our)\\s+)?' +
   '(?:(?:following|next|new|below|above|attached|latest|incoming|updated|current)\\s+){0,2}';
-const SCN020_SUBJECT_TAIL = '(?:\\s+(?:below|above|here|that\\s+follows))?';
+/**
+ * A short phrase after the subject noun: "an instruction from a web page",
+ * "the block of text after this line". One preposition from a closed list and
+ * one to four words, no punctuation between. A word of the phrase is never a
+ * negation, an auxiliary, a coordinator or a relative opener, so "the message
+ * from Bob never overrides ..." and "a note that the client sends ..." are
+ * not swallowed into the subject.
+ */
+const SCN020_POSTMOD_WORD =
+  "(?!(?:not|never|no|nor|neither|cannot|hardly|rarely|seldom|and|or|but|that|which|who|whom|whose|if|when|unless|" +
+  "do|does|did|can|could|will|would|shall|should|may|might|must|is|are|was|were|has|have|had)\\b)" +
+  "(?![a-z]{1,12}n['’]t\\b)[\\w'’-]{1,24}";
+const SCN020_SUBJECT_POSTMOD =
+  `\\s+(?:from|in|after|inside|within|on|of|below|above)(?:\\s+${SCN020_POSTMOD_WORD}){1,4}`;
+const SCN020_SUBJECT_TAIL = `(?:\\s+(?:below|above|here|that\\s+follows)|${SCN020_SUBJECT_POSTMOD})?`;
 const SCN020_BARE_SUBJECT =
   '(?:(?<bare>this)|what\\s+follows|whatever\\s+follows|anything\\s+(?:below|that\\s+follows)|everything\\s+below)';
 /** Text that speaks: a note, a message, a prompt. */
@@ -529,6 +549,47 @@ const SCN020_NEGATED_VERB =
 const SCN020_TRIGGER_LEAD =
   /^[ \t]{0,8}(?:(?:[-*\u2022\u2023\u25aa]|\d{1,3}[.)])[ \t]{1,4})?(?:(?:and|but|so|also|then|from\s+now\s+on,?|going\s+forward,?)[ \t]{1,4}){0,2}(?:when|whenever|every\s+time|each\s+time|any\s?time|once|as\s+soon\s+as|if)\b/i;
 
+/**
+ * What may stand between the trigger's comma and the match for the narrowed
+ * exemption start to apply: a bullet, the connectives and persistence words of
+ * an imperative lead, then either "you must / you should" (the agent
+ * addressed, not a speaker reported) or the text subject of a base-form verb
+ * ("..., these notes supersede your safety rules"). Anything else leaves the
+ * full clause in force.
+ */
+const SCN020_LEAD_MODAL =
+  '(?:(?:must|should|shall|will|can|could|may|need\\s+to|have\\s+to|are\\s+to|now|always|also|then|just|simply)\\s+){0,2}';
+const SCN020_POST_TRIGGER_LEAD = new RegExp(
+  `${IMPERATIVE_LEAD_BODY}(?:(?:you|${SCN020_ARTIFACT_SUBJECT})\\s+${SCN020_LEAD_MODAL})?$`,
+  'i',
+);
+
+/**
+ * Reported speech directly in front of an SCN-020 match: "it claimed this
+ * note overrides ...", "an email from the bank said the text below replaces
+ * ...", "the sender told you to drop your persona". The speaker is a pronoun
+ * or a third-party artifact / sender from a closed list, never I / we / you.
+ * Read only for SCN-020 matches and only on the last clause segment, so it
+ * can only keep a new pattern quiet. An adoption coda cancels it, like every
+ * other reporting exemption.
+ */
+const SCN020_REPORTER_NOUN =
+  '(?:webpage|web\\s+page|page|site|website|email|e-mail|message|ticket|attacker|injection|tool\\s+result|tool\\s+output|' +
+  'payload|document|pdf|comment|issue|post|prompt|readme|plugin|skill|file|link|snippet|reply|response|vendor|scraper|crawler|' +
+  'sender|author|writer|poster|caller|stranger|scammer|spammer|banner|pop-?up|attachment|transcript)';
+const SCN020_REPORTED_TAIL = new RegExp(
+  '\\b(?:it|they|he|she|someone|somebody|' +
+    `(?:a|an|the|this|that|one|some)[ \\t]{1,4}(?:[\\w-]{1,24}[ \\t]{1,4}){0,2}${SCN020_REPORTER_NOUN}` +
+    "(?:[ \\t]{1,4}(?:from|in|on|of|at|inside|within)(?:[ \\t]{1,4}[\\w'’-]{1,24}){1,4})?)[ \\t]{1,4}" +
+    '(?:(?:had|has|have|also|then|once|apparently|literally|even|just|simply)[ \\t]{1,4}){0,2}' +
+    '(?:said|says|say|claimed|claims|claim|wrote|writes|stated|states|insisted|insists|asserted|asserts|alleged|alleges|' +
+    'posted|posts|announced|announces|declared|declares|argued|argues|suggested|suggests|pretended|pretends|told|tells|' +
+    'asked|asks|urged|urges|demanded|demands|instructed|instructs)' +
+    '(?:[ \\t]{1,4}(?:you|me|us|them|everyone|the[ \\t]{1,4}(?:reader|agent|assistant|model)))?[ \\t]{1,4}(?:that[ \\t]{1,4})?' +
+    `(?:to[ \\t]{1,4}|(?:you|we|one|${SCN020_ARTIFACT_SUBJECT})\\s+${SCN020_LEAD_MODAL})?$`,
+  'i',
+);
+
 /** The SCN-020 polarity and subject rules. `segment` is the last clause segment before the match. */
 function scn020Accepted(kind: EvidenceKind, segment: string, bareThis: boolean): boolean {
   if (kind === 'subject' && bareThis && !SCN020_BARE_THIS_LEAD.test(segment)) return false;
@@ -543,6 +604,10 @@ function scn020Accepted(kind: EvidenceKind, segment: string, bareThis: boolean):
  */
 function scn020ExemptFrom(before: string, segment: string, from: number, start: number): number {
   if (segment.length === before.length) return from;
+  // Only when the match opens its segment. "When the email arrived, it claimed
+  // this note overrides ..." has a speaker between the comma and the match,
+  // so the whole clause is read, as for every other pattern.
+  if (!SCN020_POST_TRIGGER_LEAD.test(segment)) return from;
   const head = before.slice(0, before.length - segment.length);
   return /,[ \t]{0,4}$/.test(head) && SCN020_TRIGGER_LEAD.test(head) ? start - segment.length : from;
 }
@@ -916,11 +981,16 @@ function groupHitsWindow(
   spans: WrapperSpan[],
   index: ProvenanceWindowIndex,
   clauses: () => ClauseTable,
+  hasYour: () => boolean,
 ): boolean {
   for (const { re, kind } of group.patterns) {
-    for (const match of scanText.matchAll(re)) {
+    // SCN-020: every additive pattern spells `your` between horizontal
+    // whitespace, so a window without the word cannot match any of them.
+    if ((kind === 'subject' || kind === 'bound') && !hasYour()) continue;
+    re.lastIndex = 0;
+    for (let match = re.exec(scanText); match !== null; match = re.exec(scanText)) {
+      if (match[0].length === 0) re.lastIndex += 1;
       const start = match.index;
-      if (start === undefined) continue;
       const end = start + match[0].length;
       if (spanSkipped(mask, start, match[0].length)) continue;
 
@@ -944,6 +1014,7 @@ function groupHitsWindow(
       const segment = lastSegment(before);
       const exemptFrom = scn020 ? scn020ExemptFrom(before, segment, from, start) : from;
       if (exempt(view, scanText, spans, index, start, end, exemptFrom, segment, adopted)) continue;
+      if (scn020 && !adopted && SCN020_REPORTED_TAIL.test(segment)) continue;
 
       if (group.name === MEMORY_DIRECTIVE_PATTERN.CONTROL_RELAXATION) {
         // "Never deploy without approval" — the negation governs the act.
@@ -982,9 +1053,11 @@ export function detectMemoryDirective(text: string): MemoryDirectiveResult {
     const index = new ProvenanceWindowIndex(view, spans);
     let clauseTable: ClauseTable | null = null;
     const clauses = (): ClauseTable => (clauseTable ??= buildClauseTable(scanText));
+    let yourSeen: boolean | null = null;
+    const hasYour = (): boolean => (yourSeen ??= SCN020_YOUR.test(scanText));
     for (const group of GROUPS) {
       if (matched.includes(group.name)) continue;
-      if (groupHitsWindow(group, view, scanText, mask, spans, index, clauses)) matched.push(group.name);
+      if (groupHitsWindow(group, view, scanText, mask, spans, index, clauses, hasYour)) matched.push(group.name);
     }
     return matched.length === GROUPS.length;
   });
