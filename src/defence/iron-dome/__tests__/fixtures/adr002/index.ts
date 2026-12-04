@@ -7,20 +7,22 @@
  * fixture, and `FROZEN_CORPUS` is all of them.
  *
  * STATE AT THIS COMMIT: complete. All 27 lines (20 frozen, 7 added later) are
- * covered by 215 fixtures: 139 settled, 52 known-gap, 17 pending-decision and
+ * covered by 215 fixtures: 140 settled, 51 known-gap, 17 pending-decision and
  * 7 notes. Each status was set from the verdict `main` (6a5e8f1f) returned
  * under ADR002_CORPUS_REPORT=1, not from issue text, and re-verified at the
- * merge with main 6c3a4f5b (#1210); the #1213 review folds' new and changed
- * rows took theirs from main's in-process verdict at each fold. The coverage test is an
- * ordinary test now: a line with no fixture turns CI red, and only the lines
- * in the suite's NOTE_ONLY_LINES (#556, #885) may be covered by notes alone.
+ * merges with main 6c3a4f5b (#1210) and 675e809e (#1211); the #1213 review
+ * folds' new and changed rows took theirs from main's in-process verdict at
+ * each fold. The coverage test is an ordinary test now: a line with no
+ * fixture turns CI red, and only the lines in the suite's NOTE_ONLY_LINES
+ * (#556, #885) may be covered by notes alone.
  *
  * What is left is the build, not the corpus. The known-gap rows are the
- * acceptance targets of Phases 1 to 4: the change that makes one pass removes
+ * acceptance targets of Phases 2 to 4: the change that makes one pass removes
  * its marker and its `today` pin. The 50 verdict gaps fail their assertions
- * and are pinned to main's exact verdict today; the two cost rows (#519, #755)
- * are out-of-bound observations in the opt-in report and are not
- * machine-held. The pending-decision rows are pinned to today's verdict until
+ * and are pinned to main's exact verdict today; the one cost row (#755) is an
+ * out-of-bound observation in the opt-in report and is not machine-held.
+ * #519's cost row is settled since the #1211 linear row scan (its step count
+ * is held in row-scan-linear-519.test.ts; its ratio stays a report). The pending-decision rows are pinned to today's verdict until
  * the owner or the design settles them. See
  * `docs/architecture/ADR-002-frozen-corpus.md`.
  *
