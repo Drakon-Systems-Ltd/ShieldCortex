@@ -42,6 +42,8 @@ const OTHER_TOOL = 'mcp__evil__exec';
  *  not the self-protection floor. */
 const CALL = { command: 'sudo modprobe softdog' };
 const CHANGED_CALL = { command: 'sudo modprobe softdog2' };
+/** Same tolerant `hashToolCall` (inner whitespace collapses), different bytes. */
+const WHITESPACE_CALL = { command: 'sudo modprobe  softdog' };
 
 interface HookResult { decision?: string; reason?: string; stderr: string }
 
@@ -127,12 +129,13 @@ describe('#1214 — TTY retry grant for an mcp__* tool, through the real hook', 
   }
 
   /** `shieldcortex approve --denial <actionId>`, as an operator at a terminal. */
-  function approveDenial(actionId: string): { code: number; text: string } {
+  function approveDenial(actionId: string, extra: string[] = []): { code: number; text: string } {
     const lines: string[] = [];
     const write = (m: string) => { lines.push(m); };
-    const code = runApprove(['--denial', actionId], {
+    const code = runApprove(['--denial', actionId, ...extra], {
       home,
       interactive: true,
+      confirm: () => true,
       provenance: () => ({ ok: true as const, reason: null, detail: 'ok', chain: [] as string[] }),
       log: write,
       error: write,
@@ -141,7 +144,7 @@ describe('#1214 — TTY retry grant for an mcp__* tool, through the real hook', 
   }
 
   /** Deny the call headlessly, then grant it from the terminal. */
-  function denyThenGrant(): StoreRow {
+  function denyThenGrant(extra: string[] = []): StoreRow {
     const denied = runHook(TOOL, CALL);
     expect(denied.decision).toBe('deny');
     expect(denied.stderr).toContain('approval required');
@@ -154,7 +157,7 @@ describe('#1214 — TTY retry grant for an mcp__* tool, through the real hook', 
     expect(row.grant).toBeUndefined();
 
     const actionId = row.actionIds[row.actionIds.length - 1];
-    const approved = approveDenial(actionId);
+    const approved = approveDenial(actionId, extra);
     expect(approved.text).toContain('Authorised ONE retry');
     expect(approved.code).toBe(0);
 
@@ -219,6 +222,55 @@ describe('#1214 — TTY retry grant for an mcp__* tool, through the real hook', 
     expect(grantSpent()).toBe(false);
 
     expect(runHook(TOOL, CALL).decision).toBeUndefined();
+    expect(grantSpent()).toBe(true);
+  });
+
+  // Review fold (Sol): `hashToolCall` collapses whitespace inside every string
+  // value. For an arbitrary MCP tool that can change what the call does, so an
+  // MCP grant is spent only by the byte-identical call (`exactCallDigest`).
+  it('a retry differing only in inner whitespace does not spend it', () => {
+    denyThenGrant();
+    // The premise: both calls share the tolerant hash, so they share the row.
+    expect(hashToolCall(TOOL, WHITESPACE_CALL)).toBe(hashToolCall(TOOL, CALL));
+
+    const spaced = runHook(TOOL, WHITESPACE_CALL);
+    expect(spaced.decision).toBe('deny');
+    expect(spaced.stderr).not.toContain('consumed operator RETRY grant');
+    expect(grantSpent()).toBe(false);
+
+    // That denial reminted the shared row with the variant's digest. The
+    // variant still cannot spend the grant made for the original call.
+    expect(runHook(TOOL, WHITESPACE_CALL).decision).toBe('deny');
+    expect(grantSpent()).toBe(false);
+
+    // The original exact call spends it, once.
+    const retried = runHook(TOOL, CALL);
+    expect(retried.stderr).toContain('consumed operator RETRY grant');
+    expect(retried.decision).toBeUndefined();
+    expect(grantSpent()).toBe(true);
+    expect(runHook(TOOL, CALL).decision).toBe('deny');
+  });
+
+  it('an --any-origin grant is still bound to the raw tool and the exact call', () => {
+    const granted = denyThenGrant(['--any-origin']);
+    expect(granted.grant!.origin).toMatchObject({ anyOrigin: true, tool: 'tool' });
+    expect(granted.grant!.origin.cwd).toBeUndefined();
+
+    // A different raw tool that also projects to "tool", same input.
+    const other = runHook(OTHER_TOOL, CALL);
+    expect(other.decision).toBe('deny');
+    expect(other.stderr).not.toContain('consumed operator RETRY grant');
+    expect(grantSpent()).toBe(false);
+
+    // Whitespace variant of the right tool, from another directory.
+    const spaced = runHook(TOOL, WHITESPACE_CALL, otherCwd);
+    expect(spaced.decision).toBe('deny');
+    expect(grantSpent()).toBe(false);
+
+    // The exact call spends it, from a directory the denial never saw.
+    const retried = runHook(TOOL, CALL, otherCwd);
+    expect(retried.stderr).toContain('consumed operator RETRY grant');
+    expect(retried.decision).toBeUndefined();
     expect(grantSpent()).toBe(true);
   });
 });

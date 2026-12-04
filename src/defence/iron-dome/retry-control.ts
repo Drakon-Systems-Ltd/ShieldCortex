@@ -167,9 +167,11 @@ export interface RetryGrant {
   /** Who answered, for a `tap` grant only: `telegram:<uid>`. Audit only —
    *  never part of the spend predicate. */
   approver?: string;
-  /** `tap` grants only (#815 B): the exact call digest the operator approved
-   *  and its version. A tap grant is spent only by a call whose exact digest
-   *  equals it; one without a current-version digest is never spent. */
+  /** The exact call digest the operator approved, and its version. Carried
+   *  by every `tap` grant (#815 B) and by every grant on a projected-name row
+   *  (#1214, `PROJECTED_TOOL_NAME`), where it is the row's digest at the
+   *  moment of the grant. Such a grant is spent only by a call whose exact
+   *  digest equals it; one without a current-version digest is never spent. */
   exactDigest?: string;
   exactDigestVersion?: number;
   /** The spend predicate: `{cwd, tool}` AND-matched (R3 rule 3). */
@@ -408,6 +410,17 @@ function constantTimeEquals(a: string, b: string): boolean {
 
 /** The exact digest on a row or grant, or null unless it is 64 hex of the
  *  CURRENT version (#815 B). Never falls back to the tolerant hash. */
+/**
+ * The name the Claude Code hook stores for every tool outside its
+ * `SAFE_TOOL_NAMES` set — every `mcp__*` tool among them (#1214). A row or a
+ * grant carrying it stands for a tool whose contract nobody here has
+ * reviewed, so the tolerant `hashToolCall` (which trims and collapses
+ * whitespace inside every string value) is not enough to spend a grant on
+ * it: for an arbitrary tool, whitespace can be a different path, amount or
+ * payload. Those grants are bound to the exact call digest instead.
+ */
+export const PROJECTED_TOOL_NAME = 'tool';
+
 export function currentExactDigest(rec: { exactDigest?: unknown; exactDigestVersion?: unknown } | undefined): string | null {
   if (!rec || rec.exactDigestVersion !== EXACT_CALL_DIGEST_VERSION) return null;
   return typeof rec.exactDigest === 'string' && /^[0-9a-f]{64}$/.test(rec.exactDigest) ? rec.exactDigest : null;
@@ -1380,7 +1393,15 @@ export function grantRetry(
       via: viaCard ? 'card' : viaTap ? 'tap' : 'tty',
       ...(viaTap
         ? { approver: tapAuth!.approver, exactDigest: tapAuth!.exactDigest, exactDigestVersion: EXACT_CALL_DIGEST_VERSION }
-        : {}),
+        // #1214: a terminal or card grant on a projected-name row is bound to
+        // the exact call the row describes NOW. It is copied onto the grant
+        // because a later denial of a whitespace variant remints the row's
+        // digest (same tolerant hash); the grant must keep meaning the call
+        // that was approved. No current digest on the row: none on the grant,
+        // and consume never spends it.
+        : row.tool === PROJECTED_TOOL_NAME && currentExactDigest(row) !== null
+          ? { exactDigest: currentExactDigest(row)!, exactDigestVersion: EXACT_CALL_DIGEST_VERSION }
+          : {}),
       origin: {
         ...(anyOrigin ? { anyOrigin: true } : {}),
         ...(row.originScope.cwd && !anyOrigin ? { cwd: row.originScope.cwd } : {}),
@@ -1441,8 +1462,9 @@ export function consumeRetryGrant(
   args: {
     hash: string;
     origin: ConsumeRetryOrigin;
-    /** #815 B: `exactCallDigest(tool, input)` of THIS call. A `tap` grant is
-     *  spent only when it equals the grant's own; without it, never. */
+    /** #815 B: `exactCallDigest(tool, input)` of THIS call. A `tap` grant,
+     *  and any grant on a projected-name row (#1214), is spent only when it
+     *  equals the grant's own; without it, never. */
     exactDigest?: string;
     /** #815 B: the signals of the guard's CURRENT verdict on this call. A
      *  `tap` grant is re-checked against it when spent, with the predicate
@@ -1483,6 +1505,18 @@ export function consumeRetryGrant(
         return false;
       }
       const origin = r.grant!.origin;
+      // #1214: a projected-name row (a tool outside the hook's reviewed set,
+      // every mcp__* tool) is spent by the byte-identical call only, whatever
+      // the grant kind. The caller's exact digest must equal the one the
+      // grant took from the denial row, at the current digest version;
+      // absent, stale or different leaves the grant live and unspent. Rows
+      // for the hook's named tools keep the tolerant hash (#310).
+      if (
+        (r.tool === PROJECTED_TOOL_NAME || origin.tool === PROJECTED_TOOL_NAME)
+        && (exact === null || currentExactDigest(r.grant) !== exact)
+      ) {
+        return false;
+      }
       if (origin.tool !== tool) return false;
       if (origin.anyOrigin === true) return true; // TTY-only, confirmed
       if (!origin.cwd) return false; // unscopeable never matches

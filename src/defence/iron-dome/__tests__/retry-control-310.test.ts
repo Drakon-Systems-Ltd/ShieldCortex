@@ -26,6 +26,7 @@ import {
   claimCardLaunch,
   consumeRetryGrant,
   drainLostActionIds,
+  exactCallDigest,
   restoreLostActionIds,
   fingerprintId,
   formatBudgetExhaustedNotice,
@@ -844,6 +845,129 @@ describe('#310 retry control — the one lock plane', () => {
       { hash: other, origin: { cwd, tool: 'Bash' } },
       { home, now: after + 1_000 },
     )).toBeNull();
+  });
+
+  // ── #1214: projected-name rows are bound to the exact call ─────────────
+
+  describe('#1214 — a projected-name ("tool") row spends on the exact digest only', () => {
+    const MCP = 'mcp__openclaw__exec';
+    const INPUT = { command: 'sudo modprobe softdog' };
+    const SPACED = { command: 'sudo modprobe  softdog' };
+    const MCP_HASH = hashToolCall(MCP, INPUT);
+    const EXACT = exactCallDigest(MCP, INPUT);
+    const SPACED_EXACT = exactCallDigest(MCP, SPACED);
+
+    function mcpDenial(opts: { now?: number; exactDigest?: string | null; actionId?: string } = {}) {
+      return recordDenialFingerprint(
+        {
+          hash: MCP_HASH,
+          tool: 'tool',
+          actionId: opts.actionId ?? 'act-121400000000000a',
+          signals: ['privilege-escalation'],
+          redactedSurface: 'tool: [redacted action surface]',
+          cwd,
+          ...(opts.exactDigest === null ? {} : { exactDigest: opts.exactDigest ?? EXACT }),
+        },
+        { home, now: opts.now ?? t0 },
+      );
+    }
+    const spend = (exactDigest: string | undefined, now: number) => consumeRetryGrant(
+      { hash: MCP_HASH, origin: { cwd, tool: 'tool' }, ...(exactDigest ? { exactDigest } : {}) },
+      { home, now },
+    );
+    const liveGrant = () => getRetryRow({ hash: MCP_HASH, cwd }, { home })?.grant;
+
+    it('the premise: the two calls share the tolerant hash and differ in exact digest', () => {
+      expect(hashToolCall(MCP, SPACED)).toBe(MCP_HASH);
+      expect(SPACED_EXACT).not.toBe(EXACT);
+    });
+
+    it('a TTY grant: a missing or mismatched digest does not spend, the exact one does, once', () => {
+      mcpDenial();
+      const g = grantRetry({ hash: MCP_HASH, cwd }, { isInteractive: true }, { home, now: t0 + 1_000 });
+      expect(g.ok).toBe(true);
+      expect(liveGrant()).toMatchObject({ via: 'tty', exactDigest: EXACT });
+
+      expect(spend(undefined, t0 + 2_000)).toBeNull();
+      expect(spend(SPACED_EXACT, t0 + 2_000)).toBeNull();
+      expect(spend('not-a-digest', t0 + 2_000)).toBeNull();
+      expect(liveGrant()?.consumedAt).toBeUndefined();
+
+      expect(spend(EXACT, t0 + 3_000)).not.toBeNull();
+      expect(spend(EXACT, t0 + 4_000)).toBeNull();
+    });
+
+    it('a card grant is bound the same way', () => {
+      mcpDenial();
+      const c = claimCardLaunch(
+        { hash: MCP_HASH, cwd },
+        { home, now: t0, windowStartMs: t0, windowMs: 900_000, actionId: 'act-121400000000000a' },
+      );
+      const g = grantRetry({ hash: MCP_HASH, cwd }, { nonce: c.ok ? c.nonce : '' }, { home, now: t0 + 1_000 });
+      expect(g.ok).toBe(true);
+      expect(liveGrant()).toMatchObject({ via: 'card', exactDigest: EXACT });
+
+      expect(spend(undefined, t0 + 2_000)).toBeNull();
+      expect(spend(SPACED_EXACT, t0 + 2_000)).toBeNull();
+      expect(spend(EXACT, t0 + 3_000)).not.toBeNull();
+    });
+
+    it('a later denial of the whitespace variant remints the row but not the grant', () => {
+      mcpDenial();
+      grantRetry({ hash: MCP_HASH, cwd }, { isInteractive: true }, { home, now: t0 + 1_000 });
+      // The variant is denied: same identity, the row now describes IT.
+      mcpDenial({ now: t0 + 2_000, exactDigest: SPACED_EXACT, actionId: 'act-121400000000000b' });
+      expect(getRetryRow({ hash: MCP_HASH, cwd }, { home })?.exactDigest).toBe(SPACED_EXACT);
+
+      expect(spend(SPACED_EXACT, t0 + 3_000)).toBeNull();
+      expect(spend(EXACT, t0 + 3_000)).not.toBeNull();
+    });
+
+    it('a row with no exact digest yields a grant that is never spent', () => {
+      mcpDenial({ exactDigest: null });
+      expect(grantRetry({ hash: MCP_HASH, cwd }, { isInteractive: true }, { home, now: t0 + 1_000 }).ok).toBe(true);
+      expect(liveGrant()?.exactDigest).toBeUndefined();
+      expect(spend(EXACT, t0 + 2_000)).toBeNull();
+      expect(spend(undefined, t0 + 2_000)).toBeNull();
+      expect(liveGrant()?.consumedAt).toBeUndefined();
+    });
+
+    it('a digest recorded under another version is never spent', () => {
+      mcpDenial();
+      grantRetry({ hash: MCP_HASH, cwd }, { isInteractive: true }, { home, now: t0 + 1_000 });
+      const file = fencedStateFile(retryControlPath(home));
+      const state = JSON.parse(readFileSync(file, 'utf8'));
+      state.rows[0].grant.exactDigestVersion -= 1;
+      const stale = state.rows[0].grant.exactDigestVersion;
+      writeFileSync(file, JSON.stringify(state));
+      // The store still reads, and the grant still carries the right digest:
+      // only its version is off.
+      expect(liveGrant()).toMatchObject({ exactDigest: EXACT, exactDigestVersion: stale });
+      expect(spend(EXACT, t0 + 2_000)).toBeNull();
+      expect(liveGrant()?.consumedAt).toBeUndefined();
+    });
+
+    it('a named-tool row (Bash) keeps the tolerant #310 behaviour: no digest needed, none stamped', () => {
+      recordDenialFingerprint(
+        {
+          hash: HASH, tool: 'Bash', actionId: 'act-000000000000000a', signals: ['privilege-escalation'],
+          redactedSurface: 'Bash: [redacted]', cwd,
+          exactDigest: exactCallDigest('Bash', { command: 'sudo modprobe softdog' }),
+        },
+        { home, now: t0 },
+      );
+      grantRetry({ hash: HASH, cwd }, { isInteractive: true }, { home, now: t0 + 1_000 });
+      expect(getRetryRow({ hash: HASH, cwd }, { home })?.grant?.exactDigest).toBeUndefined();
+      // The whitespace variant's digest, or none at all, still spends.
+      expect(consumeRetryGrant(
+        { hash: HASH, origin: { cwd, tool: 'Bash' }, exactDigest: exactCallDigest('Bash', { command: 'sudo modprobe  softdog' }) },
+        { home, now: t0 + 2_000 },
+      )).not.toBeNull();
+
+      denial({ now: t0 + 10_000 });
+      grantRetry({ hash: HASH, cwd }, { isInteractive: true }, { home, now: t0 + 11_000 });
+      expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 12_000 })).not.toBeNull();
+    });
   });
 
 });
