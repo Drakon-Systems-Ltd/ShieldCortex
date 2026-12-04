@@ -556,7 +556,13 @@ describe('#854 r2 — proveCrossPlaneHolder: launch chain, namespace, store read
   const keyFor = (id: string) => expectedKey(SALT, id);
   const claude = (...flags: string[]) => ['node', '/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js', '-p', ...flags];
 
-  type Table = Record<number, ProcessInfo | null>;
+  const TNS = 'time:[4026531834]';
+  const UID = 1000;
+  const START = 777;
+  /** A process-table row; uids and start time default to the gateway's user and the hold's recorded start. */
+  type Hop = { ppid: number; argv: string[]; uids?: number[]; start?: number };
+  type Table = Record<number, Hop | null>;
+  const VIEW = { pidNs: NS, timeNs: TNS, procfsOwn: true };
   const bound = (id: string | undefined, extra: Record<string, unknown> = {}) => ({
     sessionId: SID,
     ...(id ? { cliSessionBindings: { 'claude-cli': { sessionId: id, ...extra } } } : {}),
@@ -568,18 +574,31 @@ describe('#854 r2 — proveCrossPlaneHolder: launch chain, namespace, store read
   }
 
   function prove(table: Table, opts: {
-    holder?: string; pid?: number; pidNs?: string | null; store?: unknown; ns?: () => string | null; ms?: number;
+    holder?: string; pid?: number; pidNs?: string | null; store?: unknown; ms?: number;
+    view?: { pidNs?: string | null; timeNs?: string | null; procfsOwn?: boolean };
+    timeNs?: string | null; pidStart?: number | null; platform?: NodeJS.Platform; now?: () => number;
   } = {}) {
-    const read = jest.fn((pid: number) => table[pid] ?? null);
+    const read = jest.fn((pid: number): ProcessInfo | null => {
+      const hop = table[pid];
+      return hop ? { uids: [UID, UID, UID, UID], start: START, ...hop } : null;
+    });
     const result = proveCrossPlaneHolder({
-      held: { holder: opts.holder ?? keyFor(A), pid: opts.pid ?? 1002, ...(opts.pidNs === null ? {} : { pidNs: opts.pidNs ?? NS }) },
+      held: {
+        holder: opts.holder ?? keyFor(A), pid: opts.pid ?? 1002,
+        ...(opts.pidNs === null ? {} : { pidNs: opts.pidNs ?? NS }),
+        ...(opts.timeNs === null ? {} : { timeNs: opts.timeNs ?? TNS }),
+        ...(opts.pidStart === null ? {} : { pidStart: opts.pidStart ?? START }),
+      },
       host: { sessionId: SID, sessionKey: SK, agentId: 'main' },
       store: (opts.store ?? storeOf(bound(A)).store) as never,
       keyFor,
       gatewayPid: GATEWAY,
       readProcess: read,
-      pidNamespace: opts.ns ?? (() => NS),
+      procView: () => ({ ...VIEW, ...opts.view }),
+      platform: opts.platform ?? 'linux',
+      uid: UID,
       storeTimeoutMs: opts.ms,
+      ...(opts.now ? { now: opts.now } : {}),
     });
     return { read, result };
   }
@@ -671,7 +690,7 @@ describe('#854 r2 — proveCrossPlaneHolder: launch chain, namespace, store read
     });
 
     itLinux("this gateway's own namespace unreadable: unproven", async () => {
-      await expect(prove(direct, { ns: () => null }).result).resolves.toMatchObject({ verdict: 'unproven' });
+      await expect(prove(direct, { view: { pidNs: null } }).result).resolves.toMatchObject({ verdict: 'unproven' });
     });
   });
 
@@ -728,10 +747,19 @@ describe('#854 r2 — proveCrossPlaneHolder: launch chain, namespace, store read
     });
 
     it('the budget is ONE budget across both reads, not one per read', async () => {
-      const slow = <T>(v: T) => new Promise<T>((r) => setTimeout(() => r(v), 60));
-      const store = { getSessionEntryAsync: () => slow(bound(A)), listSessionEntriesAsync: () => slow([{ sessionKey: SK, entry: bound(A) }]) };
-      await expect(prove(direct, { store, ms: 100 }).result)
+      // An injected clock, not wall-clock timers: each read "takes" 60 ms of
+      // a 100 ms budget, so either alone fits and the two together do not.
+      let clock = 5_000;
+      const takes60 = <T>(v: T) => async () => { clock += 60; return v; };
+      const store = {
+        getSessionEntryAsync: takes60(bound(A)),
+        listSessionEntriesAsync: takes60([{ sessionKey: SK, entry: bound(A) }]),
+      };
+      await expect(prove(direct, { store, ms: 100, now: () => clock }).result)
         .resolves.toEqual({ verdict: 'unproven', why: 'the host session store did not answer in time' });
+      // Control: the same reads inside a 130 ms budget prove.
+      clock = 5_000;
+      await expect(prove(direct, { store, ms: 130, now: () => clock }).result).resolves.toMatchObject({ verdict: 'same' });
     });
 
     it('a store that throws is "could not be read", not a timeout', async () => {

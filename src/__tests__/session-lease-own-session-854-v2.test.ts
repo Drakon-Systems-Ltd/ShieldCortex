@@ -8,7 +8,9 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from '@jest/globals';
 import { createInterceptor, DEFAULT_CONFIG } from '../../plugins/openclaw/interceptor.js';
-import { actionLeaseAdapters } from '../../plugins/openclaw/index.js';
+import plugin, {
+  __resetConfigStateForTest, __setDefenceModuleForTest, __setRuntimeForTest, actionLeaseAdapters,
+} from '../../plugins/openclaw/index.js';
 import * as defence from '../defence/index.js';
 import { evaluateToolCallLease } from '../defence/iron-dome/session-lease-store.js';
 
@@ -85,6 +87,16 @@ afterEach(() => {
   try { chmodSync(join(home, 'ro-home', '.shieldcortex'), 0o700); } catch { /* not used */ }
   rmSync(home, { recursive: true, force: true });
 });
+
+/**
+ * A pid a fixture may track or signal: a positive integer above 1 from a
+ * launch that succeeded. Tracking 0 or a negative pid would make cleanup
+ * signal this test's whole process group (or every process it may signal).
+ */
+function checkedPid(pid: unknown): number {
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 1) throw new Error(`fixture launch gave no usable pid (${String(pid)})`);
+  return pid;
+}
 
 function keyFor(id: string, salt = SALT): string {
   return `sc-${createHmac('sha256', salt).update(`action-guard-session:${id}`).digest('hex').slice(0, 16)}`;
@@ -188,7 +200,7 @@ function launchVia(claudeId: string, layers: string[][]): Promise<{ pid: number;
       const pid = hook.chain![hook.chain!.length - 1];
       // The leaf's real launch path, holder first, up to (not including) us.
       const path: number[] = [];
-      for (let p = pid; p !== process.pid && p > 1 && path.length < 8; p = ppidOf(p)) path.push(p);
+      for (let p = checkedPid(pid); p !== process.pid && p > 1 && path.length < 8; p = ppidOf(p)) path.push(checkedPid(p));
       detachedPids.push(...path);
       res({ pid, path, hook });
     });
@@ -210,7 +222,7 @@ function launchClaudeChild(claudeId: string, sessionArgs: string[] = ['--session
     child.stdout!.on('data', (c) => {
       buf += c.toString();
       const nl = buf.indexOf('\n');
-      if (nl >= 0) res({ pid: child.pid!, hook: JSON.parse(buf.slice(0, nl)) });
+      if (nl >= 0) res({ pid: checkedPid(child.pid), hook: JSON.parse(buf.slice(0, nl)) });
     });
     child.on('error', reject);
     child.on('exit', (code) => reject(new Error(`fake claude exited early (${code})`)));
@@ -225,7 +237,10 @@ async function launchForeignClaude(claudeId: string): Promise<{ pid: number; hoo
   const sh = spawnSync('/bin/sh', ['-c', `"${process.execPath}" "${script}" -p --session-id ${claudeId} > "${outFile}" 2>&1 < /dev/null & echo $!`], {
     env: hookEnv(claudeId), encoding: 'utf8',
   });
-  const pid = Number(sh.stdout.trim());
+  // Only a successful launch that printed a real pid is tracked (an empty
+  // stdout would read as pid 0, and cleanup would signal the process group).
+  if (sh.status !== 0 || !/^\d+$/.test(sh.stdout.trim())) throw new Error(`foreign claude did not launch (${sh.status})`);
+  const pid = checkedPid(Number(sh.stdout.trim()));
   detachedPids.push(pid);
   for (let i = 0; i < 200; i++) {
     const text = existsSync(outFile) ? readFileSync(outFile, 'utf8') : '';
@@ -387,7 +402,7 @@ describe('#854 v2 (a) — forged or claimed identity without host proof is refus
   itLinux('a forged lease record names the bound id but points at a gateway child running a DIFFERENT session', async () => {
     const other = await launchClaudeChild(OTHER_CLAUDE_ID);
     // Same namespace and start time as a real write, so ONLY the launch chain can refuse it.
-    writeLease({ holder: keyFor(CLAUDE_ID), pid: other.pid, pidNs: ownPidNs(), pidStart: startTimeOf(other.pid) });
+    writeLease({ holder: keyFor(CLAUDE_ID), pid: other.pid, pidNs: ownPidNs(), timeNs: ownTimeNs(), pidStart: startTimeOf(other.pid) });
     await expect(gatewayPlane([boundRow(OC_KEY, OC_SESSION, CLAUDE_ID)])(OC_SESSION, OC_KEY)).rejects.toThrow(/held by another session/);
     expect(record()?.holder).toBe(keyFor(CLAUDE_ID));
   });
@@ -396,7 +411,8 @@ describe('#854 v2 (a) — forged or claimed identity without host proof is refus
     const plain = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30)'], { stdio: 'ignore' });
     children.push(plain);
     await new Promise((r) => setTimeout(r, 100));
-    writeLease({ holder: keyFor(CLAUDE_ID), pid: plain.pid, pidNs: ownPidNs(), pidStart: startTimeOf(plain.pid!) });
+    const plainPid = checkedPid(plain.pid);
+    writeLease({ holder: keyFor(CLAUDE_ID), pid: plainPid, pidNs: ownPidNs(), timeNs: ownTimeNs(), pidStart: startTimeOf(plainPid) });
     await expect(gatewayPlane([boundRow(OC_KEY, OC_SESSION, CLAUDE_ID)])(OC_SESSION, OC_KEY)).rejects.toThrow(/held by another session/);
   });
 
@@ -465,6 +481,77 @@ describe('#854 v2 (a) — the launch-chain rule: lineage is not identity', () =>
   });
 });
 
+/**
+ * #854 r3 (Sol SHOULD-FIX): the same pairing through the plugin's REGISTERED
+ * `before_tool_call` handler — `plugin.register(api)` with a fake host `api`
+ * whose `runtime.agent.session` is a fake host session store, and the host's
+ * hook context (`sessionId`, `sessionKey`, `agentId`) handed to the handler
+ * exactly as OpenClaw hands it. The topology is the supervised one the launch
+ * rule admits: this process (the gateway) -> a supervisor/shim naming the
+ * Claude id -> the claude child running the real hook.
+ *
+ * This does NOT run a real OpenClaw binary: the gateway is this jest worker,
+ * the store is a fake with OpenClaw's documented row shape, and the claude
+ * child is a stand-in process with a real command line and the real hook.
+ */
+describe('#854 r3 — the registered before_tool_call handler path', () => {
+  const okDefence = () => ({ ...defence, runDefencePipeline: okPipeline, evaluateToolCall: allowAll });
+
+  function registeredGateway(rows: Row[]) {
+    __resetConfigStateForTest();
+    __setRuntimeForTest({
+      callCortex: async () => null,
+      isOpenClawAutoMemoryEnabled: () => false,
+      loadShieldConfig: async () => ({}),
+    } as never);
+    __setDefenceModuleForTest(okDefence() as never);
+    const hooks: Record<string, (...a: unknown[]) => unknown> = {};
+    const api = {
+      id: 'shieldcortex-realtime',
+      name: 'ShieldCortex Real-time Scanner',
+      logger: { info: () => undefined, warn: () => undefined },
+      on: (name: string, handler: (...a: unknown[]) => unknown) => { hooks[name] = handler; },
+      registerCommand: () => undefined,
+      runtime: {
+        config: {
+          current: () => ({
+            plugins: { entries: { 'shieldcortex-realtime': { enabled: true, config: { interceptor: { actionGuard: { enabled: true, enforce: true } } } } } },
+          }),
+        },
+        agent: { session: hostStore(rows) },
+      },
+    };
+    (plugin as { register: (a: unknown) => void }).register(api);
+    expect(typeof hooks.before_tool_call).toBe('function');
+    return (sessionId: string, sessionKey: string) =>
+      hooks.before_tool_call({ toolName: 'exec', params: { command: COMMAND } }, { sessionId, sessionKey, agentId: AGENT }) as
+        Promise<{ block?: boolean; blockReason?: string } | undefined>;
+  }
+
+  afterEach(() => {
+    __setDefenceModuleForTest(undefined);
+    __setRuntimeForTest(null);
+    __resetConfigStateForTest();
+  });
+
+  itLinux('parent CLI holds through a supervisor hop; the supervised session\'s exec is allowed; a sibling session is refused', async () => {
+    const held = await launchVia(CLAUDE_ID, [relayHop('-p', '--session-id', CLAUDE_ID), claudeHop('--session-id', CLAUDE_ID)]);
+    expect(held.hook.err).not.toContain('SESSION-LEASE refused');
+    expect(held.path).toHaveLength(2);
+    expect(record()?.holder).toBe(keyFor(CLAUDE_ID));
+    const before = record();
+
+    const call = registeredGateway([boundRow(OC_KEY, OC_SESSION, CLAUDE_ID), boundRow(OTHER_OC_KEY, OTHER_OC_SESSION, OTHER_CLAUDE_ID)]);
+    await expect(call(OC_SESSION, OC_KEY)).resolves.toBeUndefined();
+    expect(record()).toEqual(before); // re-entered, never taken over or refreshed
+
+    const sibling = await call(OTHER_OC_SESSION, OTHER_OC_KEY);
+    expect(sibling?.block).toBe(true);
+    expect(sibling?.blockReason).toMatch(/held by another session \(sc-[a-f0-9]{16}/);
+    expect(record()).toEqual(before);
+  });
+});
+
 describe('#854 v2 (a) — the hold\'s pid must be in this gateway\'s pid namespace', () => {
   function patchRecord(patch: (rec: Record<string, unknown>) => void): void {
     const file = leaseFile();
@@ -508,6 +595,10 @@ function ownPidNs(): string {
   return readlinkSync('/proc/self/ns/pid');
 }
 
+function ownTimeNs(): string {
+  return readlinkSync('/proc/self/ns/time');
+}
+
 function startTimeOf(pid: number): number {
   const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
   return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
@@ -515,7 +606,8 @@ function startTimeOf(pid: number): number {
 
 function deadPid(): number {
   const r = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' });
-  return Number(r.stdout);
+  if (r.status !== 0) throw new Error('dead-pid fixture failed');
+  return checkedPid(Number(r.stdout));
 }
 
 describe('#854 v2 (b) — sandbox whose salt cannot be persisted', () => {
@@ -567,14 +659,14 @@ describe('#854 v2 (b) — holder liveness is pid-namespace and start-time aware'
   });
 
   itLinux('a stale hold whose pid was REUSED (same namespace, different start time) is reaped, even when the pid is the caller\'s own', () => {
-    writeLease({ holder: keyFor('dead-sandbox-run'), pid: process.pid, pidNs: ownPidNs(), pidStart: startTimeOf(process.pid) - 1 });
+    writeLease({ holder: keyFor('dead-sandbox-run'), pid: process.pid, pidNs: ownPidNs(), timeNs: ownTimeNs(), pidStart: startTimeOf(process.pid) - 1 });
     const gate = evaluateToolCallLease('exec', { command: COMMAND }, opts(keyFor('new-sandbox-run')));
     expect(gate?.decision.verdict).toBe('allow');
     expect(record()?.holder).toBe(keyFor('new-sandbox-run'));
   });
 
   itLinux('a live holder (same namespace, same start time) still binds a different session', () => {
-    writeLease({ holder: keyFor('live-peer'), pid: process.pid, pidNs: ownPidNs(), pidStart: startTimeOf(process.pid) });
+    writeLease({ holder: keyFor('live-peer'), pid: process.pid, pidNs: ownPidNs(), timeNs: ownTimeNs(), pidStart: startTimeOf(process.pid) });
     const gate = evaluateToolCallLease('exec', { command: COMMAND }, opts(keyFor('someone-else')));
     expect(gate?.decision.verdict).toBe('held');
     expect(gate?.decision.reason).toMatch(/held by another session/);

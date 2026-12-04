@@ -151,7 +151,9 @@ type DefenceModule = {
   /** #854 — proves, from host state only, that a hold on the other plane is
    *  this same session's. Optional: an older dist never re-enters cross-plane. */
   proveCrossPlaneHolder?: (input: {
-    held: { holder: string; pid?: number | null; pidNs?: string | null } | null | undefined;
+    held: {
+      holder: string; pid?: number | null; pidNs?: string | null; timeNs?: string | null; pidStart?: number | null;
+    } | null | undefined;
     host: { sessionId?: string; sessionKey?: string; agentId?: string };
     store: unknown;
     keyFor: (id: string) => string | null | undefined;
@@ -3047,7 +3049,13 @@ export function nativeProvenanceAdapter(defenceMod: unknown): InterceptorRuntime
  * directly or through one shim — with every process on that launch path
  * naming the holder's Claude session and no other; AND the host's session
  * store binds this session alone to it):
- *   - proven  → re-enter the hold, never take it over;
+ *   - proven  → re-enter the hold, never take it over — and only through a
+ *     second, STRICT evaluation (`crossPlaneHold`) that confirms the record
+ *     on disk is still exactly the proven generation (holder, pid instance,
+ *     namespaces, write token) and its pid still that live process. A freeze
+ *     seen there wins; ANY other outcome of that retry (a changed or
+ *     replaced hold, an unreadable lease file, null, a throw) and any
+ *     failure of the proof itself returns the ORIGINAL refusal unchanged;
  *   - unproven (the evidence cannot be read or does not settle it, e.g. the
  *     first run of a new CLI session) → still refused, but as `unknown`,
  *     saying so, instead of blaming "another session";
@@ -3065,7 +3073,9 @@ export function actionLeaseAdapters(
 ): Pick<InterceptorRuntimeOptions, 'checkActionLease' | 'releaseActionLease'> {
   const mod = defenceMod as (DefenceModule & Record<string, unknown>) | null | undefined;
   const evaluate = mod?.evaluateToolCallLease as
-    | ((toolName: string, args: Record<string, unknown>, opts: { self: string; crossPlaneSelf?: string }) => ActionLeaseGate | null)
+    | ((
+        toolName: string, args: Record<string, unknown>, opts: { self: string; crossPlaneHold?: NonNullable<ActionLeaseGate['held']> },
+      ) => ActionLeaseGate | null)
     | undefined;
   const prove = mod?.proveCrossPlaneHolder;
   const keyFor = mod?.sessionKeyFor;
@@ -3115,37 +3125,54 @@ export function actionLeaseAdapters(
             return gate;
           }
           const held = gate.held;
-          return (async () => {
-            let store: unknown;
-            try { store = hostRuntime.sessionStore?.(); } catch { store = undefined; }
-            const proof = await prove({
-              held,
-              host: { sessionId, sessionKey: host?.sessionKey, agentId: host?.agentId },
-              store,
-              keyFor: (id) => keyFor(id),
-              gatewayPid: hostRuntime.gatewayPid,
-            });
-            if (proof.verdict === 'same') {
-              const again = evaluate(toolName, args, { self, crossPlaneSelf: proof.holder });
-              if (again?.acquired) acquiredAs.set(again, self);
-              return again;
+          return (async (): Promise<ActionLeaseGate | null> => {
+            try {
+              let store: unknown;
+              try { store = hostRuntime.sessionStore?.(); } catch { store = undefined; }
+              const proof = await prove({
+                held,
+                host: { sessionId, sessionKey: host?.sessionKey, agentId: host?.agentId },
+                store,
+                keyFor: (id) => keyFor(id),
+                gatewayPid: hostRuntime.gatewayPid,
+              });
+              if (proof?.verdict === 'same' && proof.holder === held.holder) {
+                // The second gate: re-enter only the exact generation proven.
+                const again = evaluate(toolName, args, { self, crossPlaneHold: held });
+                if (again?.decision.verdict === 'frozen') return again;
+                if (again?.decision.verdict === 'allow' && again.crossPlaneReentered === true && again.acquired !== true) {
+                  return again;
+                }
+                // Anything else (null, a changed hold, an unreadable file, or
+                // a dist that ignored crossPlaneHold): the original refusal.
+                // A lease the retry took anyway is handed back.
+                if (again?.acquired) {
+                  try { release?.(toolName, args, { self }); } catch { /* best-effort; self-heals at TTL */ }
+                }
+                return gate;
+              }
+              if (proof?.verdict === 'unproven') {
+                return {
+                  scope: gate.scope,
+                  ...(gate.ledgerChanged ? { ledgerChanged: gate.ledgerChanged } : {}),
+                  decision: {
+                    verdict: 'unknown',
+                    reason:
+                      `${gate.scope} is held (${held.holder}` +
+                      (held.pid != null ? `, pid ${held.pid}` : '') +
+                      `), and ShieldCortex cannot prove whether that hold is this session's own Claude CLI child: ${proof.why}. ` +
+                      `Refusing rather than guessing (#854) — it may be this session's own hold. It clears when ` +
+                      `that run ends or the hold expires; do not force it.`,
+                  },
+                };
+              }
+              return gate;
+            } catch {
+              // A proof or retry that fails in any way keeps the refusal it
+              // was examining — never "no lease" (the interceptor would read
+              // a rejection as a broken lease layer and let the call run).
+              return gate;
             }
-            if (proof.verdict === 'unproven') {
-              return {
-                scope: gate.scope,
-                ...(gate.ledgerChanged ? { ledgerChanged: gate.ledgerChanged } : {}),
-                decision: {
-                  verdict: 'unknown',
-                  reason:
-                    `${gate.scope} is held (${held.holder}` +
-                    (held.pid != null ? `, pid ${held.pid}` : '') +
-                    `), and ShieldCortex cannot prove whether that hold is this session's own Claude CLI child: ${proof.why}. ` +
-                    `Refusing rather than guessing (#854) — it may be this session's own hold. It clears when ` +
-                    `that run ends or the hold expires; do not force it.`,
-                },
-              };
-            }
-            return gate;
           })();
         }
       : undefined,

@@ -13,14 +13,21 @@
  * PluginHookToolContext still has no harness session id). The pairing is
  * proven instead from what the HOST owns, and every part must agree:
  *
- *   0. The hold's pid is in THIS gateway's pid namespace (Linux). A pid
- *      written inside a sandbox names some unrelated process out here.
+ *   0. Linux only, and the hold's pid is THIS gateway's to judge: same pid
+ *      namespace, same time namespace, a procfs that indexes this pid
+ *      namespace, and the pid still names the very process instance that
+ *      took the hold (its recorded start time). A pid written inside a
+ *      sandbox names some unrelated process out here. Off Linux there is no
+ *      lossless argv to read (`ps args` joins argv with spaces), so the
+ *      proof is `unproven` and the old refusal stands.
  *   1. The holder pid is a CLI child this gateway launched AS ONE SESSION —
  *      the launch-chain rule. Walking parent links from the holder up to the
  *      gateway, the path (holder included, gateway excluded) is at most
  *      MAX_LAUNCH_CHAIN processes long: the claude child, or one launcher
- *      (a shim) in front of it. EVERY process on that path carries, as
- *      separate tokens of its own command line, a Claude session flag
+ *      (a shim) in front of it. EVERY process on that path runs as this
+ *      gateway's user and carries, as an OPTION token of its own argv (read
+ *      NUL-split from /proc, empty positions kept; not argv[0], nothing after
+ *      `--`, nothing at or after a shell's `-c`), a Claude session flag
  *      (`--session-id X` / `--resume X` / `-r X`) naming exactly one id, the
  *      SAME id X on every hop; none carries `--fork-session`; and
  *      sc-HMAC(X) is exactly the lease holder. Lineage alone proves nothing —
@@ -29,10 +36,18 @@
  *      launch path on which every hop was started as that one session.
  *   2. The gateway's own session store (api.runtime.agent.session) binds THIS
  *      OpenClaw session — its live incarnation (`entry.sessionId` equals the
- *      calling session), not mid-fork — to X, and no other session in the
- *      agent's store names X (a fork copies its parent's id until its own run
- *      settles). The store is listed only when the caller's own entry already
- *      binds X, the only path that can end in `same`.
+ *      calling session), in its CURRENT `cliSessionBindings` binding, not
+ *      mid-fork — to X, and no other session in the agent's store names X (a
+ *      fork copies its parent's id until its own run settles). The store is
+ *      listed only when the caller's own entry already binds X, the only path
+ *      that can end in `same`, and the listing must be a complete, validated
+ *      snapshot in which the caller's own row passes the same checks again;
+ *      a malformed row anywhere makes the uniqueness read inconclusive.
+ *
+ * A `same` proof describes ONE generation of the hold (holder, pid instance,
+ * namespaces, write token). The caller re-enters only through
+ * evaluateToolCallLease's `crossPlaneHold`, which re-checks exactly that
+ * generation on disk; anything else keeps the original refusal.
  *
  * Nothing a tool call supplies (arguments, model output) is read.
  *
@@ -54,15 +69,20 @@
  *     host records only when the run finishes). The caller must still
  *     refuse, but must not blame "another session".
  */
-import { execFileSync } from 'child_process';
 import fs from 'fs';
+import path from 'path';
 
 import { SESSION_KEY_RE } from './session-lease.js';
-import { ownPidNamespace } from './session-lease-store.js';
+import { NS_UNKNOWN, readProcView, type ProcView } from './session-lease-store.js';
 
 export interface ProcessInfo {
   ppid: number;
+  /** The process's argv exactly as the kernel holds it (empty positions kept). */
   argv: string[];
+  /** Real, effective, saved and filesystem uids (`/proc/<pid>/status` Uid:). */
+  uids: number[];
+  /** Start time in clock ticks since boot (`/proc/<pid>/stat` field 22). */
+  start: number;
 }
 
 export type ReadProcess = (pid: number) => ProcessInfo | null;
@@ -76,9 +96,11 @@ export interface HostSessionStoreLike {
 }
 
 export interface CrossPlaneProofInput {
-  /** The hold that refused the call (LeaseGateResult.held). `pidNs` is the
-   *  pid namespace its writer recorded (session-lease-store, Linux only). */
-  held: { holder: string; pid?: number | null; pidNs?: string | null } | null | undefined;
+  /** The hold that refused the call (LeaseGateResult.held): its namespaces
+   *  and start time as the writer recorded them (session-lease-store). */
+  held: {
+    holder: string; pid?: number | null; pidNs?: string | null; timeNs?: string | null; pidStart?: number | null;
+  } | null | undefined;
   /** The calling session, as the HOST handed it to the plugin hook. */
   host: { sessionId?: string; sessionKey?: string; agentId?: string };
   store: HostSessionStoreLike | null | undefined;
@@ -87,10 +109,17 @@ export interface CrossPlaneProofInput {
   /** The gateway process; defaults to this process (the plugin runs in it). */
   gatewayPid?: number;
   readProcess?: ReadProcess;
-  /** This gateway's pid namespace (`/proc/self/ns/pid`); injectable for tests. */
-  pidNamespace?: () => string | null;
+  /** This gateway's namespaces and procfs view (session-lease-store
+   *  readProcView); injectable for tests. */
+  procView?: () => ProcView;
+  /** The platform (default process.platform); injectable for tests. */
+  platform?: NodeJS.Platform;
+  /** This gateway's uid (default process.getuid()); injectable for tests. */
+  uid?: number;
   /** One budget for ALL host-store reads of a proof (default STORE_BUDGET_MS). */
   storeTimeoutMs?: number;
+  /** The clock the budget is measured on (default Date.now); injectable for tests. */
+  now?: () => number;
 }
 
 export type CrossPlaneProof =
@@ -134,50 +163,103 @@ function unproven(why: string): CrossPlaneProof {
   return { verdict: 'unproven', why };
 }
 
-/** Parent pid + argv from the process table. Null when it cannot be read. */
-export function readProcessInfo(pid: number): ProcessInfo | null {
+/**
+ * A process's argv from `/proc/<pid>/cmdline`, split on NUL with every
+ * position kept (an empty argument is an empty string, not a gap). Null when
+ * the area is not a clean NUL-terminated argv (a kernel thread, a zombie, a
+ * process that rewrote its argument area) or is not valid UTF-8 — a lossy
+ * read must never be mistaken for argument boundaries.
+ */
+export function splitCmdline(raw: Buffer): string[] | null {
+  if (raw.length === 0 || raw[raw.length - 1] !== 0) return null;
+  const body = raw.subarray(0, raw.length - 1);
+  const text = body.toString('utf8');
+  if (!Buffer.from(text, 'utf8').equals(body)) return null;
+  return text.split('\0');
+}
+
+/**
+ * Parent pid, argv, uids and start time from the process table. Linux only:
+ * elsewhere there is no lossless argv (`ps args` joins argv with spaces, so a
+ * word inside one argument would read as an option), and the proof refuses.
+ * Null when it cannot be read.
+ */
+export function readProcessInfo(pid: number, platform: NodeJS.Platform = process.platform): ProcessInfo | null {
+  if (platform !== 'linux') return null;
   try {
-    if (process.platform === 'linux') {
-      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-      const rparen = stat.lastIndexOf(')');
-      if (rparen < 0) return null;
-      const ppid = Number(stat.slice(rparen + 2).split(' ')[1]);
-      const argv = fs.readFileSync(`/proc/${pid}/cmdline`).toString('utf8').split('\0').filter(Boolean);
-      return Number.isInteger(ppid) && ppid >= 0 && argv.length > 0 ? { ppid, argv } : null;
-    }
-    if (process.platform === 'darwin' || process.platform === 'freebsd' || process.platform === 'openbsd') {
-      const line = execFileSync('ps', ['-ww', '-o', 'ppid=,args=', '-p', String(pid)], {
-        encoding: 'utf8', timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
-      const match = line.match(/^(\d+)\s+(.+)$/);
-      return match ? { ppid: Number(match[1]), argv: match[2].split(/\s+/) } : null;
-    }
-    return null;
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const rparen = stat.lastIndexOf(')');
+    if (rparen < 0) return null;
+    const fields = stat.slice(rparen + 2).split(' ');
+    const ppid = Number(fields[1]);
+    const start = Number(fields[19]);
+    const argv = splitCmdline(fs.readFileSync(`/proc/${pid}/cmdline`));
+    const uidLine = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$/m.exec(fs.readFileSync(`/proc/${pid}/status`, 'utf8'));
+    if (!argv || !uidLine || !Number.isInteger(ppid) || ppid < 0 || !Number.isSafeInteger(start) || start < 0) return null;
+    return { ppid, argv, uids: uidLine.slice(1, 5).map(Number), start };
   } catch {
     return null;
   }
 }
 
-/** Claude session ids named on a command line, and whether it forks. */
-function claudeSessionArgs(argv: string[]): { ids: string[]; fork: boolean } {
+/** Shells whose `-c` turns the rest of argv into a script and its positional parameters. */
+const SHELLS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh', 'mksh', 'ash', 'busybox', 'fish', 'csh', 'tcsh']);
+
+/**
+ * The OPTION tokens of a command line: argv[0] (the program) is not one;
+ * `--` ends them; on a shell, a `-c` (alone or in a short-option cluster) or
+ * the first operand (a script file) ends them too — what follows is a script
+ * and its positional parameters, data the shell hands on, not its options.
+ */
+function optionTokens(argv: string[]): string[] {
+  const shell = SHELLS.has(path.basename(argv[0] ?? ''));
+  const out: string[] = [];
+  for (let i = 1; i < argv.length; i++) {
+    const t = argv[i];
+    if (t === '--') break;
+    if (shell && (/^-[A-Za-z]*c[A-Za-z]*$/.test(t) || !/^[-+]/.test(t))) break;
+    out.push(t);
+  }
+  return out;
+}
+
+/** An id as an option value: a non-empty token, not itself an option, no padding. */
+const validIdToken = (v: string | undefined): v is string =>
+  typeof v === 'string' && v !== '' && !v.startsWith('-') && v === v.trim();
+
+/**
+ * Claude session ids named on a command line, and whether it forks. `bad`:
+ * a session flag whose value is missing, empty, padded or an option — the
+ * hop does not name a session the way the backend launches one.
+ */
+function claudeSessionArgs(argv: string[]): { ids: string[]; fork: boolean; bad: boolean } {
+  const tokens = optionTokens(argv);
   const ids: string[] = [];
   let fork = false;
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '--fork-session') fork = true;
+  let bad = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const arg = tokens[i];
+    if (arg === '--fork-session') { fork = true; continue; }
     for (const flag of SESSION_FLAGS) {
-      if (arg === flag && i + 1 < argv.length) ids.push(argv[i + 1]);
-      else if (arg.startsWith(`${flag}=`)) ids.push(arg.slice(flag.length + 1));
+      let value: string | undefined;
+      if (arg === flag) { value = tokens[i + 1]; i++; }
+      else if (arg.startsWith(`${flag}=`)) value = arg.slice(flag.length + 1);
+      else continue;
+      if (validIdToken(value)) ids.push(value);
+      else bad = true;
+      break;
     }
   }
-  return { ids: ids.map((id) => id.trim()).filter(Boolean), fork };
+  return { ids, fork, bad };
 }
 
 type LaunchChain =
   | { kind: 'launched'; as: string }
   | { kind: 'fork' }
   | { kind: 'not-launched' }
-  | { kind: 'unreadable' };
+  | { kind: 'unreadable' }
+  | { kind: 'reused' }
+  | { kind: 'foreign-owner' };
 
 /**
  * The launch-chain rule (header, rule 1): was `pid` launched by `gatewayPid`
@@ -195,30 +277,36 @@ type LaunchChain =
  *     demonstrably is not a CLI child launched as that session. Both refuse.
  *   - every hop names the same one id but some hop forks: fork (a genuine
  *     CLI child whose NEW id the host has not recorded — unproven);
- *   - a hop cannot be read: unreadable (unproven).
+ *   - a hop cannot be read (or its argv is not a lossless read): unreadable
+ *     (unproven);
+ *   - the holder's start time is not the one its hold recorded: reused — the
+ *     pid now names a different process instance (unproven);
+ *   - a hop does not run as this gateway's user: foreign-owner (unproven).
  *
  * Fail-closed note: a launcher that itself takes `-r` for something else
  * (`node -r preload cli.js …`) names a second "id" and is refused.
  */
-function launchChain(pid: number, gatewayPid: number, read: ReadProcess): LaunchChain {
+function launchChain(pid: number, gatewayPid: number, read: ReadProcess, holderStart: number, uid: number): LaunchChain {
   if (!validPid(gatewayPid) || pid === gatewayPid) return { kind: 'not-launched' };
-  const path: ProcessInfo[] = [];
+  const chain: ProcessInfo[] = [];
   let current = pid;
   for (;;) {
-    if (path.length >= MAX_LAUNCH_CHAIN) return { kind: 'not-launched' };
+    if (chain.length >= MAX_LAUNCH_CHAIN) return { kind: 'not-launched' };
     const info = read(current);
-    if (!info) return { kind: 'unreadable' };
-    path.push(info);
+    if (!info || !Array.isArray(info.argv) || !Array.isArray(info.uids) || info.uids.length === 0) return { kind: 'unreadable' };
+    if (chain.length === 0 && info.start !== holderStart) return { kind: 'reused' };
+    if (!info.uids.every((u) => u === uid)) return { kind: 'foreign-owner' };
+    chain.push(info);
     if (info.ppid === gatewayPid) break;
     if (info.ppid <= 1) return { kind: 'not-launched' };
     current = info.ppid;
   }
   const named = new Set<string>();
   let fork = false;
-  for (const hop of path) {
-    const { ids, fork: forks } = claudeSessionArgs(hop.argv);
+  for (const hop of chain) {
+    const { ids, fork: forks, bad } = claudeSessionArgs(hop.argv);
     const own = new Set(ids);
-    if (own.size !== 1) return { kind: 'not-launched' };
+    if (bad || own.size !== 1) return { kind: 'not-launched' };
     for (const id of own) named.add(id);
     if (forks) fork = true;
   }
@@ -227,51 +315,93 @@ function launchChain(pid: number, gatewayPid: number, read: ReadProcess): Launch
   return { kind: 'launched', as: [...named][0] };
 }
 
-/** Every native CLI session id an OpenClaw session entry names, any backend. */
-function nativeSessionIds(entry: unknown): string[] {
-  if (!entry || typeof entry !== 'object') return [];
-  const e = entry as Record<string, unknown>;
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+
+/**
+ * Every native CLI session id an OpenClaw session entry names, any backend
+ * and any field (current or historical) — or null when the entry is
+ * malformed: not an object, no session id, or a binding field of the wrong
+ * shape. A malformed row cannot be read as "names nothing".
+ */
+function nativeSessionIds(entry: unknown): string[] | null {
+  if (!isRecord(entry) || nonBlank(entry.sessionId) === undefined) return null;
   const out: string[] = [];
-  if (e.cliSessionBindings && typeof e.cliSessionBindings === 'object') {
-    for (const b of Object.values(e.cliSessionBindings as Record<string, unknown>)) {
-      const id = nonBlank((b as Record<string, unknown> | null)?.sessionId);
+  if (entry.cliSessionBindings !== undefined) {
+    if (!isRecord(entry.cliSessionBindings)) return null;
+    for (const b of Object.values(entry.cliSessionBindings)) {
+      if (!isRecord(b)) return null;
+      if (b.sessionId === undefined) continue;
+      if (typeof b.sessionId !== 'string') return null;
+      const id = nonBlank(b.sessionId);
       if (id) out.push(id);
     }
   }
-  if (e.cliSessionIds && typeof e.cliSessionIds === 'object') {
-    for (const v of Object.values(e.cliSessionIds as Record<string, unknown>)) {
+  if (entry.cliSessionIds !== undefined) {
+    if (!isRecord(entry.cliSessionIds)) return null;
+    for (const v of Object.values(entry.cliSessionIds)) {
+      if (typeof v !== 'string') return null;
       const id = nonBlank(v);
       if (id) out.push(id);
     }
   }
-  const legacy = nonBlank(e.claudeCliSessionId);
-  if (legacy) out.push(legacy);
+  if (entry.claudeCliSessionId !== undefined) {
+    if (typeof entry.claudeCliSessionId !== 'string') return null;
+    const legacy = nonBlank(entry.claudeCliSessionId);
+    if (legacy) out.push(legacy);
+  }
   return out;
 }
 
-/** This entry's own `claude-cli` binding. */
-function claudeBinding(entry: Record<string, unknown>): { id?: string; forking: boolean } {
+type LiveBinding =
+  | { kind: 'stale' }          // not this incarnation, malformed, pending fork, or conflicting fields
+  | { kind: 'unbound' }        // live, but no current claude-cli binding
+  | { kind: 'bound'; id: string };
+
+/**
+ * The caller's own entry, judged the SAME way on every read: it must be the
+ * live incarnation (`sessionId` equals the calling session) and well formed;
+ * the binding is the CURRENT one (`cliSessionBindings['claude-cli']`), which
+ * the host writes together with `cliSessionIds['claude-cli']` — the latter,
+ * when present, must agree. An id named only in a historical field
+ * (`cliSessionIds` alone, legacy `claudeCliSessionId`) is not a current
+ * binding. A pending fork (`forkNextResume`) is stale.
+ */
+function liveBinding(entry: unknown, sessionId: string): LiveBinding {
+  if (!isRecord(entry) || nonBlank(entry.sessionId) !== sessionId) return { kind: 'stale' };
+  if (nativeSessionIds(entry) === null) return { kind: 'stale' };
   const bindings = entry.cliSessionBindings as Record<string, unknown> | undefined;
-  const binding = bindings && typeof bindings === 'object'
-    ? (bindings[CLAUDE_CLI_BACKEND] as Record<string, unknown> | undefined)
-    : undefined;
+  const binding = bindings?.[CLAUDE_CLI_BACKEND] as Record<string, unknown> | undefined;
   const ids = entry.cliSessionIds as Record<string, unknown> | undefined;
-  const id = nonBlank(binding?.sessionId) ?? (ids && typeof ids === 'object' ? nonBlank(ids[CLAUDE_CLI_BACKEND]) : undefined);
-  return { id, forking: binding?.forkNextResume === true };
+  const current = nonBlank(binding?.sessionId);
+  const mirrored = ids?.[CLAUDE_CLI_BACKEND] === undefined ? undefined : nonBlank(ids[CLAUDE_CLI_BACKEND]);
+  if (binding?.forkNextResume !== undefined && binding.forkNextResume !== false) return { kind: 'stale' };
+  if (current === undefined) {
+    // Named only historically (or not at all): not a current binding.
+    return mirrored === undefined && nonBlank(entry.claudeCliSessionId) === undefined ? { kind: 'unbound' } : { kind: 'stale' };
+  }
+  if (mirrored !== undefined && mirrored !== current) return { kind: 'stale' };
+  return { kind: 'bound', id: current };
 }
 
 const UNREADABLE = Symbol('unreadable');
 const TIMED_OUT = Symbol('timed-out');
 type StoreRead = unknown;
 
-async function bounded<T>(work: () => Promise<T> | T, ms: number): Promise<T | typeof UNREADABLE | typeof TIMED_OUT> {
+/** A store read against ONE shared deadline: refused before it starts when
+ *  the deadline has passed, raced against the remainder, and still counted as
+ *  timed out if it answered only after the deadline. */
+type Budget = { deadline: number; now: () => number };
+
+async function bounded<T>(work: () => Promise<T> | T, budget: Budget): Promise<T | typeof UNREADABLE | typeof TIMED_OUT> {
+  const ms = budget.deadline - budget.now();
   if (ms <= 0) return TIMED_OUT;
   let timer: NodeJS.Timeout | undefined;
   try {
-    return await Promise.race([
+    const result = await Promise.race([
       Promise.resolve().then(work),
       new Promise<typeof TIMED_OUT>((res) => { timer = setTimeout(() => res(TIMED_OUT), ms); }),
     ]);
+    return budget.now() > budget.deadline ? TIMED_OUT : result;
   } catch {
     return UNREADABLE;
   } finally {
@@ -279,47 +409,69 @@ async function bounded<T>(work: () => Promise<T> | T, ms: number): Promise<T | t
   }
 }
 
-function readEntry(store: HostSessionStoreLike, sessionKey: string, agentId: string, ms: number) {
+function readEntry(store: HostSessionStoreLike, sessionKey: string, agentId: string, budget: Budget) {
   if (typeof store.getSessionEntryAsync === 'function') {
-    return bounded<StoreRead>(() => store.getSessionEntryAsync!({ sessionKey, agentId, readConsistency: 'latest' }), ms);
+    return bounded<StoreRead>(() => store.getSessionEntryAsync!({ sessionKey, agentId, readConsistency: 'latest' }), budget);
   }
-  if (typeof store.getSessionEntry === 'function') return bounded<StoreRead>(() => store.getSessionEntry!({ sessionKey, agentId }), ms);
+  if (typeof store.getSessionEntry === 'function') return bounded<StoreRead>(() => store.getSessionEntry!({ sessionKey, agentId }), budget);
   return Promise.resolve(UNREADABLE);
 }
 
-function readRows(store: HostSessionStoreLike, agentId: string, ms: number) {
+function readRows(store: HostSessionStoreLike, agentId: string, budget: Budget) {
   if (typeof store.listSessionEntriesAsync === 'function') {
-    return bounded<StoreRead>(() => store.listSessionEntriesAsync!({ agentId, readConsistency: 'latest' }), ms);
+    return bounded<StoreRead>(() => store.listSessionEntriesAsync!({ agentId, readConsistency: 'latest' }), budget);
   }
-  if (typeof store.listSessionEntries === 'function') return bounded<StoreRead>(() => store.listSessionEntries!({ agentId, readOnly: true }), ms);
+  if (typeof store.listSessionEntries === 'function') return bounded<StoreRead>(() => store.listSessionEntries!({ agentId, readOnly: true }), budget);
   return Promise.resolve(UNREADABLE);
 }
 
 const STORE_SLOW = 'the host session store did not answer in time';
 const STORE_UNREADABLE = 'the host session store could not be read';
+const INCONCLUSIVE = 'the host session store listing was incomplete or malformed, so uniqueness could not be checked';
+
+const STALE = "this session's record of that CLI session is stale or pending (a reset or fork since it was written)";
 
 export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promise<CrossPlaneProof> {
   try {
     const { held, host } = input;
     if (!held || typeof held.holder !== 'string' || !SESSION_KEY_RE.test(held.holder) || !validPid(held.pid)) return OTHER;
     const pid = held.pid;
-    const read = input.readProcess ?? readProcessInfo;
 
-    // 0. The pid means something here only in the namespace that wrote it.
-    //    Writer (session-lease-store) and reader ship in one package, so on
-    //    Linux a record without a namespace is not trusted either.
-    if (process.platform === 'linux') {
-      const recorded = nonBlank(held.pidNs);
-      if (!recorded) return unproven('the hold does not record which pid namespace its pid belongs to');
-      const mine = (input.pidNamespace ?? ownPidNamespace)();
-      if (!mine) return unproven("this gateway's pid namespace could not be read");
-      if (mine !== recorded) return unproven('the holder runs in a different pid namespace');
+    // 0. Linux only: elsewhere argv cannot be read losslessly (header).
+    const platform = input.platform ?? process.platform;
+    if (platform !== 'linux') {
+      return unproven('the holder process cannot be read reliably on this platform (Linux only)');
     }
+    const read = input.readProcess ?? ((p: number) => readProcessInfo(p, platform));
+
+    // 0a. The pid means something here only in the namespace that wrote it,
+    //     and its start time only in the same time namespace, read through a
+    //     procfs that indexes our own pid namespace. Writer
+    //     (session-lease-store) and reader ship in one package, so a record
+    //     without these is not trusted either.
+    const recorded = nonBlank(held.pidNs);
+    if (!recorded) return unproven('the hold does not record which pid namespace its pid belongs to');
+    if (recorded === NS_UNKNOWN) return unproven("the hold's writer could not read its pid namespace");
+    const view = (input.procView ?? readProcView)();
+    if (!view.pidNs) return unproven("this gateway's pid namespace could not be read");
+    if (view.pidNs !== recorded) return unproven('the holder runs in a different pid namespace');
+    if (!view.procfsOwn) return unproven("this gateway's /proc does not show its own pid namespace");
+    const timeNs = nonBlank(held.timeNs);
+    if (!timeNs || timeNs === NS_UNKNOWN || !view.timeNs || view.timeNs !== timeNs) {
+      return unproven("the holder's start time cannot be compared from here (time namespace)");
+    }
+    if (typeof held.pidStart !== 'number' || !Number.isSafeInteger(held.pidStart)) {
+      return unproven('the hold does not record when its holder process started');
+    }
+    const uid = input.uid ?? (typeof process.getuid === 'function' ? process.getuid() : undefined);
+    if (typeof uid !== 'number') return unproven("this gateway's user could not be read");
 
     // 1. The holder was launched by this gateway as one Claude session.
-    const chain = launchChain(pid, input.gatewayPid ?? process.pid, read);
+    const chain = launchChain(pid, input.gatewayPid ?? process.pid, read, held.pidStart, uid);
     if (chain.kind === 'not-launched') return OTHER;
     if (chain.kind === 'unreadable') return unproven('the holder process could not be read');
+    if (chain.kind === 'reused') return unproven('the holder pid no longer names the process that took the hold');
+    if (chain.kind === 'foreign-owner') return unproven("a process on the holder's launch path runs as another user");
     if (chain.kind === 'fork') return unproven('it is a forked CLI session, whose new id the host has not recorded yet');
     const launchedAs = chain.as;
     let matches = false;
@@ -336,21 +488,18 @@ export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promis
     if (!sessionKey || !sessionId || !agentId) return unproven('the host did not identify the calling session');
     const store = input.store;
     if (!store || typeof store !== 'object') return unproven('this host exposes no session store to plugins');
-    const deadline = Date.now() + (input.storeTimeoutMs ?? STORE_BUDGET_MS);
+    const now = input.now ?? Date.now;
+    const budget: Budget = { deadline: now() + (input.storeTimeoutMs ?? STORE_BUDGET_MS), now };
 
-    // 2a. The caller's own entry first: only a live, non-forking binding to
-    //     exactly `launchedAs` can end in `same`; anything else returns here
-    //     without listing the store.
-    const entry = await readEntry(store, sessionKey, agentId, deadline - Date.now());
+    // 2a. The caller's own entry first: only a live, current, non-forking
+    //     binding to exactly `launchedAs` can end in `same`; anything else
+    //     returns here without listing the store.
+    const entry = await readEntry(store, sessionKey, agentId, budget);
     if (entry === TIMED_OUT) return unproven(STORE_SLOW);
     if (entry === UNREADABLE) return unproven(STORE_UNREADABLE);
-    const live = entry && typeof entry === 'object' && nonBlank((entry as Record<string, unknown>).sessionId) === sessionId
-      ? claudeBinding(entry as Record<string, unknown>)
-      : undefined;
-    if (!live) {
-      return unproven("this session's record of that CLI session is stale or pending (a reset or fork since it was written)");
-    }
-    if (live.id === undefined) {
+    const live = liveBinding(entry, sessionId);
+    if (live.kind === 'stale') return unproven(STALE);
+    if (live.kind === 'unbound') {
       return unproven(
         'the host has not bound that CLI session to this session (a new CLI session is recorded only when its first run finishes)',
       );
@@ -358,12 +507,14 @@ export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promis
     // This session is bound, live, to a DIFFERENT CLI session: the holder was
     // launched as one this session is not.
     if (live.id !== launchedAs) return OTHER;
-    if (live.forking) {
-      return unproven("this session's record of that CLI session is stale or pending (a reset or fork since it was written)");
-    }
 
-    // 2b. No OTHER session may name the same CLI session (a fork copies its
-    //     parent's id until its own first run settles).
+    // 2b. A complete, validated snapshot of the agent's rows: the caller's own
+    //     row must appear exactly once and pass the SAME checks as 2a (the
+    //     store may have changed between the reads: a reset, a pending fork,
+    //     an id kept only in a historical field), and no OTHER session may
+    //     name the same CLI session (a fork copies its parent's id until its
+    //     own first run settles). A row that is malformed or missing fields
+    //     makes uniqueness unknowable: inconclusive, never "names nothing".
     //
     //     This lists the CALLER's agent store only (agentId). A duplicate
     //     binding in another agent's store is not seen. Acceptable: OpenClaw
@@ -374,20 +525,26 @@ export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promis
     //     same-user write to the store files — the forgery class this module
     //     does not claim to stop (header, known limit). Listing every agent's
     //     store would multiply the cost bounded above.
-    const rows = await readRows(store, agentId, deadline - Date.now());
+    const rows = await readRows(store, agentId, budget);
     if (rows === TIMED_OUT) return unproven(STORE_SLOW);
     if (rows === UNREADABLE || !Array.isArray(rows)) return unproven(STORE_UNREADABLE);
-    const owners = new Set<string>();
+    let own = 0;
+    let others = 0;
     for (const row of rows) {
-      const r = row as { sessionKey?: unknown; entry?: unknown } | null;
-      if (!r || typeof r !== 'object' || typeof r.sessionKey !== 'string') return unproven(STORE_UNREADABLE);
-      if (nativeSessionIds(r.entry).includes(launchedAs)) owners.add(r.sessionKey);
+      if (!isRecord(row) || typeof row.sessionKey !== 'string' || !row.sessionKey.trim()) return unproven(INCONCLUSIVE);
+      const named = nativeSessionIds(row.entry);
+      if (named === null) return unproven(INCONCLUSIVE);
+      if (row.sessionKey.trim() === sessionKey) {
+        own++;
+        const again = liveBinding(row.entry, sessionId);
+        if (again.kind !== 'bound' || again.id !== launchedAs) return unproven(STALE);
+      } else if (named.includes(launchedAs)) {
+        others++;
+      }
     }
-    if (owners.size === 1 && owners.has(sessionKey)) return { verdict: 'same', holder: held.holder };
-    if (owners.size > 1) return unproven('more than one session names that CLI session (a fork in progress)');
-    // The entry read above binds it but the listing does not: the store
-    // changed between the two reads.
-    return unproven("this session's record of that CLI session is stale or pending (a reset or fork since it was written)");
+    if (own !== 1) return own === 0 ? unproven(STALE) : unproven(INCONCLUSIVE);
+    if (others > 0) return unproven('more than one session names that CLI session (a fork in progress)');
+    return { verdict: 'same', holder: held.holder };
   } catch {
     return unproven('the host evidence could not be evaluated');
   }

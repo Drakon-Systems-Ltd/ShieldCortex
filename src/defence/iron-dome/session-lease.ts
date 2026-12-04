@@ -75,6 +75,12 @@ export interface LeaseRecord {
    * reader in another namespace must not judge the holder's liveness by it.
    */
   pidNs?: string;
+  /**
+   * #854: the writer's time namespace (`/proc/self/ns/time`). `pidStart` is
+   * offset by the reader's time namespace, so it is compared only when the
+   * reader's equals this. `unknown` when a Linux writer could not read it.
+   */
+  timeNs?: string;
   /** #854: the holder's start time (`/proc/<pid>/stat` field 22), so a REUSED pid reads as dead. */
   pidStart?: number;
 }
