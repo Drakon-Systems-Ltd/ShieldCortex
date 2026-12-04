@@ -49,6 +49,10 @@ const COMMAND = 'npm publish';
 const AGENT = 'main';
 const LINUX = process.platform === 'linux';
 const itLinux = LINUX ? it : it.skip;
+// Tests that hand-write a record carrying this process's time namespace need
+// the `/proc/self/ns/time` link; it is missing on kernels before 5.6 (or
+// without CONFIG_TIME_NS). There they are skipped, not errored.
+const itTimeNs = LINUX && existsSync('/proc/self/ns/time') ? it : it.skip;
 
 const OC_SESSION = '52bc8d3b-2aa5-42ff-a47b-83a5ee4e528c';
 const OC_KEY = 'agent:main:cron:c1d068ed:run:1';
@@ -62,6 +66,8 @@ let stateDir: string;
 let scratch: string;
 const children: ChildProcess[] = [];
 const detachedPids: number[] = [];
+/** Process groups this file's fixtures lead (spawned detached): cleanup kills each WHOLE group, so a relay's grandchild cannot outlive a failed setup. */
+const fixtureGroups: number[] = [];
 const savedEnv: Record<string, string | undefined> = {};
 const ENV_KEYS = ['SHIELDCORTEX_CONFIG_DIR', 'SHIELDCORTEX_SESSION_SALT'] as const;
 
@@ -78,6 +84,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  for (const g of fixtureGroups.splice(0)) { try { process.kill(-checkedPid(g), 'SIGKILL'); } catch { /* gone */ } }
   for (const c of children.splice(0)) { try { c.kill('SIGKILL'); } catch { /* gone */ } }
   for (const pid of detachedPids.splice(0)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
   for (const k of ENV_KEYS) {
@@ -162,12 +169,58 @@ child.stdout.on('data', (c) => {
 setInterval(() => {}, 1 << 30);
 `;
 
+/**
+ * The stand-ins are scripts NAMED `claude` (each in its own ESM directory),
+ * run as `node <dir>/claude …` — the shape an npm `#!/usr/bin/env node`
+ * `claude` has, which the launch-chain rule recognises. The shim is a claude
+ * launcher in front of the claude child.
+ */
 function scripts(): { fake: string; relay: string } {
-  const fake = join(scratch, 'fake-claude.mjs');
-  const relay = join(scratch, 'relay.mjs');
-  writeFileSync(fake, FAKE_CLAUDE);
-  writeFileSync(relay, RELAY);
-  return { fake, relay };
+  const write = (dir: string, body: string) => {
+    mkdirSync(join(scratch, dir), { recursive: true });
+    writeFileSync(join(scratch, dir, 'package.json'), '{"type":"module"}\n');
+    writeFileSync(join(scratch, dir, 'claude'), body);
+    return join(scratch, dir, 'claude');
+  };
+  return { fake: write('cli', FAKE_CLAUDE), relay: write('shim', RELAY) };
+}
+
+/**
+ * Spawn a fixture as the leader of its own process group, and track the
+ * group BEFORE waiting on it, so cleanup owns everything it starts.
+ */
+function spawnFixture(cmd: string, args: string[], env: NodeJS.ProcessEnv): ChildProcess {
+  const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], env, detached: true });
+  children.push(child);
+  if (typeof child.pid === 'number' && child.pid > 1) fixtureGroups.push(child.pid);
+  return child;
+}
+
+/**
+ * Wait for the fixture's first stdout line, parsed. Settles exactly once:
+ * a launch error, an early exit, or an unparseable line REJECTS (the test
+ * fails); nothing is thrown from inside an event callback.
+ */
+function firstLine<T>(child: ChildProcess, what: string): Promise<T> {
+  return new Promise<T>((res, reject) => {
+    let buf = '';
+    let settled = false;
+    const settle = (fn: () => void) => { if (!settled) { settled = true; fn(); } };
+    if (!child.stdout) { reject(new Error(`${what}: no stdout`)); return; }
+    child.stdout.on('data', (c) => {
+      buf += c.toString();
+      const nl = buf.indexOf('\n');
+      if (nl < 0) return;
+      try {
+        const parsed = JSON.parse(buf.slice(0, nl)) as T;
+        settle(() => res(parsed));
+      } catch (err) {
+        settle(() => reject(new Error(`${what}: unreadable result line (${(err as Error).message})`)));
+      }
+    });
+    child.on('error', (err) => settle(() => reject(err)));
+    child.on('exit', (code, sig) => settle(() => reject(new Error(`${what} exited before its result (${code ?? sig})`))));
+  });
 }
 
 /** argv of a fake claude hop (runs the real hook) / a launcher hop. */
@@ -184,55 +237,28 @@ function ppidOf(pid: number): number {
  * the last runs the real hook for `claudeId`. Returns the hook's holder pid
  * (the leaf) and the leaf's real ancestry up to this process.
  */
-function launchVia(claudeId: string, layers: string[][]): Promise<{ pid: number; path: number[]; hook: HookResult }> {
+async function launchVia(claudeId: string, layers: string[][]): Promise<{ pid: number; path: number[]; hook: HookResult }> {
   const [top, ...rest] = layers;
-  const child = spawn(top[0], top.slice(1), {
-    stdio: ['ignore', 'pipe', 'pipe'], env: { ...hookEnv(claudeId), RELAY_CHAIN: JSON.stringify(rest) },
-  });
-  children.push(child);
-  return new Promise((res, reject) => {
-    let buf = '';
-    child.stdout!.on('data', (c) => {
-      buf += c.toString();
-      const nl = buf.indexOf('\n');
-      if (nl < 0) return;
-      const hook = JSON.parse(buf.slice(0, nl)) as HookResult;
-      const pid = hook.chain![hook.chain!.length - 1];
-      // The leaf's real launch path, holder first, up to (not including) us.
-      const path: number[] = [];
-      for (let p = checkedPid(pid); p !== process.pid && p > 1 && path.length < 8; p = ppidOf(p)) path.push(checkedPid(p));
-      detachedPids.push(...path);
-      res({ pid, path, hook });
-    });
-    child.on('error', reject);
-    child.on('exit', (code) => reject(new Error(`launcher exited early (${code})`)));
-  });
+  const child = spawnFixture(top[0], top.slice(1), { ...hookEnv(claudeId), RELAY_CHAIN: JSON.stringify(rest) });
+  const hook = await firstLine<HookResult>(child, 'launcher');
+  const pid = checkedPid(hook.chain?.[hook.chain.length - 1]);
+  // The leaf's real launch path, holder first, up to (not including) us.
+  const path: number[] = [];
+  for (let p = pid; p !== process.pid && p > 1 && path.length < 8; p = ppidOf(p)) path.push(checkedPid(p));
+  detachedPids.push(...path);
+  return { pid, path, hook };
 }
 
 /** The gateway launches a claude child (a direct descendant of this process). */
-function launchClaudeChild(claudeId: string, sessionArgs: string[] = ['--session-id', claudeId]): Promise<{ pid: number; hook: HookResult }> {
-  const script = join(scratch, 'fake-claude.mjs');
-  writeFileSync(script, FAKE_CLAUDE);
-  const child = spawn(process.execPath, [script, '-p', '--output-format', 'stream-json', ...sessionArgs], {
-    stdio: ['ignore', 'pipe', 'pipe'], env: hookEnv(claudeId),
-  });
-  children.push(child);
-  return new Promise((res, reject) => {
-    let buf = '';
-    child.stdout!.on('data', (c) => {
-      buf += c.toString();
-      const nl = buf.indexOf('\n');
-      if (nl >= 0) res({ pid: checkedPid(child.pid), hook: JSON.parse(buf.slice(0, nl)) });
-    });
-    child.on('error', reject);
-    child.on('exit', (code) => reject(new Error(`fake claude exited early (${code})`)));
-  });
+async function launchClaudeChild(claudeId: string, sessionArgs: string[] = ['--session-id', claudeId]): Promise<{ pid: number; hook: HookResult }> {
+  const child = spawnFixture(process.execPath, [scripts().fake, '-p', '--output-format', 'stream-json', ...sessionArgs], hookEnv(claudeId));
+  const hook = await firstLine<HookResult>(child, 'fake claude');
+  return { pid: checkedPid(child.pid), hook };
 }
 
 /** A claude for the same id that this gateway did NOT launch (reparented away). */
 async function launchForeignClaude(claudeId: string): Promise<{ pid: number; hook: HookResult }> {
-  const script = join(scratch, 'fake-claude.mjs');
-  writeFileSync(script, FAKE_CLAUDE);
+  const script = scripts().fake;
   const outFile = join(scratch, `foreign-${Date.now()}.out`);
   const sh = spawnSync('/bin/sh', ['-c', `"${process.execPath}" "${script}" -p --session-id ${claudeId} > "${outFile}" 2>&1 < /dev/null & echo $!`], {
     env: hookEnv(claudeId), encoding: 'utf8',
@@ -245,7 +271,7 @@ async function launchForeignClaude(claudeId: string): Promise<{ pid: number; hoo
   for (let i = 0; i < 200; i++) {
     const text = existsSync(outFile) ? readFileSync(outFile, 'utf8') : '';
     const nl = text.indexOf('\n');
-    if (nl >= 0) return { pid, hook: JSON.parse(text.slice(0, nl)) };
+    if (nl >= 0) return { pid, hook: JSON.parse(text.slice(0, nl)) as HookResult };
     await new Promise((r) => setTimeout(r, 50));
   }
   throw new Error('foreign claude produced no hook result');
@@ -399,7 +425,7 @@ describe('#854 v2 (a) — forged or claimed identity without host proof is refus
     await expect(gatewayPlane([boundRow(OC_KEY, OC_SESSION, CLAUDE_ID)])(OC_SESSION, OC_KEY)).rejects.toThrow(/held by another session/);
   });
 
-  itLinux('a forged lease record names the bound id but points at a gateway child running a DIFFERENT session', async () => {
+  itTimeNs('a forged lease record names the bound id but points at a gateway child running a DIFFERENT session', async () => {
     const other = await launchClaudeChild(OTHER_CLAUDE_ID);
     // Same namespace and start time as a real write, so ONLY the launch chain can refuse it.
     writeLease({ holder: keyFor(CLAUDE_ID), pid: other.pid, pidNs: ownPidNs(), timeNs: ownTimeNs(), pidStart: startTimeOf(other.pid) });
@@ -407,7 +433,7 @@ describe('#854 v2 (a) — forged or claimed identity without host proof is refus
     expect(record()?.holder).toBe(keyFor(CLAUDE_ID));
   });
 
-  itLinux('a forged lease record names the bound id but points at a gateway child with no session flag at all', async () => {
+  itTimeNs('a forged lease record names the bound id but points at a gateway child with no session flag at all', async () => {
     const plain = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30)'], { stdio: 'ignore' });
     children.push(plain);
     await new Promise((r) => setTimeout(r, 100));
@@ -658,14 +684,14 @@ describe('#854 v2 (b) — holder liveness is pid-namespace and start-time aware'
     expect(record()?.pidStart).toBe(startTimeOf(process.pid));
   });
 
-  itLinux('a stale hold whose pid was REUSED (same namespace, different start time) is reaped, even when the pid is the caller\'s own', () => {
+  itTimeNs('a stale hold whose pid was REUSED (same namespace, different start time) is reaped, even when the pid is the caller\'s own', () => {
     writeLease({ holder: keyFor('dead-sandbox-run'), pid: process.pid, pidNs: ownPidNs(), timeNs: ownTimeNs(), pidStart: startTimeOf(process.pid) - 1 });
     const gate = evaluateToolCallLease('exec', { command: COMMAND }, opts(keyFor('new-sandbox-run')));
     expect(gate?.decision.verdict).toBe('allow');
     expect(record()?.holder).toBe(keyFor('new-sandbox-run'));
   });
 
-  itLinux('a live holder (same namespace, same start time) still binds a different session', () => {
+  itTimeNs('a live holder (same namespace, same start time) still binds a different session', () => {
     writeLease({ holder: keyFor('live-peer'), pid: process.pid, pidNs: ownPidNs(), timeNs: ownTimeNs(), pidStart: startTimeOf(process.pid) });
     const gate = evaluateToolCallLease('exec', { command: COMMAND }, opts(keyFor('someone-else')));
     expect(gate?.decision.verdict).toBe('held');

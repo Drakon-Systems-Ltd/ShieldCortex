@@ -13,7 +13,8 @@ import { evaluateToolCallLease, holderLiveness } from '../defence/iron-dome/sess
 import { proveCrossPlaneHolder, readProcessInfo } from '../defence/iron-dome/session-lease-cross-plane.js';
 
 /**
- * #854 fold r3 (PR #1199 seat findings at 579e7925). Every rule here is the
+ * #854 fold r3 (PR #1199 seat findings at 579e7925), and fold r4 (seat r2
+ * findings at 41a134e0, the "#854 r4" blocks at the end). Every rule here is the
  * same one: anything not POSITIVELY proven keeps the OLD refusal, or the OLD
  * liveness answer.
  *
@@ -41,6 +42,11 @@ const SCOPE = 'npm-publish';
 const AGENT = 'main';
 const LINUX = process.platform === 'linux';
 const itLinux = LINUX ? it : it.skip;
+// Tests that read this process's time namespace (`/proc/self/ns/time`) need
+// the link; it is missing on kernels before 5.6 (or without CONFIG_TIME_NS).
+// There they are skipped, not errored.
+const HAS_TIME_NS_LINK = LINUX && existsSync('/proc/self/ns/time');
+const itTimeNs = HAS_TIME_NS_LINK ? it : it.skip;
 
 const OC_SESSION = '52bc8d3b-2aa5-42ff-a47b-83a5ee4e528c';
 const OC_KEY = 'agent:main:cron:c1d068ed:run:1';
@@ -50,6 +56,8 @@ const B = '7a7a7a7a-1111-4111-8111-111111111111';
 let home: string;
 let stateDir: string;
 const children: ChildProcess[] = [];
+/** Process groups this file's fixtures lead (spawned detached): cleanup kills each whole group. */
+const fixtureGroups: number[] = [];
 const savedEnv: Record<string, string | undefined> = {};
 const ENV_KEYS = ['SHIELDCORTEX_CONFIG_DIR', 'SHIELDCORTEX_SESSION_SALT'] as const;
 
@@ -66,6 +74,7 @@ beforeEach(() => {
 
 afterEach(() => {
   jest.restoreAllMocks();
+  for (const g of fixtureGroups.splice(0)) { try { process.kill(-checkedPid(g), 'SIGKILL'); } catch { /* gone */ } }
   for (const c of children.splice(0)) { try { c.kill('SIGKILL'); } catch { /* gone */ } }
   for (const k of ENV_KEYS) {
     if (savedEnv[k] === undefined) delete process.env[k];
@@ -84,20 +93,42 @@ function checkedPid(pid: unknown): number {
   return pid;
 }
 
-/** A real, idle child of this process whose argv carries `args` after the script. */
-async function idleChild(args: string[] = []): Promise<number> {
-  const script = join(home, 'idle.mjs');
-  writeFileSync(script, 'setInterval(() => {}, 1 << 30);\n');
-  const child = spawn(process.execPath, [script, ...args], { stdio: 'ignore' });
-  children.push(child);
-  const pid = checkedPid(child.pid);
-  for (let i = 0; i < 100 && !existsSync(`/proc/${pid}/cmdline`); i++) await new Promise((r) => setTimeout(r, 10));
-  // Let exec settle so the cmdline is the node one.
-  for (let i = 0; i < 100; i++) {
-    if (readFileSync(`/proc/${pid}/cmdline`).includes(Buffer.from(script))) break;
-    await new Promise((r) => setTimeout(r, 10));
+const IDLE = "process.stdout.write('ready\\n'); setInterval(() => {}, 1 << 30);\n";
+
+/** The idle script: `idle.mjs`, or (asClaude) a script NAMED `claude` in its own ESM directory — the npm CLI shape. */
+function idleScript(asClaude: boolean): string {
+  if (!asClaude) {
+    writeFileSync(join(home, 'idle.mjs'), IDLE);
+    return join(home, 'idle.mjs');
   }
-  return pid;
+  mkdirSync(join(home, 'bin'), { recursive: true });
+  writeFileSync(join(home, 'bin', 'package.json'), '{"type":"module"}\n');
+  writeFileSync(join(home, 'bin', 'claude'), IDLE);
+  return join(home, 'bin', 'claude');
+}
+
+/**
+ * A real, idle child of this process whose argv carries `args` after the
+ * script. Readiness handshake: resolves only once the child has printed
+ * `ready` (so its argv is the node one); a launch error, or an exit before
+ * that, REJECTS — the test fails instead of going on with a half-started pid.
+ * The child leads its own process group, tracked before any wait.
+ */
+function idleChild(args: string[] = [], opts: { asClaude?: boolean } = {}): Promise<number> {
+  const child = spawn(process.execPath, [idleScript(opts.asClaude === true), ...args], { stdio: ['ignore', 'pipe', 'ignore'], detached: true });
+  children.push(child);
+  if (typeof child.pid === 'number' && child.pid > 1) fixtureGroups.push(child.pid);
+  return new Promise<number>((res, reject) => {
+    let settled = false;
+    const settle = (fn: () => void) => { if (!settled) { settled = true; fn(); } };
+    let buf = '';
+    child.stdout?.on('data', (c) => {
+      buf += c.toString();
+      if (buf.includes('ready\n')) settle(() => { try { res(checkedPid(child.pid)); } catch (err) { reject(err); } });
+    });
+    child.on('error', (err) => settle(() => reject(err)));
+    child.on('exit', (code, sig) => settle(() => reject(new Error(`idle child exited before it was ready (${code ?? sig})`))));
+  });
 }
 
 function deadPid(): number {
@@ -175,7 +206,7 @@ function bridgedPlane(opts: {
 // ── B1 ──────────────────────────────────────────────────────────────────────
 
 describe('#854 r3 B1 — the second gate re-enters only the exact hold the proof described', () => {
-  itLinux('control: an unchanged hold is re-entered (never taken over), and says so', async () => {
+  itTimeNs('control: an unchanged hold is re-entered (never taken over), and says so', async () => {
     const pid = await idleChild();
     writeRealHold(pid);
     const before = record();
@@ -183,6 +214,7 @@ describe('#854 r3 B1 — the second gate re-enters only the exact hold the proof
     const res = await check();
     expect((gates[0] as Gate)?.decision.verdict).toBe('held');
     expect(res?.decision.verdict).toBe('allow');
+    expect(res?.crossPlaneReentered).toBe(true);
     expect(res?.acquired).not.toBe(true);
     expect(record()).toEqual(before);
   });
@@ -196,7 +228,7 @@ describe('#854 r3 B1 — the second gate re-enters only the exact hold the proof
     ['a different acquisition time', () => patchRecord((r) => { r.acquiredAtMs = (r.acquiredAtMs as number) + 1; })],
   ];
   for (const [what, mutate] of replacements) {
-    itLinux(`retry sees a replacement hold — ${what}: the ORIGINAL refusal, unchanged`, async () => {
+    itTimeNs(`retry sees a replacement hold — ${what}: the ORIGINAL refusal, unchanged`, async () => {
       const pid = await idleChild();
       const other = await idleChild();
       writeRealHold(pid);
@@ -208,7 +240,7 @@ describe('#854 r3 B1 — the second gate re-enters only the exact hold the proof
     });
   }
 
-  itLinux('the retry returns null: the ORIGINAL refusal, not "no lease"', async () => {
+  itTimeNs('the retry returns null: the ORIGINAL refusal, not "no lease"', async () => {
     writeRealHold(await idleChild());
     const { gates, check } = bridgedPlane({ retry: () => null });
     const res = await check();
@@ -216,25 +248,25 @@ describe('#854 r3 B1 — the second gate re-enters only the exact hold the proof
     expect(res).toBe(gates[0]);
   });
 
-  itLinux('the retry throws: the ORIGINAL refusal', async () => {
+  itTimeNs('the retry throws: the ORIGINAL refusal', async () => {
     writeRealHold(await idleChild());
     const { gates, check } = bridgedPlane({ retry: () => { throw new Error('retry broke'); } });
     await expect(check()).resolves.toBe(gates[0]);
   });
 
-  itLinux('the prover rejects: the ORIGINAL refusal, never a rejection the interceptor would read as no-lease', async () => {
+  itTimeNs('the prover rejects: the ORIGINAL refusal, never a rejection the interceptor would read as no-lease', async () => {
     writeRealHold(await idleChild());
     const { gates, check } = bridgedPlane({ prove: async () => { throw new Error('proof broke'); } });
     await expect(check()).resolves.toBe(gates[0]);
   });
 
-  itLinux('the prover throws synchronously: the ORIGINAL refusal', async () => {
+  itTimeNs('the prover throws synchronously: the ORIGINAL refusal', async () => {
     writeRealHold(await idleChild());
     const { gates, check } = bridgedPlane({ prove: () => { throw new Error('proof broke'); } });
     await expect(check()).resolves.toBe(gates[0]);
   });
 
-  itLinux('a corrupt lease file in the retry is "cannot know", never "free": refused, nothing acquired', async () => {
+  itTimeNs('a corrupt lease file in the retry is "cannot know", never "free": refused, nothing acquired', async () => {
     writeRealHold(await idleChild());
     const { gates, check } = bridgedPlane({ duringProof: () => writeFileSync(leasesFile(), '{"leases": {') });
     const res = await check();
@@ -243,7 +275,7 @@ describe('#854 r3 B1 — the second gate re-enters only the exact hold the proof
     expect(record()).toBeUndefined();
   });
 
-  itLinux('the scope is freed between proof and retry: the ORIGINAL refusal, and the retry acquires nothing', async () => {
+  itTimeNs('the scope is freed between proof and retry: the ORIGINAL refusal, and the retry acquires nothing', async () => {
     writeRealHold(await idleChild());
     const { gates, check } = bridgedPlane({ duringProof: () => rmSync(leasesFile()) });
     const res = await check();
@@ -251,7 +283,7 @@ describe('#854 r3 B1 — the second gate re-enters only the exact hold the proof
     expect(record()).toBeUndefined();
   });
 
-  itLinux('a retry that allows WITHOUT confirming the hold (a dist that ignores the strict re-entry) is not honoured, and its lease is handed back', async () => {
+  itTimeNs('a retry that allows WITHOUT confirming the hold (a dist that ignores the strict re-entry) is not honoured, and its lease is handed back', async () => {
     writeRealHold(await idleChild());
     const { gates, check } = bridgedPlane({
       duringProof: () => rmSync(leasesFile()),
@@ -264,7 +296,7 @@ describe('#854 r3 B1 — the second gate re-enters only the exact hold the proof
     expect(record()).toBeUndefined();
   });
 
-  itLinux('a FREEZE seen in the retry still wins', async () => {
+  itTimeNs('a FREEZE seen in the retry still wins', async () => {
     writeRealHold(await idleChild());
     const { check } = bridgedPlane({
       duringProof: () => writeFileSync(join(stateDir, 'DECISIONS.md'), '| FROZEN | nobody publishes to npm until the review completes |\n'),
@@ -368,7 +400,7 @@ describe('#854 r3 B3 — Linux-only, lossless argv, real option tokens only', ()
   });
 
   it('a session flag after `--` is positional data, not an option: other', async () => {
-    const t = { 1002: { ppid: GATEWAY, argv: ['node', 'cli.js', '-p', '--', '--session-id', A] } };
+    const t = { 1002: { ppid: GATEWAY, argv: claudeArgv('--', '--session-id', A) } };
     await expect(prove(t)).resolves.toEqual({ verdict: 'other' });
   });
 
@@ -382,7 +414,7 @@ describe('#854 r3 B3 — Linux-only, lossless argv, real option tokens only', ()
   });
 
   it('a session flag whose value is an empty argument (positions preserved) names no session: other', async () => {
-    const t = { 1002: { ppid: GATEWAY, argv: ['node', 'cli.js', '--session-id', '', A] } };
+    const t = { 1002: { ppid: GATEWAY, argv: claudeArgv('--session-id', '', A) } };
     await expect(prove(t)).resolves.toEqual({ verdict: 'other' });
   });
 
@@ -394,8 +426,8 @@ describe('#854 r3 B3 — Linux-only, lossless argv, real option tokens only', ()
     await expect(prove(t)).resolves.not.toMatchObject({ verdict: 'same' });
   });
 
-  itLinux('real process: /proc cmdline keeps an empty argument in its position, and such a holder is not same', async () => {
-    const pid = await idleChild(['-p', '--session-id', '', A]);
+  itTimeNs('real process: /proc cmdline keeps an empty argument in its position, and such a holder is not same', async () => {
+    const pid = await idleChild(['-p', '--session-id', '', A], { asClaude: true });
     const info = readProcessInfo(pid) as { argv: string[] } | null;
     expect(info?.argv.slice(2)).toEqual(['-p', '--session-id', '', A]);
     const res = await proveCrossPlaneHolder({
@@ -407,12 +439,13 @@ describe('#854 r3 B3 — Linux-only, lossless argv, real option tokens only', ()
     expect(res).toEqual({ verdict: 'other' });
   });
 
-  itLinux('real process: sh -c "node cli -p --session-id A & wait" launched by the gateway is not same', async () => {
-    const script = join(home, 'idle.mjs');
-    writeFileSync(script, 'setInterval(() => {}, 1 << 30);\n');
-    const sh = spawn('/bin/sh', ['-c', `"${process.execPath}" "${script}" -p --session-id ${A} & wait`], { stdio: 'ignore' });
+  itTimeNs('real process: sh -c "node cli -p --session-id A & wait" launched by the gateway is not same', async () => {
+    // The leaf is a recognised CLI shape (`node …/claude`), so only the shell hop can refuse it.
+    const script = idleScript(true);
+    const sh = spawn('/bin/sh', ['-c', `"${process.execPath}" "${script}" -p --session-id ${A} & wait`], { stdio: 'ignore', detached: true });
     children.push(sh);
     const shPid = checkedPid(sh.pid);
+    fixtureGroups.push(shPid);
     let leaf = 0;
     for (let i = 0; i < 200 && !leaf; i++) {
       const kids = existsSync(`/proc/${shPid}/task/${shPid}/children`)
@@ -474,11 +507,13 @@ describe('#854 r3 B4 — a start time proves death only where the comparison is 
     expect(record()?.holder).toBe(keyFor('live-peer'));
   });
 
-  itLinux('store: when this reader\'s procfs does not index its own pid namespace, a start-time mismatch does not reap', () => {
+  itTimeNs('store: when this reader\'s procfs does not index its own pid namespace, a start-time mismatch does not reap', () => {
     writeLease({ holder: keyFor('live-peer'), pid: process.pid, pidNs: ownPidNs(), timeNs: ownTimeNs(), pidStart: startTimeOf(process.pid) - 1 });
     const realRead = fs.readFileSync;
     jest.spyOn(fs, 'readFileSync').mockImplementation(((p: fs.PathOrFileDescriptor, o?: unknown) =>
-      p === '/proc/self/stat' ? `${process.pid + 100000} (node) S 1` : (realRead as (...a: unknown[]) => unknown)(p, o)) as never);
+      p === '/proc/self/stat' ? `${process.pid + 100000} (node) S 1`
+        : p === '/proc/self/status' ? `Name:\tnode\nNSpid:\t${process.pid + 100000}\t${process.pid}\n`
+          : (realRead as (...a: unknown[]) => unknown)(p, o)) as never);
     const gate = evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('someone-else'), dir: stateDir });
     jest.restoreAllMocks();
     expect(gate?.decision.verdict).toBe('held');
@@ -508,12 +543,12 @@ describe('#854 r3 B4 — a start time proves death only where the comparison is 
     expect(record()?.holder).toBe(keyFor('writer'));
   });
 
-  const unshareTime = LINUX && spawnSync('unshare', ['-Ur', '--time', '--boottime', '100000', 'true']).status === 0;
+  const unshareTime = HAS_TIME_NS_LINK && spawnSync('unshare', ['-Ur', '--time', '--boottime', '100000', 'true']).status === 0;
   // Skipped (with this reason) where unprivileged user + time namespaces are
   // unavailable: unshare missing, kernel < 5.6, or user namespaces disabled.
-  const itTimeNs = unshareTime ? it : it.skip;
+  const itUnshareTime = unshareTime ? it : it.skip;
 
-  itTimeNs('real time namespace (unshare -Ur --time --boottime 100000): a live holder is not freed by a reader whose start times are offset', async () => {
+  itUnshareTime('real time namespace (unshare -Ur --time --boottime 100000): a live holder is not freed by a reader whose start times are offset', async () => {
     const holderPid = await idleChild();
     const took = evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('outside'), dir: stateDir, holderPid });
     expect(took?.acquired).toBe(true);
@@ -532,5 +567,240 @@ describe('#854 r3 B4 — a start time proves death only where the comparison is 
     expect(JSON.parse(out.stdout)).toEqual({ verdict: 'held' });
     expect(record()?.holder).toBe(keyFor('outside'));
     expect(record()?.pid).toBe(holderPid);
+  });
+});
+
+// ═══ fold r4 (seat r2 findings at 41a134e0) ═══════════════════════════════
+
+/** Replace the named /proc reads, pass every other read through. */
+function fakeProcReads(map: Record<string, string>): void {
+  const realRead = fs.readFileSync;
+  jest.spyOn(fs, 'readFileSync').mockImplementation(((p: fs.PathOrFileDescriptor, o?: unknown) =>
+    typeof p === 'string' && Object.prototype.hasOwnProperty.call(map, p) ? map[p] : (realRead as (...a: unknown[]) => unknown)(p, o)) as never);
+}
+
+const statState = (pid: number, state: string, start: number) =>
+  `${pid} (node) ${state} 1 ${pid} ${pid} 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 ${start} 0 0`;
+
+describe('#854 r4 item 1 — the strict retry is read-only, and tamper evidence survives it', () => {
+  itTimeNs('a corrupt lease file during the retry is left byte-for-byte as it was', async () => {
+    writeRealHold(await idleChild());
+    const corrupt = '{"leases": {';
+    const { gates, check } = bridgedPlane({ duringProof: () => writeFileSync(leasesFile(), corrupt) });
+    const res = await check();
+    expect(res).toBe(gates[0]);
+    expect(readFileSync(leasesFile(), 'utf8')).toBe(corrupt);
+  });
+
+  itTimeNs('a ledger change during the proof: the retry writes nothing, and the re-entry carries ledgerChanged', async () => {
+    writeFileSync(join(stateDir, 'DECISIONS.md'), '# decisions\n| OPEN | nothing frozen |\n');
+    writeRealHold(await idleChild());
+    let bytes = '';
+    const { check } = bridgedPlane({
+      duringProof: () => {
+        writeFileSync(join(stateDir, 'DECISIONS.md'), '# decisions\n| OPEN | edited during the proof |\n');
+        bytes = readFileSync(leasesFile(), 'utf8');
+      },
+    });
+    const res = await check() as (Gate & { ledgerChanged?: unknown });
+    expect(res?.decision.verdict).toBe('allow');
+    expect(res?.crossPlaneReentered).toBe(true);
+    expect(res?.ledgerChanged).toBeTruthy();
+    expect(readFileSync(leasesFile(), 'utf8')).toBe(bytes);
+  });
+
+  itTimeNs('ledger edited before the call, then a proven re-entry: the result still carries ledgerChanged (probe-ledger shape)', async () => {
+    writeFileSync(join(stateDir, 'DECISIONS.md'), '# decisions\n| OPEN | nothing frozen |\n');
+    writeRealHold(await idleChild());
+    // Baseline the stored ledger hash, as any earlier scoped call would.
+    evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('baseline'), dir: stateDir });
+    writeFileSync(join(stateDir, 'DECISIONS.md'), '# decisions\n| OPEN | edited by someone |\n');
+    const { gates, check } = bridgedPlane();
+    const res = await check() as (Gate & { ledgerChanged?: unknown });
+    expect((gates[0] as { ledgerChanged?: unknown }).ledgerChanged).toBeTruthy();
+    expect(res?.decision.verdict).toBe('allow');
+    expect(res?.crossPlaneReentered).toBe(true);
+    expect(res?.ledgerChanged).toBeTruthy();
+  });
+});
+
+describe('#854 r4 item 2a — a returned binding object must name its session', () => {
+  const peers: Array<[string, unknown]> = [
+    ['no sessionId', { sessionId: 'p', cliSessionBindings: { 'codex-cli': { forkNextResume: true } } }],
+    ['a blank sessionId', { sessionId: 'p', cliSessionBindings: { 'claude-cli': { sessionId: '  ' } } }],
+  ];
+  for (const [what, entry] of peers) {
+    it(`a peer row whose binding object has ${what} is inconclusive: unproven, not "names nothing"`, async () => {
+      const store = storeOf(liveEntry(A), [{ sessionKey: SK, entry: liveEntry(A) }, { sessionKey: 'agent:main:peer', entry }]);
+      await expect(prove(direct, { store })).resolves.toMatchObject({ verdict: 'unproven' });
+    });
+  }
+});
+
+describe('#854 r4 item 2b — what the listing cannot prove', () => {
+  /**
+   * OpenClaw 2026.12.2: `listSessionEntriesAsync` reaches the session SQLite
+   * listing (`loadSessionEntrySnapshot` keeps the key of a row that fails to
+   * decode but not the row; `iterateSessionEntriesForListing` then skips it),
+   * and no API reachable from `api.runtime` reports skipped rows, decode
+   * failures or a row count to compare with. So a peer row the host cannot
+   * decode is simply absent from the listing, and uniqueness is "among the
+   * rows actually returned". This pins that limit: it is NOT a guarantee.
+   */
+  it('known limit: listing cannot prove completeness (OpenClaw 2026.12.2)', async () => {
+    // The listing the host returns when a peer naming A failed to decode: the peer is just not there.
+    const store = storeOf(liveEntry(A), [{ sessionKey: SK, entry: liveEntry(A) }]);
+    await expect(prove(direct, { store })).resolves.toMatchObject({ verdict: 'same' });
+  });
+});
+
+describe('#854 r4 item 3 — the procfs view is authenticated by namespace identity', () => {
+  itLinux('NSpid with two entries (procfs of an ancestor namespace) is not our view, even when the pid NUMBERS coincide', async () => {
+    const { procfsIndexesOwnPidNs } = await import('../defence/iron-dome/session-lease-store.js');
+    fakeProcReads({
+      '/proc/self/stat': `${process.pid} (node) S 1`,
+      '/proc/self/status': `Name:\tnode\nNSpid:\t${process.pid}\t${process.pid}\n`,
+    });
+    expect(procfsIndexesOwnPidNs()).toBe(false);
+  });
+
+  itLinux('NSpid with one entry but a different number is not our view', async () => {
+    const { procfsIndexesOwnPidNs } = await import('../defence/iron-dome/session-lease-store.js');
+    fakeProcReads({
+      '/proc/self/stat': `${process.pid} (node) S 1`,
+      '/proc/self/status': `Name:\tnode\nNSpid:\t${process.pid + 7}\n`,
+    });
+    expect(procfsIndexesOwnPidNs()).toBe(false);
+  });
+
+  itLinux('control: NSpid with exactly our pid is our view', async () => {
+    const { procfsIndexesOwnPidNs } = await import('../defence/iron-dome/session-lease-store.js');
+    expect(procfsIndexesOwnPidNs()).toBe(true);
+  });
+
+  itTimeNs('a spurious Z from an UNAUTHENTICATED view does not free a live holder (signal says alive)', async () => {
+    const pid = await idleChild();
+    writeLease({ holder: keyFor('live-peer'), pid, pidNs: ownPidNs(), timeNs: ownTimeNs(), pidStart: startTimeOf(pid) });
+    fakeProcReads({
+      '/proc/self/stat': `${process.pid + 100000} (node) S 1`,
+      '/proc/self/status': `Name:\tnode\nNSpid:\t${process.pid + 100000}\t${process.pid}\n`,
+      [`/proc/${pid}/stat`]: statState(pid, 'Z', startTimeOf(pid)),
+    });
+    const gate = evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('someone-else'), dir: stateDir });
+    jest.restoreAllMocks();
+    expect(gate?.decision.verdict).toBe('held');
+    expect(record()?.holder).toBe(keyFor('live-peer'));
+  });
+
+  itTimeNs('an unauthenticated view still frees a CRASHED holder in our pid namespace (ESRCH; #438/#553 guard)', () => {
+    writeLease({ holder: keyFor('crashed'), pid: deadPid(), pidNs: ownPidNs(), timeNs: ownTimeNs(), pidStart: 1 });
+    fakeProcReads({ '/proc/self/status': `Name:\tnode\nNSpid:\t${process.pid + 100000}\t${process.pid}\n` });
+    const gate = evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('next'), dir: stateDir });
+    jest.restoreAllMocks();
+    expect(gate?.decision.verdict).toBe('allow');
+    expect(record()?.holder).toBe(keyFor('next'));
+  });
+
+  itTimeNs('an authenticated view frees a real crashed holder (#438/#553 guard)', () => {
+    writeLease({ holder: keyFor('crashed'), pid: deadPid(), pidNs: ownPidNs(), timeNs: ownTimeNs(), pidStart: 1 });
+    const gate = evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('next'), dir: stateDir });
+    expect(gate?.decision.verdict).toBe('allow');
+    expect(record()?.holder).toBe(keyFor('next'));
+  });
+
+  itLinux('a kernel without time namespaces (ns/time ENOENT, ns/pid readable) records `none`, and two `none` start times compare', async () => {
+    const pid = await idleChild();
+    const realLink = fs.readlinkSync;
+    jest.spyOn(fs, 'readlinkSync').mockImplementation(((p: fs.PathLike, o?: unknown) => {
+      if (p === '/proc/self/ns/time') throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return (realLink as (...a: unknown[]) => unknown)(p, o);
+    }) as never);
+    const took = evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('writer'), dir: stateDir, holderPid: pid });
+    expect(took?.acquired).toBe(true);
+    expect(record()?.timeNs).toBe('none');
+    // Same kernel, same marker: a start-time mismatch on a live pid now proves reuse.
+    patchRecord((r) => { r.pidStart = (r.pidStart as number) - 1; });
+    const gate = evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('next'), dir: stateDir });
+    jest.restoreAllMocks();
+    expect(gate?.decision.verdict).toBe('allow');
+    expect(record()?.holder).toBe(keyFor('next'));
+  });
+});
+
+describe('#854 r4 item 4 — only recognised Claude CLI launch shapes name a session', () => {
+  const shapes: Array<[string, string[]]> = [
+    ['python3 -c', ['python3', '-c', 'import os,sys; os.execvp("claude", sys.argv)', '--session-id', A]],
+    ['perl -e', ['perl', '-e', 'exec @ARGV', '--session-id', A]],
+    ['a -sh login shell with -c', ['-sh', '-c', 'exec claude "$@"', '--session-id', A]],
+    ['node -e', ['node', '-e', 'setInterval(() => {}, 1e9)', '--session-id', A]],
+    ['node with interpreter options before the CLI', ['node', '--require', 'x', '/usr/bin/claude', '--session-id', A]],
+    ['node running some other script', ['node', '/opt/tools/wrapper.js', '--session-id', A]],
+    ['ruby -e', ['ruby', '-e', 'exec(*ARGV)', '--session-id', A]],
+  ];
+  for (const [what, argv] of shapes) {
+    it(`a holder hop that is ${what}: other`, async () => {
+      await expect(prove({ 1002: { ppid: GATEWAY, argv } })).resolves.toEqual({ verdict: 'other' });
+    });
+    it(`a middle hop that is ${what}: other`, async () => {
+      const t = { 1002: { ppid: 1001, argv: claudeArgv('--session-id', A) }, 1001: { ppid: GATEWAY, argv } };
+      await expect(prove(t)).resolves.toEqual({ verdict: 'other' });
+    });
+  }
+
+  it('a session flag after an option this parser does not know is ambiguous: other', async () => {
+    await expect(prove({ 1002: { ppid: GATEWAY, argv: claudeArgv('--frobnicate', '--session-id', A) } })).resolves.toEqual({ verdict: 'other' });
+  });
+
+  it('a session flag consumed as another option\'s value is data: other', async () => {
+    await expect(prove({ 1002: { ppid: GATEWAY, argv: claudeArgv('--model', '--session-id', A) } })).resolves.toEqual({ verdict: 'other' });
+    await expect(prove({ 1002: { ppid: GATEWAY, argv: claudeArgv('--allowedTools', 'Read', '--session-id', A) } })).resolves.toMatchObject({ verdict: 'same' });
+  });
+
+  it('controls: the native CLI and the backend\'s own default args prove', async () => {
+    await expect(prove({ 1002: { ppid: GATEWAY, argv: ['claude', '-p', '--session-id', A] } })).resolves.toMatchObject({ verdict: 'same' });
+    const backend = ['/usr/local/bin/claude', '-p', '--output-format', 'stream-json', '--include-partial-messages', '--verbose',
+      '--setting-sources', 'user', '--allowedTools', 'mcp__openclaw__*', '--disallowedTools', 'ScheduleWakeup,CronCreate',
+      '--model', 'opus', '--append-system-prompt-file', '/tmp/p.md', '--resume', A];
+    await expect(prove({ 1002: { ppid: GATEWAY, argv: backend } })).resolves.toMatchObject({ verdict: 'same' });
+  });
+
+  function rereadTable(second: Partial<Record<number, Hop>>) {
+    const first: Record<number, Hop> = {
+      1002: { ppid: 1001, argv: claudeArgv('--session-id', A) },
+      1001: { ppid: GATEWAY, argv: ['node', '/usr/bin/claude', '-p', '--session-id', A] },
+    };
+    const seen = new Map<number, number>();
+    const read = (pid: number) => {
+      const n = (seen.get(pid) ?? 0) + 1;
+      seen.set(pid, n);
+      const hop = n > 1 && second[pid] ? second[pid] : first[pid];
+      return hop ? { uids: [UID, UID, UID, UID], start: START, ...hop } : null;
+    };
+    return { first, read };
+  }
+
+  it('a hop whose argv changes between the first read and the post-store revalidation: other (original refusal)', async () => {
+    const { first, read } = rereadTable({ 1001: { ppid: GATEWAY, argv: ['node', '/usr/bin/claude', '-p', '--session-id', B] } });
+    await expect(prove(first, { read })).resolves.toEqual({ verdict: 'other' });
+  });
+
+  it('a hop whose parent link changes between the reads: other', async () => {
+    const { first, read } = rereadTable({ 1001: { ppid: 4242, argv: ['node', '/usr/bin/claude', '-p', '--session-id', A] } });
+    await expect(prove(first, { read })).resolves.toEqual({ verdict: 'other' });
+  });
+
+  it('control: an unchanged launch path on re-read proves', async () => {
+    const { first, read } = rereadTable({});
+    await expect(prove(first, { read })).resolves.toMatchObject({ verdict: 'same' });
+  });
+});
+
+describe('#854 r4 item 6 — honest reasons', () => {
+  it('a caller entry bound only through the legacy cliSessionIds mirror says so, not "stale or pending"', async () => {
+    const legacy = { sessionId: SID, cliSessionIds: { 'claude-cli': A } };
+    const res = await prove(direct, { store: storeOf(legacy, [{ sessionKey: SK, entry: legacy }]) });
+    expect(res).toMatchObject({ verdict: 'unproven' });
+    expect(res.why).toMatch(/older OpenClaw/);
+    expect(res.why).not.toMatch(/stale or pending/);
   });
 });
