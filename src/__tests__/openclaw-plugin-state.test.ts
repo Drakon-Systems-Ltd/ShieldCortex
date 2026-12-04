@@ -10,8 +10,18 @@ import {
   findLatentEoverridePins,
   stripManagedPinsFromManifest,
   readRealtimePluginPolicy,
-  resolveManagedPinScope,
 } from '../integrations/openclaw-plugin-state.js';
+// PR A r5: read through the namespace so a checkout without the scope reader
+// fails these tests by assertion, not at import.
+import * as pluginState from '../integrations/openclaw-plugin-state.js';
+
+type ScopeReader = (home: string, env: NodeJS.ProcessEnv) => unknown;
+const scopeReader = (): ScopeReader => {
+  const fn = (pluginState as Record<string, unknown>).resolveManagedPinScope;
+  expect(typeof fn).toBe('function');
+  return fn as ScopeReader;
+};
+const resolveManagedPinScope = (home: string, env: NodeJS.ProcessEnv): never => scopeReader()(home, env) as never;
 import { readManagedManifestAt } from '../integrations/openclaw-realtime-install.js';
 
 /**
@@ -213,8 +223,10 @@ describe('realtime managed-project manifest + disabled-state helpers', () => {
     fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify(manifest, null, 2));
     return root;
   }
-  /** The policy in the default scope, whatever this process's env says. */
-  const policyOf = (h: string) => readRealtimePluginPolicy(h, resolveManagedPinScope(h, {}));
+  /** The policy in the default scope, whatever this process's env says (r5; before r5 there is no scope). */
+  const policyOf = (h: string) => (typeof (pluginState as Record<string, unknown>).resolveManagedPinScope === 'function'
+    ? readRealtimePluginPolicy(h, resolveManagedPinScope(h, {}))
+    : (readRealtimePluginPolicy as (home: string) => ReturnType<typeof readRealtimePluginPolicy>)(h));
   function writeConfig(cfg: unknown): void {
     const dir = path.join(home, '.openclaw');
     fs.mkdirSync(dir, { recursive: true });
