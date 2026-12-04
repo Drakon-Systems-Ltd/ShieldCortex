@@ -24,13 +24,13 @@
  */
 import { describe, expect, it } from '@jest/globals';
 import { evaluateToolCall } from '../tool-action-guard.js';
-import { EPIC_LINES, EPIC_LINES_LATER, FROZEN_CORPUS, type EpicLine } from './fixtures/adr002/index.js';
+import { EPIC_LINES, EPIC_LINES_LATER, EPIC_LINES_LATER_P3, FROZEN_CORPUS, type EpicLine } from './fixtures/adr002/index.js';
 import type { FrozenFixture } from './fixtures/adr002/types.js';
 
 const REPORT = process.env.ADR002_CORPUS_REPORT === '1';
 
-/** The frozen lines and the Phase 2 lines added after the freeze, counted together. */
-const ALL_LINES: EpicLine[] = [...EPIC_LINES, ...EPIC_LINES_LATER];
+/** The frozen lines and the Phase 2 and Phase 3 (#1114) lines added after the freeze, counted together. */
+const ALL_LINES: EpicLine[] = [...EPIC_LINES, ...EPIC_LINES_LATER, ...EPIC_LINES_LATER_P3];
 /** A fixture answers a line when the issue matches and, for a line that shares its issue, the id prefix does. */
 const answers = (l: EpicLine, f: FrozenFixture): boolean =>
   l.issue === f.issue && (l.idPrefix === undefined || f.id.startsWith(`${l.issue}/${l.idPrefix}`));
