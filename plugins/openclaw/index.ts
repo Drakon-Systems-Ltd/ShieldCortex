@@ -3139,9 +3139,15 @@ export function actionLeaseAdapters(
               if (proof?.verdict === 'same' && proof.holder === held.holder) {
                 // The second gate: re-enter only the exact generation proven.
                 const again = evaluate(toolName, args, { self, crossPlaneHold: held });
-                if (again?.decision.verdict === 'frozen') return again;
+                // Tamper evidence (DECISIONS.md changed) seen by EITHER gate
+                // travels with whatever is returned: the first gate already
+                // recorded the new hash, so nothing later would report it.
+                const evidence = again?.ledgerChanged ?? gate.ledgerChanged;
+                const withEvidence = (g: ActionLeaseGate): ActionLeaseGate =>
+                  (evidence && !g.ledgerChanged ? { ...g, ledgerChanged: evidence } : g);
+                if (again?.decision.verdict === 'frozen') return withEvidence(again);
                 if (again?.decision.verdict === 'allow' && again.crossPlaneReentered === true && again.acquired !== true) {
-                  return again;
+                  return withEvidence(again);
                 }
                 // Anything else (null, a changed hold, an unreadable file, or
                 // a dist that ignored crossPlaneHold): the original refusal.
@@ -3149,7 +3155,7 @@ export function actionLeaseAdapters(
                 if (again?.acquired) {
                   try { release?.(toolName, args, { self }); } catch { /* best-effort; self-heals at TTL */ }
                 }
-                return gate;
+                return gate.ledgerChanged || !again?.ledgerChanged ? gate : { ...gate, ledgerChanged: again.ledgerChanged };
               }
               if (proof?.verdict === 'unproven') {
                 return {

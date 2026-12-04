@@ -246,7 +246,7 @@ export function checkSessionLease(input: LeaseCheckInput): LeaseDecision {
       if (typeof alias === 'string' && SESSION_KEY_RE.test(alias) && held.holder === alias) {
         return {
           verdict: 'allow',
-          reason: `${scope} lease already held by this session's other enforcement plane (host-proven)`,
+          reason: `${scope} lease already held by this session's other enforcement plane (proven from host state)`,
         };
       }
       // #438: a crashed hook still wedges the scope for the full TTL unless

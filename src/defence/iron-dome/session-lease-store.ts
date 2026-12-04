@@ -203,12 +203,19 @@ export function isHolderPidAlive(
  */
 export const NS_UNKNOWN = 'unknown';
 
-function readNsLink(kind: 'pid' | 'time'): string | null {
+/**
+ * #854: what a Linux writer records in `timeNs` when its kernel has no time
+ * namespaces at all (`/proc/self/ns/time` is ENOENT while `/proc/self/ns/pid`
+ * reads). Start times cannot be offset there, so two `none` records compare.
+ */
+export const TIME_NS_NONE = 'none';
+
+function readNsLink(kind: 'pid' | 'time'): string | null | 'ENOENT' {
   try {
     const ns = fs.readlinkSync(`/proc/self/ns/${kind}`);
     return typeof ns === 'string' && ns ? ns : null;
-  } catch {
-    return null;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'ENOENT' : null;
   }
 }
 
@@ -217,7 +224,8 @@ function readNsLink(kind: 'pid' | 'time'): string | null {
  * `pid:[4026531836]`), or null where there is none to read (non-Linux).
  */
 export function ownPidNamespace(): string | null {
-  return readNsLink('pid');
+  const ns = readNsLink('pid');
+  return ns === 'ENOENT' ? null : ns;
 }
 
 /**
@@ -226,19 +234,31 @@ export function ownPidNamespace(): string | null {
  * boottime offset, so two start times compare only within one time namespace.
  */
 export function ownTimeNamespace(): string | null {
-  return readNsLink('time');
+  const ns = readNsLink('time');
+  if (ns !== 'ENOENT') return ns;
+  // No time-namespace link while the pid one reads: a kernel without time
+  // namespaces (before 5.6, or CONFIG_TIME_NS off) — nothing can offset.
+  return ownPidNamespace() !== null ? TIME_NS_NONE : null;
 }
 
 /**
  * #854: does the mounted `/proc` index pids in THIS process's pid namespace?
- * `/proc/self/stat` field 1 is this process's pid as that procfs numbers it;
- * a procfs mounted for another pid namespace numbers it differently (or not
- * at all), and then `/proc/<pid>/…` describes some other task.
+ * Authenticated by namespace identity, not by a pid number (a number can
+ * coincide across nested namespaces): `/proc/self/status` `NSpid:` lists this
+ * process's pid in every pid namespace from the one that procfs belongs to
+ * down to its own. Exactly ONE entry means the procfs belongs to this
+ * process's own pid namespace; that entry must then be `process.pid`.
+ * Anything else (several entries, a different number, no NSpid line, an
+ * unreadable file) is an unauthenticated view, and no pid-indexed procfs
+ * observation may be trusted through it.
  */
 export function procfsIndexesOwnPidNs(): boolean {
   try {
-    const stat = fs.readFileSync('/proc/self/stat', 'utf8');
-    return Number(stat.slice(0, stat.indexOf(' '))) === process.pid;
+    const status = fs.readFileSync('/proc/self/status', 'utf8');
+    const line = /^NSpid:[ \t]*(.*)$/m.exec(status);
+    if (!line) return false;
+    const pids = line[1].trim().split(/\s+/).filter(Boolean);
+    return pids.length === 1 && /^\d+$/.test(pids[0]) && Number(pids[0]) === process.pid;
   } catch {
     return false;
   }
@@ -306,31 +326,49 @@ export interface HolderLiveness {
  *   - record names another pid namespace, the unknown marker, or ours cannot
  *     be read: undefined — liveness cannot be observed from here, so the
  *     hold binds until its TTL (fail closed) and the caller says why;
- *   - pid alive but its start time differs from the recorded one, AND that
- *     comparison is sound (startTimeComparable: same pid namespace, same
- *     time namespace, our procfs indexes our pid namespace): the pid was
- *     reused, the holder is dead → false;
- *   - otherwise exactly isHolderPidAlive — the pre-#854 answer. Records
- *     written before #854 carry no namespace fields and behave as before.
+ *   - same pid namespace, but our procfs is NOT authenticated as indexing it
+ *     (procfsIndexesOwnPidNs): the signal result only (ESRCH → dead,
+ *     anything else → alive) — no Z/X state, no start time, nothing read
+ *     through a /proc that may describe some other task;
+ *   - authenticated: isHolderPidAlive (signal + Z/X), and when the start
+ *     time is comparable (startTimeComparable: same time namespace too) a
+ *     live pid with a different start time was reused → false;
+ *   - records with no namespace fields (written before #854, or off Linux):
+ *     exactly isHolderPidAlive — the pre-#854 answer.
  */
 export function holderLiveness(
   rec: { pid?: number | null; pidNs?: unknown; timeNs?: unknown; pidStart?: unknown },
   readProcStat: ProcStatRead = defaultProcStat,
   view: () => ProcView = readProcView,
 ): HolderLiveness {
-  let seen: ProcView | undefined;
-  if (typeof rec.pidNs === 'string' && rec.pidNs) {
-    seen = view();
-    if (rec.pidNs === NS_UNKNOWN || seen.pidNs === null || seen.pidNs !== rec.pidNs) {
-      return { alive: undefined, foreignNs: true };
-    }
+  // Legacy record (no namespace fields; also every non-Linux writer): the
+  // pre-#854 answer, exactly.
+  if (!(typeof rec.pidNs === 'string' && rec.pidNs)) return { alive: isHolderPidAlive(rec.pid, readProcStat) };
+  const seen = view();
+  if (rec.pidNs === NS_UNKNOWN || seen.pidNs === null || seen.pidNs !== rec.pidNs) {
+    return { alive: undefined, foreignNs: true };
   }
+  // Same pid namespace, but our /proc is not authenticated as indexing it:
+  // NO pid-indexed procfs observation (no Z/X state, no start time). The
+  // signal result alone — the pid is addressable here, so ESRCH is death.
+  if (!seen.procfsOwn) return { alive: signalAlive(rec.pid) };
   const alive = isHolderPidAlive(rec.pid, readProcStat);
-  if (alive === true && seen && startTimeComparable(rec, seen)) {
+  if (alive === true && startTimeComparable(rec, seen)) {
     const now = pidStartTime(rec.pid as number, readProcStat);
     if (now !== null && now !== rec.pidStart) return { alive: false };
   }
   return { alive };
+}
+
+/** #854: `kill(pid, 0)` only — ESRCH is dead, anything else alive; no procfs read. */
+function signalAlive(pid: number | null | undefined): boolean | undefined {
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return undefined;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ESRCH' ? false : true;
+  }
 }
 
 /**
@@ -550,6 +588,15 @@ export function evaluateToolCallLease(
 
     const ledger = readDecisionsLedger(dir);
 
+    // #854: a cross-plane re-entry is READ-ONLY. It branches before the
+    // ledger-hash prelude below, which reads leniently and writes the whole
+    // lease file back: on the retry that could replace a file that became
+    // corrupt with an empty map, or publish a stale map over a concurrent
+    // write, while the call itself is refused anyway.
+    if (opts.crossPlaneHold !== undefined) {
+      return reenterProvenHold({ scope, ledger, dir, nowMs, self, hold: opts.crossPlaneHold });
+    }
+
     // Tamper evidence: note a ledger content change since the last scoped
     // evaluation. Detection, not prevention — same-uid writes cannot be
     // prevented from userspace, and pretending otherwise would be the
@@ -567,10 +614,6 @@ export function evaluateToolCallLease(
       }
     } catch {
       // Evidence recording must never affect the decision.
-    }
-
-    if (opts.crossPlaneHold !== undefined) {
-      return reenterProvenHold({ scope, ledger, dir, nowMs, self, hold: opts.crossPlaneHold, ledgerChanged });
     }
 
     const held = liveRecord(readLeaseFile(dir).leases[scope] as StoredLease | undefined, nowMs);
@@ -644,19 +687,27 @@ function sameGeneration(rec: StoredLease, hold: HeldLease): boolean {
 }
 
 /**
- * #854: the second gate of a cross-plane re-entry. FREEZE first (as every
- * path); then the record must be read STRICTLY (an unreadable or corrupt file
- * is "cannot know", never "free"), be exactly the proven generation, still be
- * live by the ordinary rules, and its pid must still be that live process
- * instance (start time compared where that comparison is sound). Only then is
- * the hold re-entered; otherwise the result is a refusal the caller discards
- * in favour of its ORIGINAL one.
+ * #854: the second gate of a cross-plane re-entry — READ-ONLY: it never
+ * writes the lease file (not even the ledger hash). One STRICT read (an
+ * unreadable or corrupt file is "cannot know", never "free") supplies both
+ * the tamper evidence (the stored ledger hash against the ledger now, without
+ * writing it back, so the next ordinary evaluation still records it) and the
+ * record. FREEZE first (as every path); then the record must be exactly the
+ * proven generation, still live by the ordinary rules, and its pid still that
+ * live process instance (start time compared where that comparison is
+ * sound). Only then is the hold re-entered; otherwise the result is a refusal
+ * the caller discards in favour of its ORIGINAL one.
  */
 function reenterProvenHold(p: {
-  scope: LeaseScope; ledger: string | null; dir: string; nowMs: number; self: string;
-  hold: HeldLease; ledgerChanged: LeaseGateResult['ledgerChanged'];
+  scope: LeaseScope; ledger: string | null; dir: string; nowMs: number; self: string; hold: HeldLease;
 }): LeaseGateResult {
-  const { scope, ledger, dir, nowMs, self, hold, ledgerChanged } = p;
+  const { scope, ledger, dir, nowMs, self, hold } = p;
+  const file = readLeaseFileStrict(dir);
+  let ledgerChanged: LeaseGateResult['ledgerChanged'];
+  const toHash = ledger == null ? 'unreadable' : sha256(ledger);
+  if (file && typeof file.ledgerHash === 'string' && file.ledgerHash && file.ledgerHash !== toHash) {
+    ledgerChanged = { fromHash: file.ledgerHash, toHash };
+  }
   const first = checkSessionLease({ scope, ledger, held: null, self, nowMs });
   if (first.verdict !== 'allow') return { scope, decision: first, ledgerChanged };
   const changed: LeaseGateResult = {
@@ -665,7 +716,6 @@ function reenterProvenHold(p: {
     ledgerChanged,
   };
   if (!hold || typeof hold !== 'object') return changed;
-  const file = readLeaseFileStrict(dir);
   const rec = file?.leases[scope] as StoredLease | undefined;
   if (!rec || typeof rec !== 'object' || !sameGeneration(rec, hold)) return changed;
   if (liveRecord(rec, nowMs) === null) return changed;

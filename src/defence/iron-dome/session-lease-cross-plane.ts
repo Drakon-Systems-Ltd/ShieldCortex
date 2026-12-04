@@ -25,12 +25,18 @@
  *      gateway, the path (holder included, gateway excluded) is at most
  *      MAX_LAUNCH_CHAIN processes long: the claude child, or one launcher
  *      (a shim) in front of it. EVERY process on that path runs as this
- *      gateway's user and carries, as an OPTION token of its own argv (read
- *      NUL-split from /proc, empty positions kept; not argv[0], nothing after
- *      `--`, nothing at or after a shell's `-c`), a Claude session flag
- *      (`--session-id X` / `--resume X` / `-r X`) naming exactly one id, the
- *      SAME id X on every hop; none carries `--fork-session`; and
- *      sc-HMAC(X) is exactly the lease holder. Lineage alone proves nothing —
+ *      gateway's user, has a recognised Claude CLI launch shape (claudeArgs:
+ *      the native `claude`, or `node <claude script>`; a shell, another
+ *      interpreter or any other program is `other`), and carries, as an
+ *      OPTION of that CLI's own grammar (argv read NUL-split from /proc,
+ *      empty positions kept; never inside another option's value, never
+ *      after an option the parser does not know, nothing after `--`), a
+ *      Claude session flag (`--session-id X` / `--resume X` / `-r X`) naming
+ *      exactly one id, the SAME id X on every hop; none carries
+ *      `--fork-session`; and sc-HMAC(X) is exactly the lease holder. These
+ *      are CURRENT process observations, not launch provenance; they are
+ *      re-read after the store reads and must not have changed. Lineage
+ *      alone proves nothing —
  *      everything an agent runs (a tool's shell, a process a claude child
  *      spawns) also descends from the gateway; what it cannot have is a
  *      launch path on which every hop was started as that one session.
@@ -51,12 +57,14 @@
  *
  * Nothing a tool call supplies (arguments, model output) is read.
  *
- * Known limit (same-user forgery, not fixed here): a process the gateway
- * itself launched that controls its own argv — e.g. the gateway's exec tool
- * running `sh -c 'exec node x --session-id A'` — has a one-hop launch path
- * naming A and passes rule 1. Such a process runs as the same user and can
- * rewrite the lease file (and so the holder and pid) directly anyway; rule 2
- * still requires the caller's own store entry to bind A.
+ * Known limit (same-user forgery, not fixed here): argv is self-reported. A
+ * process the gateway itself launched that controls its own argv and runs a
+ * program named `claude` (or a script so named) — e.g. the gateway's exec
+ * tool running `sh -c 'exec node ./claude --session-id A'` — has a one-hop
+ * launch path of a recognised shape naming A and passes rule 1. Such a
+ * process runs as the same user and can rewrite the lease file (and so the
+ * holder and pid) directly anyway; rule 2 still requires the caller's own
+ * store entry to bind A.
  *
  * Outcomes:
  *   - `same`: proven — the caller may re-enter (never take over) the hold;
@@ -202,59 +210,104 @@ export function readProcessInfo(pid: number, platform: NodeJS.Platform = process
   }
 }
 
-/** Shells whose `-c` turns the rest of argv into a script and its positional parameters. */
-const SHELLS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh', 'mksh', 'ash', 'busybox', 'fish', 'csh', 'tcsh']);
+/**
+ * The launch shapes a hop may have to count as naming a session — the Claude
+ * CLI exactly as OpenClaw's `claude-cli` backend starts it (`command:
+ * 'claude'`, `sessionArgs: ['--session-id', id]`, `resumeArgs: [...,
+ * '--resume', id]`):
+ *   - the native CLI: argv[0] is `claude` (any directory);
+ *   - the npm CLI through its interpreter: argv[0] is `node`/`nodejs` and
+ *     argv[1] (no interpreter options before it) is a script named `claude`
+ *     or `@anthropic-ai/claude-code/cli.js` — what a `#!/usr/bin/env node`
+ *     `claude` becomes. This is also the one shim shape (a claude launcher
+ *     in front of the claude child).
+ * Any other program — a shell (`sh -c`, `-sh` login shells), python, perl,
+ * ruby, `node -e`, `node <some other script>` — is not a CLI the gateway
+ * launched as that session, whatever words its argv carries: the hop is
+ * `other`. Returns the CLI's own argument tokens, or null for any other shape.
+ */
+function claudeArgs(argv: string[]): string[] | null {
+  const prog = path.basename(argv[0] ?? '');
+  if (prog === 'claude') return argv.slice(1);
+  if (prog === 'node' || prog === 'nodejs') {
+    const script = argv[1];
+    if (typeof script !== 'string' || script === '' || script.startsWith('-')) return null;
+    const norm = script.replace(/\\/g, '/');
+    if (path.basename(norm) === 'claude' || /(?:^|\/)@anthropic-ai\/claude-code\/cli\.m?js$/.test(norm)) return argv.slice(2);
+  }
+  return null;
+}
 
 /**
- * The OPTION tokens of a command line: argv[0] (the program) is not one;
- * `--` ends them; on a shell, a `-c` (alone or in a short-option cluster) or
- * the first operand (a script file) ends them too — what follows is a script
- * and its positional parameters, data the shell hands on, not its options.
+ * Claude CLI options that take a value (commander: a required option-argument
+ * consumes the NEXT token whatever it looks like; the variadic ones then keep
+ * consuming until the next option-like token). A session flag inside such a
+ * value is data, not an option.
  */
-function optionTokens(argv: string[]): string[] {
-  const shell = SHELLS.has(path.basename(argv[0] ?? ''));
-  const out: string[] = [];
-  for (let i = 1; i < argv.length; i++) {
-    const t = argv[i];
-    if (t === '--') break;
-    if (shell && (/^-[A-Za-z]*c[A-Za-z]*$/.test(t) || !/^[-+]/.test(t))) break;
-    out.push(t);
-  }
-  return out;
-}
+const CLAUDE_VALUE_OPTIONS = new Set([
+  '--output-format', '--input-format', '--setting-sources', '--model', '--fallback-model',
+  '--append-system-prompt', '--append-system-prompt-file', '--system-prompt', '--system-prompt-file',
+  '--permission-mode', '--permission-prompt-tool', '--mcp-config', '--settings', '--max-turns',
+  '--resume-session-at', '--agents', '--agent', '--debug-file',
+]);
+const CLAUDE_VARIADIC_OPTIONS = new Set([
+  '--allowedTools', '--allowed-tools', '--disallowedTools', '--disallowed-tools', '--add-dir', '--betas', '--plugin-dir',
+]);
+/** Claude CLI options that take no value. */
+const CLAUDE_FLAG_OPTIONS = new Set([
+  '-p', '--print', '--verbose', '--include-partial-messages', '--fork-session', '--dangerously-skip-permissions',
+  '--strict-mcp-config', '--replay-user-messages', '-c', '--continue', '-d', '--debug', '--ide',
+]);
 
 /** An id as an option value: a non-empty token, not itself an option, no padding. */
 const validIdToken = (v: string | undefined): v is string =>
   typeof v === 'string' && v !== '' && !v.startsWith('-') && v === v.trim();
 
 /**
- * Claude session ids named on a command line, and whether it forks. `bad`:
- * a session flag whose value is missing, empty, padded or an option — the
- * hop does not name a session the way the backend launches one.
+ * Claude session ids a hop names, and whether it forks. Null: the hop is not
+ * a recognised Claude CLI shape (claudeArgs). `bad`: the command line is
+ * ambiguous or does not name a session the way the backend launches one — a
+ * session flag whose value is missing, empty, padded or an option, or one
+ * that follows an option this parser does not know (which might consume it
+ * as its value). `--` ends the options.
  */
-function claudeSessionArgs(argv: string[]): { ids: string[]; fork: boolean; bad: boolean } {
-  const tokens = optionTokens(argv);
+function claudeSessionArgs(argv: string[]): { ids: string[]; fork: boolean; bad: boolean } | null {
+  const tokens = claudeArgs(argv);
+  if (!tokens) return null;
   const ids: string[] = [];
   let fork = false;
   let bad = false;
+  let afterUnknownOption = false;
   for (let i = 0; i < tokens.length; i++) {
     const arg = tokens[i];
-    if (arg === '--fork-session') { fork = true; continue; }
-    for (const flag of SESSION_FLAGS) {
+    if (arg === '--') break;
+    const flag = SESSION_FLAGS.find((f) => arg === f || arg.startsWith(`${f}=`));
+    if (flag) {
+      if (afterUnknownOption) bad = true;
       let value: string | undefined;
-      if (arg === flag) { value = tokens[i + 1]; i++; }
-      else if (arg.startsWith(`${flag}=`)) value = arg.slice(flag.length + 1);
-      else continue;
+      if (arg === flag) { value = tokens[i + 1]; i++; } else value = arg.slice(flag.length + 1);
       if (validIdToken(value)) ids.push(value);
       else bad = true;
-      break;
+      afterUnknownOption = false;
+      continue;
     }
+    afterUnknownOption = false;
+    if (arg === '--fork-session') { fork = true; continue; }
+    if (CLAUDE_FLAG_OPTIONS.has(arg) || arg.includes('=')) continue;
+    if (CLAUDE_VALUE_OPTIONS.has(arg)) { i++; continue; }
+    if (CLAUDE_VARIADIC_OPTIONS.has(arg)) {
+      i++;
+      while (i + 1 < tokens.length && !tokens[i + 1].startsWith('-')) i++;
+      continue;
+    }
+    if (arg.startsWith('-')) afterUnknownOption = true;
   }
   return { ids, fork, bad };
 }
 
+type Hop = { pid: number; info: ProcessInfo };
 type LaunchChain =
-  | { kind: 'launched'; as: string }
+  | { kind: 'launched'; as: string; hops: Hop[] }
   | { kind: 'fork' }
   | { kind: 'not-launched' }
   | { kind: 'unreadable' }
@@ -283,12 +336,13 @@ type LaunchChain =
  *     pid now names a different process instance (unproven);
  *   - a hop does not run as this gateway's user: foreign-owner (unproven).
  *
- * Fail-closed note: a launcher that itself takes `-r` for something else
- * (`node -r preload cli.js …`) names a second "id" and is refused.
+ * Only recognised Claude CLI shapes count (claudeArgs); a hop of any other
+ * shape is not-launched. A `node -r preload cli.js …` launcher is not one
+ * (interpreter options before the script) and is refused.
  */
 function launchChain(pid: number, gatewayPid: number, read: ReadProcess, holderStart: number, uid: number): LaunchChain {
   if (!validPid(gatewayPid) || pid === gatewayPid) return { kind: 'not-launched' };
-  const chain: ProcessInfo[] = [];
+  const chain: Hop[] = [];
   let current = pid;
   for (;;) {
     if (chain.length >= MAX_LAUNCH_CHAIN) return { kind: 'not-launched' };
@@ -296,7 +350,7 @@ function launchChain(pid: number, gatewayPid: number, read: ReadProcess, holderS
     if (!info || !Array.isArray(info.argv) || !Array.isArray(info.uids) || info.uids.length === 0) return { kind: 'unreadable' };
     if (chain.length === 0 && info.start !== holderStart) return { kind: 'reused' };
     if (!info.uids.every((u) => u === uid)) return { kind: 'foreign-owner' };
-    chain.push(info);
+    chain.push({ pid: current, info });
     if (info.ppid === gatewayPid) break;
     if (info.ppid <= 1) return { kind: 'not-launched' };
     current = info.ppid;
@@ -304,15 +358,30 @@ function launchChain(pid: number, gatewayPid: number, read: ReadProcess, holderS
   const named = new Set<string>();
   let fork = false;
   for (const hop of chain) {
-    const { ids, fork: forks, bad } = claudeSessionArgs(hop.argv);
-    const own = new Set(ids);
-    if (bad || own.size !== 1) return { kind: 'not-launched' };
+    const parsed = claudeSessionArgs(hop.info.argv);
+    if (!parsed) return { kind: 'not-launched' };
+    const own = new Set(parsed.ids);
+    if (parsed.bad || own.size !== 1) return { kind: 'not-launched' };
     for (const id of own) named.add(id);
-    if (forks) fork = true;
+    if (parsed.fork) fork = true;
   }
   if (named.size !== 1) return { kind: 'not-launched' };
   if (fork) return { kind: 'fork' };
-  return { kind: 'launched', as: [...named][0] };
+  return { kind: 'launched', as: [...named][0], hops: chain };
+}
+
+/**
+ * The launch path is a CURRENT observation, not historical provenance, and
+ * the store reads are asynchronous. Before `same` is returned every hop is
+ * read again: the same parent, argv, uids and start time, or the proof fails.
+ */
+function unchangedHops(hops: Hop[], read: ReadProcess): boolean {
+  const same = (a: unknown[], b: unknown[]) => a.length === b.length && a.every((v, i) => v === b[i]);
+  return hops.every(({ pid, info }) => {
+    const now = read(pid);
+    return !!now && Array.isArray(now.argv) && Array.isArray(now.uids)
+      && now.ppid === info.ppid && now.start === info.start && same(now.argv, info.argv) && same(now.uids, info.uids);
+  });
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -329,11 +398,12 @@ function nativeSessionIds(entry: unknown): string[] | null {
   if (entry.cliSessionBindings !== undefined) {
     if (!isRecord(entry.cliSessionBindings)) return null;
     for (const b of Object.values(entry.cliSessionBindings)) {
+      // The host type requires a binding's sessionId: a binding object with
+      // none, a non-string or a blank one is malformed, never "names nothing".
       if (!isRecord(b)) return null;
-      if (b.sessionId === undefined) continue;
-      if (typeof b.sessionId !== 'string') return null;
       const id = nonBlank(b.sessionId);
-      if (id) out.push(id);
+      if (!id) return null;
+      out.push(id);
     }
   }
   if (entry.cliSessionIds !== undefined) {
@@ -354,6 +424,7 @@ function nativeSessionIds(entry: unknown): string[] | null {
 
 type LiveBinding =
   | { kind: 'stale' }          // not this incarnation, malformed, pending fork, or conflicting fields
+  | { kind: 'legacy' }         // named only in a field an older OpenClaw wrote (cliSessionIds alone, claudeCliSessionId)
   | { kind: 'unbound' }        // live, but no current claude-cli binding
   | { kind: 'bound'; id: string };
 
@@ -377,7 +448,7 @@ function liveBinding(entry: unknown, sessionId: string): LiveBinding {
   if (binding?.forkNextResume !== undefined && binding.forkNextResume !== false) return { kind: 'stale' };
   if (current === undefined) {
     // Named only historically (or not at all): not a current binding.
-    return mirrored === undefined && nonBlank(entry.claudeCliSessionId) === undefined ? { kind: 'unbound' } : { kind: 'stale' };
+    return mirrored === undefined && nonBlank(entry.claudeCliSessionId) === undefined ? { kind: 'unbound' } : { kind: 'legacy' };
   }
   if (mirrored !== undefined && mirrored !== current) return { kind: 'stale' };
   return { kind: 'bound', id: current };
@@ -430,6 +501,7 @@ const STORE_UNREADABLE = 'the host session store could not be read';
 const INCONCLUSIVE = 'the host session store listing was incomplete or malformed, so uniqueness could not be checked';
 
 const STALE = "this session's record of that CLI session is stale or pending (a reset or fork since it was written)";
+const LEGACY = "this session's CLI session was recorded by an older OpenClaw in a field this check does not trust";
 
 export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promise<CrossPlaneProof> {
   try {
@@ -499,6 +571,7 @@ export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promis
     if (entry === UNREADABLE) return unproven(STORE_UNREADABLE);
     const live = liveBinding(entry, sessionId);
     if (live.kind === 'stale') return unproven(STALE);
+    if (live.kind === 'legacy') return unproven(LEGACY);
     if (live.kind === 'unbound') {
       return unproven(
         'the host has not bound that CLI session to this session (a new CLI session is recorded only when its first run finishes)',
@@ -544,6 +617,10 @@ export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promis
     }
     if (own !== 1) return own === 0 ? unproven(STALE) : unproven(INCONCLUSIVE);
     if (others > 0) return unproven('more than one session names that CLI session (a fork in progress)');
+    // 3. The launch path is re-read after the (asynchronous) store reads: a
+    //    hop whose parent, argv, uids or start time changed meanwhile is not
+    //    the process that was checked — the original refusal stands.
+    if (!unchangedHops(chain.hops, read)) return OTHER;
     return { verdict: 'same', holder: held.holder };
   } catch {
     return unproven('the host evidence could not be evaluated');
