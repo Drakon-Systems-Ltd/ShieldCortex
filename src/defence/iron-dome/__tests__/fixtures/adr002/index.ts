@@ -2,35 +2,51 @@
  * ADR-002 frozen corpus (#1065, Phase 0): the index.
  *
  * `EPIC_LINES` is the list of issue lines that were unchecked on the epic when
- * the corpus was frozen (12 Nov 2026). Every one of them must end up with at
- * least one named fixture. `FROZEN_CORPUS` is what has been authored so far.
+ * the corpus was frozen (12 Nov 2026). `EPIC_LINES_LATER` is the lines added
+ * to the epic after that date. Every line in both has at least one named
+ * fixture, and `FROZEN_CORPUS` is all of them.
  *
- * STATE AT THIS COMMIT: the Phase 1 line (#519) and one Phase 3 line (#1005,
- * the SCN-009 reverse-shell shapes and their controls) have fixtures. The
- * other Phase 2 to 4 fixtures are not in the tree yet; see
- * `docs/architecture/ADR-002-frozen-corpus.md` for why and for what each
- * missing line needs. The test holds that gap as a known-gap, so CI goes red
- * when the last line is covered and the marker has not been removed.
- * 2 of 20 epic lines have a fixture. #519's is a cost fixture, whose growth
- * measurement is an opt-in report; it is `settled` since the #519 linear row
- * scan (the cost was two package-install regex rows, not the tokeniser), and
- * CI holds that scan's step count in row-scan-linear-519.test.ts.
- * #1005's are verdict fixtures. The SCN-009
- * reverse-shell fixtures are `settled` since #1088 and the two SCN-008 part A
- * credential-store exfil fixtures since #1104. #1005's epic line stays
- * unchecked: the credential-named-variable exfil fixture is still `known-gap`
- * (#1065 Phase 2), its other labels have no fixture yet, and the Read-tool
- * credential control (SCN-008c) is `pending-decision`.
+ * STATE AT THIS COMMIT: complete. All 27 lines (20 frozen, 7 added later) are
+ * covered by 225 fixtures: 146 settled, 50 known-gap, 22 pending-decision and
+ * 7 notes. Each status was set from the verdict `main` (6a5e8f1f) returned
+ * under ADR002_CORPUS_REPORT=1, not from issue text, and re-verified at the
+ * merges with main 6c3a4f5b (#1210) and 675e809e (#1211); the #1213 review
+ * folds' new and changed rows took theirs from main's in-process verdict at
+ * each fold. The coverage test is an ordinary test now: a line with no
+ * fixture turns CI red, and only the lines in the suite's NOTE_ONLY_LINES
+ * (#556, #885) may be covered by notes alone.
+ *
+ * What is left is the build, not the corpus. The known-gap rows are the
+ * acceptance targets of Phases 2 to 4: the change that makes one pass removes
+ * its marker and its `today` pin. The 49 verdict gaps fail their assertions
+ * and are pinned to main's exact verdict today; the one cost row (#755) is an
+ * out-of-bound observation in the opt-in report and is not machine-held.
+ * #519's cost row is settled since the #1211 linear row scan (its step count
+ * is held in row-scan-linear-519.test.ts; its ratio stays a report).
+ *
+ * The pending-decision rows are pinned to today's full verdict until the
+ * owner, the design or a reporter settles them. See
+ * `docs/architecture/ADR-002-frozen-corpus.md`.
+ *
+ * Phase 2 to 4 authoring resumed on the owner's direction of 4 Dec 2026
+ * (finish ADR-002), in CI and an isolated in-process evaluator only.
  */
 import type { FrozenFixture } from './types.js';
 import { PHASE1_FIXTURES } from './phase1.js';
+import { PHASE2_FIXTURES } from './phase2.js';
 import { PHASE3_FIXTURES } from './phase3.js';
+import { PHASE4_FIXTURES } from './phase4.js';
 
 export interface EpicLine {
   issue: number;
   phase: 1 | 2 | 3 | 4;
   /** The epic's own one-line description. */
   line: string;
+  /**
+   * Only where several lines live on one issue: the fixture-id slug prefix
+   * (after `<issue>/`) that maps a fixture to this line.
+   */
+  idPrefix?: string;
 }
 
 export const EPIC_LINES: EpicLine[] = [
@@ -56,9 +72,28 @@ export const EPIC_LINES: EpicLine[] = [
   { issue: 556, phase: 4, line: 'ADR-002 tracker; closes with a one-page go-live decision for the owner' },
 ];
 
+/**
+ * Lines added to the epic AFTER the 12 Nov freeze. They are not part of the
+ * frozen list above, and the coverage test counts both lists. A line is keyed
+ * by issue plus `idPrefix`, and that pair is unique across both lists. The
+ * four B-* and older-bypass lines all live on #1096, so each carries its
+ * fixture-id prefix.
+ */
+export const EPIC_LINES_LATER: EpicLine[] = [
+  { issue: 1077, phase: 2, line: 'case 1 docstring and trailing-slash classification, plus the triple-quoted-string must-fire control' },
+  { issue: 1096, phase: 2, idPrefix: 'b-cont-', line: 'B-CONT: #1079/#1093/#1096 continuation cases' },
+  { issue: 1096, phase: 2, idPrefix: 'b-comment-', line: 'B-COMMENT: comment/string logical-line separators' },
+  { issue: 1096, phase: 2, idPrefix: 'b-fspec-', line: 'B-FSPEC: format-spec literal gap, with actual-expression and harmless-literal controls' },
+  { issue: 1096, phase: 2, idPrefix: 'older-', line: 'string-contained import scans and builtin help readback (older bypasses named in the #1096 body)' },
+  { issue: 1113, phase: 2, line: 'primary comment stripper quote/control-character boundaries' },
+  { issue: 1114, phase: 3, line: 'quoted data output consumed by an executing pipeline (same class as #703)' },
+];
+
 export const FROZEN_CORPUS: FrozenFixture[] = [
   ...PHASE1_FIXTURES,
+  ...PHASE2_FIXTURES,
   ...PHASE3_FIXTURES,
+  ...PHASE4_FIXTURES,
 ];
 
 export type { FrozenFixture } from './types.js';
