@@ -1469,6 +1469,111 @@ export function readPluginInstallIndex(home: string): PluginIndexRow | null {
 }
 
 /**
+ * PR A r8 (Sol B2): one stored index row as the managed-pin check reads it —
+ * the same fault and shape rules as {@link readPluginInstallIndexState}
+ * (strict for `config_machine_state`, typed-when-present for the legacy
+ * table). `key` is the legacy row's `index_key`, when that column exists.
+ */
+export type InstallIndexRowRead =
+  | { state: 'ok'; row: PluginIndexRow; key?: string }
+  | { state: 'unreadable'; why: string };
+
+/**
+ * PR A r8 (Sol B2): BOTH stored layouts, side by side, for the managed-pin
+ * check ONLY. {@link locateInstallIndexRow} (main's choice for every other
+ * reader) picks one by timestamp; the managed-pin check never chooses by
+ * timestamp. OpenClaw 2026.12.2 reads the `plugins.installedIndex` row of
+ * `config_machine_state` (managed-handoff-runtime.mjs
+ * `readPersistedInstalledPluginIndexRowSync` :180780–180784,
+ * `readPluginMetadataStateRowSync` :180763–180766), and its migration copies
+ * the legacy `installed-plugin-index` row there only when that key is absent,
+ * then drops the table (:137238–137281, `ON CONFLICT(state_key) DO NOTHING`).
+ * `legacy` is every row of the legacy table (no `LIMIT`), each with the same
+ * size cap. Read-only, in one read transaction.
+ */
+export type InstallIndexLayouts =
+  | { state: 'unreadable'; why: string }
+  | { state: 'ok'; machine: InstallIndexRowRead | null; legacy: InstallIndexRowRead[] };
+
+export function readInstallIndexLayouts(home: string): InstallIndexLayouts {
+  const dbPath = openClawSqlitePath(home);
+  try {
+    fs.lstatSync(dbPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'ok', machine: null, legacy: [] };
+    return { state: 'unreadable', why: 'the OpenClaw state database could not be inspected' };
+  }
+  let db: import('better-sqlite3').Database | null = null;
+  try {
+    const require = createRequireSafe();
+    const Database = require('better-sqlite3') as typeof import('better-sqlite3');
+    db = new Database(dbPath, { readonly: true, fileMustExist: true });
+    const open = db;
+    return open.transaction((): InstallIndexLayouts => {
+      const judge = (found: LocatedIndexRow, key?: string): InstallIndexRowRead => {
+        if (found.fault !== null) return { state: 'unreadable', why: found.fault };
+        const fault = indexShapeFault(found.installRecords, found.plugins, found.layout === 'machine-state');
+        if (fault) return { state: 'unreadable', why: fault };
+        return {
+          state: 'ok',
+          row: {
+            installRecords: found.installRecords as Record<string, IndexInstallRecord>,
+            plugins: found.plugins as IndexPluginEntry[],
+            warning: found.warning,
+            generatedAtMs: found.generatedAtMs,
+          },
+          ...(key !== undefined ? { key } : {}),
+        };
+      };
+      const machineRow = tableExists(open, MACHINE_STATE_TABLE) ? readMachineStateIndexRow(open) : null;
+      const legacy: InstallIndexRowRead[] = [];
+      if (tableExists(open, LEGACY_INDEX_TABLE)) {
+        const hasKey = (open.prepare(`PRAGMA table_info(${LEGACY_INDEX_TABLE})`).all() as Array<{ name: string }>)
+          .some((c) => c.name === 'index_key');
+        const rows = open
+          .prepare(
+            `SELECT coalesce(length(CAST(install_records_json AS BLOB)), 0) + coalesce(length(CAST(plugins_json AS BLOB)), 0) AS bytes, ` +
+              `CASE WHEN length(CAST(install_records_json AS BLOB)) > @cap THEN NULL ELSE install_records_json END AS install_records_json, ` +
+              `CASE WHEN length(CAST(plugins_json AS BLOB)) > @cap THEN NULL ELSE plugins_json END AS plugins_json, ` +
+              `warning, generated_at_ms${hasKey ? ', index_key' : ''} FROM ${LEGACY_INDEX_TABLE}`,
+          )
+          .all({ cap: INSTALL_INDEX_MAX_JSON_BYTES }) as Array<{
+            bytes: number | null; install_records_json: unknown; plugins_json: unknown; warning: string | null; generated_at_ms: unknown; index_key?: unknown;
+          }>;
+        for (const r of rows) {
+          const key = hasKey ? String(r.index_key) : undefined;
+          const generatedAtMs = typeof r.generated_at_ms === 'number' ? r.generated_at_ms : undefined;
+          if (typeof r.bytes === 'number' && r.bytes > INSTALL_INDEX_MAX_JSON_BYTES) {
+            legacy.push({ state: 'unreadable', why: 'the install index row is over the size cap' });
+            continue;
+          }
+          let installRecords: unknown;
+          let plugins: unknown;
+          try {
+            installRecords = JSON.parse(String(r.install_records_json));
+            plugins = JSON.parse(String(r.plugins_json));
+          } catch {
+            legacy.push({ state: 'unreadable', why: 'the install index row is not valid JSON' });
+            continue;
+          }
+          legacy.push(judge({ layout: 'legacy', fault: null, installRecords, plugins, warning: r.warning ?? null, generatedAtMs }, key));
+        }
+      }
+      return { state: 'ok', machine: machineRow ? judge(machineRow) : null, legacy };
+    })();
+  } catch {
+    return { state: 'unreadable', why: 'the OpenClaw state database could not be read' };
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
  * The install index with "absent" and "could not read" kept apart (#1109
  * round 2). `readPluginInstallIndex` above folds both into null, which is right
  * for a diagnosis but wrong for a decision to overwrite something: a forced

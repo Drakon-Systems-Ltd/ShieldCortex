@@ -3,7 +3,7 @@ import path from 'path';
 import { createHash } from 'crypto';
 import semver from 'semver';
 import { REALTIME_PLUGIN_PACKAGE, realtimePluginInstallCommand } from '../setup/openclaw-plugin-spec.js';
-import { indexPathField, readPluginInstallIndexState, safeForReason, type PluginInstallIndexState } from './openclaw-plugin-index.js';
+import { indexPathField, readInstallIndexLayouts, readPluginInstallIndexState, safeForReason, type InstallIndexRowRead, type PluginIndexRow, type PluginInstallIndexState } from './openclaw-plugin-index.js';
 import {
   findEoverrideRiskPins,
   findLatentEoverridePins,
@@ -563,8 +563,12 @@ export function verifiedRealtimeProjectDir(
   evidence: { selected: SelectedRealtimeInstall },
 ): string | null {
   if (evidence.selected.state !== 'selected') return null;
+  // PR A r8 (Sol B3): only a projects folder physically inside the default
+  // npm root, itself inside ~/.openclaw, binds a write.
+  const root = managedProjectsRoot(home);
+  if (root.state !== 'ok') return null;
   try {
-    const projects = fs.realpathSync(path.join(home, '.openclaw', 'npm', 'projects'));
+    const projects = root.dir;
     const rel = path.relative(projects, fs.realpathSync(evidence.selected.dir));
     if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return null;
     return path.join(projects, rel.split(path.sep)[0]);
@@ -601,6 +605,107 @@ export interface ManagedPinReplacementEvidence {
  * could not check something. Neither command changes anything.
  */
 export const MANAGED_PIN_INSPECT_HINT = 'Inspect it read-only with `openclaw plugins list` and `openclaw config get plugins`.';
+
+/**
+ * PR A r8 (Sol B2): the install index for the managed-pin check — ONE answer
+ * or `unknown`, never a choice by timestamp (main's shared reader, which
+ * other commands keep, prefers a newer legacy table). OpenClaw 2026.12.2
+ * reads the `plugins.installedIndex` row of `config_machine_state` and
+ * migrates a legacy table into it only when that row is absent (see
+ * {@link readInstallIndexLayouts}). So:
+ *  - a machine-state row is the index; a legacy table beside it whose own
+ *    realtime answer differs, or cannot be read, is `conflict`;
+ *  - no machine-state row: the legacy table's row is the index (what the
+ *    migration would copy) only when the table holds exactly that one
+ *    `installed-plugin-index` row; more than one row, or another key, is
+ *    `conflict`.
+ * `conflict` carries fixed text (no path).
+ */
+export type ManagedPinIndexState = PluginInstallIndexState | { state: 'conflict'; why: string };
+
+export function readManagedPinIndex(home: string): ManagedPinIndexState {
+  const layouts = readInstallIndexLayouts(home);
+  if (layouts.state === 'unreadable') return { state: 'unreadable', why: layouts.why };
+  const { machine, legacy } = layouts;
+  const asState = (r: InstallIndexRowRead): PluginInstallIndexState =>
+    r.state === 'ok' ? { state: 'ok', row: r.row } : { state: 'unreadable', why: r.why };
+  if (machine) {
+    if (machine.state !== 'ok') return asState(machine);
+    const mine = realtimeIndexAnswer(machine.row);
+    for (const other of legacy) {
+      if (other.state !== 'ok') return { state: 'conflict', why: 'a retired copy of OpenClaw\'s install index is also stored and could not be read' };
+      if (!sameRealtimeAnswer(mine, realtimeIndexAnswer(other.row))) {
+        return { state: 'conflict', why: 'a retired copy of OpenClaw\'s install index is also stored and names a different folder for this plugin' };
+      }
+    }
+    return asState(machine);
+  }
+  if (legacy.length === 0) return { state: 'absent' };
+  if (legacy.length > 1) return { state: 'conflict', why: 'the retired install index table holds more than one index' };
+  const only = legacy[0];
+  if (only.state === 'ok' && only.key !== undefined && only.key !== 'installed-plugin-index') {
+    return { state: 'conflict', why: 'the retired install index table holds an index under a key OpenClaw does not read' };
+  }
+  return asState(only);
+}
+
+/** The realtime plugin's answer in one index row: its roster folders and its record's installPath. */
+function realtimeIndexAnswer(row: PluginIndexRow): { roster: unknown[]; record: unknown } {
+  return {
+    roster: (row.plugins ?? []).filter((p) => p && policyIdOf(p.pluginId) === REALTIME_PLUGIN_ID).map((p) => p.rootDir),
+    record: row.installRecords?.[REALTIME_PLUGIN_ID]?.installPath,
+  };
+}
+
+function sameRealtimeAnswer(a: { roster: unknown[]; record: unknown }, b: { roster: unknown[]; record: unknown }): boolean {
+  const same = (x: unknown, y: unknown): boolean =>
+    x === y || (typeof x === 'string' && typeof y === 'string' && path.isAbsolute(x) && path.isAbsolute(y) && sameDir(x, y));
+  if (!same(a.record, b.record)) return false;
+  if (a.roster.length !== b.roster.length) return false;
+  const left = [...b.roster];
+  for (const x of a.roster) {
+    const i = left.findIndex((y) => same(x, y));
+    if (i < 0) return false;
+    left.splice(i, 1);
+  }
+  return true;
+}
+
+/** OpenClaw's `normalizePluginPolicyId` for an index id: trimmed, lowercased. */
+const policyIdOf = (v: unknown): string => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+
+/**
+ * PR A r8 (Sol B3): the real path of `~/.openclaw/npm/projects`, ONLY when it
+ * is physically inside the real `~/.openclaw/npm`, which is inside the real
+ * `~/.openclaw` (a linked home or a `/var` → `/private/var` alias resolves on
+ * both sides, so it still binds). `missing` = one of them is not there
+ * (ENOENT/ENOTDIR); `unknown` = it could not be inspected, or it escapes.
+ * Certification and target binding for the managed-pin check go through here.
+ */
+export function managedProjectsRoot(home: string):
+  | { state: 'ok'; dir: string }
+  | { state: 'missing' }
+  | { state: 'unknown'; reason: string } {
+  const oc = path.join(home, '.openclaw');
+  const steps = [oc, path.join(oc, 'npm'), path.join(oc, 'npm', 'projects')];
+  const real: string[] = [];
+  for (const p of steps) {
+    try {
+      real.push(fs.realpathSync(p));
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'missing' };
+      return { state: 'unknown', reason: 'OpenClaw\'s managed npm projects folder could not be inspected' };
+    }
+  }
+  const inside = (child: string, parent: string): boolean => {
+    const rel = path.relative(parent, child);
+    return !!rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+  };
+  if (!inside(real[1], real[0])) return { state: 'unknown', reason: 'OpenClaw\'s managed npm folder is not physically inside ~/.openclaw (it is linked elsewhere)' };
+  if (!inside(real[2], real[1])) return { state: 'unknown', reason: 'OpenClaw\'s managed npm projects folder is not physically inside its managed npm folder (it is linked elsewhere)' };
+  return { state: 'ok', dir: real[2] };
+}
 
 /**
  * (c) Any configured `plugins.load.paths` entry. OpenClaw ranks a configured
@@ -721,7 +826,12 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
   // PR A r7 (Sol SF2): every unknown here carries one fixed, path-free reason,
   // as both `why` (the preflight's summary) and `note` (the row's text).
   const unknown = (reason: string): SelectedRealtimeInstall => ({ state: 'unknown', why: reason, note: reason });
-  const entry = row.row.plugins?.find((p) => p && p.pluginId === REALTIME_PLUGIN_ID);
+  // PR A r8 (Sol B2): exactly ONE roster entry for this plugin (ids compared
+  // as OpenClaw normalises them); a second one is a second answer.
+  const entries = (row.row.plugins ?? []).filter((p) => p && policyIdOf(p.pluginId) === REALTIME_PLUGIN_ID);
+  if (entries.length > 1) return unknown('OpenClaw\'s install index lists this plugin more than once');
+  const entry = entries.find((p) => p && p.pluginId === REALTIME_PLUGIN_ID);
+  if (entries.length === 1 && !entry) return unknown('OpenClaw\'s install index lists this plugin under a differently written id');
   const roster = indexPathField(entry?.rootDir);
   if (entry && roster.kind !== 'path') return unknown('OpenClaw\'s install index lists this plugin without a folder this check can use');
   const record = row.row.installRecords?.[REALTIME_PLUGIN_ID];
@@ -749,7 +859,8 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
   if (present.length === 0) {
     return {
       state: 'none',
-      dangling: `the copy OpenClaw's ${named.map((n) => n.evidence).join(' and ')} name${named.length === 1 ? 's' : ''} is not on disk (${named[0].dir})`,
+      // PR A r8 (Sol residual): fixed text — the post-install summary prints it.
+      dangling: `the copy OpenClaw's ${named.map((n) => n.evidence).join(' and ')} name${named.length === 1 ? 's' : ''} is not on disk`,
       danglingDirs: named.map((n) => n.dir),
     };
   }
@@ -833,7 +944,8 @@ export function readManagedPinReplacementEvidence(
     const loadDoubt = configuredLoadPathsDoubt(config.config);
     if (loadDoubt) return unknown(loadDoubt);
   }
-  const index = (options.readIndex ?? readPluginInstallIndexState)(home);
+  const index: ManagedPinIndexState = (options.readIndex ?? readManagedPinIndex)(home);
+  if (index.state === 'conflict') return unknown(`${index.why}, so which copy OpenClaw uses is unknown`);
   if (index.state !== 'ok' && index.state !== 'absent') {
     return unknown('OpenClaw\'s install index could not be read, so whether the plugin is installed, and which copy, is unknown');
   }
@@ -991,14 +1103,13 @@ function malformedPinField(m: Record<string, unknown>): string | null {
 function managedProjectHolding(
   home: string,
   dir: string,
-): { state: 'project'; dir: string } | { state: 'none' } | { state: 'unknown' } {
-  let projects: string;
-  try {
-    projects = fs.realpathSync(path.join(home, '.openclaw', 'npm', 'projects'));
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    return code === 'ENOENT' || code === 'ENOTDIR' ? { state: 'none' } : { state: 'unknown' };
-  }
+): { state: 'project'; dir: string } | { state: 'none' } | { state: 'unknown'; reason?: string } {
+  // PR A r8 (Sol B3): the projects folder must be physically inside the
+  // default npm root (see managedProjectsRoot); one that escapes is unknown.
+  const root = managedProjectsRoot(home);
+  if (root.state === 'missing') return { state: 'none' };
+  if (root.state === 'unknown') return { state: 'unknown', reason: root.reason };
+  const projects = root.dir;
   let real: string;
   try {
     real = fs.realpathSync(dir);
@@ -1082,10 +1193,22 @@ export function readSelectedManagedManifest(
     const holder = managedProjectHolding(home, s.dir);
     if (holder.state === 'project') return at(holder.dir, 'selected');
     if (holder.state === 'none') return { state: 'absent', why: 'not-managed', source: 'selected' };
-    return { state: 'unknown', why: 'project', reason: 'the managed project of the copy OpenClaw selected could not be located', source: 'selected' };
+    return { state: 'unknown', why: 'project', reason: holder.reason ?? 'the managed project of the copy OpenClaw selected could not be located', source: 'selected' };
   }
+  // PR A r8 (Sol B3): a dangling record binds a project only inside a
+  // contained projects folder; one that escapes or cannot be inspected is unknown.
+  const root = managedProjectsRoot(home);
+  if (s.dangling && root.state === 'unknown') return { state: 'unknown', why: 'project', reason: root.reason, source: 'dangling-record' };
   const named = danglingRecordProjectDir(home, evidence);
   if (named) return at(named, 'dangling-record');
+  // PR A r8 (Sol B4): the retired sidecar's veto comes before EVERY absence
+  // verdict below (it never selects or authorises a write).
+  const vetoed = (prefix: string): SelectedManagedManifest | null => {
+    const sidecar = legacySidecarNamesCopy(home);
+    if (sidecar === 'unknown') return { state: 'unknown', why: 'selection', reason: `could not tell which copy OpenClaw selected: ${prefix}, and the retired plugins/installs.json, which can name a copy, could not be read` };
+    if (sidecar === 'yes') return { state: 'unknown', why: 'selection', reason: `could not tell which copy OpenClaw selected: ${prefix}, but the retired plugins/installs.json names a copy of it that exists` };
+    return null;
+  };
   // PR A r3 (Sol B2): install records name copies that are gone, but not one
   // managed project (they disagree, or one is in none). Which folder OpenClaw
   // would use is unknown — an unrelated project on disk is never the primary
@@ -1093,14 +1216,14 @@ export function readSelectedManagedManifest(
   // realtime project on disk at all there is nothing to measure.
   if (s.dangling) {
     const scan = realtimeProjectsOnDisk(home);
-    if (scan === 'none') return { state: 'absent', why: 'not-installed' };
+    if (scan === 'none') return vetoed('OpenClaw\'s install index names a copy of this plugin that is gone') ?? { state: 'absent', why: 'not-installed' };
     return { state: 'unknown', why: 'selection', reason: 'OpenClaw\'s install records name copies that are gone, and not in one managed project, so which project OpenClaw uses is unknown' };
   }
   // PR A r6 (envelope d): `none` with no dangling record is the managed-pin
   // reader's CONFIRMED absence — no index row, and no realtime copy or project
   // under OpenClaw's default roots. No disk resolver (which also reads the
   // retired sidecar) picks a project here.
-  return { state: 'absent', why: 'not-installed' };
+  return vetoed('OpenClaw\'s install index has no entry for this plugin') ?? { state: 'absent', why: 'not-installed' };
 }
 
 /** Where a measured managed manifest came from, as row and message text. */
@@ -1177,7 +1300,10 @@ function danglingRecordProjectDir(home: string, evidence: { selected: SelectedRe
   const real = (p: string): string | null => {
     try { return fs.realpathSync(p); } catch { return null; }
   };
-  const projects = real(path.join(home, '.openclaw', 'npm', 'projects'));
+  // PR A r8 (Sol B3): only a contained projects folder binds (managedProjectsRoot).
+  const root = managedProjectsRoot(home);
+  if (root.state !== 'ok') return null;
+  const projects = root.dir;
   const found = new Set<string>();
   for (const dir of s.danglingDirs) {
     let project: string | null = null;

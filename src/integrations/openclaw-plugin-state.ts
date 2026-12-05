@@ -2,7 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import semver from 'semver';
-import { invokingUserHome, OPENCLAW_HOME_MARKERS } from '../setup/user-home.js';
+import { invokingUserHomeChecked, OPENCLAW_HOME_MARKERS } from '../setup/user-home.js';
 
 /**
  * Reading the OpenClaw realtime plugin's *actually-installed* version.
@@ -401,6 +401,24 @@ const MAX_WALK_DEPTH = 64;
  * holds `.openclaw` (and no override is set, above) it is `absent` —
  * "OpenClaw not detected", exactly as before this PR; otherwise `unknown`
  * with `cause: 'home'`, for doctor and the repair alike.
+ *
+ * PR A r8 (Sol B1): OpenClaw's CLI fills ABSENT environment keys from its
+ * global dotenv files before it resolves any path (dist/cli/run-main.js
+ * `shouldLoadCliDotEnv` → dotenv-D5Yi5oQf.mjs `loadCliDotEnv`, which loads
+ * `<state dir>/.env` and dotenv-global-CMTOIwtJ.mjs's
+ * `~/.config/openclaw/gateway.env`; `loadParsedDotEnvFiles` skips a key the
+ * process already has). So when `~/.openclaw/.env` or
+ * `~/.config/openclaw/gateway.env` sets any of the four selectors to a value
+ * the rules above would refuse, or names one in a form this check does not
+ * read, it is `unknown` with `cause: 'override'`. (A workspace `.env` cannot:
+ * dotenv-C3gkBiDO.mjs blocks every `OPENCLAW_` key there.) The managed-pin
+ * step also launches its OpenClaw children with the four selectors SET to the
+ * certified values, so no dotenv file can move their scope.
+ *
+ * PR A r8 (Sol B4, Opus NIT-1): a probe that fails with anything other than
+ * ENOENT/ENOTDIR is "could not inspect", never "not there": the invoking
+ * user's home lookup and the `.openclaw` probes of the home decision both
+ * answer `unknown` then.
  */
 export type ManagedPinScope =
   | { state: 'ok'; home: string; configPath: string }
@@ -411,21 +429,25 @@ export type ManagedPinScope =
 export interface ManagedPinHomeProbe {
   /** The OS home (`os.homedir()`). */
   osHome(): string | undefined;
-  /** The invoking user's home, as the repair resolves it with no OPENCLAW_HOME. */
-  invokingHome(): string | undefined;
-  /** Does `<home>/.openclaw` exist? */
-  hasOpenClaw(home: string): boolean;
+  /**
+   * The invoking user's home, as the repair resolves it with no OPENCLAW_HOME;
+   * null when a folder that answer depends on could not be inspected (r8).
+   */
+  invokingHome(): string | null | undefined;
+  /** Does `<home>/.openclaw` exist? `'unknown'` when it could not be inspected (r8). */
+  hasOpenClaw(home: string): boolean | 'unknown';
 }
 
 const DEFAULT_HOME_PROBE: ManagedPinHomeProbe = {
   osHome: () => os.homedir(),
-  invokingHome: () => invokingUserHome(OPENCLAW_HOME_MARKERS),
+  invokingHome: () => invokingUserHomeChecked(OPENCLAW_HOME_MARKERS),
   hasOpenClaw: (home) => {
     try {
       fs.statSync(path.join(home, '.openclaw'));
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      return code === 'ENOENT' || code === 'ENOTDIR' ? false : 'unknown';
     }
   },
 };
@@ -451,6 +473,64 @@ export const MANAGED_PIN_CONFIG_LABEL = '~/.openclaw/openclaw.json';
 
 const SCOPE_TAIL_TEXT = `; this check reads only OpenClaw's default home, ~/.openclaw and ${MANAGED_PIN_CONFIG_LABEL}, so the plugin pins and policy were not checked`;
 
+/** The four OpenClaw scope selectors (see {@link resolveManagedPinScope}). */
+const SCOPE_SELECTOR_KEYS = ['OPENCLAW_HOME', 'OPENCLAW_STATE_DIR', 'OPENCLAW_CONFIG_PATH', 'OPENCLAW_PROFILE'] as const;
+/** OpenClaw reads at most this much of a dotenv file (dotenv-global-CMTOIwtJ.mjs `MAX_DOTENV_FILE_BYTES`). */
+const MAX_DOTENV_BYTES = 1048576;
+
+/**
+ * PR A r8 (Sol B1): the selector assignments in OpenClaw's global dotenv
+ * files under `ocHome` (see {@link resolveManagedPinScope}). Only a file that
+ * names a selector at all is parsed, and then strictly: every line must be
+ * blank, a `#` comment, or one single-line `[export ]KEY=value` assignment
+ * (unquoted, or one pair of single or double quotes with no backslash in
+ * double quotes). Anything else — a multi-line or escaped value, `KEY: value`,
+ * a file that cannot be read or is not a regular file, or one larger than
+ * OpenClaw reads — is `unknown` (fail closed). Keys match case-insensitively.
+ * Fixed text, no host path.
+ */
+function dotenvSelectorValues(ocHome: string):
+  | { state: 'ok'; values: Array<{ label: string; key: (typeof SCOPE_SELECTOR_KEYS)[number]; value: string }> }
+  | { state: 'unknown'; text: string } {
+  const files = [
+    { label: '~/.openclaw/.env', file: path.join(ocHome, '.openclaw', '.env') },
+    { label: '~/.config/openclaw/gateway.env', file: path.join(ocHome, '.config', 'openclaw', 'gateway.env') },
+  ];
+  const mention = new RegExp(`(?<![\\w.-])(?:${SCOPE_SELECTOR_KEYS.join('|')})(?![\\w.-])`, 'i');
+  const assignment = /^\s*(?:export\s+)?([\w.-]+)\s*=\s*('[^'\r\n]*'|"[^"\\\r\n]*"|[^#'"`\r\n]*?)\s*(?:#.*)?$/;
+  const values: Array<{ label: string; key: (typeof SCOPE_SELECTOR_KEYS)[number]; value: string }> = [];
+  for (const { label, file } of files) {
+    const startup = `${label}, which OpenClaw's CLI loads at startup,`;
+    let text: string;
+    try {
+      const st = fs.statSync(file);
+      if (!st.isFile()) return { state: 'unknown', text: `${startup} is not a regular file, so whether it moves OpenClaw's home, state, config or profile is unknown` };
+      if (st.size > MAX_DOTENV_BYTES) return { state: 'unknown', text: `${startup} is larger than this check reads, so whether it moves OpenClaw's home, state, config or profile is unknown` };
+      text = fs.readFileSync(file, 'utf-8');
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+      return { state: 'unknown', text: `${startup} could not be read, so whether it moves OpenClaw's home, state, config or profile is unknown` };
+    }
+    if (!mention.test(text)) continue;
+    const unread = { state: 'unknown' as const, text: `${startup} names OpenClaw's home, state, config or profile setting in a form this check does not read` };
+    for (const line of text.split(/\r\n|\r|\n/)) {
+      if (!line.trim() || /^\s*#/.test(line)) continue;
+      const m = assignment.exec(line);
+      if (!m) return unread;
+      const key = SCOPE_SELECTOR_KEYS.find((k) => k === m[1].toUpperCase());
+      if (!key) {
+        if (mention.test(m[1])) return unread;
+        continue;
+      }
+      const raw = m[2];
+      const value = raw.length >= 2 && (raw[0] === '"' || raw[0] === "'") && raw.at(-1) === raw[0] ? raw.slice(1, -1) : raw.trim();
+      values.push({ label, key, value });
+    }
+  }
+  return { state: 'ok', values };
+}
+
 export function resolveManagedPinScope(
   home: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -461,8 +541,6 @@ export function resolveManagedPinScope(
     cause,
     text: `${what}${SCOPE_TAIL_TEXT}`,
   });
-  const relative = (name: string): ManagedPinScope =>
-    unknown(`${name} is a relative path, which OpenClaw resolves against its own working directory`);
   const norm = (v: string | undefined): string | undefined => (v?.trim() ? v.trim() : undefined);
   const tildeRe = /^~(?=$|[\\/])/;
   // `resolveUserPath` against a known home; null = relative to an unknown base.
@@ -481,43 +559,76 @@ export function resolveManagedPinScope(
   const base = norm(env.HOME) ?? norm(env.USERPROFILE) ?? osHome;
   if (!base || !path.isAbsolute(base)) return unknown('the home OpenClaw would use could not be determined', 'home');
 
-  // The four OpenClaw selectors, against OpenClaw's own home.
-  const explicit = norm(env.OPENCLAW_HOME);
-  let ocHome = base;
-  if (explicit) {
-    const resolved = userPath(explicit, base);
-    if (!resolved) return relative('OPENCLAW_HOME');
-    if (comparablePath(resolved) !== comparablePath(base)) return unknown('OPENCLAW_HOME points OpenClaw at a home other than the one it uses by default');
-    ocHome = resolved;
-  }
-  const stateOverride = norm(env.OPENCLAW_STATE_DIR);
-  if (stateOverride) {
-    const resolved = userPath(stateOverride, ocHome);
-    if (!resolved) return relative('OPENCLAW_STATE_DIR');
-    if (comparablePath(resolved) !== comparablePath(path.join(ocHome, '.openclaw'))) return unknown('OPENCLAW_STATE_DIR moves OpenClaw\'s state outside ~/.openclaw');
-  }
-  const profile = norm(env.OPENCLAW_PROFILE);
-  if (profile && profile.toLowerCase() !== 'default') return unknown('OPENCLAW_PROFILE selects a profile whose state is outside ~/.openclaw');
-  const configOverride = norm(env.OPENCLAW_CONFIG_PATH);
-  if (configOverride) {
-    const resolved = userPath(configOverride, ocHome);
-    if (!resolved) return relative('OPENCLAW_CONFIG_PATH');
-    // Literal: no realpath (an alias in another folder moves OpenClaw's roots).
-    const literal = path.join(ocHome, '.openclaw', 'openclaw.json');
-    if (resolved !== literal) {
-      return unknown(comparablePath(resolved) === comparablePath(literal)
-        ? `OPENCLAW_CONFIG_PATH names ${MANAGED_PIN_CONFIG_LABEL} through another path, and OpenClaw takes its plugin folders from the folder that path is in`
-        : `OPENCLAW_CONFIG_PATH names a config other than ${MANAGED_PIN_CONFIG_LABEL}`);
+  // The four OpenClaw selectors, against OpenClaw's own home: the environment
+  // first, then (r8) each dotenv assignment as if it were the only one set.
+  const selectors = (e: NodeJS.ProcessEnv): { doubt: string } | { ocHome: string; explicit: string | undefined } => {
+    const rel = (name: string): { doubt: string } => ({ doubt: `${name} is a relative path, which OpenClaw resolves against its own working directory` });
+    const explicit = norm(e.OPENCLAW_HOME);
+    let ocHome = base;
+    if (explicit) {
+      const resolved = userPath(explicit, base);
+      if (!resolved) return rel('OPENCLAW_HOME');
+      if (comparablePath(resolved) !== comparablePath(base)) return { doubt: 'OPENCLAW_HOME points OpenClaw at a home other than the one it uses by default' };
+      ocHome = resolved;
+    }
+    const stateOverride = norm(e.OPENCLAW_STATE_DIR);
+    if (stateOverride) {
+      const resolved = userPath(stateOverride, ocHome);
+      if (!resolved) return rel('OPENCLAW_STATE_DIR');
+      if (comparablePath(resolved) !== comparablePath(path.join(ocHome, '.openclaw'))) return { doubt: 'OPENCLAW_STATE_DIR moves OpenClaw\'s state outside ~/.openclaw' };
+    }
+    const profile = norm(e.OPENCLAW_PROFILE);
+    if (profile && profile.toLowerCase() !== 'default') return { doubt: 'OPENCLAW_PROFILE selects a profile whose state is outside ~/.openclaw' };
+    const configOverride = norm(e.OPENCLAW_CONFIG_PATH);
+    if (configOverride) {
+      const resolved = userPath(configOverride, ocHome);
+      if (!resolved) return rel('OPENCLAW_CONFIG_PATH');
+      // Literal: no realpath (an alias in another folder moves OpenClaw's roots).
+      const literal = path.join(ocHome, '.openclaw', 'openclaw.json');
+      if (resolved !== literal) {
+        return {
+          doubt: comparablePath(resolved) === comparablePath(literal)
+            ? `OPENCLAW_CONFIG_PATH names ${MANAGED_PIN_CONFIG_LABEL} through another path, and OpenClaw takes its plugin folders from the folder that path is in`
+            : `OPENCLAW_CONFIG_PATH names a config other than ${MANAGED_PIN_CONFIG_LABEL}`,
+        };
+      }
+    }
+    return { ocHome, explicit };
+  };
+  const fromEnv = selectors(env);
+  if ('doubt' in fromEnv) return unknown(fromEnv.doubt);
+  const { ocHome, explicit } = fromEnv;
+  const dotenv = dotenvSelectorValues(ocHome);
+  if (dotenv.state === 'unknown') return unknown(dotenv.text);
+  for (const v of dotenv.values) {
+    if ('doubt' in selectors({ ...env, [v.key]: v.value })) {
+      return unknown(`${v.label}, which OpenClaw's CLI loads at startup, sets ${v.key} to a value other than the default`);
     }
   }
 
   // One home decision (r7): every candidate must name the same folder.
-  const candidates = [base, osHome, explicit ? ocHome : safe(() => probe.invokingHome()), home]
+  // r8 (Sol B4): an invoking-home lookup that could not inspect a folder it
+  // depends on is "could not tell", never a dropped candidate.
+  let invoking: string | undefined;
+  if (!explicit) {
+    let got: string | null | undefined;
+    try {
+      got = probe.invokingHome();
+    } catch {
+      got = null;
+    }
+    if (got === null) return unknown('the invoking user\'s home could not be determined (a folder it depends on could not be inspected)', 'home');
+    invoking = norm(got);
+  }
+  const candidates = [base, osHome, explicit ? ocHome : invoking, home]
     .filter((h): h is string => !!h && path.isAbsolute(h));
   const real = new Set(candidates.map(comparablePath));
   if (real.size > 1) {
-    if (!candidates.some((h) => probe.hasOpenClaw(h))) return { state: 'absent' };
-    return unknown('this command and OpenClaw may use different homes (HOME, the OS home and the invoking user\'s home are not all the same folder, as under sudo)', 'home');
+    // r8 (Sol B4, Opus NIT-1): only a CONFIRMED absence under every
+    // candidate is "not detected"; a probe that could not inspect is not.
+    const found = candidates.map((h) => probe.hasOpenClaw(h));
+    if (found.every((f) => f === false)) return { state: 'absent' };
+    return unknown(`this command and OpenClaw may use different homes (HOME, the OS home and the invoking user's home are not all the same folder, as under sudo)${found.includes(true) ? '' : ', and whether OpenClaw is under one of them could not be checked'}`, 'home');
   }
   return { state: 'ok', home, configPath: path.join(home, '.openclaw', 'openclaw.json') };
 }

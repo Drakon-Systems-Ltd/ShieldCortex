@@ -8843,8 +8843,19 @@ export async function checkOpenClawManagedPinDrift(
       fix: 'Repair\'s managed-pin step will not change anything here.',
     });
   }
-  if (!fs.existsSync(path.join(home, '.openclaw'))) {
-    return { label, status: 'info', message: 'skipped (OpenClaw not detected)' };
+  // PR A r8 (Sol B4): only ENOENT/ENOTDIR is "not detected"; a ~/.openclaw
+  // that cannot be inspected (an access error) is "could not be checked".
+  try {
+    fs.statSync(path.join(home, '.openclaw'));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { label, status: 'info', message: 'skipped (OpenClaw not detected)' };
+    return withInspect({
+      label,
+      status: 'warn',
+      message: 'managed pins could not be checked: ~/.openclaw could not be inspected (an access error, not a missing folder), so whether OpenClaw and the plugin are installed is unknown',
+      fix: 'Repair\'s managed-pin step will not change anything here.',
+    });
   }
   // PR A (F1): the measurement is the managed manifest of the copy OpenClaw
   // SELECTED, not the disk resolver's newest copy (which can be a leftover
@@ -8876,7 +8887,8 @@ export async function checkOpenClawManagedPinDrift(
     }
     const pin = exactPluginPin(pkg.version);
     if (!pin) {
-      return { ...rest, fix: 'Check it: `shieldcortex openclaw status`. Repair will not rewrite the managed pins here: this CLI\'s own version is not exact.' };
+      // PR A r8 (Sol SF): what could not be checked, and the read-only hint.
+      return withInspect({ ...rest, fix: 'Check it: `shieldcortex openclaw status`. Repair will not rewrite the managed pins here: this CLI\'s own version is not exact.' });
     }
     const keep = assessRealtimeReplacement(evidence, pin);
     if (!keep.replace) {
@@ -8888,7 +8900,8 @@ export async function checkOpenClawManagedPinDrift(
           `Repair's safety check said: ${quotedHostText(keep.summary.replace(/^left alone — /, ''))}`,
         fixNoteWithCommands: true,
       };
-      return evidence.selected.state === 'unknown' ? withInspect(refused) : refused;
+      // r8: every refusal for something unknown carries the read-only hint.
+      return evidence.selected.state === 'unknown' || keep.why === 'unknown' ? withInspect(refused) : refused;
     }
     const projectDir = resolveRealtimeProjectDir(home);
     const target = managedManifestTarget(home, evidence, projectDir);
@@ -8899,13 +8912,13 @@ export async function checkOpenClawManagedPinDrift(
     if (target.why === 'no-record' && projectDir) {
       return { ...rest, fix: noRecordPinDoor(home, projectDir, manifest, pkg.version), needsOpenClawCli: { subcommand: 'plugins' } };
     }
-    return {
+    return withInspect({
       ...rest,
       fix: 'Check it: `shieldcortex openclaw status`. Repair will not rewrite the managed pins here: ' +
         (target.why === 'folders-disagree'
           ? 'the managed project holding this manifest is not the one holding the copy OpenClaw selected.'
           : NOT_PLAIN_REFUSAL),
-    };
+    });
   };
   // PR A r3 (Sol B4): `~`-relative against the lexical home or its real path.
   const fileLine = (file: string | undefined): string =>
@@ -8945,7 +8958,11 @@ export async function checkOpenClawManagedPinDrift(
       label,
       status: 'warn',
       message: `realtime plugin is excluded by OpenClaw's plugin policy (${POLICY_EXCLUSION_TEXT[policy.by]})${pinsText()}${manifest ? selectionReason : ''}` + fileText(),
-      fix: `Check it: \`shieldcortex openclaw status\`. Repair does not override OpenClaw's plugin policy; change ${MANAGED_PIN_CONFIG_LABEL} if the plugin should load.`,
+      // PR A r8 (Sol SF): with which copy is selected unknown, the advice is
+      // the read-only inspection — no config change it could not verify.
+      fix: selectionUnknown
+        ? 'Check it: `shieldcortex openclaw status`. Repair does not override OpenClaw\'s plugin policy.'
+        : `Check it: \`shieldcortex openclaw status\`. Repair does not override OpenClaw's plugin policy; change ${MANAGED_PIN_CONFIG_LABEL} if the plugin should load.`,
     };
     return selectionUnknown ? withInspect(excludedRow) : excludedRow;
   }
@@ -8980,7 +8997,8 @@ export async function checkOpenClawManagedPinDrift(
       message: `realtime plugin is DISABLED in OpenClaw config — threat telemetry is not flowing${pinsText()}` + fileText(),
       fix: unmeasuredFix(),
     };
-    return read.state === 'unknown' && read.why === 'selection' ? withInspect(disabledRow) : disabledRow;
+    // r8: an unmeasured manifest is something unknown — the read-only hint always.
+    return read.state === 'unknown' ? withInspect(disabledRow) : disabledRow;
   }
 
   if (risks.length > 0) {
@@ -9025,7 +9043,8 @@ export async function checkOpenClawManagedPinDrift(
       message: `managed pins could not be checked: ${unmeasured()}` + fileLine(read.file),
       fix: unmeasuredFix(),
     };
-    return read.why === 'selection' ? withInspect(row) : row;
+    // r8 (Sol SF): every "could not be checked" ends with the read-only hint.
+    return withInspect(row);
   }
   if (policy.state === 'unknown') {
     return withInspect({
