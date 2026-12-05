@@ -743,7 +743,8 @@ const policyIdOf = (v: unknown): string => (typeof v === 'string' ? v.trim().toL
  * is physically inside the real `~/.openclaw/npm`, which is inside the real
  * `~/.openclaw` (a linked home or a `/var` → `/private/var` alias resolves on
  * both sides, so it still binds). `missing` = one of them is not there
- * (ENOENT/ENOTDIR); `unknown` = it could not be inspected, or it escapes.
+ * (ENOENT only); `unknown` = it could not be inspected (ENOTDIR, any other
+ * error, or a step that is not a folder), or it escapes.
  * Certification and target binding for the managed-pin check go through here.
  */
 export function managedProjectsRoot(home: string):
@@ -1042,6 +1043,19 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
     if (copy.state === 'absent' && !absenceStands(n.dir)) return unknown('the copy OpenClaw\'s install index names could not be read');
     if (copy.state === 'ok') present.push({ ...n, version: copy.version });
   }
+  // r16 (Sol r14 B1): `record` is already normalised as OpenClaw uses it (a
+  // blank `resolvedVersion` is absent, so `version` speaks), and the version
+  // it claims is then `resolvedVersion ?? version`, as native takes it
+  // (managed-handoff-runtime.mjs:180959–180960). A claimed version that is not
+  // an exact semver version is unknown — the check is never skipped.
+  // r17 (Sol r15 B1): checked BEFORE the dangling return below, so a record
+  // whose build is gone cannot carry an unreadable version into a write.
+  const claimed = record?.resolvedVersion ?? record?.version;
+  let recorded: string | null = null;
+  if (claimed !== undefined) {
+    recorded = typeof claimed === 'string' ? semver.valid(claimed) : null;
+    if (!recorded) return unknown('OpenClaw\'s install record names a version this check cannot read');
+  }
   if (present.length === 0) {
     return {
       state: 'none',
@@ -1051,17 +1065,9 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
     };
   }
   const versions = present.map((r) => r.version);
-  // r16 (Sol r14 B1): `record` is already normalised as OpenClaw uses it (a
-  // blank `resolvedVersion` is absent, so `version` speaks), and the version
-  // it claims is then `resolvedVersion ?? version`, as native takes it
-  // (managed-handoff-runtime.mjs:180959–180960). A claimed version that is not
-  // an exact semver version is unknown — the check is never skipped.
-  const claimed = record?.resolvedVersion ?? record?.version;
-  if (claimed !== undefined) {
-    const recorded = typeof claimed === 'string' ? semver.valid(claimed) : null;
-    if (!recorded) return unknown('OpenClaw\'s install record names a version this check cannot read');
-    if (recorded !== versions[0]) return unknown('OpenClaw\'s install record names a different version from the copy it points to');
-  }
+  // Compared with the installed copy only when a copy exists (above, the
+  // claimed version was already found readable).
+  if (recorded !== null && recorded !== versions[0]) return unknown('OpenClaw\'s install record names a different version from the copy it points to');
   const recordPresent = present.some((r) => r.evidence === 'install index record');
   const source = recordPresent && typeof record?.source === 'string' ? record.source : undefined;
   return { state: 'selected', dir: present[0].dir, version: versions[0], evidence: present[0].evidence, ...(source ? { source } : {}) };
@@ -1187,8 +1193,9 @@ export function readManagedPinReplacementEvidence(
 /**
  * What a managed project's `package.json` says, as one of three answers:
  * `present` (read, strict JSON, a JSON object whose pin fields have the
- * shapes npm and OpenClaw write), `absent` (ENOENT/ENOTDIR — it is not
- * there), or `unknown`. `reason` is fixed text; `kind` says which doubt:
+ * shapes npm and OpenClaw write), `absent` (ENOENT only — it is not
+ * there; ENOTDIR or any other error is `unreadable`), or `unknown`.
+ * `reason` is fixed text; `kind` says which doubt:
  *  - `unreadable`: it cannot be read, is not strict JSON, or is an array,
  *    `null` or a primitive;
  *  - `not-plain` (PR A r3, Sol B3): it is not the project's OWN regular file —

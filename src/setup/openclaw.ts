@@ -10,7 +10,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { execSync, spawnSync, type SpawnSyncReturns } from 'child_process';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import semver from 'semver';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { gatewayRestartAdvice, gatewayBootLogAdvice } from './gateway-restart-command.js';
@@ -2980,10 +2980,21 @@ export async function repairOpenClawManagedPins(
     return { status: 'failed', message: `${why}, so ${unchanged}.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
   }
 
-  // r16 (Sol r14 SF1): the pre-checks above, judged again from fresh reads —
-  // null when every one still gives the same answer, else a fixed, path-free
-  // reason. Used between `plugins enable` and the forced install.
-  const preflightStillHolds = (): string | null => {
+  // PR A r17 (TARS design; Sol r15 B2/SHOULD-FIX, folding r16's one-off
+  // re-check): ONE launch gate, called immediately before EVERY OpenClaw
+  // child this step launches — `plugins enable`, the forced install, and the
+  // bare-spec retry inside the shared launcher (through this step's own launch
+  // callback; the shared launcher is unchanged). It judges again, from fresh
+  // reads and in this order: (1) the scope; (2) the config; (3) the policy and
+  // exclusion; (4) which copy the index selects and whether it is linked,
+  // against the originals; (5) the replacement decision; (6) the manifest
+  // binding — the same project folder and file, still a regular file, and its
+  // bytes exactly `expected.manifestSha256` (what this repair wrote; every
+  // launch comes after the write, and a launch before it would pass the
+  // preflight read's sha). Null when all still hold, else a fixed, path-free
+  // reason. A disabled entry is expected to change (the enable), so only an
+  // unknown or an exclusion refuses on policy.
+  const launchGate = (expected: { manifestSha256: string }): string | null => {
     const scopeNow = resolveManagedPinScope(home);
     if (scopeNow.state !== 'ok') return scopeNow.state === 'unknown' ? scopeNow.text : 'OpenClaw is no longer detected for this home';
     const configNow = readManagedPinConfig(home, scopeNow);
@@ -2999,6 +3010,13 @@ export async function repairOpenClawManagedPins(
     if (!targetNow.ok || targetNow.projectDir !== target.projectDir || targetNow.manifestPath !== target.manifestPath || !managedManifestTargetStillHolds(target)) {
       return 'the managed project this repair rewrote is no longer the one holding the copy OpenClaw selects';
     }
+    let shaNow: string;
+    try {
+      shaNow = readBoundManifest(target.manifestPath).sha256;
+    } catch {
+      return 'the managed project\'s package.json could not be read again';
+    }
+    if (shaNow !== expected.manifestSha256) return 'the managed project\'s package.json is no longer exactly what this repair wrote';
     return null;
   };
 
@@ -3063,9 +3081,13 @@ export async function repairOpenClawManagedPins(
   if (staleShieldcortex && selfVersion) workDeps.shieldcortex = selfVersion;
   work.dependencies = workDeps;
   const tmp = path.join(target.projectDir, `.package.json.repair-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+  // r17: the exact bytes written, kept in memory; the launch gate requires the
+  // manifest to still hold them before every child.
+  const writtenText = JSON.stringify(work, null, 2) + '\n';
+  const written = { manifestSha256: createHash('sha256').update(writtenText, 'utf-8').digest('hex') };
   let created = false;
   try {
-    createExclusive(tmp, JSON.stringify(work, null, 2) + '\n', mode, owner);
+    createExclusive(tmp, writtenText, mode, owner);
     created = true;
     if (!managedManifestTargetStillHolds(target)) {
       fs.unlinkSync(tmp);
@@ -3094,36 +3116,65 @@ export async function repairOpenClawManagedPins(
   // 4. Re-enable if it was auto-disabled. PR A (F5): its result is kept — a
   //    failed enable is never reported as "re-enabled" (checked at the end,
   //    after the reinstall, together with a fresh read of the config).
+  // r17: what this run has already changed, for a launch-gate refusal (the
+  // backup is kept; inspection only; no further child runs).
+  let enableRan = false;
+  let firstInstallRan = false;
+  const gateRefusal = (blocked: string, doubt: string): ManagedPinRepairResult => {
+    const done = ['the managed manifest was rewritten'];
+    if (enableRan) done.push('the enable ran');
+    if (firstInstallRan) done.push('the first install attempt ran');
+    const doneText = done.length === 1 ? done[0] : `${done.slice(0, -1).join(', ')} and ${done[done.length - 1]}`;
+    const lead = firstInstallRan
+      ? `The first install attempt ran (OpenClaw refused its \`npm:\` source), but what this repair checked before it no longer holds, so ${blocked} did not run`
+      : enableRan
+        ? `\`openclaw plugins enable ${pluginId}\` ran, but what this repair checked before it no longer holds, so ${blocked} did not run`
+        : `What this repair checked before it no longer holds, so ${blocked} did not run`;
+    return { status: 'failed', message: `${lead}: ${doubt}. Files were changed by this run (${doneText}); the manifest backup is kept at ${manifestPath}.repair-backup-${ts}. ${MANAGED_PIN_INSPECT_HINT}` };
+  };
   let enableFailed: string | null = null;
   if (disabled) {
+    const doubt = launchGate(written);
+    if (doubt) return gateRefusal(`\`openclaw plugins enable ${pluginId}\` and the reinstall`, doubt);
+    enableRan = true;
     const enabled = runOpenClaw(openclawBin, ['plugins', 'enable', pluginId], { env: spawnEnv, timeout: 30000 });
     if (enabled.status !== 0) {
       // Fixed text only: the child's output can carry host text.
       enableFailed = enabled.error ? 'it could not be run' : enabled.signal ? `stopped by ${enabled.signal}` : `exit ${String(enabled.status)}`;
     }
-    // r16 (Sol r14 SF1): the enable child reads fresh metadata and can write
-    // the config (an operator can edit it meanwhile too), so the evidence the
-    // checks above judged is judged AGAIN before the forced install: scope,
-    // policy and exclusion, load paths and state backend, which copy the
-    // index selects and whether it is linked, the replacement decision, and
-    // the manifest target. Anything changed or now unknown refuses: the
-    // install does not run, the backup is kept, and the message says what
-    // already changed (the manifest rewrite and the enable).
-    const doubt = preflightStillHolds();
-    if (doubt) {
-      return { status: 'failed', message: `\`openclaw plugins enable ${pluginId}\` ran, but what this repair checked before it no longer holds, so the reinstall did not run: ${doubt}. Files were changed by this run (the managed manifest was rewritten and the enable ran); the manifest backup is kept at ${manifestPath}.repair-backup-${ts}. ${MANAGED_PIN_INSPECT_HINT}` };
-    }
+    // r16 (Sol r14 SF1) → r17: the enable child reads fresh metadata and can
+    // write the config (an operator can edit it meanwhile too); the launch
+    // gate below judges everything again before the forced install.
   }
 
   // 5. Reinstall so OpenClaw recomputes a consistent manifest (re-derives the
   //    stripped pins at the override version — no more drift).
+  //    r17: every install child — the first one and the shared launcher's one
+  //    bare-spec retry — goes through the launch gate first. A refusal returns
+  //    a marker in place of a child result: on the first launch it counts as
+  //    success to the shared launcher (so no retry is considered), on the
+  //    retry it is the result. Either way no child runs after it.
   console.log(`  - reinstalling: ${installCommand}`);
+  const gate: { doubt: string | null } = { doubt: null };
+  const gatedResult = { status: 0, stdout: '', stderr: '', signal: null } as unknown as SpawnSyncReturns<string>;
   const { result: reinstall, args: ranArgs } = runWithNpmSourceFallbackSync(
     realtimePluginInstallArgs(pin),
-    (args) => runOpenClaw(openclawBin, args, { env: spawnEnv, timeout: 180000 }),
-    (r) => (r.status === 0 ? null : spawnOutcome(r)),
+    (args) => {
+      const doubt = launchGate(written);
+      if (doubt) {
+        gate.doubt = doubt;
+        return gatedResult;
+      }
+      const r = runOpenClaw(openclawBin, args, { env: spawnEnv, timeout: 180000 });
+      firstInstallRan = true;
+      return r;
+    },
+    (r) => (r === gatedResult || r.status === 0 ? null : spawnOutcome(r)),
     bareRetryBudget,
   );
+  if (gate.doubt !== null) {
+    return gateRefusal(firstInstallRan ? 'the retry with the bare package name' : 'the reinstall', gate.doubt);
+  }
   if (reinstall.status !== 0) {
     const out = `${reinstall.stderr ?? ''}${reinstall.stdout ?? ''}`.trim().split('\n').slice(-4).join('\n');
     return { status: 'failed', message: `Reinstall failed after reconciling the manifest:\n${out}\nManifest backup: ${manifestPath}.repair-backup-${ts}` };
