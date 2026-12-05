@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **A one-tap approval is checked against the exact call record of the block it was issued for (#1216).** One-tap approval is still not wired up end to end; this changes the approvals store it will use. A tap is now granted only when the exact call record kept for its own action id is present, of the current version, and the same call the tap names, and the store checks this again inside its own lock. A block that has no such record (one recorded by a ShieldCortex from before #1214) or a different one is refused, and nothing is approved. A record kept for an action id that is no longer in the block's list of action ids, as an older ShieldCortex can leave one, is no longer used by a tap, an approval card or `approve --denial`. Approvals whose record is current work as before.
+
 ## [5.23.0] - 2026-12-05
 
 This release makes the Claude Code PreToolUse hook fail closed. `shieldcortex setup claude`, `update` and `repair` write `onFailure: "block"` on the hook entry, which Claude Code applies from 2.1.295 (per the Claude Code changelog), and with the guard enabled the hook denies a request it cannot parse or read in full. The Hermes outage fallback blocks a surface too long to read in full. Retry approvals now work for MCP tools (#1214). On Linux, an OpenClaw session can re-enter a lease its own Claude CLI child holds when host state proves the hold is that session's (refs #854, partial). The live production audit is clear with no waivers (#1201), and Intel Macs no longer get local embeddings. Action Guard and outage-fallback row checks use linear scans with no verdict change. The release also adds an internal command model lexer and tree types that are not imported by the live classifier or exposed as a public package export, and repository pull-request approval CI changes that do not affect packaged behavior.
