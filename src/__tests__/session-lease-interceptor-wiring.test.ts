@@ -162,3 +162,28 @@ describe('#854 r6 (Sol N-3) — the tamper-evidence log keeps a round trip\'s re
     expect(lines[0]).toContain(`(${H0.slice(0, 12)} → ${H1.slice(0, 12)})`);
   });
 });
+
+describe('#854 r7 (Sol N-1) — non-contiguous observations are logged as both, not joined', () => {
+  it('A -> B; then C -> D', async () => {
+    const warns: string[] = [];
+    const i = createInterceptor(
+      {
+        ...DEFAULT_CONFIG,
+        actionGuard: { enabled: true, enforce: true, autoApprove: [] },
+        logger: { info: () => {}, warn: (m: string) => warns.push(m) },
+      } as never,
+      okPipeline as never,
+      {
+        evaluateToolCall: allowAll as never,
+        checkActionLease: (() => ({
+          scope: 'npm-publish', decision: { verdict: 'allow', reason: 'ok' },
+          ledgerChanged: { fromHash: 'a'.repeat(64), toHash: 'b'.repeat(64), later: { fromHash: 'c'.repeat(64), toHash: 'd'.repeat(64) } },
+        })) as never,
+      },
+    );
+    await i.handleToolCall({ toolName: 'Bash', arguments: { command: 'npm publish' }, sessionId: 's-1' });
+    const lines = warns.filter((w) => w.includes('DECISIONS.md changed'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(`(${'a'.repeat(12)} → ${'b'.repeat(12)}; then ${'c'.repeat(12)} → ${'d'.repeat(12)})`);
+  });
+});

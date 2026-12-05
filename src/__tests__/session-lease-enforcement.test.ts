@@ -367,28 +367,73 @@ try { record = JSON.parse(readFileSync(join(home, '.shieldcortex', 'leases', 'le
 harness.kill('SIGKILL');
 await exited;
 const peer = spawnSync(process.execPath, [hookPath], { input: input('session-b'), env, encoding: 'utf8' });
-out({ harnessPid: harness.pid, first, record, peerStdout: peer.stdout, peerStatus: peer.status });
+let after = null;
+try { after = JSON.parse(readFileSync(join(home, '.shieldcortex', 'leases', 'leases.json'), 'utf8')).leases['npm-publish']; } catch {}
+out({ harnessPid: harness.pid, first, record, peerStdout: peer.stdout, peerStatus: peer.status, after });
 `;
 
-describe('#854 r6 — a persistent harness whose parent is pid 1 is still reaped after it crashes (Sol B-1, real reader)', () => {
-  itUnsharePid('separate pid namespace: real pidNs/pidStart recorded for the pid-1-parented harness; after it exits the peer is allowed', () => {
-    writeFileSync(join(home, 'pid1-harness.mjs'), PID1_HARNESS);
-    writeFileSync(join(home, 'pid1-manager.mjs'), PID1_MANAGER);
-    const run = spawnSync('unshare', ['-Ur', '-p', '-f', '--mount-proc', process.execPath, join(home, 'pid1-manager.mjs'),
-      HOOK_PATH, home, DIST_ROOT, join(home, 'pid1-harness.mjs')], { encoding: 'utf8', timeout: 60000 });
-    const line = run.stdout.split('\n').find((l) => l.startsWith('{'));
-    if (!line) throw new Error(`namespace run produced no result (status ${run.status}): ${run.stderr.slice(0, 2000)}`);
-    const res = JSON.parse(line) as {
-      error?: string; harnessPid: number; first: { ppid: number; pid: number; out: string };
-      record: Record<string, unknown> | null; peerStdout: string;
-    };
-    expect(res.error).toBeUndefined();
-    expect(res.first.ppid).toBe(1); // the harness's parent IS the namespace's pid 1
+type Pid1Run = {
+  error?: string; harnessPid: number; first: { ppid: number; pid: number; out: string; code: number | null };
+  record: Record<string, unknown> | null; peerStdout: string; peerStatus: number | null; after: Record<string, unknown> | null;
+};
+
+/**
+ * Run the manager as pid 1 of a fresh pid namespace with the harness script
+ * written at `harnessRel` (inside `home`, in an ESM directory). Every exit is
+ * checked: the unshare run itself, the harness's hook, and the peer's hook.
+ */
+function runAsPid1Harness(harnessRel: string): Pid1Run {
+  const harnessPath = join(home, harnessRel);
+  mkdirSync(dirname(harnessPath), { recursive: true });
+  writeFileSync(join(dirname(harnessPath), 'package.json'), '{"type":"module"}\n');
+  writeFileSync(harnessPath, PID1_HARNESS);
+  writeFileSync(join(home, 'pid1-manager.mjs'), PID1_MANAGER);
+  const run = spawnSync('unshare', ['-Ur', '-p', '-f', '--mount-proc', process.execPath, join(home, 'pid1-manager.mjs'),
+    HOOK_PATH, home, DIST_ROOT, harnessPath], { encoding: 'utf8', timeout: 60000 });
+  const line = run.stdout.split('\n').find((l) => l.startsWith('{'));
+  if (!line) throw new Error(`namespace run produced no result (status ${run.status}): ${run.stderr.slice(0, 2000)}`);
+  const res = JSON.parse(line) as Pid1Run;
+  expect(res.error).toBeUndefined();
+  expect(run.status).toBe(0);
+  // Both hooks ran to completion (a hook that crashed or never reached the
+  // lease gate does not exit 0 with a decision behind it).
+  expect(res.first.code).toBe(0);
+  expect(res.peerStatus).toBe(0);
+  expect(res.first.ppid).toBe(1); // the harness's parent IS the namespace's pid 1
+  return res;
+}
+
+describe('#854 r6/r7 — a harness whose parent is pid 1: reaped after it crashes only when positively a Claude CLI (Sol B-1, real reader)', () => {
+  // r7: the harness is a script NAMED `claude` run by node — a recognised
+  // Claude CLI launch shape (the r6 fixture was `node <home>/pid1-harness.mjs`,
+  // which is not one, and is now the negative case below).
+  itUnsharePid('separate pid namespace: a claude-shaped harness with parent pid 1 is verified (real pidNs/pidStart); after it exits the peer ACQUIRES', () => {
+    const res = runAsPid1Harness(join('pid1-claude', 'claude'));
     expect(decisionOf({ stdout: res.first.out, stderr: '', code: 0 }).permissionDecision).not.toBe('deny');
     expect(res.record?.pid).toBe(res.harnessPid);
     expect(String(res.record?.pidNs)).toMatch(/^pid:\[\d+\]$/);
     expect(typeof res.record?.pidStart).toBe('number');
+    // The peer reached the lease gate and took the slot: a new generation
+    // under a different holder (an absent denial alone would also pass for
+    // a peer that never reached the gate).
     expect(decisionOf({ stdout: res.peerStdout, stderr: '', code: 0 }).permissionDecision).not.toBe('deny');
+    expect(res.after).toBeTruthy();
+    expect(res.after?.holder).not.toBe(res.record?.holder);
+    expect(res.after?.token).not.toBe(res.record?.token);
+  }, 60000);
+
+  itUnsharePid('separate pid namespace: a harness that is NOT a recognised Claude CLI shape with parent pid 1 records no pid, and still binds after it exits', () => {
+    const res = runAsPid1Harness(join('pid1-other', 'harness.mjs'));
+    expect(decisionOf({ stdout: res.first.out, stderr: '', code: 0 }).permissionDecision).not.toBe('deny');
+    expect(res.record?.pid).toBeNull();
+    expect(res.record?.pidNs).toBe('unverified');
+    expect(res.record?.pidStart).toBeUndefined();
+    const peer = decisionOf({ stdout: res.peerStdout, stderr: '', code: 0 });
+    expect(peer.permissionDecision).toBe('deny');
+    expect(peer.permissionDecisionReason).toMatch(/could not identify its long-lived holder process/);
+    expect(peer.permissionDecisionReason).not.toMatch(/pid \d/);
+    expect(res.after?.holder).toBe(res.record?.holder);
+    expect(res.after?.token).toBe(res.record?.token);
   }, 60000);
 });
 

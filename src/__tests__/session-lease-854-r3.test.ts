@@ -1161,3 +1161,74 @@ describe('#854 r6 item 4 — a ledger round trip keeps its real transitions (Sol
     expect(res?.ledgerChanged?.viaHash).not.toBe(res?.ledgerChanged?.fromHash);
   });
 });
+
+// ── fold r7 (seat r5 findings at 482b6367) ──────────────────────────────────
+
+describe('#854 r7 (Sol N-1) — two ledger observations are joined only when contiguous', () => {
+  type Change = { fromHash: string; viaHash?: string; toHash: string; later?: { fromHash: string; toHash: string } };
+  itTimeNs('A -> B at the first gate, another gate records C, the retry sees C -> D: both observations, not A -> B -> D', async () => {
+    writeFileSync(join(stateDir, 'DECISIONS.md'), '# decisions\n| OPEN | A |\n');
+    writeRealHold(await idleChild());
+    evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('baseline'), dir: stateDir });
+    writeFileSync(join(stateDir, 'DECISIONS.md'), '# decisions\n| OPEN | B |\n');
+    const { gates, check } = bridgedPlane({
+      duringProof: () => {
+        writeFileSync(join(stateDir, 'DECISIONS.md'), '# decisions\n| OPEN | C |\n');
+        // An ordinary gate of another session records C as the baseline.
+        evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('interleaved'), dir: stateDir });
+        writeFileSync(join(stateDir, 'DECISIONS.md'), '# decisions\n| OPEN | D |\n');
+      },
+    });
+    const res = await check() as (Gate & { ledgerChanged?: Change });
+    const first = (gates[0] as { ledgerChanged?: Change }).ledgerChanged;
+    const second = (gates[1] as { ledgerChanged?: Change }).ledgerChanged;
+    expect(first && second).toBeTruthy();
+    expect(second?.fromHash).not.toBe(first?.toHash);
+    expect(res?.decision.verdict).toBe('allow');
+    expect(res?.ledgerChanged).toEqual({
+      fromHash: first?.fromHash, toHash: first?.toHash, later: { fromHash: second?.fromHash, toHash: second?.toHash },
+    });
+    expect(res?.ledgerChanged?.viaHash).toBeUndefined();
+  });
+});
+
+describe('#854 r7 (Sol N-2) — an interim (r5) unverified record that carries a numeric pid never prints it', () => {
+  const writeInterim = (pid: number) =>
+    writeLease({ holder: keyFor(A), pid, pidNs: 'unverified', timeNs: 'unverified' });
+
+  itLinux('store refusal: held, binds until expiry, no "pid N"; the hold handed on has no pid', async () => {
+    writeInterim(await idleChild());
+    const gate = evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('someone-else'), dir: stateDir }) as
+      (Gate & { held?: { pid: number | null } });
+    expect(gate?.decision.verdict).toBe('held');
+    expect(gate?.decision.reason).toMatch(/could not identify its long-lived holder process/);
+    expect(gate?.decision.reason).not.toMatch(/pid \d/);
+    expect(gate?.held?.pid).toBeNull();
+  });
+
+  itLinux('a dead interim pid is still not reaped (the marker binds), and still not printed', async () => {
+    const pid = await idleChild();
+    process.kill(pid, 'SIGKILL');
+    await new Promise((r) => setTimeout(r, 100));
+    writeInterim(pid);
+    const gate = evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('someone-else'), dir: stateDir });
+    expect(gate?.decision.verdict).toBe('held');
+    expect(gate?.decision.reason).not.toMatch(/pid \d/);
+  });
+
+  itLinux('plugin refusal: "binds until the hold expires", no "pid N"', async () => {
+    writeInterim(await idleChild());
+    const { check } = bridgedPlane({ prove: async () => ({ verdict: 'unproven', why: "the hold's writer could not identify its long-lived holder process" }) });
+    const res = await check();
+    expect(res?.decision.verdict).toBe('unknown');
+    expect(res?.decision.reason).toMatch(/binds until the hold expires/);
+    expect(res?.decision.reason).not.toMatch(/pid \d/);
+  });
+
+  itTimeNs('control: an ordinary hold still names its pid', async () => {
+    const pid = await idleChild();
+    writeRealHold(pid);
+    const gate = evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('someone-else'), dir: stateDir });
+    expect(gate?.decision.reason).toMatch(new RegExp(`pid ${pid}\\b`));
+  });
+});

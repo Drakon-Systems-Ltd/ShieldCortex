@@ -42,11 +42,12 @@ describe('#553 harness pid ancestor walk', () => {
 // what the fallback models — so each case fails there by assertion.
 // @ts-ignore no declaration is emitted for scripts outside the TS build
 import * as harness from '../../scripts/lib/harness-pid.mjs';
+import * as crossPlane from '../defence/iron-dome/session-lease-cross-plane.js';
 
 type Holder = { pid: number; verified: boolean };
 type HolderOpts = {
   parentPid?: number; read?: (pid: number) => Ancestor | null; maxHops?: number;
-  platform?: string; viewIsOwn?: () => boolean;
+  platform?: string; viewIsOwn?: () => boolean; isHarness?: (argv: string[]) => boolean;
 };
 const h = harness as unknown as {
   resolveHarnessPid: (p?: number, r?: unknown, m?: number) => number;
@@ -130,9 +131,15 @@ const procTable = (rows: Record<number, { ppid: number; argv: string[]; comm?: s
     ? `${m[1]} (${row.comm ?? 'node'}) S ${row.ppid} ${m[1]} ${m[1]} 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 777 0 0`
     : Buffer.from(`${row.argv.join('\0')}\0`);
 };
-const readerHolder = (rows: Record<number, { ppid: number; argv: string[] }>, parentPid: number) => {
+// r7: the hook hands the walk the cross-plane module's recogniser; the tests
+// use the same export. Read loosely so this file still loads on a tree that
+// predates it (there every boundary case fails by assertion, not import).
+const isClaudeLaunchShape = (crossPlane as unknown as { isClaudeLaunchShape?: (argv: unknown) => boolean }).isClaudeLaunchShape
+  ?? (() => false);
+const readerHolder = (rows: Record<number, { ppid: number; argv: string[] }>, parentPid: number,
+  isHarness: ((argv: string[]) => boolean) | undefined = isClaudeLaunchShape) => {
   const read = (pid: number) => r6.readAncestor(pid, procTable(rows));
-  return holderOf({ parentPid, read, platform: 'linux', viewIsOwn: () => true });
+  return holderOf({ parentPid, read, platform: 'linux', viewIsOwn: () => true, isHarness });
 };
 
 describe('#854 r6 — a readable candidate whose parent is PID 1 is a valid stopping point (reader boundary)', () => {
@@ -143,8 +150,10 @@ describe('#854 r6 — a readable candidate whose parent is PID 1 is a valid stop
       .toEqual({ ppid: 1, argv: ['/usr/bin/node', '/srv/harness.mjs'] });
   });
 
-  linuxIt('a persistent harness whose parent is PID 1 is the verified holder', () => {
-    expect(readerHolder({ 9000001: { ppid: 1, argv: ['/usr/bin/node', '/srv/harness.mjs'] } }, 9000001))
+  // r7 (changed expectation): a harness at the init boundary must be
+  // POSITIVELY a Claude CLI shape — r6 accepted `node /srv/harness.mjs`.
+  linuxIt('a persistent, claude-shaped harness whose parent is PID 1 is the verified holder', () => {
+    expect(readerHolder({ 9000001: { ppid: 1, argv: ['/usr/bin/node', '/srv/bin/claude', '-p'] } }, 9000001))
       .toEqual({ pid: 9000001, verified: true });
   });
 
@@ -170,5 +179,78 @@ describe('#854 r6 — a readable candidate whose parent is PID 1 is a valid stop
     expect(r6.readAncestor(9000009, table)).toBeNull();
     holderOf({ parentPid: 9000002, read, platform: 'linux', viewIsOwn: () => true });
     expect(reads).not.toContain(1);
+  });
+});
+
+// #854 r7 (Sol B-1 at 482b6367): POSITIVE identification at the init
+// boundary. Not being on the transient list is not identification: where the
+// candidate's parent is PID 1 (or 0), only a recognised Claude CLI launch
+// shape — the cross-plane module's own recogniser, shape only — is the
+// harness. Everything else there stays unverified (the hook then records no
+// pid). Away from the boundary the walk is unchanged.
+describe('#854 r7 — at the init boundary only a positively identified harness is evidence', () => {
+  const linuxIt = process.platform === 'linux' ? it : it.skip;
+  const at = (ppid: number, argv: string[]) => readerHolder({ 9000001: { ppid, argv } }, 9000001);
+
+  linuxIt('positive controls: native `claude`, `node …/claude`, `node …/@anthropic-ai/claude-code/cli.js` with parent PID 1 are verified', () => {
+    expect(at(1, ['/usr/local/bin/claude'])).toEqual({ pid: 9000001, verified: true });
+    expect(at(1, ['/usr/bin/node', '/home/u/.npm/bin/claude', '-p', '--session-id', 'x'])).toEqual({ pid: 9000001, verified: true });
+    expect(at(1, ['node', '/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js'])).toEqual({ pid: 9000001, verified: true });
+  });
+
+  const negatives: Array<[string, string[]]> = [
+    ['a fish `-c` wrapper (not on the transient list)', ['/usr/bin/fish', '-c', 'claude -p']],
+    ['a bash `-c` wrapper', ['/bin/bash', '-c', 'claude -p; true']],
+    ['the hook launcher under a versioned node basename', ['/opt/node/bin/node24', '/usr/lib/node_modules/shieldcortex/dist/index.js', 'hook', 'pre-tool']],
+    ['an unknown binary', ['/opt/acme/bin/harness', '--serve']],
+    ['node running some other script', ['/usr/bin/node', '/srv/harness.mjs']],
+    ['a versioned node running the claude script (shape is exact)', ['/opt/node/bin/node24', '/srv/bin/claude']],
+  ];
+  for (const [what, argv] of negatives) {
+    linuxIt(`negative at PPID 1 — ${what}: unverified (the hook records no pid)`, () => {
+      expect(at(1, argv)).toEqual({ pid: 9000001, verified: false });
+    });
+  }
+
+  linuxIt('PPID 0 (a parent outside this namespace) is the boundary too: an unknown program is unverified; a claude-shaped one is verified', () => {
+    expect(at(0, ['/opt/acme/bin/harness'])).toEqual({ pid: 9000001, verified: false });
+    expect(at(0, ['/usr/local/bin/claude'])).toEqual({ pid: 9000001, verified: true });
+  });
+
+  linuxIt('parentLink 0 is never a usable next hop: a transient candidate whose parent is 0 stops unverified, and pid 0 is never read', () => {
+    const reads: number[] = [];
+    const table = procTable({ 9000002: { ppid: 0, argv: ['/bin/sh', '-c', 'x'] } });
+    const read = (pid: number) => { reads.push(pid); return r6.readAncestor(pid, table); };
+    expect(holderOf({ parentPid: 9000002, read, platform: 'linux', viewIsOwn: () => true, isHarness: isClaudeLaunchShape }))
+      .toEqual({ pid: 9000002, verified: false });
+    expect(reads).toEqual([9000002]);
+  });
+
+  linuxIt('fail closed: with no recogniser (an older dist) or one that throws, even a claude-shaped harness at the boundary is unverified', () => {
+    const row = { 9000001: { ppid: 1, argv: ['/usr/local/bin/claude'] } };
+    const read = (pid: number) => r6.readAncestor(pid, procTable(row));
+    expect(holderOf({ parentPid: 9000001, read, platform: 'linux', viewIsOwn: () => true })).toEqual({ pid: 9000001, verified: false });
+    expect(holderOf({ parentPid: 9000001, read, platform: 'linux', viewIsOwn: () => true, isHarness: () => { throw new Error('x'); } }))
+      .toEqual({ pid: 9000001, verified: false });
+  });
+
+  linuxIt('control: away from the boundary the walk is unchanged — a non-Claude persistent ancestor with a real parent is verified', () => {
+    expect(readerHolder({ 9000001: { ppid: 9000000, argv: ['/opt/acme/bin/harness'] } }, 9000001)).toEqual({ pid: 9000001, verified: true });
+    const read = (pid: number) => r6.readAncestor(pid, procTable({ 9000001: { ppid: 9000000, argv: ['/opt/acme/bin/harness'] } }));
+    expect(holderOf({ parentPid: 9000001, read, platform: 'linux', viewIsOwn: () => true })).toEqual({ pid: 9000001, verified: true });
+  });
+
+  linuxIt('control: an unauthenticated view is never evidence, even for a claude-shaped harness at the boundary', () => {
+    const read = (pid: number) => r6.readAncestor(pid, procTable({ 9000001: { ppid: 1, argv: ['/usr/local/bin/claude'] } }));
+    expect(holderOf({ parentPid: 9000001, read, platform: 'linux', viewIsOwn: () => false, isHarness: isClaudeLaunchShape }))
+      .toEqual({ pid: 9000001, verified: false });
+  });
+
+  it('the recogniser is the cross-plane module\'s (shape only, malformed input is false)', () => {
+    expect(isClaudeLaunchShape(['claude'])).toBe(true);
+    expect(isClaudeLaunchShape(['/bin/sh', '-c', 'claude'])).toBe(false);
+    expect(isClaudeLaunchShape([])).toBe(false);
+    expect(isClaudeLaunchShape('claude')).toBe(false);
+    expect(isClaudeLaunchShape([1, 2])).toBe(false);
   });
 });
