@@ -186,7 +186,7 @@ const exitEvents = (): string[] => events.filter((e) => e.startsWith('exit:'));
 
 describe('#1204 remember leaves a usable vector behind', () => {
   let dir: string;
-  let errorSpy: ReturnType<typeof jest.spyOn>;
+  let errorSpy: jest.SpiedFunction<typeof console.error>;
   const savedDb = process.env.CLAUDE_MEMORY_DB;
   const savedSkip = process.env.SHIELDCORTEX_SKIP_EMBEDDINGS;
 
