@@ -400,7 +400,8 @@ describe.each(['new', 'legacy'] as const)('#260 r12: managed-pin repair writes o
     baseConfig(selected.dir);
     const manifest = path.join(selected.root, 'package.json');
     fs.chmodSync(manifest, 0o640);
-    const original = JSON.parse(fs.readFileSync(manifest, 'utf-8')) as Record<string, unknown>;
+    // PR A r18 (Sol r16 B1): the backup is the exact bytes read, not a reserialisation (changed expectation).
+    const original = fs.readFileSync(manifest);
 
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
 
@@ -409,7 +410,7 @@ describe.each(['new', 'legacy'] as const)('#260 r12: managed-pin repair writes o
     expect(fs.statSync(manifest).mode & 0o777).toBe(0o640);
     expect(fs.readFileSync(manifest, 'utf-8')).toBe(JSON.stringify({ dependencies: {}, overrides: { peer: '2.0.0' } }, null, 2) + '\n');
     const [backup] = backups(selected.root);
-    expect(fs.readFileSync(path.join(selected.root, backup), 'utf-8')).toBe(JSON.stringify(original, null, 2));
+    expect(fs.readFileSync(path.join(selected.root, backup)).equals(original)).toBe(true);
     expect(fs.readdirSync(selected.root).filter((f) => f.endsWith('.tmp'))).toEqual([]);
   });
 });
@@ -544,14 +545,15 @@ describe.each(['new', 'legacy'] as const)('#260 r13: managed-pin repair rewrites
     writeIndex(layout, selected.dir, SELF());
     baseConfig(selected.dir);
     const manifest = path.join(selected.root, 'package.json');
-    const original = JSON.parse(fs.readFileSync(manifest, 'utf-8')) as Record<string, unknown>;
+    // PR A r18 (Sol r16 B1): the backup is the exact bytes read, not a reserialisation (changed expectation).
+    const original = fs.readFileSync(manifest);
 
     const result = await raceAt(selected.root, atTmp, () => {});
 
     expect(result.message).toMatch(/Manifest reconciled, but `openclaw` is not on PATH/);
     expect(fs.readFileSync(manifest, 'utf-8')).toBe(JSON.stringify({ dependencies: {}, overrides: { peer: '2.0.0' } }, null, 2) + '\n');
     const [backup] = backups(selected.root);
-    expect(fs.readFileSync(path.join(selected.root, backup), 'utf-8')).toBe(JSON.stringify(original, null, 2));
+    expect(fs.readFileSync(path.join(selected.root, backup)).equals(original)).toBe(true);
     expect(tmps(selected.root)).toEqual([]);
   });
 });
