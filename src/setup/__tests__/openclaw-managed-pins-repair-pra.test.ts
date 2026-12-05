@@ -3893,6 +3893,38 @@ describe('PR A r14: every object the managed-pin check consumes has OpenClaw 202
     expect(snapshot()).toEqual(before);
     expect(fake.runs).toEqual([]);
   });
+  it('Sol r12 NIT (the dangling path): the index names a copy under something that is not a folder, nothing else installed — could not be checked, never "not installed"', async () => {
+    const blocker = path.join(home, 'blocker');
+    put(blocker, 'a regular file where a folder is expected');
+    writeIndex(path.join(blocker, 'node_modules', '@drakon-systems', 'shieldcortex-realtime'), SELF());
+    openclawJson(true);
+    fake.bin = runner();
+    const before = snapshot();
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect({ row: row.status, repair: result.status }).toEqual({ row: 'warn', repair: 'failed' });
+    expect(snapshot()).toEqual(before);
+    expect(fake.runs).toEqual([]);
+  });
+  it('Sol r12 NIT (the dangling path): a dangling index and ~/.openclaw/npm/projects is a regular file — could not be checked, never "not installed"', async () => {
+    const gone = path.join(projects(), 'drakon-systems-shieldcortex-realtime-aaa', 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
+    put(projects(), 'not a directory');
+    writeIndex(gone, SELF());
+    openclawJson(true);
+    fake.bin = runner();
+    const before = snapshot();
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect({ row: row.status, repair: result.status }).toEqual({ row: 'warn', repair: 'failed' });
+    expect(snapshot()).toEqual(before);
+    expect(fake.runs).toEqual([]);
+  });
+  it('control (NIT, the dangling path): the index names a copy that is truly gone, nothing else installed — still info / not installed', async () => {
+    writeIndex(path.join(home, 'gone', 'node_modules', '@drakon-systems', 'shieldcortex-realtime'), SELF());
+    openclawJson(true);
+    expect((await checkOpenClawManagedPinDrift(home)).status).toBe('info');
+    expect((await repairOpenClawManagedPins(home, undefined, fake.deps)).status).toBe('not-installed');
+  });
   it('control (NIT): a stray file in the managed npm projects folder, nothing installed — still info / not installed (read from the entry, not folded from ENOTDIR)', async () => {
     openclawJson(true);
     put(path.join(projects(), '.DS_Store'), 'x');
