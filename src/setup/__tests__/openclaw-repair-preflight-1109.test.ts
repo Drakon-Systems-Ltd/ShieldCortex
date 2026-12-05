@@ -113,6 +113,8 @@ const recordedNpmInstall = (version: string, extra: Record<string, unknown> = {}
   const dir = path.join(root, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version }));
+  // PR A r22 (Sol r20 B1): a realistic copy carries its plugin manifest, whose id names this plugin.
+  fs.writeFileSync(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version }));
   fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'project', dependencies: { [PKG]: version }, ...extra }));
   writeJson('plugins/installs.json', { installRecords: { [ID]: { source: 'npm', installPath: dir } } });
   // PR A r7 (Sol B2): the managed-pin step certifies only with a config file.

@@ -86,6 +86,8 @@ const recordedNpmInstall = (): string => {
   const projectRoot = oc('npm', 'projects', 'drakon-systems-shieldcortex-realtime-abc');
   const dir = path.join(projectRoot, 'node_modules', '@drakon-systems', ID);
   put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version: SELF() }));
+  // PR A r22 (Sol r20 B1): a realistic copy carries its plugin manifest, whose id names this plugin.
+  put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF() }));
   put(path.join(projectRoot, 'package.json'), JSON.stringify({ name: 'project', dependencies: { [PKG]: SELF() } }));
   put(oc('plugins', 'installs.json'), JSON.stringify({ installRecords: { [ID]: { source: 'npm', installPath: dir } } }));
   return dir;

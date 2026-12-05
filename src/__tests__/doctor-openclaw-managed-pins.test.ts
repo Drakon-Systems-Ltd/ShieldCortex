@@ -66,6 +66,8 @@ describe('doctor — OpenClaw managed-pin drift / disabled realtime plugin', () 
     const pkgDir = path.join(root, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
     fs.mkdirSync(pkgDir, { recursive: true });
     fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: '@drakon-systems/shieldcortex-realtime', version: '4.32.8' }));
+    // PR A r22 (Sol r20 B1): a realistic copy carries its plugin manifest, whose id names this plugin.
+    fs.writeFileSync(path.join(pkgDir, 'openclaw.plugin.json'), JSON.stringify({ id: 'shieldcortex-realtime', version: '4.32.8' }));
     fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify(manifest, null, 2));
     // #260 r12: OpenClaw's install record names this copy, so it is the copy
     // OpenClaw selected and the repair's target check accepts this project.

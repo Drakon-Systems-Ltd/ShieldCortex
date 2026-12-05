@@ -4290,7 +4290,9 @@ describe('PR A r16: records read as OpenClaw normalises them, over-cap legacy co
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
     expect(result.status).toBe('failed');
     expect(fake.runs).toEqual([enableArgs]);
-    expect(result.message).toMatch(new RegExp(`^\`openclaw plugins enable ${ID}\` ran, but what this repair checked before it no longer holds, so the reinstall did not run: `));
+    // PR A r22 (Sol r20 SF1): "no longer holds" only for an observed difference (the deny); a doubt is "could not re-verify".
+    const checked = why.startsWith('OpenClaw\'s plugin policy now excludes') ? 'what this repair checked before it no longer holds' : 'this repair could not re-verify what it checked before';
+    expect(result.message).toMatch(new RegExp(`^\`openclaw plugins enable ${ID}\` ran, but ${checked}, so the reinstall did not run: `));
     expect(result.message).toContain(why);
     expect(result.message).toContain('Files were changed by this run (the managed manifest was rewritten and the enable ran)');
     expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
@@ -5576,5 +5578,347 @@ describe('PR A r21: live references for every removal, three-state re-checks and
     expect(result.message).toMatch(new RegExp(`^\`openclaw plugins enable ${ID}\` was attempted \\(it could not start\\), but what this repair checked before it no longer holds, so the reinstall did not run: `));
     expect(result.message).toContain('Files were changed by this run (the managed manifest was rewritten and the enable was attempted (it could not start))');
     expect(result.message).not.toMatch(/the enable ran|` ran, but/);
+  });
+});
+
+// PR A r22: the module's own exports, read loosely so this file also loads against older builds.
+const openclawModule = (await import('../openclaw.js')) as unknown as Record<string, unknown>;
+
+describe('PR A r22: the selected copy is this plugin, exact file identity, three-state binds and leads, observed outcomes', () => {
+  const cfgFile = (): string => path.join(home, '.openclaw', 'openclaw.json');
+  const runner = (): string => path.join(home, 'fake-bin', 'openclaw');
+  const backups = (root: string): string[] => fs.readdirSync(root).filter((f) => f.startsWith('package.json.repair-backup-'));
+  type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+  const editConfig = (edit: (cfg: Json) => void): void => {
+    const cfg = JSON.parse(fs.readFileSync(cfgFile(), 'utf-8'));
+    edit(cfg);
+    put(cfgFile(), JSON.stringify(cfg));
+  };
+  const errno = (code: string, call: string): Error => Object.assign(new Error(`${code}: injected, ${call}`), { code });
+  const isBackup = (p: string): boolean => path.basename(p).startsWith('package.json.repair-backup-');
+  const isStaged = (p: string): boolean => path.basename(p).startsWith('.package.json.repair-');
+  const realManifest = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'plugins', 'openclaw', 'openclaw.plugin.json'), 'utf-8')) as Json;
+  /** The indexed copy now holds ANOTHER plugin at the same version (Sol r20 B1). */
+  const foreign = (dir: string): void => {
+    put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ ...realManifest, id: 'fixture-other', version: SELF() }));
+    put(path.join(dir, 'package.json'), JSON.stringify({ name: '@fixture/other', version: SELF(), openclaw: { extensions: ['./dist/index.js'] } }));
+  };
+  const atLine = (prefix: string, act: () => void): { fired: () => boolean } => {
+    let fired = false;
+    (console.log as unknown as jest.Mock).mockImplementation((...a: unknown[]) => {
+      if (!fired && String(a[0]).startsWith(prefix)) {
+        fired = true;
+        act();
+      }
+    });
+    return { fired: () => fired };
+  };
+  const HEADER = 'Reconciling OpenClaw managed plugin pins';
+  const DIFFERENT = 'the copy OpenClaw\'s install index names is a different plugin';
+
+  // ── 1. Sol r20 B1: the indexed copy must be this plugin ──
+  it.each([['consistent', CONSISTENT], ['drifting', DRIFT]] as const)('Sol r20 B1: %s pins, the indexed folder holds a different plugin id at the same version — Doctor not pass and no repair offer; repair writes nothing, launches nothing, never clean or healed', async (_label, pins) => {
+    const p = matching(pins);
+    foreign(p.dir);
+    fake.bin = runner();
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(row.status).not.toBe('pass');
+    expect(row.fix ?? '').not.toMatch(/`shieldcortex openclaw repair`/);
+    expect(row.message).toContain(DIFFERENT);
+    expect(`${row.fix ?? ''}`).toContain(INSPECT);
+    expect(result.status).toBe('failed');
+    expect(result.message).toContain(DIFFERENT);
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+    expect(fake.runs).toEqual([]);
+    expect(backups(p.root)).toEqual([]);
+  });
+  it('Sol r20 B1: the indexed copy has no plugin manifest — could not be identified (not accepted); nothing written', async () => {
+    const p = matching(DRIFT);
+    fs.rmSync(path.join(p.dir, 'openclaw.plugin.json'));
+    fake.bin = runner();
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(row.status).not.toBe('pass');
+    expect(row.message).toContain('could not be identified as this plugin');
+    expect(result.status).toBe('failed');
+    expect(result.message).toContain('could not be identified as this plugin');
+    expect(fake.runs).toEqual([]);
+    expect(backups(p.root)).toEqual([]);
+  });
+  it('Sol r20 B1: the foreign id appears only after the preflight, before the backup — the gate refuses: no backup, no child', async () => {
+    const p = matching(DRIFT);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    const cue = atLine(HEADER, () => foreign(p.dir));
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(cue.fired()).toBe(true);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^This repair could not re-verify what it checked before, so nothing was changed: could not tell which copy OpenClaw selects \(the copy OpenClaw's install index names is a different plugin/);
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(backups(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+  });
+  it('Sol r20 B1: the install leaves a different plugin at the selected folder — the postflight never reports healed', async () => {
+    const p = matching(DRIFT);
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args[1] === 'install') foreign(p.dir);
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(fake.runs.map((r) => r[1])).toEqual(['install']);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^Reinstall exited 0, but could not tell which copy OpenClaw selected — the copy OpenClaw's install index names is a different plugin/);
+  });
+  it('Sol r20 B1 (control): a realistic plugin manifest naming this plugin — the repair proceeds as before', async () => {
+    const p = matching(DRIFT);
+    put(path.join(p.dir, 'openclaw.plugin.json'), JSON.stringify({ ...realManifest, version: SELF() }));
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(realManifest.id).toBe(ID);
+    expect(result.message).toMatch(PROCEEDED);
+    expect(backups(p.root)).toHaveLength(1);
+  });
+
+  // ── 2. Sol r20 B2: exact identity ──
+  it('Sol r20 B2: the identity comparator is exact — two 64-bit inodes that collide as Numbers compare unequal', () => {
+    expect(typeof openclawModule.sameFileId).toBe('function');
+    const same = openclawModule.sameFileId as (a: { dev: bigint; ino: bigint }, b: { dev: bigint; ino: bigint }) => boolean;
+    const a = { dev: 64769n, ino: 2n ** 53n };
+    const b = { dev: 64769n, ino: 2n ** 53n + 1n };
+    expect(Number(a.ino)).toBe(Number(b.ino));
+    expect(same(a, b)).toBe(false);
+    expect(same(a, { dev: 64769n, ino: 2n ** 53n })).toBe(true);
+    // Numbers are never taken as an identity.
+    expect(same({ dev: 1, ino: 2 } as unknown as { dev: bigint; ino: bigint }, { dev: 1, ino: 2 } as unknown as { dev: bigint; ino: bigint })).toBe(false);
+  });
+  it('Sol r20 B2: every identity stat of the staged file, the backup and their bound reads asks for `bigint: true`', async () => {
+    matching(DRIFT);
+    const open = fs.openSync;
+    const fstat = fs.fstatSync;
+    const lstat = fs.lstatSync;
+    const fds = new Set<number>();
+    const fstatCalls: unknown[][] = [];
+    const lstatCalls: unknown[][] = [];
+    jest.spyOn(fs, 'openSync').mockImplementation(((q: fs.PathLike, ...rest: unknown[]) => {
+      const fd = (open as (...a: unknown[]) => number)(q, ...rest);
+      if (isStaged(String(q)) || isBackup(String(q))) fds.add(fd);
+      return fd;
+    }) as typeof fs.openSync);
+    jest.spyOn(fs, 'closeSync');
+    jest.spyOn(fs, 'fstatSync').mockImplementation(((f: number, ...rest: unknown[]) => {
+      if (fds.has(f)) fstatCalls.push(rest);
+      return (fstat as (...a: unknown[]) => unknown)(f, ...rest);
+    }) as typeof fs.fstatSync);
+    jest.spyOn(fs, 'lstatSync').mockImplementation(((q: fs.PathLike, ...rest: unknown[]) => {
+      if (isStaged(String(q)) || isBackup(String(q))) lstatCalls.push(rest);
+      return (lstat as (...a: unknown[]) => unknown)(q, ...rest);
+    }) as typeof fs.lstatSync);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.message).toMatch(PROCEEDED);
+    expect(fstatCalls.length).toBeGreaterThan(0);
+    expect(lstatCalls.length).toBeGreaterThan(0);
+    for (const rest of [...fstatCalls, ...lstatCalls]) expect(rest[0]).toEqual({ bigint: true });
+  });
+
+  // ── 3. Sol r20 SF1: three-state binds and leads ──
+  /** EIO from the lstat the shared `managedManifestTarget` makes of the manifest (its own frame only). */
+  const eioInSharedTargetCheck = (file: string): { hits: () => number } => {
+    const lstat = fs.lstatSync;
+    let hits = 0;
+    jest.spyOn(fs, 'lstatSync').mockImplementation(((q: fs.PathLike, ...rest: unknown[]) => {
+      if (String(q) === file && /\n\s*at managedManifestTarget \(/.test(new Error().stack ?? '')) {
+        hits++;
+        throw errno('EIO', 'lstat');
+      }
+      return (lstat as (...a: unknown[]) => unknown)(q, ...rest);
+    }) as typeof fs.lstatSync);
+    return { hits: () => hits };
+  };
+  const UNINSPECTABLE = 'could not be verified as a plain file (it could not be inspected)';
+  it('Sol r20 SF1 (repair, first bind): EIO at the target check\'s lstat of an unchanged regular manifest — "could not be verified", never "not a plain file"; nothing written, no child', async () => {
+    const p = matching(DRIFT);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    const seam = eioInSharedTargetCheck(path.join(p.root, 'package.json'));
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(seam.hits()).toBeGreaterThan(0);
+    expect(result.status).toBe('failed');
+    expect(result.message).toContain(UNINSPECTABLE);
+    expect(result.message).not.toMatch(/is not a plain file|was replaced/);
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(backups(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+  });
+  it('Sol r20 SF1 (Doctor offer): the same EIO — the row says "could not be verified", never "not a plain file", and offers no repair', async () => {
+    const p = matching(DRIFT);
+    const seam = eioInSharedTargetCheck(path.join(p.root, 'package.json'));
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(seam.hits()).toBeGreaterThan(0);
+    expect(row.fix ?? '').toContain(UNINSPECTABLE);
+    expect(row.fix ?? '').not.toMatch(/is not a plain file/);
+    expect(row.fix ?? '').not.toMatch(/`shieldcortex openclaw repair`/);
+  });
+  it('Sol r20 SF1 (resolver null): the shared resolver returns no project at the gate — "could not rebind (the resolver returned no project)", never "no longer holds" or "names none"', async () => {
+    const p = matching(DRIFT);
+    const cue = atLine(HEADER, () => {
+      // A recorded copy (as new as any on disk) whose project folder has no
+      // package.json: the shared resolver returns null for it.
+      const copy = path.join(projects(), 'zz-no-manifest', 'node_modules', 'x');
+      put(path.join(copy, 'package.json'), JSON.stringify({ name: PKG, version: SELF() }));
+      put(path.join(home, '.openclaw', 'plugins', 'installs.json'), JSON.stringify({ installRecords: { [ID]: { version: SELF(), installPath: copy } } }));
+    });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(cue.fired()).toBe(true);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^This repair could not rebind the managed project \(the resolver returned no project\), so nothing was changed\. /);
+    expect(result.message).not.toMatch(/no longer holds|names none/);
+    expect(backups(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+  });
+  it('Sol r20 SF1 (gate lead): the config becomes unreadable after the preflight — "could not re-verify what it checked before", never "no longer holds"', async () => {
+    const p = matching(DRIFT);
+    atLine(HEADER, () => put(cfgFile(), '{ not json'));
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^This repair could not re-verify what it checked before, so nothing was changed: OpenClaw config could not be checked/);
+    expect(result.message).not.toContain('no longer holds');
+    expect(backups(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+  });
+
+  // ── 4. Sol r20 SF2 / Opus r20 NIT-2: read-back and close, as observed ──
+  /** A hook once the backup / staged create is fully written (fsync returned), its descriptor held. */
+  const afterFsync = (which: (p: string) => boolean, act: (file: string) => void): { file: () => string } => {
+    const open = fs.openSync;
+    const fsync = fs.fsyncSync;
+    let fd: number | null = null;
+    let file = '';
+    jest.spyOn(fs, 'openSync').mockImplementation(((q: fs.PathLike, ...rest: unknown[]) => {
+      const got = (open as (...a: unknown[]) => number)(q, ...rest);
+      if (fd === null && rest[0] === 'wx' && which(String(q))) {
+        fd = got;
+        file = String(q);
+      }
+      return got;
+    }) as typeof fs.openSync);
+    jest.spyOn(fs, 'fsyncSync').mockImplementation(((f: number) => {
+      fsync(f);
+      if (f === fd) act(file);
+    }) as typeof fs.fsyncSync);
+    return { file: () => file };
+  };
+  it('Sol r20 SF2: the backup name is replaced by another file with the very same bytes — "read back as a different file", not "did not read back as the bytes"', async () => {
+    const p = matching(DRIFT);
+    const seen = afterFsync(isBackup, (file) => {
+      fs.writeFileSync(`${file}.fixture`, fs.readFileSync(file));
+      fs.renameSync(`${file}.fixture`, file);
+    });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(seen.file()).not.toBe('');
+    expect(result.status).toBe('failed');
+    expect(fake.runs).toEqual([]);
+    expect(result.message).toContain(`The safety backup written to ${seen.file()} could not be verified (it read back as a different file from the one this repair created), so the manifest was not rewritten and no child ran; this step did not remove it.`);
+    expect(result.message).not.toContain('did not read back as the bytes');
+    expect(backups(p.root)).toHaveLength(1);
+  });
+  it('Sol r20 SF2: closing the staged file fails after the rename completed — reported, no removal attempted, the repair continues', async () => {
+    const p = matching(DRIFT);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    const open = fs.openSync;
+    const close = fs.closeSync;
+    const unlink = fs.unlinkSync;
+    let fd: number | null = null;
+    let file = '';
+    const unlinks: string[] = [];
+    const lines: string[] = [];
+    jest.spyOn(fs, 'openSync').mockImplementation(((q: fs.PathLike, ...rest: unknown[]) => {
+      const got = (open as (...a: unknown[]) => number)(q, ...rest);
+      if (fd === null && rest[0] === 'wx' && isStaged(String(q))) {
+        fd = got;
+        file = String(q);
+      }
+      return got;
+    }) as typeof fs.openSync);
+    jest.spyOn(fs, 'closeSync').mockImplementation(((f: number) => {
+      close(f);
+      if (f === fd) {
+        fd = null;
+        throw errno('EIO', 'close');
+      }
+    }) as typeof fs.closeSync);
+    jest.spyOn(fs, 'unlinkSync').mockImplementation(((q: fs.PathLike) => {
+      unlinks.push(String(q));
+      return unlink(q);
+    }) as typeof fs.unlinkSync);
+    (console.log as unknown as jest.Mock).mockImplementation((...a: unknown[]) => { lines.push(a.map(String).join(' ')); });
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(file).not.toBe('');
+    expect(lines).toContain('  - the rename completed; closing the staged file failed (no removal attempted)');
+    expect(unlinks.filter((u) => u === file)).toEqual([]);
+    expect(fs.readFileSync(manifest).equals(original)).toBe(false);
+    expect(result.message).toMatch(PROCEEDED);
+  });
+
+  // ── 5. Sol r20 SF3 / Opus r20 SHOULD-FIX-1: the enable outcome, a fresh disabled fact ──
+  it('Sol r20 SF3: the enable starts and times out (a pid, ETIMEDOUT, SIGTERM) and a deny appears — "started and timed out; it may have made changes", never "could not start"', async () => {
+    matching(DRIFT, false);
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args[1] === 'enable') {
+        editConfig((cfg) => { cfg.plugins.deny = [ID]; });
+        return { ...ok(), pid: 12345, status: null, signal: 'SIGTERM', error: Object.assign(new Error('spawnSync openclaw ETIMEDOUT'), { code: 'ETIMEDOUT' }) } as unknown as SpawnSyncReturns<string>;
+      }
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(fake.runs.map((r) => r[1])).toEqual(['enable']);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(new RegExp(`^\`openclaw plugins enable ${ID}\` started and timed out \\(it may have made changes\\), but what this repair checked before it no longer holds, so the reinstall did not run: `));
+    expect(result.message).toContain('Files were changed by this run (the managed manifest was rewritten and the enable started and timed out (it may have made changes))');
+    expect(result.message).not.toContain('could not start');
+  });
+  it('Sol r20 SF3: the entry was enabled when the repair started and is disabled afterwards — the missing-binary return states the fresh fact', async () => {
+    const p = matching(DRIFT, true);
+    atLine('  - safety backup: ', () => editConfig((cfg) => { cfg.plugins.entries[ID].enabled = false; }));
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.message).toMatch(PROCEEDED);
+    expect(result.message).toContain(' OpenClaw config now disables the plugin (it was enabled when this repair started). Once `openclaw` is on PATH: ');
+    expect(backups(p.root)).toHaveLength(1);
+  });
+
+  // ── 6. Sol r20 N1 / Opus r20 NIT-1: historical backup wording on every late return ──
+  it('Sol r20 N1: a failed reinstall names the backup as written, not with a bare "Manifest backup:" label', async () => {
+    const p = matching(DRIFT);
+    fake.bin = runner();
+    fake.onRun = (args) => (args[1] === 'install' ? { ...exit(1), stderr: 'install failed for a fixture reason' } : ok());
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    const [backup] = backups(p.root);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^Reinstall failed after reconciling the manifest:/);
+    expect(result.message).toContain(`The manifest backup was written to ${path.join(fs.realpathSync(p.root), backup)} (this step did not remove it).`);
+    expect(result.message).not.toMatch(/Manifest backup:|Backup:/);
+  });
+  it('Sol r20 N1: residual drift after the reinstall names the backup as written, not with a bare "Backup:" label', async () => {
+    const p = matching(DRIFT);
+    const manifest = path.join(p.root, 'package.json');
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args[1] === 'install') fs.writeFileSync(manifest, JSON.stringify(DRIFT));
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    const [backup] = backups(p.root);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^Reinstall succeeded but pins still drift: peer\./);
+    expect(result.message).toContain(`The manifest backup was written to ${path.join(fs.realpathSync(p.root), backup)} (this step did not remove it).`);
+    expect(result.message).not.toMatch(/Manifest backup:|Backup:/);
   });
 });
