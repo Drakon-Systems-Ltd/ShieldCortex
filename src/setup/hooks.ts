@@ -59,6 +59,28 @@ function rawFallbackSurface(text: string): string {
   return text.slice(0, 4096).replace(/"/g, ' ');
 }
 
+type RowTest = (pattern: RegExp, text: string) => boolean;
+
+/** Until the bounded scan is loaded: each row's own regex, over the capped surface. */
+let launcherRowTest: RowTest = (pattern, text) => pattern.test(text);
+
+/**
+ * Load the bounded row scan (fallback-row-scan.ts: same answer as each row's
+ * regex, bounded evaluation cost). It is loaded on demand rather than imported
+ * statically, so a partial install that lacks that one file still answers the
+ * catastrophic fallback, with the rows' own regexes over the capped surface.
+ * That degraded answer has the regexes' own evaluation cost (the behaviour
+ * before the bounded scan), not the bounded one; reinstalling restores it.
+ */
+export async function loadLauncherRowScan(): Promise<boolean> {
+  try {
+    launcherRowTest = (await import('./fallback-row-scan.js')).fallbackRowTest;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function launcherCatastrophicMatch(rawInput: string): boolean {
   let text: string;
   try {
@@ -74,7 +96,8 @@ export function launcherCatastrophicMatch(rawInput: string): boolean {
   } catch {
     text = rawFallbackSurface(rawInput);
   }
-  return LAUNCHER_CATASTROPHIC_PATTERNS.some((pattern) => pattern.test(text));
+  // Same answer as pattern.test(text); bounds evaluation cost once loaded (see fallback-row-scan.ts).
+  return LAUNCHER_CATASTROPHIC_PATTERNS.some((pattern) => launcherRowTest(pattern, text));
 }
 
 // Exported for the packaging contract test: every script listed here must
@@ -122,6 +145,8 @@ function runScript(scriptPath: string, args: string[] = []): void {
 function runPreToolScript(scriptPath: string): void {
   const chunks: Buffer[] = [];
   process.stdin.on('data', (chunk: Buffer) => chunks.push(chunk));
+  // Loaded while the hook runs; awaited only on a failure path.
+  const rowScanReady = loadLauncherRowScan();
   process.stdin.on('end', () => {
     const input = Buffer.concat(chunks);
     const child = spawn(process.execPath, [scriptPath], {
@@ -136,8 +161,9 @@ function runPreToolScript(scriptPath: string): void {
       stderr += chunk.toString();
       process.stderr.write(chunk);
     });
-    child.on('error', (error) => {
+    child.on('error', async (error) => {
       process.stderr.write(`[shieldcortex] pre-tool hook launch failed: ${error.message}\n`);
+      await rowScanReady;
       if (launcherCatastrophicMatch(input.toString('utf8'))) {
         fs.writeSync(1, JSON.stringify({ hookSpecificOutput: {
           hookEventName: 'PreToolUse', permissionDecision: 'deny',
@@ -147,12 +173,13 @@ function runPreToolScript(scriptPath: string): void {
       }
       process.exit(1);
     });
-    child.on('close', (code, signal) => {
+    child.on('close', async (code, signal) => {
       const loadError = /SyntaxError|ERR_MODULE_NOT_FOUND|Cannot find module|ERR_UNKNOWN_FILE_EXTENSION/.test(stderr);
       const failed = code !== 0 || signal !== null;
       if (failed) process.stderr.write(loadError
         ? '[shieldcortex] pre-tool hook load failed; checking catastrophic fallback\n'
         : '[shieldcortex] pre-tool hook failed; checking catastrophic fallback\n');
+      if (failed) await rowScanReady;
       if (failed && launcherCatastrophicMatch(input.toString('utf8'))) {
         fs.writeSync(1, JSON.stringify({ hookSpecificOutput: {
           hookEventName: 'PreToolUse', permissionDecision: 'deny',

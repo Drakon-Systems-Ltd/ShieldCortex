@@ -10,7 +10,7 @@ import semver from 'semver';
 import { execFileSync } from 'child_process';
 import { createRequire } from 'module';
 import { pathToFileURL } from 'url';
-import { REQUIRED_HOOK_NAMES } from '../setup/settings-hooks.js';
+import { REQUIRED_HOOK_NAMES, checkedSettingsFile, claudeSettingsTarget, hooksSwitchedOff, inspectPreToolUseHooks, isGuardView, isOwnedHookCommand, reconcileWiredClaudeHooks } from '../setup/settings-hooks.js';
 import { hookCommandResolves, hookCommandTrust } from '../setup/hook-command-resolution.js';
 import {
   resolveRealtimePluginInstallPath,
@@ -128,8 +128,10 @@ import {
 import { managedManifestTarget, noRecordPinDoor, readRealtimeReplacementEvidence } from '../integrations/openclaw-realtime-install.js';
 import {
   CLAUDE_CODE_ENFORCEMENT_FLOOR,
+  CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR,
   detectClaudeCode,
   upgradeCommandFor,
+  type ClaudeCodeInstall,
   type DetectClaudeCodeDeps,
 } from '../integrations/claude-code-version.js';
 // #157 (`doctor --ai`): type-only imports, erased at build time — pulling in
@@ -1987,6 +1989,35 @@ async function checkMemoryStats(): Promise<CheckResult> {
  *
  * Exported for tests, in the style of runMemoryStatsCheck.
  */
+/** Total memories and how many carry no vector. Read-only; loads no model. */
+function countEmbeddings(db: { prepare(sql: string): { get(): unknown } }): { total: number; missing: number } {
+  const total = (db.prepare('SELECT COUNT(*) as count FROM memories').get() as { count: number }).count;
+  const missing = (db.prepare('SELECT COUNT(*) as count FROM memories WHERE embedding IS NULL').get() as { count: number }).count;
+  return { total, missing };
+}
+
+/**
+ * #1201: informational vectorless count for a Semantic coverage row that skips
+ * the coverage verdict. The same read-only count query as the full check; no
+ * model, no status change, no advice. Empty when the database is absent,
+ * unreadable, empty or the query fails, so the row never gets worse for it.
+ */
+function vectorlessNote(dbPath: string): string {
+  if (databasePrerequisite('Semantic coverage', dbPath)) return '';
+  try {
+    const Database = require('better-sqlite3');
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      const { total, missing } = countEmbeddings(db);
+      return total === 0 ? '' : ` ${missing} of ${total} memories have no vector (informational; keyword search still finds them).`;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return '';
+  }
+}
+
 export function runSemanticCoverageCheck(dbPath: string): CheckResult {
   const label = 'Semantic coverage';
   const prerequisite = databasePrerequisite(label, dbPath);
@@ -1996,12 +2027,11 @@ export function runSemanticCoverageCheck(dbPath: string): CheckResult {
     const Database = require('better-sqlite3');
     const db = new Database(dbPath, { readonly: true });
     try {
-      const total = (db.prepare('SELECT COUNT(*) as count FROM memories').get() as { count: number }).count;
+      const { total, missing } = countEmbeddings(db);
       if (total === 0) {
         return { label, status: 'pass', message: 'no memories stored yet' };
       }
 
-      const missing = (db.prepare('SELECT COUNT(*) as count FROM memories WHERE embedding IS NULL').get() as { count: number }).count;
       const embedded = total - missing;
       const pct = Math.round((missing / total) * 100);
 
@@ -2068,6 +2098,8 @@ export async function checkSemanticCoverageAt(
     home?: string;
     /** Injected package resolve. Default matches ESM import(), not require(). */
     resolve?: (spec: string) => string;
+    /** Injected onnxruntime-node binding probe (#1201). */
+    nativeBinding?: OptionalMlNativeBindingProbe;
   } = {},
 ): Promise<CheckResult> {
   const label = 'Semantic coverage';
@@ -2075,13 +2107,13 @@ export async function checkSemanticCoverageAt(
   // must not fall through to "that would download model.onnx".
   const blocked = optionalMlUseBlock(opts);
   if (blocked) {
-    return {
-      label,
-      status: 'pass',
-      message: blocked === 'disabled'
-        ? 'embeddings are intentionally disabled via SHIELDCORTEX_SKIP_EMBEDDINGS=1 — coverage skipped (see the Optional ML stack row). A backfill cannot run while that flag is set.'
-        : 'optional package is not installed — coverage skipped (see the Optional ML stack row). A backfill cannot load without that package.',
-    };
+    const message = blocked.kind === 'disabled'
+      ? 'embeddings are intentionally disabled via SHIELDCORTEX_SKIP_EMBEDDINGS=1 — coverage skipped (see the Optional ML stack row). A backfill cannot run while that flag is set.'
+      : blocked.kind === 'missing'
+        ? 'optional package is not installed — coverage skipped (see the Optional ML stack row). A backfill cannot load without that package.'
+        : `${nativeBuildGapText(blocked)} — coverage skipped (see the Optional ML stack row). A backfill cannot load the model on this machine.` +
+          vectorlessNote(dbPath);
+    return { label, status: 'pass', message };
   }
   try {
     const { inspectEmbeddingReadiness } = await import('../embeddings/model-cache.js');
@@ -2233,7 +2265,14 @@ async function checkWritePath(): Promise<CheckResult> {
  * at a temp settings.json (or a deliberately absent one) without touching the
  * real homedir.
  */
-export function runHooksCheck(settingsPath: string, env: Environment = detectEnvironment()): CheckResult {
+export function runHooksCheck(
+  settingsPath: string,
+  env: Environment = detectEnvironment(),
+  /** The detected Claude Code build (null: not on PATH; undefined: not looked up). */
+  cli?: ClaudeCodeInstall | null,
+  /** Does a hook command resolve to something runnable? Injectable for tests. */
+  resolves: (command: string) => boolean = hookCommandResolves,
+): CheckResult {
   const probe = probePath(settingsPath);
 
   if (probe.kind === 'denied' || probe.kind === 'error') {
@@ -2283,8 +2322,21 @@ export function runHooksCheck(settingsPath: string, env: Environment = detectEnv
     // report that state as a clean pass.
     const unresolvable: string[] = [];
 
+    // PreToolUse is counted only through a hook Claude Code runs as the guard
+    // (settings-hooks.ts inspectPreToolUseHooks / isGuardView: synchronous,
+    // type command, every tool, our command, valid fields, not replaced by a
+    // later duplicate). Others are named, never counted.
+    const preToolViews = inspectPreToolUseHooks(settings);
+    const preToolIneffective = preToolViews.filter((v) => !isGuardView(v));
+    const preToolEffective = preToolViews.length > preToolIneffective.length;
+    const switchedOff = hooksSwitchedOff(settings);
+
     for (const name of hookNames) {
       const hookConfig = hooks[name];
+      if (name === 'PreToolUse' && preToolViews.length > 0 && !preToolEffective) {
+        missing.push('PreToolUse');
+        continue;
+      }
       if (hookConfig) {
         // Check if any hook command references shieldcortex.
         // Settings format: [{ hooks: [{ type, command, timeout }] }]
@@ -2292,12 +2344,12 @@ export function runHooksCheck(settingsPath: string, env: Environment = detectEnv
           ? hookConfig.flatMap((entry: { hooks?: Array<{ command?: string }> }) =>
               (Array.isArray(entry?.hooks) ? entry.hooks : [])
                 .map(h => h?.command)
-                .filter((c): c is string => typeof c === 'string' && c.includes('shieldcortex')),
+                .filter((c): c is string => isOwnedHookCommand(c)),
             )
           : [];
         if (commands.length > 0) {
           installed++;
-          if (!commands.every(hookCommandResolves)) unresolvable.push(name);
+          if (!commands.every((c) => resolves(c))) unresolvable.push(name);
         } else {
           missing.push(name);
         }
@@ -2306,15 +2358,60 @@ export function runHooksCheck(settingsPath: string, env: Environment = detectEnv
       }
     }
 
+    // The file's own switch comes first. With disableAllHooks: true nothing
+    // here runs, so an unresolved command is reported as dormant, never as a
+    // hook that blocks or fails at run time. A value Claude Code does not
+    // accept is reported as it is, with any unresolved command, and no claim
+    // either way about whether or when the hooks run.
+    if (switchedOff) {
+      const where = tildify(settingsPath);
+      const unresolvedList = `${unresolvable.length} of them do not resolve (${unresolvable.join(', ')})`;
+      const rewrite = 'run `shieldcortex setup claude` to rewrite the unresolved commands to an absolute path (#146)';
+      if (switchedOff.malformed) {
+        return {
+          label: 'Hooks',
+          status: 'warn',
+          message: `${installed}/${hookNames.length} installed, but ${where} sets disableAllHooks to ${JSON.stringify(switchedOff.value)}, which Claude Code does not accept (true or false)` +
+            (unresolvable.length > 0 ? `; ${unresolvedList}` : ', so doctor cannot tell whether they run'),
+          fix: `Set disableAllHooks in ${where} to true or false, or remove it, by hand; ShieldCortex leaves it as it is` +
+            (unresolvable.length > 0 ? `. Separately, ${rewrite}` : ''),
+        };
+      }
+      return {
+        label: 'Hooks',
+        status: 'warn',
+        message: `${installed}/${hookNames.length} installed but switched off: ${where} sets disableAllHooks: true, so Claude Code runs none of them` +
+          (unresolvable.length > 0 ? `; ${unresolvable.length} of them also do not resolve (${unresolvable.join(', ')}), which matters only once hooks are back on` : ''),
+        fix: `Remove disableAllHooks from ${where} by hand to turn hooks back on; ShieldCortex leaves it as it is` +
+          (unresolvable.length > 0 ? `. Before that, ${rewrite}` : ''),
+      };
+    }
+
     // A configured-but-dead hook is worse than a missing one: the operator
     // believes they are protected. FAIL, not warn.
     if (unresolvable.length > 0) {
+      // What an unresolvable PreToolUse hook does depends on that hook's own
+      // onFailure and on whether this Claude Code applies the field: say which,
+      // for the unresolved hook only.
+      const deadPreTool = unresolvable.includes('PreToolUse')
+        ? preToolViews.filter((v) => !resolves(v.command))
+        : [];
+      const deadBlocking = deadPreTool.filter((v) => v.onFailure === 'block' && isGuardView(v));
+      let preToolNote = 'these hooks never run, so the guard is not enforcing here';
+      if (deadBlocking.length > 0) {
+        const applies = onFailureApplies(cli);
+        preToolNote = applies === 'yes'
+          ? 'PreToolUse fails closed, so Claude Code blocks EVERY tool call until this is fixed'
+          : applies === 'no'
+            ? `PreToolUse is set to fail closed, but Claude Code ${cli?.version} predates ${CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR}, so fail-closed is not supported on this build: these hooks never run and the guard is not enforcing here`
+            : `PreToolUse is set to fail closed, but doctor could not confirm this Claude Code applies onFailure (${CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR}+): either every tool call is blocked or the guard is not enforcing here`;
+      }
       return {
         label: 'Hooks',
         status: 'fail',
         message:
           `${installed}/${hookNames.length} installed but ${unresolvable.length} DO NOT RESOLVE ` +
-          `(${unresolvable.join(', ')}) — these hooks never run, so the guard is not enforcing here`,
+          `(${unresolvable.join(', ')}) — ` + preToolNote,
         fix: 'Run `shieldcortex setup claude` to rewrite them to an absolute path (#146)',
       };
     }
@@ -2322,10 +2419,13 @@ export function runHooksCheck(settingsPath: string, env: Environment = detectEnv
     if (installed === hookNames.length) {
       return { label: 'Hooks', status: 'pass', message: `${installed}/${hookNames.length} installed and resolving` };
     } else {
+      const ineffective = !preToolEffective && preToolIneffective.length > 0
+        ? `; the ShieldCortex PreToolUse entry would not run as the guard (${whyNotGuard(preToolIneffective[0]!)})`
+        : '';
       return {
         label: 'Hooks',
         status: 'warn',
-        message: `${installed}/${hookNames.length} installed — missing: ${missing.join(', ')}`,
+        message: `${installed}/${hookNames.length} installed — missing: ${missing.join(', ')}${ineffective}`,
         fix: 'Run `shieldcortex setup claude` to configure hooks',
       };
     }
@@ -2341,8 +2441,69 @@ export function runHooksCheck(settingsPath: string, env: Environment = detectEnv
   }
 }
 
-async function checkHooks(): Promise<CheckResult> {
-  return runHooksCheck(path.join(os.homedir(), '.claude', 'settings.json'));
+/**
+ * The operator's Claude settings file, through the same validated target
+ * setup, update and repair use (doctor's entry point reads the home here).
+ * Returns the checked, resolved file (checkedSettingsFile): callers open it
+ * straight away, synchronously, so no await falls between check and open. A
+ * target refused by its link policy is a warn row, never silently read.
+ */
+function doctorClaudeSettingsPath(label: string): { path: string } | { refused: CheckResult } {
+  try {
+    return { path: checkedSettingsFile(claudeSettingsTarget(os.homedir())) };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { refused: { label, status: 'warn', message: msg, fix: 'Point ~/.claude (and its settings.json) at a location inside your home, or edit the hooks by hand' } };
+  }
+}
+
+/** Why a ShieldCortex PreToolUse hook is not counted as the guard, in words. */
+function whyNotGuard(v: import('../setup/settings-hooks.js').PreToolUseHookView): string {
+  if (v.problems.length > 0) return v.problems.join('; ');
+  if (v.invalidTimeout !== undefined) return `its timeout is ${JSON.stringify(v.invalidTimeout)}, which Claude Code does not accept (a positive number of seconds), so it does not load this hook`;
+  if (v.displacedBy) return `a later entry with the same command replaces it, and that one would not run as the guard (${v.displacedBy.join('; ')})`;
+  return 'it runs as the guard';
+}
+
+/**
+ * What doctor's Claude settings rows look up, injectable so a test can pin
+ * the order. Everything that can wait on another process or on an import
+ * (the environment, `claude --version`, the settings-hooks module) runs
+ * first; only then is the settings path checked (doctorClaudeSettingsPath),
+ * and the file is opened straight after, with no lookup in between.
+ */
+export interface DoctorSettingsRowLookups {
+  environment?: () => Environment;
+  claudeCode?: () => ClaudeCodeInstall | null;
+  settingsHooks?: () => Promise<Pick<typeof import('../setup/settings-hooks.js'), 'CANONICAL_HOOK_ON_FAILURE' | 'CANONICAL_HOOK_TIMEOUTS'>>;
+  settingsPath?: (label: string) => { path: string } | { refused: CheckResult };
+}
+
+const loadSettingsHooks = () => import('../setup/settings-hooks.js');
+
+export async function checkHooks(lookups: DoctorSettingsRowLookups = {}): Promise<CheckResult> {
+  const env = (lookups.environment ?? detectEnvironment)();
+  const cli = (lookups.claudeCode ?? detectedClaudeCode)();
+  const target = (lookups.settingsPath ?? doctorClaudeSettingsPath)('Hooks');
+  if ('refused' in target) return target.refused;
+  return runHooksCheck(target.path, env, cli);
+}
+
+/** One `claude --version` per doctor run, shared by the rows that need it. */
+let claudeCodeMemo: { install: ClaudeCodeInstall | null } | null = null;
+function detectedClaudeCode(): ClaudeCodeInstall | null {
+  if (claudeCodeMemo === null) claudeCodeMemo = { install: detectClaudeCode() };
+  return claudeCodeMemo.install;
+}
+
+/**
+ * Whether this Claude Code applies a hook's `onFailure`: 'yes' at or above
+ * CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR, 'no' below it, 'unknown' when the build
+ * or its version could not be read (never treated as yes).
+ */
+export function onFailureApplies(cli: ClaudeCodeInstall | null | undefined): 'yes' | 'no' | 'unknown' {
+  if (!cli?.version) return 'unknown';
+  return semver.lt(cli.version, CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR) ? 'no' : 'yes';
 }
 
 // ── Check 4b: Auto-memory hook gates ──────────────────────
@@ -2361,19 +2522,19 @@ async function checkHooks(): Promise<CheckResult> {
  * side by hand and should re-run setup.
  */
 export async function checkAutoMemoryHooks(): Promise<CheckResult[]> {
-  const settingsPath = path.join(os.homedir(), '.claude', 'settings.json');
+  // The same validated target the hook rows read; a refused link reads as unwired.
+  const target = doctorClaudeSettingsPath('Auto-memory hooks');
+  const settingsPath = 'path' in target ? target.path : null;
   let wiredStop = false;
   let wiredSessionEnd = false;
   try {
-    if (fs.existsSync(settingsPath)) {
+    if (settingsPath !== null && fs.existsSync(settingsPath)) {
       const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
       const hooks = settings?.hooks || {};
       const isCortexWired = (entries: unknown): boolean =>
         Array.isArray(entries) && entries.some(
           (entry: { hooks?: Array<{ command?: string }> }) =>
-            Array.isArray(entry?.hooks) && entry.hooks.some(
-              (h) => typeof h?.command === 'string' && h.command.includes('shieldcortex'),
-            ),
+            Array.isArray(entry?.hooks) && entry.hooks.some((h) => isOwnedHookCommand(h?.command)),
         );
       wiredStop = isCortexWired(hooks.Stop);
       wiredSessionEnd = isCortexWired(hooks.SessionEnd);
@@ -6154,7 +6315,7 @@ export async function checkClaudeCodeVersion(
 ): Promise<CheckResult> {
   const label = 'Claude Code version';
 
-  const install = detectClaudeCode(deps);
+  const install = Object.keys(deps).length === 0 ? detectedClaudeCode() : detectClaudeCode(deps);
   if (!install) {
     return { label, status: 'info', message: 'skipped (Claude Code not detected on PATH)' };
   }
@@ -6190,7 +6351,10 @@ export async function checkClaudeCodeVersion(
   return {
     label,
     status: 'pass',
-    message: `${install.version} (${where}) — at or above the ${CLAUDE_CODE_ENFORCEMENT_FLOOR} enforcement floor`,
+    message: `${install.version} (${where}) — at or above the ${CLAUDE_CODE_ENFORCEMENT_FLOOR} enforcement floor` +
+      (semver.lt(install.version, CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR)
+        ? `; below ${CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR}, so it does not apply a hook's onFailure (see Hook fail-closed)`
+        : ''),
   };
 }
 
@@ -8232,7 +8396,14 @@ export async function checkMemoryHostContract(): Promise<CheckResult> {
       (() => {
         const scan = scanClaudeNativeStores(home);
         return {
-          settings: readJsonProbe(path.join(home, '.claude', 'settings.json')),
+          // Through the validated target: a refused link is unreadable evidence, not read.
+          settings: (() => {
+            try {
+              return readJsonProbe(checkedSettingsFile(claudeSettingsTarget(home)));
+            } catch (err) {
+              return { kind: 'unreadable' as const, detail: err instanceof Error ? err.message : String(err) };
+            }
+          })(),
           nativeStores: scan.stores,
           storeScanComplete: scan.scanComplete,
           // Shape-valid commands must also RESOLVE cleanly (#393 SOL r2 B3).
@@ -8575,15 +8746,18 @@ export async function checkProjectKeyConsistency(): Promise<CheckResult> {
  * the v4.13.x silent-recall failure mode where users on a hand-edited
  * settings.json still ran with `UserPromptSubmit.timeout: 2`.
  */
-async function checkHookTimeouts(): Promise<CheckResult> {
-  const settingsPath = path.join(os.homedir(), '.claude', 'settings.json');
+export async function checkHookTimeouts(lookups: DoctorSettingsRowLookups = {}): Promise<CheckResult> {
+  const { CANONICAL_HOOK_TIMEOUTS } = await (lookups.settingsHooks ?? loadSettingsHooks)();
+  // Checked after the import, right before the read: no await in between.
+  const target = (lookups.settingsPath ?? doctorClaudeSettingsPath)('Hook timeouts');
+  if ('refused' in target) return target.refused;
+  const settingsPath = target.path;
   if (!fs.existsSync(settingsPath)) {
     return { label: 'Hook timeouts', status: 'info', message: 'skipped (settings.json not found)' };
   }
   try {
-    const { CANONICAL_HOOK_TIMEOUTS } = await import('../setup/settings-hooks.js');
     const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) as {
-      hooks?: Record<string, Array<{ hooks?: Array<{ command?: string; timeout?: number }> }>>;
+      hooks?: Record<string, Array<{ hooks?: Array<{ command?: string; timeout?: unknown }> }>>;
     };
     const hooks = settings.hooks ?? {};
     const drift: string[] = [];
@@ -8591,9 +8765,13 @@ async function checkHookTimeouts(): Promise<CheckResult> {
       const entries = hooks[name];
       if (!Array.isArray(entries)) continue;
       for (const entry of entries) {
-        for (const h of entry.hooks ?? []) {
-          if (typeof h.command !== 'string' || !h.command.includes('shieldcortex')) continue;
-          if (typeof h.timeout === 'number' && h.timeout < expected) {
+        for (const h of entry?.hooks ?? []) {
+          if (!isOwnedHookCommand(h?.command)) continue;
+          if (h.timeout === undefined) continue;
+          if (typeof h.timeout !== 'number' || !Number.isFinite(h.timeout) || h.timeout <= 0) {
+            // Claude Code's schema wants a positive number; it does not load the hook otherwise.
+            drift.push(`${name}=${JSON.stringify(h.timeout)} (not a value Claude Code accepts; canonical ${expected}s)`);
+          } else if (h.timeout < expected) {
             drift.push(`${name}=${h.timeout}s (canonical ${expected}s)`);
           }
         }
@@ -8605,13 +8783,221 @@ async function checkHookTimeouts(): Promise<CheckResult> {
     return {
       label: 'Hook timeouts',
       status: 'warn',
-      message: `below canonical: ${drift.join(', ')}`,
+      message: `not canonical: ${drift.join(', ')}`,
       fix: 'Re-run `shieldcortex setup claude` to restore canonical timeouts',
     };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return { label: 'Hook timeouts', status: 'info', message: `check skipped — ${msg}` };
   }
+}
+
+// ── Check 12b: Hook fail-closed (onFailure) ────────────────────────
+/**
+ * Compares `onFailure` on the ShieldCortex PreToolUse hook in
+ * ~/.claude/settings.json with the canonical value `shieldcortex setup`
+ * writes (CANONICAL_HOOK_ON_FAILURE: fail closed when the pre-tool hook fails
+ * or times out), and the installed Claude Code with the build that applies the
+ * field (CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR).
+ *
+ * It never passes on settings alone: only a hook Claude Code runs as the
+ * guard counts (synchronous, `type: "command"`, every tool, our command; see
+ * inspectPreToolUseHooks), and only on a build known to apply the field. A
+ * missing value is drift that `setup claude` / `update` / `repair` rewrite; an
+ * explicit "continue" is the operator's and is only reported; any other value
+ * is not one Claude Code accepts. On "block" the row also names what it
+ * costs: while the hook cannot run, Claude Code blocks every tool call.
+ */
+export function runHookFailurePolicyCheck(
+  settingsPath: string,
+  canonical: Readonly<Record<string, string>>,
+  ctx: {
+    /** The detected Claude Code build: null when none is on PATH. */
+    cli: ClaudeCodeInstall | null;
+    /** An OS policy lock pins the guard on, so `enabled:false` is not an off switch. */
+    lockActive?: boolean;
+  },
+): CheckResult {
+  const label = 'Hook fail-closed';
+  if (!fs.existsSync(settingsPath)) {
+    return { label, status: 'info', message: 'skipped (settings.json not found)' };
+  }
+  try {
+    const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) as unknown;
+    const expected = canonical.PreToolUse;
+    if (expected === undefined) return { label, status: 'info', message: 'no hook sets a canonical onFailure' };
+    const views = inspectPreToolUseHooks(settings);
+    if (views.length === 0) {
+      return { label, status: 'info', message: 'no ShieldCortex PreToolUse hook is wired' };
+    }
+    // The file's own hooks switch comes first: with it on, no hook here runs,
+    // whatever the entries say. ShieldCortex never changes it.
+    const switchedOff = hooksSwitchedOff(settings);
+    if (switchedOff) {
+      return {
+        label,
+        status: 'fail',
+        message: switchedOff.malformed
+          ? `configured but not attested: ${tildify(settingsPath)} sets disableAllHooks to ${JSON.stringify(switchedOff.value)}, which Claude Code does not accept (true or false)`
+          : `configured but disabled: ${tildify(settingsPath)} sets disableAllHooks: true, so Claude Code runs no hook from this file and the guard does not run`,
+        fix: `Remove disableAllHooks from ${tildify(settingsPath)} by hand if you want the guard; ShieldCortex leaves it as it is`,
+      };
+    }
+    const setup = 'Run `shieldcortex setup claude` (or `shieldcortex update` / `shieldcortex repair`)';
+    const effective = views.filter(isGuardView);
+    const displaced = views.filter((v) => v.problems.length === 0 && v.displacedBy !== undefined);
+    const invalidTimeout = views.filter((v) => v.problems.length === 0 && v.displacedBy === undefined && v.invalidTimeout !== undefined);
+    const ineffective = views.filter((v) => v.problems.length > 0);
+    if (effective.length === 0) {
+      if (displaced.length > 0) {
+        return {
+          label,
+          status: 'fail',
+          message: `the ShieldCortex PreToolUse entry is replaced: ${whyNotGuard(displaced[0]!)}. Claude Code keeps the last hook with a given command, so the guard does not run as configured`,
+          fix: `${setup} to add the canonical entry after it, or remove that later entry from ${tildify(settingsPath)} by hand`,
+        };
+      }
+      if (invalidTimeout.length > 0) {
+        return {
+          label,
+          status: 'warn',
+          message: `the ShieldCortex PreToolUse entry would not run as the guard (${whyNotGuard(invalidTimeout[0]!)})`,
+          fix: `${setup} to restore its timeout`,
+        };
+      }
+      return {
+        label,
+        status: 'warn',
+        message: `the ShieldCortex PreToolUse entry would not run as the guard (${whyNotGuard(ineffective[0]!)}), so its onFailure is not attested`,
+        fix: `${setup} to add the canonical entry, then remove the old one from ${tildify(settingsPath)} by hand`,
+      };
+    }
+    const defaultNote = 'Claude Code applies its default, "continue": when the hook fails to start or times out, Claude Code goes on with the tool call';
+    if (effective.some((v) => v.onFailure === undefined)) {
+      return {
+        label,
+        status: 'warn',
+        message: `PreToolUse has no onFailure, so ${defaultNote}`,
+        fix: `${setup} to set onFailure: "${expected}" (applied by Claude Code ${CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR} and later, per its changelog)`,
+      };
+    }
+    const odd = effective.find((v) => v.onFailure !== 'continue' && v.onFailure !== expected);
+    if (odd) {
+      return {
+        label,
+        status: 'warn',
+        message: `PreToolUse has onFailure: ${JSON.stringify(odd.onFailure)}, which is not a value Claude Code accepts ("continue" or "block")`,
+        fix: `Set it to "${expected}" by hand in ${tildify(settingsPath)}`,
+      };
+    }
+    if (effective.some((v) => v.onFailure === 'continue')) {
+      return {
+        label,
+        status: 'warn',
+        message: `PreToolUse is set to onFailure: "continue" in settings.json, so ${defaultNote}`,
+        fix: `Remove that onFailure field and run \`shieldcortex setup claude\`, or set it to "${expected}" by hand`,
+      };
+    }
+    if (ineffective.length > 0) {
+      // A leftover that does not replace the guard entry (an earlier
+      // duplicate, or a different shell, args or if): drift, not a gap.
+      return {
+        label,
+        status: 'warn',
+        message: `the guard entry runs, but another ShieldCortex PreToolUse entry would not run as the guard (${whyNotGuard(ineffective[0]!)}); it does not replace the guard entry`,
+        fix: `Remove that entry from ${tildify(settingsPath)} by hand if you no longer need it`,
+      };
+    }
+    const applies = onFailureApplies(ctx.cli);
+    if (applies === 'no') {
+      const upgrade = upgradeCommandFor(ctx.cli!.channel);
+      return {
+        label,
+        status: 'warn',
+        message:
+          `PreToolUse sets onFailure: "${expected}", but Claude Code ${ctx.cli!.version} predates ` +
+          `${CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR}, the first build that applies it per the Claude Code ` +
+          `changelog: fail-closed is not supported on this build`,
+        fix: `Upgrade Claude Code: \`${upgrade}\``,
+      };
+    }
+    if (applies === 'unknown') {
+      const why = ctx.cli === null
+        ? 'Claude Code was not found on PATH'
+        : `could not read a version from \`${ctx.cli.binPath} --version\``;
+      return {
+        label,
+        status: ctx.cli === null ? 'info' : 'warn',
+        message:
+          `PreToolUse sets onFailure: "${expected}", but fail-closed is unverified: ${why}, and only ` +
+          `Claude Code ${CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR} and later apply the field`,
+        fix: `Run \`claude --version\` by hand; below ${CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR}, upgrade Claude Code`,
+      };
+    }
+    const offSwitch = ctx.lockActive
+      ? 'a policy lock pins the guard on here, so actionGuard.enabled:false does not turn the guard off'
+      : 'actionGuard.enabled:false turns the guard off while the hook can still start';
+    return {
+      label,
+      status: 'pass',
+      message:
+        `PreToolUse fails closed in ${tildify(settingsPath)} (onFailure: "${expected}"; Claude Code applies ` +
+        `the field from ${CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR} per its changelog, and this host runs ` +
+        `${ctx.cli!.version}). This row reads that one file: project, local and managed Claude Code ` +
+        `settings, which Claude Code merges with it, are not inspected. While the hook cannot start or ` +
+        `answer, Claude Code blocks EVERY tool call, even with the guard off: fix ShieldCortex, or set ` +
+        `this entry's onFailure to "continue" by hand (setup, update and repair keep that choice; while ` +
+        `another ShieldCortex hook remains in this file, update and repair add a deleted entry back). ` +
+        `If Claude Code skips this file due to a settings error, the guard does not run. ` +
+        `Off switch: ${offSwitch}.`,
+    };
+  } catch (err: unknown) {
+    // Unreadable or unparseable: Claude Code cannot load hooks from it either.
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      label,
+      status: 'warn',
+      message: `not attested: ${tildify(settingsPath)} could not be read as JSON (${msg}), so whether the guard runs is unknown`,
+      fix: `Fix ${tildify(settingsPath)}, then run \`shieldcortex doctor\` again`,
+    };
+  }
+}
+
+/**
+ * `doctor --repair`'s Claude Code hook pass, on `home` (the home the host
+ * table was scanned for, which is this process's own): when its settings file
+ * carries a hook ShieldCortex wrote (claudeHooksWiredState, the decision
+ * update and repair use), reconcile it; otherwise do nothing and leave wiring
+ * to the consent flow. Exported for its test.
+ */
+export function doctorReconcileClaudeHooks(home: string): { ran: boolean; line: string | null } {
+  try {
+    const target = claudeSettingsTarget(home, { ownState: true });
+    const summary = reconcileWiredClaudeHooks(target);
+    return summary
+      ? { ran: true, line: `Claude Code hooks reconciled in ${target.path}.` }
+      : { ran: false, line: null };
+  } catch (err) {
+    return { ran: false, line: `Claude Code hooks: could not reconcile — ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+export async function checkHookFailurePolicy(lookups: DoctorSettingsRowLookups = {}): Promise<CheckResult> {
+  const { CANONICAL_HOOK_ON_FAILURE } = await (lookups.settingsHooks ?? loadSettingsHooks)();
+  let lockActive = false;
+  try {
+    const status = describePolicyLock(readPolicyLock({ audit: false, warn: false })).status;
+    lockActive = status === 'locked' || status === 'unverifiable';
+  } catch { /* unreadable: the policy lock row says so */ }
+  const cli = (lookups.claudeCode ?? detectedClaudeCode)();
+  // Checked last, right before the read: no lookup in between.
+  const target = (lookups.settingsPath ?? doctorClaudeSettingsPath)('Hook fail-closed');
+  if ('refused' in target) return target.refused;
+  return runHookFailurePolicyCheck(
+    target.path,
+    CANONICAL_HOOK_ON_FAILURE,
+    { cli, lockActive },
+  );
 }
 
 // ── Check: recall lane pin (#718 / #722) ─────────────────
@@ -9989,6 +10375,52 @@ export interface OptionalMlProbe {
   env?: Record<string, string | undefined>;
   /** Injected. Production uses {@link defaultResolveOptionalMlPackage}. */
   resolve?: OptionalMlResolve;
+  /** Injected. Production uses {@link defaultOptionalMlNativeBinding}. */
+  nativeBinding?: OptionalMlNativeBindingProbe;
+}
+
+/**
+ * #1201. Whether onnxruntime-node, as the resolved transformers entry would
+ * require it, has a native binding for this platform. 'unknown' means the
+ * probe could not see the layout it knows; doctor then claims nothing.
+ */
+export type OptionalMlNativeBinding =
+  | { state: 'present' }
+  | { state: 'absent'; target: string; version: string | null }
+  | { state: 'unknown' };
+
+export type OptionalMlNativeBindingProbe = (resolvedEntry: string) => OptionalMlNativeBinding;
+
+/**
+ * onnxruntime-node 1.24+ ships no darwin/x64 prebuild. On an Intel Mac the
+ * optional package installs, resolves and has every JS file, and still cannot
+ * load: transformers requires onnxruntime-node at import, and its
+ * dist/binding.js requires ../bin/napi-v6/<platform>/<arch>/onnxruntime_binding.node.
+ * That throws before any model download. This stats the same file from the
+ * same resolution point (transformers' own require). It does not import or
+ * load anything. No bin/napi-v6 directory at all means a layout this probe does
+ * not know, so it reports 'unknown' rather than a missing build on every host.
+ */
+function defaultOptionalMlNativeBinding(resolvedEntry: string): OptionalMlNativeBinding {
+  try {
+    const from = resolvedEntry.startsWith('file:') ? new URL(resolvedEntry) : resolvedEntry;
+    const ortMain = createRequire(from).resolve('onnxruntime-node');
+    const ortRoot = path.dirname(path.dirname(ortMain));
+    const napiDir = path.join(ortRoot, 'bin', 'napi-v6');
+    if (!fs.statSync(napiDir).isDirectory()) return { state: 'unknown' };
+    const binding = path.join(napiDir, process.platform, process.arch, 'onnxruntime_binding.node');
+    if (fs.existsSync(binding)) return { state: 'present' };
+    let version: string | null = null;
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(ortRoot, 'package.json'), 'utf8')) as { version?: unknown };
+      if (typeof pkg.version === 'string') version = pkg.version;
+    } catch {
+      // Version is only display text; the missing binding is the finding.
+    }
+    return { state: 'absent', target: `${process.platform}/${process.arch}`, version };
+  } catch {
+    return { state: 'unknown' };
+  }
 }
 
 /**
@@ -9998,7 +10430,7 @@ export interface OptionalMlProbe {
  * condition the worker loads (package exports `node.import` →
  * dist/transformers.node.mjs). `createRequire().resolve` is a different
  * contract: this package is `"type": "module"` and its `require` condition
- * points at dist/transformers.node.cjs. Both files exist in the pinned 3.8.1,
+ * points at dist/transformers.node.cjs. Both files exist in 3.8.1 and 4.3.2,
  * so a require-resolve would pass on a complete install, but a missing CJS
  * entry must not be reported as a missing package while the ESM entry the
  * runtime imports is a file on disk. Resolution is not presence:
@@ -10040,24 +10472,60 @@ function resolvedOptionalMlFileExists(resolved: string): boolean {
   }
 }
 
-function optionalMlPackagePresent(resolve?: OptionalMlResolve): boolean {
+/** The resolved ESM entry when it is a file on disk, else null. */
+function optionalMlPresentEntry(resolve?: OptionalMlResolve): string | null {
   try {
-    return resolvedOptionalMlFileExists(resolveOptionalMlPackage(resolve));
+    const resolved = resolveOptionalMlPackage(resolve);
+    return resolvedOptionalMlFileExists(resolved) ? resolved : null;
   } catch {
-    return false;
+    return null;
   }
 }
+
+/** #1201: the platform the native binding is missing for, or null. */
+function optionalMlNativeBuildGap(
+  entry: string,
+  opts: OptionalMlProbe,
+): { target: string; version: string | null } | null {
+  const probe = (opts.nativeBinding ?? defaultOptionalMlNativeBinding)(entry);
+  return probe.state === 'absent' ? { target: probe.target, version: probe.version } : null;
+}
+
+type OptionalMlBlock =
+  | { kind: 'missing' }
+  | { kind: 'disabled' }
+  | { kind: 'no-native-build'; target: string; version: string | null };
 
 /**
  * Shared gate for the cache and coverage rows. One presence helper, not a
  * second copy of the resolve call. 'disabled' wins over 'missing': an
  * intentional opt-out is not a failed install. A missing exported file is
- * 'missing', so those rows do not promise a download.
+ * 'missing', so those rows do not promise a download. A present package whose
+ * onnxruntime-node has no binding for this platform (#1201, Intel Macs) fails
+ * at import, before any download, so those rows must not promise one either.
  */
-function optionalMlUseBlock(opts: OptionalMlProbe = {}): 'missing' | 'disabled' | null {
-  if (embeddingsIntentionallyDisabled(opts.env)) return 'disabled';
-  if (!optionalMlPackagePresent(opts.resolve)) return 'missing';
-  return null;
+function optionalMlUseBlock(opts: OptionalMlProbe = {}): OptionalMlBlock | null {
+  if (embeddingsIntentionallyDisabled(opts.env)) return { kind: 'disabled' };
+  const entry = optionalMlPresentEntry(opts.resolve);
+  if (entry === null) return { kind: 'missing' };
+  const gap = optionalMlNativeBuildGap(entry, opts);
+  return gap ? { kind: 'no-native-build', ...gap } : null;
+}
+
+/**
+ * A bounded semver-shaped onnxruntime-node version. The value comes from the
+ * installed package.json and is display text only: anything else is omitted,
+ * never echoed, so junk or overlong metadata cannot swamp the warning.
+ */
+const DISPLAYABLE_ORT_VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[0-9A-Za-z.-]{1,40})?$/;
+
+/** Display text for a missing onnxruntime-node build. */
+function nativeBuildGapText(gap: { target: string; version: string | null }): string {
+  const ort =
+    gap.version !== null && DISPLAYABLE_ORT_VERSION.test(gap.version)
+      ? `onnxruntime-node ${gap.version}`
+      : 'onnxruntime-node';
+  return `${ort} has no native build for ${gap.target}`;
 }
 
 /**
@@ -10077,7 +10545,8 @@ function optionalMlUseBlock(opts: OptionalMlProbe = {}): 'missing' | 'disabled' 
 export async function checkOptionalMlStack(opts: OptionalMlProbe = {}): Promise<CheckResult> {
   const label = 'Optional ML stack';
   const skipped = embeddingsIntentionallyDisabled(opts.env);
-  const present = optionalMlPackagePresent(opts.resolve);
+  const entry = optionalMlPresentEntry(opts.resolve);
+  const present = entry !== null;
   if (!present && !skipped) {
     return {
       label,
@@ -10110,6 +10579,26 @@ export async function checkOptionalMlStack(opts: OptionalMlProbe = {}): Promise<
         'Package presence only — model cache and inference were not checked.',
     };
   }
+  // #1201: present is not loadable. WARN, not FAIL: nothing is broken that a
+  // repair would mend, memories are still saved and keyword search works.
+  const gap = entry === null ? null : optionalMlNativeBuildGap(entry, opts);
+  if (gap) {
+    const intelMac = gap.target === 'darwin/x64';
+    return {
+      label,
+      status: 'warn',
+      message:
+        `@huggingface/transformers is installed, but ${nativeBuildGapText(gap)}, so it cannot load` +
+        (intelMac ? ' (onnxruntime-node stopped shipping Intel Mac builds in 1.24)' : '') + '. ' +
+        'Semantic recall, dedup and the semantic-analysis defence layer are unavailable on this machine; ' +
+        'memories are still saved and found by keyword search. No model is downloaded: the import fails first.',
+      fix: intelMac
+        ? 'No reinstall or cache repair restores this on an Intel Mac. x64 Node under Rosetta on Apple silicon also reports darwin/x64: install arm64 Node to fix that case. ' +
+          'To acknowledge it and quiet this row, set SHIELDCORTEX_SKIP_EMBEDDINGS=1.'
+        : `Reinstall so the optional package is complete. If ${gap.target} is still missing afterwards, onnxruntime-node does not ship it; ` +
+          'set SHIELDCORTEX_SKIP_EMBEDDINGS=1 to acknowledge it. Do not repair the model cache or the database for this row.',
+    };
+  }
   return {
     label,
     status: 'pass',
@@ -10132,7 +10621,7 @@ export async function checkModelCache(
   // row; this row must not invent a second, and it must not relabel a missing
   // package as a corrupt cache.
   const blocked = optionalMlUseBlock(opts);
-  if (blocked === 'missing') {
+  if (blocked?.kind === 'missing') {
     return {
       label: 'Embeddings',
       status: 'info',
@@ -10141,13 +10630,22 @@ export async function checkModelCache(
         'This is not a corrupt cache. No download is offered from this row.',
     };
   }
-  if (blocked === 'disabled') {
+  if (blocked?.kind === 'disabled') {
     return {
       label: 'Embeddings',
       status: 'info',
       message:
         'model cache not inspected — embeddings are intentionally disabled via SHIELDCORTEX_SKIP_EMBEDDINGS=1 ' +
         '(see the Optional ML stack row). No download is offered while that flag is set.',
+    };
+  }
+  if (blocked?.kind === 'no-native-build') {
+    return {
+      label: 'Embeddings',
+      status: 'info',
+      message:
+        `model cache not inspected — ${nativeBuildGapText(blocked)} (see the Optional ML stack row), ` +
+        'so the package fails to load before any download. No download is offered from this row.',
     };
   }
   try {
@@ -10469,6 +10967,7 @@ export async function runDoctor(
     checkSemanticCoverage, // #458: how much of the store semantic recall can actually see
     checkHooks,
     checkHookTimeouts,
+    checkHookFailurePolicy,
     async () => checkRecallLanePin(),
     async () => checkRecallRepetition(), // #717: same top-k on every recent interactive recall
     checkAutoMemoryHooks,
@@ -10697,7 +11196,16 @@ export async function runDoctor(
     if (!isInteractiveTerminal()) {
       console.log('doctor --repair needs a terminal. Run `shieldcortex setup` instead.');
     } else {
-      const jobs = repairJobsFor(hostTable);
+      // An already-wired Claude Code host gets the same hook reconcile
+      // `setup claude`, `update` and `repair` run, so the drift the hook rows
+      // report (onFailure, timeouts, command paths, a deleted entry) heals
+      // here too. "Already wired" is the shared strict decision, not the
+      // host table's display detector.
+      const reconciled = doctorReconcileClaudeHooks(hostTable.home);
+      if (reconciled.line) console.log(reconciled.line);
+      // Jobs from the table as it is now: a host the reconcile just healed is
+      // not offered again.
+      const jobs = repairJobsFor(reconciled.ran ? scanHostTable(hostTable.home) : hostTable);
       if (jobs.length === 0) {
         console.log('No named repair jobs. Hosts that are present are already wired.');
       } else if (args.includes('--agent')) {

@@ -126,6 +126,9 @@ function discoveredSessionSaltFiles(primary: string): string[] {
  * A primary that exists but is unusable, with no valid recovery slot, returns
  * null: the identity cannot be derived, and a caller must not invent one.
  */
+/** #854: per-process salts for state dirs where none could be persisted. */
+const unpersistedSalts = new Map<string, string>();
+
 export function sessionKeySalt(home?: string): string | null {
   const fromEnv = process.env.SHIELDCORTEX_SESSION_SALT;
   if (typeof fromEnv === 'string' && /^[a-f0-9]{64}$/i.test(fromEnv)) return fromEnv.toLowerCase();
@@ -143,15 +146,24 @@ export function sessionKeySalt(home?: string): string | null {
       if (existing) return existing;
     }
     if (!primaryIsAbsent(primary)) return null;
-    const salt = randomBytes(32).toString('hex');
+    // #854: a salt that cannot be persisted (read-only or foreign-owned state
+    // dir — a sandbox, a container) used to be minted afresh on EVERY call,
+    // giving one session a new identity each time, so its own earlier hold —
+    // recorded with its own pid — read as "held by another session". Mint it
+    // once per state dir and keep it for this process's life: one process,
+    // one identity per session. It is still not shared with other processes,
+    // and a persisted salt, once one appears, is read first as before.
+    const salt = unpersistedSalts.get(dir) ?? randomBytes(32).toString('hex');
     try {
       writeFileSync(primary, `${salt}\n`, { flag: 'wx', mode: 0o600 });
+      unpersistedSalts.delete(dir);
       return salt;
     } catch {
       if (existsSync(primary)) {
         const raced = readFileSync(primary, 'utf8').trim().toLowerCase();
         if (/^[a-f0-9]{64}$/.test(raced)) return raced;
       }
+      unpersistedSalts.set(dir, salt);
       return salt;
     }
   } catch {

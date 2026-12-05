@@ -109,6 +109,7 @@ import {
 import {
   DEFAULT_RETRY_GRANT_TTL_MS,
   currentExactDigest,
+  exactDigestForAction,
   grantRetry,
   lookupRetryRow,
   suppressionIsLive,
@@ -665,7 +666,13 @@ export function mintApproveTapNonce(input: { actionId: string }, opts: TapMintOp
   if (terminalOnly) {
     return { ok: false, reason: 'terminal-only', terminalOnly, message: describeTerminalOnly(terminalOnly) };
   }
-  const exactDigest = currentExactDigest(row);
+  // #1214: the digest recorded for THIS action id, not the row's latest.
+  // Several exact calls share one tolerant-hash row, and a variant denied
+  // after this one would otherwise put its own call behind this button.
+  // The row's own latest digest must still be a current one as well: the
+  // verify step compares the tap against it, so without it the button could
+  // only ever be refused.
+  const exactDigest = currentExactDigest(row) ? exactDigestForAction(row, actionId) : null;
   if (!exactDigest) {
     return {
       ok: false,
