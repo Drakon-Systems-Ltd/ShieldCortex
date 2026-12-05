@@ -32,7 +32,7 @@ const tripwire = installLaunchTripwire();
 
 const { repairOpenClawManagedPins } = await import('../openclaw.js');
 const { realtimePluginInstallArgs } = await import('../openclaw-plugin-spec.js');
-const { checkOpenClawManagedPinDrift, checkOpenClawPluginVersion } = await import('../../cli/doctor.js');
+const { checkOpenClawManagedPinDrift, checkOpenClawPluginLoadState, checkOpenClawPluginVersion } = await import('../../cli/doctor.js');
 const { __setManagedPinHomeProbeForTest, resolveManagedPinScope } = await import('../../integrations/openclaw-plugin-state.js');
 const indexModule = await import('../../integrations/openclaw-plugin-index.js');
 const { readInstallIndexLayouts } = indexModule;
@@ -1588,7 +1588,8 @@ describe('PR A r7: the envelope is enforced strictly — an alias config, no con
     put(path.join(home, '.openclaw', 'state', 'openclaw.sqlite'), 'incomplete database');
     const { row, result } = await refusedBoth();
     const reason = 'OpenClaw\'s install index could not be read, so whether the plugin is installed, and which copy, is unknown';
-    expect(row.message).toBe(`managed pins could not be checked: could not tell which copy OpenClaw selected: ${reason}`);
+    // r13 (Sol r11 SF2): the fixed state-read reason now follows in parentheses.
+    expect(row.message).toBe(`managed pins could not be checked: could not tell which copy OpenClaw selected: ${reason} (the OpenClaw state database's header could not be read as a SQLite database in a journal mode this check reads)`);
     expect(result.message).toContain(reason);
 
     const { repairOpenClawPlugin } = await import('../openclaw.js');
@@ -3015,7 +3016,7 @@ describe('PR A r11: a snapshot proved by content, a TEXT legacy key, no forced r
       expect(backups(p.root)).toEqual([]);
     });
 
-    it('control (item 2): every source OpenClaw accepts (`clawhub` here, with typed optional fields) is read: pins drifting, doctor offers the repair', async () => {
+    it('control (item 2): the sources OpenClaw accepts are read (`npm` for the realtime record, with clawhub-typed optional fields; `marketplace` for another record): pins drifting, doctor offers the repair', async () => {
       matching(DRIFT);
       editRecords((r) => {
         Object.assign(r[ID], { clawhubChannel: 'official', clawhubTrustPending: false, clawpackSize: 12, acceptedSurface: { channels: [], providers: [], tools: [], contracts: [], hooks: [], mcpServers: [], cliCommands: [], cliBackends: [], skills: [], dangerousConfigFlags: [] }, extra: 'passthrough' });
@@ -3124,6 +3125,378 @@ describe('PR A r11: a snapshot proved by content, a TEXT legacy key, no forced r
       openclawJson(true);
       expect((await checkOpenClawManagedPinDrift(home)).status).toBe('info');
       expect((await repairOpenClawManagedPins(home, undefined, fake.deps)).status).toBe('not-installed');
+    });
+  });
+
+  describe('PR A r13: an empty -wal is empty, malformed policy members are unknown, ENOTDIR is not absence, side files named, late facts kept', () => {
+    const wal = (): string => `${dbFile()}-wal`;
+    const shm = (): string => `${dbFile()}-shm`;
+    const SIDE = 'files appeared beside the OpenClaw state database while it was read (a write, or a journal-mode change), so what it has committed could not be read';
+    const WAL_UNREAD = 'the OpenClaw state database\'s write-ahead log has a header this check could not read (too short, or its salts differ between two copies), so what it has committed could not be read';
+    const OFFER = /^Run `shieldcortex openclaw repair`/;
+    /** A bare read-only connection on the live WAL file, opened and closed: it cannot remove the side files it created. */
+    const bareReadOnlyOpen = (): void => {
+      const ro = new Database(dbFile(), { readonly: true });
+      try {
+        ro.prepare('SELECT count(*) AS n FROM config_machine_state').get();
+      } finally {
+        ro.close();
+      }
+    };
+
+    // ── item 1 (Opus r11 BLOCKER-1) ──
+    it('Opus r11 BLOCKER-1 (P1): a WAL database after one bare read-only open (a 0-byte -wal and a -shm left behind) — pass / clean', async () => {
+      matching(CONSISTENT);
+      walMode();
+      bareReadOnlyOpen();
+      expect(fs.statSync(wal()).size).toBe(0);
+      expect(fs.existsSync(shm())).toBe(true);
+      expect(readInstallIndexLayouts(home).state).toBe('ok');
+      expect((await checkOpenClawManagedPinDrift(home)).status).toBe('pass');
+      expect((await repairOpenClawManagedPins(home, undefined, fake.deps)).status).toBe('clean');
+    });
+
+    it('Opus r11 BLOCKER-1 (P3): Doctor\'s own "OpenClaw plugin loaded" row first (it leaves a 0-byte -wal), then the pins row — pass', async () => {
+      matching(CONSISTENT);
+      walMode();
+      expect(fs.existsSync(wal())).toBe(false);
+      await checkOpenClawPluginLoadState(home, SELF());
+      expect(fs.statSync(wal()).size).toBe(0);
+      expect((await checkOpenClawManagedPinDrift(home)).status).toBe('pass');
+    });
+
+    it('Opus r11 BLOCKER-1: the same with drifting pins — Doctor offers the repair and the repair heals', async () => {
+      const p = matching(DRIFT);
+      walMode();
+      await checkOpenClawPluginLoadState(home, SELF());
+      expect(fs.statSync(wal()).size).toBe(0);
+      const row = await checkOpenClawManagedPinDrift(home);
+      expect(row.status).toBe('warn');
+      expect(row.fix).toMatch(OFFER);
+      fake.bin = runner();
+      const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+      expect(result.status).toBe('healed');
+      expect(fake.runs).toEqual([realtimePluginInstallArgs(SELF())]);
+      expect(backups(p.root)).toHaveLength(1);
+      expect((await checkOpenClawManagedPinDrift(home)).status).toBe('pass');
+    });
+
+    it('Opus r11 BLOCKER-1: a connection held open after a write and `wal_checkpoint(TRUNCATE)` (0-byte -wal) — pass / clean; with drift, the offer', async () => {
+      matching(CONSISTENT);
+      walMode();
+      const held = new Database(dbFile());
+      try {
+        held.prepare('UPDATE config_machine_state SET updated_at_ms = 2').run();
+        expect(fs.statSync(wal()).size).toBeGreaterThan(0);
+        held.pragma('wal_checkpoint(TRUNCATE)');
+        expect(fs.statSync(wal()).size).toBe(0);
+        expect((await checkOpenClawManagedPinDrift(home)).status).toBe('pass');
+        expect((await repairOpenClawManagedPins(home, undefined, fake.deps)).status).toBe('clean');
+        project('drakon-systems-shieldcortex-realtime-aaa', SELF(), DRIFT);
+        expect((await checkOpenClawManagedPinDrift(home)).fix).toMatch(OFFER);
+      } finally {
+        held.close();
+      }
+    });
+
+    it('control (item 1): a -wal of 1-31 bytes is still unknown, with its own reason — could not be checked', async () => {
+      matching(CONSISTENT);
+      walMode();
+      fs.writeFileSync(wal(), Buffer.alloc(10, 7));
+      fake.bin = runner();
+      const { row, result } = await refusedBoth();
+      expect(row.message).toContain(UNREAD);
+      expect(result.message).toContain(UNREAD);
+      expect(readInstallIndexLayouts(home)).toEqual({ state: 'unreadable', why: WAL_UNREAD });
+    });
+
+    // ── item 2 (Sol r11 BLOCKER) ──
+    const MALFORMED: Array<[string, Record<string, unknown>, string]> = [
+      ['a non-string `plugins.allow` member', { allow: [42] }, '`plugins.allow` member'],
+      ['a non-string `plugins.deny` member', { deny: [null] }, '`plugins.deny` member'],
+      ['another plugin\'s entry that is not an object', { entries: { [ID]: { enabled: true }, other: 5 } }, '`plugins.entries` member'],
+      ['another plugin\'s entry with a non-boolean `enabled`', { entries: { [ID]: { enabled: true }, other: { enabled: 'no' } } }, '`plugins.entries` member\'s `enabled` value'],
+    ];
+    it.each(MALFORMED)('Sol r11 BLOCKER: %s, pins consistent — the policy is unknown: warn / failed, never pass or clean', async (_name, extra, what) => {
+      matching(CONSISTENT);
+      openclawJson(true, extra);
+      fake.bin = runner();
+      const { row, result } = await refusedBoth();
+      const text = `~/.openclaw/openclaw.json has a ${what} this check cannot interpret, so the plugin policy was not verified`;
+      expect(row.message).toContain(text);
+      expect(result.message).toContain(text);
+    });
+
+    it.each(MALFORMED)('Sol r11 BLOCKER: %s, pins drifting — no offer, no backup, no lookup, no installer', async (_name, extra) => {
+      const p = matching(DRIFT);
+      openclawJson(true, extra);
+      fake.bin = runner();
+      await refusedBoth();
+      expect(backups(p.root)).toEqual([]);
+    });
+
+    it('Sol r11 BLOCKER: the install leaves a non-string `plugins.allow` member — postflight doubt: files changed, backup kept, inspection only, no enable advice', async () => {
+      const p = matching(DRIFT);
+      fake.bin = runner();
+      fake.onRun = (args) => {
+        if (args[1] === 'install') openclawJson(true, { allow: [ID, 7] });
+        return ok();
+      };
+      const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+      expect(result.status).toBe('failed');
+      expect(result.message).toMatch(/^Reinstall exited 0, but the plugin's policy could not be checked afterwards: OpenClaw config could not be checked \(~\/\.openclaw\/openclaw\.json has a `plugins\.allow` member this check cannot interpret/);
+      expect(result.message).toContain('Files were changed by this run');
+      expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+      expect(result.message).not.toMatch(/healed|plugins enable|gateway restart|openclaw plugins install/);
+      expect(fake.runs).toEqual([realtimePluginInstallArgs(SELF())]);
+      expect(backups(p.root)).toHaveLength(1);
+    });
+
+    // ── item 3 (Sol r11 SF1) ──
+    it('Sol r11 SF1: the state folder is a file (ENOTDIR under it), nothing installed — could not be checked, never info / not installed', async () => {
+      openclawJson(true);
+      put(path.dirname(dbFile()), 'not a directory');
+      expect(() => fs.lstatSync(dbFile())).toThrow(expect.objectContaining({ code: 'ENOTDIR' }));
+      fake.bin = runner();
+      const { row, result } = await refusedBoth();
+      expect(row.status).not.toBe('info');
+      expect(result.status).not.toBe('not-installed');
+      expect(readInstallIndexLayouts(home).state).toBe('unreadable');
+    });
+
+    // ── item 4 (Sol r11 SF2) ──
+    it('Sol r11 SF2 (real mode change): a `journal_mode=WAL` switch inside the pre-open window — repair names the side files, does not say "nothing was changed", writes and launches nothing', async () => {
+      const p = matching(DRIFT);
+      const manifest = fs.readFileSync(path.join(p.root, 'package.json'));
+      let switched = 0;
+      setLiveReadHook((when) => {
+        if (when !== 'before' || switched > 0) return;
+        switched += 1;
+        expect(fs.existsSync(wal()) || fs.existsSync(shm())).toBe(false);
+        walMode();
+      });
+      fake.bin = runner();
+      let result: Awaited<ReturnType<typeof repairOpenClawManagedPins>>;
+      try {
+        result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+      } finally {
+        setLiveReadHook(null);
+      }
+      expect(switched).toBe(1);
+      // What SQLite really does: the read-only open of the now-WAL file leaves both side files.
+      expect(fs.existsSync(wal())).toBe(true);
+      expect(fs.existsSync(shm())).toBe(true);
+      expect(result.status).toBe('failed');
+      expect(result.message).toContain(`${UNREAD} (${SIDE})`);
+      expect(result.message).toContain('the managed manifest and the installer were not touched (OpenClaw\'s state database may have gained side files while it was read)');
+      expect(result.message).not.toContain('nothing was changed');
+      expect(fs.readFileSync(path.join(p.root, 'package.json')).equals(manifest)).toBe(true);
+      expect(backups(p.root)).toEqual([]);
+      expect(fake.lookups).toBe(0);
+      expect(fake.runs).toEqual([]);
+    });
+
+    it('Sol r11 SF2: Doctor\'s row names the same fixed reason for the same switch', async () => {
+      matching(CONSISTENT);
+      let switched = 0;
+      setLiveReadHook((when) => {
+        if (when !== 'before' || switched > 0) return;
+        switched += 1;
+        walMode();
+      });
+      let row: Awaited<ReturnType<typeof checkOpenClawManagedPinDrift>>;
+      try {
+        row = await checkOpenClawManagedPinDrift(home);
+      } finally {
+        setLiveReadHook(null);
+      }
+      expect(switched).toBe(1);
+      expect(row.status).toBe('warn');
+      expect(row.message).toContain(`${UNREAD} (${SIDE})`);
+    });
+
+    // ── item 5 (Sol r11 NIT, Opus r11 NIT-3) ──
+    it('Sol r11 NIT: the manifest changes after the checks, before the backup, with the entry disabled — the late refusal keeps the disabled fact and the native hint', async () => {
+      const p = matching(DRIFT, false);
+      const manifest = path.join(p.root, 'package.json');
+      let raced = false;
+      (console.log as unknown as jest.Mock).mockImplementation((...a: unknown[]) => {
+        if (!raced && String(a[0]).startsWith('  - plugin is disabled in config')) {
+          raced = true;
+          fs.writeFileSync(manifest, JSON.stringify({ ...DRIFT, description: 'edited during the repair' }));
+        }
+      });
+      fake.bin = runner();
+      const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+      expect(raced).toBe(true);
+      expect(result.status).toBe('failed');
+      expect(result.message).toContain('The managed project\'s package.json changed while this repair was running; nothing was changed.');
+      expect(result.message).toContain('OpenClaw config also disables the plugin.');
+      expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+      expect(backups(p.root)).toEqual([]);
+      expect(fake.runs).toEqual([]);
+    });
+
+    it('Sol r11 NIT: residual drift after the reinstall AND a known exclusion in the fresh config — both are reported', async () => {
+      const p = matching(DRIFT);
+      fake.bin = runner();
+      fake.onRun = (args) => {
+        if (args[1] === 'install') {
+          fs.writeFileSync(path.join(p.root, 'package.json'), JSON.stringify(DRIFT));
+          openclawJson(true, { deny: [ID] });
+        }
+        return ok();
+      };
+      const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+      expect(result.status).toBe('failed');
+      expect(result.message).toMatch(/^Reinstall succeeded but pins still drift: peer\./);
+      expect(result.message).toContain('Also, OpenClaw\'s plugin policy excludes it (plugins.deny names it), which repair does not override.');
+    });
+
+    it('Opus r11 NIT-3: the live-read seam is inert outside Jest — a hook set without JEST_WORKER_ID is ignored', () => {
+      matching(CONSISTENT);
+      const saved = process.env.JEST_WORKER_ID;
+      let calls = 0;
+      delete process.env.JEST_WORKER_ID;
+      try {
+        setLiveReadHook(() => { calls += 1; });
+      } finally {
+        process.env.JEST_WORKER_ID = saved;
+      }
+      try {
+        expect(readInstallIndexLayouts(home).state).toBe('ok');
+      } finally {
+        setLiveReadHook(null);
+      }
+      expect(calls).toBe(0);
+    });
+  });
+
+  describe('PR A r13: end to end on a default WAL host — Doctor\'s OpenClaw rows in order, then `shieldcortex openclaw repair` in full', () => {
+    type Row = { label: string; status: string; message: string; fix?: string };
+    /**
+     * runDoctor's OpenClaw rows, in its order (doctor.ts `checks`). Left out:
+     * the Hermes rows between them, and `checkOpenClawResidue`, which is not
+     * exported and reads no SQLite state. Every real launcher a row tries is
+     * the tripwire's (it throws); the calls are cleared after this phase.
+     */
+    const doctorOpenClawRows = async (): Promise<Row[]> => {
+      const d = await import('../../cli/doctor.js');
+      const steps: Array<() => Promise<Row | Row[]>> = [
+        () => d.checkOpenClawConfigValid(home),
+        () => d.checkOpenClawHookFreshness(),
+        () => d.checkOpenClawPluginVersion(home, SELF()),
+        () => d.checkOpenClawSkillVersion(home, SELF()),
+        () => d.checkOpenClawPluginLoadState(home, SELF()),
+        () => d.checkOpenClawConversationScanning(home),
+        () => d.checkOpenClawRunningPluginVersion(home),
+        () => d.checkPluginStartupIntent(home),
+        () => d.checkOpenClawPluginPackage(),
+        () => d.checkOpenClawDuplicateInstalls(),
+        () => d.checkOpenClawManagedPinDrift(home),
+        () => d.checkOpenClawApprovalButtons(),
+      ];
+      const rows: Row[] = [];
+      for (const step of steps) {
+        const r = await step();
+        rows.push(...(Array.isArray(r) ? r : [r]));
+      }
+      for (const fn of Object.values(tripwire.launchers)) {
+        for (const result of fn.mock.results) expect(result.type).toBe('throw');
+      }
+      tripwire.reset();
+      return rows;
+    };
+    /**
+     * The whole `openclaw repair` (metadata reconcile, then the managed-pin
+     * step, then the duplicate scan). Its default launcher is `child_process`,
+     * so for this phase only the tripwire answers `which openclaw` with a fake
+     * file and records `spawnSync` of that file; every other launch still
+     * throws. Both are put back and the calls cleared afterwards.
+     */
+    const fullRepair = async (): Promise<{ out: string[]; runs: string[][]; exitCode: typeof process.exitCode }> => {
+      const { repairOpenClawPlugin } = await import('../openclaw.js');
+      const bin = runner();
+      put(bin, '');
+      const runs: string[][] = [];
+      const out: string[] = [];
+      (console.log as unknown as jest.Mock).mockImplementation((...a: unknown[]) => { out.push(a.map(String).join(' ')); });
+      const err = jest.spyOn(console, 'error').mockImplementation((...a: unknown[]) => { out.push(a.map(String).join(' ')); });
+      const { execSync, spawnSync } = tripwire.launchers;
+      const prevExec = execSync.getMockImplementation()!;
+      const prevSpawn = spawnSync.getMockImplementation()!;
+      execSync.mockImplementation((...a: unknown[]) => (a[0] === 'which openclaw' ? `${bin}\n` : prevExec(...a)));
+      spawnSync.mockImplementation((...a: unknown[]) => {
+        if (a[0] !== bin) return prevSpawn(...a);
+        runs.push([...(a[1] as string[])]);
+        return ok();
+      });
+      const prevExit = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        await repairOpenClawPlugin();
+        return { out, runs, exitCode: process.exitCode };
+      } finally {
+        process.exitCode = prevExit;
+        execSync.mockImplementation(prevExec);
+        spawnSync.mockImplementation(prevSpawn);
+        err.mockRestore();
+        (console.log as unknown as jest.Mock).mockImplementation(() => {});
+        for (const name of Object.keys(tripwire.launchers) as Array<keyof typeof tripwire.launchers>) {
+          if (name === 'execSync' || name === 'spawnSync') continue;
+          for (const result of tripwire.launchers[name].mock.results) expect(result.type).toBe('throw');
+        }
+        tripwire.reset();
+      }
+    };
+    const pinsRow = (rows: Row[]): Row => {
+      const found = rows.filter((r) => r.label === ROW);
+      expect(found).toHaveLength(1);
+      return found[0];
+    };
+    /** A default host: index, config and project; the state database in WAL mode with no side files. */
+    const walHost = (manifest: unknown): { root: string; dir: string } => {
+      const p = matching(manifest);
+      walMode();
+      expect(fs.readdirSync(path.dirname(dbFile()))).toEqual(['openclaw.sqlite']);
+      return p;
+    };
+
+    it('consistent pins: the pins row passes after every earlier row ran; the full repair leaves the pins alone; the row still passes', async () => {
+      const p = walHost(CONSISTENT);
+      const manifest = fs.readFileSync(path.join(p.root, 'package.json'));
+      const rows = await doctorOpenClawRows();
+      const labels = rows.map((r) => r.label);
+      expect(labels.indexOf('OpenClaw plugin loaded')).toBeGreaterThanOrEqual(0);
+      expect(labels.indexOf('OpenClaw plugin loaded')).toBeLessThan(labels.indexOf(ROW));
+      // The earlier rows left SQLite's side files beside the WAL database.
+      expect(fs.statSync(`${dbFile()}-wal`).size).toBe(0);
+      expect(pinsRow(rows).status).toBe('pass');
+
+      const { out, runs, exitCode } = await fullRepair();
+      expect(out.filter((l) => /✗|errored|could not be checked/.test(l))).toEqual([]);
+      expect(out[out.length - 1]).toBe('No duplicate shieldcortex-realtime installs detected. Nothing to repair.');
+      expect(runs.filter((a) => a[1] === 'install')).toEqual([]);
+      expect(exitCode).toBeUndefined();
+      expect(fs.readFileSync(path.join(p.root, 'package.json')).equals(manifest)).toBe(true);
+      expect(pinsRow(await doctorOpenClawRows()).status).toBe('pass');
+    });
+
+    it('drifting pins: the pins row offers the repair after every earlier row ran; the full repair heals them (after its own reconcile step); the row then passes', async () => {
+      const p = walHost(DRIFT);
+      const rows = await doctorOpenClawRows();
+      expect(fs.statSync(`${dbFile()}-wal`).size).toBe(0);
+      const before = pinsRow(rows);
+      expect(before.status).toBe('warn');
+      expect(before.fix).toMatch(/^Run `shieldcortex openclaw repair`/);
+
+      const { out, runs, exitCode } = await fullRepair();
+      expect(out).toContain(`  ✓ Reconciled 1 override-shadowed pin(s), plugin at v${SELF()}. Restart to load it: openclaw gateway restart`);
+      expect(out.filter((l) => /✗|errored|could not be checked/.test(l))).toEqual([]);
+      expect(runs).toEqual([realtimePluginInstallArgs(SELF())]);
+      expect(exitCode).toBeUndefined();
+      expect(backups(p.root)).toHaveLength(1);
+      expect(pinsRow(await doctorOpenClawRows()).status).toBe('pass');
     });
   });
 });
