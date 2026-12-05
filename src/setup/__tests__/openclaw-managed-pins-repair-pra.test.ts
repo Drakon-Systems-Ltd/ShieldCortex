@@ -7181,3 +7181,109 @@ describe('PR A r27: one admission predicate at every gate; the dangling record p
     expect(backups(p.root)).toHaveLength(1);
   });
 });
+
+describe('PR A r28: the dangling walk counts only lstat-ENOENT components as missing; the replacement is checked against the cap before the backup', () => {
+  const runner = (): string => path.join(home, 'fake-bin', 'openclaw');
+  const backups = (root: string): string[] => fs.readdirSync(root).filter((f) => f.startsWith('package.json.repair-backup-'));
+  const OURS = EMBEDDED_PLUGIN_VERSION;
+  const offered = (row: { fix?: string }): boolean => /`shieldcortex openclaw repair`/.test(row.fix ?? '');
+  const ENTRY = 'the copy OpenClaw\'s install record names is gone, but an entry on its path still exists and is not a plain folder (a link, possibly dangling, or a file), so its managed project could not be identified';
+  const UNINSPECTABLE = 'the copy OpenClaw\'s install record names is gone, and an entry on its path could not be inspected, so its managed project could not be identified';
+  /** Doctor not pass and no offer; the repair fails with no backup, no child, `file` byte-identical. */
+  const refused = async (root: string, file: string, expectText: string): Promise<void> => {
+    const before = fs.readFileSync(file);
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row.status).not.toBe('pass');
+    expect(offered(row)).toBe(false);
+    expect(`${row.message}\n${row.fix ?? ''}`).toContain(expectText);
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(result.message).toContain(expectText);
+    expect(backups(root)).toEqual([]);
+    expect(fs.readFileSync(file).equals(before)).toBe(true);
+    expect(fake.runs).toEqual([]);
+  };
+  /** A surviving project with drifting pins, its record naming the normal (missing) copy path. */
+  const surviving = (): { root: string; gone: string } => {
+    const root = path.join(projects(), 'drakon-systems-shieldcortex-realtime-aaa');
+    put(path.join(root, 'package.json'), JSON.stringify(DRIFT));
+    const gone = path.join(root, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
+    writeIndex(gone, OURS);
+    baseConfig();
+    return { root, gone };
+  };
+
+  // ── 1. Sol r26 BLOCKER ──
+  it('Sol r26 BLOCKER: node_modules is a DANGLING symlink (its target is gone), drifting pins — could not be checked; no backup, no installer; Doctor not pass', async () => {
+    const p = surviving();
+    fs.symlinkSync(path.join(home, 'no-such-target'), path.join(p.root, 'node_modules'));
+    expect(fs.existsSync(p.gone)).toBe(false);
+    await refused(p.root, path.join(p.root, 'package.json'), ENTRY);
+  });
+  it('Sol r26 BLOCKER: node_modules is a symlink to a real directory that lacks the package — could not be checked; no backup, no installer', async () => {
+    const p = surviving();
+    const target = path.join(home, 'elsewhere-node-modules');
+    fs.mkdirSync(target, { recursive: true });
+    fs.symlinkSync(target, path.join(p.root, 'node_modules'));
+    expect(fs.existsSync(p.gone)).toBe(false);
+    await refused(p.root, path.join(p.root, 'package.json'), ENTRY);
+  });
+  it('Sol r26 BLOCKER: @drakon-systems is a dangling symlink inside a real node_modules — could not be checked (an entry exists), not the layout doubt', async () => {
+    const p = surviving();
+    fs.mkdirSync(path.join(p.root, 'node_modules'), { recursive: true });
+    fs.symlinkSync(path.join(home, 'no-such-scope'), path.join(p.root, 'node_modules', '@drakon-systems'));
+    await refused(p.root, path.join(p.root, 'package.json'), ENTRY);
+  });
+  it('pin (r28): node_modules is a regular file — could not be checked (the copy read itself gets ENOTDIR, which is not absence, so the selection is unknown before any dangling binding); no backup, no installer', async () => {
+    const p = surviving();
+    put(path.join(p.root, 'node_modules'), 'not a folder');
+    await refused(p.root, path.join(p.root, 'package.json'), 'could not tell which copy OpenClaw selected: the copy OpenClaw\'s install index names could not be read');
+  });
+  it('Sol r26 BLOCKER: an lstat EACCES on a suffix component (node_modules, through a seam) — could not be checked; no backup, no installer', async () => {
+    const p = surviving();
+    const blocked = path.join(p.root, 'node_modules');
+    const lstat = fs.lstatSync;
+    jest.spyOn(fs, 'lstatSync').mockImplementation(((q: fs.PathLike, ...rest: unknown[]) => {
+      if (String(q) === blocked) throw Object.assign(new Error(`EACCES: permission denied, lstat '${blocked}'`), { code: 'EACCES' });
+      return (lstat as (...a: unknown[]) => fs.Stats)(q, ...rest);
+    }) as typeof fs.lstatSync);
+    await refused(p.root, path.join(p.root, 'package.json'), UNINSPECTABLE);
+  });
+  it('control (r28): no node_modules at all (every suffix component lstat ENOENT) — still offered, repaired and healed', async () => {
+    const p = surviving();
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(offered(row)).toBe(true);
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args[1] === 'install') {
+        put(path.join(p.gone, 'package.json'), pluginPackageText(OURS));
+        put(path.join(p.gone, 'openclaw.plugin.json'), pluginManifestText(OURS));
+        put(path.join(p.gone, 'dist', 'index.js'), '');
+      }
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('healed');
+    expect(backups(p.root)).toHaveLength(1);
+  });
+
+  // ── 2. Sol r26 NIT: the replacement's size before the backup ──
+  it('Sol r26 NIT: a compact original whose formatted replacement exceeds 256 KiB — refused before the backup: no backup, no rename, no child', async () => {
+    const big = { ...DRIFT, filler: new Array(60000).fill(1) };
+    const compact = JSON.stringify(big);
+    expect(Buffer.byteLength(compact)).toBeLessThan(256 * 1024);
+    expect(Buffer.byteLength(JSON.stringify(big, null, 2))).toBeGreaterThan(256 * 1024);
+    const p = matching(compact);
+    const manifest = path.join(p.root, 'package.json');
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(backups(p.root)).toEqual([]);
+    expect(fs.readFileSync(manifest, 'utf-8')).toBe(compact);
+    expect(fs.readdirSync(p.root).filter((f) => f.endsWith('.tmp'))).toEqual([]);
+    expect(fake.runs).toEqual([]);
+    expect(result.message).toMatch(/^The managed project's package\.json would be larger than 256 KiB once rewritten \(the most this repair reads back and verifies\), so nothing was changed\. /);
+    expect(result.message.endsWith(INSPECT)).toBe(true);
+  });
+});
