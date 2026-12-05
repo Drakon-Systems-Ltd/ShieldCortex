@@ -7114,12 +7114,13 @@ describe('PR A r27: one admission predicate at every gate; the dangling record p
     expect(fs.readFileSync(file).equals(before)).toBe(true);
     expect(fake.runs).toEqual([]);
   };
-  it.each([
-    ['Sol r25 B2 counterexample: a nonstandard missing suffix (vendor/…) under a surviving projects child', ['vendor', '@drakon-systems', 'shieldcortex-realtime']],
-    ['the expected suffix plus an extra segment', ['node_modules', '@drakon-systems', 'shieldcortex-realtime', 'extra']],
-    ['an unscoped missing suffix', ['node_modules', 'shieldcortex-realtime']],
+  const DANGLING_ROWS: Array<[string, string[], boolean]> = [
+    ['Sol r25 B2 counterexample: a nonstandard missing suffix (vendor/…) under a surviving projects child', ['vendor', '@drakon-systems', 'shieldcortex-realtime'], false],
+    ['the expected suffix plus an extra segment', ['node_modules', '@drakon-systems', 'shieldcortex-realtime', 'extra'], false],
+    ['an unscoped missing suffix', ['node_modules', 'shieldcortex-realtime'], false],
     ['a surviving node_modules (the deepest existing ancestor is deeper than the project)', ['node_modules', '@drakon-systems', 'shieldcortex-realtime'], true],
-  ] as const)('Sol r25 BLOCKER 2: %s — drifting pins, no candidate build anywhere: could not be checked; no backup, no installer; Doctor not pass', async (_label, tail, keepNodeModules = false) => {
+  ];
+  it.each(DANGLING_ROWS)('Sol r25 BLOCKER 2: %s — drifting pins, no candidate build anywhere: could not be checked; no backup, no installer; Doctor not pass', async (_label, tail, keepNodeModules) => {
     const root = path.join(projects(), 'drakon-systems-shieldcortex-realtime-aaa');
     put(path.join(root, 'package.json'), JSON.stringify(DRIFT));
     if (keepNodeModules) fs.mkdirSync(path.join(root, 'node_modules'), { recursive: true });
