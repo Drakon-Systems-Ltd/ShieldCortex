@@ -44,6 +44,16 @@
  *      runs (a tool's shell, a process a claude child spawns) also descends
  *      from the gateway; what it cannot have, short of the known limit
  *      below, is a launch path on which every hop shows that one session.
+ *      ONE exception (owner decision, 5 Dec), tried only when that rule
+ *      refuses: OpenClaw's own process relay (relayLaunchChain). The holder
+ *      passes every per-hop check above, and its parent is identified
+ *      exactly as OpenClaw's relay anchor (`node <install>/dist/process/
+ *      supervisor/service-child-group-anchor.js`, the gateway's own
+ *      executable and user), whose parent is the gateway or the spawn
+ *      broker (`node <install>/dist/process/spawn-broker/worker.js`, same
+ *      rules) whose parent is the gateway. Those relay hops name no
+ *      session; they are identified by exact argv, executable and parent,
+ *      never by "not a known-bad shape", and are re-read with the rest.
  *   2. The gateway's own session store (api.runtime.agent.session) binds THIS
  *      OpenClaw session — its live incarnation (`entry.sessionId` equals the
  *      calling session), in its CURRENT `cliSessionBindings` binding, not
@@ -72,7 +82,20 @@
  *     launch path of a recognised shape naming A and passes rule 1. Such a
  *     process runs as the same user and can rewrite the lease file (and so
  *     the holder and pid) directly anyway; rule 2 still requires the
- *     caller's own store entry to bind A.
+ *     caller's own store entry to bind A. The relay exception rests on the
+ *     same footing: a process running as the gateway's user can present the
+ *     relay hops' argv shapes too (the same-user residual accepted on 2 Dec).
+ *   - the per-agent uniqueness check (rule 2) sees only the rows the host
+ *     returns: OpenClaw 2026.12.2's session listing silently drops rows it
+ *     cannot decode and gives plugins no completeness signal.
+ *   - macOS is refused (no lossless argv read in Node there; rule 0), relay
+ *     or not. Windows does not use this relay; nothing changes there.
+ *
+ * Upstream asks (OpenClaw) that would retire parts of this:
+ *   - a plugin-visible completeness signal on the session listing (row
+ *     count, or a decode-failure count);
+ *   - the Claude session id in the plugin hook's context, so neither the
+ *     launch-chain walk nor the relay exception is needed.
  *   - a CLI session id may legitimately appear in more than one session: a
  *     host fork copies the parent's binding into the child (pending,
  *     `forkNextResume`) — including, through the gateway's ordinary
@@ -141,6 +164,17 @@ export interface CrossPlaneProofInput {
   platform?: NodeJS.Platform;
   /** This gateway's uid (default process.getuid()); injectable for tests. */
   uid?: number;
+  /** The relay exception (relayLaunchChain) only — injectable for tests,
+   *  never set by production callers. This gateway's OpenClaw install root
+   *  (default resolveOpenClawInstallRoot()); null when it cannot be
+   *  determined unambiguously. */
+  openclawRoot?: () => string | null;
+  /** The relay exception only: the target of `/proc/<pid>/exe` (default
+   *  readProcessExe); null when it cannot be read. */
+  readExe?: (pid: number) => string | null;
+  /** The relay exception only: a path's realpath (default
+   *  fs.realpathSync.native); null when it cannot be resolved. */
+  realpath?: (p: string) => string | null;
   /** One budget for ALL host-store reads of a proof (default STORE_BUDGET_MS). */
   storeTimeoutMs?: number;
   /** The clock the budget is measured on (default Date.now); injectable for tests. */
@@ -160,16 +194,45 @@ const SESSION_FLAGS = ['--session-id', '--resume', '-r'];
  * The longest launch path, in processes, from the lease holder up to (not
  * including) the gateway: the claude child itself (gateway -> claude), or ONE
  * launcher in front of it (gateway -> shim -> claude, e.g. a node wrapper
- * that re-spawns the CLI with the same argv). This is the owner-ruled rule,
- * not a description of every path OpenClaw uses: 2026.12.2 starts an agent
- * turn's CLI through its own process relay (and on many hosts a spawn
- * broker), whose hops name no session — that path is refused. Every process
- * on the path must itself carry the session flag (launchChain); keeping the
- * path this short means a process an agent runs — a tool's shell, anything a
- * claude child spawns — cannot borrow a CLI child's place in the tree by
- * sitting below it.
+ * that re-spawns the CLI with the same argv). This is the owner-ruled rule
+ * (2 Dec). Every process on the path must itself carry the session flag
+ * (launchChain); keeping the path this short means a process an agent runs —
+ * a tool's shell, anything a claude child spawns — cannot borrow a CLI
+ * child's place in the tree by sitting below it.
+ *
+ * The ONE exception (owner decision, 5 Dec): OpenClaw 2026.12.2 starts an
+ * agent turn's CLI through its own process relay — on Linux a node process
+ * running `<install>/dist/process/supervisor/service-child-group-anchor.js`,
+ * on many hosts itself started by the spawn broker (`node
+ * <install>/dist/process/spawn-broker/worker.js`) — whose argv names no
+ * session. Only when this rule refuses (not-launched) is that path
+ * considered, by a separate recogniser (relayLaunchChain) with its own exact
+ * envelope; it never widens this rule. See RELAY_ANCHOR_SCRIPT.
  */
 const MAX_LAUNCH_CHAIN = 2;
+
+/**
+ * The relay exception's two scripts, relative to the gateway's OpenClaw
+ * install root (OpenClaw 2026.12.2):
+ *   - the anchor: createServiceChildRelayAdapter → prepareServiceChildRelay
+ *     (dist/child-*.mjs) chooses `serviceChildGroupAnchor` on Linux;
+ *     spawnServiceChildRelay starts it as
+ *     `[resolveLaunchableNodePath(), ...resolveRuntimeWorkerArgv(url)]`,
+ *     which for node is `[process.execPath, <dist root>/process/supervisor/
+ *     service-child-group-anchor.js]` (runtime-worker-url-*.mjs: no flags
+ *     for node; Bun inserts `--no-install`, a shape not accepted here). The
+ *     dist root is resolveRuntimeProcessDistRoot over the bundle's own
+ *     import.meta.url — a realpath'd module location. A `prlimit --core=0:0
+ *     --` prefix (linux-core-dump-*.mjs, agent-tool intent) execs, so it is
+ *     never a hop; the anchor spawns the CLI directly
+ *     (spawnWithInheritedOomScore: the `sh -c … exec` wrapper execs too).
+ *   - the spawn broker: BrokerHost.start (dist/host-*.mjs) spawns
+ *     `[process.execPath, ...resolveRuntimeWorkerArgv(<dist root>/process/
+ *     spawn-broker/worker.js)]`, detached, as a direct child of the gateway;
+ *     its `launch` handler spawns the requested argv directly.
+ */
+const RELAY_ANCHOR_SCRIPT = ['dist', 'process', 'supervisor', 'service-child-group-anchor.js'] as const;
+const RELAY_BROKER_SCRIPT = ['dist', 'process', 'spawn-broker', 'worker.js'] as const;
 
 /**
  * One budget for every host-store read a proof makes (the caller's entry,
@@ -225,6 +288,83 @@ export function readProcessInfo(pid: number, platform: NodeJS.Platform = process
     const uidLine = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$/m.exec(fs.readFileSync(`/proc/${pid}/status`, 'utf8'));
     if (!argv || !uidLine || !Number.isInteger(ppid) || ppid < 0 || !Number.isSafeInteger(start) || start < 0) return null;
     return { ppid, argv, uids: uidLine.slice(1, 5).map(Number), start };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The relay exception only: the target of `/proc/<pid>/exe` — the
+ * executable the kernel runs for that process — or null when it cannot be
+ * read. Linux only.
+ */
+export function readProcessExe(pid: number, platform: NodeJS.Platform = process.platform): string | null {
+  if (platform !== 'linux') return null;
+  try {
+    const target = fs.readlinkSync(`/proc/${pid}/exe`);
+    return typeof target === 'string' && target !== '' ? target : null;
+  } catch {
+    return null;
+  }
+}
+
+function realpathOrNull(p: string): string | null {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return null;
+  }
+}
+
+const isErrno = (err: unknown, code: string) => !!err && typeof err === 'object' && (err as { code?: unknown }).code === code;
+
+/**
+ * The relay exception only: this gateway's OpenClaw install root, from
+ * evidence the running gateway process owns — its own entry script as Node
+ * recorded it at startup (`process.argv[1]`, already absolute: Node's own
+ * parse of the command line, so no node option grammar has to be guessed;
+ * OpenClaw's launcher re-spawns with `--import <preload>` and the caller's
+ * execArgv before the entry, an open set). The entry's realpath is walked up
+ * to the NEAREST `package.json`; that file must read as an object whose
+ * `name` is exactly `openclaw`, and its directory (realpath'd) is the root.
+ * Null — the relay exception does not apply — when there is no entry, it
+ * cannot be resolved, a package.json on the way cannot be read (anything but
+ * absent), the nearest one is not OpenClaw's, or none is found. The nearest
+ * package not being OpenClaw's never lets the walk continue upward.
+ *
+ * Not covered (null or a different root, so the relay stays refused): an
+ * install converted to OpenClaw's release launcher (the entry names the
+ * launcher, not the running release tree), a standalone runtime executable,
+ * and a gateway run with `--preserve-symlinks` (its module paths are then
+ * not realpath'd, so the anchor path it computes differs).
+ */
+export function resolveOpenClawInstallRoot(
+  entry: unknown = process.argv[1],
+  io: { realpath?: (p: string) => string | null; readFile?: (p: string) => string } = {},
+): string | null {
+  const realpath = io.realpath ?? realpathOrNull;
+  const readFile = io.readFile ?? ((p: string) => fs.readFileSync(p, 'utf8'));
+  try {
+    if (typeof entry !== 'string' || entry === '' || !path.isAbsolute(entry)) return null;
+    const real = realpath(entry);
+    if (typeof real !== 'string' || !path.isAbsolute(real)) return null;
+    let dir = path.dirname(real);
+    for (;;) {
+      let text: string | undefined;
+      try {
+        text = readFile(path.join(dir, 'package.json'));
+      } catch (err) {
+        if (!isErrno(err, 'ENOENT')) return null;
+      }
+      if (text !== undefined) {
+        const pkg: unknown = JSON.parse(text);
+        if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg) || (pkg as { name?: unknown }).name !== 'openclaw') return null;
+        return realpath(dir) === dir ? dir : null;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) return null;
+      dir = parent;
+    }
   } catch {
     return null;
   }
@@ -386,7 +526,8 @@ function claudeSessionArgs(argv: string[]): { ids: string[]; fork: boolean; bad:
   return { ids, fork, bad: false };
 }
 
-type Hop = { pid: number; info: ProcessInfo };
+/** A hop on the path; `exe` is recorded only for relay hops (re-read by unchangedHops). */
+type Hop = { pid: number; info: ProcessInfo; exe?: string };
 type LaunchChain =
   | { kind: 'launched'; as: string; hops: Hop[] }
   | { kind: 'fork' }
@@ -426,8 +567,130 @@ type LaunchChain =
  * argv is not entirely the supported grammar (claudeSessionArgs `bad`): with
  * an option the grammar does not know, the parse cannot say which tokens are
  * options, so it is not the argv the backend generates.
+ *
+ * Only when this rule says not-launched is OpenClaw's relay path considered
+ * (relayLaunchChain, below), over the processes this walk already sampled:
+ * every other result — and every relay shape outside that recogniser's
+ * envelope — stands exactly as this rule gives it.
  */
-function launchChain(pid: number, gatewayPid: number, read: ReadProcess, holderStart: number, uid: number): LaunchChain {
+function launchChain(
+  pid: number, gatewayPid: number, read: ReadProcess, holderStart: number, uid: number,
+  relay: RelayEvidence, platform: NodeJS.Platform,
+): LaunchChain {
+  // The direct rule reads through a pass-through that only records what it
+  // read; the relay recogniser reuses those samples (one observation of each
+  // process, and no extra reads when the direct rule already decided).
+  const sampled = new Map<number, ProcessInfo | null>();
+  const recording: ReadProcess = (p) => {
+    const info = read(p);
+    sampled.set(p, info);
+    return info;
+  };
+  const direct = directLaunchChain(pid, gatewayPid, recording, holderStart, uid);
+  if (direct.kind !== 'not-launched') return direct;
+  const once: ReadProcess = (p) => (sampled.has(p) ? (sampled.get(p) ?? null) : read(p));
+  return relayLaunchChain(pid, gatewayPid, once, holderStart, uid, relay, platform) ?? direct;
+}
+
+/** The host evidence only the relay recogniser reads (memoised per proof). */
+interface RelayEvidence {
+  /** The gateway's OpenClaw install root, or null (resolveOpenClawInstallRoot). */
+  root: () => string | null;
+  /** `/proc/<pid>/exe`'s target, or null. */
+  exe: (pid: number) => string | null;
+  realpath: (p: string) => string | null;
+}
+
+/**
+ * OpenClaw's relay path (owner decision, 5 Dec): positive identification
+ * only — exact argv equality, exact executable, exact parent pid — never
+ * "not a known-bad shape". Linux only. Returns null (the direct rule's
+ * not-launched stands, so the proof is `other`) unless ALL of this holds:
+ *
+ *   - the holder passes every per-hop check of the direct rule: readable,
+ *     its recorded start time, this gateway's user (all four uids), a
+ *     recognised Claude CLI shape whose whole argv is the supported grammar
+ *     with exactly ONE session option;
+ *   - its parent A is the anchor: argv EXACTLY two tokens, `[<gateway exe>,
+ *     <root>/dist/process/supervisor/service-child-group-anchor.js]`, where
+ *     the first is string-equal to the gateway's own `/proc/<gw>/exe` target
+ *     (what `process.execPath` is on Linux), the second is absolute,
+ *     string-equal to the path computed from the gateway's own install root
+ *     and its realpath is that same path; `/proc/<A>/exe` is the gateway's
+ *     executable; and A runs as this gateway's user;
+ *   - A's parent is the gateway, OR A's parent B is the spawn broker (the
+ *     same rules, `<root>/dist/process/spawn-broker/worker.js`) and B's
+ *     parent is the gateway. Nothing else: not two brokers, not an anchor
+ *     under an anchor, not a broker without an anchor, not a launcher or a
+ *     shell between the anchor and the CLI;
+ *   - the install root is determined unambiguously (resolveOpenClawInstallRoot);
+ *     when it is not, the relay path is not recognised and the proof is
+ *     `other`, exactly as the direct rule gives it.
+ * A holder that forks gives `fork`, as on the direct path. Every hop
+ * (holder, anchor, broker) joins `hops`, the relay hops with their
+ * executable, so unchangedHops re-reads them all after the store reads.
+ * Nothing an environment variable, plugin config or user-writable file says
+ * selects or widens these paths: the root comes from the gateway's own entry
+ * script, and the package.json found there can only confirm it (name
+ * `openclaw`), never point elsewhere.
+ *
+ * Same-user caveat (the residual accepted on 2 Dec): argv is self-reported,
+ * so a process running as the gateway's user can present these argv shapes
+ * under the gateway; it could equally rewrite the lease file directly.
+ */
+function relayLaunchChain(
+  pid: number, gatewayPid: number, read: ReadProcess, holderStart: number, uid: number,
+  ev: RelayEvidence, platform: NodeJS.Platform,
+): LaunchChain | null {
+  if (platform !== 'linux') return null;
+  if (!validPid(gatewayPid) || pid === gatewayPid) return null;
+  const holder = read(pid);
+  if (!holder || !Array.isArray(holder.argv) || !Array.isArray(holder.uids) || holder.uids.length === 0) return null;
+  if (holder.start !== holderStart || !holder.uids.every((u) => u === uid)) return null;
+  const parsed = claudeSessionArgs(holder.argv);
+  if (!parsed || parsed.bad || parsed.ids.length !== 1) return null;
+
+  const anchorPid = holder.ppid;
+  if (!validPid(anchorPid) || anchorPid === gatewayPid) return null;
+  const anchor = relayHop(anchorPid, RELAY_ANCHOR_SCRIPT, gatewayPid, read, uid, ev);
+  if (!anchor) return null;
+  const hops: Hop[] = [{ pid, info: holder }, anchor];
+  if (anchor.info.ppid !== gatewayPid) {
+    const brokerPid = anchor.info.ppid;
+    if (!validPid(brokerPid) || brokerPid === anchorPid || brokerPid === pid) return null;
+    const broker = relayHop(brokerPid, RELAY_BROKER_SCRIPT, gatewayPid, read, uid, ev);
+    if (!broker || broker.info.ppid !== gatewayPid) return null;
+    hops.push(broker);
+  }
+  if (parsed.fork) return { kind: 'fork' };
+  return { kind: 'launched', as: parsed.ids[0], hops };
+}
+
+/** One relay hop (anchor or broker) by exact identification, or null. */
+function relayHop(
+  pid: number, script: readonly string[], gatewayPid: number, read: ReadProcess, uid: number, ev: RelayEvidence,
+): Hop | null {
+  if (pid === gatewayPid) return null;
+  const info = read(pid);
+  if (!info || !Array.isArray(info.argv) || !Array.isArray(info.uids) || info.uids.length === 0) return null;
+  if (!info.uids.every((u) => u === uid)) return null;
+  if (info.argv.length !== 2) return null;
+  const [node, entry] = info.argv;
+  const root = ev.root();
+  if (typeof root !== 'string' || !path.isAbsolute(root) || path.normalize(root) !== root
+    || (root.length > 1 && root.endsWith(path.sep))) return null;
+  const expected = path.join(root, ...script);
+  if (typeof entry !== 'string' || !path.isAbsolute(entry) || entry !== expected) return null;
+  if (ev.realpath(entry) !== expected) return null;
+  const gatewayExe = ev.exe(gatewayPid);
+  if (typeof gatewayExe !== 'string' || gatewayExe === '' || node !== gatewayExe) return null;
+  const exe = ev.exe(pid);
+  if (exe !== gatewayExe) return null;
+  return { pid, info, exe };
+}
+
+/** The direct launch-chain rule (launchChain's header), unchanged since 2 Dec. */
+function directLaunchChain(pid: number, gatewayPid: number, read: ReadProcess, holderStart: number, uid: number): LaunchChain {
   if (!validPid(gatewayPid) || pid === gatewayPid) return { kind: 'not-launched' };
   const chain: Hop[] = [];
   let current = pid;
@@ -461,14 +724,16 @@ function launchChain(pid: number, gatewayPid: number, read: ReadProcess, holderS
 /**
  * The launch path is a CURRENT observation, not historical provenance, and
  * the store reads are asynchronous. Before `same` is returned every hop is
- * read again: the same parent, argv, uids and start time, or the proof fails.
+ * read again: the same parent, argv, uids and start time — and, for a relay
+ * hop, the same executable — or the proof fails.
  */
-function unchangedHops(hops: Hop[], read: ReadProcess): boolean {
+function unchangedHops(hops: Hop[], read: ReadProcess, readExe: (pid: number) => string | null): boolean {
   const same = (a: unknown[], b: unknown[]) => a.length === b.length && a.every((v, i) => v === b[i]);
-  return hops.every(({ pid, info }) => {
+  return hops.every(({ pid, info, exe }) => {
     const now = read(pid);
     return !!now && Array.isArray(now.argv) && Array.isArray(now.uids)
-      && now.ppid === info.ppid && now.start === info.start && same(now.argv, info.argv) && same(now.uids, info.uids);
+      && now.ppid === info.ppid && now.start === info.start && same(now.argv, info.argv) && same(now.uids, info.uids)
+      && (exe === undefined || readExe(pid) === exe);
   });
 }
 
@@ -592,6 +857,37 @@ const STALE = "this session's record of that CLI session is stale or pending (a 
 const LEGACY = "this session's record names that CLI session only in a legacy field, without the structured binding this check requires";
 const PATH_CHANGED = "the holder's launch path changed while it was being checked";
 
+/** A string-or-null reader that never throws (a throw reads as null). */
+function guarded<A>(f: (a: A) => string | null): (a: A) => string | null {
+  return (a: A) => {
+    try {
+      const v = f(a);
+      return typeof v === 'string' ? v : null;
+    } catch {
+      return null;
+    }
+  };
+}
+
+/**
+ * The relay recogniser's evidence for one proof: the install root and each
+ * executable are read at most once while the path is walked (a single
+ * observation); unchangedHops re-reads executables fresh through `readExe`.
+ */
+function relayEvidence(input: CrossPlaneProofInput, readExe: (pid: number) => string | null): RelayEvidence {
+  let root: string | null | undefined;
+  const exes = new Map<number, string | null>();
+  const rootOf = guarded(() => (input.openclawRoot ?? (() => resolveOpenClawInstallRoot()))());
+  return {
+    root: () => (root === undefined ? (root = rootOf(undefined)) : root),
+    exe: (pid) => {
+      if (!exes.has(pid)) exes.set(pid, readExe(pid));
+      return exes.get(pid) ?? null;
+    },
+    realpath: guarded(input.realpath ?? realpathOrNull),
+  };
+}
+
 export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promise<CrossPlaneProof> {
   try {
     const { held, host } = input;
@@ -632,8 +928,11 @@ export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promis
     const uid = input.uid ?? (typeof process.getuid === 'function' ? process.getuid() : undefined);
     if (typeof uid !== 'number') return unproven("this gateway's user could not be read");
 
-    // 1. The holder's path to this gateway currently shows one Claude session.
-    const chain = launchChain(pid, input.gatewayPid ?? process.pid, read, held.pidStart, uid);
+    // 1. The holder's path to this gateway currently shows one Claude session
+    //    (directly, or through OpenClaw's relay: relayLaunchChain).
+    const readExe = guarded(input.readExe ?? ((p: number) => readProcessExe(p, platform)));
+    const relay = relayEvidence(input, readExe);
+    const chain = launchChain(pid, input.gatewayPid ?? process.pid, read, held.pidStart, uid, relay, platform);
     if (chain.kind === 'not-launched') return OTHER;
     if (chain.kind === 'unreadable') return unproven('the holder process could not be read');
     if (chain.kind === 'reused') return unproven('the holder pid no longer names the process that took the hold');
@@ -718,7 +1017,7 @@ export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promis
     //    that is gone) is not the process that was checked. The evidence
     //    changed under the proof, so it settles nothing either way: unproven
     //    (a refusal that does not blame another session).
-    if (!unchangedHops(chain.hops, read)) return unproven(PATH_CHANGED);
+    if (!unchangedHops(chain.hops, read, readExe)) return unproven(PATH_CHANGED);
     return { verdict: 'same', holder: held.holder };
   } catch {
     return unproven('the host evidence could not be evaluated');
