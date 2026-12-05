@@ -395,22 +395,39 @@ function realpathOrNull(p: string): string | null {
 const isErrno = (err: unknown, code: string) => !!err && typeof err === 'object' && (err as { code?: unknown }).code === code;
 
 /**
- * Read one `package.json` candidate WITHOUT following a link: opened
- * `O_RDONLY | O_NOFOLLOW` and `fstat`ed, it must be a regular file. Throws
- * the open's error (ENOENT for an absent name; ELOOP for any symlink,
- * dangling or not) or a non-ENOENT error for a directory or other
- * non-regular file. Without O_NOFOLLOW (not Linux) it reads nothing.
+ * Read one `package.json` candidate WITHOUT following a link and without
+ * blocking: opened `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` (so a FIFO or
+ * device at that name cannot stall the gateway in the open), then
+ * `fstat`ed on that descriptor — it must be a regular file — and read from
+ * the same descriptor. Only the open's own error is thrown as is (ENOENT
+ * for an absent name; ELOOP for a symlink, dangling or not). Any failure
+ * after a successful open (not a regular file, a read or close error) is
+ * thrown as EMANIFEST, never as ENOENT, so it can never let the walk
+ * continue. O_NOFOLLOW covers the final component only; it does not pin
+ * the ancestor directories. Without O_NOFOLLOW or O_NONBLOCK (not Linux)
+ * it reads nothing.
  */
 function readManifestNoFollow(p: string): string {
-  const nofollow = fs.constants.O_NOFOLLOW;
-  if (typeof nofollow !== 'number') throw Object.assign(new Error('O_NOFOLLOW is unavailable'), { code: 'ENOTSUP' });
-  const fd = fs.openSync(p, fs.constants.O_RDONLY | nofollow);
-  try {
-    if (!fs.fstatSync(fd).isFile()) throw Object.assign(new Error('not a regular file'), { code: 'ENOTREG' });
-    return fs.readFileSync(fd, 'utf8');
-  } finally {
-    fs.closeSync(fd);
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  if (typeof O_NOFOLLOW !== 'number' || typeof O_NONBLOCK !== 'number') {
+    throw Object.assign(new Error('O_NOFOLLOW or O_NONBLOCK is unavailable'), { code: 'ENOTSUP' });
   }
+  const fd = fs.openSync(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  const afterOpen = (cause: unknown) => Object.assign(new Error('package.json unusable after open'), { code: 'EMANIFEST', cause });
+  let text: string;
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw new Error('not a regular file');
+    text = fs.readFileSync(fd, 'utf8');
+  } catch (err) {
+    try { fs.closeSync(fd); } catch { /* already failing */ }
+    throw afterOpen(err);
+  }
+  try {
+    fs.closeSync(fd);
+  } catch (err) {
+    throw afterOpen(err);
+  }
+  return text;
 }
 
 /**
@@ -420,12 +437,14 @@ function readManifestNoFollow(p: string): string {
  * has to be guessed; OpenClaw's launcher re-spawns with `--import <preload>`
  * and the caller's execArgv before the entry, an open set). The entry's
  * realpath is walked up to the NEAREST `package.json`, each candidate read
- * without following links (readManifestNoFollow); that file must be a
- * regular file reading as an object whose `name` is exactly `openclaw`, and
- * its directory (realpath'd) is the root. Only an ABSENT candidate (ENOENT
- * on the open) lets the walk continue upward. Null — the relay exception
- * does not apply — when there is no entry, it cannot be resolved, a
- * candidate exists but is unusable (a symlink, dangling or not; a directory;
+ * without following its last component and without blocking
+ * (readManifestNoFollow); that file must be a regular file reading as an
+ * object whose `name` is exactly `openclaw`, and its directory
+ * (realpath'd) is the root. Only an ABSENT candidate (ENOENT from the open
+ * itself) lets the walk continue upward; any error after a successful open
+ * gives null. Null — the relay exception does not apply — when there is no
+ * entry, it cannot be resolved, a candidate exists but is unusable (a
+ * symlink, dangling or not; a directory, FIFO or other non-regular file;
  * unreadable; malformed), the nearest one is not OpenClaw's, or none is
  * found. Linux paths only (path.posix), whatever the host.
  *
