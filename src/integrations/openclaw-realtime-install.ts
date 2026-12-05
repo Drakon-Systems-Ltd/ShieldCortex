@@ -4,7 +4,7 @@ import { createHash } from 'crypto';
 import semver from 'semver';
 import { EMBEDDED_OPENCLAW_PLUGIN_MANIFEST, EMBEDDED_OPENCLAW_PLUGIN_PACKAGE } from './openclaw-plugin-metadata.generated.js';
 import { REALTIME_PLUGIN_PACKAGE, realtimePluginInstallCommand } from '../setup/openclaw-plugin-spec.js';
-import { observedAbsence } from './openclaw-observed-absence.js';
+import { isPlainAbsolutePath, observedAbsence } from './openclaw-observed-absence.js';
 import { PLUGINS_LOAD_KEYS, databaseShape, installRecordMapShape, machineStateIndexValueShape, normalizeInstallRecordMap } from './openclaw-managed-shapes.js';
 import { MANAGED_STATE_SIDE_FILES_APPEARED, indexPathField, managedStateReadReason, readInstallIndexLayouts, readPluginInstallIndexState, safeForReason, type InstallIndexRowRead, type PluginIndexRow, type PluginInstallIndexState } from './openclaw-plugin-index.js';
 import {
@@ -1359,11 +1359,17 @@ type ManagedCopyRead =
   | { state: 'unknown'; why: string; observed: boolean }
   | { state: 'ok'; version: string; certification: ManagedCopyCertification; packageId: FileId };
 const COPY_NOT_READ = 'the copy OpenClaw\'s install index names could not be read';
+/** r30 (Sol r28 B1(b)): an indexed path in any spelling but plain absolute form. */
+export const COPY_PATH_NOT_PLAIN = 'the indexed path is not in plain absolute form (OpenClaw\'s install index names this plugin\'s folder with a relative path, a `.` or `..` part, or a doubled or trailing separator), so whether a copy is there could not be checked';
+/** r30 (Sol r28 B1(a)): something that is not a folder at the indexed path (observed). */
+export const COPY_NOT_FOLDER = 'the path the OpenClaw index names for the plugin is not a folder';
 const COPY_UNIDENTIFIED = 'could not identify the selected copy: the copy OpenClaw\'s install index names could not be identified as this plugin (its plugin manifest or package.json is missing, could not be read as a regular file without following a link, or is not the single-entry layout with an object configSchema that this plugin ships)';
 const COPY_NO_VERSION = 'could not identify the selected copy: the copy OpenClaw\'s install index names has no package.json version, so its version could not be verified (its plugin manifest\'s version is not used in its place)';
 function readManagedCopyAt(home: string, dir: string): ManagedCopyRead {
   const doubt = (why: string): ManagedCopyRead => ({ state: 'unknown', why, observed: false });
-  if (!path.isAbsolute(dir)) return doubt(COPY_NOT_READ);
+  // r30 (Sol r28 B1(b)): the exact spelling is looked up and judged; a
+  // spelling that is not plain absolute form is refused before any lookup.
+  if (!isPlainAbsolutePath(dir)) return doubt(COPY_PATH_NOT_PLAIN);
   let st: fs.Stats;
   try {
     st = fs.statSync(dir);
@@ -1373,7 +1379,10 @@ function readManagedCopyAt(home: string, dir: string): ManagedCopyRead {
     // through a dangling link on the way is could not be read.
     return absentByLstat(home, dir, err) ? { state: 'absent' } : doubt(COPY_NOT_READ);
   }
-  if (!st.isDirectory()) return { state: 'absent' }; // it exists, and is not a plugin folder
+  // r30 (Sol r28 B1(a)): something that exists at the indexed path and is
+  // not a folder (a file, FIFO, socket, or a link to one) contradicts the
+  // index — an observed unknown, never absent, dangling or not installed.
+  if (!st.isDirectory()) return { state: 'unknown', why: COPY_NOT_FOLDER, observed: true };
   const pkg = readIdentityFileNoFollow(path.join(dir, 'package.json'));
   const manifest = readIdentityFileNoFollow(path.join(dir, 'openclaw.plugin.json'));
   if (pkg.state === 'missing' && manifest.state === 'missing') return { state: 'absent' };
@@ -1441,6 +1450,10 @@ function selectFromIndexRow(home: string, row: PluginInstallIndexState & { state
     ...(recordPath.kind === 'path' ? [{ dir: recordPath.path, evidence: 'install index record' }] : []),
   ];
   if (named.length === 0) return unknown('OpenClaw\'s install index has an entry for this plugin that names no copy');
+  // r30 (Sol r28 B1(b)): every path the row names must be in plain absolute
+  // form before any lookup, agreement or absence decision (main's shared
+  // index reader keeps paths as supplied; the refusal is on the managed path).
+  if (named.some((n) => !isPlainAbsolutePath(n.dir))) return unknown(COPY_PATH_NOT_PLAIN);
   // PR A r7 (Sol B3): the roster and the install record are two answers from
   // one index. When they name different folders, which one OpenClaw uses is
   // not certain (its rebuild prefers the records, then a matching global

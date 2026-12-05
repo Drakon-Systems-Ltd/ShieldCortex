@@ -16,16 +16,35 @@ import path from 'path';
  * that exists at `p` is `present` (the caller judges it); any other `lstat`
  * error, a dangling link, or a non-directory on the way is `unknown` —
  * never absence. A `stat`/`realpath`/`readdir` ENOENT is not absence by
- * itself (it also covers an existing link whose target is gone).
+ * itself (it also covers an existing link whose target is gone). r30: `p`
+ * must be in plain absolute form ({@link isPlainAbsolutePath}), and the walk
+ * visits exactly its own components (no `path.resolve`); otherwise `unknown`.
  */
 export type ObservedAbsence = 'absent' | 'present' | 'unknown';
+/**
+ * PR A r30 (Sol r28 B1(b)): a path in plain absolute form — absolute,
+ * already normalized (no `.` or `..` part, no doubled separator) and with no
+ * trailing separator — so walking its parents walks exactly the components
+ * the caller looked up. `path.resolve` would collapse `<x>/link/../y` to
+ * `<x>/y` and confirm absence for a different path.
+ */
+export function isPlainAbsolutePath(p: string): boolean {
+  return typeof p === 'string'
+    && path.isAbsolute(p)
+    && path.normalize(p) === p
+    && (p === path.parse(p).root || !p.endsWith(path.sep))
+    && !p.split(path.sep).some((part) => part === '.' || part === '..');
+}
 export function observedAbsence(home: string, p: string): ObservedAbsence {
+  // r30 (Sol r28 B1(b)): absence is proved only for the exact spelling the
+  // caller looked up; any other spelling is unknown, never resolved first.
+  if (!isPlainAbsolutePath(p)) return 'unknown';
   const oc = path.join(home, '.openclaw');
   const belowOc = (q: string): boolean => {
     const rel = path.relative(oc, q);
     return !!rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
   };
-  let cur = path.resolve(p);
+  let cur = p;
   let first = true;
   for (;;) {
     let st: fs.Stats;
