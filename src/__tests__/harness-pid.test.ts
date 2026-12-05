@@ -139,10 +139,16 @@ const isClaudeLaunchShape = (crossPlane as unknown as { isClaudeLaunchShape?: (a
   ?? (() => false);
 // r8: what the hook actually hands the walk — the bridge's lossless decoding
 // of the RAW cmdline bytes, then the same shape recogniser.
-const isClaudeLaunchCmdline = (crossPlane as unknown as { isClaudeLaunchCmdline?: (raw: unknown) => boolean }).isClaudeLaunchCmdline
-  ?? (() => false);
+const cmdlineExport = (crossPlane as unknown as { isClaudeLaunchCmdline?: (raw: unknown) => boolean }).isClaudeLaunchCmdline;
+const isClaudeLaunchCmdline = cmdlineExport ?? (() => false);
+// The recogniser the INSTALLED HOOK of this tree loads (pre-tool-hook.mjs
+// loadHarnessRecogniser): r8's isClaudeLaunchCmdline; on an r7 tree, which
+// predates it, isClaudeLaunchShape (the hook passed it the walk's argv). So
+// on an r7 tree the boundary cases below model what that hook really did,
+// not a stub that refuses everything.
+const hookRecogniser = (cmdlineExport ?? isClaudeLaunchShape) as (c: Uint8Array) => boolean;
 const readerHolder = (rows: Record<number, ProcRow>, parentPid: number,
-  isHarness: ((cmdline: Uint8Array) => boolean) | undefined = isClaudeLaunchCmdline) => {
+  isHarness: ((cmdline: Uint8Array) => boolean) | undefined = hookRecogniser) => {
   const read = (pid: number) => r6.readAncestor(pid, procTable(rows));
   return holderOf({ parentPid, read, platform: 'linux', viewIsOwn: () => true, isHarness });
 };
@@ -226,7 +232,7 @@ describe('#854 r7 — at the init boundary only a harness whose argv matches a r
     const reads: number[] = [];
     const table = procTable({ 9000002: { ppid: 0, argv: ['/bin/sh', '-c', 'x'] } });
     const read = (pid: number) => { reads.push(pid); return r6.readAncestor(pid, table); };
-    expect(holderOf({ parentPid: 9000002, read, platform: 'linux', viewIsOwn: () => true, isHarness: isClaudeLaunchCmdline }))
+    expect(holderOf({ parentPid: 9000002, read, platform: 'linux', viewIsOwn: () => true, isHarness: hookRecogniser }))
       .toEqual({ pid: 9000002, verified: false });
     expect(reads).toEqual([9000002]);
   });
@@ -247,7 +253,7 @@ describe('#854 r7 — at the init boundary only a harness whose argv matches a r
 
   linuxIt('control: an unauthenticated view is never evidence, even for a claude-shaped harness at the boundary', () => {
     const read = (pid: number) => r6.readAncestor(pid, procTable({ 9000001: { ppid: 1, argv: ['/usr/local/bin/claude'] } }));
-    expect(holderOf({ parentPid: 9000001, read, platform: 'linux', viewIsOwn: () => false, isHarness: isClaudeLaunchCmdline }))
+    expect(holderOf({ parentPid: 9000001, read, platform: 'linux', viewIsOwn: () => false, isHarness: hookRecogniser }))
       .toEqual({ pid: 9000001, verified: false });
   });
 
@@ -297,7 +303,7 @@ describe('#854 r8 — at the init boundary the candidate is classified from a lo
 
   linuxIt('a row with no raw bytes (an injected or non-procfs read) does not match at the boundary', () => {
     const read = () => ({ ppid: 1, argv: ['/usr/local/bin/claude'] });
-    expect(holderOf({ parentPid: 9000001, read, platform: 'linux', viewIsOwn: () => true, isHarness: isClaudeLaunchCmdline }))
+    expect(holderOf({ parentPid: 9000001, read, platform: 'linux', viewIsOwn: () => true, isHarness: hookRecogniser }))
       .toEqual({ pid: 9000001, verified: false });
   });
 
