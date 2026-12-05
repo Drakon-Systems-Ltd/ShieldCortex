@@ -5766,9 +5766,12 @@ describe('PR A r22: the selected copy is this plugin, exact file identity, three
   /** EIO from the lstat the shared `managedManifestTarget` makes of the manifest (its own frame only). */
   const eioInSharedTargetCheck = (file: string): { hits: () => number } => {
     const lstat = fs.lstatSync;
+    // r25: the bind lstats the project's REAL path (managedPinProjectDir), so
+    // match either spelling (a symlinked TMPDIR makes them differ).
+    const names = new Set([file, path.join(fs.realpathSync(path.dirname(file)), path.basename(file))]);
     let hits = 0;
     jest.spyOn(fs, 'lstatSync').mockImplementation(((q: fs.PathLike, ...rest: unknown[]) => {
-      if (String(q) === file && /\n\s*at managedManifestTarget \(/.test(new Error().stack ?? '')) {
+      if (names.has(String(q)) && /\n\s*at managedManifestTarget \(/.test(new Error().stack ?? '')) {
         hits++;
         throw errno('EIO', 'lstat');
       }

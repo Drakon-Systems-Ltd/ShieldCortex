@@ -317,9 +317,12 @@ describe.each(['new', 'legacy'] as const)('#260 r12: managed-pin repair writes o
     // The resolver and reader still see a file; only the repair's own lstat of
     // the target reports a non-regular entry (a FIFO here would block the read).
     const real = fs.lstatSync;
+    // PR A r25: the target check lstats the project's REAL path, so match
+    // either spelling (a symlinked TMPDIR makes them differ).
+    const names = new Set([path.join(selected.root, 'package.json'), path.join(fs.realpathSync(selected.root), 'package.json')]);
     jest.spyOn(fs, 'lstatSync').mockImplementation(((p: fs.PathLike, ...rest: unknown[]) => {
       const st = (real as (...a: unknown[]) => fs.Stats)(p, ...rest);
-      if (String(p) === path.join(selected.root, 'package.json')) return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { isFile: () => false });
+      if (names.has(String(p))) return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { isFile: () => false });
       return st;
     }) as typeof fs.lstatSync);
     const before = fs.readFileSync(path.join(selected.root, 'package.json'));
