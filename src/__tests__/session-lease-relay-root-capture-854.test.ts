@@ -1,7 +1,9 @@
+import { spawnSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, symlinkSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve as resolvePath } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from '@jest/globals';
 import * as crossPlane from '../defence/iron-dome/session-lease-cross-plane.js';
 
@@ -9,14 +11,20 @@ import * as crossPlane from '../defence/iron-dome/session-lease-cross-plane.js';
  * #854 relay, fold r2 (Sol B1): the relay exception's install root is
  * captured ONCE (captureOpenClawInstallRoot, called at plugin registration)
  * and never re-resolved per proof, so a later change to the gateway's entry
- * symlink cannot move it away from the tree the gateway loaded. fold r3 (Sol
+ * symlink cannot move it away from the captured tree. fold r3 (Sol
  * r2 B1): the entry's root counts only when a register() caller frame is a
  * file under that root's dist/ (resolveLoadedOpenClawInstallRoot), so an
  * entry that changed BEFORE the capture, frames from another tree, no
  * OpenClaw frame, or a sibling directory sharing the root's name as a prefix
- * all give null. This file owns a fresh module instance: the capture is
- * process-lifetime state, and the memo tests run in order (never captured ->
- * captured -> rotated).
+ * all give null. fold r4 (Sol r3 B1, Opus r3 NIT-1): only the IMMEDIATE
+ * host caller (`frames[0]`) counts, and it must be canonical, directly in
+ * `<root>/dist/` (not a subdirectory) and its own nearest manifest must be
+ * `<root>`'s — so a package nested under dist/ (with a genuine on-disk ESM
+ * frame, run in a child), a deeper matching frame behind a foreign caller,
+ * a caller in dist/sub/, or a `<root>/dist/package.json` all give null.
+ * This file owns a fresh module instance: the capture is process-lifetime
+ * state, and the memo tests run in order (never captured -> captured ->
+ * rotated).
  *
  * Real files and symlinks: Linux only.
  */
@@ -102,7 +110,7 @@ function proveVia(root: string) {
   });
 }
 
-describe('#854 relay — the root counts only with a caller frame loaded from that tree (fold r3)', () => {
+describe('#854 relay — the root counts only with a caller frame in that tree\'s dist/ (fold r3)', () => {
   let alias: string;
   let shieldcortexFile: string;
   beforeAll(() => {
@@ -165,12 +173,120 @@ describe('#854 relay — the root counts only with a caller frame loaded from th
   });
 });
 
+const REPO = resolvePath(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const PLUGIN_DIST_URL = pathToFileURL(join(REPO, 'plugins', 'openclaw', 'dist', 'index.js')).href;
+const CROSS_PLANE_DIST_URL = pathToFileURL(join(REPO, 'dist', 'defence', 'iron-dome', 'session-lease-cross-plane.js')).href;
+
+describe('#854 relay — only the immediate caller, directly in <root>/dist/ of that package, counts (fold r4)', () => {
+  let alias: string;
+  beforeAll(() => {
+    if (process.platform !== 'linux') return;
+    alias = join(dir, 'bin', 'openclaw-alias-r4');
+  });
+  afterEach(() => {
+    if (alias && existsSync(alias)) unlinkSync(alias);
+  });
+
+  itLinux('control: the immediate caller is in A/dist/ and later frames are ignored: tree A', () => {
+    symlinkSync(join(treeA, 'openclaw.mjs'), alias);
+    expect(resolveLoaded([loaderIn(treeA), loaderIn(treeB)], alias)).toBe(treeA);
+  });
+
+  itLinux('the immediate caller is in another tree while a deeper frame matches the root: null', () => {
+    symlinkSync(join(treeA, 'openclaw.mjs'), alias);
+    expect(resolveLoaded([loaderIn(treeB), loaderIn(treeA)], alias)).toBeNull();
+  });
+
+  itLinux('the immediate caller is in <root>/dist/sub/: null', () => {
+    symlinkSync(join(treeA, 'openclaw.mjs'), alias);
+    mkdirSync(join(treeA, 'dist', 'sub'), { recursive: true });
+    writeFileSync(join(treeA, 'dist', 'sub', 'caller.mjs'), '');
+    expect(resolveLoaded([join(treeA, 'dist', 'sub', 'caller.mjs')], alias)).toBeNull();
+  });
+
+  itLinux("a <root>/dist/package.json (the caller's nearest manifest is not the root's): null", () => {
+    for (const [name, pkg] of [['openclaw-c', { name: 'openclaw' }], ['openclaw-d', { name: 'not-openclaw' }]] as const) {
+      const root = tree(name);
+      writeFileSync(join(root, 'dist', 'package.json'), JSON.stringify(pkg));
+      const entryLink = join(dir, 'bin', `${name}-entry`);
+      symlinkSync(join(root, 'openclaw.mjs'), entryLink);
+      expect(resolve(entryLink)).toBe(root);
+      expect(resolveLoaded([loaderIn(root)], entryLink)).toBeNull();
+      unlinkSync(entryLink);
+    }
+  });
+
+  itLinux('an OpenClaw package nested under the entry root\'s dist/, frames from the nested package only: null', () => {
+    const outer = tree('openclaw-outer');
+    const nested = join(outer, 'dist', 'vendor', 'oc');
+    mkdirSync(join(nested, 'dist'), { recursive: true });
+    writeFileSync(join(nested, 'package.json'), JSON.stringify({ name: 'openclaw' }));
+    writeFileSync(join(nested, 'dist', 'loader.mjs'), '');
+    expect(resolveLoaded([join(nested, 'dist', 'loader.mjs')], join(outer, 'openclaw.mjs'))).toBeNull();
+    // The nested package is a root of its own when it is the entry's.
+    writeFileSync(join(nested, 'openclaw.mjs'), '');
+    expect(resolveLoaded([join(nested, 'dist', 'loader.mjs')], join(nested, 'openclaw.mjs'))).toBe(nested);
+  });
+
+  /**
+   * A genuine on-disk ESM module calls the BUILT plugin's register() in a
+   * child; the built defence capture receives the plugin's own frame
+   * collection (real V8 file names). `rotateTo`, when set, re-points the
+   * launch alias before register() runs (the entry changed before capture).
+   */
+  function runRegistration(started: string, rotateTo?: string) {
+    const launch = join(dirname(dirname(started)), `launch-${Math.random().toString(36).slice(2)}.mjs`);
+    writeFileSync(started, `
+import fs from 'node:fs';
+const plugin = await import(${JSON.stringify(PLUGIN_DIST_URL)});
+const cross = await import(${JSON.stringify(CROSS_PLANE_DIST_URL)});
+const seen = [];
+plugin.__setDefenceModuleForTest({ captureOpenClawInstallRoot: (frames) => { seen.push(frames); return cross.captureOpenClawInstallRoot(frames); } });
+const rotateTo = ${JSON.stringify(rotateTo ?? null)};
+if (rotateTo) { fs.symlinkSync(rotateTo, process.argv[1] + '.next'); fs.renameSync(process.argv[1] + '.next', process.argv[1]); }
+const api = { id: 'shieldcortex-realtime', name: 'x', logger: { info() {}, warn() {}, error() {}, debug() {} }, on() {}, registerCommand() {}, runtime: { config: { current: () => ({}) } } };
+function runPluginRegistration() { plugin.default.register(api); }
+runPluginRegistration();
+process.stdout.write(JSON.stringify({ frames: seen[0] ?? null, captured: cross.captureOpenClawInstallRoot([]) }));
+process.exit(0);
+`);
+    symlinkSync(started, launch);
+    const home = mkdtempSync(join(dir, 'home-'));
+    const child = spawnSync(process.execPath, [launch], {
+      encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL', env: { ...process.env, HOME: home, NODE_OPTIONS: '' },
+    });
+    expect(child.signal).toBeNull();
+    expect(child.status).toBe(0);
+    return JSON.parse(child.stdout) as { frames: string[] | null; captured: string | null };
+  }
+
+  itLinux('genuine loaded frame, control: register() called from a module directly in <root>/dist/: that root is captured', () => {
+    const root = tree('openclaw-genuine');
+    const started = join(root, 'dist', 'registration.mjs');
+    const r = runRegistration(started);
+    expect(r.frames).toEqual([started]);
+    expect(r.captured).toBe(root);
+  });
+
+  itLinux('genuine loaded frame from a package nested under the entry root\'s dist/, entry rotated to the outer root before capture: null', () => {
+    const outer = tree('openclaw-nest-outer');
+    const nested = join(outer, 'dist', 'nested-package');
+    mkdirSync(join(nested, 'dist'), { recursive: true });
+    writeFileSync(join(nested, 'package.json'), JSON.stringify({ name: 'openclaw' }));
+    const started = join(nested, 'dist', 'registration.mjs');
+    const r = runRegistration(started, join(outer, 'openclaw.mjs'));
+    expect(r.frames).toEqual([started]);
+    expect(resolve(started)).toBe(nested);
+    expect(r.captured).toBeNull();
+  });
+});
+
 describe('#854 relay — the install root is captured once', () => {
   itLinux('never captured: the exact relay is not recognised (other)', async () => {
     await expect(proveVia(treeA)).resolves.toEqual({ verdict: 'other' });
   });
 
-  itLinux('captured, then the entry symlink rotates: the loaded tree still proves, the new tree is refused', async () => {
+  itLinux('captured, then the entry symlink rotates: the captured tree still proves, the new tree is refused', async () => {
     expect(capture([loaderIn(treeA)], entry)).toBe(treeA);
     await expect(proveVia(treeA)).resolves.toEqual({ verdict: 'same', holder: keyFor(A) });
 
