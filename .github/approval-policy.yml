@@ -205,7 +205,8 @@ classes:
       - "**/*always_block*"
       - "src/license/**"
     labels: [security, release]
-    titles: ['^(release|chore\(release\))\b', '\bGHSA-']
+    # SCI#277 c: `release: v5.23.0`, `release v5.23.0` and `chore(release): v5.23.0` (no \b after the ")")
+    titles: ['^(?:release\b|chore\(release\))', '\bGHSA-']
     require:
       seats: [sol, opus]
   - name: migrations

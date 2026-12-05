@@ -61,6 +61,16 @@
  * ShieldCortex exists to prevent. See plugins/openclaw/interceptor.ts for the
  * mirrored fallback on the OpenClaw runtime surface.
  *
+ * Fail closed when the guard cannot read the complete fallback surface
+ * (enabled guard only; the `enabled:false` path is unchanged): a degraded scan
+ * whose surface is longer than FALLBACK_SCAN_CAP, an input that does not parse
+ * as a PreToolUse request, and an unexpected error in this hook all deny in
+ * every posture, advisory included, rather than exiting with no verdict. The
+ * fail-open above is kept only for a well-formed request whose complete
+ * fallback surface was scanned and matched nothing. The fallback surface is
+ * the command, path and URL fields this file selects (fallbackExecSurface),
+ * not everything the full guard reads.
+ *
  * When this file runs, denial travels in hookSpecificOutput JSON with exit 0.
  * The launcher handles a file-load crash before this code can emit a verdict.
  */
@@ -82,6 +92,11 @@ const DEFAULT_ACTION_GUARD = { enabled: false, enforce: true, autoApprove: [], a
 
 /** #224 binding module, loaded once in main. Null when dist predates it. */
 let bindingMod = null;
+
+/** Set once the config says the guard is enabled; an error after it fails closed. */
+let guardEnabled = false;
+/** Set when a decision is on stdout, so an error after it adds no second one. */
+let decisionEmitted = false;
 
 /**
  * The config directory this hook reads (#501).
@@ -2715,7 +2730,7 @@ const FALLBACK_SURFACE_KEYS = [
 // with plugins/openclaw/interceptor.ts (FALLBACK_SCAN_CAP).
 const FALLBACK_SCAN_CAP = 4096;
 
-function fallbackExecSurface(toolInput) {
+function fallbackExecSurfaceFull(toolInput) {
   const parts = [];
   for (const k of FALLBACK_SURFACE_KEYS) {
     const v = toolInput?.[k];
@@ -2728,13 +2743,37 @@ function fallbackExecSurface(toolInput) {
       if (joined.length > 0) parts.push(joined);
     }
   }
-  return parts.join('   ').slice(0, FALLBACK_SCAN_CAP);
+  return parts.join('   ');
+}
+
+function fallbackExecSurface(toolInput) {
+  return fallbackExecSurfaceFull(toolInput).slice(0, FALLBACK_SCAN_CAP);
+}
+
+/** Whether the degraded scan reads the complete fallback surface (it reads at most FALLBACK_SCAN_CAP). */
+function fallbackSurfaceComplete(toolInput) {
+  return fallbackExecSurfaceFull(toolInput).length <= FALLBACK_SCAN_CAP;
+}
+
+// The degraded scan's row checks (lib/fallback-row-scan.mjs), loaded behind
+// the enabled gate. If the module cannot load, every check throws, so a scan
+// that needs it ends in a denial instead of a silent allow.
+let fallbackRowTest = () => { throw new Error('fallback scanner not loaded'); };
+async function loadFallbackScanner() {
+  try {
+    ({ fallbackRowTest } = await import('./lib/fallback-row-scan.mjs'));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`[shieldcortex] fallback scanner could not load: ${msg}`);
+    fallbackRowTest = () => { throw new Error('fallback scanner unavailable'); };
+  }
 }
 
 function fallbackCatastrophicMatch(toolInput) {
   const text = fallbackExecSurface(toolInput);
   if (!text) return false;
-  return FALLBACK_CATASTROPHIC_PATTERNS.some((re) => re.test(text));
+  // Same answer as re.test(text); bounds evaluation cost (see lib/fallback-row-scan.mjs).
+  return FALLBACK_CATASTROPHIC_PATTERNS.some((re) => fallbackRowTest(re, text));
 }
 
 function rawFallbackSurface(text) {
@@ -2742,11 +2781,15 @@ function rawFallbackSurface(text) {
 }
 
 function handleUnknownInput() {
-  if (FALLBACK_CATASTROPHIC_PATTERNS.some((re) => re.test(rawFallbackSurface(input)))) {
+  const rawSurface = rawFallbackSurface(input);
+  if (FALLBACK_CATASTROPHIC_PATTERNS.some((re) => fallbackRowTest(re, rawSurface))) {
     console.error('[shieldcortex] unparseable PreToolUse input matched catastrophic fallback — DENYING');
     emitDecision('deny', 'ShieldCortex catastrophic fallback matched unparseable PreToolUse input');
   } else {
-    console.error('[shieldcortex] unparseable PreToolUse input; no catastrophic fallback match');
+    // An enabled guard that cannot parse the request has no fallback surface
+    // to scan: fail closed, in every posture.
+    console.error('[shieldcortex] PreToolUse input is not a well-formed request — DENYING');
+    emitDecision('deny', 'ShieldCortex could not parse this PreToolUse request; failing closed while the Action Guard is enabled');
   }
   process.exit(0);
 }
@@ -3370,6 +3413,7 @@ function writeAuditEntry(toolName, verdict, args, action, outcome, extra = {}) {
 // ==================== DECISION OUTPUT ====================
 
 function emitDecision(permissionDecision, reason) {
+  decisionEmitted = true;
   console.log(
     JSON.stringify({
       hookSpecificOutput: {
@@ -3497,6 +3541,30 @@ async function handleDegradedGuard(toolName, toolInput, cfg, failureNote, permis
     process.exit(0);
   }
 
+  // 1b. A fallback surface the scan cannot read completely — deny in every
+  // posture: what the scan did not read cannot be shown not to be catastrophic.
+  if (!fallbackSurfaceComplete(toolInput)) {
+    const incompleteVerdict = { severity: 'dangerous', decision: 'block', signals: ['fallback-scan', 'fallback-incomplete'], reason: `Guard unavailable: ${failureSummary}; the fallback scan cannot read the complete fallback surface` };
+    const actionId = writeTerminalOutcomeAudit(
+      toolName,
+      incompleteVerdict,
+      toolInput, 'auto_deny', 'auto_denied', 'action_guard_denial', baseExtra,
+    );
+    const notified = await alertGuardOutcome(notify, {
+      toolName,
+      toolInput,
+      verdict: incompleteVerdict,
+      outcome: 'auto_denied',
+      event: 'action_guard_denial',
+      sessionKey: baseExtra.sessionKey,
+      actionId,
+    });
+    recordNotifyAudit(toolName, incompleteVerdict, toolInput, { ...baseExtra, actionId }, notified);
+    console.error(`[shieldcortex] ⚠️ action-guard UNAVAILABLE (${failureSummary}) and the request is longer than the fallback scan reads — DENYING ${safeToolName(toolName)} (fail-closed)`);
+    emitDecision('deny', terminalDecisionReason(incompleteVerdict, 'auto_denied', 'action_guard_denial'));
+    process.exit(0);
+  }
+
   // 2. Dangerous — gate to the permission dialog; enforce:false opts to advisory.
   const selfProtectSignal = fallbackSelfProtectionMatch(toolInput, toolName);
   const dangerousSignal = selfProtectSignal ?? fallbackDangerousMatch(toolInput, toolName);
@@ -3537,7 +3605,8 @@ async function handleDegradedGuard(toolName, toolInput, cfg, failureNote, permis
     process.exit(0);
   }
 
-  // 3. No match — benign/unknown. Fail open, but never silently.
+  // 3. No match on a complete fallback surface — benign/unknown. Fail open (the
+  // degraded policy above), but never silently.
   const fallbackOpenVerdict = { severity: 'benign', decision: 'allow', signals: ['fallback-scan'], reason: `Guard unavailable: ${failureSummary}; fallback matched nothing` };
   const actionId = writeTerminalOutcomeAudit(
     toolName,
@@ -3569,7 +3638,6 @@ process.stdin.on('readable', () => {
 
 process.stdin.on('end', async () => {
   try {
-    bindingMod = await loadBinding();
     // #501: async now — the policy lock is read through the same dist module
     // the plugin uses, with an inline probe behind it so a missing dist cannot
     // fail OPEN on a host that has a lock file.
@@ -3586,6 +3654,11 @@ process.stdin.on('end', async () => {
       posture('writeReport');
       process.exit(0);
     }
+    // Only now: the binding module imports the guard, and the off switch above
+    // must return before any guard module loads.
+    guardEnabled = true;
+    await loadFallbackScanner();
+    bindingMod = await loadBinding();
 
     let hookData;
     try {
@@ -4194,6 +4267,16 @@ process.stdin.on('end', async () => {
     process.exit(0);
   } catch (error) {
     console.error(`[shieldcortex] action-guard hook error: ${error?.message ?? error}`);
+    // Fail closed: an enabled guard that errored before deciding denies; a
+    // decision already on stdout stands. Before the config said enabled, the
+    // old answer (no verdict).
+    if (guardEnabled && !decisionEmitted) {
+      try {
+        emitDecision('deny', 'ShieldCortex Action Guard could not evaluate this request (internal error); failing closed');
+      } catch {
+        process.exit(2);
+      }
+    }
     process.exit(0);
   }
 });

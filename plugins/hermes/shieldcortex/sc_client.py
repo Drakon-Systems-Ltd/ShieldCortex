@@ -55,11 +55,241 @@ _FALLBACK_CATASTROPHIC = [
 ]
 
 
+# Bound guard evaluation cost: three rows above (the two `rm` rows and the
+# recursive-permissions row) are answered by a forward pass that gives the
+# same answer as `p.search(text)`; every other row by its regex. A row is
+# recognised by exact source and flags, so an edited row is answered by its
+# regex again. Character classes and the short literals are read with this
+# module's own regex engine (Unicode \w and \s, re.I folding), so the checks
+# share the rows' semantics; every regex below is a verbatim piece of its row.
+# The reasoning for each check is written out in src/setup/fallback-row-scan.ts
+# (the launcher's copy of the same rows).
+#
+# Every list is read by a pointer that only moves forward, so each check is
+# O(text length) with O(1) work per candidate. A test-only meter (off by
+# default: one boolean check per charge) charges every list and table build,
+# pointer move, candidate and sticky probe.
+_ROW_RM_RECURSIVE_FORCE = (
+    r"\brm\b[^|;&\n]*?(?:(?<![\w./-])-\w*r\w*f\w*|(?<![\w./-])-\w*f\w*r\w*|(?=[^|;&\n]*--recursive)(?=[^|;&\n]*--force))"
+)
+_ROW_RM_ROOT_TARGET = r"\brm\b[^|;&\n]*\s(?:-\w+\s+)*(?:/|~|\$HOME|/\*|\*|\./\*)(?:\s|$)"
+_ROW_RECURSIVE_ROOT = r"\bch(?:mod|own)\b[^|;&\n]*(?:-\w*R\w*|--recursive)\b[^|;&\n]*\s/(?:\s|$)"
+_RM_LEAD = re.compile(r"(?=\brm\b)", re.I)
+_CH_LEAD = re.compile(r"(?=\bch(?:mod|own)\b)", re.I)
+_STATEMENT_SEP = re.compile(r"[|;&\n]")
+_WORD_RUN = re.compile(r"\w+")
+_SPACE_RUN = re.compile(r"\s+")
+_LETTER_R = re.compile(r"r", re.I)
+_LETTER_F = re.compile(r"f", re.I)
+_LONG_RECURSIVE = re.compile(r"--recursive", re.I)
+_LONG_FORCE = re.compile(r"--force", re.I)
+_RM_TARGET = re.compile(r"(?:/|~|\$HOME|/\*|\*|\./\*)(?:\s|$)", re.I)
+_RM_TARGET_READ = 6  # the longest literal and the whitespace after it
+_ROOT_SLASH = re.compile(r"\s/(?:\s|$)", re.I)
+_ROOT_SLASH_READ = 3
+_FLAG_GUARD_OTHER = "./-"  # with \w: the class the recursive+force row's lookbehind rejects
+
+# Every hand-copied piece of each row, as source text (held to the rows by a test).
+_FALLBACK_ROW_PIECES = {
+    _ROW_RM_RECURSIVE_FORCE: [
+        _RM_LEAD.pattern[3:-1], _STATEMENT_SEP.pattern[1:-1], _LONG_RECURSIVE.pattern, _LONG_FORCE.pattern,
+        r"(?<![\w./-])-\w*r\w*f\w*", r"(?<![\w./-])-\w*f\w*r\w*", r"[\w" + _FLAG_GUARD_OTHER + "]",
+    ],
+    _ROW_RM_ROOT_TARGET: [
+        _RM_LEAD.pattern[3:-1], _STATEMENT_SEP.pattern[1:-1], r"\s(?:-\w+\s+)*", _RM_TARGET.pattern,
+    ],
+    _ROW_RECURSIVE_ROOT: [
+        _CH_LEAD.pattern[3:-1], _STATEMENT_SEP.pattern[1:-1], r"(?:-\w*R\w*|--recursive)\b", _ROOT_SLASH.pattern,
+    ],
+}
+
+_row_meter_on = False
+_row_meter_steps = 0
+
+
+def _charge(k: int) -> None:
+    global _row_meter_steps
+    if _row_meter_on:
+        _row_meter_steps += k
+
+
+def _fallback_row_meter(on: bool) -> None:
+    """Test hook: turn the work meter on or off (off by default)."""
+    global _row_meter_on
+    _row_meter_on = on
+
+
+def _fallback_row_steps(reset: bool = False) -> int:
+    """Test hook: steps charged since the last reset; `reset=True` zeroes them after reading."""
+    global _row_meter_steps
+    out = _row_meter_steps
+    if reset:
+        _row_meter_steps = 0
+    return out
+
+
+def _positions(regex, text: str) -> list:
+    _charge(len(text))
+    return [m.start() for m in regex.finditer(text)]
+
+
+def _advance(lst: list, i: int, x: int) -> int:
+    """Index of the first entry of `lst` at or after x, from i on; charged per move."""
+    start = i
+    while i < len(lst) and lst[i] < x:
+        i += 1
+    _charge(i - start + 1)
+    return i
+
+
+def _sticky(regex, text: str, at: int, read: int) -> bool:
+    _charge(read)
+    return regex.match(text, at) is not None
+
+
+def _statements(text: str, lead, width: int):
+    """For each lead (ascending): x just after the lead word, S the first separator at or after x."""
+    leads = _positions(lead, text)
+    if not leads:
+        return
+    seps = _positions(_STATEMENT_SEP, text)
+    si = 0
+    for p in leads:
+        x = p + width
+        si = _advance(seps, si, x)
+        yield x, (seps[si] if si < len(seps) else len(text))
+
+
+def _run_ends(text: str, run) -> list:
+    """end[i] = where the maximal `run` match covering i ends (i itself when none); len(text) + 1 entries."""
+    _charge(len(text))
+    end = list(range(len(text) + 1))
+    for m in run.finditer(text):
+        for i in range(m.start(), m.end()):
+            end[i] = m.end()
+    return end
+
+
+def _prefix_counts(text: str, letter) -> list:
+    """count[i] = number of `letter` matches in text[:i]."""
+    _charge(len(text))
+    hits = bytearray(len(text))
+    for m in letter.finditer(text):
+        hits[m.start()] = 1
+    count = [0] * (len(text) + 1)
+    for i, h in enumerate(hits):
+        count[i + 1] = count[i] + h
+    return count
+
+
+def _last_space_slot(text: str, s: int) -> int:
+    return s if s < len(text) and text[s] == "\n" else s - 1
+
+
+def _last_good(n: int, good) -> list:
+    _charge(n)
+    out, last = [0] * n, -1
+    for q in range(n):
+        if good(q):
+            last = q
+        out[q] = last
+    return out
+
+
+def _flag_guard_before(text: str, j: int, word_end: list) -> bool:
+    r"""Whether text[j - 1] is in [\w./-] (j > 0), read through the \w run table."""
+    return word_end[j - 1] > j - 1 or text[j - 1] in _FLAG_GUARD_OTHER
+
+
+def _row_rm_recursive_force(text: str) -> bool:
+    flags = rec = force = None
+    fi = ri = ci = 0
+    for x, s in _statements(text, _RM_LEAD, 2):
+        if flags is None:
+            rec = _positions(_LONG_RECURSIVE, text)
+            force = _positions(_LONG_FORCE, text)
+            word_end = _run_ends(text, _WORD_RUN)
+            r_count, f_count = _prefix_counts(text, _LETTER_R), _prefix_counts(text, _LETTER_F)
+            _charge(len(text))
+            flags = []
+            for j, ch in enumerate(text):
+                if ch != "-" or (j > 0 and _flag_guard_before(text, j, word_end)):
+                    continue
+                e = word_end[j + 1]
+                if r_count[e] > r_count[j + 1] and f_count[e] > f_count[j + 1]:
+                    flags.append(j)
+        ri = _advance(rec, ri, x)
+        ci = _advance(force, ci, x)
+        if ri < len(rec) and rec[ri] < s and ci < len(force) and force[ci] < s:
+            return True
+        fi = _advance(flags, fi, x)
+        if fi < len(flags) and flags[fi] < s:
+            return True
+    return False
+
+
+def _row_rm_root_target(text: str) -> bool:
+    n, last_good = len(text), None
+    for x, s in _statements(text, _RM_LEAD, 2):
+        if last_good is None:
+            word_end, space_end = _run_ends(text, _WORD_RUN), _run_ends(text, _SPACE_RUN)
+            _charge(n)
+            walk_end = list(range(n + 1))
+            for i in range(n - 1, -1, -1):
+                if text[i] != "-":
+                    continue
+                w = word_end[i + 1]
+                if w == i + 1 or space_end[w] == w:
+                    continue
+                walk_end[i] = walk_end[space_end[w]]
+            last_good = _last_good(
+                n, lambda q: space_end[q] > q and _sticky(_RM_TARGET, text, walk_end[q + 1], _RM_TARGET_READ)
+            )
+        last = _last_space_slot(text, s)
+        if last >= x and last_good[last] >= x:
+            return True
+    return False
+
+
+def _row_recursive_root(text: str) -> bool:
+    n, flag_start, flag_end, last_good, fi = len(text), None, [], None, 0
+    for x, s in _statements(text, _CH_LEAD, 5):
+        if flag_start is None:
+            word_end, r_count = _run_ends(text, _WORD_RUN), _prefix_counts(text, _LETTER_R)
+            _charge(n)
+            flag_start = []
+            for j, ch in enumerate(text):
+                if ch == "-" and r_count[word_end[j + 1]] > r_count[j + 1]:
+                    flag_start.append(j)
+                    flag_end.append(word_end[j + 1])
+            last_good = _last_good(n, lambda q: _sticky(_ROOT_SLASH, text, q, _ROOT_SLASH_READ))
+        fi = _advance(flag_start, fi, x)
+        if fi >= len(flag_start) or flag_start[fi] >= s:
+            continue
+        e, last = flag_end[fi], _last_space_slot(text, s)
+        if last >= e and last_good[last] >= e:
+            return True
+    return False
+
+
+_FALLBACK_ROW_CHECKS = {
+    (_ROW_RM_RECURSIVE_FORCE, re.I | re.U): _row_rm_recursive_force,
+    (_ROW_RM_ROOT_TARGET, re.I | re.U): _row_rm_root_target,
+    (_ROW_RECURSIVE_ROOT, re.I | re.U): _row_recursive_root,
+}
+
+
+def _fallback_row_search(p, text: str) -> bool:
+    """`p.search(text) is not None`, answered by a forward pass for the three rows above."""
+    check = _FALLBACK_ROW_CHECKS.get((p.pattern, p.flags))
+    return check(text) if check is not None else p.search(text) is not None
+
+
 def fallback_catastrophic_match(content: str) -> bool:
     """True when `content` matches an unambiguous catastrophic shape (fail-closed tier)."""
     if not content:
         return False
-    return any(p.search(content) for p in _FALLBACK_CATASTROPHIC)
+    return any(_fallback_row_search(p, content) for p in _FALLBACK_CATASTROPHIC)
 
 
 # #503: database / cloud / infrastructure teardown — mirrors the guard's destroy-data-or-infra row.
@@ -162,6 +392,11 @@ _FALLBACK_SURFACE_KEYS = (
 )
 
 
+# Code points the fallback scans read (kept in sync with the interceptor + hook
+# FALLBACK_SCAN_CAP).
+_FALLBACK_SURFACE_CAP = 4096
+
+
 def fallback_surface(args: dict) -> str:
     """Join the raw exec-surface values (command/path/url) from a tool's args.
 
@@ -171,6 +406,21 @@ def fallback_surface(args: dict) -> str:
     hook FALLBACK_SCAN_CAP) — an unbounded scan over crafted input is a ReDoS
     vector; dangerous shapes appear early in any real command.
     """
+    return _fallback_surface_full(args)[:_FALLBACK_SURFACE_CAP]
+
+
+def fallback_surface_complete(args: dict) -> bool:
+    """True when :func:`fallback_surface` holds the complete fallback surface.
+
+    The fallback surface is the selected fields joined (see
+    _FALLBACK_SURFACE_KEYS), not everything the full guard reads. A caller
+    treats one longer than the cap as unverifiable and fails closed in every
+    posture. Lengths are Python string lengths, i.e. code points.
+    """
+    return len(_fallback_surface_full(args)) <= _FALLBACK_SURFACE_CAP
+
+
+def _fallback_surface_full(args: dict) -> str:
     if not isinstance(args, dict):
         return ""
     parts = []
@@ -188,7 +438,7 @@ def fallback_surface(args: dict) -> str:
             joined = " ".join(e for e in v if isinstance(e, str))
             if joined:
                 parts.append(joined)
-    return "   ".join(parts)[:4096]
+    return "   ".join(parts)
 
 
 # #503: quoted DATA, ported to the blunt fallback. The destroy-data-or-infra row
@@ -420,10 +670,31 @@ def _fallback_posture_match(text: str) -> bool:
     )
 
 
+# Bound guard evaluation cost: a joined fallback surface (every field in
+# _FALLBACK_SURFACE_KEYS, for any tool) longer than this many code points is
+# not scanned for dangerous shapes and counts as dangerous instead (fail
+# closed: denied while enforcing, logged as a dangerous match in advisory
+# mode). The catastrophic and self-protection scans still read the whole
+# surface, up to _FALLBACK_SURFACE_CAP.
+_FALLBACK_DANGEROUS_SCAN_CAP = 2304
+
+
+def fallback_over_dangerous_cap(content: str) -> bool:
+    """True when the surface is longer than the dangerous scan reads.
+
+    fallback_dangerous_match counts such a surface as dangerous without
+    scanning it; callers use this to give the size-limit reason instead of
+    "matched a dangerous pattern".
+    """
+    return len(content or "") > _FALLBACK_DANGEROUS_SCAN_CAP
+
+
 def fallback_dangerous_match(content: str) -> bool:
     """True when `content` matches a recognised-dangerous shape (fail-closed when enforcing)."""
     if not content:
         return False
+    if len(content) > _FALLBACK_DANGEROUS_SCAN_CAP:
+        return True
     # #922 r2: the posture row is a lock-path row here too, as in the other two
     # fallbacks' dangerous scan: pure inspection runs no invoker.
     lock_read_only = _fallback_lock_access_is_read_only(content)
