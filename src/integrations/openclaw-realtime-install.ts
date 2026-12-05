@@ -836,6 +836,19 @@ type DefaultRootCopies =
 
 /** r14 (Sol r12 NIT): only ENOENT is absence here; ENOTDIR could not be inspected. */
 const isMissing = (err: unknown): boolean => (err as NodeJS.ErrnoException).code === 'ENOENT';
+/**
+ * r14 (Sol r12 NIT): whether readCopyAt's "absent" for `p` stands: `p` is
+ * missing (ENOENT), or exists but is not a plugin folder. Any other error
+ * (ENOTDIR, EACCES, ...) is `false`: not known to be absent.
+ */
+function absenceStands(p: string): boolean {
+  try {
+    fs.lstatSync(p);
+    return true; // it exists: readCopyAt's "absent" (not a plugin folder) stands
+  } catch (err) {
+    return isMissing(err);
+  }
+}
 
 /**
  * (d) What is under OpenClaw's default artifact roots, by fixed name (no host
@@ -990,6 +1003,11 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
   for (const n of named) {
     const copy = readCopyAt(n.dir);
     if (copy.state === 'unknown') return unknown('the copy OpenClaw\'s install index names could not be read');
+    // r14 (Sol r12 NIT): main's readCopyAt folds ENOTDIR (a path under
+    // something that is not a folder) into "absent". For the managed-pin
+    // evidence only a missing path (ENOENT) is gone; anything else could not
+    // be inspected and never becomes a dangling record ("not installed").
+    if (copy.state === 'absent' && !absenceStands(n.dir)) return unknown('the copy OpenClaw\'s install index names could not be read');
     if (copy.state === 'ok') present.push({ ...n, version: copy.version });
   }
   if (present.length === 0) {
