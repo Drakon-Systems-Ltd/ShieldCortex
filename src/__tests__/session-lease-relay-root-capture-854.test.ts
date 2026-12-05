@@ -264,8 +264,8 @@ process.exit(0);
     const root = tree('openclaw-genuine');
     const started = join(root, 'dist', 'registration.mjs');
     const r = runRegistration(started);
-    expect(r.frames).toEqual([started]);
     expect(r.captured).toBe(root);
+    expect(r.frames).toEqual([started]);
   });
 
   itLinux('genuine loaded frame from a package nested under the entry root\'s dist/, entry rotated to the outer root before capture: null', () => {
@@ -275,9 +275,9 @@ process.exit(0);
     writeFileSync(join(nested, 'package.json'), JSON.stringify({ name: 'openclaw' }));
     const started = join(nested, 'dist', 'registration.mjs');
     const r = runRegistration(started, join(outer, 'openclaw.mjs'));
-    expect(r.frames).toEqual([started]);
-    expect(resolve(started)).toBe(nested);
     expect(r.captured).toBeNull();
+    expect(resolve(started)).toBe(nested);
+    expect(r.frames).toEqual([started]);
   });
 });
 
