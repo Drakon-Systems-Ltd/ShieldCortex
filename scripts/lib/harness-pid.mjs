@@ -13,7 +13,13 @@ const parentLink = (ppid) => Number.isInteger(ppid) && ppid >= 0;
  * candidate (#854 r6). Whether the walk may go on to that parent, and
  * whether such a candidate counts as the harness, is the walk's decision
  * (resolveHarnessHolder: it never steps to PID 1 or 0, and at that boundary
- * only a positively identified harness is evidence), not the reader's.
+ * only a candidate whose argv matches a recognised Claude CLI shape is
+ * evidence), not the reader's.
+ *
+ * `argv` is the legacy best-effort split (empty slots dropped, no
+ * termination check) the walk has always used. On Linux the row also carries
+ * `cmdline`: the RAW bytes of that same read, so the init-boundary check can
+ * decode them losslessly (#854 r8) instead of trusting the lossy split.
  */
 export function readAncestor(pid, readFile = readFileSync) {
   try {
@@ -22,8 +28,9 @@ export function readAncestor(pid, readFile = readFileSync) {
       const end = stat.lastIndexOf(')');
       if (end < 0) return null;
       const ppid = Number(stat.slice(end + 2).split(/\s+/)[1]);
-      const argv = Buffer.from(readFile(`/proc/${pid}/cmdline`)).toString('utf8').split('\0').filter(Boolean);
-      return parentLink(ppid) && argv.length ? { ppid, argv } : null;
+      const cmdline = Buffer.from(readFile(`/proc/${pid}/cmdline`));
+      const argv = cmdline.toString('utf8').split('\0').filter(Boolean);
+      return parentLink(ppid) && argv.length ? { ppid, argv, cmdline } : null;
     }
     const line = execFileSync('ps', ['-o', 'ppid=,args=', '-p', String(pid)], { encoding: 'utf8' }).trim();
     const match = line.match(/^(\d+)\s+(.+)$/);
@@ -89,10 +96,17 @@ export function procfsViewIsOwn(readStatus = () => readFileSync('/proc/self/stat
  *     (procfsViewIsOwn) AND the walk stopped at a readable, persistent
  *     (non-transient) ancestor, AND — at the init boundary, where that
  *     ancestor's parent is PID 1 (or 0: a parent outside this namespace) —
- *     the ancestor is POSITIVELY identified as a harness: `isHarness(argv)`,
- *     which the hook supplies as the cross-plane module's recognised Claude
- *     CLI launch shapes (isClaudeLaunchShape; shape only). Not being on the
- *     transient list is not identification: at that boundary a shell
+ *     the ancestor's argv MATCHES a recognised Claude CLI argv shape:
+ *     `isHarness(cmdline)` over the RAW `/proc/<pid>/cmdline` bytes of the
+ *     same read, which the hook supplies as the cross-plane module's
+ *     isClaudeLaunchCmdline (the bridge's lossless decoding, splitCmdline,
+ *     then its claudeArgs shape). An ambiguous read — an empty slot, an
+ *     unterminated sample, invalid UTF-8, no raw bytes at all — does not
+ *     match. A match is a shape, not proof of the executable or of its
+ *     lifetime: a process running as the same user can present it and be
+ *     taken for the harness (no weaker than the walk before #854, which took
+ *     any persistent ancestor). Not being on the transient list is not a
+ *     match: at that boundary a shell
  *     wrapper the list does not know (`fish -c`), the hook launcher under a
  *     versioned node name, or any unknown program may be a short-lived
  *     child of a long-running PID 1, and its exit says nothing about the
@@ -128,12 +142,14 @@ export function resolveHarnessHolder({
   const linux = platform === 'linux';
   // The view is authenticated BEFORE any ancestor is read through it.
   const own = !linux || viewIsOwn();
-  const identified = (argv) => {
-    try { return isHarness(argv) === true; } catch { return false; }
+  // The boundary check reads the RAW bytes (never the lossy argv split).
+  const identified = (cmdline) => {
+    if (!ArrayBuffer.isView(cmdline)) return false;
+    try { return isHarness(cmdline) === true; } catch { return false; }
   };
   // One walk, the same steps as resolveHarnessPid; only a stop at a readable,
   // persistent ancestor through our own view is evidence on Linux — and at
-  // the init boundary only a positively identified one.
+  // the init boundary only one whose raw cmdline matches a Claude CLI argv shape.
   const unidentified = (pid) => ({ pid, verified: !linux });
   if (!validPid(parentPid)) return unidentified(process.pid);
   let pid = parentPid;
@@ -142,7 +158,7 @@ export function resolveHarnessHolder({
     if (!ancestor) return unidentified(pid);
     if (!isTransientAncestor(ancestor.argv)) {
       const atInit = !validPid(ancestor.ppid);
-      return { pid, verified: own && (!linux || !atInit || identified(ancestor.argv)) };
+      return { pid, verified: own && (!linux || !atInit || identified(ancestor.cmdline)) };
     }
     if (!validPid(ancestor.ppid)) return unidentified(pid);
     pid = ancestor.ppid;

@@ -259,16 +259,37 @@ function claudeArgs(argv: string[]): string[] | null {
 }
 
 /**
- * #854 r7: is this argv one of the recognised Claude CLI launch shapes
- * (claudeArgs — the same recogniser, shape only: no option grammar and no
- * session option required)? The installed hook's harness walk
- * (scripts/lib/harness-pid.mjs) uses it as POSITIVE identification of a
- * harness whose parent is init (pid 1, or 0): only such a candidate may be
- * recorded as reapable holder evidence there. Anything malformed: false.
+ * #854 r7: does this argv match one of the recognised Claude CLI launch
+ * shapes (claudeArgs — the same recogniser, shape only: no option grammar
+ * and no session option required)? Anything malformed: false.
  */
 export function isClaudeLaunchShape(argv: unknown): boolean {
   if (!Array.isArray(argv) || argv.length === 0 || !argv.every((a) => typeof a === 'string')) return false;
   return claudeArgs(argv as string[]) !== null;
+}
+
+/**
+ * #854 r8: the installed hook's harness walk (scripts/lib/harness-pid.mjs)
+ * classifies a candidate whose parent is init (pid 1, or 0) from its RAW
+ * `/proc/<pid>/cmdline` bytes, through the bridge's own lossless decoding
+ * (splitCmdline: NUL-terminated, valid UTF-8, every position kept). True
+ * only when that read is unambiguous — no empty position anywhere — and the
+ * argv matches a recognised Claude CLI argv shape (claudeArgs). An
+ * unterminated sample, invalid UTF-8, an empty slot or anything that is not
+ * bytes: false, and the hook records the hold unverified (no pid).
+ *
+ * A match is an argv SHAPE, read as the kernel reports it now — not proof of
+ * which executable runs, nor that it lives as long as the session: a process
+ * running as the same user can present that shape (and the hook does not run
+ * the bridge's option, session, uid, store or re-read checks). That is no
+ * weaker than the walk before #854, which took any persistent ancestor.
+ */
+export function isClaudeLaunchCmdline(raw: unknown): boolean {
+  if (!ArrayBuffer.isView(raw)) return false;
+  const bytes = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+  const argv = splitCmdline(bytes);
+  if (!argv || argv.length === 0 || argv.some((a) => a === '')) return false;
+  return claudeArgs(argv) !== null;
 }
 
 /**

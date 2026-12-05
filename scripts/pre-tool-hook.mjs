@@ -835,13 +835,17 @@ async function loadLease() {
 }
 
 /**
- * #854 r7: the recogniser that POSITIVELY identifies a harness at the init
- * boundary of the harness walk (resolveHarnessHolder's `isHarness`): the
- * cross-plane module's recognised Claude CLI launch shapes — the same
- * recogniser the bridge uses, not a copy. Undefined when the dist predates
- * it or cannot be loaded: the walk then identifies nothing at that boundary
- * (fail closed — the hold is recorded unverified, binding until it expires).
- * Linux only: elsewhere the walk does not consult it.
+ * #854 r7/r8: the check a harness candidate at the init boundary of the
+ * harness walk must pass (resolveHarnessHolder's `isHarness`): the
+ * cross-plane module's isClaudeLaunchCmdline — the bridge's own lossless
+ * `/proc/<pid>/cmdline` decoding and Claude CLI argv-shape recogniser, not a
+ * copy — over the candidate's RAW cmdline bytes. A match is an argv shape,
+ * not proof of the executable: a same-user process with that shape can be
+ * taken for the harness (no weaker than the walk before #854). Undefined
+ * when the dist predates it or cannot be loaded: the walk then matches
+ * nothing at that boundary (fail closed — the hold is recorded unverified,
+ * binding until it expires). Linux only: elsewhere the walk does not consult
+ * it.
  */
 async function loadHarnessRecogniser() {
   if (process.platform !== 'linux') return undefined;
@@ -849,7 +853,7 @@ async function loadHarnessRecogniser() {
     const mod = await import(
       pathToFileURL(resolve(hookDistRoot(), 'defence', 'iron-dome', 'session-lease-cross-plane.js')).href
     );
-    return typeof mod.isClaudeLaunchShape === 'function' ? mod.isClaudeLaunchShape : undefined;
+    return typeof mod.isClaudeLaunchCmdline === 'function' ? mod.isClaudeLaunchCmdline : undefined;
   } catch {
     return undefined;
   }
@@ -3620,8 +3624,9 @@ process.stdin.on('end', async () => {
     // #553: the persistent harness, past transient shells/launchers. #854
     // (SF-1): on Linux it is EVIDENCE only when the walk ran through a procfs
     // authenticated as this pid namespace's own and stopped at a persistent
-    // ancestor — one whose parent is init only when it is positively a
-    // recognised Claude CLI shape (r7) — (resolveHarnessHolder). The identity
+    // ancestor — one whose parent is init only when its raw cmdline, decoded
+    // losslessly, matches a recognised Claude CLI argv shape (r7/r8) —
+    // (resolveHarnessHolder). The identity
     // fallback below keeps the walk's answer either way.
     const harnessHolder = resolveHarnessHolder({ isHarness: await loadHarnessRecogniser() });
     const harnessPid = harnessHolder.pid;
