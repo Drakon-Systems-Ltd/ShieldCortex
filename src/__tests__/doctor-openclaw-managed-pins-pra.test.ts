@@ -31,6 +31,27 @@ const tripwire = installLaunchTripwire();
 const { checkOpenClawManagedPinDrift, applyOpenClawCliGate } = await import('../cli/doctor.js');
 const { formatDoctorReport, nextCommandForFailures, sanitiseDoctorRowsForDisplay } = await import('../cli/doctor-report.js');
 const { stringifyJsonTerminalSafe } = await import('../cli/term-ui.js');
+const { __setManagedPinHomeProbeForTest } = await import('../integrations/openclaw-plugin-state.js');
+
+// PR A r8 (Opus NIT-4): the managed-pin home decision reads an agreeing probe
+// (the OS and invoking-user homes are this suite's home), so the healable
+// fixtures do not depend on the host — run as root, the real lookup scans
+// /home. Tests that exercise the real lookup restore it (null).
+const agreeingHomeProbe = {
+  osHome: (): string => os.homedir(),
+  invokingHome: (): string => os.homedir(),
+  hasOpenClaw: (h: string): boolean | 'unknown' => {
+    try {
+      fs.statSync(path.join(h, '.openclaw'));
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      return code === 'ENOENT' || code === 'ENOTDIR' ? false : 'unknown';
+    }
+  },
+};
+beforeEach(() => __setManagedPinHomeProbeForTest(agreeingHomeProbe));
+afterEach(() => __setManagedPinHomeProbeForTest(null));
 type CheckResult = Awaited<ReturnType<typeof checkOpenClawManagedPinDrift>>;
 
 const ID = 'shieldcortex-realtime';
@@ -39,6 +60,7 @@ const DRIFT = { dependencies: { peer: '1.0.0' }, overrides: { peer: '2.0.0' } };
 const CLEAN = { dependencies: { peer: '2.0.0' }, overrides: { peer: '2.0.0' } };
 const OTHER_DRIFT = { dependencies: { other: '3.0.0' }, overrides: { other: '4.0.0' } };
 const SELECTED_SOURCE = 'the managed project of the copy OpenClaw selected';
+const INSPECT = 'Inspect it read-only with `openclaw plugins list` and `openclaw config get plugins`.';
 
 let home: string;
 let restoreEnv: () => void;
@@ -172,7 +194,10 @@ describe('PR A F2: a manifest doctor could not read is unknown, never "not insta
     expect(r.message).not.toMatch(/not installed/);
     expect(r.message).not.toContain(home);
     expect(r.fix).not.toMatch(/shieldcortex openclaw repair/);
-    expect(r.needsOpenClawCli).toBeUndefined();
+    // PR A r8 (Sol SF): every "could not be checked" ends with the read-only
+    // inspection, gated on a usable OpenClaw config (the fallback omits it).
+    expect(r.fix).toBe(`Check it: \`shieldcortex openclaw status\`. Repair will not rewrite managed pins it could not read. ${INSPECT}`);
+    expect(r.needsOpenClawCli).toEqual({ subcommand: 'plugins', fallbackFix: 'Check it: `shieldcortex openclaw status`. Repair will not rewrite managed pins it could not read.' });
   };
 
   it('not strict JSON — warn, could not be checked', async () => {
@@ -462,6 +487,6 @@ describe('PR A r3 (Opus SHOULD-FIX-1): disabled with nothing to measure is the i
     const r = await checkOpenClawManagedPinDrift(home);
 
     expect(r.status).toBe('fail');
-    expect(r.fix).toBe('Check it: `shieldcortex openclaw status`. Repair will not rewrite the managed pins here: the managed project\'s package.json is not a plain file in the folder holding the copy OpenClaw selected.');
+    expect(r.fix).toBe(`Check it: \`shieldcortex openclaw status\`. Repair will not rewrite the managed pins here: the managed project's package.json is not a plain file in the folder holding the copy OpenClaw selected. ${INSPECT}`);
   });
 });

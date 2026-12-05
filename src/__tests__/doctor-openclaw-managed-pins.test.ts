@@ -4,6 +4,27 @@ import path from 'path';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { checkOpenClawManagedPinDrift } from '../cli/doctor.js';
+import { __setManagedPinHomeProbeForTest } from '../integrations/openclaw-plugin-state.js';
+
+// PR A r8 (Opus NIT-4): the managed-pin home decision reads an agreeing probe
+// (the OS and invoking-user homes are this suite's home), so the healable
+// fixtures do not depend on the host — run as root, the real lookup scans
+// /home. Tests that exercise the real lookup restore it (null).
+const agreeingHomeProbe = {
+  osHome: (): string => os.homedir(),
+  invokingHome: (): string => os.homedir(),
+  hasOpenClaw: (h: string): boolean | 'unknown' => {
+    try {
+      fs.statSync(path.join(h, '.openclaw'));
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      return code === 'ENOENT' || code === 'ENOTDIR' ? false : 'unknown';
+    }
+  },
+};
+beforeEach(() => __setManagedPinHomeProbeForTest(agreeingHomeProbe));
+afterEach(() => __setManagedPinHomeProbeForTest(null));
 
 /**
  * Guards the v4.33.0 detection for OpenClaw's EOVERRIDE trap (openclaw#91772):
@@ -189,7 +210,10 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
     expect(r.message).toContain('peer (dep 1.0.0 ≠ override 2.0.0) (in the managed project of the copy OpenClaw selected)');
     expect(r.message).not.toContain('leftover');
     expectDiagnosticOnly(r.fix, /not the one holding the copy OpenClaw selected/);
-    expect(r.needsOpenClawCli).toBeUndefined();
+    // PR A r8 (Sol SF): the refusal ends with the read-only inspection, gated
+    // on a usable OpenClaw config (the fallback is the same fix without it).
+    expect(r.fix).toMatch(/ Inspect it read-only with `openclaw plugins list` and `openclaw config get plugins`\.$/);
+    expect(r.needsOpenClawCli).toEqual({ subcommand: 'plugins', fallbackFix: r.fix!.replace(/ Inspect it read-only with .*$/, '') });
   });
 
   it('the same mismatch with the plugin disabled — fail, no repair command', async () => {

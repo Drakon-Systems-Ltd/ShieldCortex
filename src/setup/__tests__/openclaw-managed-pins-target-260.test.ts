@@ -35,7 +35,27 @@ const tripwire = installLaunchTripwire();
 const { repairOpenClawManagedPins } = await import('../openclaw.js');
 const { realtimePluginInstallArgs } = await import('../openclaw-plugin-spec.js');
 const { checkOpenClawManagedPinDrift } = await import('../../cli/doctor.js');
-const { findEoverrideRiskPins } = await import('../../integrations/openclaw-plugin-state.js');
+const { findEoverrideRiskPins, __setManagedPinHomeProbeForTest } = await import('../../integrations/openclaw-plugin-state.js');
+
+// PR A r8 (Opus NIT-4): the managed-pin home decision reads an agreeing probe
+// (the OS and invoking-user homes are this suite's home), so the healable
+// fixtures do not depend on the host — run as root, the real lookup scans
+// /home. Tests that exercise the real lookup restore it (null).
+const agreeingHomeProbe = {
+  osHome: (): string => os.homedir(),
+  invokingHome: (): string => os.homedir(),
+  hasOpenClaw: (h: string): boolean | 'unknown' => {
+    try {
+      fs.statSync(path.join(h, '.openclaw'));
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      return code === 'ENOENT' || code === 'ENOTDIR' ? false : 'unknown';
+    }
+  },
+};
+beforeEach(() => __setManagedPinHomeProbeForTest(agreeingHomeProbe));
+afterEach(() => __setManagedPinHomeProbeForTest(null));
 
 /** The recording fake every repair here gets: `bin` null = no openclaw. */
 const fake = {
