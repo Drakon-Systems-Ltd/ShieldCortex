@@ -26,6 +26,8 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { expectNoLaunch, installLaunchTripwire, isolateHostEnv } from './support/openclaw-host-isolation.js';
 import { nativeIndex } from './support/openclaw-index-fixture.js';
+import { EMBEDDED_PLUGIN_VERSION, pluginManifestText, pluginPackageText } from './support/openclaw-plugin-metadata-fixture.js';
+import semver from 'semver';
 
 const tripwire = installLaunchTripwire();
 
@@ -93,8 +95,8 @@ const put = (file: string, text: string): void => {
 function project(name: string, version: string, manifest: unknown): { root: string; dir: string } {
   const root = path.join(home, '.openclaw', 'npm', 'projects', name);
   const dir = path.join(root, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
-  put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version, main: './dist/index.js', openclaw: { extensions: ['./dist/index.js'] } }));
-  put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version, configSchema: {} }));
+  put(path.join(dir, 'package.json'), pluginPackageText(version));
+  put(path.join(dir, 'openclaw.plugin.json'), pluginManifestText(version));
   put(path.join(dir, 'dist', 'index.js'), '');
   put(path.join(root, 'package.json'), typeof manifest === 'string' ? manifest : JSON.stringify(manifest));
   return { root, dir };
@@ -128,9 +130,11 @@ function config(installsPath: string | null, enabled: boolean | string = true): 
 
 /** The selected project is the OLDER one; the disk resolver prefers the newer leftover. */
 function selectedAndLeftover(selectedManifest: unknown, leftoverManifest: unknown): void {
-  const selected = project('drakon-systems-shieldcortex-realtime-aaa', '5.22.1', selectedManifest);
-  project('drakon-systems-shieldcortex-realtime-bbb', '5.23.0', leftoverManifest);
-  indexSelects(selected.dir, '5.22.1');
+  // PR A r24: the selected copy is this CLI's own plugin (certifiable); the
+  // leftover is a newer build, so the disk resolver would prefer it.
+  const selected = project('drakon-systems-shieldcortex-realtime-aaa', EMBEDDED_PLUGIN_VERSION, selectedManifest);
+  project('drakon-systems-shieldcortex-realtime-bbb', semver.inc(EMBEDDED_PLUGIN_VERSION, 'minor') as string, leftoverManifest);
+  indexSelects(selected.dir, EMBEDDED_PLUGIN_VERSION);
   config('');
 }
 
@@ -353,7 +357,7 @@ describe('PR A: host text in the new path lines is quoted and escaped — its ow
     // The selected copy's version is not exact, so which copy is selected is
     // unknown and the preflight's reason names that copy's path.
     const p = project(HOSTILE, '5.22.1', DRIFT);
-    put(path.join(p.dir, 'package.json'), JSON.stringify({ name: PKG, version: 'latest', main: './dist/index.js', openclaw: { extensions: ['./dist/index.js'] } }));
+    put(path.join(p.dir, 'package.json'), pluginPackageText('latest'));
     indexSelects(p.dir, '5.22.1');
     config(p.dir, true);
 

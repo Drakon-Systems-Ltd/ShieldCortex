@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import { checkOpenClawManagedPinDrift } from '../cli/doctor.js';
 import { __setManagedPinHomeProbeForTest } from '../integrations/openclaw-plugin-state.js';
 import { nativeIndex } from './support/openclaw-index-fixture.js';
+import { EMBEDDED_PLUGIN_VERSION, pluginManifestText, pluginPackageText } from './support/openclaw-plugin-metadata-fixture.js';
 
 // PR A r8 (Opus NIT-4): the managed-pin home decision reads an agreeing probe
 // (the OS and invoking-user homes are this suite's home), so the healable
@@ -61,13 +62,13 @@ describe('doctor — OpenClaw managed-pin drift / disabled realtime plugin', () 
   }
   /** Write the generated project manifest + the nested plugin package (so the
    * install resolves) — the shape OpenClaw creates on disk. */
-  function install(manifest: Record<string, unknown>): void {
+  function install(manifest: Record<string, unknown>, version = '4.32.8'): void {
     const root = projectRoot();
     const pkgDir = path.join(root, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
     fs.mkdirSync(pkgDir, { recursive: true });
-    fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: '@drakon-systems/shieldcortex-realtime', version: '4.32.8', openclaw: { extensions: ['./dist/index.js'] } }));
+    fs.writeFileSync(path.join(pkgDir, 'package.json'), pluginPackageText(version));
     // PR A r22 (Sol r20 B1): a realistic copy carries its plugin manifest, whose id names this plugin.
-    fs.writeFileSync(path.join(pkgDir, 'openclaw.plugin.json'), JSON.stringify({ id: 'shieldcortex-realtime', version: '4.32.8', configSchema: {} }));
+    fs.writeFileSync(path.join(pkgDir, 'openclaw.plugin.json'), pluginManifestText(version));
     fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify(manifest, null, 2));
     // #260 r12: OpenClaw's install record names this copy, so it is the copy
     // OpenClaw selected and the repair's target check accepts this project.
@@ -80,7 +81,7 @@ describe('doctor — OpenClaw managed-pin drift / disabled realtime plugin', () 
       db.prepare('CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER)').run();
       db.prepare('INSERT INTO config_machine_state VALUES (?, ?, 1)').run('plugins.installedIndex', JSON.stringify({
         revision: 1,
-        index: nativeIndex({ generatedAtMs: 1, installRecords: { 'shieldcortex-realtime': { source: 'npm', version: '4.32.8', installPath: pkgDir } }, plugins: [{ pluginId: 'shieldcortex-realtime', enabled: true, rootDir: pkgDir }] }),
+        index: nativeIndex({ generatedAtMs: 1, installRecords: { 'shieldcortex-realtime': { source: 'npm', version, installPath: pkgDir } }, plugins: [{ pluginId: 'shieldcortex-realtime', enabled: true, rootDir: pkgDir }] }),
       }));
     } finally {
       db.close();
@@ -107,7 +108,8 @@ describe('doctor — OpenClaw managed-pin drift / disabled realtime plugin', () 
   });
 
   it('passes when deps and overrides agree and the plugin is enabled', async () => {
-    install({ dependencies: { hono: '4.12.21', shieldcortex: '4.32.8' }, overrides: { hono: '4.12.21' } });
+    // PR A r24: `pass` certifies the selected copy, so it is this CLI's own plugin, exactly.
+    install({ dependencies: { hono: '4.12.21', shieldcortex: '4.32.8' }, overrides: { hono: '4.12.21' } }, EMBEDDED_PLUGIN_VERSION);
     setEnabled(true);
     const r = await checkOpenClawManagedPinDrift(home);
     expect(r.status).toBe('pass');
@@ -168,8 +170,8 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
   function project(name: string, version: string, pin = 'peer'): { root: string; dir: string } {
     const root = path.join(home, '.openclaw', 'npm', 'projects', name);
     const dir = path.join(root, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
-    put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version, main: './dist/index.js', openclaw: { extensions: ['./dist/index.js'] } }));
-    put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version, configSchema: {} }));
+    put(path.join(dir, 'package.json'), pluginPackageText(version));
+    put(path.join(dir, 'openclaw.plugin.json'), pluginManifestText(version));
     put(path.join(dir, 'dist', 'index.js'), '');
     put(path.join(root, 'package.json'), JSON.stringify({ dependencies: { [pin]: '1.0.0' }, overrides: { [pin]: '2.0.0' } }));
     return { root, dir };

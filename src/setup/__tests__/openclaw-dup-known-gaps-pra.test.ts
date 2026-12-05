@@ -21,6 +21,7 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { expectNoLaunch, installLaunchTripwire, isolateHostEnv } from '../../__tests__/support/openclaw-host-isolation.js';
 import { nativeIndex } from '../../__tests__/support/openclaw-index-fixture.js';
+import { pluginManifestText, pluginPackageText } from '../../__tests__/support/openclaw-plugin-metadata-fixture.js';
 
 const tripwire = installLaunchTripwire();
 
@@ -74,20 +75,20 @@ const put = (file: string, text: string): void => {
 const candidate = (subdir: 'extensions' | 'hooks'): string => {
   const dir = oc(subdir, ID);
   put(path.join(dir, 'index.js'), '');
-  put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF(), configSchema: {} }));
+  put(path.join(dir, 'openclaw.plugin.json'), pluginManifestText(SELF()));
   return dir;
 };
 /** The canonical npm install doctor's row looks for. */
 const canonical = (): void => {
-  put(oc('npm', 'node_modules', '@drakon-systems', ID, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), openclaw: { extensions: ['./dist/index.js'] } }));
+  put(oc('npm', 'node_modules', '@drakon-systems', ID, 'package.json'), pluginPackageText(SELF()));
 };
 /** An npm project install OpenClaw records (installs.json), pins consistent. */
 const recordedNpmInstall = (): string => {
   const projectRoot = oc('npm', 'projects', 'drakon-systems-shieldcortex-realtime-abc');
   const dir = path.join(projectRoot, 'node_modules', '@drakon-systems', ID);
-  put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), openclaw: { extensions: ['./dist/index.js'] } }));
+  put(path.join(dir, 'package.json'), pluginPackageText(SELF()));
   // PR A r22 (Sol r20 B1): a realistic copy carries its plugin manifest, whose id names this plugin.
-  put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF(), configSchema: {} }));
+  put(path.join(dir, 'openclaw.plugin.json'), pluginManifestText(SELF()));
   put(path.join(projectRoot, 'package.json'), JSON.stringify({ name: 'project', dependencies: { [PKG]: SELF() } }));
   put(oc('plugins', 'installs.json'), JSON.stringify({ installRecords: { [ID]: { source: 'npm', installPath: dir } } }));
   return dir;

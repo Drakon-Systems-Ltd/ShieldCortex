@@ -23,6 +23,7 @@ import { __runQuietForTest } from '../../cli/update.js';
 import { parseNpmViewVersion } from '../openclaw-plugin-spec.js';
 import { __setManagedPinHomeProbeForTest } from '../../integrations/openclaw-plugin-state.js';
 import { nativeIndex } from '../../__tests__/support/openclaw-index-fixture.js';
+import { pluginManifestText, pluginPackageText } from '../../__tests__/support/openclaw-plugin-metadata-fixture.js';
 
 // PR A r8 (Opus NIT-4): the managed-pin home decision reads an agreeing probe
 // (the OS and invoking-user homes are this suite's home), so the healable
@@ -100,7 +101,7 @@ const extensionCopy = (version: string): string => {
   const dir = path.join(home, '.openclaw', 'extensions', ID);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'index.js'), '');
-  fs.writeFileSync(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version, configSchema: {} }));
+  fs.writeFileSync(path.join(dir, 'openclaw.plugin.json'), pluginManifestText(version));
   return dir;
 };
 /**
@@ -112,9 +113,9 @@ const recordedNpmInstall = (version: string, extra: Record<string, unknown> = {}
   const root = path.join(home, '.openclaw', 'npm', 'projects', 'drakon-systems-shieldcortex-realtime-abc');
   const dir = path.join(root, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version, openclaw: { extensions: ['./dist/index.js'] } }));
+  fs.writeFileSync(path.join(dir, 'package.json'), pluginPackageText(version));
   // PR A r22 (Sol r20 B1): a realistic copy carries its plugin manifest, whose id names this plugin.
-  fs.writeFileSync(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version, configSchema: {} }));
+  fs.writeFileSync(path.join(dir, 'openclaw.plugin.json'), pluginManifestText(version));
   fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'project', dependencies: { [PKG]: version }, ...extra }));
   writeJson('plugins/installs.json', { installRecords: { [ID]: { source: 'npm', installPath: dir } } });
   // PR A r7 (Sol B2): the managed-pin step certifies only with a config file.
@@ -268,7 +269,7 @@ describe('managed-pin heal — a failure reaches the exit code', () => {
     // …but the plugin is a linked checkout, so the heal refuses to reinstall over it.
     const checkout = path.join(home, 'src', 'ShieldCortex', 'plugins', 'openclaw');
     fs.mkdirSync(checkout, { recursive: true });
-    fs.writeFileSync(path.join(checkout, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), openclaw: { extensions: ['./dist/index.js'] } }));
+    fs.writeFileSync(path.join(checkout, 'package.json'), pluginPackageText(SELF()));
     writeJson('openclaw.json', { plugins: { load: { paths: [checkout] } } });
 
     await repairOpenClawPlugin();

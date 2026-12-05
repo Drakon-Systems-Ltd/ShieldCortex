@@ -30,6 +30,7 @@ import type { SpawnSyncReturns } from 'child_process';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { expectNoLaunch, installLaunchTripwire, isolateHostEnv } from '../../__tests__/support/openclaw-host-isolation.js';
 import { LEGACY_INDEX_EXTRA_COLUMNS, LEGACY_INDEX_EXTRA_VALUES, nativeIndex, npmInstallRecord, rosterRow } from '../../__tests__/support/openclaw-index-fixture.js';
+import { pluginManifestText, pluginPackageText } from '../../__tests__/support/openclaw-plugin-metadata-fixture.js';
 
 const tripwire = installLaunchTripwire();
 
@@ -127,8 +128,8 @@ const projects = (): string => path.join(home, '.openclaw', 'npm', 'projects');
 function project(name: string, version: string, peer: string): { root: string; dir: string } {
   const root = path.join(projects(), name);
   const dir = path.join(root, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
-  put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version, main: './dist/index.js', openclaw: { extensions: ['./dist/index.js'] } }));
-  put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version, configSchema: {} }));
+  put(path.join(dir, 'package.json'), pluginPackageText(version));
+  put(path.join(dir, 'openclaw.plugin.json'), pluginManifestText(version));
   put(path.join(dir, 'dist', 'index.js'), '');
   // A peer pin co-present in overrides, so the heal has work (`peer: '1.0.0'` also drifts).
   put(path.join(root, 'package.json'), JSON.stringify({ dependencies: { peer }, overrides: { peer: '2.0.0' } }));
@@ -250,8 +251,8 @@ describe('#260 r11: no verified copy in a managed project — refused, nothing w
   it('the selected copy lives outside every managed project — nothing written', async () => {
     const managed = project('drakon-systems-shieldcortex-realtime-aaa', SELF(), '1.0.0');
     const elsewhere = path.join(home, 'elsewhere', 'shieldcortex-realtime');
-    put(path.join(elsewhere, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), main: './dist/index.js', openclaw: { extensions: ['./dist/index.js'] } }));
-    put(path.join(elsewhere, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF(), configSchema: {} }));
+    put(path.join(elsewhere, 'package.json'), pluginPackageText(SELF()));
+    put(path.join(elsewhere, 'openclaw.plugin.json'), pluginManifestText(SELF()));
     put(path.join(elsewhere, 'dist', 'index.js'), '');
     writeIndex('new', elsewhere, SELF());
     baseConfig();
@@ -763,8 +764,14 @@ describe.each(['new', 'legacy'] as const)('#260 r15: dangling record heals, no r
     expect((JSON.parse(fs.readFileSync(manifest, 'utf-8')) as { dependencies: Record<string, string> }).dependencies.peer).toBeUndefined();
     expect([after.uid, after.gid, after.mode & 0o777]).toEqual([before.uid, before.gid, 0o640]);
     expect(fs.readdirSync(p.root).filter((f) => f.includes('.repair-backup-'))).toHaveLength(1);
-    // Doctor agrees: the repair is offered where the repair heals.
-    expect((await checkOpenClawManagedPinDrift(home)).status).toBe('pass');
+    // Doctor agrees there is no drift left to repair. PR A r24: the copy is
+    // still not on disk (the fake has no `openclaw`), so there is no plugin to
+    // certify — could not be checked, not `pass`, and no repair offer.
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row.status).toBe('warn');
+    expect(row.message).toContain('is not on disk, so there is no plugin copy to verify against this ShieldCortex\'s own plugin');
+    expect(row.message).not.toMatch(/EOVERRIDE|drift/);
+    expect(row.fix ?? '').not.toMatch(/`shieldcortex openclaw repair`/);
   });
 
   it('(a) doctor offers the repair for a dangling record before it runs', async () => {
