@@ -1374,6 +1374,39 @@ describe('PR A r6 (envelope d, Sol B1): only the install index realtime row sele
   });
 });
 
+describe('PR A r6 (envelope b): a `${…}` substitution in this plugin\'s policy or load paths is never literal evidence (kept from r5)', () => {
+  it.each([
+    ['plugins.deny holds a ${…} substitution', { deny: ['${BLOCKED_PLUGIN}'] }],
+    ['plugins.allow holds a ${…} substitution', { allow: [ID, '${EXTRA}'] }],
+    ['a plugins.load.paths entry holds a ${…} substitution', { load: { paths: ['${HOME}/dev/plugin'] } }],
+  ] as const)('%s, pins consistent: not pass / clean — the substituted value is not literal evidence', async (_name, extra) => {
+    matching(CONSISTENT, true);
+    openclawJson(true, extra);
+    const before = snapshot();
+
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+
+    expect(row.status).toBe('warn');
+    expect(row.message).toMatch(/uses a `\$\{…\}` substitution in this plugin's policy or load paths, and this check does not resolve substitutions, so the plugin policy was not verified/);
+    expect(result.status).toBe('failed');
+    expect(snapshot()).toEqual(before);
+    expect(fake.lookups).toBe(0);
+    expect(fake.runs).toEqual([]);
+  });
+
+  it('control: a ${…} in the realtime entry\'s own config (a secret) is not policy — pass / clean', async () => {
+    matching(CONSISTENT, true);
+    put(path.join(home, '.openclaw', 'openclaw.json'), JSON.stringify({ plugins: { allow: [ID], entries: { [ID]: { enabled: true, config: { apiKey: '${SC_API_KEY}' } } } } }));
+
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+
+    expect(row.status).toBe('pass');
+    expect(result.status).toBe('clean');
+  });
+});
+
 describe('PR A r6: the healthy default host still works (control)', () => {
   it('index row, strict JSON, no load paths, no overrides, drifting pins: doctor offers the repair; the repair heals', async () => {
     matching(DRIFT, true);

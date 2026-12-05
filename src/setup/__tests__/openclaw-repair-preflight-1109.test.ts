@@ -13,6 +13,7 @@
  * Nothing here spawns `openclaw` or `npm`: every refusal below happens before
  * the first child, and the publication check is answered through its seam.
  */
+import Database from 'better-sqlite3';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -29,6 +30,7 @@ const SELF = (): string => JSON.parse(
 
 let home: string;
 let prevHome: string | undefined;
+let prevOsHome: string | undefined;
 let prevExit: typeof process.exitCode;
 let out: string[];
 
@@ -37,6 +39,10 @@ beforeEach(() => {
   fs.mkdirSync(path.join(home, '.openclaw', 'plugins'), { recursive: true });
   prevHome = process.env.OPENCLAW_HOME;
   process.env.OPENCLAW_HOME = home;
+  // PR A r6 (envelope a): the managed-pin step certifies only OpenClaw's
+  // default home, so HOME is this test's home too (restored after).
+  prevOsHome = process.env.HOME;
+  process.env.HOME = home;
   prevExit = process.exitCode;
   process.exitCode = undefined;
   out = [];
@@ -53,6 +59,8 @@ afterEach(() => {
   jest.restoreAllMocks();
   if (prevHome === undefined) delete process.env.OPENCLAW_HOME;
   else process.env.OPENCLAW_HOME = prevHome;
+  if (prevOsHome === undefined) delete process.env.HOME;
+  else process.env.HOME = prevOsHome;
   process.exitCode = prevExit;
   fs.rmSync(home, { recursive: true, force: true });
 });
@@ -70,7 +78,11 @@ const extensionCopy = (version: string): string => {
   fs.writeFileSync(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version }));
   return dir;
 };
-/** An npm project install OpenClaw records (installs.json) at `version`. */
+/**
+ * An npm project install OpenClaw records at `version`: its install index row
+ * (PR A r6, envelope d: the managed-pin step selects only from that row) and
+ * the retired installs.json record.
+ */
 const recordedNpmInstall = (version: string, extra: Record<string, unknown> = {}): string => {
   const root = path.join(home, '.openclaw', 'npm', 'projects', 'drakon-systems-shieldcortex-realtime-abc');
   const dir = path.join(root, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
@@ -78,6 +90,18 @@ const recordedNpmInstall = (version: string, extra: Record<string, unknown> = {}
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version }));
   fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'project', dependencies: { [PKG]: version }, ...extra }));
   writeJson('plugins/installs.json', { installRecords: { [ID]: { source: 'npm', installPath: dir } } });
+  const dbPath = path.join(home, '.openclaw', 'state', 'openclaw.sqlite');
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new Database(dbPath);
+  try {
+    db.prepare('CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER)').run();
+    db.prepare('INSERT INTO config_machine_state VALUES (?, ?, 1)').run('plugins.installedIndex', JSON.stringify({
+      revision: 1,
+      index: { generatedAtMs: 1, installRecords: { [ID]: { source: 'npm', version, installPath: dir } }, plugins: [{ pluginId: ID, enabled: true, rootDir: dir }] },
+    }));
+  } finally {
+    db.close();
+  }
   return dir;
 };
 const said = (): string => out.join('\n');
@@ -220,7 +244,10 @@ describe('managed-pin heal — a failure reaches the exit code', () => {
 
     await repairOpenClawPlugin();
 
-    expect(said()).toMatch(/✗ Realtime plugin left alone — the plugin is a linked install/);
+    // PR A r6 (envelope c): the checkout is reached through plugins.load.paths,
+    // and any configured load path makes the managed-pin selection unknown —
+    // still refused before any change, and still exit 1.
+    expect(said()).toMatch(/✗ Realtime plugin left alone — could not tell which copy OpenClaw selected \(~\/\.openclaw\/openclaw\.json sets plugins\.load\.paths; OpenClaw loads plugins from configured paths ahead of installed copies, and this check does not follow them\); nothing was changed\./);
     expect(said()).toMatch(/No duplicate shieldcortex-realtime installs detected/);
     expect(process.exitCode).toBe(1);
   });
