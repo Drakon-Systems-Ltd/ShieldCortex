@@ -7,10 +7,8 @@ import { REALTIME_PLUGIN_PACKAGE, realtimePluginInstallCommand } from '../setup/
 import { PLUGINS_LOAD_KEYS, databaseShape, installRecordMapShape, machineStateIndexValueShape, normalizeInstallRecordMap } from './openclaw-managed-shapes.js';
 import { MANAGED_STATE_SIDE_FILES_APPEARED, indexPathField, managedStateReadReason, readInstallIndexLayouts, readPluginInstallIndexState, safeForReason, type InstallIndexRowRead, type PluginIndexRow, type PluginInstallIndexState } from './openclaw-plugin-index.js';
 import {
-  findEoverrideRiskPins,
   findLatentEoverridePins,
   resolveLocalExtensionInstall,
-  resolveRealtimeProjectDir,
   readManagedPinConfig,
   MANAGED_PIN_CONFIG_LABEL,
   type ManagedPinConfig,
@@ -867,20 +865,6 @@ type DefaultRootCopies =
 /** r14 (Sol r12 NIT): only ENOENT is absence here; ENOTDIR could not be inspected. */
 const isMissing = (err: unknown): boolean => (err as NodeJS.ErrnoException).code === 'ENOENT';
 /**
- * r14 (Sol r12 NIT): whether readCopyAt's "absent" for `p` stands: `p` is
- * missing (ENOENT), or exists but is not a plugin folder. Any other error
- * (ENOTDIR, EACCES, ...) is `false`: not known to be absent.
- */
-function absenceStands(p: string): boolean {
-  try {
-    fs.lstatSync(p);
-    return true; // it exists: readCopyAt's "absent" (not a plugin folder) stands
-  } catch (err) {
-    return isMissing(err);
-  }
-}
-
-/**
  * (d) What is under OpenClaw's default artifact roots, by fixed name (no host
  * path): `copies` are realtime plugin builds — the shared npm root's package,
  * a package in any managed npm project, and any extensions folder whose name,
@@ -990,17 +974,6 @@ function recordPathOf(record: unknown):
 }
 
 /**
- * (d) The selection from the realtime row of OpenClaw's install index, and
- * nothing else. OpenClaw 2026.12.2 reads install records from its SQLite
- * index (`loadInstalledPluginIndexInstallRecordsSync`,
- * managed-handoff-runtime.mjs :181021–181028); installed-plugin-index-store-path-*.mjs
- * calls `plugins/installs.json` "a retired JSON format", so that sidecar
- * never selects or links here. The rules for the row itself are the shared
- * reader's index branch ({@link readSelectedRealtimeInstall}), unchanged; but
- * where the shared reader falls through to discovery, this answers `none`
- * with the copies the row names (dangling) — the caller decides from there.
- */
-/**
  * PR A r23 (Sol r21 BLOCKER / Opus r21 SF-1): read one identity file of the
  * selected copy through ONE bounded admission: never through a link
  * (`O_NOFOLLOW` on the file, which sits directly in the copy folder, so its
@@ -1017,7 +990,9 @@ function recordPathOf(record: unknown):
  * at that name from blocking the open. Managed-pin reader only.
  * r24 (Sol r22 SHOULD-FIX): the managed selection reads the version, the
  * identity and the certification from these same bytes; no plain read of
- * either file precedes this admission. Only ENOENT is absence.
+ * either file precedes this admission. Only ENOENT is absence. r25 (Sol r23
+ * SF1): the read itself is capped (see below), and r25 (Sol r23 B2) no plain
+ * read of either file follows it anywhere on the managed row or step.
  */
 const MANAGED_IDENTITY_MAX_BYTES = 262144;
 type IdentityRead =
@@ -1040,7 +1015,18 @@ function readIdentityFileNoFollow(file: string): IdentityRead {
     if (!st.isFile()) return { state: 'unreadable', link: false };
     if (st.nlink > 1n) return { state: 'hardlinked' };
     if (st.size > BigInt(MANAGED_IDENTITY_MAX_BYTES)) return { state: 'unreadable', link: false };
-    raw = fs.readFileSync(fd, 'utf-8');
+    // r25 (Sol r23 SF1): a HARD cap, not only the size fstat reported: at most
+    // cap+1 bytes are read from this descriptor into a fixed buffer, and more
+    // than the cap (a file that grew after the fstat) is refused.
+    const buf = Buffer.alloc(MANAGED_IDENTITY_MAX_BYTES + 1);
+    let got = 0;
+    while (got < buf.length) {
+      const n = fs.readSync(fd, buf, got, buf.length - got, got);
+      if (n === 0) break;
+      got += n;
+    }
+    if (got > MANAGED_IDENTITY_MAX_BYTES) return { state: 'unreadable', link: false };
+    raw = buf.toString('utf-8', 0, got);
   } catch {
     return { state: 'unreadable', link: false };
   } finally {
@@ -1051,6 +1037,15 @@ function readIdentityFileNoFollow(file: string): IdentityRead {
     if (v && typeof v === 'object' && !Array.isArray(v)) return { state: 'ok', value: v as Record<string, unknown> };
   } catch { /* not strict JSON */ }
   return { state: 'unreadable', link: false };
+}
+
+/**
+ * r25 (Sol r23 B1): a version TEXT read from the copy or the record, shown as
+ * written when it is plain (digits, letters, `.`, `+`, `-`), otherwise not
+ * shown at all.
+ */
+function shownVersion(v: string): string {
+  return /^[0-9A-Za-z.+-]{1,64}$/.test(v) ? v : 'a version written with other characters';
 }
 
 /** Path-free text for a value read from the copy: only a plain package-name-like token is shown. */
@@ -1084,7 +1079,11 @@ function shownToken(v: string): string {
  *   conflicting one is refused here (stricter, fail-closed).
  * - r24 (Sol r22 B2): a manifest `version`, when present, is an exact semver
  *   version equal to the copy's version (OpenClaw prefers the manifest's,
- *   :165903–165906, :182416–182430).
+ *   :165903–165906, :182416–182430). r25 (Sol r23 B1): equal as TEXT — the
+ *   package version is required (see {@link readManagedCopyAt}) and the two
+ *   strings are compared as written; semver validity is checked, but its
+ *   normalised value (which drops build metadata such as `+local.1`) is never
+ *   what is compared.
  *
  * `observed`: a contradiction in the files themselves (another id, a
  * conflicting hint, more than one extension, a hard-linked file, two
@@ -1133,9 +1132,8 @@ function managedCopyIdentity(
   if (!isPlainObject(manifest.value.configSchema)) return unverifiable;
   const mv = manifest.value.version;
   if (mv !== undefined) {
-    const exact = typeof mv === 'string' ? semver.valid(mv.trim()) : null;
-    if (!exact) return unverifiable;
-    if (exact !== version) return observed(`the copy OpenClaw's install index names has two versions (its plugin manifest says ${exact}, its package.json says ${version})`);
+    if (typeof mv !== 'string' || semver.valid(mv) === null) return unverifiable;
+    if (mv !== version) return observed(`the copy OpenClaw's install index names has two versions (its plugin manifest says ${shownVersion(mv)}, its package.json says ${shownVersion(version)})`);
   }
   return { kind: 'same' };
 }
@@ -1168,7 +1166,7 @@ export type ManagedCopyCertification = { exact: true } | { exact: false; why: st
 function managedCopyCertification(manifest: Record<string, unknown>, pkg: Record<string, unknown>, version: string): ManagedCopyCertification {
   const ours = EMBEDDED_OPENCLAW_PLUGIN_PACKAGE.version;
   if (version !== ours) {
-    return { exact: false, why: `the selected copy is version ${version}; this ShieldCortex can only verify its own plugin ${ours} exactly` };
+    return { exact: false, why: `the selected copy is version ${shownVersion(version)}; this ShieldCortex can only verify its own plugin ${ours} exactly` };
   }
   const differs: string[] = [];
   if (!jsonEqual(manifest, EMBEDDED_OPENCLAW_PLUGIN_MANIFEST)) differs.push('its openclaw.plugin.json');
@@ -1187,9 +1185,29 @@ function managedCopyCertification(manifest: Record<string, unknown>, pkg: Record
  * answer's certification. Identity-keyed so the shared selection type keeps
  * its shape.
  */
-const managedContradictions = new WeakSet<object>();
-export function isManagedSelectionContradiction(selected: SelectedRealtimeInstall): boolean {
-  return managedContradictions.has(selected);
+const managedContradictions = new WeakMap<object, 'copy' | 'record'>();
+/**
+ * r25 (Sol r23 B1): which contradiction was observed — in the selected copy's
+ * own files (`copy`), or between OpenClaw's install record and that copy
+ * (`record`, a different version text). Null when none was.
+ */
+export function managedSelectionContradictionKind(selected: SelectedRealtimeInstall): 'copy' | 'record' | null {
+  return managedContradictions.get(selected) ?? null;
+}
+
+/**
+ * r25 (Sol r23 B1): the managed path compares this CLI's pin with the selected
+ * copy's version TEXT exactly. The shared replacement assessment compares
+ * semver values, under which `5.22.2+local.1` equals `5.22.2`; a copy whose
+ * version text is not exactly the pin yet is the same semver value is an
+ * observed contradiction here, never "the same version". Null when the texts
+ * are equal, or the values differ (the shared assessment judges that).
+ */
+export function managedPinTextConflict(selected: SelectedRealtimeInstall, pin: string): string | null {
+  if (selected.state !== 'selected' || selected.version === pin) return null;
+  const value = semver.valid(selected.version);
+  if (value === null || !semver.eq(value, pin)) return null;
+  return `the selected copy's version is written ${shownVersion(selected.version)}, not exactly this CLI's ${pin} (they are the same version only once semver drops build metadata or formatting)`;
 }
 const managedCertifications = new WeakMap<object, ManagedCopyCertification>();
 /**
@@ -1219,6 +1237,7 @@ type ManagedCopyRead =
   | { state: 'ok'; version: string; certification: ManagedCopyCertification };
 const COPY_NOT_READ = 'the copy OpenClaw\'s install index names could not be read';
 const COPY_UNIDENTIFIED = 'could not identify the selected copy: the copy OpenClaw\'s install index names could not be identified as this plugin (its plugin manifest or package.json is missing, could not be read as a regular file without following a link, or is not the single-entry layout with an object configSchema that this plugin ships)';
+const COPY_NO_VERSION = 'could not identify the selected copy: the copy OpenClaw\'s install index names has no package.json version, so its version could not be verified (its plugin manifest\'s version is not used in its place)';
 function readManagedCopyAt(dir: string): ManagedCopyRead {
   const doubt = (why: string): ManagedCopyRead => ({ state: 'unknown', why, observed: false });
   if (!path.isAbsolute(dir)) return doubt(COPY_NOT_READ);
@@ -1239,27 +1258,38 @@ function readManagedCopyAt(dir: string): ManagedCopyRead {
   if (manifest.state === 'hardlinked') return { state: 'unknown', why: 'the selected copy\'s openclaw.plugin.json is hard-linked; OpenClaw does not load it', observed: true };
   if (pkg.state === 'hardlinked') return { state: 'unknown', why: 'the selected copy\'s package.json is hard-linked; OpenClaw rejects this package file', observed: true };
   if (pkg.state === 'unreadable') return doubt(pkg.link ? COPY_UNIDENTIFIED : COPY_NOT_READ);
-  // The version: package.json's, else (no version there) the plugin
-  // manifest's, as main's reader takes it; not an exact version is unknown.
-  let version: string | null = null;
-  const pv = pkg.state === 'ok' ? pkg.value.version : undefined;
-  if (pv !== undefined) {
-    version = typeof pv === 'string' ? semver.valid(pv.trim()) : null;
-    if (!version) return doubt(COPY_NOT_READ);
-  } else if (manifest.state === 'ok' && manifest.value.version !== undefined) {
-    const mv = manifest.value.version;
-    version = typeof mv === 'string' ? semver.valid(mv.trim()) : null;
-    if (!version) return doubt(COPY_NOT_READ);
-  } else if (manifest.state === 'unreadable' && !manifest.link && pkg.state === 'missing') {
-    return doubt(COPY_NOT_READ);
-  }
-  if (!version) return doubt(COPY_UNIDENTIFIED);
+  if (pkg.state === 'missing') return doubt(manifest.state === 'unreadable' && !manifest.link ? COPY_NOT_READ : COPY_UNIDENTIFIED);
+  // r25 (Sol r23 B1): the version is package.json's own `version`, REQUIRED
+  // and kept exactly as written. An absent one is doubt — never filled from
+  // the plugin manifest (main's shared reader keeps its own precedence) — and
+  // one that is not a semver version is unknown. Validity is semver's; the
+  // value compared everywhere below is the raw text.
+  const pv = pkg.value.version;
+  if (pv === undefined) return doubt(COPY_NO_VERSION);
+  if (typeof pv !== 'string' || semver.valid(pv) === null) return doubt(COPY_NOT_READ);
+  const version = pv;
   const identity = managedCopyIdentity(manifest, pkg, version);
   if (identity.kind === 'observed') return { state: 'unknown', why: identity.why, observed: true };
   if (identity.kind === 'unverifiable' || manifest.state !== 'ok' || pkg.state !== 'ok') return doubt(COPY_UNIDENTIFIED);
   return { state: 'ok', version, certification: managedCopyCertification(manifest.value, pkg.value, version) };
 }
 
+/**
+ * (d) The selection from the realtime row of OpenClaw's install index, and
+ * nothing else. OpenClaw 2026.12.2 reads install records from its SQLite
+ * index (`loadInstalledPluginIndexInstallRecordsSync`,
+ * managed-handoff-runtime.mjs :181021–181028); installed-plugin-index-store-path-*.mjs
+ * calls `plugins/installs.json` "a retired JSON format", so that sidecar
+ * never selects or links here. The row must name ONE folder (its roster entry
+ * and its install record agree); r25 (Sol r23 SF1): that agreement is
+ * resolved once, and the agreed folder is admitted once
+ * ({@link readManagedCopyAt}) — its version, identity and certification come
+ * from that one admission. Only a folder that is genuinely gone (ENOENT, or
+ * neither identity file present) answers `none` with the copies the row
+ * names (dangling) — the caller decides from there. The version texts the
+ * copy and the record carry are compared exactly as written (r25, Sol r23
+ * B1), never through semver normalisation.
+ */
 function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): SelectedRealtimeInstall {
   // PR A r7 (Sol SF2): every unknown here carries one fixed, path-free reason,
   // as both `why` (the preflight's summary) and `note` (the row's text).
@@ -1293,38 +1323,39 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
   if (named.length === 2 && !sameDir(named[0].dir, named[1].dir)) {
     return unknown('OpenClaw\'s install index names two different folders for this plugin (its loaded list and its install record disagree)');
   }
-  const present: Array<{ dir: string; evidence: string; version: string; certification: ManagedCopyCertification }> = [];
-  for (const n of named) {
-    // r24 (Sol r22 SHOULD-FIX / B2): one bounded admission per identity file
-    // gives the version, the replacement identity and the certification;
-    // main's `readCopyAt` (plain reads) is not used on the managed path.
-    // r22/r23/r23b: a folder holding ANOTHER plugin, outside the single-entry
-    // layout, or with a hard-linked identity file is an observed
-    // contradiction (Opus r21 NIT-2); one that cannot be identified is not
-    // this plugin either — never a selection (every gate and the postflight
-    // read through here).
-    const copy = readManagedCopyAt(n.dir);
-    if (copy.state === 'unknown') {
-      const answer = unknown(copy.why);
-      if (copy.observed) managedContradictions.add(answer);
-      return answer;
-    }
-    if (copy.state === 'ok') present.push({ ...n, version: copy.version, certification: copy.certification });
+  // r25 (Sol r23 SF1): the roster and the record agree (above), so they name
+  // ONE folder: it is admitted once for this verdict, through the roster's
+  // path (the roster is always a path here), never once per alias.
+  const agreed = named[0];
+  // r24 (Sol r22 SHOULD-FIX / B2): one bounded admission per identity file
+  // gives the version, the replacement identity and the certification;
+  // main's `readCopyAt` (plain reads) is not used on the managed path.
+  // r22/r23/r23b: a folder holding ANOTHER plugin, outside the single-entry
+  // layout, or with a hard-linked identity file is an observed
+  // contradiction (Opus r21 NIT-2); one that cannot be identified is not
+  // this plugin either — never a selection (every gate and the postflight
+  // read through here).
+  const copy = readManagedCopyAt(agreed.dir);
+  if (copy.state === 'unknown') {
+    const answer = unknown(copy.why);
+    if (copy.observed) managedContradictions.set(answer, 'copy');
+    return answer;
   }
   // r16 (Sol r14 B1): `record` is already normalised as OpenClaw uses it (a
   // blank `resolvedVersion` is absent, so `version` speaks), and the version
   // it claims is then `resolvedVersion ?? version`, as native takes it
   // (managed-handoff-runtime.mjs:180959–180960). A claimed version that is not
-  // an exact semver version is unknown — the check is never skipped.
+  // a semver version is unknown — the check is never skipped.
   // r17 (Sol r15 B1): checked BEFORE the dangling return below, so a record
   // whose build is gone cannot carry an unreadable version into a write.
+  // r25 (Sol r23 B1): validity is semver's; the claim is kept as written.
   const claimed = record?.resolvedVersion ?? record?.version;
-  let recorded: string | null = null;
-  if (claimed !== undefined) {
-    recorded = typeof claimed === 'string' ? semver.valid(claimed) : null;
-    if (!recorded) return unknown('OpenClaw\'s install record names a version this check cannot read');
+  if (claimed !== undefined && (typeof claimed !== 'string' || semver.valid(claimed) === null)) {
+    return unknown('OpenClaw\'s install record names a version this check cannot read');
   }
-  if (present.length === 0) {
+  // Genuine absence (the folder is gone, or holds neither identity file),
+  // kept apart from every doubt above.
+  if (copy.state === 'absent') {
     return {
       state: 'none',
       // PR A r8 (Sol residual): fixed text — the post-install summary prints it.
@@ -1332,15 +1363,19 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
       danglingDirs: named.map((n) => n.dir),
     };
   }
-  const versions = present.map((r) => r.version);
   // Compared with the installed copy only when a copy exists (above, the
-  // claimed version was already found readable).
-  if (recorded !== null && recorded !== versions[0]) return unknown('OpenClaw\'s install record names a different version from the copy it points to');
-  const recordPresent = present.some((r) => r.evidence === 'install index record');
-  const source = recordPresent && typeof record?.source === 'string' ? record.source : undefined;
-  const selected: SelectedRealtimeInstall = { state: 'selected', dir: present[0].dir, version: versions[0], evidence: present[0].evidence, ...(source ? { source } : {}) };
+  // claimed version was already found readable). r25 (Sol r23 B1): as TEXT —
+  // `5.22.2+local.1` is not `5.22.2` — and a difference is an observed
+  // contradiction between the record and the copy it points to.
+  if (claimed !== undefined && claimed !== copy.version) {
+    const answer = unknown('OpenClaw\'s install record names a different version from the copy it points to');
+    managedContradictions.set(answer, 'record');
+    return answer;
+  }
+  const source = recordPath.kind === 'path' && typeof record?.source === 'string' ? record.source : undefined;
+  const selected: SelectedRealtimeInstall = { state: 'selected', dir: agreed.dir, version: copy.version, evidence: agreed.evidence, ...(source ? { source } : {}) };
   // r24: what this answer may certify (pass, clean, healed).
-  managedCertifications.set(selected, present[0].certification);
+  managedCertifications.set(selected, copy.certification);
   return selected;
 }
 
@@ -1749,11 +1784,13 @@ export const MANAGED_MANIFEST_SOURCE_TEXT: Record<ManagedManifestSource, string>
  * PR A: the managed-pin evidence doctor's row AND the repair it recommends
  * both judge, so they reach the same verdict from the same evidence.
  *
- * `manifest` is the selected copy's project manifest. Only when which copy
- * OpenClaw selected is unknown may another manifest stand in, and only to
- * CONVICT: a drifting manifest the disk resolver finds is analysed (the
- * replacement preflight then refuses, since the selection is unknown); a
- * clean or unreadable one proves nothing and leaves `manifest` null.
+ * `manifest` is the selected copy's (or the dangling record's) project
+ * manifest, and nothing else. r25 (Sol r23 B2): when which copy OpenClaw
+ * selected is unknown, the answer is that unknown — main's disk resolver
+ * (`resolveRealtimeProjectDir`), whose scan plain-reads every copy's
+ * package.json, the refused selected copy's included, is no longer asked
+ * for a stand-in manifest. Nothing is re-read once the managed decision is
+ * unknown.
  */
 export interface ManagedPinEvidence {
   read: SelectedManagedManifest;
@@ -1774,14 +1811,23 @@ export function readManagedPinEvidence(
 ): ManagedPinEvidence {
   const read = readSelectedManagedManifest(home, evidence);
   if (read.state === 'present') return { read, manifest: read.manifest, sourceText: MANAGED_MANIFEST_SOURCE_TEXT[read.source], binding: read.binding };
-  if (read.state === 'unknown' && read.why === 'selection') {
-    const onDisk = resolveRealtimeProjectDir(home);
-    const alt = onDisk ? readManagedManifestAt(onDisk) : null;
-    if (alt?.state === 'present' && findEoverrideRiskPins(alt.manifest).length > 0) {
-      return { read, manifest: alt.manifest, sourceText: 'a managed project on disk (which copy OpenClaw selected could not be told)', binding: null };
-    }
-  }
   return { read, manifest: null, sourceText: '', binding: null };
+}
+
+/**
+ * r25 (Sol r23 B2): the managed project the managed-pin row and step compare
+ * against, from the admitted evidence only — the real path of the managed
+ * npm project that holds the selected copy (whose path, identity and version
+ * came from the one bounded admission), or the one project a dangling record
+ * names. Realpath and containment only: no file is read. It replaces main's
+ * disk resolver (`resolveRealtimeProjectDir` → `scanRealtimeInstalls` /
+ * `readPackageVersionAt`, plain path reads of each copy's package.json) in
+ * Doctor's offer, the repair's preflight, every gate and the postflight;
+ * sibling callers keep the resolver. Null when the evidence confirms no
+ * managed project.
+ */
+export function managedPinProjectDir(home: string, evidence: { selected: SelectedRealtimeInstall }): string | null {
+  return verifiedRealtimeProjectDir(home, evidence) ?? danglingRecordProjectDir(home, evidence);
 }
 
 /**
@@ -1945,8 +1991,9 @@ export function managedTargetFileRecheck(projectDir: string, manifestPath: strin
  * `manifest-unverifiable` when the file could not be inspected. The shared
  * function keeps its contract. r23 (Sol r21 SF1): likewise `folders-disagree`
  * only when two resolved folders differ; `folders-unverifiable` when the
- * resolver returned no project, the selected copy confirms none, or a
- * realpath failed.
+ * caller's project is null, the selected copy confirms none, or a realpath
+ * failed. r25 (Sol r23 B2): the managed callers pass
+ * {@link managedPinProjectDir} (the admitted evidence), not main's resolver.
  */
 export function managedManifestTargetBound(
   home: string,

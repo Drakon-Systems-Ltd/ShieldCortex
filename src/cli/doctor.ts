@@ -14,7 +14,6 @@ import { REQUIRED_HOOK_NAMES } from '../setup/settings-hooks.js';
 import { hookCommandResolves, hookCommandTrust } from '../setup/hook-command-resolution.js';
 import {
   resolveRealtimePluginInstallPath,
-  resolveRealtimeProjectDir,
   readInstalledRealtimePluginVersion,
   findEoverrideRiskPins,
   readManagedPinConfig,
@@ -130,6 +129,8 @@ import {
 } from '../setup/openclaw-plugin-spec.js';
 import {
   managedManifestTargetBound,
+  managedPinProjectDir,
+  managedPinTextConflict,
   managedSelectionCertification,
   noRecordPinDoor,
   describeUnmeasuredPins,
@@ -8869,8 +8870,8 @@ export async function checkOpenClawManagedPinDrift(
   const pinConfig = readManagedPinConfig(home, scope);
   const policy = realtimePluginPolicyFrom(pinConfig);
   const evidence = readManagedPinReplacementEvidence(home, pinConfig);
-  // Secondary evidence may convict, never acquit (see readManagedPinEvidence);
-  // the repair judges the same evidence through the same helper.
+  // The repair judges the same evidence through the same helper. r25 (Sol
+  // r23 B2): with the selection unknown no stand-in manifest is read.
   const { read, manifest, sourceText: source } = readManagedPinEvidence(home, evidence);
   const risks = manifest ? findEoverrideRiskPins(manifest) : [];
 
@@ -8904,7 +8905,17 @@ export async function checkOpenClawManagedPinDrift(
       // r8: every refusal for something unknown carries the read-only hint.
       return evidence.selected.state === 'unknown' || keep.why === 'unknown' ? withInspect(refused) : refused;
     }
-    const projectDir = resolveRealtimeProjectDir(home);
+    // r25 (Sol r23 B1): the repair compares its pin with the selected copy's
+    // version TEXT, so the offer does too — the same version written another
+    // way (`+local.1`) is refused there, so it is not offered here.
+    const pinConflict = managedPinTextConflict(evidence.selected, pin);
+    if (pinConflict) {
+      return withInspect({ ...rest, fix: `Check it: \`shieldcortex openclaw status\`. Repair will not rewrite the managed pins here: ${pinConflict}.` });
+    }
+    // r25 (Sol r23 B2): the project from the admitted evidence (no file read),
+    // as the repair binds it — never main's disk resolver, whose scan
+    // plain-reads the selected copy's package.json.
+    const projectDir = managedPinProjectDir(home, evidence);
     // PR A r22 (Sol r20 SF1): three-state, as the repair binds it — "not a
     // plain file" only when observed; an lstat / realpath error is a doubt.
     const target = managedManifestTargetBound(home, evidence, projectDir);
@@ -8942,10 +8953,6 @@ export async function checkOpenClawManagedPinDrift(
         ? 'Check it: `shieldcortex openclaw status`. Repair\'s managed-pin step will not change anything while which copy OpenClaw selected is unknown.'
         : 'Check it: `shieldcortex openclaw status`. Repair will not rewrite managed pins it could not read.';
   const notInstalled = read.state === 'absent' && read.why === 'not-installed';
-  // PR A r7 (Sol SF2): which copy OpenClaw selected is unknown — every verdict
-  // below says why (fixed text) and carries the read-only inspection hint.
-  const selectionUnknown = read.state === 'unknown' && read.why === 'selection';
-  const selectionReason = selectionUnknown ? `; ${read.reason}` : '';
   // Confirmed: nothing installed, or the measured project has no package.json.
   const confirmedNoPins = read.state === 'absent' && read.why !== 'not-managed';
   const driftDetail = risks.length ? ` (manifest still has a version-drifted pin: ${risks.map((r) => r.name).join(', ')})` : '';
@@ -8967,7 +8974,7 @@ export async function checkOpenClawManagedPinDrift(
     const excludedRow: CheckResult = {
       label,
       status: 'warn',
-      message: `realtime plugin is excluded by OpenClaw's plugin policy (${POLICY_EXCLUSION_TEXT[policy.by]})${pinsText()}${manifest ? selectionReason : ''}` + fileText(),
+      message: `realtime plugin is excluded by OpenClaw's plugin policy (${POLICY_EXCLUSION_TEXT[policy.by]})${pinsText()}` + fileText(),
       // PR A r8 (Sol SF): with which copy is selected unknown, the advice is
       // the read-only inspection — no config change it could not verify.
       fix: evidenceUnknown
@@ -8985,7 +8992,7 @@ export async function checkOpenClawManagedPinDrift(
       return withTarget({
         label,
         status: 'fail',
-        message: `realtime plugin is DISABLED in OpenClaw config${driftDetail} — threat telemetry is not flowing (pins read from ${source})${selectionReason}`,
+        message: `realtime plugin is DISABLED in OpenClaw config${driftDetail} — threat telemetry is not flowing (pins read from ${source})`,
         fix: 'Run `shieldcortex openclaw repair` to reconcile the managed pins, reinstall, and re-enable the plugin.',
         needsOpenClawCli: { subcommand: 'plugins' },
       });
@@ -9016,15 +9023,12 @@ export async function checkOpenClawManagedPinDrift(
     const configText = policy.state === 'unknown'
       ? `; whether the plugin is enabled is unknown (${policy.text})`
       : '';
-    // PR A r6/r7 (Sol SF2): a drifting manifest that only CONVICTS (which
-    // copy OpenClaw selected is unknown) is reported as what was measured,
-    // not as a prediction about a copy OpenClaw may not use.
+    // r25 (Sol r23 B2): `manifest` is always the selected (or dangling-record)
+    // project's own; no stand-in that only convicts is read any more.
     return withTarget({
       label,
       status: 'warn',
-      message: selectionUnknown
-        ? `managed pins could not be checked: ${read.reason}; a managed npm project for this plugin has version-drifted pins, ${list} (in ${source}), but it may not be the copy OpenClaw uses, so this cannot be certified${configText}`
-        : `managed-pin drift will EOVERRIDE on the next \`openclaw update\`: ${list} (in ${source})${configText}`,
+      message: `managed-pin drift will EOVERRIDE on the next \`openclaw update\`: ${list} (in ${source})${configText}`,
       fix: 'Run `shieldcortex openclaw repair` now to reconcile the pins before an update disables the plugin.',
       needsOpenClawCli: { subcommand: 'plugins' },
     });

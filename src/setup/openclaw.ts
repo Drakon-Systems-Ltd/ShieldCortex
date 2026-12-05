@@ -17,7 +17,6 @@ import { gatewayRestartAdvice, gatewayBootLogAdvice } from './gateway-restart-co
 import { nextCausalSeq } from './causal-seq.js';
 import {
   resolveRealtimePluginInstallPath,
-  resolveRealtimeProjectDir,
   readManagedPinConfig,
   realtimePluginPolicyFrom,
   resolveManagedPinScope,
@@ -73,8 +72,10 @@ import {
   type ManifestBinding,
   managedManifestTargetBound,
   managedTargetFileRecheck,
-  isManagedSelectionContradiction,
+  managedSelectionContradictionKind,
   managedSelectionCertification,
+  managedPinProjectDir,
+  managedPinTextConflict,
 } from '../integrations/openclaw-realtime-install.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -3027,7 +3028,10 @@ export async function repairOpenClawManagedPins(
     ? 'the managed manifest and the installer were not touched (OpenClaw\'s state database may have gained side files while it was read)'
     : 'nothing was changed';
   const pinEvidence = readManagedPinEvidence(home, evidence);
-  const projectDir = resolveRealtimeProjectDir(home);
+  // r25 (Sol r23 B2): the project comes from the admitted evidence (no file
+  // read), never from main's disk resolver, whose scan plain-reads the
+  // selected copy's package.json.
+  const projectDir = managedPinProjectDir(home, evidence);
   const manifest = pinEvidence.manifest;
   // PR A r10 (Sol SHOULD-FIX): the operator's policy excludes the plugin AND
   // some evidence could not be checked (which copy is selected, its project,
@@ -3086,12 +3090,9 @@ export async function repairOpenClawManagedPins(
   // deny, or an allow list without it). OpenClaw's install would add it to the
   // allow list and remove it from deny, so the repair would override that
   // policy. It refuses here — before any backup, manifest write or installer.
-  // PR A r8 (Sol SF): when which copy is selected is ALSO unknown (the
-  // manifest here can only convict), the refusal keeps the policy decision,
-  // says what could not be checked, and ends with the read-only inspection —
-  // no config change it could not verify.
-  const selectionDoubt = pinEvidence.read.state === 'unknown' && pinEvidence.read.why === 'selection' ? pinEvidence.read.reason : null;
-  // (r10: an exclusion with any unknown evidence was answered above.)
+  // (r10: an exclusion with any unknown evidence was answered above. r25,
+  // Sol r23 B2: a manifest here is always the selected or dangling-record
+  // project's own — no stand-in is read for an unknown selection.)
   if (policy.state === 'excluded') {
     return { status: 'failed', message: `OpenClaw's plugin policy excludes the plugin (${POLICY_EXCLUSION_TEXT[policy.by]}); repair does not override that, so ${unchanged}. Change ${configLabel} if the plugin should load, then run \`shieldcortex doctor\`.` };
   }
@@ -3135,7 +3136,7 @@ export async function repairOpenClawManagedPins(
   // PR A r8 (Sol SF): checked in this order, but never an (unpinned) install
   // suggestion: what could not be checked, then the read-only inspection.
   if (!pin) {
-    return { status: 'failed', message: `Could not read this CLI's exact version, so which build to install is unknown and ${unchanged}${selectionDoubt ? `; also, ${selectionDoubt}` : ''}.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
+    return { status: 'failed', message: `Could not read this CLI's exact version, so which build to install is unknown and ${unchanged}.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
   }
   const keep = assessRealtimeReplacement(evidence, pin);
   if (!keep.replace) {
@@ -3147,10 +3148,17 @@ export async function repairOpenClawManagedPins(
     }
     return { status: 'failed', message: `Realtime plugin ${keep.summary}; ${unchanged}. To replace it with v${pin}: \`${installCommand}\`.` };
   }
+  // r25 (Sol r23 B1): the pin is compared with the selected copy's version
+  // TEXT; the same semver value written differently (`+local.1`) is an
+  // observed contradiction, not "the same version" — nothing is replaced.
+  const pinConflict = managedPinTextConflict(evidence.selected, pin);
+  if (pinConflict) {
+    return { status: 'failed', message: `Realtime plugin left alone — ${pinConflict}; ${unchanged}.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
+  }
   // #260 r11 (Sol): the manifest rewritten below must be the one of the copy
-  // the preflight just verified. `projectDir` comes from the disk resolver,
-  // which can choose a different copy (an empty installs.json path, a newer
-  // leftover project) — so compare real paths, and refuse on any doubt.
+  // the preflight just verified — so compare real paths, and refuse on any
+  // doubt. r25 (Sol r23 B2): `projectDir` now comes from that same evidence
+  // (managedPinProjectDir), not main's disk resolver.
   // r12 (Sol): the FILE is bound too (a package.json link into another
   // project passed the folder check), by the same check doctor's advice uses.
   // r22 (Sol r20 SF1): the first bind is three-state — "not a plain file"
@@ -3194,8 +3202,8 @@ export async function repairOpenClawManagedPins(
   // policy.
   const original = pinEvidence.binding;
   if (!original) {
-    // Unreachable: a manifest without a binding only stands in to convict,
-    // and the replacement preflight above refuses an unknown selection.
+    // Unreachable (r25, Sol r23 B2: every manifest here is the selected or
+    // dangling-record project's own, read with its binding); kept fail-closed.
     return { status: 'failed', message: `The managed pins could not be checked: the manifest analysed is not the one this repair would rewrite, so ${unchanged}.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
   }
   type GatePhase = 'before-backup' | 'before-stage' | 'before-rename' | 'after-rename';
@@ -3231,18 +3239,27 @@ export async function repairOpenClawManagedPins(
     // r23 (Opus r21 NIT-2): a selected copy now observed to be a different
     // plugin, or not the single-entry layout, is an observed change, not doubt.
     if (evidenceNow.selected.state === 'unknown') {
-      return isManagedSelectionContradiction(evidenceNow.selected)
+      // r25 (Sol r23 B1): a record whose version text now differs from the
+      // copy is observed too, with its own lead.
+      const kind = managedSelectionContradictionKind(evidenceNow.selected);
+      return kind === 'copy'
         ? observed(`the copy OpenClaw selects is no longer this plugin as it ships (${evidenceNow.selected.why})`)
-        : doubt(`could not tell which copy OpenClaw selects (${evidenceNow.selected.why})`);
+        : kind === 'record'
+          ? observed(`OpenClaw's install record now contradicts the copy it selects (${evidenceNow.selected.why})`)
+          : doubt(`could not tell which copy OpenClaw selects (${evidenceNow.selected.why})`);
     }
     if (JSON.stringify(evidenceNow.selected) !== JSON.stringify(evidence.selected)) return observed('OpenClaw\'s install index no longer selects the copy checked before');
     if (JSON.stringify(evidenceNow.linked) !== JSON.stringify(evidence.linked)) return observed('whether the selected copy is a linked install is no longer what was checked before');
     if (!assessRealtimeReplacement(evidenceNow, pin).replace) return observed('the selected copy is no longer one this repair may replace');
+    // r25 (Sol r23 B1): the pin against the version TEXT, at every gate.
+    const pinConflictNow = managedPinTextConflict(evidenceNow.selected, pin);
+    if (pinConflictNow) return observed(pinConflictNow);
     // r20 (Sol r18 SF2): the target refusal names what was observed. "Moved,
     // removed or replaced" only when the bound folder or its package.json was
     // seen to change; otherwise the project could not be bound again, and the
-    // refusal says why: the resolver names no project, a different one, or
-    // one the selected copy no longer confirms.
+    // refusal says why: the selected copy now confirms no managed project, a
+    // different one, or one that could not be re-verified. r25 (Sol r23 B2):
+    // that project comes from the fresh admitted evidence, not the resolver.
     // r21 (TARS B): each target and byte re-check is three-state; a read
     // error is "could not be re-verified", never an observed move or edit.
     const rewrote = phase === 'after-rename' ? 'rewrote' : 'would rewrite';
@@ -3250,7 +3267,7 @@ export async function repairOpenClawManagedPins(
     if (held.outcome !== 'same') {
       return { kind: 'target', outcome: held.outcome, what: held.what, why: `the managed project this repair ${rewrote} ${held.outcome === 'differs' ? `changed (${held.what})` : `could not be re-verified (${held.what})`}` };
     }
-    const projectNow = resolveRealtimeProjectDir(home);
+    const projectNow = managedPinProjectDir(home, evidenceNow);
     const targetNow = managedManifestTargetBound(home, evidenceNow, projectNow);
     if (!targetNow.ok && (targetNow.why === 'manifest-not-plain-file' || targetNow.why === 'manifest-unverifiable') && projectNow) {
       const file = managedTargetFileRecheck(projectNow, target.manifestPath);
@@ -3261,10 +3278,10 @@ export async function repairOpenClawManagedPins(
       let named: string | null = null;
       let resolved = true;
       try { named = projectNow ? fs.realpathSync(projectNow) : null; } catch { resolved = false; }
-      // r22 (Sol r20 SF1): the shared resolver also returns null when a read
-      // failed — "returned no project" is what was observed, not a change.
-      if (!projectNow) return { kind: 'rebind', outcome: 'unverifiable', why: 'the resolver returned no project' };
-      if (resolved && named !== null && named !== target.projectDir) return { kind: 'rebind', outcome: 'differs', why: 'the project resolver now names a different project' };
+      // r22 (Sol r20 SF1): no project is also what a failed realpath gives —
+      // "confirms no managed project" is what was observed, not a change.
+      if (!projectNow) return { kind: 'rebind', outcome: 'unverifiable', why: 'the copy OpenClaw selects now confirms no managed project' };
+      if (resolved && named !== null && named !== target.projectDir) return { kind: 'rebind', outcome: 'differs', why: 'the copy OpenClaw selects is now in a different managed project' };
       return { kind: 'rebind', outcome: 'unverifiable', why: 'the project it names could not be re-verified as the one holding the copy OpenClaw selects' };
     }
     if (phase !== 'after-rename') {
