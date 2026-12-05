@@ -74,6 +74,7 @@ describe('#854 relay — the plugin captures the install root at registration', 
   it("ShieldCortex's own plugin files are left out (only other callers' files are passed)", () => {
     registerFromLoader(makeApi());
     const [frames] = capture.mock.calls[0];
+    expect(Array.isArray(frames)).toBe(true);
     expect(frames.filter((f) => f === PLUGIN_DIR || f.startsWith(`${PLUGIN_DIR}/`))).toEqual([]);
   });
 
