@@ -7187,8 +7187,12 @@ describe('PR A r28: the dangling walk counts only lstat-ENOENT components as mis
   const backups = (root: string): string[] => fs.readdirSync(root).filter((f) => f.startsWith('package.json.repair-backup-'));
   const OURS = EMBEDDED_PLUGIN_VERSION;
   const offered = (row: { fix?: string }): boolean => /`shieldcortex openclaw repair`/.test(row.fix ?? '');
-  const ENTRY = 'the copy OpenClaw\'s install record names is gone, but an entry on its path still exists and is not a plain folder (a link, possibly dangling, or a file), so its managed project could not be identified';
-  const UNINSPECTABLE = 'the copy OpenClaw\'s install record names is gone, and an entry on its path could not be inspected, so its managed project could not be identified';
+  // PR A r29 (Sol r27 B1, disclosed changed expectation): the named copy's
+  // own existence test now uses the observed-absence rule, so each case
+  // below is refused one step earlier — the selection is "could not be
+  // read" — before the dangling walk (still the backstop) runs. Still no
+  // backup, no installer, Doctor not pass.
+  const COPY_UNREAD = 'could not tell which copy OpenClaw selected: the copy OpenClaw\'s install index names could not be read';
   /** Doctor not pass and no offer; the repair fails with no backup, no child, `file` byte-identical. */
   const refused = async (root: string, file: string, expectText: string): Promise<void> => {
     const before = fs.readFileSync(file);
@@ -7219,7 +7223,7 @@ describe('PR A r28: the dangling walk counts only lstat-ENOENT components as mis
     const p = surviving();
     fs.symlinkSync(path.join(home, 'no-such-target'), path.join(p.root, 'node_modules'));
     expect(fs.existsSync(p.gone)).toBe(false);
-    await refused(p.root, path.join(p.root, 'package.json'), ENTRY);
+    await refused(p.root, path.join(p.root, 'package.json'), COPY_UNREAD);
   });
   it('Sol r26 BLOCKER: node_modules is a symlink to a real directory that lacks the package — could not be checked; no backup, no installer', async () => {
     const p = surviving();
@@ -7227,13 +7231,13 @@ describe('PR A r28: the dangling walk counts only lstat-ENOENT components as mis
     fs.mkdirSync(target, { recursive: true });
     fs.symlinkSync(target, path.join(p.root, 'node_modules'));
     expect(fs.existsSync(p.gone)).toBe(false);
-    await refused(p.root, path.join(p.root, 'package.json'), ENTRY);
+    await refused(p.root, path.join(p.root, 'package.json'), COPY_UNREAD);
   });
   it('Sol r26 BLOCKER: @drakon-systems is a dangling symlink inside a real node_modules — could not be checked (an entry exists), not the layout doubt', async () => {
     const p = surviving();
     fs.mkdirSync(path.join(p.root, 'node_modules'), { recursive: true });
     fs.symlinkSync(path.join(home, 'no-such-scope'), path.join(p.root, 'node_modules', '@drakon-systems'));
-    await refused(p.root, path.join(p.root, 'package.json'), ENTRY);
+    await refused(p.root, path.join(p.root, 'package.json'), COPY_UNREAD);
   });
   it('pin (r28): node_modules is a regular file — could not be checked (the copy read itself gets ENOTDIR, which is not absence, so the selection is unknown before any dangling binding); no backup, no installer', async () => {
     const p = surviving();
@@ -7248,7 +7252,7 @@ describe('PR A r28: the dangling walk counts only lstat-ENOENT components as mis
       if (String(q) === blocked) throw Object.assign(new Error(`EACCES: permission denied, lstat '${blocked}'`), { code: 'EACCES' });
       return (lstat as (...a: unknown[]) => fs.Stats)(q, ...rest);
     }) as typeof fs.lstatSync);
-    await refused(p.root, path.join(p.root, 'package.json'), UNINSPECTABLE);
+    await refused(p.root, path.join(p.root, 'package.json'), COPY_UNREAD);
   });
   it('control (r28): no node_modules at all (every suffix component lstat ENOENT) — still offered, repaired and healed', async () => {
     const p = surviving();
@@ -7285,5 +7289,153 @@ describe('PR A r28: the dangling walk counts only lstat-ENOENT components as mis
     expect(fake.runs).toEqual([]);
     expect(result.message).toMatch(/^The managed project's package\.json would be larger than 256 KiB once rewritten \(the most this repair reads back and verifies\), so nothing was changed\. /);
     expect(result.message.endsWith(INSPECT)).toBe(true);
+  });
+});
+
+describe('PR A r29: absence on the managed path is only an observed lstat ENOENT; Doctor and the repair share one replacement preparation', () => {
+  const runner = (): string => path.join(home, 'fake-bin', 'openclaw');
+  const backups = (root: string): string[] => fs.readdirSync(root).filter((f) => f.startsWith('package.json.repair-backup-'));
+  const OURS = EMBEDDED_PLUGIN_VERSION;
+  const offered = (row: { fix?: string }): boolean => /`shieldcortex openclaw repair`/.test(row.fix ?? '');
+  const NOT_INSTALLED = 'skipped (realtime plugin not installed)';
+  /** The normal managed copy path, gone, named by the index row; strict default config; no sidecar. */
+  const recordNormalPath = (): string => {
+    const gone = path.join(projects(), 'drakon-systems-shieldcortex-realtime-aaa', 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
+    writeIndex(gone, OURS);
+    baseConfig();
+    return gone;
+  };
+  /** Doctor says could not be checked (never the not-installed skip) with the read-only hint; the repair fails (never not-installed), runs no child. */
+  const notAbsence = async (): Promise<void> => {
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row.message).not.toBe(NOT_INSTALLED);
+    expect(row.status).not.toBe('info');
+    expect(row.message).toMatch(/could not be checked/);
+    expect(row.fix ?? '').toContain(INSPECT);
+    expect(offered(row)).toBe(false);
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).not.toBe('not-installed');
+    expect(result.status).toBe('failed');
+    expect(result.message).toContain(INSPECT);
+    expect(fake.runs).toEqual([]);
+  };
+  const isAbsence = async (): Promise<void> => {
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row).toEqual({ label: 'OpenClaw plugin pins', status: 'info', message: NOT_INSTALLED });
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('not-installed');
+    expect(fake.runs).toEqual([]);
+  };
+
+  // ── 1. Sol r27 B1: unresolved managed roots are not absence ──
+  it('Sol r27 B1: npm/projects is a DANGLING symlink (the index names the normal copy path) — could not be checked, never "not installed"; no child', async () => {
+    recordNormalPath();
+    fs.mkdirSync(path.join(home, '.openclaw', 'npm'), { recursive: true });
+    fs.symlinkSync(path.join(home, 'no-such-projects'), projects());
+    expect(fs.lstatSync(projects()).isSymbolicLink()).toBe(true);
+    await notAbsence();
+  });
+  it('Sol r27 B1: npm is a DANGLING symlink — could not be checked, never "not installed"; no child', async () => {
+    recordNormalPath();
+    fs.symlinkSync(path.join(home, 'no-such-npm'), path.join(home, '.openclaw', 'npm'));
+    await notAbsence();
+  });
+  it('pin (r29): npm/projects is a regular file — could not be checked (the default-root scan already refused its ENOTDIR before r29)', async () => {
+    recordNormalPath();
+    put(projects(), 'not a folder');
+    await notAbsence();
+  });
+  it('pin (r29): readdir EACCES on npm/projects (seam) — could not be checked (both scans already refused a non-ENOENT readdir before r29)', async () => {
+    recordNormalPath();
+    fs.mkdirSync(projects(), { recursive: true });
+    const readdir = fs.readdirSync;
+    const blocked = projects();
+    jest.spyOn(fs, 'readdirSync').mockImplementation(((q: fs.PathLike, ...rest: unknown[]) => {
+      if (String(q) === blocked) throw Object.assign(new Error(`EACCES: permission denied, scandir '${blocked}'`), { code: 'EACCES' });
+      return (readdir as (...a: unknown[]) => unknown)(q, ...rest);
+    }) as typeof fs.readdirSync);
+    await notAbsence();
+  });
+  it('Sol r27 B1 (state): ~/.openclaw/state is a DANGLING symlink and no index can be read — could not be checked, never "not installed"', async () => {
+    openclawJson(true);
+    fs.symlinkSync(path.join(home, 'no-such-state'), path.join(home, '.openclaw', 'state'));
+    await notAbsence();
+  });
+  it('Sol r27 B1 (config): ~/.openclaw/openclaw.json is a DANGLING symlink, no index — could not be checked, never "not installed"', async () => {
+    fs.mkdirSync(path.join(home, '.openclaw'), { recursive: true });
+    fs.symlinkSync(path.join(home, 'no-such-config.json'), path.join(home, '.openclaw', 'openclaw.json'));
+    await notAbsence();
+  });
+  it('control (r29): a genuinely absent npm folder (config, no index) — still "not installed"', async () => {
+    openclawJson(true);
+    await isAbsence();
+  });
+  it('control (r29): a genuinely absent projects folder under a real npm folder — still "not installed"', async () => {
+    openclawJson(true);
+    fs.mkdirSync(path.join(home, '.openclaw', 'npm'), { recursive: true });
+    await isAbsence();
+  });
+  it('control (r29): the normal layout is offered, repaired and healed', async () => {
+    const p = matching(DRIFT);
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(offered(row)).toBe(true);
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args[1] === 'install') {
+        put(path.join(p.dir, 'package.json'), pluginPackageText(OURS));
+        put(path.join(p.dir, 'openclaw.plugin.json'), pluginManifestText(OURS));
+      }
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('healed');
+    expect(backups(p.root)).toHaveLength(1);
+  });
+
+  // ── 2. Sol r27 SF1: one replacement preparation ──
+  const TOO_LARGE = 'the managed project\'s package.json would be larger than 256 KiB once rewritten (the most this repair reads back and verifies)';
+  const UNPREPARED = 'the managed project\'s package.json could not be prepared for rewriting (its JSON could not be written out again, for example because a value is nested too deeply)';
+  it('Sol r27 SF1: the compact over-cap fixture — Doctor does not offer the repair and names the same reason; the repair refuses with no backup and no child', async () => {
+    const big = { ...DRIFT, filler: new Array(60000).fill(1) };
+    const compact = JSON.stringify(big);
+    expect(Buffer.byteLength(compact)).toBeLessThan(256 * 1024);
+    const p = matching(compact);
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(offered(row)).toBe(false);
+    expect(row.fix).toBe(`Check it: \`shieldcortex openclaw status\`. Repair will not rewrite the managed pins here: ${TOO_LARGE}. ${INSPECT}`);
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(result.message.startsWith(`${TOO_LARGE[0].toUpperCase()}${TOO_LARGE.slice(1)}, so nothing was changed.`)).toBe(true);
+    expect(backups(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+  });
+  it('Sol r27 SF1: a deeply nested unrelated field (JSON.stringify would throw RangeError) — no throw; a structured refusal with the hint; no backup, no child; Doctor does not offer the repair', async () => {
+    const depth = 100000;
+    const nested = `${'['.repeat(depth)}${']'.repeat(depth)}`;
+    const text = `{"dependencies":{"peer":"1.0.0"},"overrides":{"peer":"2.0.0"},"deep":${nested}}`;
+    expect(Buffer.byteLength(text)).toBeLessThan(256 * 1024);
+    expect(() => JSON.stringify(JSON.parse(text), null, 2)).toThrow(RangeError);
+    const p = matching(text);
+    const manifest = path.join(p.root, 'package.json');
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(offered(row)).toBe(false);
+    expect(row.fix).toBe(`Check it: \`shieldcortex openclaw status\`. Repair will not rewrite the managed pins here: ${UNPREPARED}. ${INSPECT}`);
+    fake.bin = runner();
+    let result: Awaited<ReturnType<typeof repairOpenClawManagedPins>> | null = null;
+    let thrown: unknown = null;
+    try {
+      result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeNull();
+    expect(result?.status).toBe('failed');
+    expect(result?.message.startsWith(`${UNPREPARED[0].toUpperCase()}${UNPREPARED.slice(1)}, so nothing was changed.`)).toBe(true);
+    expect(result?.message.endsWith(INSPECT)).toBe(true);
+    expect(backups(p.root)).toEqual([]);
+    expect(fs.readFileSync(manifest, 'utf-8')).toBe(text);
+    expect(fake.runs).toEqual([]);
   });
 });
