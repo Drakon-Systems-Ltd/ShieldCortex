@@ -4638,8 +4638,8 @@ describe('PR A r18: one gate for every side effect — the byte chain from the f
       '  - version-drifted now: peer (1.0.0→2.0.0)',
       '  - stripping override-shadowed peer pin(s): peer (re-derived at the current override on reinstall)',
     ]);
-    // The progress line names the backup (`~/…` when the home is not reached through a link — a pre-existing display rule).
-    expect(lines[3]).toMatch(/^ {2}- safety backup: \S*\/\.openclaw\/npm\/projects\/drakon-systems-shieldcortex-realtime-aaa\/package\.json\.repair-backup-\S+$/);
+    // r19 (Opus r17 NIT-2): `~/…` also under a symlinked TMPDIR (the shared home-relative display).
+    expect(lines[3]).toMatch(/^ {2}- safety backup: ~\/\.openclaw\/npm\/projects\/drakon-systems-shieldcortex-realtime-aaa\/package\.json\.repair-backup-\S+$/);
     expect(backups(p.root)).toHaveLength(1);
   });
   it('control (SHOULD-FIX): the gate passes — the transcript prints the install command once, after the backup, and the repair heals', async () => {
@@ -4720,5 +4720,217 @@ describe('PR A r18: one gate for every side effect — the byte chain from the f
     expect({ row: row.status, repair: result.status }).toEqual({ row: 'warn', repair: 'failed' });
     expect(row.message).toContain('OpenClaw\'s install record names a version this check cannot read');
     expect(fake.runs).toEqual([]);
+  });
+});
+
+describe('PR A r19: the staging write is gated and bound, side files kept in every phase refusal, no install advice without the binary, a symlink-safe backup line', () => {
+  const cfgFile = (): string => path.join(home, '.openclaw', 'openclaw.json');
+  const stateDb = (): string => path.join(home, '.openclaw', 'state', 'openclaw.sqlite');
+  const runner = (): string => path.join(home, 'fake-bin', 'openclaw');
+  const backups = (root: string): string[] => fs.readdirSync(root).filter((f) => f.startsWith('package.json.repair-backup-'));
+  const stagedFiles = (root: string): string[] => fs.readdirSync(root).filter((f) => f.startsWith('.package.json.repair-'));
+  const DENIED = 'OpenClaw\'s plugin policy now excludes the plugin';
+  const SIDE_FILES = 'OpenClaw\'s state database may have gained side files while it was read';
+  type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+  const editConfig = (edit: (cfg: Json) => void): void => {
+    const cfg = JSON.parse(fs.readFileSync(cfgFile(), 'utf-8'));
+    edit(cfg);
+    put(cfgFile(), JSON.stringify(cfg));
+  };
+  /** Every console line and raw stdout/stderr write while the repair runs. */
+  const captureTranscript = (onLine?: (line: string) => void): string[] => {
+    const lines: string[] = [];
+    const record = (text: string): void => {
+      lines.push(text);
+      onLine?.(text);
+    };
+    const fmt = (args: unknown[]): string => args.map((a) => String(a)).join(' ');
+    (console.log as unknown as jest.Mock).mockImplementation((...args: unknown[]) => record(fmt(args)));
+    jest.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => record(fmt(args)));
+    jest.spyOn(console, 'error').mockImplementation((...args: unknown[]) => record(fmt(args)));
+    jest.spyOn(process.stdout, 'write').mockImplementation(((chunk: unknown) => { record(String(chunk)); return true; }) as typeof process.stdout.write);
+    jest.spyOn(process.stderr, 'write').mockImplementation(((chunk: unknown) => { record(String(chunk)); return true; }) as typeof process.stderr.write);
+    return lines;
+  };
+  /** Exclusive creates (`wx`) of a staging file, as the create helper opens them. */
+  const watchStagingCreates = (onStaged?: (tmp: string) => void): string[] => {
+    const open = fs.openSync;
+    const close = fs.closeSync;
+    const creates: string[] = [];
+    let stagedFd: number | null = null;
+    let fired = false;
+    jest.spyOn(fs, 'openSync').mockImplementation(((p: fs.PathLike, ...rest: unknown[]) => {
+      const fd = (open as (...a: unknown[]) => number)(p, ...rest);
+      if (rest[0] === 'wx' && path.basename(String(p)).startsWith('.package.json.repair-')) {
+        creates.push(String(p));
+        if (stagedFd === null) stagedFd = fd;
+      }
+      return fd;
+    }) as typeof fs.openSync);
+    jest.spyOn(fs, 'closeSync').mockImplementation(((fd: number) => {
+      close(fd);
+      // Once the staged file is fully written and closed, before the rename.
+      if (onStaged && !fired && fd === stagedFd) {
+        fired = true;
+        onStaged(creates[0]);
+      }
+    }) as typeof fs.closeSync);
+    return creates;
+  };
+
+  // ── 1. Sol r17 B1: the staging write ──
+  it('Sol r17 B1: a deny present after the backup and before staging — no exclusive create of the staged file, no rename, no child', async () => {
+    const p = matching(DRIFT, false);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    const creates = watchStagingCreates();
+    let fired = false;
+    captureTranscript((line) => {
+      if (!fired && line.startsWith('  - safety backup: ')) {
+        fired = true;
+        editConfig((cfg) => { cfg.plugins.deny = [ID]; });
+      }
+    });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(fired).toBe(true);
+    expect(creates).toEqual([]);
+    expect(result.status).toBe('failed');
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(backups(p.root)).toHaveLength(1);
+    expect(stagedFiles(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+    expect(result.message).toMatch(/^What this repair checked before it no longer holds, so the manifest was not rewritten: /);
+    expect(result.message).toContain(DENIED);
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+  });
+  it('Sol r17 B1: the staged file is changed in place after it was written, before the rename — no rename, the manifest untouched, this run\'s own staged file removed', async () => {
+    const p = matching(DRIFT, false);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    const creates = watchStagingCreates((tmp) => fs.writeFileSync(tmp, JSON.stringify({ dependencies: { peer: '9.9.9' } }, null, 2) + '\n'));
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(creates).toHaveLength(1);
+    expect(result.status).toBe('failed');
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(backups(p.root)).toHaveLength(1);
+    expect(stagedFiles(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+    expect(result.message).toMatch(/^The staged replacement of the managed project's package\.json is not the file this repair wrote \(it was replaced or changed\), so the manifest was not rewritten\. A safety backup of the contents read earlier is at /);
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+  });
+  it('Sol r17 B1: the staged file is swapped for another file (a new inode, the very bytes written) before the rename — no rename, the manifest untouched, the other file left alone', async () => {
+    const p = matching(DRIFT, false);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    let foreign = '';
+    const creates = watchStagingCreates((tmp) => {
+      const bytes = fs.readFileSync(tmp);
+      const side = `${tmp}.fixture`;
+      fs.writeFileSync(side, bytes);
+      fs.renameSync(side, tmp);
+      foreign = tmp;
+    });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(creates).toHaveLength(1);
+    expect(result.status).toBe('failed');
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(backups(p.root)).toHaveLength(1);
+    expect(fake.runs).toEqual([]);
+    // Not this run's file (another inode): never removed by it.
+    expect(fs.existsSync(foreign)).toBe(true);
+    expect(result.message).toMatch(/^The staged replacement of the managed project's package\.json is not the file this repair wrote/);
+  });
+
+  // ── 2. Sol r17 SF1 / Opus r17 SHOULD-FIX: a gate's own state read left side files ──
+  const walSwitchAt = (attempt: number): { attempts: () => number } => {
+    let attempts = 0;
+    setLiveReadHook((when) => {
+      if (when !== 'before' || ++attempts !== attempt) return;
+      const db = new Database(stateDb());
+      try {
+        expect(db.pragma('journal_mode = WAL', { simple: true })).toBe('wal');
+      } finally {
+        db.close();
+      }
+    });
+    return { attempts: () => attempts };
+  };
+  it('Sol r17 SF1: a rollback-to-WAL switch during the before-backup gate\'s read — not "nothing was changed"; the manifest and installer untouched, the side-file sentence', async () => {
+    const p = matching(DRIFT, false);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    const hook = walSwitchAt(2);
+    fake.bin = runner();
+    let result: Awaited<ReturnType<typeof repairOpenClawManagedPins>>;
+    try {
+      result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    } finally {
+      setLiveReadHook(null);
+    }
+    expect(hook.attempts()).toBe(2);
+    expect(fs.existsSync(`${stateDb()}-wal`)).toBe(true);
+    expect(result.status).toBe('failed');
+    expect(backups(p.root)).toEqual([]);
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(fake.runs).toEqual([]);
+    expect(result.message).not.toContain('nothing was changed');
+    expect(result.message).toContain('the managed manifest and the installer were not touched');
+    expect(result.message).toContain(SIDE_FILES);
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+  });
+  it('Sol r17 SF1 (later phase): the switch during the before-stage gate\'s read — the phase facts (backup kept, manifest not rewritten) plus the side-file sentence', async () => {
+    const p = matching(DRIFT, false);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    const hook = walSwitchAt(3);
+    fake.bin = runner();
+    let result: Awaited<ReturnType<typeof repairOpenClawManagedPins>>;
+    try {
+      result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    } finally {
+      setLiveReadHook(null);
+    }
+    expect(hook.attempts()).toBe(3);
+    expect(result.status).toBe('failed');
+    expect(backups(p.root)).toHaveLength(1);
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(fake.runs).toEqual([]);
+    expect(result.message).toMatch(/so the manifest was not rewritten/);
+    expect(result.message).toMatch(/A safety backup of the contents read earlier is at .*package\.json\.repair-backup-/);
+    expect(result.message).toContain(SIDE_FILES);
+    expect(result.message).not.toContain('nothing was changed');
+  });
+
+  // ── 3. Sol r17 SF2 / Opus r17 NIT-1: no binary after the rewrite ──
+  it('Sol r17 SF2: the lookup finds no `openclaw` and a fresh exclusion is on disk — inspection only: no install or restart command anywhere in the transcript', async () => {
+    const p = matching(DRIFT, true);
+    const lines = captureTranscript();
+    const deps = { ...fake.deps, resolveOpenClawBin: (): string | null => { editConfig((c) => { c.plugins.deny = [ID]; }); return null; } };
+    const result = await repairOpenClawManagedPins(home, undefined, deps);
+    expect(result.status).toBe('failed');
+    expect(backups(p.root)).toHaveLength(1);
+    expect(fake.runs).toEqual([]);
+    const all = [...lines, result.message].join('\n');
+    expect(all).not.toMatch(/plugins install|gateway restart|reinstalling|npm:@drakon-systems/);
+    expect(result.message).toMatch(/^Manifest reconciled, but `openclaw` is not on PATH to reinstall, so the reinstall did not run and nothing was checked again\. Files were changed by this run \(the managed manifest was rewritten\); the manifest backup is kept at .*package\.json\.repair-backup-\S+\. Once `openclaw` is on PATH: /);
+    expect(result.message.endsWith(INSPECT)).toBe(true);
+  });
+
+  // ── 4. Opus r17 NIT-2: the backup line through the shared home-relative display ──
+  it('Opus r17 NIT-2: the home reached through a symlink — the backup progress line is still `~/…`', async () => {
+    matching(DRIFT, true);
+    const aliasHome = path.join(os.tmpdir(), `${path.basename(home)}-alias`);
+    fs.symlinkSync(home, aliasHome);
+    const lines = captureTranscript();
+    try {
+      await repairOpenClawManagedPins(aliasHome, undefined, fake.deps);
+    } finally {
+      fs.unlinkSync(aliasHome);
+    }
+    const line = lines.find((l) => l.startsWith('  - safety backup: '));
+    expect(line).toMatch(/^ {2}- safety backup: ~\/\.openclaw\/npm\/projects\/drakon-systems-shieldcortex-realtime-aaa\/package\.json\.repair-backup-\S+$/);
   });
 });
