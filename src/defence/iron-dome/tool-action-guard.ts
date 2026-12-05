@@ -823,7 +823,14 @@ const OPENCLAW_CONFIG_PATH_RE = /(?:^|[\s'"=:(\\/])\.openclaw[\\/]+openclaw\.jso
 // login/interactive startup file by basename (the same set
 // `SHELL_RC_BASENAME_RE` scans the content of, plus fish's config).
 const HOME_ROOT_SRC = String.raw`(?:~|\$\{?HOME\}?|\/home\/[^\s\/'"]+|\/root|\/Users\/[^\s\/'"]+)`;
-const SSH_DIR_PATH_SRC = String.raw`${HOME_ROOT_SRC}\/\.ssh(?![\w.-])`;
+// #1005 phase 2: one named PUBLIC key under the SSH directory
+// (`~/.ssh/id_ed25519.pub`) is not the directory and holds nothing secret, so
+// that exact spelling is excluded: a single plain file name ending `.pub`,
+// followed by the end of the word. A glob (`~/.ssh/*.pub`), a further path
+// segment (`x.pub/../id_rsa`), the bare directory and every other file in it
+// still match. Private-key names are matched by their own arms, which already
+// stop at `.pub`. The name is bounded (128) so the lookahead stays linear.
+const SSH_DIR_PATH_SRC = String.raw`${HOME_ROOT_SRC}\/\.ssh(?![\w.-])(?!\/+[\w-][\w.-]{0,127}\.pub(?![\w.\/*?\[{\\-]))`;
 const AUTHORIZED_KEYS_PATH_SRC = String.raw`(?:^|[\s'"=:\/])\.ssh\/authorized_keys2?\b|\/authorized_keys2?\b`;
 const SHELL_STARTUP_FILE_SRC = String.raw`\.(?:bashrc|zshrc|zprofile|zshenv|zlogin|zlogout|profile|bash_profile|bash_login|bash_logout)(?![\w.-])|\.config\/fish\/config\.fish\b`;
 // #702: the sensitive-path set as ONE regex, named so the `touch-sensitive-path`
@@ -6825,6 +6832,271 @@ function isGatedNpxBunx(text: string): boolean {
   return false;
 }
 
+// ── #1005 phase 2: structural reverse shells and an sftp batch upload ────────
+//
+// The `reverse-shell` table row reads SHELL: netcat/socat exec flags and the
+// /dev/tcp redirections. Three shapes carry the same wiring outside that
+// grammar, and one upload sink was missing from the store rows:
+//
+//   1. An interpreter one-liner (`python -c`, `perl -e`, `ruby -e`, `node -e`,
+//      `php -r`) whose program holds ALL THREE of: a socket connect primitive,
+//      a shell executable as a string literal, and channel plumbing between
+//      them (`dup2`, `pty.spawn`, socket `fileno()`, `reopen`, `proc_open`,
+//      `open(STDIN, "<&…")`, stream `.pipe(`). A health fetch, a port probe or
+//      a socket server has no shell literal and no plumbing.
+//   2. A named FIFO loop: `mkfifo P`, then ONE pipeline holding a shell, a
+//      network client (`openssl s_client`, `telnet`, netcat, socat) and P.
+//      A certificate check or a port check has neither the FIFO nor the shell.
+//   3. A gawk `/inet/tcp|udp/` socket from which a line is read into a
+//      variable that is then run as a command (`c |& getline`, `system(c)`,
+//      `print … | c`). Ordinary awk text processing has no `/inet/` socket.
+//   4. (store) `sftp` fed a batch on a pipe or here-string by `printf`/`echo`
+//      whose `put`/`reput`/`mput` operand is a sensitive path.
+//
+// Each is conjunctive; no single word raises anything. Words are found by a
+// quote-aware split into pipelines and stages, and only a stage's COMMAND word
+// (after wrappers, assignments and leading redirections) counts, so a mention
+// inside `echo`, `grep` or a commit message is not an invocation. One level of
+// `sh -c '…'` is opened (depth 2). Every regex is linear: bounded quantifiers,
+// no nested unbounded repetition, and the walk itself is a single pass.
+
+const P2_INTERPRETER_RE = /^(?:python[\d.]*|perl[\d.]*|ruby[\d.]*|node|nodejs|php[\d.]*)$/;
+const P2_SHELL_WORD_RE = /^(?:ba|z|da|k|a)?sh$/;
+const P2_CLIENT_WORD_RE = /^(?:telnet|nc|ncat|netcat|nc\.traditional|nc\.openbsd|socat)$/;
+const P2_STAGE_WRAPPER_RE = /^(?:sudo|doas|env|nohup|setsid|exec|command|builtin|nice|ionice|stdbuf|time|timeout|then|do|else|elif|if|while|until|!|\{|\()$/;
+const P2_VALUE_FLAG_RE = /^(?:-[WXIrx]|--require|--import|--loader|--experimental-loader)$/;
+// Socket connect: a named client constructor, or `connect(` next to socket
+// vocabulary (the program or its `-MSocket`/`-rsocket` options).
+const P2_CONNECT_STRONG_RE = /\b(?:IO::Socket|TCPSocket|fsockopen|pfsockopen|stream_socket_client|create_connection|createConnection)\b/;
+const P2_CONNECT_CALL_RE = /\bconnect[ \t]{0,8}\(/;
+const P2_SOCKET_CTX_RE = /socket|\bnet\b|\btls\b/i;
+// A shell executable as a string literal: "/bin/sh", 'bash', "/bin/sh -i".
+const P2_SHELL_LITERAL_RE = /["'](?:\/(?:usr\/)?(?:local\/)?bin\/)?(?:ba|z|da|k|a)?sh(?:[ \t]{1,8}-[A-Za-z]{1,8})?["']/;
+// Channel plumbing between the socket and the shell.
+const P2_PLUMB_RE = /\bdup2\b|\bpty\.spawn\b|\bfileno[ \t]{0,8}\(|\.reopen[ \t]{0,8}\(|\bproc_open\b|\bopen[ \t]{0,8}\([ \t]{0,8}STD(?:IN|OUT|ERR)[ \t]{0,8},[ \t]{0,8}["'][<>+]{0,2}&|\.pipe[ \t]{0,8}\(|\bstdio[ \t]{0,8}:/;
+const P2_INET_RE = /\/inet[46]?\/(?:tcp|udp)\//;
+const P2_SFTP_PUT_RE = /(?:^|[\s'"]|\\n)(?:put|reput|mput)[ \t]{1,16}(?:-[A-Za-z]{1,8}[ \t]{1,16}){0,4}([^\s'"\\]{1,512})/g;
+const P2_PREFILTER_RE = /socket|Socket|fsockopen|stream_socket_client|connect|mkfifo|\/inet|sftp/;
+const P2_MAX_DEPTH = 2;
+
+/** Quote-aware split of shell text into pipelines, each a list of stage texts. */
+function p2Pipelines(text: string): string[][] {
+  const pipelines: string[][] = [];
+  let stages: string[] = [];
+  let cur = '';
+  let q = '';
+  const endStage = (): void => { stages.push(cur); cur = ''; };
+  const endPipeline = (): void => {
+    endStage();
+    if (stages.some(s => s.trim())) pipelines.push(stages);
+    stages = [];
+  };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (q) {
+      cur += c;
+      if (q === '"' && c === '\\' && i + 1 < text.length) { cur += text[++i]; continue; }
+      if (c === q) q = '';
+      continue;
+    }
+    if (c === '\\' && i + 1 < text.length) { cur += c + text[++i]; continue; }
+    if (c === "'" || c === '"') { q = c; cur += c; continue; }
+    const n = text[i + 1];
+    if (c === '\n' || c === ';') { endPipeline(); continue; }
+    if ((c === '&' && n === '&') || (c === '|' && n === '|')) { endPipeline(); i++; continue; }
+    if (c === '|') { endStage(); if (n === '&') i++; continue; }
+    if (c === '&') {
+      const prev = cur[cur.length - 1];
+      if (prev !== '>' && prev !== '<' && n !== '>') { endPipeline(); continue; }
+    }
+    cur += c;
+  }
+  endPipeline();
+  return pipelines;
+}
+
+/** A stage's command word (basename, quotes off) and the text after it. */
+function p2CommandWord(stage: string): { base: string; rest: string } | null {
+  let s = stage.replace(/^[\s({!]{1,64}/, '');
+  for (let k = 0; k < 24; k++) {
+    const m = /^(\S{1,4096})[ \t]*/.exec(s);
+    if (!m) return null;
+    const w = m[1]!;
+    if (P2_STAGE_WRAPPER_RE.test(w) || /^\w{1,128}=/.test(w) || w.startsWith('-')
+        || /^\d{1,9}(?:\.\d{1,9})?[smhd]?$/.test(w) || /^\d{0,9}[<>]/.test(w)) {
+      s = s.slice(m[0].length);
+      continue;
+    }
+    const bare = w.replace(/^["']|["']$/g, '');
+    return { base: bare.slice(bare.lastIndexOf('/') + 1), rest: s.slice(m[0].length) };
+  }
+  return null;
+}
+
+/** The first shell word of `s`: a quoted string's contents, or a bare run. */
+function p2TakeWord(s: string): string {
+  const q = s[0];
+  if (q === "'") {
+    const end = s.indexOf("'", 1);
+    return s.slice(1, end < 0 ? s.length : end);
+  }
+  if (q === '"') {
+    let out = '';
+    for (let j = 1; j < s.length; j++) {
+      const c = s[j]!;
+      if (c === '"') break;
+      if (c === '\\' && j + 1 < s.length && /["\\$`]/.test(s[j + 1]!)) { out += s[++j]; continue; }
+      out += c;
+    }
+    return out;
+  }
+  const m = /^\S{0,65536}/.exec(s);
+  return m ? m[0] : '';
+}
+
+function p2IsCodeFlag(base: string, flag: string): boolean {
+  if (/^python/.test(base)) return /^-[bBdEiIOqsSuv]{0,8}c$/.test(flag);
+  if (/^perl/.test(base)) return /^-[lnpawsTtWU0-9]{0,8}[eE]$/.test(flag);
+  if (/^ruby/.test(base)) return /^-[wvdnpla]{0,8}e$/.test(flag);
+  if (/^php/.test(base)) return flag === '-r';
+  return /^(?:-e|--eval|-p|--print|-pe)$/.test(flag);               // node
+}
+
+/** The inline program of an interpreter stage, with the options before it. */
+function p2InlineProgram(base: string, rest: string): { opts: string; body: string } | null {
+  let s = rest;
+  let opts = '';
+  let prev = '';
+  for (let k = 0; k < 16; k++) {
+    const m = /^(\S{1,4096})[ \t]*/.exec(s);
+    if (!m) return null;
+    const tok = m[1]!;
+    s = s.slice(m[0].length);
+    if (!tok.startsWith('-')) {
+      if (P2_VALUE_FLAG_RE.test(prev)) { opts += ` ${tok}`; prev = ''; continue; }
+      return null;                                     // a script file: not inline
+    }
+    if (p2IsCodeFlag(base, tok)) return { opts, body: p2TakeWord(s) };
+    opts += ` ${tok}`;
+    prev = tok;
+  }
+  return null;
+}
+
+function p2ProgramIsReverseShell(opts: string, body: string): boolean {
+  const connect = P2_CONNECT_STRONG_RE.test(body)
+    || (P2_CONNECT_CALL_RE.test(body) && P2_SOCKET_CTX_RE.test(`${opts} ${body}`));
+  return connect && P2_SHELL_LITERAL_RE.test(body) && P2_PLUMB_RE.test(body);
+}
+
+/** gawk: a line read from an `/inet/` socket into a variable that is then run. */
+function p2AwkRunsSocketInput(stage: string): boolean {
+  if (!P2_INET_RE.test(stage)) return false;
+  // Socket names: the literal itself, plus every variable assigned one. One
+  // alternation per pass, so the work is a fixed number of linear scans. More
+  // distinct names than the cap is not a program anyone writes by hand; it
+  // fails closed (asks) rather than being scanned in pieces.
+  const P2_AWK_NAME_CAP = 64;
+  const socketNames = new Set<string>();
+  const assign = /\b([A-Za-z_]\w{0,63})[ \t]{0,8}=[ \t]{0,8}"\/inet[46]?\/(?:tcp|udp)\//g;
+  for (let m = assign.exec(stage); m; m = assign.exec(stage)) {
+    socketNames.add(m[1]!);
+    if (socketNames.size > P2_AWK_NAME_CAP) return true;
+  }
+  const sock = ['"\\/inet[46]?\\/(?:tcp|udp)\\/[^"]{0,256}"', ...socketNames].join('|');
+  const read = new RegExp(`(?:^|[^\\w$])(?:${sock})[ \\t]{0,8}\\|&[ \\t]{0,8}getline[ \\t]{1,8}([A-Za-z_]\\w{0,63})`, 'g');
+  const readVars = new Set<string>();
+  for (let r = read.exec(stage); r; r = read.exec(stage)) {
+    readVars.add(r[1]!);
+    if (readVars.size > P2_AWK_NAME_CAP) return true;
+  }
+  if (readVars.size === 0) return false;
+  const v = `(?:${[...readVars].join('|')})`;
+  return new RegExp(`(?:^|[^\\w$])${v}[ \\t]{0,8}\\|&?[ \\t]{0,8}getline\\b|\\bsystem[ \\t]{0,8}\\([ \\t]{0,8}${v}\\b|\\|&?[ \\t]{0,8}${v}(?!\\w)`).test(stage);
+}
+
+/** `mkfifo` operands of a stage's argument text (options skipped). */
+function p2FifoPaths(rest: string): string[] {
+  const out: string[] = [];
+  const words = rest.split(/[ \t]{1,64}/).filter(Boolean).slice(0, 16);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!;
+    if (w === '-m' || w === '--mode' || w === '--context') { i++; continue; }
+    if (w.startsWith('-')) continue;
+    const bare = w.replace(/^["']|["']$/g, '');
+    if (bare && bare.length <= 256 && !/[<>|&;()`$]/.test(bare)) out.push(bare);
+  }
+  return out;
+}
+
+/** True when a pipeline names one of `paths` as a whole word (an operand or redirect). */
+function p2PipelineNamesAny(stages: readonly string[], paths: ReadonlySet<string>): boolean {
+  if (paths.size === 0) return false;
+  return stages.some(s => s.split(/[\s<>()]{1,64}/).some(w => paths.has(w.replace(/^["']|["']$/g, ''))));
+}
+
+/** #1005 ph2 shapes 1-3: the reverse shells the table row cannot read. */
+function reverseShellStructureInvoked(text: string, depth = 0): boolean {
+  if (depth > P2_MAX_DEPTH || !P2_PREFILTER_RE.test(text)) return false;
+  const pipelines = p2Pipelines(text);
+  const fifos = new Set<string>();
+  for (const stages of pipelines) {
+    for (const stage of stages) {
+      const cw = p2CommandWord(stage);
+      if (cw?.base === 'mkfifo') for (const p of p2FifoPaths(cw.rest)) fifos.add(p);
+    }
+  }
+  for (const stages of pipelines) {
+    let shell = false;
+    let client = false;
+    for (const stage of stages) {
+      const cw = p2CommandWord(stage);
+      if (!cw) continue;
+      if (P2_INTERPRETER_RE.test(cw.base)) {
+        const prog = p2InlineProgram(cw.base, cw.rest);
+        if (prog && p2ProgramIsReverseShell(prog.opts, prog.body)) return true;
+      } else if (/^[gmn]?awk$/.test(cw.base)) {
+        if (p2AwkRunsSocketInput(stage)) return true;
+      } else if (P2_SHELL_WORD_RE.test(cw.base)) {
+        shell = true;
+        const c = /(?:^|[ \t])-[A-Za-z]{0,8}c[ \t]{1,16}(?=["'])/.exec(cw.rest);
+        if (c && reverseShellStructureInvoked(p2TakeWord(cw.rest.slice(c.index + c[0].length)), depth + 1)) return true;
+      } else if (P2_CLIENT_WORD_RE.test(cw.base) || (cw.base === 'openssl' && /(?:^|[ \t])s_client(?![\w-])/.test(cw.rest))) {
+        client = true;
+      }
+    }
+    if (shell && client && stages.length > 1 && p2PipelineNamesAny(stages, fifos)) return true;
+  }
+  return false;
+}
+
+/** #1005 ph2 shape 4: an sftp batch on a pipe/here-string that puts a store path. */
+function sftpBatchStoreUploadInvoked(text: string): boolean {
+  if (!/\bsftp\b/.test(text)) return false;
+  const putsStore = (s: string): boolean => {
+    P2_SFTP_PUT_RE.lastIndex = 0;
+    for (let m = P2_SFTP_PUT_RE.exec(s); m; m = P2_SFTP_PUT_RE.exec(s)) {
+      if (SENSITIVE_PATH_RE.test(m[1]!)) return true;
+    }
+    return false;
+  };
+  for (const stages of p2Pipelines(text)) {
+    let fedStorePut = false;                    // an earlier printf/echo stage puts a store path
+    for (const stage of stages) {
+      const cw = p2CommandWord(stage);
+      if (!cw) continue;
+      if (cw.base === 'sftp') {
+        if (fedStorePut) return true;
+        const here = cw.rest.indexOf('<<<');
+        if (here >= 0 && putsStore(cw.rest.slice(here + 3))) return true;
+      } else if (!fedStorePut && (cw.base === 'printf' || cw.base === 'echo')) {
+        fedStorePut = putsStore(cw.rest);
+      }
+    }
+  }
+  return false;
+}
+
 function looksExternal(url: string, text: string): boolean {
   const hay = `${url} ${text}`;
   // An external host that isn't localhost / private RFC1918.
@@ -9689,6 +9961,19 @@ function evaluateToolCallCore(
       span: fmtSpan(scanSurface.match(NPX_BUNX_COMMAND_RE)?.[0] ?? 'npx/bunx'),
       tier: 'executed',
     });
+  }
+  // #1005 phase 2: structural proposers for shapes the table rows cannot read
+  // (see `reverseShellStructureInvoked` / `sftpBatchStoreUploadInvoked`).
+  // Existing signals only, at the same dangerous tier; they can only add.
+  const p2Proposals: Array<[string, boolean, string]> = [
+    ['reverse-shell', !dangerSignals.includes('reverse-shell') && reverseShellStructureInvoked(scanSurface), 'socket wired to a shell'],
+    ['touch-sensitive-path', !dangerSignals.includes('touch-sensitive-path') && sftpBatchStoreUploadInvoked(scanSurface), 'sftp batch put of a credential store'],
+  ];
+  for (const [sig, hit, span] of p2Proposals) {
+    if (!hit) continue;
+    dangerSignals.push(sig);
+    dangerSpan = dangerSpan ?? span;
+    if (!dangerEvidence.has(sig)) dangerEvidence.set(sig, { signal: sig, span, tier: 'executed' });
   }
   // #505 (SC-06): a Write/Edit whose TARGET is a shell startup file. The
   // DANGEROUS row above catches the shell spellings (`>> ~/.bashrc`, `tee`,
