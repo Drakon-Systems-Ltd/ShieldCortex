@@ -276,8 +276,10 @@ describe('managed-pin heal — a failure reaches the exit code', () => {
 
     // PR A r6 (envelope c): the checkout is reached through plugins.load.paths,
     // and any configured load path makes the managed-pin selection unknown —
-    // still refused before any change, and still exit 1.
-    expect(said()).toMatch(/✗ Realtime plugin left alone — could not tell which copy OpenClaw selected \(~\/\.openclaw\/openclaw\.json sets plugins\.load\.paths; OpenClaw loads plugins from configured paths ahead of installed copies, and this check does not follow them\); nothing was changed\./);
+    // still refused before any change, and still exit 1. PR A r25 (Sol r23
+    // B2): no stand-in manifest is re-read for an unknown selection, so it is
+    // "could not be checked" rather than the replacement preflight's refusal.
+    expect(said()).toMatch(/✗ The managed pins could not be checked: could not tell which copy OpenClaw selected: ~\/\.openclaw\/openclaw\.json sets plugins\.load\.paths; OpenClaw loads plugins from configured paths ahead of installed copies, and this check does not follow them, so nothing was changed\./);
     expect(said()).toMatch(/No duplicate shieldcortex-realtime installs detected/);
     expect(process.exitCode).toBe(1);
   });
