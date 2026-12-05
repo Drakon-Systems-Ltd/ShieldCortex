@@ -7446,7 +7446,10 @@ describe('PR A r30: an indexed non-folder is an observed unknown; absence is pro
   const offered = (row: { fix?: string }): boolean => /`shieldcortex openclaw repair`/.test(row.fix ?? '');
   const NOT_INSTALLED = 'skipped (realtime plugin not installed)';
   const NOT_FOLDER = 'the path the OpenClaw index names for the plugin is not a folder';
-  const NOT_PLAIN = 'the indexed path is not in plain absolute form';
+  // r31 (changed expectation, disclosed): the stored roster path is now judged
+  // before the copy lookup, so the refusal is the stored-path reason (r30: the
+  // copy read's 'the indexed path is not in plain absolute form').
+  const NOT_PLAIN = 'a path the OpenClaw index stores for the plugin is not in plain absolute form';
   /** Doctor could not be checked (never the not-installed skip) naming `reason`; the repair fails (never not-installed), runs no child, writes nothing in `dir`. */
   const notAbsence = async (reason: string, dir: string): Promise<void> => {
     const before = fs.readdirSync(dir).sort();
@@ -7503,6 +7506,115 @@ describe('PR A r30: an indexed non-folder is an observed unknown; absence is pro
   it('control (r30): the genuinely absent indexed folder in plain absolute form — still "not installed"', async () => {
     const x = elsewhere();
     writeIndex(path.join(x, 'missing'), OURS);
+    baseConfig();
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row).toEqual({ label: 'OpenClaw plugin pins', status: 'info', message: NOT_INSTALLED });
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('not-installed');
+    expect(fake.runs).toEqual([]);
+  });
+});
+
+describe('PR A r31: every path the OpenClaw index stores for the plugin is judged as stored — the roster rootDir, installPath and sourcePath — before any lookup, comparison or precedence choice', () => {
+  const runner = (): string => path.join(home, 'fake-bin', 'openclaw');
+  const OURS = EMBEDDED_PLUGIN_VERSION;
+  const offered = (row: { fix?: string }): boolean => /`shieldcortex openclaw repair`/.test(row.fix ?? '');
+  const backups = (root: string): string[] => fs.readdirSync(root).filter((f) => f.startsWith('package.json.repair-backup-'));
+  const NOT_INSTALLED = 'skipped (realtime plugin not installed)';
+  const STORED_NOT_PLAIN = 'a path the OpenClaw index stores for the plugin is not in plain absolute form';
+  type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+  const dbFile = (): string => path.join(home, '.openclaw', 'state', 'openclaw.sqlite');
+  /** Edit the stored `{ revision, index }` value of the machine-state row. */
+  const editValue = (edit: (value: Json) => void): void => {
+    const db = new Database(dbFile());
+    try {
+      const { value_json } = db.prepare('SELECT value_json FROM config_machine_state').get() as { value_json: string };
+      const value = JSON.parse(value_json);
+      edit(value);
+      db.prepare('UPDATE config_machine_state SET value_json = ?').run(JSON.stringify(value));
+    } finally {
+      db.close();
+    }
+  };
+  const realtimeRow = (v: Json): Json => (v.index.plugins as Json[]).find((p) => p.pluginId === ID) as Json;
+  /** Doctor: could not be checked naming the stored-path reason, no offer; repair: failed (never not-installed / clean / healed), no child, no backup, manifest bytes unchanged. */
+  const refusedAsStored = async (root: string | null, watch: string): Promise<void> => {
+    const manifest = root === null ? null : path.join(root, 'package.json');
+    const text = manifest === null ? null : fs.readFileSync(manifest, 'utf-8');
+    const before = fs.readdirSync(watch).sort();
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row.message).not.toBe(NOT_INSTALLED);
+    expect(row.status).toBe('warn');
+    expect(row.message).toMatch(/could not be checked/);
+    expect(row.message).toContain(STORED_NOT_PLAIN);
+    expect(row.fix ?? '').toContain(INSPECT);
+    expect(offered(row)).toBe(false);
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(result.message).toContain(STORED_NOT_PLAIN);
+    expect(fake.runs).toEqual([]);
+    expect(fs.readdirSync(watch).sort()).toEqual(before);
+    if (root !== null) {
+      expect(backups(root)).toEqual([]);
+      expect(fs.readFileSync(manifest as string, 'utf-8')).toBe(text);
+    }
+  };
+  const elsewhere = (): string => {
+    const dir = path.join(home, 'elsewhere');
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  };
+
+  // ── Sol r29 BLOCKER: the unusual spelling ONLY in the secondary field ──
+  it('Sol r29: plain roster and installPath naming a missing folder outside the default roots, sourcePath = <dangling>/../<same> — could not be checked, never "not installed"', async () => {
+    const x = elsewhere();
+    fs.symlinkSync(path.join(home, 'no-such-target'), path.join(x, 'dangling-link'));
+    const plain = path.join(x, 'missing');
+    expect(fs.existsSync(plain)).toBe(false);
+    writeIndex(plain, OURS);
+    editValue((v) => { v.index.installRecords[ID].sourcePath = `${x}${path.sep}dangling-link${path.sep}..${path.sep}missing`; });
+    baseConfig();
+    await refusedAsStored(null, x);
+  });
+  it('Sol r29: plain fields naming a real managed copy, sourcePath with a trailing separator, consistent pins — not pass / clean', async () => {
+    const p = matching(CONSISTENT);
+    editValue((v) => { v.index.installRecords[ID].sourcePath = `${p.dir}${path.sep}`; });
+    await refusedAsStored(p.root, p.root);
+  });
+  it('Sol r29: the same with drifting pins — no Doctor offer, no backup, no manifest change, no installer, not healed', async () => {
+    const p = matching(DRIFT);
+    editValue((v) => { v.index.installRecords[ID].sourcePath = `${p.dir}${path.sep}`; });
+    await refusedAsStored(p.root, p.root);
+  });
+  it('Sol r29: the roster rootDir with a trailing separator while the record is plain — could not be checked (the stored-path reason)', async () => {
+    const p = matching(DRIFT);
+    editValue((v) => { realtimeRow(v).rootDir = `${p.dir}${path.sep}`; });
+    await refusedAsStored(p.root, p.root);
+  });
+
+  // ── controls ──
+  it('control (r31): all three fields plain and agreeing (sourcePath = installPath = rootDir), consistent pins — pass / clean', async () => {
+    const p = matching(CONSISTENT);
+    editValue((v) => { v.index.installRecords[ID].sourcePath = p.dir; });
+    expect((await checkOpenClawManagedPinDrift(home)).status).toBe('pass');
+    fake.bin = runner();
+    expect((await repairOpenClawManagedPins(home, undefined, fake.deps)).status).toBe('clean');
+    expect(fake.runs).toEqual([]);
+  });
+  it('control (r31): all three fields plain and agreeing, drifting pins — the offer, and the repair heals', async () => {
+    const p = matching(DRIFT);
+    editValue((v) => { v.index.installRecords[ID].sourcePath = p.dir; });
+    expect(offered(await checkOpenClawManagedPinDrift(home))).toBe(true);
+    fake.bin = runner();
+    expect((await repairOpenClawManagedPins(home, undefined, fake.deps)).status).toBe('healed');
+    expect(backups(p.root)).toHaveLength(1);
+  });
+  it('control (r31): a genuinely absent plain folder named by all three plain fields — still "not installed"', async () => {
+    const x = elsewhere();
+    const plain = path.join(x, 'missing');
+    writeIndex(plain, OURS);
+    editValue((v) => { v.index.installRecords[ID].sourcePath = plain; });
     baseConfig();
     const row = await checkOpenClawManagedPinDrift(home);
     expect(row).toEqual({ label: 'OpenClaw plugin pins', status: 'info', message: NOT_INSTALLED });
