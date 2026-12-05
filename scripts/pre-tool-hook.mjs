@@ -3629,13 +3629,13 @@ process.stdin.on('end', async () => {
             };
           }
         } else {
-          // An unidentified harness is recorded WITHOUT reapable pid evidence
-          // (the store's PID_UNVERIFIED marker: binds until TTL), and the pid
-          // recorded is the kernel's own parent link, not the walk's guess.
-          // A dist that predates the marker gets today's call unchanged.
+          // An unidentified harness is recorded with NO pid at all (the
+          // store's PID_UNVERIFIED marker: binds until TTL) — nothing a reader
+          // of any version could signal or reap. A dist that predates the
+          // marker gets today's call unchanged.
           const holderOpts = harnessHolder.verified || typeof lease.PID_UNVERIFIED !== 'string'
             ? { holderPid: harnessPid }
-            : { holderPid: process.ppid, holderPidUnverified: true };
+            : { holderPidUnverified: true };
           leaseGate = lease.evaluateToolCallLease(toolName, toolInput, { self: leaseSelf, ...holderOpts });
           if (leaseGate && leaseGate.ledgerChanged) {
             console.error(

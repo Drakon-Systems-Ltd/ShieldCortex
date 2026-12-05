@@ -362,7 +362,9 @@ export interface ActionLeaseGateResult {
   scope: string;
   decision: { verdict: string; reason: string };
   acquired?: boolean;
-  ledgerChanged?: { fromHash: string; toHash: string };
+  /** Tamper evidence: the ledger hash changed. `viaHash`: a hash in between,
+   *  when two changes were seen (#854: both gates of a cross-plane re-entry). */
+  ledgerChanged?: { fromHash: string; viaHash?: string; toHash: string };
   /** #854: on a `held` verdict, the hold that refused the call — the
    *  generation (pid instance, namespaces, write token) a cross-plane proof
    *  must re-confirm before re-entering it. Never echoed in a message. */
@@ -2539,7 +2541,9 @@ export function createInterceptor(
       })) ?? null;
       if (leaseGate?.ledgerChanged) {
         log.warn(
-          `[shieldcortex] DECISIONS.md changed since last read (${leaseGate.ledgerChanged.fromHash.slice(0, 12)} → ${leaseGate.ledgerChanged.toHash.slice(0, 12)}) — tamper evidence, review the ledger`,
+          `[shieldcortex] DECISIONS.md changed since last read (${leaseGate.ledgerChanged.fromHash.slice(0, 12)} → ` +
+          (leaseGate.ledgerChanged.viaHash ? `${leaseGate.ledgerChanged.viaHash.slice(0, 12)} → ` : '') +
+          `${leaseGate.ledgerChanged.toHash.slice(0, 12)}) — tamper evidence, review the ledger`,
         );
       }
       if (leaseGate && leaseGate.decision.verdict !== 'allow') {

@@ -28,11 +28,13 @@
  *      path runs as this gateway's user, has a recognised Claude CLI launch
  *      shape (claudeArgs: the native `claude`, or `node <claude script>`; a
  *      shell, another interpreter or any other program is `other`), and its
- *      whole argv (read NUL-split from /proc, empty positions kept) is the
- *      Claude CLI argv the `claude-cli` backend generates
- *      (CLAUDE_GENERATED_OPTIONS: every token consumed by a known option of
- *      its exact arity; any unknown option or stray token anywhere is
- *      `other`), with exactly ONE session option (`--session-id X` /
+ *      whole argv (read NUL-split from /proc, empty positions kept) parses
+ *      in the supported option grammar of the backend's binding-capable
+ *      launch shapes (CLAUDE_GENERATED_OPTIONS: every token consumed by a
+ *      known option of its exact arity; any unknown option or stray token
+ *      anywhere is `other`). That is an option grammar, not the exact
+ *      invocation: option order, required print settings and most values
+ *      are not checked. It has exactly ONE session option (`--session-id X` /
  *      `--resume X` / `-r X`), the SAME id X on every hop; none carries
  *      `--fork-session`; and sc-HMAC(X) is exactly the lease holder. These
  *      are CURRENTLY SAMPLED process observations, not launch provenance:
@@ -257,9 +259,11 @@ function claudeArgs(argv: string[]): string[] | null {
 }
 
 /**
- * The COMPLETE grammar of the Claude CLI argv OpenClaw 2026.12.2's
- * `claude-cli` backend generates — every option, with its arity, that can
- * appear on a CLI child it starts, on either launch path:
+ * The supported option grammar of the BINDING-CAPABLE Claude CLI launch
+ * shapes OpenClaw 2026.12.2's `claude-cli` backend generates — every option,
+ * with its arity, that can appear on a CLI child it starts as a bound
+ * session, on either launch path (a grammar, not the exact invocation:
+ * option order and most values are not checked):
  *   - the supervisor path: `buildCliArgs` (helpers-*.mjs) over the backend's
  *     `args`/`resumeArgs` (CLAUDE_CLI_DEFAULT_ARGS, cli-backend-*.mjs) after
  *     the bundle-MCP injection (`--strict-mcp-config --mcp-config <file>`,
@@ -283,7 +287,11 @@ function claudeArgs(argv: string[]): string[] | null {
  * as OpenClaw itself treats them — NODE_CLI_OMIT_VARIADIC_ARGS,
  * execute.runtime-*.mjs) takes the next token and then every following token
  * that is not option-like. The backend generates no positional (the prompt
- * goes over stdin; `@` images are not argv).
+ * goes over stdin; `@` images are not argv). Not included, by design: the
+ * isolated side-question rewrite (resolveClaudeCliSideQuestionExecutionArgs:
+ * `--safe-mode`, `--no-session-persistence`, `--max-turns`, …) — such a run
+ * strips the session flag and persists nothing, so it never binds a session
+ * this bridge could re-enter; it is refused.
  */
 type Arity = 0 | 1 | 'n';
 const CLAUDE_GENERATED_OPTIONS: ReadonlyMap<string, Arity> = new Map<string, Arity>([
@@ -308,7 +316,7 @@ const validIdToken = (v: string | undefined): v is string =>
  * Claude session ids a hop names (one entry per session OPTION, so a repeated
  * option counts twice), and whether it forks. Null: the hop is not a
  * recognised Claude CLI shape (claudeArgs). `bad`: the argv is not entirely
- * the backend's grammar — every token must be consumed by an option of
+ * the supported grammar — every token must be consumed by an option of
  * CLAUDE_GENERATED_OPTIONS with its exact arity (`--opt=value` only for a
  * long option that takes a value), and anything else ANYWHERE (an unknown
  * option, `--`, a flag given a value, a missing value, a token no option
@@ -379,7 +387,7 @@ type LaunchChain =
  * Only recognised Claude CLI shapes count (claudeArgs); a hop of any other
  * shape is not-launched. A `node -r preload cli.js …` launcher is not one
  * (interpreter options before the script) and is refused. So is a hop whose
- * argv is not entirely the backend's grammar (claudeSessionArgs `bad`): with
+ * argv is not entirely the supported grammar (claudeSessionArgs `bad`): with
  * an option the grammar does not know, the parse cannot say which tokens are
  * options, so it is not the argv the backend generates.
  */
@@ -468,7 +476,7 @@ function nativeSessionIds(entry: unknown): string[] | null {
 
 type LiveBinding =
   | { kind: 'stale' }          // not this incarnation, malformed, pending fork, or conflicting fields
-  | { kind: 'legacy' }         // named only in a field an older OpenClaw wrote (cliSessionIds alone, claudeCliSessionId)
+  | { kind: 'legacy' }         // named only in a legacy field (cliSessionIds alone, claudeCliSessionId): no structured binding
   | { kind: 'unbound' }        // live, but no current claude-cli binding
   | { kind: 'bound'; id: string };
 
@@ -545,13 +553,18 @@ const STORE_UNREADABLE = 'the host session store could not be read';
 const INCONCLUSIVE = 'the host session store listing was incomplete or malformed, so uniqueness could not be checked';
 
 const STALE = "this session's record of that CLI session is stale or pending (a reset or fork since it was written)";
-const LEGACY = "this session's CLI session was recorded by an older OpenClaw in a field this check does not trust";
+const LEGACY = "this session's record names that CLI session only in a legacy field, without the structured binding this check requires";
 const PATH_CHANGED = "the holder's launch path changed while it was being checked";
 
 export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promise<CrossPlaneProof> {
   try {
     const { held, host } = input;
-    if (!held || typeof held.holder !== 'string' || !SESSION_KEY_RE.test(held.holder) || !validPid(held.pid)) return OTHER;
+    if (!held || typeof held.holder !== 'string' || !SESSION_KEY_RE.test(held.holder)) return OTHER;
+    // A writer that could not identify its holder records NO pid on purpose
+    // (PID_UNVERIFIED): say that, before the absent pid reads as "not a CLI
+    // child".
+    if (held.pidNs === PID_UNVERIFIED) return unproven("the hold's writer could not identify its long-lived holder process");
+    if (!validPid(held.pid)) return OTHER;
     const pid = held.pid;
 
     // 0. Linux only: elsewhere argv cannot be read losslessly (header).
@@ -569,7 +582,6 @@ export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promis
     const recorded = nonBlank(held.pidNs);
     if (!recorded) return unproven('the hold does not record which pid namespace its pid belongs to');
     if (recorded === NS_UNKNOWN) return unproven("the hold's writer could not read its pid namespace");
-    if (recorded === PID_UNVERIFIED) return unproven("the hold's writer could not identify its long-lived holder process");
     const view = (input.procView ?? readProcView)();
     if (!view.pidNs) return unproven("this gateway's pid namespace could not be read");
     if (view.pidNs !== recorded) return unproven('the holder runs in a different pid namespace');

@@ -206,10 +206,11 @@ export const NS_UNKNOWN = 'unknown';
  * #854 (SF-1): the namespace marker a writer stamps when it could NOT
  * identify its long-lived holder process through an authenticated procfs
  * (the installed hook: its /proc view is not its own pid namespace's, or the
- * ancestor walk did not reach a persistent harness). The recorded pid is
- * then not evidence of anything: no start time is recorded, every reader
- * binds the hold until its TTL (holderLiveness), and the cross-plane proof is
- * unproven. Never a guessed pid presented as the holder.
+ * ancestor walk did not reach a persistent harness). Such a record carries NO
+ * pid (`pid: null`) and no start time — nothing any reader could signal or
+ * reap: this reader binds it until its TTL (holderLiveness), the cross-plane
+ * proof is unproven, and a pre-#854 reader, which ignores the marker, finds
+ * no pid and binds it too (its #438 rule: an absent pid stays held).
  */
 export const PID_UNVERIFIED = 'unverified';
 
@@ -385,7 +386,8 @@ function signalAlive(pid: number | null | undefined): boolean | undefined {
 }
 
 /**
- * #854: the namespace/start-time fields a NEW writer stamps on its record.
+ * #854: the namespace/start-time fields a NEW writer stamps on its record
+ * (a verified holder; an unverified one gets UNVERIFIED_PINS and no pid).
  *
  * On Linux both namespaces are always recorded: a link that cannot be read
  * is recorded as NS_UNKNOWN, never omitted, so a reader can tell "this writer
@@ -394,18 +396,10 @@ function signalAlive(pid: number | null | undefined): boolean | undefined {
  * this writer's procfs indexes its own pid namespace; otherwise it would
  * describe some other task. Off Linux there are no namespaces and nothing is
  * recorded (legacy #438 behaviour).
- *
- * `unverified`: the CALLER could not identify the holder pid soundly (it says
- * so; see PID_UNVERIFIED). On Linux the record then carries the marker in
- * both namespace fields and no start time: binds until TTL.
  */
-function pinHolder(
-  pid: number,
-  unverified = false,
-  platform: NodeJS.Platform = process.platform,
-): Pick<LeaseRecord, 'pidNs' | 'timeNs' | 'pidStart'> {
+const UNVERIFIED_PINS = { pidNs: PID_UNVERIFIED, timeNs: PID_UNVERIFIED } as const;
+function pinHolder(pid: number, platform: NodeJS.Platform = process.platform): Pick<LeaseRecord, 'pidNs' | 'timeNs' | 'pidStart'> {
   if (platform !== 'linux') return {};
-  if (unverified) return { pidNs: PID_UNVERIFIED, timeNs: PID_UNVERIFIED };
   const view = readProcView();
   const pidStart = view.procfsOwn ? pidStartTime(pid) : null;
   return {
@@ -430,7 +424,10 @@ export interface AcquireInput {
   ttlMs?: number;
   reason?: string;
   holderPid?: number;
-  /** The caller could not identify `holderPid` soundly (pinHolder). */
+  /**
+   * The caller could not identify its holder pid soundly (PID_UNVERIFIED):
+   * on Linux the record carries the marker and NO pid (holderPid ignored).
+   */
   holderPidUnverified?: boolean;
 }
 
@@ -458,10 +455,12 @@ export function acquireOrRefreshLease(input: AcquireInput): AcquireResult {
     }
 
     const token = `${nowMs.toString(36)}-${randomBytes(6).toString('hex')}`;
-    const pid = resolveHolderPid(input.holderPid);
     // #854: pin the pid to its namespaces and start time, so a reader in
-    // another namespace, or after the pid is reused, does not misjudge it.
-    const pinned = pinHolder(pid, input.holderPidUnverified === true);
+    // another namespace, or after the pid is reused, does not misjudge it. A
+    // holder the caller could not identify is recorded with NO pid at all.
+    const unverified = input.holderPidUnverified === true && process.platform === 'linux';
+    const pid = unverified ? null : resolveHolderPid(input.holderPid);
+    const pinned = pid === null ? UNVERIFIED_PINS : pinHolder(pid);
     const record: StoredLease = {
       holder: input.self,
       pid,
@@ -566,9 +565,10 @@ export interface LeaseGateOptions {
   ttlMs?: number;
   holderPid?: number;
   /**
-   * #854 (SF-1): the caller could not identify `holderPid` as its long-lived
-   * holder through an authenticated procfs — record it without reapable pid
-   * evidence (PID_UNVERIFIED; binds until TTL). Ignored off Linux.
+   * #854 (SF-1): the caller could not identify its long-lived holder through
+   * an authenticated procfs — record the hold with NO pid and the
+   * PID_UNVERIFIED marker (binds until TTL; `holderPid` ignored). Ignored off
+   * Linux.
    */
   holderPidUnverified?: boolean;
   /**

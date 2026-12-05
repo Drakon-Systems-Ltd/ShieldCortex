@@ -3150,12 +3150,15 @@ export function actionLeaseAdapters(
                 // Tamper evidence (DECISIONS.md changed) seen by EITHER gate
                 // travels with whatever is returned: the first gate already
                 // recorded the new hash, so nothing later would report it.
-                // Seen by BOTH (two edits inside one proof): one span from
-                // the first gate's old hash to the retry's new one, so the
-                // first transition is not dropped from the trail.
+                // Seen by BOTH (two edits inside one proof): the whole trail,
+                // first old hash -> the hash in between -> the retry's new
+                // one, so neither transition is dropped — not even a round
+                // trip back to the first hash (h0 -> h1 -> h0).
                 const first = gate.ledgerChanged;
                 const second = again?.ledgerChanged;
-                const evidence = first && second ? { fromHash: first.fromHash, toHash: second.toHash } : second ?? first;
+                const evidence = first && second
+                  ? { fromHash: first.fromHash, viaHash: first.toHash, toHash: second.toHash }
+                  : second ?? first;
                 const withEvidence = (g: ActionLeaseGate): ActionLeaseGate =>
                   (evidence ? { ...g, ledgerChanged: evidence } : g);
                 if (again?.decision.verdict === 'frozen') return withEvidence(again);
@@ -3180,8 +3183,13 @@ export function actionLeaseAdapters(
                       `${gate.scope} is held (${held.holder}` +
                       (held.pid != null ? `, pid ${held.pid}` : '') +
                       `), and ShieldCortex cannot prove whether that hold is this session's own Claude CLI child: ${proof.why}. ` +
-                      `Refusing rather than guessing (#854) — it may be this session's own hold. It clears when ` +
-                      `that run ends or the hold expires; do not force it.`,
+                      `Refusing rather than guessing (#854) — it may be this session's own hold. ` +
+                      // A hold recorded without a pid (the store's
+                      // PID_UNVERIFIED marker) is never freed when a run
+                      // ends: only its expiry clears it.
+                      (held.pidNs === 'unverified'
+                        ? `It binds until the hold expires; do not force it.`
+                        : `It clears when that run ends or the hold expires; do not force it.`),
                   },
                 };
               }

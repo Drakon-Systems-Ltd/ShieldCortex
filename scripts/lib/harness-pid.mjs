@@ -3,21 +3,29 @@ import { execFileSync } from 'node:child_process';
 import { basename } from 'node:path';
 
 const validPid = (pid) => Number.isInteger(pid) && pid > 1;
+/** A parent link as the process table reports it: any pid, including 0 or 1. */
+const parentLink = (ppid) => Number.isInteger(ppid) && ppid >= 0;
 
-/** Read only process-table ancestry, never an inherited environment hint. */
-export function readAncestor(pid) {
+/**
+ * Read only process-table ancestry, never an inherited environment hint.
+ * A READABLE row is returned whatever its parent is — a process whose parent
+ * is init (PID 1), or that was reparented there, is still a real, readable
+ * candidate (#854 r6). Whether the walk may go on to that parent is the
+ * walk's decision (it never steps to PID 1 itself), not the reader's.
+ */
+export function readAncestor(pid, readFile = readFileSync) {
   try {
     if (process.platform === 'linux') {
-      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const stat = String(readFile(`/proc/${pid}/stat`, 'utf8'));
       const end = stat.lastIndexOf(')');
       if (end < 0) return null;
       const ppid = Number(stat.slice(end + 2).split(/\s+/)[1]);
-      const argv = readFileSync(`/proc/${pid}/cmdline`).toString('utf8').split('\0').filter(Boolean);
-      return validPid(ppid) && argv.length ? { ppid, argv } : null;
+      const argv = Buffer.from(readFile(`/proc/${pid}/cmdline`)).toString('utf8').split('\0').filter(Boolean);
+      return parentLink(ppid) && argv.length ? { ppid, argv } : null;
     }
     const line = execFileSync('ps', ['-o', 'ppid=,args=', '-p', String(pid)], { encoding: 'utf8' }).trim();
     const match = line.match(/^(\d+)\s+(.+)$/);
-    return match && validPid(Number(match[1])) ? { ppid: Number(match[1]), argv: match[2].split(/\s+/) } : null;
+    return match && parentLink(Number(match[1])) ? { ppid: Number(match[1]), argv: match[2].split(/\s+/) } : null;
   } catch {
     return null;
   }
@@ -77,10 +85,21 @@ export function procfsViewIsOwn(readStatus = () => readFileSync('/proc/self/stat
  *     liveness) — true;
  *   - on Linux, only when this process's procfs is its own pid namespace's
  *     (procfsViewIsOwn) AND the walk stopped at a readable, persistent
- *     (non-transient) ancestor. A view of another namespace's numbering, an
- *     ancestor that cannot be read, a transient one with no valid parent, or
- *     a walk that ran out of hops: the harness cannot be identified — false,
- *     and the caller must not record the pid as reapable evidence.
+ *     (non-transient) ancestor — including one whose parent is PID 1 (a
+ *     harness started by init or a service manager, or reparented to it):
+ *     that candidate is the stopping point, and the walk never steps to PID
+ *     1 itself. A view of another namespace's numbering, an ancestor that
+ *     cannot be read, a TRANSIENT one (a shell's `-c`, the hook launcher)
+ *     with no usable next hop, or a walk that ran out of hops: the harness
+ *     cannot be identified — false, and the caller must not record the pid
+ *     as reapable evidence.
+ *
+ * Known limit (availability only, fail closed): when the hook's parent IS
+ * PID 1, or the walk reaches PID 1 only through transient hops, `pid` is the
+ * hook itself or that transient hop — a new number on every call. A harness
+ * that also sends no session id (the hook's `ppid:<pid>` identity fallback)
+ * then gets a new identity per call, and its own earlier unverified hold
+ * refuses it until that hold expires. Claude Code always sends a session id.
  */
 export function resolveHarnessHolder({
   parentPid = process.ppid,
