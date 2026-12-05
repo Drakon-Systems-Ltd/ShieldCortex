@@ -14,7 +14,7 @@ import { actionLeaseAdapters } from '../../plugins/openclaw/index.js';
 import * as defence from '../defence/index.js';
 import { leaseIdentityFor } from '../defence/iron-dome/session-lease-identity.js';
 import { releaseToolCallLease } from '../defence/iron-dome/session-lease-store.js';
-import { proveCrossPlaneHolder, type ProcessInfo } from '../defence/iron-dome/session-lease-cross-plane.js';
+import { proveCrossPlaneHolder, resolveOpenClawInstallRoot, type ProcessInfo } from '../defence/iron-dome/session-lease-cross-plane.js';
 
 /**
  * #854 — one session, two enforcement planes, ONE lease identity.
@@ -784,5 +784,403 @@ describe('#854 r2 — proveCrossPlaneHolder: launch chain, namespace, store read
       await expect(prove(direct, { store }).result)
         .resolves.toEqual({ verdict: 'unproven', why: 'the host session store could not be read' });
     });
+  });
+});
+
+/**
+ * #854 relay (owner decision, 5 Dec): OpenClaw 2026.12.2 starts an agent
+ * turn's Claude CLI through its own process relay — on Linux `node
+ * <install>/dist/process/supervisor/service-child-group-anchor.js`, often
+ * itself started by the spawn broker `node <install>/dist/process/
+ * spawn-broker/worker.js` — and neither hop names a session. That path is
+ * recognised EXACTLY (exact argv, the gateway's own executable and user,
+ * exact parents); every other shape keeps the result the 2 Dec launch-chain
+ * rule gives. A fake process table, executable reader, realpath and install
+ * root stand in for the host.
+ */
+describe('#854 relay — OpenClaw relay hops are recognised exactly', () => {
+  const GATEWAY = 1000;
+  const NS = 'pid:[4026531836]';
+  const TNS = 'time:[4026531834]';
+  const UID = 1000;
+  const START = 777;
+  const A = '197aad1c-fc24-4a75-90dc-2c57712a7090';
+  const B = '7a7a7a7a-1111-4111-8111-111111111111';
+  const SK = 'agent:main:cron:a:run:1';
+  const SID = '52bc8d3b-2aa5-42ff-a47b-83a5ee4e528c';
+  const keyFor = (id: string) => expectedKey(SALT, id);
+  const claude = (...flags: string[]) => ['node', '/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js', '-p', ...flags];
+
+  const ROOT = '/opt/oc/lib/node_modules/openclaw';
+  const NODE = '/usr/bin/node';
+  const ANCHOR = `${ROOT}/dist/process/supervisor/service-child-group-anchor.js`;
+  const BROKER = `${ROOT}/dist/process/spawn-broker/worker.js`;
+  const anchorArgv = [NODE, ANCHOR];
+  const brokerArgv = [NODE, BROKER];
+
+  /** A process-table row; uids/start default to the gateway's user and the hold's start, exe to the gateway's node. */
+  type Row = { ppid: number; argv: string[]; uids?: number[]; start?: number; exe?: string | null };
+  type Table = Record<number, Row | null>;
+
+  const OTHER_VERDICT = { verdict: 'other' };
+  const SAME = { verdict: 'same', holder: keyFor(A) };
+  const PATH_CHANGED = { verdict: 'unproven', why: "the holder's launch path changed while it was being checked" };
+  const FOREIGN = { verdict: 'unproven', why: "a process on the holder's launch path runs as another user" };
+  const LINUX_ONLY = { verdict: 'unproven', why: 'the holder process cannot be read reliably on this platform (Linux only)' };
+
+  const bound = (id: string) => ({ sessionId: SID, cliSessionBindings: { 'claude-cli': { sessionId: id } } });
+
+  function prove(table: Table, opts: {
+    pid?: number; platform?: NodeJS.Platform; root?: () => string | null; omitRelayEvidence?: boolean;
+    realpath?: Record<string, string | null>; gatewayExe?: string | null;
+    /** Runs during the store read — between the walk and the re-read. */
+    duringStore?: () => void;
+  } = {}) {
+    const read = jest.fn((pid: number): ProcessInfo | null => {
+      const row = table[pid];
+      if (!row) return null;
+      const { exe: _exe, ...info } = row;
+      return { uids: [UID, UID, UID, UID], start: START, ...info };
+    });
+    const readExe = jest.fn((pid: number): string | null => {
+      if (pid === GATEWAY) return opts.gatewayExe === undefined ? NODE : opts.gatewayExe;
+      const row = table[pid];
+      if (!row) return null;
+      return row.exe === undefined ? NODE : row.exe;
+    });
+    const realpath = jest.fn((p: string): string | null => (opts.realpath && p in opts.realpath ? opts.realpath[p] : p));
+    const root = jest.fn(opts.root ?? (() => ROOT));
+    const store = {
+      getSessionEntryAsync: async () => { opts.duringStore?.(); return bound(A); },
+      listSessionEntriesAsync: async () => [{ sessionKey: SK, entry: bound(A) }],
+    };
+    // An untyped input: the relay fields are new, and this suite must load
+    // (and fail by assertion) against sources without them.
+    const input: Record<string, unknown> = {
+      held: { holder: keyFor(A), pid: opts.pid ?? 1002, pidNs: NS, timeNs: TNS, pidStart: START },
+      host: { sessionId: SID, sessionKey: SK, agentId: 'main' },
+      store,
+      keyFor,
+      gatewayPid: GATEWAY,
+      readProcess: read,
+      procView: () => ({ pidNs: NS, timeNs: TNS, procfsOwn: true }),
+      platform: opts.platform ?? 'linux',
+      uid: UID,
+      ...(opts.omitRelayEvidence ? {} : { openclawRoot: root, readExe, realpath }),
+    };
+    return { read, readExe, realpath, root, result: proveCrossPlaneHolder(input as never) };
+  }
+
+  /** gateway -> anchor -> claude */
+  const viaAnchor = (anchor: Partial<Row> = {}, holder: Partial<Row> = {}): Table => ({
+    1002: { ppid: 1001, argv: claude('--session-id', A), ...holder },
+    1001: { ppid: GATEWAY, argv: anchorArgv, ...anchor },
+  });
+  /** gateway -> broker -> anchor -> claude */
+  const viaBroker = (broker: Partial<Row> = {}, anchor: Partial<Row> = {}): Table => ({
+    1002: { ppid: 1001, argv: claude('--session-id', A) },
+    1001: { ppid: 1500, argv: anchorArgv, ...anchor },
+    1500: { ppid: GATEWAY, argv: brokerArgv, ...broker },
+  });
+
+  describe('accepted: the two relay topologies', () => {
+    it('gateway -> anchor -> claude, bound in the store: same', async () => {
+      await expect(prove(viaAnchor()).result).resolves.toEqual(SAME);
+    });
+
+    it('gateway -> spawn broker -> anchor -> claude, bound in the store: same', async () => {
+      await expect(prove(viaBroker()).result).resolves.toEqual(SAME);
+    });
+
+    it('--resume on the holder is the one session too: same', async () => {
+      await expect(prove(viaAnchor({}, { argv: claude('--resume', A) })).result).resolves.toEqual(SAME);
+    });
+
+    it('every relay hop is re-read (argv and executable) after the store reads', async () => {
+      const { read, readExe, result } = prove(viaBroker());
+      await expect(result).resolves.toEqual(SAME);
+      // Walk: holder and anchor (direct rule), broker (relay); then the re-read of all three.
+      expect(read.mock.calls.map(([p]) => p)).toEqual([1002, 1001, 1500, 1002, 1001, 1500]);
+      // Walk: gateway once, anchor, broker; re-read: anchor, broker.
+      expect(readExe.mock.calls.map(([p]) => p)).toEqual([GATEWAY, 1001, 1500, 1001, 1500]);
+    });
+  });
+
+  describe('refused: the anchor hop is not exactly the anchor', () => {
+    it('the anchor script under a different root: other', async () => {
+      const t = viaAnchor({ argv: [NODE, '/opt/other/lib/node_modules/openclaw/dist/process/supervisor/service-child-group-anchor.js'] });
+      await expect(prove(t).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it('the same basename in another directory of the install: other', async () => {
+      await expect(prove(viaAnchor({ argv: [NODE, `${ROOT}/dist/service-child-group-anchor.js`] })).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it('a relative script path: other', async () => {
+      const t = viaAnchor({ argv: [NODE, 'dist/process/supervisor/service-child-group-anchor.js'] });
+      await expect(prove(t).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it('a script path that is a symlink whose realpath differs: other', async () => {
+      const { result } = prove(viaAnchor(), { realpath: { [ANCHOR]: '/tmp/elsewhere/service-child-group-anchor.js' } });
+      await expect(result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it('a script path that does not resolve: other', async () => {
+      await expect(prove(viaAnchor(), { realpath: { [ANCHOR]: null } }).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it('argv with one extra token, before or after the script: other', async () => {
+      await expect(prove(viaAnchor({ argv: [NODE, ANCHOR, '--inspect'] })).result).resolves.toEqual(OTHER_VERDICT);
+      await expect(prove(viaAnchor({ argv: [NODE, '--no-install', ANCHOR] })).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it('argv missing the script: other', async () => {
+      await expect(prove(viaAnchor({ argv: [NODE] })).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("the anchor's executable is not the gateway's: other", async () => {
+      await expect(prove(viaAnchor({ exe: '/usr/local/bin/node' })).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("the anchor's executable cannot be read: other", async () => {
+      await expect(prove(viaAnchor({ exe: null })).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("the anchor's argv[0] is not the gateway's executable path: other", async () => {
+      await expect(prove(viaAnchor({ argv: ['node', ANCHOR] })).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("the gateway's own executable cannot be read: other", async () => {
+      await expect(prove(viaAnchor(), { gatewayExe: null }).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("the anchor runs as another user: today's foreign-owner result (unproven)", async () => {
+      await expect(prove(viaAnchor({ uids: [UID, 0, UID, UID] })).result).resolves.toEqual(FOREIGN);
+    });
+
+    it('the anchor\'s parent is neither the gateway nor the broker: other', async () => {
+      const t: Table = { ...viaAnchor({ ppid: 1500 }), 1500: { ppid: GATEWAY, argv: [NODE, `${ROOT}/dist/index.js`] } };
+      await expect(prove(t).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it('an anchor under an anchor: other', async () => {
+      const t: Table = { ...viaAnchor({ ppid: 1500 }), 1500: { ppid: GATEWAY, argv: anchorArgv } };
+      await expect(prove(t).result).resolves.toEqual(OTHER_VERDICT);
+    });
+  });
+
+  describe('refused: the broker hop is not exactly the broker', () => {
+    it('the broker runs as another user: other', async () => {
+      await expect(prove(viaBroker({ uids: [UID, UID, 0, UID] })).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("the broker's parent is not the gateway: other", async () => {
+      await expect(prove(viaBroker({ ppid: 1600 })).result).resolves.toEqual(OTHER_VERDICT);
+      await expect(prove(viaBroker({ ppid: 1 })).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it('two brokers: other', async () => {
+      const t: Table = { ...viaBroker({ ppid: 1600 }), 1600: { ppid: GATEWAY, argv: brokerArgv } };
+      await expect(prove(t).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("the broker's executable is not the gateway's: other", async () => {
+      await expect(prove(viaBroker({ exe: '/usr/local/bin/node' })).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it('the broker script under a different root: other', async () => {
+      const t = viaBroker({ argv: [NODE, '/opt/other/lib/node_modules/openclaw/dist/process/spawn-broker/worker.js'] });
+      await expect(prove(t).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it('broker -> claude without an anchor: other', async () => {
+      const t: Table = {
+        1002: { ppid: 1500, argv: claude('--session-id', A) },
+        1500: { ppid: GATEWAY, argv: brokerArgv },
+      };
+      await expect(prove(t).result).resolves.toEqual(OTHER_VERDICT);
+    });
+  });
+
+  describe('refused: what sits between the anchor and the holder, and the holder itself', () => {
+    it('anchor -> shim -> claude (a launcher below the anchor): other', async () => {
+      const t: Table = {
+        1002: { ppid: 1001, argv: claude('--session-id', A) },
+        1001: { ppid: 1500, argv: ['node', '/usr/bin/claude', '-p', '--session-id', A] },
+        1500: { ppid: GATEWAY, argv: anchorArgv },
+      };
+      await expect(prove(t).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it('anchor -> sh -c -> claude: other', async () => {
+      const t: Table = {
+        1002: { ppid: 1001, argv: claude('--session-id', A) },
+        1001: { ppid: 1500, argv: ['/bin/sh', '-c', `exec node cli.js -p --session-id ${A}`] },
+        1500: { ppid: GATEWAY, argv: anchorArgv },
+      };
+      await expect(prove(t).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it('anchor -> claude without a session flag: other', async () => {
+      await expect(prove(viaAnchor({}, { argv: claude('--model', 'opus') })).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it('anchor -> claude naming a different session than the hold: other', async () => {
+      await expect(prove(viaAnchor({}, { argv: claude('--session-id', B) })).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it('anchor -> claude with two session options: other', async () => {
+      await expect(prove(viaAnchor({}, { argv: claude('--session-id', A, '--resume', A) })).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it('anchor -> claude with an option outside the grammar: other', async () => {
+      await expect(prove(viaAnchor({}, { argv: claude('--session-id', A, '--dangerously-skip-permissions') })).result)
+        .resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("anchor -> claude with --fork-session: today's fork result (unproven)", async () => {
+      await expect(prove(viaAnchor({}, { argv: claude('--session-id', A, '--fork-session') })).result).resolves.toEqual({
+        verdict: 'unproven', why: 'it is a forked CLI session, whose new id the host has not recorded yet',
+      });
+    });
+
+    it('the holder pid now names another process instance: today\'s reused result (unproven)', async () => {
+      await expect(prove(viaAnchor({}, { start: START + 1 })).result).resolves.toEqual({
+        verdict: 'unproven', why: 'the holder pid no longer names the process that took the hold',
+      });
+    });
+  });
+
+  describe('refused: the install root', () => {
+    it('the install root cannot be determined: other (the relay is not recognised)', async () => {
+      await expect(prove(viaAnchor(), { root: () => null }).result).resolves.toEqual(OTHER_VERDICT);
+      await expect(prove(viaBroker(), { root: () => null }).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it('a root that is relative or not normalised: other', async () => {
+      await expect(prove(viaAnchor(), { root: () => 'opt/oc/lib/node_modules/openclaw' }).result).resolves.toEqual(OTHER_VERDICT);
+      await expect(prove(viaAnchor(), { root: () => `${ROOT}/` }).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it('a root reader that throws: other', async () => {
+      await expect(prove(viaAnchor(), { root: () => { throw new Error('boom'); } }).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it('without injected evidence, this (non-OpenClaw) process yields no root: other', async () => {
+      await expect(prove(viaAnchor(), { omitRelayEvidence: true }).result).resolves.toEqual(OTHER_VERDICT);
+    });
+  });
+
+  describe('refused: the relay path changes under the proof', () => {
+    it("the anchor's argv changes between the walk and the re-read: unproven (path changed)", async () => {
+      const t = viaAnchor();
+      await expect(prove(t, { duringStore: () => { t[1001] = { ppid: GATEWAY, argv: [NODE, ANCHOR, 'x'] }; } }).result)
+        .resolves.toEqual(PATH_CHANGED);
+    });
+
+    it("the anchor's executable changes between the walk and the re-read: unproven (path changed)", async () => {
+      const t = viaAnchor();
+      await expect(prove(t, { duringStore: () => { t[1001] = { ppid: GATEWAY, argv: anchorArgv, exe: '/tmp/node' }; } }).result)
+        .resolves.toEqual(PATH_CHANGED);
+    });
+
+    it("the broker's parent changes between the walk and the re-read: unproven (path changed)", async () => {
+      const t = viaBroker();
+      await expect(prove(t, { duringStore: () => { t[1500] = { ppid: 1, argv: brokerArgv }; } }).result)
+        .resolves.toEqual(PATH_CHANGED);
+    });
+
+    it('the anchor vanishes before the re-read: unproven (path changed)', async () => {
+      const t = viaAnchor();
+      await expect(prove(t, { duringStore: () => { t[1001] = null; } }).result).resolves.toEqual(PATH_CHANGED);
+    });
+
+    it('the broker vanishes before the re-read: unproven (path changed)', async () => {
+      const t = viaBroker();
+      await expect(prove(t, { duringStore: () => { t[1500] = null; } }).result).resolves.toEqual(PATH_CHANGED);
+    });
+  });
+
+  describe('off Linux: refused with today\'s platform wording', () => {
+    it('darwin: the relay path is unproven, Linux only, and nothing is read', async () => {
+      const { read, readExe, root, result } = prove(viaAnchor(), { platform: 'darwin' });
+      await expect(result).resolves.toEqual(LINUX_ONLY);
+      expect(read).not.toHaveBeenCalled();
+      expect(readExe).not.toHaveBeenCalled();
+      expect(root).not.toHaveBeenCalled();
+    });
+
+    it('win32: the relay path is unproven, Linux only', async () => {
+      await expect(prove(viaBroker(), { platform: 'win32' }).result).resolves.toEqual(LINUX_ONLY);
+    });
+  });
+});
+
+/**
+ * #854 relay: the install root comes from the gateway's own entry script
+ * (realpath, walked up to the NEAREST package.json, which must be OpenClaw's).
+ */
+describe('#854 relay — resolveOpenClawInstallRoot', () => {
+  const enoent = () => Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+  /** A fake filesystem: files by path; realpath through `links`. */
+  function io(files: Record<string, string | Error>, links: Record<string, string> = {}) {
+    return {
+      realpath: (p: string) => links[p] ?? p,
+      readFile: (p: string) => {
+        const f = files[p];
+        if (f === undefined) throw enoent();
+        if (f instanceof Error) throw f;
+        return f;
+      },
+    };
+  }
+  const ROOT = '/opt/oc/lib/node_modules/openclaw';
+  const OC = JSON.stringify({ name: 'openclaw', version: '2026.12.2' });
+
+  it('entry at the package root (openclaw.mjs): the root', () => {
+    expect(resolveOpenClawInstallRoot(`${ROOT}/openclaw.mjs`, io({ [`${ROOT}/package.json`]: OC }))).toBe(ROOT);
+  });
+
+  it('entry under dist/ (no package.json there): walks up to the root', () => {
+    expect(resolveOpenClawInstallRoot(`${ROOT}/dist/entry.js`, io({ [`${ROOT}/package.json`]: OC }))).toBe(ROOT);
+  });
+
+  it('a symlinked entry (a bin shim): the realpath\'s root, not the link\'s', () => {
+    const disk = io({ [`${ROOT}/package.json`]: OC }, { '/usr/local/bin/openclaw': `${ROOT}/openclaw.mjs` });
+    expect(resolveOpenClawInstallRoot('/usr/local/bin/openclaw', disk)).toBe(ROOT);
+  });
+
+  it('the nearest package.json is not OpenClaw\'s: null, even with OpenClaw further up', () => {
+    const disk = io({ [`${ROOT}/dist/package.json`]: JSON.stringify({ type: 'module' }), [`${ROOT}/package.json`]: OC });
+    expect(resolveOpenClawInstallRoot(`${ROOT}/dist/entry.js`, disk)).toBeNull();
+  });
+
+  it('a package.json that cannot be read (not absent): null', () => {
+    const eacces = Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    expect(resolveOpenClawInstallRoot(`${ROOT}/dist/entry.js`, io({ [`${ROOT}/dist/package.json`]: eacces, [`${ROOT}/package.json`]: OC }))).toBeNull();
+  });
+
+  it('malformed or non-object package.json: null', () => {
+    expect(resolveOpenClawInstallRoot(`${ROOT}/openclaw.mjs`, io({ [`${ROOT}/package.json`]: '{nope' }))).toBeNull();
+    expect(resolveOpenClawInstallRoot(`${ROOT}/openclaw.mjs`, io({ [`${ROOT}/package.json`]: '["openclaw"]' }))).toBeNull();
+    expect(resolveOpenClawInstallRoot(`${ROOT}/openclaw.mjs`, io({ [`${ROOT}/package.json`]: '{"name":"openclaw2"}' }))).toBeNull();
+  });
+
+  it('no package.json anywhere up to /: null', () => {
+    expect(resolveOpenClawInstallRoot(`${ROOT}/openclaw.mjs`, io({}))).toBeNull();
+  });
+
+  it('no entry, a relative entry, or an entry that does not resolve: null', () => {
+    const disk = io({ [`${ROOT}/package.json`]: OC });
+    expect(resolveOpenClawInstallRoot(undefined, disk)).toBeNull();
+    expect(resolveOpenClawInstallRoot('', disk)).toBeNull();
+    expect(resolveOpenClawInstallRoot('openclaw.mjs', disk)).toBeNull();
+    expect(resolveOpenClawInstallRoot(`${ROOT}/openclaw.mjs`, { ...disk, realpath: () => null })).toBeNull();
+  });
+
+  it('the root directory itself does not realpath to itself: null', () => {
+    const disk = io({ [`${ROOT}/package.json`]: OC }, { [ROOT]: '/elsewhere/openclaw' });
+    expect(resolveOpenClawInstallRoot(`${ROOT}/openclaw.mjs`, disk)).toBeNull();
   });
 });
