@@ -1820,7 +1820,12 @@ function readLayoutsFrom(open: import('better-sqlite3').Database): InstallIndexL
             `${columns.has('diagnostics_json') ? ' + coalesce(length(CAST(diagnostics_json AS BLOB)), 0)' : ''} AS bytes, ` +
             `CASE WHEN length(CAST(install_records_json AS BLOB)) > @cap THEN NULL ELSE install_records_json END AS install_records_json, ` +
             `CASE WHEN length(CAST(plugins_json AS BLOB)) > @cap THEN NULL ELSE plugins_json END AS plugins_json, ` +
-            `warning, generated_at_ms, ${MIGRATED.map(capped).join(', ')}, ${overCap} AS over_cap, ` +
+            // r18 (Opus r15 NIT-3): `warning` and `generated_at_ms` are capped in
+            // SQL too (still selected by name, as before), so an over-cap value
+            // never reaches this process; `over_cap` marks the row unreadable.
+            `CASE WHEN length(CAST(warning AS BLOB)) > @cap THEN NULL ELSE warning END AS warning, ` +
+            `CASE WHEN length(CAST(generated_at_ms AS BLOB)) > @cap THEN NULL ELSE generated_at_ms END AS generated_at_ms, ` +
+            `${MIGRATED.map(capped).join(', ')}, ${overCap} AS over_cap, ` +
             // r11 (Sol r9 BLOCKER 2): the key's type and value judged by SQLite, never coerced here.
             `${hasKey ? "(typeof(index_key) = 'text' AND index_key = 'installed-plugin-index')" : '0'} AS canonical_key ` +
             `FROM ${LEGACY_INDEX_TABLE}`,

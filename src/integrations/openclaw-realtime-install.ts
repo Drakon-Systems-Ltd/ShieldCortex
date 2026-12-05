@@ -1212,11 +1212,24 @@ export function readManagedPinReplacementEvidence(
  * never `clean` or `healed`.
  */
 export type ManagedManifestRead =
-  | { state: 'present'; file: string; manifest: Record<string, unknown> }
+  | { state: 'present'; file: string; manifest: Record<string, unknown>; binding: ManifestBinding }
   | { state: 'absent'; file: string }
   | { state: 'unknown'; file: string; reason: string; kind: ManagedManifestDoubt };
 
 export type ManagedManifestDoubt = 'unreadable' | 'not-plain' | 'malformed';
+
+/**
+ * PR A r18 (Sol r16 B1): the FIRST no-follow read of a managed manifest,
+ * bound to the descriptor it came from: the raw bytes, their sha256 and the
+ * file's identity (dev, inode, size, mtime) and owner/mode, in the shape of
+ * {@link BoundManifestRead} so {@link boundManifestUnchanged} can compare a
+ * later read against exactly these bytes and this file. The repair carries
+ * it from its preflight to every pre-write checkpoint and writes `bytes` as
+ * its backup — never a reserialisation.
+ */
+export interface ManifestBinding extends BoundManifestRead {
+  bytes: Buffer;
+}
 
 /** Fixed text for a `not-plain` manifest. */
 export const MANIFEST_NOT_PLAIN_TEXT = 'is not a plain file in that project folder (it is a link, not a regular file, or resolves outside the folder)';
@@ -1243,11 +1256,26 @@ export function readManagedManifestAt(projectDir: string): ManagedManifestRead {
   // Read through a no-follow descriptor and confirm it is still a regular
   // file, so a link swapped in after the lstat is refused, not followed.
   let raw: string;
+  let binding: ManifestBinding;
   try {
     const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     try {
-      if (!fs.fstatSync(fd).isFile()) return unknown(MANIFEST_NOT_PLAIN_TEXT, 'not-plain');
-      raw = fs.readFileSync(fd, 'utf-8');
+      const fst = fs.fstatSync(fd);
+      if (!fst.isFile()) return unknown(MANIFEST_NOT_PLAIN_TEXT, 'not-plain');
+      const bytes = fs.readFileSync(fd);
+      raw = bytes.toString('utf-8');
+      binding = {
+        bytes,
+        text: raw,
+        dev: fst.dev,
+        ino: fst.ino,
+        size: fst.size,
+        mtimeMs: fst.mtimeMs,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+        uid: fst.uid,
+        gid: fst.gid,
+        mode: fst.mode,
+      };
     } finally {
       fs.closeSync(fd);
     }
@@ -1266,7 +1294,7 @@ export function readManagedManifestAt(projectDir: string): ManagedManifestRead {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return unknown('is not a JSON object', 'unreadable');
   const bad = malformedPinField(value as Record<string, unknown>);
   if (bad) return unknown(`has ${bad}, so its pins cannot be judged`, 'malformed');
-  return { state: 'present', file, manifest: value as Record<string, unknown> };
+  return { state: 'present', file, manifest: value as Record<string, unknown>, binding };
 }
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
@@ -1368,7 +1396,7 @@ function realtimeProjectsOnDisk(home: string): 'none' | 'some' | 'unknown' {
 export type ManagedManifestSource = 'selected' | 'dangling-record';
 
 export type SelectedManagedManifest =
-  | { state: 'present'; source: ManagedManifestSource; projectDir: string; file: string; manifest: Record<string, unknown> }
+  | { state: 'present'; source: ManagedManifestSource; projectDir: string; file: string; manifest: Record<string, unknown>; binding: ManifestBinding }
   /** Confirmed: nothing installed, the selected copy is in no managed project, or that project has no package.json. */
   | { state: 'absent'; why: 'not-installed' | 'not-managed' | 'no-manifest'; source?: ManagedManifestSource; file?: string }
   /** `selection`: which copy OpenClaw selected is unknown. `project`: its project could not be located. `manifest`: its package.json could not be read. */
@@ -1388,7 +1416,7 @@ export function readSelectedManagedManifest(
   const s = evidence.selected;
   const at = (projectDir: string, source: ManagedManifestSource): SelectedManagedManifest => {
     const r = readManagedManifestAt(projectDir);
-    if (r.state === 'present') return { state: 'present', source, projectDir, file: r.file, manifest: r.manifest };
+    if (r.state === 'present') return { state: 'present', source, projectDir, file: r.file, manifest: r.manifest, binding: r.binding };
     if (r.state === 'absent') return { state: 'absent', why: 'no-manifest', source, file: r.file };
     return { state: 'unknown', why: 'manifest', reason: r.reason, source, file: r.file, kind: r.kind };
   };
@@ -1453,6 +1481,12 @@ export interface ManagedPinEvidence {
   manifest: Record<string, unknown> | null;
   /** Where `manifest` came from ('' when null). */
   sourceText: string;
+  /**
+   * r18: the byte/identity binding of `manifest`'s first read — only when it
+   * is the selected (or dangling-record) project's own manifest. A manifest
+   * that stands in only to convict has none, so nothing can be written from it.
+   */
+  binding: ManifestBinding | null;
 }
 
 export function readManagedPinEvidence(
@@ -1460,15 +1494,15 @@ export function readManagedPinEvidence(
   evidence: { selected: SelectedRealtimeInstall } = readManagedPinReplacementEvidence(home),
 ): ManagedPinEvidence {
   const read = readSelectedManagedManifest(home, evidence);
-  if (read.state === 'present') return { read, manifest: read.manifest, sourceText: MANAGED_MANIFEST_SOURCE_TEXT[read.source] };
+  if (read.state === 'present') return { read, manifest: read.manifest, sourceText: MANAGED_MANIFEST_SOURCE_TEXT[read.source], binding: read.binding };
   if (read.state === 'unknown' && read.why === 'selection') {
     const onDisk = resolveRealtimeProjectDir(home);
     const alt = onDisk ? readManagedManifestAt(onDisk) : null;
     if (alt?.state === 'present' && findEoverrideRiskPins(alt.manifest).length > 0) {
-      return { read, manifest: alt.manifest, sourceText: 'a managed project on disk (which copy OpenClaw selected could not be told)' };
+      return { read, manifest: alt.manifest, sourceText: 'a managed project on disk (which copy OpenClaw selected could not be told)', binding: null };
     }
   }
-  return { read, manifest: null, sourceText: '' };
+  return { read, manifest: null, sourceText: '', binding: null };
 }
 
 /**
