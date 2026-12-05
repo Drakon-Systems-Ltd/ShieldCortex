@@ -4638,7 +4638,8 @@ describe('PR A r18: one gate for every side effect — the byte chain from the f
       '  - version-drifted now: peer (1.0.0→2.0.0)',
       '  - stripping override-shadowed peer pin(s): peer (re-derived at the current override on reinstall)',
     ]);
-    expect(lines[3]).toMatch(/^ {2}- safety backup: ~\/\.openclaw\/npm\/projects\/drakon-systems-shieldcortex-realtime-aaa\/package\.json\.repair-backup-\S+$/);
+    // The progress line names the backup (`~/…` when the home is not reached through a link — a pre-existing display rule).
+    expect(lines[3]).toMatch(/^ {2}- safety backup: \S*\/\.openclaw\/npm\/projects\/drakon-systems-shieldcortex-realtime-aaa\/package\.json\.repair-backup-\S+$/);
     expect(backups(p.root)).toHaveLength(1);
   });
   it('control (SHOULD-FIX): the gate passes — the transcript prints the install command once, after the backup, and the repair heals', async () => {
