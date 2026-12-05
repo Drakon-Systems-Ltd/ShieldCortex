@@ -642,19 +642,21 @@ export type ManagedPinIndexState = PluginInstallIndexState | { state: 'conflict'
  * (:181013–181015). The index itself and every roster row must pass
  * `InstalledPluginIndexSchema` (installed-plugin-index-store-7b12q3Yq.mjs:5),
  * or `parseInstalledPluginIndex` returns null and OpenClaw does not use the
- * index at all. r14: both are held to the strict shapes in
- * openclaw-managed-shapes (unknown fields rejected too). Managed-pin evidence
- * only; main's shared reader is unchanged.
+ * index at all. r14/r15: both are held to the shapes in
+ * openclaw-managed-shapes, which mirror what OpenClaw accepts (an install
+ * record keeps unknown fields, a roster row or the index drops them; a
+ * declared field must have its type and value). Managed-pin evidence only;
+ * main's shared reader is unchanged.
  */
-const NATIVE_REJECTS_RECORDS = 'OpenClaw\'s install index holds an install record that OpenClaw 2026.12.2 does not accept (a `source` or other value it does not know, a missing or unknown field, or a field of the wrong type), and OpenClaw does not load an index like that';
-const NATIVE_REJECTS_INDEX = 'OpenClaw\'s install index does not have the shape OpenClaw 2026.12.2 loads (a missing or unknown field, or a wrong type or value, in the index or in its list of plugins), and OpenClaw does not load an index like that';
+const NATIVE_REJECTS_RECORDS = 'OpenClaw\'s install index holds an install record that OpenClaw 2026.12.2 does not accept (a `source` or other value it does not know, a missing required field, or a field of the wrong type), and OpenClaw does not load an index like that';
+const NATIVE_REJECTS_INDEX = 'OpenClaw\'s install index does not have the shape OpenClaw 2026.12.2 loads (a missing field, or a wrong type or value, in the index or in its list of plugins), and OpenClaw does not load an index like that';
 
 export function readManagedPinIndex(home: string): ManagedPinIndexState {
   const layouts = readInstallIndexLayouts(home);
   if (layouts.state === 'unreadable') return { state: 'unreadable', why: layouts.why };
   const { machine, legacy } = layouts;
   // r12 (Sol r10 B2): the index OpenClaw would load must be one its loader accepts.
-  // r14: and the index and its roster must have OpenClaw's strict shape.
+  // r14/r15: and the index and its roster must have the shape OpenClaw accepts.
   const asState = (r: InstallIndexRowRead): ManagedPinIndexState => {
     if (r.state !== 'ok') return { state: 'unreadable', why: r.why };
     if (!machineStateIndexValueShape(r.native)) return { state: 'conflict', why: NATIVE_REJECTS_INDEX };

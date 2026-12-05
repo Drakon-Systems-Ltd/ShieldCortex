@@ -1491,7 +1491,7 @@ export type InstallIndexRowRead =
      * the machine-state row's parsed `{ revision, index }`, or, for a legacy
      * row, the `{ revision, index }` its migration would write
      * (managed-handoff-runtime.mjs:137238–137276). The managed-pin check
-     * holds it to OpenClaw's strict index shape (openclaw-managed-shapes).
+     * holds it to the index shape OpenClaw accepts (openclaw-managed-shapes).
      */
     native?: unknown;
   }
@@ -1781,7 +1781,7 @@ function readLayoutsFrom(open: import('better-sqlite3').Database): InstallIndexL
       };
     };
     const machineRow = tableExists(open, MACHINE_STATE_TABLE) ? readMachineStateIndexRow(open) : null;
-    // PR A r14: the machine-state value as OpenClaw parses it, for the strict
+    // PR A r14: the machine-state value as OpenClaw parses it, for the
     // index shape (main's reader above keeps only the fields it uses).
     let machineNative: unknown;
     if (machineRow && machineRow.fault === null) {
