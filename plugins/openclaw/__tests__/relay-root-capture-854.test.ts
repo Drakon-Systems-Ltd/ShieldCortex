@@ -77,23 +77,36 @@ describe('#854 relay — the plugin captures the install root at registration', 
     expect(frames.filter((f) => f === PLUGIN_DIR || f.startsWith(`${PLUGIN_DIR}/`))).toEqual([]);
   });
 
-  it('the stack override is restored after register()', () => {
-    const limit = Error.stackTraceLimit;
-    const prepare = Error.prepareStackTrace;
-    registerFromLoader(makeApi());
-    expect(Error.stackTraceLimit).toBe(limit);
-    expect(Error.prepareStackTrace).toBe(prepare);
-  });
+  describe('the stack override never leaks', () => {
+    // Distinctive values set before register(), so a leak (even one left by
+    // an earlier test) cannot match by accident; the originals come back after.
+    const originalLimit = Error.stackTraceLimit;
+    const originalPrepare = Error.prepareStackTrace;
+    const sentinel = (err: Error, sites: NodeJS.CallSite[]) => `${err}\n${sites.map((s) => `    at ${s}`).join('\n')}`;
+    beforeEach(() => {
+      Error.stackTraceLimit = 7;
+      Error.prepareStackTrace = sentinel;
+    });
+    afterEach(() => {
+      Error.stackTraceLimit = originalLimit;
+      Error.prepareStackTrace = originalPrepare;
+    });
 
-  it('the stack override is restored even when reading the frames throws; the capture then gets no frames', () => {
-    const limit = Error.stackTraceLimit;
-    const prepare = Error.prepareStackTrace;
-    __setCallSiteFileReaderForTest(() => { throw new Error('boom'); });
-    expect(() => registerFromLoader(makeApi())).not.toThrow();
-    expect(Error.stackTraceLimit).toBe(limit);
-    expect(Error.prepareStackTrace).toBe(prepare);
-    expect(capture).toHaveBeenCalledTimes(1);
-    expect(capture).toHaveBeenCalledWith([]);
+    it('the stack override is restored after register()', () => {
+      registerFromLoader(makeApi());
+      expect(Error.stackTraceLimit).toBe(7);
+      expect(Error.prepareStackTrace).toBe(sentinel);
+      expect(capture.mock.calls[0][0]).toContain(FAKE_LOADER);
+    });
+
+    it('the stack override is restored even when reading the frames throws; the capture then gets no frames', () => {
+      __setCallSiteFileReaderForTest(() => { throw new Error('boom'); });
+      expect(() => registerFromLoader(makeApi())).not.toThrow();
+      expect(Error.stackTraceLimit).toBe(7);
+      expect(Error.prepareStackTrace).toBe(sentinel);
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(capture).toHaveBeenCalledWith([]);
+    });
   });
 
   it('a cli-metadata or setup-only pass captures nothing', () => {
