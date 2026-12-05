@@ -22,6 +22,7 @@ import { repairOpenClawPlugin, __setRealtimePublishCheckForTest, confirmRealtime
 import { __runQuietForTest } from '../../cli/update.js';
 import { parseNpmViewVersion } from '../openclaw-plugin-spec.js';
 import { __setManagedPinHomeProbeForTest } from '../../integrations/openclaw-plugin-state.js';
+import { nativeIndex } from '../../__tests__/support/openclaw-index-fixture.js';
 
 // PR A r8 (Opus NIT-4): the managed-pin home decision reads an agreeing probe
 // (the OS and invoking-user homes are this suite's home), so the healable
@@ -123,7 +124,7 @@ const recordedNpmInstall = (version: string, extra: Record<string, unknown> = {}
     db.prepare('CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER)').run();
     db.prepare('INSERT INTO config_machine_state VALUES (?, ?, 1)').run('plugins.installedIndex', JSON.stringify({
       revision: 1,
-      index: { generatedAtMs: 1, installRecords: { [ID]: { source: 'npm', version, installPath: dir } }, plugins: [{ pluginId: ID, enabled: true, rootDir: dir }] },
+      index: nativeIndex({ generatedAtMs: 1, installRecords: { [ID]: { source: 'npm', version, installPath: dir } }, plugins: [{ pluginId: ID, enabled: true, rootDir: dir }] }),
     }));
   } finally {
     db.close();

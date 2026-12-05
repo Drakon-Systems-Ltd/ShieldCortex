@@ -29,6 +29,7 @@ import Database from 'better-sqlite3';
 import type { SpawnSyncReturns } from 'child_process';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { expectNoLaunch, installLaunchTripwire, isolateHostEnv } from '../../__tests__/support/openclaw-host-isolation.js';
+import { LEGACY_INDEX_EXTRA_COLUMNS, LEGACY_INDEX_EXTRA_VALUES, nativeIndex, rosterRow } from '../../__tests__/support/openclaw-index-fixture.js';
 
 const tripwire = installLaunchTripwire();
 
@@ -144,11 +145,11 @@ function writeIndex(layout: 'new' | 'legacy', selected: string, version: string)
     if (layout === 'new') {
       db.prepare('CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER)').run();
       db.prepare('INSERT INTO config_machine_state VALUES (?, ?, 1)')
-        .run('plugins.installedIndex', JSON.stringify({ revision: 1, index: { generatedAtMs: 1, installRecords: records, plugins } }));
+        .run('plugins.installedIndex', JSON.stringify({ revision: 1, index: nativeIndex({ generatedAtMs: 1, installRecords: records, plugins }) }));
     } else {
-      db.prepare('CREATE TABLE installed_plugin_index (index_key TEXT PRIMARY KEY, generated_at_ms INTEGER, install_records_json TEXT, plugins_json TEXT, warning TEXT)').run();
-      db.prepare('INSERT INTO installed_plugin_index VALUES (?, 1, ?, ?, NULL)')
-        .run('installed-plugin-index', JSON.stringify(records), JSON.stringify(plugins));
+      db.prepare(`CREATE TABLE installed_plugin_index (index_key TEXT PRIMARY KEY, generated_at_ms INTEGER, install_records_json TEXT, plugins_json TEXT, warning TEXT, ${LEGACY_INDEX_EXTRA_COLUMNS})`).run();
+      db.prepare('INSERT INTO installed_plugin_index VALUES (?, 1, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)')
+        .run('installed-plugin-index', JSON.stringify(records), JSON.stringify(plugins.map(rosterRow)), ...LEGACY_INDEX_EXTRA_VALUES);
     }
   } finally {
     db.close();
@@ -465,7 +466,8 @@ describe.each(['new', 'legacy'] as const)('#260 r13: managed-pin repair rewrites
     const result = await raceAt(selected.root, atTmp, replaceWithNewInode);
 
     expect(result.status).toBe('failed');
-    expect(result.message).toMatch(/package\.json changed while this repair was running; nothing was changed/);
+    // r14 (Sol r12 NIT): after the backup, "the manifest was not rewritten" and the backup is named.
+    expect(result.message).toMatch(/package\.json changed while this repair was running; the manifest was not rewritten\. A safety backup of the contents read earlier is at /);
     expect(fs.lstatSync(manifest).ino).not.toBe(inodeBefore);
     expect(fs.readFileSync(manifest, 'utf-8')).toBe(REPLACEMENT);
     expect(tmps(selected.root)).toEqual([]);
@@ -481,7 +483,8 @@ describe.each(['new', 'legacy'] as const)('#260 r13: managed-pin repair rewrites
     const result = await raceAt(selected.root, atTmp, (m) => fs.writeFileSync(m, REPLACEMENT));
 
     expect(result.status).toBe('failed');
-    expect(result.message).toMatch(/package\.json changed while this repair was running; nothing was changed/);
+    // r14 (Sol r12 NIT): after the backup, "the manifest was not rewritten" and the backup is named.
+    expect(result.message).toMatch(/package\.json changed while this repair was running; the manifest was not rewritten\. A safety backup of the contents read earlier is at /);
     expect(fs.lstatSync(manifest).ino).toBe(inodeBefore);
     expect(fs.readFileSync(manifest, 'utf-8')).toBe(REPLACEMENT);
     expect(tmps(selected.root)).toEqual([]);
@@ -511,7 +514,8 @@ describe.each(['new', 'legacy'] as const)('#260 r13: managed-pin repair rewrites
     });
 
     expect(result.status).toBe('failed');
-    expect(result.message).toMatch(/package\.json changed while this repair was running; nothing was changed/);
+    // r14 (Sol r12 NIT): after the backup, "the manifest was not rewritten" and the backup is named.
+    expect(result.message).toMatch(/package\.json changed while this repair was running; the manifest was not rewritten\. A safety backup of the contents read earlier is at /);
     expect(fs.readFileSync(manifest, 'utf-8')).toBe(sameSize);
     expect(tmps(selected.root)).toEqual([]);
   });
@@ -818,7 +822,7 @@ describe.each(['new', 'legacy'] as const)('#260 r15: dangling record heals, no r
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
       const db = new Database(dbPath);
       db.prepare('CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER)').run();
-      db.prepare('INSERT INTO config_machine_state VALUES (?, ?, 1)').run('plugins.installedIndex', JSON.stringify({ revision: 1, index: { generatedAtMs: 1, installRecords: {}, plugins: [] } }));
+      db.prepare('INSERT INTO config_machine_state VALUES (?, ?, 1)').run('plugins.installedIndex', JSON.stringify({ revision: 1, index: nativeIndex({ generatedAtMs: 1, installRecords: {}, plugins: [] }) }));
       db.close();
     }
     const manifest = path.join(p.root, 'package.json');

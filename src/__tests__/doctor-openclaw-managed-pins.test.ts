@@ -5,6 +5,7 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { checkOpenClawManagedPinDrift } from '../cli/doctor.js';
 import { __setManagedPinHomeProbeForTest } from '../integrations/openclaw-plugin-state.js';
+import { nativeIndex } from './support/openclaw-index-fixture.js';
 
 // PR A r8 (Opus NIT-4): the managed-pin home decision reads an agreeing probe
 // (the OS and invoking-user homes are this suite's home), so the healable
@@ -77,7 +78,7 @@ describe('doctor — OpenClaw managed-pin drift / disabled realtime plugin', () 
       db.prepare('CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER)').run();
       db.prepare('INSERT INTO config_machine_state VALUES (?, ?, 1)').run('plugins.installedIndex', JSON.stringify({
         revision: 1,
-        index: { generatedAtMs: 1, installRecords: { 'shieldcortex-realtime': { source: 'npm', version: '4.32.8', installPath: pkgDir } }, plugins: [{ pluginId: 'shieldcortex-realtime', enabled: true, rootDir: pkgDir }] },
+        index: nativeIndex({ generatedAtMs: 1, installRecords: { 'shieldcortex-realtime': { source: 'npm', version: '4.32.8', installPath: pkgDir } }, plugins: [{ pluginId: 'shieldcortex-realtime', enabled: true, rootDir: pkgDir }] }),
       }));
     } finally {
       db.close();
@@ -179,7 +180,7 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
       db.prepare('CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER)').run();
       db.prepare('INSERT INTO config_machine_state VALUES (?, ?, 1)').run('plugins.installedIndex', JSON.stringify({
         revision: 1,
-        index: { generatedAtMs: 1, installRecords: { [ID]: { source: 'npm', version, installPath: selected } }, plugins: [{ pluginId: ID, enabled: true, rootDir: selected }] },
+        index: nativeIndex({ generatedAtMs: 1, installRecords: { [ID]: { source: 'npm', version, installPath: selected } }, plugins: [{ pluginId: ID, enabled: true, rootDir: selected }] }),
       }));
     } finally {
       db.close();
