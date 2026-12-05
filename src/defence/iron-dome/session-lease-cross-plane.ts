@@ -48,10 +48,12 @@
  *      refuses: OpenClaw's own process relay (relayLaunchChain). On Linux,
  *      OpenClaw 2026.12.2 starts the CLI under that relay when the spawn
  *      asks to own its process tree (its Claude CLI transport always does)
- *      or the gateway runs as a managed service (OPENCLAW_SERVICE_MARKER);
- *      otherwise the CLI is the gateway's direct child and the rule above
- *      applies. The holder passes every per-hop check above, and its parent
- *      is identified exactly as OpenClaw's relay anchor (`node <install>/
+ *      or the gateway runs as a managed service (OPENCLAW_SERVICE_MARKER).
+ *      Launches outside the relay are left to the rule above, as before,
+ *      with nothing assumed about their topology (that route can still go
+ *      through OpenClaw's spawn broker). The holder passes every per-hop
+ *      check above, and its parent is identified exactly as OpenClaw's
+ *      relay anchor (`node <install>/
  *      dist/process/supervisor/service-child-group-anchor.js`, running the
  *      gateway's own executable file as the gateway's user), whose parent is
  *      the gateway or the spawn broker (`node <install>/dist/process/
@@ -108,9 +110,13 @@
  *     hop therefore does not keep agent-run processes out of the holder's
  *     position; that rests on the same-user residual (such a process would
  *     also have to be the recorded holder, i.e. have written the lease).
- *   - the relay's install root is captured once, when the plugin registers
- *     at gateway start (captureOpenClawInstallRoot); a change to the entry
- *     or the tree between gateway start and that capture is not seen.
+ *   - the relay's install root is the entry's install root, confirmed by a
+ *     frame of code V8 actually loaded from that tree at registration
+ *     (captureOpenClawInstallRoot, once per process). It is a path, not an
+ *     identity of a release: the files under it can still change after
+ *     load, and the manifest read's O_NOFOLLOW covers only the last path
+ *     component, not the ancestor directories. When the frames and the
+ *     entry disagree, or no OpenClaw frame is seen, the relay is refused.
  *   - macOS is refused (no lossless argv read in Node there; rule 0), relay
  *     or not. Windows does not use this relay; nothing changes there.
  *
@@ -448,8 +454,10 @@ function readManifestNoFollow(p: string): string {
  * unreadable; malformed), the nearest one is not OpenClaw's, or none is
  * found. Linux paths only (path.posix), whatever the host.
  *
- * Production reads this ONCE, at plugin registration
- * (captureOpenClawInstallRoot), never per proof.
+ * Production reads this ONCE, at plugin registration, and keeps the result
+ * only when a register() caller frame lies under `<root>/dist/`
+ * (resolveLoadedOpenClawInstallRoot, captureOpenClawInstallRoot); never per
+ * proof.
  *
  * Not covered (null or a different root, so the relay stays refused): an
  * install converted to OpenClaw's release launcher (the entry names the
@@ -491,30 +499,81 @@ export function resolveOpenClawInstallRoot(
   }
 }
 
+type RootIo = { realpath?: (p: string) => string | null; readFile?: (p: string) => string };
+
+/**
+ * True when at least one of `frames` is a file under `<root>/dist/`: an
+ * absolute, normalised Linux path that starts with `<root>/dist/` (a plain
+ * prefix ending in a separator, so `<root>-old/dist/...` or
+ * `<root>/distx/...` never match) and whose realpath is itself. `root` is
+ * already canonical (resolveOpenClawInstallRoot checks realpath(root) ===
+ * root). Anything that is not such a string is ignored.
+ */
+function loadedFromTree(root: string, frames: unknown, realpath: (p: string) => string | null): boolean {
+  if (!Array.isArray(frames)) return false;
+  const posix = path.posix;
+  const prefix = `${posix.join(root, 'dist')}/`;
+  return frames.some((f) => typeof f === 'string' && posix.isAbsolute(f) && posix.normalize(f) === f
+    && f.startsWith(prefix) && realpath(f) === f);
+}
+
+/**
+ * The relay exception's install root: the entry's install root
+ * (resolveOpenClawInstallRoot), confirmed by a frame of code V8 actually
+ * loaded from that tree at registration. `frames` are the file paths of the
+ * frames that called the OpenClaw plugin's `register()`, collected
+ * synchronously there, with ShieldCortex's own plugin files left out.
+ * OpenClaw calls `register()` synchronously from its own dist
+ * (runPluginRegistration in dist/setup-registry-*.mjs, reached from
+ * runPluginRegisterSyncInRegistry in dist/loader-runtime-load-*.mjs), so on
+ * a real gateway a frame under `<root>/dist/` is on that stack. The root
+ * counts only if loadedFromTree holds for it; otherwise — no frames, no
+ * OpenClaw frame, or frames from a different tree than the entry now
+ * resolves to (the entry changed before this ran) — null. Not exported from
+ * the defence barrel.
+ */
+export function resolveLoadedOpenClawInstallRoot(frames: unknown, entry: unknown = process.argv[1], io: RootIo = {}): string | null {
+  const root = resolveOpenClawInstallRoot(entry, io);
+  if (root === null) return null;
+  try {
+    return loadedFromTree(root, frames, io.realpath ?? realpathOrNull) ? root : null;
+  } catch {
+    return null;
+  }
+}
+
 /** undefined: never captured; null: captured, not determinable. */
 let capturedRoot: string | null | undefined;
 
 /**
- * Resolve this gateway's OpenClaw install root ONCE and keep it for the
- * process lifetime. The OpenClaw plugin calls this when it registers, at
- * gateway start; a proof only ever reads the captured value, so a later
- * change to the entry symlink or the tree on disk cannot move the root away
- * from the tree the gateway loaded. The first call wins; later calls (with
- * or without arguments) return the captured value. The arguments exist for
- * tests only; production passes none (the entry is `process.argv[1]`).
- *
- * Known limit: a change to the entry or the tree between gateway start and
- * this call (the plugin's registration, after the defence module loads) is
- * not seen.
+ * The memoised capture behind captureOpenClawInstallRoot, with the entry and
+ * filesystem injectable for tests. Not exported from the defence barrel;
+ * production goes through captureOpenClawInstallRoot (entry =
+ * `process.argv[1]`). The first call wins, whatever later calls pass.
  */
-export function captureOpenClawInstallRoot(
-  entry?: unknown,
-  io?: { realpath?: (p: string) => string | null; readFile?: (p: string) => string },
-): string | null {
+export function captureOpenClawInstallRootFrom(frames: unknown, entry?: unknown, io?: RootIo): string | null {
   if (capturedRoot === undefined) {
-    capturedRoot = entry === undefined && io === undefined ? resolveOpenClawInstallRoot() : resolveOpenClawInstallRoot(entry, io);
+    capturedRoot = resolveLoadedOpenClawInstallRoot(frames, entry === undefined ? process.argv[1] : entry, io ?? {});
   }
   return capturedRoot;
+}
+
+/**
+ * Resolve this gateway's OpenClaw install root ONCE and keep it for the
+ * process lifetime (resolveLoadedOpenClawInstallRoot: the entry's install
+ * root, confirmed by a frame of code V8 actually loaded from that tree at
+ * registration). The OpenClaw plugin calls this once the defence module has
+ * loaded, with the caller frames it collected synchronously in its
+ * `register()`; a proof only ever reads the captured value, so a later
+ * change to the entry symlink or the tree on disk cannot move the root. If
+ * the entry changed between gateway start and this call, the frames
+ * (collected earlier, from the loaded code) no longer fall under the tree
+ * the entry names, and the capture is null: the relay stays refused. The
+ * first call wins; later calls return the captured value. Takes only the
+ * frame list.
+ */
+export function captureOpenClawInstallRoot(frames: readonly string[]): string | null {
+  return captureOpenClawInstallRootFrom(frames);
 }
 
 /** The captured root, or null when never captured (the relay is then not recognised). */
@@ -779,9 +838,10 @@ function gatewayExecutable(gatewayPid: number, ev: RelayEvidence): ExeIdentity |
  * asks to own its process tree (`ownProcessTree`: the Claude CLI transport,
  * createClaudeCliProcessOwner → createOwnedStdioProcess, always does) or the
  * gateway runs as a managed service (`OPENCLAW_SERVICE_MARKER`, set in the
- * service environment). Otherwise — e.g. the supervisor path of a foreground
- * gateway — the CLI is the gateway's direct child and the direct rule
- * applies.
+ * service environment). Launches outside the relay (e.g. the supervisor path
+ * of a foreground gateway) are left to the direct rule, with nothing assumed
+ * about their topology: that route can still go through the spawn broker
+ * (spawnProcess in dist/spawn-utils-*.mjs).
  *
  * Returns null (the direct rule's not-launched stands, so the proof is
  * `other`) unless ALL of this holds:
@@ -802,8 +862,10 @@ function gatewayExecutable(gatewayPid: number, ev: RelayEvidence): ExeIdentity |
  *     parent is the gateway. Nothing else: not two brokers, not an anchor
  *     under an anchor, not a broker without an anchor, not a launcher or a
  *     shell between the anchor and the CLI;
- *   - the install root was captured and determined (captureOpenClawInstallRoot);
- *     when it was not, the relay path is not recognised.
+ *   - the install root was captured and determined (captureOpenClawInstallRoot:
+ *     the entry's install root, confirmed by a frame of code V8 actually
+ *     loaded from that tree at registration); when it was not, the relay
+ *     path is not recognised.
  * Any read failure on that evidence gives null too, so unreadable
  * relay-only evidence (the root, an executable, a script realpath, the
  * broker's process row) refuses exactly as before (`other`). The holder's and
@@ -815,8 +877,10 @@ function gatewayExecutable(gatewayPid: number, ev: RelayEvidence): ExeIdentity |
  * every one of those qualifiers after the store reads. Nothing an
  * environment variable, plugin config or user-writable file says selects or
  * widens these paths: the root comes from the gateway's own entry script,
- * captured once, and the package.json found there can only confirm it
- * (name `openclaw`), never point elsewhere. Linux paths only (path.posix).
+ * must hold code the gateway loaded (a register() caller frame under
+ * `<root>/dist/`), is captured once, and the package.json found there can
+ * only confirm it (name `openclaw`), never point elsewhere. Linux paths
+ * only (path.posix).
  *
  * Same-user caveat (the residual accepted on 2 Dec): argv is self-reported,
  * so a process running as the gateway's user can present these argv shapes
