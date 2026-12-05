@@ -22,6 +22,7 @@ import {
   realtimePluginPolicyFrom,
   resolveManagedPinScope,
   MANAGED_PIN_CONFIG_LABEL,
+  MANAGED_PIN_ROUTING_KEYS,
   POLICY_EXCLUSION_TEXT,
   type RealtimePluginPolicy,
   findEoverrideRiskPins,
@@ -2824,6 +2825,11 @@ export async function repairOpenClawManagedPins(
     OPENCLAW_CONFIG_PATH: path.join(home, '.openclaw', 'openclaw.json'),
     OPENCLAW_PROFILE: 'default',
   }, home);
+  // PR A r9 (Sol B2): and no key that would run the child somewhere other
+  // than this host (`OPENCLAW_CONTAINER`, see MANAGED_PIN_ROUTING_KEYS). The
+  // scope check above already refused when one is set; this keeps it out of
+  // the children whatever happens in between.
+  for (const key of MANAGED_PIN_ROUTING_KEYS) delete spawnEnv[key];
   const configLabel = MANAGED_PIN_CONFIG_LABEL;
   // PR A r4/r5: ONE snapshot of that config for every pre-check below — the
   // policy and the managed-pin selection's strict rules (which other commands

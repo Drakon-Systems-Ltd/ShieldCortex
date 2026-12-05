@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { createRequire } from 'module';
 import semver from 'semver';
@@ -1489,26 +1490,101 @@ export type InstallIndexRowRead =
  * the legacy `installed-plugin-index` row there only when that key is absent,
  * then drops the table (:137238–137281, `ON CONFLICT(state_key) DO NOTHING`).
  * `legacy` is every row of the legacy table (no `LIMIT`), each with the same
- * size cap. Read-only, in one read transaction.
+ * size cap. Read-only, in one read transaction, of a private copy of the
+ * database (r9, {@link copyLiveDatabasePrivately}): the live file is never
+ * opened.
  */
 export type InstallIndexLayouts =
   | { state: 'unreadable'; why: string }
   | { state: 'ok'; machine: InstallIndexRowRead | null; legacy: InstallIndexRowRead[] };
 
-export function readInstallIndexLayouts(home: string): InstallIndexLayouts {
-  const dbPath = openClawSqlitePath(home);
-  try {
-    fs.lstatSync(dbPath);
-  } catch (err) {
+/**
+ * PR A r9 (Sol B1): a private copy of OpenClaw's live state database for the
+ * managed-pin read. SQLite opens a WAL-mode database read-only by creating
+ * `-shm`/`-wal` files beside it, so opening the live file — even
+ * `readonly: true` — can add files to `~/.openclaw/state` while the check
+ * promises to change nothing. Instead the database file (and its `-wal`, when
+ * there is one) is copied into a fresh `mkdtemp` folder (mode 0700) and the
+ * copy is what gets opened; the folder is removed afterwards. Only regular
+ * files are copied. A copy that fails, or a file whose size or mtime changed
+ * while it was copied (or a `-wal` that appeared or vanished), is
+ * `unreadable`. The live files are only ever read.
+ */
+type PrivateDbCopy =
+  | { state: 'absent' }
+  | { state: 'unreadable'; why: string }
+  | { state: 'ok'; dbPath: string; cleanup: () => void };
+
+const PRIVATE_COPY_FAILED = 'the OpenClaw state database could not be copied for a read-only look (it changed while it was copied, or could not be read)';
+
+function copyLiveDatabasePrivately(dbPath: string): PrivateDbCopy {
+  const missing = (err: unknown): boolean => {
     const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'ok', machine: null, legacy: [] };
-    return { state: 'unreadable', why: 'the OpenClaw state database could not be inspected' };
+    return code === 'ENOENT' || code === 'ENOTDIR';
+  };
+  const look = (file: string): fs.Stats | null | 'error' => {
+    try {
+      return fs.lstatSync(file);
+    } catch (err) {
+      return missing(err) ? null : 'error';
+    }
+  };
+  const db = look(dbPath);
+  if (db === null) return { state: 'absent' };
+  if (db === 'error') return { state: 'unreadable', why: 'the OpenClaw state database could not be inspected' };
+  if (!db.isFile()) return { state: 'unreadable', why: 'the OpenClaw state database is not a regular file' };
+  const walPath = `${dbPath}-wal`;
+  const wal = look(walPath);
+  if (wal === 'error' || (wal !== null && !wal.isFile())) return { state: 'unreadable', why: PRIVATE_COPY_FAILED };
+  const same = (before: fs.Stats | null, after: fs.Stats | null | 'error'): boolean =>
+    after !== 'error'
+    && (before === null
+      ? after === null
+      : after !== null && after.isFile() && after.size === before.size && after.mtimeMs === before.mtimeMs && after.ino === before.ino);
+  let dir: string | null = null;
+  const cleanup = (): void => {
+    if (dir === null) return;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // best effort: a private temp folder
+    }
+    dir = null;
+  };
+  try {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shieldcortex-openclaw-index-'));
+    fs.chmodSync(dir, 0o700);
+    const copy = path.join(dir, 'openclaw.sqlite');
+    fs.copyFileSync(dbPath, copy, fs.constants.COPYFILE_EXCL);
+    if (wal !== null) fs.copyFileSync(walPath, `${copy}-wal`, fs.constants.COPYFILE_EXCL);
+    const copiedDb = fs.lstatSync(copy).size;
+    const copiedWal = wal !== null ? fs.lstatSync(`${copy}-wal`).size : null;
+    if (
+      !same(db, look(dbPath))
+      || !same(wal, look(walPath))
+      || copiedDb !== db.size
+      || (wal !== null && copiedWal !== wal.size)
+    ) {
+      cleanup();
+      return { state: 'unreadable', why: PRIVATE_COPY_FAILED };
+    }
+    return { state: 'ok', dbPath: copy, cleanup };
+  } catch {
+    cleanup();
+    return { state: 'unreadable', why: PRIVATE_COPY_FAILED };
   }
+}
+
+export function readInstallIndexLayouts(home: string): InstallIndexLayouts {
+  const copied = copyLiveDatabasePrivately(openClawSqlitePath(home));
+  if (copied.state === 'absent') return { state: 'ok', machine: null, legacy: [] };
+  if (copied.state === 'unreadable') return { state: 'unreadable', why: copied.why };
   let db: import('better-sqlite3').Database | null = null;
   try {
     const require = createRequireSafe();
     const Database = require('better-sqlite3') as typeof import('better-sqlite3');
-    db = new Database(dbPath, { readonly: true, fileMustExist: true });
+    // r9 (Sol B1): the private copy, never the live file.
+    db = new Database(copied.dbPath, { readonly: true, fileMustExist: true });
     const open = db;
     return open.transaction((): InstallIndexLayouts => {
       const judge = (found: LocatedIndexRow, key?: string): InstallIndexRowRead => {
@@ -1570,6 +1646,7 @@ export function readInstallIndexLayouts(home: string): InstallIndexLayouts {
     } catch {
       // ignore
     }
+    copied.cleanup();
   }
 }
 

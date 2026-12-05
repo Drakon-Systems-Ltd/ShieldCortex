@@ -475,8 +475,32 @@ const SCOPE_TAIL_TEXT = `; this check reads only OpenClaw's default home, ~/.ope
 
 /** The four OpenClaw scope selectors (see {@link resolveManagedPinScope}). */
 const SCOPE_SELECTOR_KEYS = ['OPENCLAW_HOME', 'OPENCLAW_STATE_DIR', 'OPENCLAW_CONFIG_PATH', 'OPENCLAW_PROFILE'] as const;
+/**
+ * PR A r9 (Sol B2): the environment keys that make OpenClaw's CLI run a
+ * command somewhere other than this host. OpenClaw 2026.12.2 has one:
+ * `OPENCLAW_CONTAINER` (container-target-B7CRKqAo.mjs:7
+ * `maybeRunCliInContainer`, called from cli/run-main.js:11
+ * `runCliWithPreparedOutputMode` before any command runs; `--container`
+ * defaults to it) re-runs the command with `podman`/`docker exec` inside that
+ * container. The managed-pin check refuses when it is set (in this
+ * environment or a startup dotenv file it reads), and the step deletes it
+ * from every OpenClaw child it launches.
+ */
+export const MANAGED_PIN_ROUTING_KEYS = ['OPENCLAW_CONTAINER'] as const;
+
+const CONTAINER_ROUTING_TEXT = 'which makes OpenClaw\'s CLI run its commands inside a container instead of on this host';
+
 /** OpenClaw reads at most this much of a dotenv file (dotenv-global-CMTOIwtJ.mjs `MAX_DOTENV_FILE_BYTES`). */
 const MAX_DOTENV_BYTES = 1048576;
+
+/**
+ * PR A r9 (Opus BLOCKER-1): characters that end a line for OpenClaw's dotenv
+ * parser but not for this check (U+2028, U+2029: `^` in a JS multiline
+ * regex), or that this check does not read at all (NUL and every other C0
+ * control except tab, CR and LF). A startup file holding any of them is
+ * `unknown`, whatever it mentions.
+ */
+const DOTENV_UNREAD_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u2028\u2029]/;
 
 /**
  * PR A r8 (Sol B1): the selector assignments in OpenClaw's global dotenv
@@ -488,17 +512,27 @@ const MAX_DOTENV_BYTES = 1048576;
  * a file that cannot be read or is not a regular file, or one larger than
  * OpenClaw reads — is `unknown` (fail closed). Keys match case-insensitively.
  * Fixed text, no host path.
+ *
+ * PR A r9: the container key ({@link MANAGED_PIN_ROUTING_KEYS}) is read the
+ * same way (Sol B2), and a file holding a character in
+ * {@link DOTENV_UNREAD_CHARS} is `unknown` before anything else (Opus
+ * BLOCKER-1: a U+2028 inside a `#` comment line starts an assignment for
+ * OpenClaw's parser).
  */
+type DotenvKey = (typeof SCOPE_SELECTOR_KEYS)[number] | (typeof MANAGED_PIN_ROUTING_KEYS)[number];
 function dotenvSelectorValues(ocHome: string):
-  | { state: 'ok'; values: Array<{ label: string; key: (typeof SCOPE_SELECTOR_KEYS)[number]; value: string }> }
+  | { state: 'ok'; values: Array<{ label: string; key: DotenvKey; value: string }> }
   | { state: 'unknown'; text: string } {
   const files = [
     { label: '~/.openclaw/.env', file: path.join(ocHome, '.openclaw', '.env') },
     { label: '~/.config/openclaw/gateway.env', file: path.join(ocHome, '.config', 'openclaw', 'gateway.env') },
   ];
-  const mention = new RegExp(`(?<![\\w.-])(?:${SCOPE_SELECTOR_KEYS.join('|')})(?![\\w.-])`, 'i');
+  const keys: readonly DotenvKey[] = [...SCOPE_SELECTOR_KEYS, ...MANAGED_PIN_ROUTING_KEYS];
+  const mentionOf = (list: readonly string[]): RegExp => new RegExp(`(?<![\\w.-])(?:${list.join('|')})(?![\\w.-])`, 'i');
+  const mention = mentionOf(keys);
+  const mentionsSelector = mentionOf(SCOPE_SELECTOR_KEYS);
   const assignment = /^\s*(?:export\s+)?([\w.-]+)\s*=\s*('[^'\r\n]*'|"[^"\\\r\n]*"|[^#'"`\r\n]*?)\s*(?:#.*)?$/;
-  const values: Array<{ label: string; key: (typeof SCOPE_SELECTOR_KEYS)[number]; value: string }> = [];
+  const values: Array<{ label: string; key: DotenvKey; value: string }> = [];
   for (const { label, file } of files) {
     const startup = `${label}, which OpenClaw's CLI loads at startup,`;
     let text: string;
@@ -512,13 +546,21 @@ function dotenvSelectorValues(ocHome: string):
       if (code === 'ENOENT' || code === 'ENOTDIR') continue;
       return { state: 'unknown', text: `${startup} could not be read, so whether it moves OpenClaw's home, state, config or profile is unknown` };
     }
+    if (DOTENV_UNREAD_CHARS.test(text)) {
+      return { state: 'unknown', text: `${startup} contains a line separator or control character this check does not read, so whether it moves OpenClaw's home, state, config or profile, or where its commands run, is unknown` };
+    }
     if (!mention.test(text)) continue;
-    const unread = { state: 'unknown' as const, text: `${startup} names OpenClaw's home, state, config or profile setting in a form this check does not read` };
+    const unread = {
+      state: 'unknown' as const,
+      text: mentionsSelector.test(text)
+        ? `${startup} names OpenClaw's home, state, config or profile setting in a form this check does not read`
+        : `${startup} names OpenClaw's container setting in a form this check does not read`,
+    };
     for (const line of text.split(/\r\n|\r|\n/)) {
       if (!line.trim() || /^\s*#/.test(line)) continue;
       const m = assignment.exec(line);
       if (!m) return unread;
-      const key = SCOPE_SELECTOR_KEYS.find((k) => k === m[1].toUpperCase());
+      const key = keys.find((k) => k === m[1].toUpperCase());
       if (!key) {
         if (mention.test(m[1])) return unread;
         continue;
@@ -595,12 +637,20 @@ export function resolveManagedPinScope(
     }
     return { ocHome, explicit };
   };
+  // r9 (Sol B2): a command that would run in a container is not on this host.
+  for (const key of MANAGED_PIN_ROUTING_KEYS) {
+    if (env[key] !== undefined && env[key] !== '') return unknown(`${key} is set, ${CONTAINER_ROUTING_TEXT}`);
+  }
   const fromEnv = selectors(env);
   if ('doubt' in fromEnv) return unknown(fromEnv.doubt);
   const { ocHome, explicit } = fromEnv;
   const dotenv = dotenvSelectorValues(ocHome);
   if (dotenv.state === 'unknown') return unknown(dotenv.text);
   for (const v of dotenv.values) {
+    if ((MANAGED_PIN_ROUTING_KEYS as readonly string[]).includes(v.key)) {
+      if (v.value !== '') return unknown(`${v.label}, which OpenClaw's CLI loads at startup, sets ${v.key}, ${CONTAINER_ROUTING_TEXT}`);
+      continue;
+    }
     if ('doubt' in selectors({ ...env, [v.key]: v.value })) {
       return unknown(`${v.label}, which OpenClaw's CLI loads at startup, sets ${v.key} to a value other than the default`);
     }

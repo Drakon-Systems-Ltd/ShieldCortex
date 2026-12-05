@@ -830,10 +830,14 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
   // as OpenClaw normalises them); a second one is a second answer.
   const entries = (row.row.plugins ?? []).filter((p) => p && policyIdOf(p.pluginId) === REALTIME_PLUGIN_ID);
   if (entries.length > 1) return unknown('OpenClaw\'s install index lists this plugin more than once');
+  // PR A r9 (Sol B3): and not zero — an install record with no roster entry
+  // is not one answer either (the post-install sample reads through here).
+  if (entries.length === 0) return unknown('OpenClaw\'s install index has an install record for this plugin but does not list it among its plugins');
+  // r9 (Opus NIT-1): reachable now that `hasRow` compares normalised ids too.
   const entry = entries.find((p) => p && p.pluginId === REALTIME_PLUGIN_ID);
-  if (entries.length === 1 && !entry) return unknown('OpenClaw\'s install index lists this plugin under a differently written id');
-  const roster = indexPathField(entry?.rootDir);
-  if (entry && roster.kind !== 'path') return unknown('OpenClaw\'s install index lists this plugin without a folder this check can use');
+  if (!entry) return unknown('OpenClaw\'s install index lists this plugin under a differently written id');
+  const roster = indexPathField(entry.rootDir);
+  if (roster.kind !== 'path') return unknown('OpenClaw\'s install index lists this plugin without a folder this check can use');
   const record = row.row.installRecords?.[REALTIME_PLUGIN_ID];
   const recordPath = indexPathField(record?.installPath);
   if (recordPath.kind === 'unknown') return unknown('OpenClaw\'s install record for this plugin has an installPath this check cannot use');
@@ -951,7 +955,7 @@ export function readManagedPinReplacementEvidence(
   }
   const record = index.state === 'ok' ? index.row.installRecords?.[REALTIME_PLUGIN_ID] : undefined;
   const hasRow = index.state === 'ok'
-    && (record !== undefined || !!index.row.plugins?.some((p) => p && p.pluginId === REALTIME_PLUGIN_ID));
+    && (record !== undefined || !!index.row.plugins?.some((p) => p && policyIdOf(p.pluginId) === REALTIME_PLUGIN_ID));
   const noConfig = `${MANAGED_PIN_CONFIG_LABEL} does not exist, so the plugin's policy and load paths cannot be certified`;
   if (config.state === 'missing' && hasRow) return unknown(`${noConfig}, and OpenClaw's install index has an entry for this plugin`);
   if (index.state === 'ok' && hasRow) {
