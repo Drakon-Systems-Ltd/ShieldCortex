@@ -129,7 +129,7 @@ import {
   realtimePluginInstallCommand,
 } from '../setup/openclaw-plugin-spec.js';
 import {
-  managedManifestTarget,
+  managedManifestTargetBound,
   noRecordPinDoor,
   describeUnmeasuredPins,
   homeRelativePath,
@@ -8904,7 +8904,9 @@ export async function checkOpenClawManagedPinDrift(
       return evidence.selected.state === 'unknown' || keep.why === 'unknown' ? withInspect(refused) : refused;
     }
     const projectDir = resolveRealtimeProjectDir(home);
-    const target = managedManifestTarget(home, evidence, projectDir);
+    // PR A r22 (Sol r20 SF1): three-state, as the repair binds it — "not a
+    // plain file" only when observed; an lstat / realpath error is a doubt.
+    const target = managedManifestTargetBound(home, evidence, projectDir);
     if (target.ok) return row;
     // r15: the same door the repair prints when it refuses for this reason.
     // PR A (F4): that door's remedy is an `openclaw plugins install`, so the
@@ -8917,7 +8919,9 @@ export async function checkOpenClawManagedPinDrift(
       fix: 'Check it: `shieldcortex openclaw status`. Repair will not rewrite the managed pins here: ' +
         (target.why === 'folders-disagree'
           ? 'the managed project holding this manifest is not the one holding the copy OpenClaw selected.'
-          : NOT_PLAIN_REFUSAL),
+          : target.why === 'manifest-unverifiable'
+            ? 'the managed project\'s package.json in the folder holding the copy OpenClaw selected could not be verified as a plain file (it could not be inspected).'
+            : NOT_PLAIN_REFUSAL),
     });
   };
   // PR A r3 (Sol B4): `~`-relative against the lexical home or its real path.

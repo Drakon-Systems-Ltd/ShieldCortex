@@ -999,6 +999,52 @@ function recordPathOf(record: unknown):
  * where the shared reader falls through to discovery, this answers `none`
  * with the copies the row names (dangling) — the caller decides from there.
  */
+/**
+ * PR A r22 (Sol r20 B1): is the copy at `dir` THIS plugin? OpenClaw 2026.12.2
+ * takes a single-entry package plugin's effective id from its plugin manifest
+ * (`openclaw.plugin.json` `id`, trimmed), not from the install record that
+ * names the folder; a manifest it cannot load drops the candidate
+ * (dist `managed-handoff-runtime.mjs:179975–179980,180013–180037,182708–182722`).
+ * Its package.json id hints (`openclaw.plugin.id`, `openclaw.channel.id`, the
+ * unscoped package name less a `-provider`/`-plugin` suffix, :179828–179834)
+ * must not contradict it either. `differs`: an id is present and names
+ * another plugin. `unverifiable`: the plugin manifest is missing, unreadable,
+ * not a strict JSON object, or has no id, or a package.json hint field is
+ * unreadable or mistyped. Managed-pin reader only; the shared `readCopyAt`
+ * keeps its contract.
+ */
+function managedCopyIdentity(dir: string): 'same' | 'differs' | 'unverifiable' {
+  const manifest = readJsonObject(path.join(dir, 'openclaw.plugin.json'));
+  if (manifest.state !== 'ok') return 'unverifiable';
+  const id = typeof manifest.value.id === 'string' ? manifest.value.id.trim() : '';
+  if (!id) return 'unverifiable';
+  if (id !== REALTIME_PLUGIN_ID) return 'differs';
+  const pkg = readJsonObject(path.join(dir, 'package.json'));
+  if (pkg.state === 'unreadable') return 'unverifiable';
+  if (pkg.state === 'missing') return 'same';
+  const openclaw = pkg.value.openclaw;
+  if (openclaw !== undefined) {
+    if (!isPlainObject(openclaw)) return 'unverifiable';
+    for (const key of ['plugin', 'channel'] as const) {
+      const sub = openclaw[key];
+      if (sub === undefined) continue;
+      if (!isPlainObject(sub)) return 'unverifiable';
+      if (sub.id === undefined) continue;
+      if (typeof sub.id !== 'string') return 'unverifiable';
+      if (sub.id.trim() && sub.id.trim() !== REALTIME_PLUGIN_ID) return 'differs';
+    }
+  }
+  const name = pkg.value.name;
+  if (name !== undefined) {
+    if (typeof name !== 'string') return 'unverifiable';
+    const unscoped = name.trim().slice(name.trim().lastIndexOf('/') + 1);
+    const suffix = ['-provider', '-plugin'].find((x) => unscoped.endsWith(x) && unscoped.length > x.length);
+    const hint = suffix ? unscoped.slice(0, -suffix.length) : unscoped;
+    if (hint && hint !== REALTIME_PLUGIN_ID) return 'differs';
+  }
+  return 'same';
+}
+
 function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): SelectedRealtimeInstall {
   // PR A r7 (Sol SF2): every unknown here carries one fixed, path-free reason,
   // as both `why` (the preflight's summary) and `note` (the row's text).
@@ -1041,7 +1087,16 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
     // evidence only a missing path (ENOENT) is gone; anything else could not
     // be inspected and never becomes a dangling record ("not installed").
     if (copy.state === 'absent' && !absenceStands(n.dir)) return unknown('the copy OpenClaw\'s install index names could not be read');
-    if (copy.state === 'ok') present.push({ ...n, version: copy.version });
+    if (copy.state === 'ok') {
+      // r22 (Sol r20 B1): a folder holding ANOTHER plugin is a contradiction
+      // in the index's own answer, and one whose identity cannot be read is
+      // not this plugin either — never a selection (every gate and the
+      // postflight read through here).
+      const identity = managedCopyIdentity(n.dir);
+      if (identity === 'differs') return unknown('the copy OpenClaw\'s install index names is a different plugin (its plugin manifest or package names another id)');
+      if (identity === 'unverifiable') return unknown('the copy OpenClaw\'s install index names could not be identified as this plugin (its plugin manifest is missing or could not be read)');
+      present.push({ ...n, version: copy.version });
+    }
   }
   // r16 (Sol r14 B1): `record` is already normalised as OpenClaw uses it (a
   // blank `resolvedVersion` is absent, so `version` speaks), and the version
@@ -1229,6 +1284,12 @@ export type ManagedManifestDoubt = 'unreadable' | 'not-plain' | 'malformed';
  */
 export interface ManifestBinding extends BoundManifestRead {
   bytes: Buffer;
+  /**
+   * r22 (Sol r20 B2): the same descriptor's identity as `BigIntStats` — dev,
+   * inode, size and mtime in ns — exact above 2^53, for the managed step's
+   * comparisons (the numeric fields keep the shared shape).
+   */
+  exact: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint };
 }
 
 /** Fixed text for a `not-plain` manifest. */
@@ -1262,10 +1323,12 @@ export function readManagedManifestAt(projectDir: string): ManagedManifestRead {
     try {
       const fst = fs.fstatSync(fd);
       if (!fst.isFile()) return unknown(MANIFEST_NOT_PLAIN_TEXT, 'not-plain');
+      const big = fs.fstatSync(fd, { bigint: true });
       const bytes = fs.readFileSync(fd);
       raw = bytes.toString('utf-8');
       binding = {
         bytes,
+        exact: { dev: big.dev, ino: big.ino, size: big.size, mtimeNs: big.mtimeNs },
         text: raw,
         dev: fst.dev,
         ino: fst.ino,
@@ -1631,6 +1694,55 @@ export function homeRelativePath(home: string, file: string): string {
  */
 export function quotedHostText(text: string): string {
   return `"${safeForReason(text).replace(/[`"]/g, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`)}"`;
+}
+
+/**
+ * PR A r22 (Sol r20 SF1): {@link managedManifestTarget}'s final check,
+ * three-state: `differs` only for an observed link / non-regular file / other
+ * real path; an lstat or realpath error is `unverifiable`, and so is a second
+ * look that sees nothing definitive. Shared by the repair's gates, its first
+ * bind and Doctor's repair offer (managed-pin only).
+ */
+export function managedTargetFileRecheck(projectDir: string, manifestPath: string): { outcome: 'same' | 'differs' | 'unverifiable'; what: string } {
+  const named = path.join(projectDir, 'package.json');
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(named);
+  } catch {
+    return { outcome: 'unverifiable', what: 'its package.json could not be inspected again' };
+  }
+  if (st.isSymbolicLink() || !st.isFile()) return { outcome: 'differs', what: 'its package.json was replaced (it is now a link or not a regular file)' };
+  let real: string;
+  try {
+    real = fs.realpathSync(named);
+  } catch {
+    return { outcome: 'unverifiable', what: 'its package.json could not be resolved again' };
+  }
+  if (real !== manifestPath) return { outcome: 'differs', what: 'its package.json now resolves to another file' };
+  return { outcome: 'unverifiable', what: 'its package.json could not be confirmed again' };
+}
+
+/**
+ * PR A r22 (Sol r20 SF1): the first bind for the managed-pin repair and
+ * Doctor's offer — {@link managedManifestTarget}, with its non-plain answer
+ * split: `manifest-not-plain-file` only when that was observed,
+ * `manifest-unverifiable` when the file could not be inspected. The shared
+ * function keeps its contract.
+ */
+export function managedManifestTargetBound(
+  home: string,
+  evidence: { selected: SelectedRealtimeInstall },
+  projectDir: string | null,
+): ManagedManifestTarget | { ok: false; why: 'manifest-unverifiable' } {
+  const target = managedManifestTarget(home, evidence, projectDir);
+  if (target.ok || target.why !== 'manifest-not-plain-file' || !projectDir) return target;
+  let verified: string;
+  try {
+    verified = path.join(fs.realpathSync(projectDir), 'package.json');
+  } catch {
+    return { ok: false, why: 'manifest-unverifiable' };
+  }
+  return managedTargetFileRecheck(projectDir, verified).outcome === 'differs' ? target : { ok: false, why: 'manifest-unverifiable' };
 }
 
 /**
