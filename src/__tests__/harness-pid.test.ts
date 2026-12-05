@@ -113,3 +113,62 @@ describe('#854 r5 — the harness pid is evidence only through an authenticated 
       .toEqual({ pid: 30, verified: true });
   });
 });
+
+// #854 r6 (Sol B-1, hosted CI): the READER boundary. A readable row whose
+// parent is PID 1 (a harness started by init or a service manager, or
+// reparented there — every orphan on a host with no child subreaper, e.g. a
+// CI runner) is a real candidate; only the walk decides whether to go on, and
+// it never steps to PID 1 itself. The reader is driven through an injected
+// file reader so the table rows are exact; the pids are above any pid_max, so
+// no real process is read by mistake.
+const r6 = harness as unknown as { readAncestor: (pid: number, readFile?: (p: string, enc?: string) => string | Buffer) => Ancestor | null };
+const procTable = (rows: Record<number, { ppid: number; argv: string[]; comm?: string }>) => (p: string) => {
+  const m = /^\/proc\/(\d+)\/(stat|cmdline)$/.exec(p);
+  const row = m ? rows[Number(m[1])] : undefined;
+  if (!m || !row) throw Object.assign(new Error(`ENOENT ${p}`), { code: 'ENOENT' });
+  return m[2] === 'stat'
+    ? `${m[1]} (${row.comm ?? 'node'}) S ${row.ppid} ${m[1]} ${m[1]} 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 777 0 0`
+    : Buffer.from(`${row.argv.join('\0')}\0`);
+};
+const readerHolder = (rows: Record<number, { ppid: number; argv: string[] }>, parentPid: number) => {
+  const read = (pid: number) => r6.readAncestor(pid, procTable(rows));
+  return holderOf({ parentPid, read, platform: 'linux', viewIsOwn: () => true });
+};
+
+describe('#854 r6 — a readable candidate whose parent is PID 1 is a valid stopping point (reader boundary)', () => {
+  const linuxIt = process.platform === 'linux' ? it : it.skip;
+
+  linuxIt('the reader returns a readable row whose parent is PID 1 (it is not "unreadable")', () => {
+    expect(r6.readAncestor(9000001, procTable({ 9000001: { ppid: 1, argv: ['/usr/bin/node', '/srv/harness.mjs'] } })))
+      .toEqual({ ppid: 1, argv: ['/usr/bin/node', '/srv/harness.mjs'] });
+  });
+
+  linuxIt('a persistent harness whose parent is PID 1 is the verified holder', () => {
+    expect(readerHolder({ 9000001: { ppid: 1, argv: ['/usr/bin/node', '/srv/harness.mjs'] } }, 9000001))
+      .toEqual({ pid: 9000001, verified: true });
+  });
+
+  linuxIt('the same through a transient shell and launcher: the walk stops at the PID-1-parented harness', () => {
+    expect(readerHolder({
+      9000003: { ppid: 9000002, argv: ['/usr/bin/node', '/app/dist/index.js', 'hook', 'pre-tool'] },
+      9000002: { ppid: 9000001, argv: ['/bin/sh', '-c', 'shieldcortex hook pre-tool'] },
+      9000001: { ppid: 1, argv: ['/usr/bin/claude', '--session-id', 'x'] },
+    }, 9000003)).toEqual({ pid: 9000001, verified: true });
+  });
+
+  linuxIt('control: a TRANSIENT candidate whose parent is PID 1 has no usable next hop — unverified, never PID 1', () => {
+    const held = readerHolder({ 9000002: { ppid: 1, argv: ['/bin/sh', '-c', 'shieldcortex hook pre-tool'] } }, 9000002);
+    expect(held).toEqual({ pid: 9000002, verified: false });
+    expect(readerHolder({ 9000003: { ppid: 1, argv: ['/usr/bin/node', '/app/dist/index.js', 'hook', 'pre-tool'] } }, 9000003))
+      .toEqual({ pid: 9000003, verified: false });
+  });
+
+  linuxIt('control: a row that cannot be read is still unreadable (null), and the walk never reads PID 1', () => {
+    const reads: number[] = [];
+    const table = procTable({ 9000002: { ppid: 1, argv: ['/bin/sh', '-c', 'x'] } });
+    const read = (pid: number) => { reads.push(pid); return r6.readAncestor(pid, table); };
+    expect(r6.readAncestor(9000009, table)).toBeNull();
+    holderOf({ parentPid: 9000002, read, platform: 'linux', viewIsOwn: () => true });
+    expect(reads).not.toContain(1);
+  });
+});

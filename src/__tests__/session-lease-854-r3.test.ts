@@ -818,7 +818,9 @@ describe('#854 r4 item 6 — honest reasons', () => {
     const legacy = { sessionId: SID, cliSessionIds: { 'claude-cli': A } };
     const res = await prove(direct, { store: storeOf(legacy, [{ sessionKey: SK, entry: legacy }]) });
     expect(res).toMatchObject({ verdict: 'unproven' });
-    expect(res.why).toMatch(/older OpenClaw/);
+    // r6 (Sol N-1): the field shape proves the structured binding is absent,
+    // not which version wrote the row (r4 matched /older OpenClaw/).
+    expect(res.why).toMatch(/only in a legacy field, without the structured binding/);
     expect(res.why).not.toMatch(/stale or pending/);
   });
 });
@@ -1037,7 +1039,8 @@ describe('#854 r5 item 5 — honest namespace wording (Sol N-1) and one tamper-e
     expect(second).toBeTruthy();
     expect(second?.fromHash).toBe(first?.toHash);
     expect(res?.decision.verdict).toBe('allow');
-    expect(res?.ledgerChanged).toEqual({ fromHash: first?.fromHash, toHash: second?.toHash });
+    // r6 (Sol N-3): the hash in between is kept too (r5 expected only from/to).
+    expect(res?.ledgerChanged).toEqual({ fromHash: first?.fromHash, viaHash: first?.toHash, toHash: second?.toHash });
   });
 
   itTimeNs('the same span travels with the ORIGINAL refusal when the retry fails', async () => {
@@ -1056,6 +1059,105 @@ describe('#854 r5 item 5 — honest namespace wording (Sol N-1) and one tamper-e
     const second = (gates[1] as { ledgerChanged?: { fromHash: string; toHash: string } }).ledgerChanged;
     expect(res?.decision.verdict).toBe('held');
     expect(res?.decision.reason).toBe((gates[0] as Gate)?.decision.reason);
-    expect(res?.ledgerChanged).toEqual({ fromHash: first?.fromHash, toHash: second?.toHash });
+    expect(res?.ledgerChanged).toEqual({ fromHash: first?.fromHash, viaHash: first?.toHash, toHash: second?.toHash });
+  });
+});
+
+// ── fold r6 (seat r4 findings at 9f72e8df) ──────────────────────────────────
+
+describe('#854 r6 item 2 — an unverified hold persists NO pid (Sol SF-1)', () => {
+  itLinux('holderPidUnverified: the record has pid null (the caller\'s holderPid is not written), the marker, no start time', async () => {
+    const pid = await idleChild();
+    evaluateToolCallLease('exec', { command: COMMAND },
+      { self: keyFor('hook'), dir: stateDir, holderPid: pid, holderPidUnverified: true } as never);
+    const rec = record();
+    expect(rec?.pidNs).toBe('unverified');
+    expect(rec?.pidStart).toBeUndefined();
+    expect(rec?.pid).toBeNull();
+  });
+
+  itLinux('the refusal for such a hold names no pid', () => {
+    evaluateToolCallLease('exec', { command: COMMAND },
+      { self: keyFor('hook'), dir: stateDir, holderPid: process.pid, holderPidUnverified: true } as never);
+    const gate = evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('someone-else'), dir: stateDir });
+    expect(gate?.decision.verdict).toBe('held');
+    expect(gate?.decision.reason).toMatch(/could not identify its long-lived holder process/);
+    expect(gate?.decision.reason).not.toMatch(/pid \d/);
+  });
+
+  it('the cross-plane proof keeps the specific reason for a pid-less unverified hold (marker before the absent-pid check)', async () => {
+    const res = await proveCrossPlaneHolder({
+      held: { holder: keyFor(A), pid: null, pidNs: 'unverified', timeNs: 'unverified' },
+      host: { sessionId: SID, sessionKey: SK, agentId: AGENT },
+      store: storeOf(liveEntry(A), [{ sessionKey: SK, entry: liveEntry(A) }]) as never,
+      keyFor,
+      gatewayPid: GATEWAY,
+      readProcess: () => null,
+      pidNamespace: () => NS,
+      procView: () => ({ pidNs: NS, timeNs: TNS, procfsOwn: true }),
+      platform: 'linux',
+      uid: UID,
+    } as unknown as Parameters<typeof proveCrossPlaneHolder>[0]);
+    expect(res).toEqual({ verdict: 'unproven', why: "the hold's writer could not identify its long-lived holder process" });
+  });
+
+  it('control: a pid-less hold WITHOUT the marker is still not a CLI child (other)', async () => {
+    const res = await proveCrossPlaneHolder({
+      held: { holder: keyFor(A), pid: null, pidNs: NS, timeNs: TNS },
+      host: { sessionId: SID, sessionKey: SK, agentId: AGENT },
+      store: storeOf(liveEntry(A), [{ sessionKey: SK, entry: liveEntry(A) }]) as never,
+      keyFor,
+      gatewayPid: GATEWAY,
+      readProcess: () => null,
+      pidNamespace: () => NS,
+      procView: () => ({ pidNs: NS, timeNs: TNS, procfsOwn: true }),
+      platform: 'linux',
+      uid: UID,
+    } as unknown as Parameters<typeof proveCrossPlaneHolder>[0]);
+    expect(res).toEqual({ verdict: 'other' });
+  });
+});
+
+describe('#854 r6 item 3 — the plugin refusal for an unverified hold promises no early clearing (Sol N-2)', () => {
+  const unprovenFor = (why: string) => async () => ({ verdict: 'unproven', why });
+
+  itLinux('unverified: "binds until the hold expires", not "clears when that run ends"; no pid printed', async () => {
+    evaluateToolCallLease('exec', { command: COMMAND },
+      { self: keyFor(A), dir: stateDir, holderPidUnverified: true } as never);
+    const { check } = bridgedPlane({ prove: unprovenFor("the hold's writer could not identify its long-lived holder process") });
+    const res = await check();
+    expect(res?.decision.verdict).toBe('unknown');
+    expect(res?.decision.reason).toMatch(/binds until the hold expires/);
+    expect(res?.decision.reason).not.toMatch(/clears when that run ends/);
+    expect(res?.decision.reason).not.toMatch(/pid \d/);
+  });
+
+  itTimeNs('control: an ordinary unproven hold keeps "clears when that run ends or the hold expires"', async () => {
+    writeRealHold(await idleChild());
+    const { check } = bridgedPlane({ prove: unprovenFor('the host session store could not be read') });
+    const res = await check();
+    expect(res?.decision.verdict).toBe('unknown');
+    expect(res?.decision.reason).toMatch(/clears when that run ends or the hold expires/);
+  });
+});
+
+describe('#854 r6 item 4 — a ledger round trip keeps its real transitions (Sol N-3)', () => {
+  itTimeNs('v0 -> v1 before the call, v1 -> v0 during the proof: the trail shows v0 -> v1 -> v0, not v0 -> v0', async () => {
+    writeFileSync(join(stateDir, 'DECISIONS.md'), '# decisions\n| OPEN | v0 |\n');
+    writeRealHold(await idleChild());
+    evaluateToolCallLease('exec', { command: COMMAND }, { self: keyFor('baseline'), dir: stateDir });
+    writeFileSync(join(stateDir, 'DECISIONS.md'), '# decisions\n| OPEN | v1 |\n');
+    const { gates, check } = bridgedPlane({
+      duringProof: () => writeFileSync(join(stateDir, 'DECISIONS.md'), '# decisions\n| OPEN | v0 |\n'),
+    });
+    const res = await check() as (Gate & { ledgerChanged?: { fromHash: string; viaHash?: string; toHash: string } });
+    const first = (gates[0] as { ledgerChanged?: { fromHash: string; toHash: string } }).ledgerChanged;
+    expect(first).toBeTruthy();
+    expect(res?.decision.verdict).toBe('allow');
+    // A real transition survives the round trip: from === to, so the hash in
+    // between must be there and differ.
+    expect(res?.ledgerChanged?.fromHash).toBe(res?.ledgerChanged?.toHash);
+    expect(res?.ledgerChanged?.viaHash).toBe(first?.toHash);
+    expect(res?.ledgerChanged?.viaHash).not.toBe(res?.ledgerChanged?.fromHash);
   });
 });

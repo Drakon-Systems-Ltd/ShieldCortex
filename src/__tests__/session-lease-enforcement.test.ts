@@ -284,6 +284,9 @@ describe('#854 r5 — the installed hook records no reapable pid through an unau
       expect(record.timeNs).toBe('unverified');
       expect(record.pidStart).toBeUndefined();
       expect(record.pid).not.toBe(firstHarness.pid);
+      // r6 (Sol SF-1): NO pid at all — nothing a reader of any version could
+      // signal or reap (r5 recorded the hook's short-lived parent here).
+      expect(record.pid).toBeNull();
 
       // The same session still re-enters (identity is the holder string).
       expect(decisionOf(await throughHarness(firstHarness, 'session-a')).permissionDecision).not.toBe('deny');
@@ -296,6 +299,7 @@ describe('#854 r5 — the installed hook records no reapable pid through an unau
       expect(decisionOf(afterDeath).permissionDecision).toBe('deny');
       expect(decisionOf(afterDeath).permissionDecisionReason).toMatch(/could not identify its long-lived holder process/);
       expect(decisionOf(afterDeath).permissionDecisionReason).toMatch(/binds until it expires/);
+      expect(decisionOf(afterDeath).permissionDecisionReason).not.toMatch(/pid \d/);
     } finally {
       firstHarness.kill();
       otherHarness.kill();
@@ -316,6 +320,76 @@ describe('#854 r5 — the installed hook records no reapable pid through an unau
       harness.kill();
     }
   }, 30000);
+});
+
+/**
+ * #854 r6 (Sol B-1, hosted CI): the REAL reader boundary. In a separately
+ * mounted pid namespace (unshare; skipped where unavailable) the namespace's
+ * init (pid 1) starts a persistent harness, so the harness's parent IS pid 1
+ * — exactly an orphan on a host with no child subreaper (a CI runner), or a
+ * harness a service manager started. The harness runs the real installed
+ * hook as its child; the hook's /proc is the namespace's own (one NSpid
+ * entry). The harness must be the VERIFIED holder: real pid namespace and
+ * start time recorded, so when it exits a peer is not refused until the TTL.
+ */
+const CAN_UNSHARE_PID = LINUX && spawnSync('unshare', ['-Ur', '-p', '-f', '--mount-proc', 'true'], { stdio: 'ignore' }).status === 0;
+const itUnsharePid = CAN_UNSHARE_PID ? it : it.skip;
+
+const PID1_HARNESS = `
+import { spawn } from 'node:child_process';
+const child = spawn(process.execPath, [process.env.HOOK_PATH], { stdio: ['pipe', 'pipe', 'inherit'], env: process.env });
+let out = '';
+child.stdout.on('data', (c) => { out += c; });
+child.on('close', (code) => { process.stdout.write(JSON.stringify({ out, code, ppid: process.ppid, pid: process.pid }) + '\\n'); });
+child.stdin.end(process.env.HOOK_INPUT);
+setInterval(() => {}, 1 << 30);
+`;
+
+const PID1_MANAGER = `
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+const [hookPath, home, distRoot, harnessPath] = process.argv.slice(2);
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+if (process.pid !== 1) { out({ error: 'manager is not pid 1 of its namespace' }); process.exit(2); }
+const env = { ...process.env, HOME: home, USERPROFILE: home, SHIELDCORTEX_CONFIG_DIR: join(home, '.shieldcortex'),
+  SHIELDCORTEX_DIST_ROOT: distRoot, HOOK_PATH: hookPath };
+const input = (sessionId) => JSON.stringify({ session_id: sessionId, cwd: '/tmp', permission_mode: 'default',
+  tool_name: 'Bash', tool_input: { command: 'npm publish' } });
+const harness = spawn(process.execPath, [harnessPath], { env: { ...env, HOOK_INPUT: input('session-a') }, stdio: ['ignore', 'pipe', 'inherit'] });
+const exited = once(harness, 'exit');
+let buf = '';
+for await (const c of harness.stdout) { buf += c; if (buf.includes('\\n')) break; }
+const first = JSON.parse(buf.slice(0, buf.indexOf('\\n')));
+let record = null;
+try { record = JSON.parse(readFileSync(join(home, '.shieldcortex', 'leases', 'leases.json'), 'utf8')).leases['npm-publish']; } catch {}
+harness.kill('SIGKILL');
+await exited;
+const peer = spawnSync(process.execPath, [hookPath], { input: input('session-b'), env, encoding: 'utf8' });
+out({ harnessPid: harness.pid, first, record, peerStdout: peer.stdout, peerStatus: peer.status });
+`;
+
+describe('#854 r6 — a persistent harness whose parent is pid 1 is still reaped after it crashes (Sol B-1, real reader)', () => {
+  itUnsharePid('separate pid namespace: real pidNs/pidStart recorded for the pid-1-parented harness; after it exits the peer is allowed', () => {
+    writeFileSync(join(home, 'pid1-harness.mjs'), PID1_HARNESS);
+    writeFileSync(join(home, 'pid1-manager.mjs'), PID1_MANAGER);
+    const run = spawnSync('unshare', ['-Ur', '-p', '-f', '--mount-proc', process.execPath, join(home, 'pid1-manager.mjs'),
+      HOOK_PATH, home, DIST_ROOT, join(home, 'pid1-harness.mjs')], { encoding: 'utf8', timeout: 60000 });
+    const line = run.stdout.split('\n').find((l) => l.startsWith('{'));
+    if (!line) throw new Error(`namespace run produced no result (status ${run.status}): ${run.stderr.slice(0, 2000)}`);
+    const res = JSON.parse(line) as {
+      error?: string; harnessPid: number; first: { ppid: number; pid: number; out: string };
+      record: Record<string, unknown> | null; peerStdout: string;
+    };
+    expect(res.error).toBeUndefined();
+    expect(res.first.ppid).toBe(1); // the harness's parent IS the namespace's pid 1
+    expect(decisionOf({ stdout: res.first.out, stderr: '', code: 0 }).permissionDecision).not.toBe('deny');
+    expect(res.record?.pid).toBe(res.harnessPid);
+    expect(String(res.record?.pidNs)).toMatch(/^pid:\[\d+\]$/);
+    expect(typeof res.record?.pidStart).toBe('number');
+    expect(decisionOf({ stdout: res.peerStdout, stderr: '', code: 0 }).permissionDecision).not.toBe('deny');
+  }, 60000);
 });
 
 describe('#227 — the freeze binds DURING a guard outage (review MAJOR-1)', () => {
