@@ -34,6 +34,7 @@ const { repairOpenClawManagedPins } = await import('../openclaw.js');
 const { realtimePluginInstallArgs } = await import('../openclaw-plugin-spec.js');
 const { checkOpenClawManagedPinDrift, checkOpenClawPluginVersion } = await import('../../cli/doctor.js');
 const { __setManagedPinHomeProbeForTest, resolveManagedPinScope } = await import('../../integrations/openclaw-plugin-state.js');
+const { readInstallIndexLayouts } = await import('../../integrations/openclaw-plugin-index.js');
 
 // PR A r8 (Opus NIT-4): the managed-pin home decision reads an agreeing probe
 // (the OS and invoking-user homes are this suite's home), so the healable
@@ -2312,6 +2313,220 @@ describe('PR A r9: the write path, continued — a private database copy, no con
     expect(row.message).toContain(reason);
     expect(result.message).toContain(reason);
     expect(`${row.message}\n${result.message}`).not.toContain(copy);
+  });
+});
+
+describe('PR A r10: a committed index only, the authoritative store, the canonical legacy key, the scope after the install, exclusion with unknown evidence', () => {
+  const ROW = 'OpenClaw plugin pins';
+  const runner = (): string => path.join(home, 'fake-bin', 'openclaw');
+  const dbFile = (): string => path.join(home, '.openclaw', 'state', 'openclaw.sqlite');
+  /** Doctor makes no offer and never passes, the step fails, nothing is written, looked up or launched. */
+  const refusedBoth = async (): Promise<{ row: Awaited<ReturnType<typeof checkOpenClawManagedPinDrift>>; result: Awaited<ReturnType<typeof repairOpenClawManagedPins>> }> => {
+    const before = snapshot();
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(row.label).toBe(ROW);
+    expect(row.status).toBe('warn');
+    expect(row.fix ?? '').not.toMatch(/shieldcortex openclaw repair/);
+    expect(result.status).toBe('failed');
+    expect(result.message).not.toMatch(/healed|re-enabled|Manifest reconciled|Nothing to reconcile/);
+    expect(snapshot()).toEqual(before);
+    expect(fake.lookups).toBe(0);
+    expect(fake.runs).toEqual([]);
+    return { row, result };
+  };
+
+  // ── item 1 (Opus BLOCKER-1 = Sol BLOCKER 1) ──
+  /** Leave the state DB as a writer that died mid-transaction would: the index moved to `uncommitted`, a hot -journal beside it (Opus r8 probe). */
+  const hotJournal = (uncommitted: string): void => {
+    const w = new Database(dbFile());
+    let dbBytes: Buffer;
+    let jBytes: Buffer;
+    try {
+      expect(w.pragma('journal_mode', { simple: true })).toBe('delete');
+      w.exec('CREATE TABLE pad (x BLOB)');
+      w.pragma('cache_size = 1');
+      w.exec('BEGIN');
+      const { value_json } = w.prepare('SELECT value_json FROM config_machine_state').get() as { value_json: string };
+      const data = JSON.parse(value_json);
+      data.index.plugins[0].rootDir = uncommitted;
+      data.index.installRecords[ID].installPath = uncommitted;
+      w.prepare('UPDATE config_machine_state SET value_json = ?').run(JSON.stringify(data));
+      const ins = w.prepare('INSERT INTO pad VALUES (randomblob(4000))');
+      for (let i = 0; i < 400; i += 1) ins.run();
+      dbBytes = fs.readFileSync(dbFile());
+      jBytes = fs.readFileSync(`${dbFile()}-journal`);
+      w.exec('ROLLBACK');
+    } finally {
+      w.close();
+    }
+    fs.writeFileSync(dbFile(), dbBytes!);
+    fs.writeFileSync(`${dbFile()}-journal`, jBytes!);
+    // What OpenClaw reads (a read-write open rolls the hot journal back), on a throwaway copy.
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-r10-native-'));
+    try {
+      fs.copyFileSync(dbFile(), path.join(scratch, 'o.sqlite'));
+      fs.copyFileSync(`${dbFile()}-journal`, path.join(scratch, 'o.sqlite-journal'));
+      const n = new Database(path.join(scratch, 'o.sqlite'));
+      try {
+        const seen = JSON.parse((n.prepare('SELECT value_json FROM config_machine_state').get() as { value_json: string }).value_json).index.installRecords[ID].installPath;
+        expect(seen).not.toBe(uncommitted);
+      } finally {
+        n.close();
+      }
+    } finally {
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  };
+  const JOURNAL = 'a rollback journal is beside the OpenClaw state database (a write to it is in progress or was interrupted), so what it has committed could not be read';
+  /** The fixed reason both callers give for an index read that did not succeed. */
+  const UNREAD = 'OpenClaw\'s install index could not be read, so whether the plugin is installed, and which copy, is unknown';
+
+  it('Opus BLOCKER-1: a hot rollback journal (committed index → `aaa`, drifting; uncommitted → `bbb`, consistent) — could not be checked: never pass or clean, no write, no launch', async () => {
+    const a = project('drakon-systems-shieldcortex-realtime-aaa', SELF(), DRIFT);
+    const b = project('drakon-systems-shieldcortex-realtime-bbb', SELF(), CONSISTENT);
+    writeIndex(a.dir, SELF());
+    openclawJson(true);
+    hotJournal(b.dir);
+    fake.bin = runner();
+    const { row, result } = await refusedBoth();
+    expect(row.message).toContain(UNREAD);
+    expect(result.message).toContain(UNREAD);
+    expect(readInstallIndexLayouts(home)).toEqual({ state: 'unreadable', why: JOURNAL });
+    expect(fs.existsSync(`${dbFile()}-journal`)).toBe(true);
+  });
+
+  it('Opus BLOCKER-1: any rollback journal beside the database, even one that is not hot — could not be checked', async () => {
+    matching(CONSISTENT);
+    fs.writeFileSync(`${dbFile()}-journal`, '');
+    fake.bin = runner();
+    const { row, result } = await refusedBoth();
+    expect(row.message).toContain(UNREAD);
+    expect(result.message).toContain(UNREAD);
+    expect(readInstallIndexLayouts(home)).toEqual({ state: 'unreadable', why: JOURNAL });
+  });
+
+  it('Opus BLOCKER-1 (hardening): a rollback-mode database with a stray -wal beside it — the journal mode disagrees with the files, could not be checked', async () => {
+    matching(CONSISTENT);
+    fs.writeFileSync(`${dbFile()}-wal`, '');
+    fake.bin = runner();
+    const reason = 'the OpenClaw state database\'s journal mode does not match the files beside it, so what it has committed could not be read';
+    const { row, result } = await refusedBoth();
+    expect(row.message).toContain(UNREAD);
+    expect(result.message).toContain(UNREAD);
+    expect(readInstallIndexLayouts(home)).toEqual({ state: 'unreadable', why: reason });
+  });
+
+  // ── item 2 (Sol BLOCKER 2a) ──
+  const BACKEND = 'sets OpenClaw\'s shared-state database (database.engine or database.families.state.engine) to something other than the SQLite default, or in a form this check does not read, so the install index this check reads may not be the one OpenClaw uses';
+
+  it.each([
+    ['database.engine: "postgres"', { engine: 'postgres' }],
+    ['database.families.state.engine: "postgres"', { families: { state: { engine: 'postgres' } } }],
+  ] as const)('Sol BLOCKER 2a: %s with a healthy, consistent SQLite index — could not be checked: never pass or clean, no write', async (_name, database) => {
+    matching(CONSISTENT);
+    openclawJson(true, {});
+    const cfg = JSON.parse(fs.readFileSync(path.join(home, '.openclaw', 'openclaw.json'), 'utf8'));
+    put(path.join(home, '.openclaw', 'openclaw.json'), JSON.stringify({ ...cfg, database }));
+    fake.bin = runner();
+    const { row, result } = await refusedBoth();
+    expect(row.message).toContain(BACKEND);
+    expect(result.message).toContain(BACKEND);
+  });
+
+  it('Sol BLOCKER 2a: a PostgreSQL state store and NO SQLite file — could not be checked, not "not installed"', async () => {
+    put(path.join(home, '.openclaw', 'openclaw.json'), JSON.stringify({ plugins: { allow: [ID], entries: { [ID]: { enabled: true } } }, database: { engine: 'postgres' } }));
+    expect(fs.existsSync(dbFile())).toBe(false);
+    fake.bin = runner();
+    const { row, result } = await refusedBoth();
+    expect(row.message).toContain(BACKEND);
+    expect(result.status).not.toBe('not-installed');
+    expect(result.message).toContain(BACKEND);
+  });
+
+  it('control (Sol BLOCKER 2a): an explicit `database.engine: "sqlite"` and `families.state.engine: "sqlite"` — still healed', async () => {
+    matching(DRIFT);
+    const cfg = JSON.parse(fs.readFileSync(path.join(home, '.openclaw', 'openclaw.json'), 'utf8'));
+    put(path.join(home, '.openclaw', 'openclaw.json'), JSON.stringify({ ...cfg, database: { engine: 'sqlite', families: { state: { engine: 'sqlite' } } } }));
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args[1] === 'install') openclawJson(true, { database: { engine: 'sqlite', families: { state: { engine: 'sqlite' } } } });
+      return ok();
+    };
+    expect((await checkOpenClawManagedPinDrift(home)).fix).toMatch(/^Run `shieldcortex openclaw repair`/);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('healed');
+  });
+
+  // ── item 3 (Sol BLOCKER 2b) ──
+  it('Sol BLOCKER 2b: a keyless retired index table (no index_key column) as the only index — could not be checked, no write', async () => {
+    const p = project('drakon-systems-shieldcortex-realtime-aaa', SELF(), DRIFT);
+    fs.mkdirSync(path.dirname(dbFile()), { recursive: true });
+    const db = new Database(dbFile());
+    try {
+      db.prepare('CREATE TABLE installed_plugin_index (install_records_json TEXT, plugins_json TEXT, warning TEXT, generated_at_ms INTEGER)').run();
+      db.prepare('INSERT INTO installed_plugin_index VALUES (?, ?, NULL, 1)').run(
+        JSON.stringify({ [ID]: { source: 'npm', installPath: p.dir, version: SELF() } }),
+        JSON.stringify([{ pluginId: ID, rootDir: p.dir, enabled: true }]),
+      );
+    } finally {
+      db.close();
+    }
+    openclawJson(true);
+    fake.bin = runner();
+    const { row, result } = await refusedBoth();
+    const reason = 'the retired install index table holds an index under a key OpenClaw does not read';
+    expect(row.message).toContain(reason);
+    expect(result.message).toContain(reason);
+    expect(fs.readFileSync(path.join(p.root, 'package.json'), 'utf8')).toBe(JSON.stringify(DRIFT));
+  });
+
+  // ── item 4 (Sol BLOCKER 3) ──
+  it('Sol BLOCKER 3: a startup file that changes during the install (the child writes ~/.openclaw/.env) — failed, not healed; files changed, the backup is kept', async () => {
+    const p = matching(DRIFT);
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args[1] === 'install') put(path.join(home, '.openclaw', '.env'), `OPENCLAW_STATE_DIR=${path.join(home, 'elsewhere')}\n`);
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^Reinstall exited 0, but the managed pins could not be checked afterwards: ~\/\.openclaw\/\.env, which OpenClaw's CLI loads at startup, sets OPENCLAW_STATE_DIR to a value other than the default/);
+    expect(result.message).toContain('Files were changed by this run; the manifest backup is kept at');
+    expect(result.message).not.toMatch(/nothing was changed|healed/);
+    expect(result.message).toContain(INSPECT);
+    const backups = fs.readdirSync(p.root).filter((f) => f.startsWith('package.json.repair-backup-'));
+    expect(backups).toHaveLength(1);
+    expect(JSON.parse(fs.readFileSync(path.join(p.root, backups[0]), 'utf8'))).toEqual(DRIFT);
+  });
+
+  // ── item 5 (Sol SHOULD-FIX) ──
+  const unreadableExcluded = (): void => {
+    const p = project('drakon-systems-shieldcortex-realtime-aaa', SELF(), '{ not json');
+    writeIndex(p.dir, SELF());
+    openclawJson(true, { deny: [ID] });
+  };
+
+  it('Sol SHOULD-FIX (doctor): an excluded plugin whose selected manifest cannot be read — both facts, the read-only inspection, no config change, no offer', async () => {
+    unreadableExcluded();
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row.status).toBe('warn');
+    expect(row.message).toMatch(/^realtime plugin is excluded by OpenClaw's plugin policy \(plugins\.deny names it\); its managed pins were not checked: the package\.json of the managed project of the copy OpenClaw selected /);
+    expect(row.fix).toBe(`Check it: \`shieldcortex openclaw status\`. Repair does not override OpenClaw's plugin policy. ${INSPECT}`);
+    expect(row.fix ?? '').not.toMatch(/change ~\/\.openclaw\/openclaw\.json|shieldcortex openclaw repair/);
+  });
+
+  it('Sol SHOULD-FIX (repair): an excluded plugin whose selected manifest cannot be read — keeps the exclusion AND what could not be checked, ends with the inspection, changes nothing', async () => {
+    unreadableExcluded();
+    fake.bin = runner();
+    const before = snapshot();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^OpenClaw's plugin policy excludes the plugin \(plugins\.deny names it\); repair does not override that, so nothing was changed\. Also, the package\.json of the managed project of the copy OpenClaw selected /);
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+    expect(result.message).not.toMatch(/Change ~\/\.openclaw\/openclaw\.json|openclaw plugins install/);
+    expect(snapshot()).toEqual(before);
+    expect(fake.runs).toEqual([]);
   });
 });
 
