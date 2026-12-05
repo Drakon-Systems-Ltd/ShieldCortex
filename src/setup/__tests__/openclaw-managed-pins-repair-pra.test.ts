@@ -5805,11 +5805,12 @@ describe('PR A r22: the selected copy is this plugin, exact file identity, three
     expect(row.fix ?? '').not.toMatch(/is not a plain file/);
     expect(row.fix ?? '').not.toMatch(/`shieldcortex openclaw repair`/);
   });
-  it('Sol r20 SF1 (no project): the selected copy confirms no managed project at the gate — "could not rebind (… confirms no managed project)", never "no longer holds" or "names none"', async () => {
+  it('Sol r20 SF1 (no project): the selected copy\'s real path cannot be read at the gate (EIO) — "could not rebind (it could not re-verify the managed project …)", never "confirms no managed project"', async () => {
     const p = matching(DRIFT);
     // r25 (Sol r23 B2): the gate's project is the selected copy's own (main's
-    // resolver is not asked); after the header that copy's real path cannot
-    // be read (EIO), so it confirms no project.
+    // resolver is not asked). r26 (Sol r24 SHOULD-FIX 1): after the header
+    // that copy's real path cannot be read (EIO) — a doubt, not an
+    // observation that no project holds it.
     const real = fs.realpathSync;
     let broken = false;
     jest.spyOn(fs, 'realpathSync').mockImplementation(((q: fs.PathLike, ...rest: unknown[]) => {
@@ -5823,8 +5824,28 @@ describe('PR A r22: the selected copy is this plugin, exact file identity, three
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
     expect(cue.fired()).toBe(true);
     expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^This repair could not rebind the managed project \(it could not re-verify the managed project of the copy OpenClaw selects: the real path of the copy OpenClaw selected could not be read\), so nothing was changed\. /);
+    expect(result.message).not.toMatch(/confirms no managed project|no longer holds|names none/);
+    expect(backups(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+  });
+  it('Sol r24 SF1 (observed none): at the gate the selected copy\'s real path is outside the managed projects folder — "could not rebind (… now confirms no managed project)"; no backup, no child', async () => {
+    const p = matching(DRIFT);
+    const outside = path.join(home, 'outside-copy');
+    fs.mkdirSync(outside, { recursive: true });
+    const outsideReal = fs.realpathSync(outside);
+    const real = fs.realpathSync;
+    let moved = false;
+    jest.spyOn(fs, 'realpathSync').mockImplementation(((q: fs.PathLike, ...rest: unknown[]) =>
+      moved && String(q) === p.dir ? outsideReal : (real as (...a: unknown[]) => unknown)(q, ...rest)) as typeof fs.realpathSync);
+    const cue = atLine(HEADER, () => {
+      moved = true;
+    });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(cue.fired()).toBe(true);
+    expect(result.status).toBe('failed');
     expect(result.message).toMatch(/^This repair could not rebind the managed project \(the copy OpenClaw selects now confirms no managed project\), so nothing was changed\. /);
-    expect(result.message).not.toMatch(/no longer holds|names none/);
     expect(backups(p.root)).toEqual([]);
     expect(fake.runs).toEqual([]);
   });
@@ -6748,5 +6769,197 @@ describe('PR A r25: exact version text, no plain read of the selected copy on th
     expect(backups(p.root)).toEqual([]);
     expect(fake.runs).toEqual([]);
     expect(fs.readFileSync(file).equals(original)).toBe(true);
+  });
+});
+
+describe('PR A r26: the project binds only in OpenClaw\'s exact managed layout, and its manifest is a distinct, capped, single-link file', () => {
+  const runner = (): string => path.join(home, 'fake-bin', 'openclaw');
+  const backups = (root: string): string[] => fs.readdirSync(root).filter((f) => f.startsWith('package.json.repair-backup-'));
+  const OURS = EMBEDDED_PLUGIN_VERSION;
+  const offered = (row: { fix?: string }): boolean => /`shieldcortex openclaw repair`/.test(row.fix ?? '');
+  const ours = (dir: string): void => {
+    put(path.join(dir, 'package.json'), pluginPackageText(OURS));
+    put(path.join(dir, 'openclaw.plugin.json'), pluginManifestText(OURS));
+  };
+  /** A plugin copy at `dir` (this CLI's exact metadata; `extraPkg` adds package.json fields such as pins). */
+  const copyAt = (dir: string, extraPkg: Record<string, unknown> = {}): void => {
+    put(path.join(dir, 'package.json'), pluginPackageText(OURS, extraPkg));
+    put(path.join(dir, 'openclaw.plugin.json'), pluginManifestText(OURS));
+    put(path.join(dir, 'dist', 'index.js'), '');
+  };
+  const selectAt = (dir: string): void => {
+    writeIndex(dir, OURS);
+    baseConfig(dir);
+  };
+  /** Doctor not pass and no offer; the repair fails with no backup in `root`, no child, `file` byte-identical. */
+  const refused = async (root: string, file: string, expectText: string): Promise<void> => {
+    const before = fs.readFileSync(file);
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row.status).not.toBe('pass');
+    expect(offered(row)).toBe(false);
+    expect(`${row.message}\n${row.fix ?? ''}`).toContain(expectText);
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(result.message).toContain(expectText);
+    expect(backups(root)).toEqual([]);
+    expect(fs.readFileSync(file).equals(before)).toBe(true);
+    expect(fake.runs).toEqual([]);
+  };
+  const LAYOUT = 'the copy OpenClaw selected is inside the managed npm projects folder but not at <project>/node_modules/@drakon-systems/shieldcortex-realtime, the layout OpenClaw gives a managed npm install, so its managed project could not be identified';
+
+  // ── 1. Sol r24 BLOCKER 1: the copy is a direct child of npm/projects ──
+  it('Sol r24 BLOCKER 1: the selected copy IS a direct child of npm/projects, its package.json carrying drifting pins — could not be checked; no backup, no rename of the plugin\'s own package.json, no installer; Doctor not pass', async () => {
+    const dir = path.join(projects(), 'drakon-systems-shieldcortex-realtime-direct');
+    copyAt(dir, DRIFT);
+    selectAt(dir);
+    await refused(dir, path.join(dir, 'package.json'), LAYOUT);
+  });
+  it('Sol r24 BLOCKER 1 (consistent): the same direct child with consistent pins — never pass, never clean', async () => {
+    const dir = path.join(projects(), 'drakon-systems-shieldcortex-realtime-direct');
+    copyAt(dir, CONSISTENT);
+    selectAt(dir);
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row.status).not.toBe('pass');
+    expect(row.message).toContain(LAYOUT);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).not.toBe('clean');
+    expect(result.status).toBe('failed');
+    expect(backups(dir)).toEqual([]);
+  });
+  it.each([
+    ['nested one level deeper', ['node_modules', 'other', 'node_modules', '@drakon-systems', 'shieldcortex-realtime']],
+    ['under another package path', ['vendor', '@drakon-systems', 'shieldcortex-realtime']],
+    ['under an unscoped package path', ['node_modules', 'shieldcortex-realtime']],
+  ] as const)('Sol r24 BLOCKER 1 (nonstandard layout: %s) — could not be checked; no backup, no child; Doctor not pass', async (_name, tail) => {
+    const root = path.join(projects(), 'drakon-systems-shieldcortex-realtime-aaa');
+    put(path.join(root, 'package.json'), JSON.stringify(DRIFT));
+    const dir = path.join(root, ...tail);
+    copyAt(dir);
+    selectAt(dir);
+    await refused(root, path.join(root, 'package.json'), LAYOUT);
+  });
+  it('Sol r24 BLOCKER 1: an oversized project package.json (drifting pins plus 300 KiB) — refused unread; no backup, no child; Doctor not pass', async () => {
+    const p = matching({ ...DRIFT, description: 'x'.repeat(300 * 1024) });
+    await refused(p.root, path.join(p.root, 'package.json'), 'is larger than 256 KiB, so it was not read');
+  });
+  it('Sol r24 BLOCKER 1: the project package.json has a second hard link (to another file) — refused; no backup, no child; Doctor not pass', async () => {
+    const p = matching(DRIFT);
+    fs.linkSync(path.join(p.root, 'package.json'), path.join(home, 'elsewhere-package.json'));
+    await refused(p.root, path.join(p.root, 'package.json'), 'has a second hard link, so it is not this project\'s own file');
+  });
+  it('Sol r24 BLOCKER 1: the project package.json IS the copy\'s package.json (same dev and inode, through a seam) — refused; no backup, no child; Doctor not pass', async () => {
+    const p = matching(DRIFT);
+    const copyPkg = fs.statSync(path.join(p.dir, 'package.json'), { bigint: true });
+    const projectFile = path.join(p.root, 'package.json');
+    const projectReal = fs.realpathSync(projectFile);
+    const open = fs.openSync;
+    const close = fs.closeSync;
+    const fstat = fs.fstatSync;
+    const fds = new Set<number>();
+    jest.spyOn(fs, 'openSync').mockImplementation(((q: fs.PathLike, ...rest: unknown[]) => {
+      const fd = (open as (...a: unknown[]) => number)(q, ...rest);
+      if (String(q) === projectFile || String(q) === projectReal) fds.add(fd);
+      return fd;
+    }) as typeof fs.openSync);
+    jest.spyOn(fs, 'closeSync').mockImplementation(((fd: number) => {
+      fds.delete(fd);
+      return close(fd);
+    }) as typeof fs.closeSync);
+    jest.spyOn(fs, 'fstatSync').mockImplementation(((fd: number, opts?: { bigint?: boolean }) => {
+      const st = (fstat as (...a: unknown[]) => fs.BigIntStats | fs.Stats)(fd, opts);
+      if (fds.has(fd) && opts?.bigint) return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { dev: copyPkg.dev, ino: copyPkg.ino });
+      return st;
+    }) as typeof fs.fstatSync);
+    await refused(p.root, projectFile, 'is the plugin copy\'s own package.json (the same file), not a separate managed project manifest');
+  });
+  it('pin (r23b + r26): the project package.json hard-linked to the copy\'s package.json — refused (the copy\'s identity admission sees the second link first); no backup, no child', async () => {
+    const p = matching(DRIFT);
+    fs.rmSync(path.join(p.root, 'package.json'));
+    fs.linkSync(path.join(p.dir, 'package.json'), path.join(p.root, 'package.json'));
+    await refused(p.root, path.join(p.dir, 'package.json'), 'the selected copy\'s package.json is hard-linked; OpenClaw rejects this package file');
+  });
+  it('control (r26): the normal nested layout — the offer, the repair rewrites the project manifest (not the plugin\'s package.json) and heals', async () => {
+    const p = matching(DRIFT);
+    const pluginPkgBefore = fs.readFileSync(path.join(p.dir, 'package.json'));
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(offered(row)).toBe(true);
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args[1] === 'install') {
+        expect(fs.readFileSync(path.join(p.dir, 'package.json')).equals(pluginPkgBefore)).toBe(true);
+        ours(p.dir);
+      }
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('healed');
+    expect(backups(p.root)).toHaveLength(1);
+  });
+
+  // ── fs trace: the project package.json ──
+  type Ev = 'read-path' | 'open-plain' | 'open-admission' | 'read-fd';
+  const traceFile = (file: string): Ev[] => {
+    const names = new Set([file, path.join(fs.realpathSync(path.dirname(file)), path.basename(file))]);
+    const events: Ev[] = [];
+    const fds = new Map<number, boolean>();
+    const read = fs.readFileSync;
+    const open = fs.openSync;
+    const close = fs.closeSync;
+    const readSync = fs.readSync;
+    const mine = (q: unknown): boolean => typeof q !== 'number' && names.has(path.resolve(String(q)));
+    jest.spyOn(fs, 'openSync').mockImplementation(((q: fs.PathLike, flags?: unknown, ...rest: unknown[]) => {
+      const fd = (open as (...a: unknown[]) => number)(q, flags, ...rest);
+      if (mine(q)) {
+        events.push(typeof flags === 'number' && (flags & fs.constants.O_NOFOLLOW) !== 0 ? 'open-admission' : 'open-plain');
+        fds.set(fd, false);
+      }
+      return fd;
+    }) as typeof fs.openSync);
+    jest.spyOn(fs, 'closeSync').mockImplementation(((fd: number) => {
+      fds.delete(fd);
+      return close(fd);
+    }) as typeof fs.closeSync);
+    const onFd = (fd: number): void => {
+      if (fds.get(fd) === false) {
+        fds.set(fd, true);
+        events.push('read-fd');
+      }
+    };
+    jest.spyOn(fs, 'readSync').mockImplementation(((fd: number, ...rest: unknown[]) => {
+      onFd(fd);
+      return (readSync as (...a: unknown[]) => number)(fd, ...rest);
+    }) as typeof fs.readSync);
+    jest.spyOn(fs, 'readFileSync').mockImplementation(((q: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (typeof q === 'number') onFd(q);
+      else if (mine(q)) events.push('read-path');
+      return (read as (...a: unknown[]) => unknown)(q, ...rest);
+    }) as typeof fs.readFileSync);
+    return events;
+  };
+  it('fs trace (r26): a healthy Doctor run admits the project package.json exactly once; Doctor + the full repair never plain-read or plain-open it', async () => {
+    const p = matching(CONSISTENT);
+    const events = traceFile(path.join(p.root, 'package.json'));
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row.status).toBe('pass');
+    expect([...events]).toEqual(['open-admission', 'read-fd']);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('clean');
+    expect(events.filter((e) => e === 'read-path' || e === 'open-plain')).toEqual([]);
+  });
+  it('fs trace (r26): drift then heal — Doctor + the full repair never plain-read or plain-open the project package.json (every open is the no-follow admission or the no-follow re-check)', async () => {
+    const p = matching(DRIFT);
+    const events = traceFile(path.join(p.root, 'package.json'));
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args[1] === 'install') ours(p.dir);
+      return ok();
+    };
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(offered(row)).toBe(true);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('healed');
+    expect(events.filter((e) => e === 'read-path' || e === 'open-plain')).toEqual([]);
+    expect(events.filter((e) => e === 'open-admission').length).toBeGreaterThan(1);
   });
 });
