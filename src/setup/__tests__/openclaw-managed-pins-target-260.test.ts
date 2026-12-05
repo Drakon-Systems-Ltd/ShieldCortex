@@ -547,7 +547,12 @@ describe.each(['new', 'legacy'] as const)('#260 r13: managed-pin repair rewrites
     const result = await raceAt(selected.root, (p, flags) => (p === manifest || p === realManifest) && typeof flags === 'number', replaceWithNewInode);
 
     expect(result.status).toBe('failed');
-    expect(result.message).toMatch(/package\.json changed while this repair was running; nothing was changed/);
+    // PR A r27 (Sol r25 BLOCKER 1, disclosed changed expectation): the swap
+    // lands on the preflight's own admission descriptor, whose file is then
+    // unlinked (nlink 0); the one admission predicate (`nlink === 1n`) refuses
+    // it right there — before any gate — instead of reading the unlinked
+    // file's bytes and refusing at the before-backup gate. Still nothing changed.
+    expect(result.message).toMatch(/^The managed pins could not be checked: the package\.json of the managed project of the copy OpenClaw selected was unlinked from its folder while it was read, so nothing was changed\. /);
     expect(fs.readFileSync(manifest, 'utf-8')).toBe(REPLACEMENT);
     expect(leftovers(selected.root)).toEqual([]);
   });

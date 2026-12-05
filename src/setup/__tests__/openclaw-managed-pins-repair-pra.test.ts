@@ -6963,3 +6963,220 @@ describe('PR A r26: the project binds only in OpenClaw\'s exact managed layout, 
     expect(events.filter((e) => e === 'open-admission').length).toBeGreaterThan(1);
   });
 });
+
+describe('PR A r27: one admission predicate at every gate; the dangling record proves the same layout; the postflight names an unverified project', () => {
+  const runner = (): string => path.join(home, 'fake-bin', 'openclaw');
+  const backups = (root: string): string[] => fs.readdirSync(root).filter((f) => f.startsWith('package.json.repair-backup-'));
+  const OURS = EMBEDDED_PLUGIN_VERSION;
+  const offered = (row: { fix?: string }): boolean => /`shieldcortex openclaw repair`/.test(row.fix ?? '');
+  const ours = (dir: string): void => {
+    put(path.join(dir, 'package.json'), pluginPackageText(OURS));
+    put(path.join(dir, 'openclaw.plugin.json'), pluginManifestText(OURS));
+    put(path.join(dir, 'dist', 'index.js'), '');
+  };
+  /** Run `effect` once, when the repair prints a line starting with `cue`. */
+  const atLine = (cue: string, effect: () => void): { fired: () => boolean } => {
+    let fired = false;
+    (console.log as unknown as jest.Mock).mockImplementation((...args: unknown[]) => {
+      if (!fired && args.map(String).join(' ').startsWith(cue)) {
+        fired = true;
+        effect();
+      }
+    });
+    return { fired: () => fired };
+  };
+  const PRE_BACKUP = 'Reconciling OpenClaw managed plugin pins';
+  const PRE_RENAME = '  - safety backup: ';
+  const SECOND_LINK = 'it now has a second hard link, so it is not this project\'s own file';
+  const SAME_AS_COPY = 'it is now the plugin copy\'s own package.json (the same file), not a separate managed project manifest';
+  const LAYOUT = 'the copy OpenClaw selected is inside the managed npm projects folder but not at <project>/node_modules/@drakon-systems/shieldcortex-realtime, the layout OpenClaw gives a managed npm install, so its managed project could not be identified';
+  const DANGLING = 'the copy OpenClaw\'s install record names is gone, and its path is inside the managed npm projects folder but not at <project>/node_modules/@drakon-systems/shieldcortex-realtime under a project that still exists, so its managed project could not be identified';
+  const reindex = (dir: string): void => {
+    const db = path.join(home, '.openclaw', 'state', 'openclaw.sqlite');
+    for (const f of [db, `${db}-wal`, `${db}-shm`]) fs.rmSync(f, { force: true });
+    writeIndex(dir, OURS);
+  };
+
+  // ── 1. Sol r25 BLOCKER 1: the gates admit the project manifest as the preflight does ──
+  it('Sol r25 BLOCKER 1: a second hard link to the project manifest made after the preflight, before the before-backup gate — no backup, no child, the manifest untouched', async () => {
+    const p = matching(DRIFT);
+    const manifest = path.join(p.root, 'package.json');
+    const before = fs.readFileSync(manifest);
+    const cue = atLine(PRE_BACKUP, () => fs.linkSync(manifest, path.join(home, 'second-link.json')));
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(cue.fired()).toBe(true);
+    expect({ status: result.status, backups: backups(p.root).length, runs: fake.runs, same: fs.readFileSync(manifest).equals(before) })
+      .toEqual({ status: 'failed', backups: 0, runs: [], same: true });
+    expect(result.message).toMatch(/^The managed project's package\.json changed while this repair was running \(it now has a second hard link, so it is not this project's own file\); nothing was changed\. /);
+  });
+  it('Sol r25 BLOCKER 1: the same second hard link made after the backup, before the rename — no rename (the manifest keeps the bytes read), the backup kept, no child', async () => {
+    const p = matching(DRIFT);
+    const manifest = path.join(p.root, 'package.json');
+    const before = fs.readFileSync(manifest);
+    const cue = atLine(PRE_RENAME, () => fs.linkSync(manifest, path.join(home, 'second-link.json')));
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(cue.fired()).toBe(true);
+    expect(result.status).toBe('failed');
+    expect(fs.readFileSync(manifest).equals(before)).toBe(true);
+    expect(backups(p.root)).toHaveLength(1);
+    expect(fs.readFileSync(path.join(p.root, backups(p.root)[0])).equals(before)).toBe(true);
+    expect(fake.runs).toEqual([]);
+    expect(fs.readdirSync(p.root).filter((f) => f.endsWith('.tmp'))).toEqual([]);
+    expect(result.message).toContain(`changed while this repair was running (${SECOND_LINK}); the manifest was not rewritten.`);
+  });
+  it.each([
+    ['enabled (the first install is next)', true, /^What this repair checked before it no longer holds, so the reinstall did not run: /],
+    ['disabled (`plugins enable` is next)', false, /^What this repair checked before it no longer holds, so `openclaw plugins enable shieldcortex-realtime` and the reinstall did not run: /],
+  ] as const)('Sol r25 BLOCKER 1: a second hard link to the WRITTEN manifest after the rename, before any child — %s: no child launched, the backup kept', async (_label, enabled, lead) => {
+    const p = matching(DRIFT, enabled);
+    const manifest = path.join(p.root, 'package.json');
+    let written: Buffer | null = null;
+    const deps = {
+      ...fake.deps,
+      resolveOpenClawBin: (): string | null => {
+        written = fs.readFileSync(manifest);
+        fs.linkSync(manifest, path.join(home, 'second-link.json'));
+        return runner();
+      },
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, deps);
+    expect(written).not.toBeNull();
+    expect(result.status).toBe('failed');
+    expect(fake.runs).toEqual([]);
+    expect(backups(p.root)).toHaveLength(1);
+    expect(result.message).toMatch(lead);
+    expect(result.message).toContain(`the managed project's package.json was not admitted again (${SECOND_LINK})`);
+    expect(result.message).toContain('Files were changed by this run (the managed manifest was rewritten)');
+  });
+  it('Sol r25 BLOCKER 1: after the rename the project manifest IS the copy\'s package.json (same dev and inode, through a seam) — no child launched, the backup kept', async () => {
+    const p = matching(DRIFT);
+    const manifest = path.join(p.root, 'package.json');
+    const copyPkg = fs.statSync(path.join(p.dir, 'package.json'), { bigint: true });
+    const names = new Set([manifest, path.join(fs.realpathSync(p.root), 'package.json')]);
+    let armed = false;
+    const open = fs.openSync;
+    const close = fs.closeSync;
+    const fstat = fs.fstatSync;
+    const fds = new Set<number>();
+    jest.spyOn(fs, 'openSync').mockImplementation(((q: fs.PathLike, ...rest: unknown[]) => {
+      const fd = (open as (...a: unknown[]) => number)(q, ...rest);
+      if (armed && names.has(String(q))) fds.add(fd);
+      return fd;
+    }) as typeof fs.openSync);
+    jest.spyOn(fs, 'closeSync').mockImplementation(((fd: number) => {
+      fds.delete(fd);
+      return close(fd);
+    }) as typeof fs.closeSync);
+    jest.spyOn(fs, 'fstatSync').mockImplementation(((fd: number, opts?: { bigint?: boolean }) => {
+      const st = (fstat as (...a: unknown[]) => fs.BigIntStats | fs.Stats)(fd, opts);
+      if (fds.has(fd) && opts?.bigint) return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { dev: copyPkg.dev, ino: copyPkg.ino });
+      return st;
+    }) as typeof fs.fstatSync);
+    const deps = { ...fake.deps, resolveOpenClawBin: (): string | null => { armed = true; return runner(); } };
+    const result = await repairOpenClawManagedPins(home, undefined, deps);
+    expect(armed).toBe(true);
+    expect(result.status).toBe('failed');
+    expect(fake.runs).toEqual([]);
+    expect(backups(p.root)).toHaveLength(1);
+    expect(result.message).toContain(`the managed project's package.json was not admitted again (${SAME_AS_COPY})`);
+  });
+  it('pin (r27): the project manifest replaced by a hard link to the copy\'s package.json before the before-backup gate — refused (the gate\'s fresh copy admission sees the second link first): no backup, no child', async () => {
+    const p = matching(DRIFT);
+    const manifest = path.join(p.root, 'package.json');
+    const cue = atLine(PRE_BACKUP, () => {
+      fs.rmSync(manifest);
+      fs.linkSync(path.join(p.dir, 'package.json'), manifest);
+    });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(cue.fired()).toBe(true);
+    expect(result.status).toBe('failed');
+    expect(backups(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+    expect(result.message).toMatch(/^What this repair checked before it no longer holds, so nothing was changed: the copy OpenClaw selects is no longer this plugin as it ships \(the selected copy's package\.json is hard-linked; OpenClaw rejects this package file\)/);
+  });
+
+  // ── 2. Sol r25 BLOCKER 2: the dangling record binds only through the same layout ──
+  /** Doctor not pass and no offer; the repair fails with no backup, no child, `file` byte-identical. */
+  const refused = async (root: string, file: string, expectText: string): Promise<void> => {
+    const before = fs.readFileSync(file);
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row.status).not.toBe('pass');
+    expect(offered(row)).toBe(false);
+    expect(`${row.message}\n${row.fix ?? ''}`).toContain(expectText);
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(result.message).toContain(expectText);
+    expect(backups(root)).toEqual([]);
+    expect(fs.readFileSync(file).equals(before)).toBe(true);
+    expect(fake.runs).toEqual([]);
+  };
+  it.each([
+    ['Sol r25 B2 counterexample: a nonstandard missing suffix (vendor/…) under a surviving projects child', ['vendor', '@drakon-systems', 'shieldcortex-realtime']],
+    ['the expected suffix plus an extra segment', ['node_modules', '@drakon-systems', 'shieldcortex-realtime', 'extra']],
+    ['an unscoped missing suffix', ['node_modules', 'shieldcortex-realtime']],
+    ['a surviving node_modules (the deepest existing ancestor is deeper than the project)', ['node_modules', '@drakon-systems', 'shieldcortex-realtime'], true],
+  ] as const)('Sol r25 BLOCKER 2: %s — drifting pins, no candidate build anywhere: could not be checked; no backup, no installer; Doctor not pass', async (_label, tail, keepNodeModules = false) => {
+    const root = path.join(projects(), 'drakon-systems-shieldcortex-realtime-aaa');
+    put(path.join(root, 'package.json'), JSON.stringify(DRIFT));
+    if (keepNodeModules) fs.mkdirSync(path.join(root, 'node_modules'), { recursive: true });
+    const gone = path.join(root, ...tail);
+    expect(fs.existsSync(gone)).toBe(false);
+    writeIndex(gone, OURS);
+    baseConfig();
+    await refused(root, path.join(root, 'package.json'), DANGLING);
+  });
+  it('control (r27): the valid dangling record (node_modules removed under the normal layout) is still offered, repaired and healed', async () => {
+    const p = project('drakon-systems-shieldcortex-realtime-aaa', OURS);
+    fs.rmSync(path.join(p.root, 'node_modules'), { recursive: true, force: true });
+    writeIndex(p.dir, OURS);
+    baseConfig();
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(offered(row)).toBe(true);
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args[1] === 'install') ours(p.dir);
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('healed');
+    expect(backups(p.root)).toHaveLength(1);
+    expect(fake.runs.map((r) => r[1])).toEqual(['install']);
+  });
+  it('pin (r27): the whole project is gone too (the projects folder is the deepest existing ancestor, the rest the exact layout) — not the layout doubt; nothing is written', async () => {
+    fs.mkdirSync(projects(), { recursive: true });
+    const gone = path.join(projects(), 'drakon-systems-shieldcortex-realtime-aaa', 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
+    writeIndex(gone, OURS);
+    baseConfig();
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(offered(row)).toBe(false);
+    expect(`${row.message}\n${row.fix ?? ''}`).not.toContain(DANGLING);
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.message).not.toContain(DANGLING);
+    expect(fake.runs).toEqual([]);
+  });
+
+  // ── 3. Sol r25 SHOULD-FIX: the postflight keeps the project reason ──
+  it('Sol r25 SHOULD-FIX: after the reinstall OpenClaw selects a known copy outside its managed layout — the postflight says the selection is known and its managed project could not be verified (never healed)', async () => {
+    const p = matching(DRIFT);
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args[1] === 'install') {
+        const direct = path.join(projects(), 'drakon-systems-shieldcortex-realtime-direct');
+        ours(direct);
+        reindex(direct);
+      }
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(result.message).toContain(`but the managed pins could not be verified afterwards: OpenClaw's selected copy is known, but its managed project could not be verified: ${LAYOUT}.`);
+    expect(result.message).not.toContain('could not tell which copy OpenClaw selected');
+    expect(result.message).toContain(INSPECT);
+    expect(backups(p.root)).toHaveLength(1);
+  });
+});
