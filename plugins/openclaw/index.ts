@@ -159,6 +159,12 @@ type DefenceModule = {
     keyFor: (id: string) => string | null | undefined;
     gatewayPid?: number;
   }) => Promise<{ verdict: 'same'; holder: string } | { verdict: 'other' } | { verdict: 'unproven'; why: string }>;
+  /** #854 relay — resolves this gateway's OpenClaw install root ONCE and
+   *  keeps it for the process lifetime, only when one of `frames` (the
+   *  register() caller frames' files) lies under that root's dist/; the
+   *  relay proof reads only that captured value. Optional: an older dist
+   *  has no relay exception. */
+  captureOpenClawInstallRoot?: (frames: readonly string[]) => string | null;
   appendSessionGuardIndex?: (opts: { home?: string; entry: Record<string, unknown> }) => boolean;
   recordActionGuardDegraded?: (
     rawSessionId: string | undefined,
@@ -431,6 +437,77 @@ function summariseGuardSession(sessionId: string | null, origin: string): void {
   }
   void getDefenceModule().then(run).catch(() => {});
 }
+/** Test seam: how a V8 call site's file name is read (jest only). */
+let _callSiteFileOverride: ((site: NodeJS.CallSite) => unknown) | undefined;
+
+export function __setCallSiteFileReaderForTest(read: ((site: NodeJS.CallSite) => unknown) | undefined): void {
+  _callSiteFileOverride = read;
+}
+
+/** A call site's file name as a filesystem path: `file://` URLs converted, other absolute paths kept; anything else (node: internals, eval, none) dropped. */
+function frameFilePath(name: unknown): string | null {
+  if (typeof name !== 'string' || name === '') return null;
+  if (name.startsWith('file://')) {
+    try { return fileURLToPath(name); } catch { return null; }
+  }
+  return path.isAbsolute(name) ? name : null;
+}
+
+/**
+ * #854 relay: the files of the frames that called register(), read
+ * synchronously from V8's structured call sites — the code that actually
+ * invoked this plugin, as loaded. Error.stackTraceLimit and
+ * Error.prepareStackTrace are overridden only for this one read and always
+ * restored (finally), even when the read throws. ShieldCortex's own plugin
+ * files (this module's directory and below) are left out. Any failure gives
+ * the empty list, and the capture is then null (the relay stays refused).
+ */
+function collectRegisterCallerFrames(): string[] {
+  const savedLimit = Error.stackTraceLimit;
+  const savedPrepare = Error.prepareStackTrace;
+  try {
+    const fileOf = _callSiteFileOverride ?? ((site: NodeJS.CallSite) => site.getFileName());
+    Error.stackTraceLimit = 256;
+    Error.prepareStackTrace = (_err, sites) => sites.map((site) => fileOf(site));
+    const names: unknown = new Error().stack;
+    if (!Array.isArray(names) || names.length === 0) return [];
+    const files = names.map(frameFilePath);
+    const own = files[0]; // this function's own frame: the plugin's file
+    if (own === null || own === undefined) return [];
+    const ownDir = path.dirname(own) + path.sep;
+    return files.filter((f): f is string => f !== null && f !== own && !f.startsWith(ownDir));
+  } catch {
+    return [];
+  } finally {
+    Error.stackTraceLimit = savedLimit;
+    Error.prepareStackTrace = savedPrepare;
+  }
+}
+
+/**
+ * #854 relay: capture this gateway's OpenClaw install root once, at
+ * registration (gateway start). `frames` are register()'s caller frames,
+ * collected synchronously in register() (collectRegisterCallerFrames); the
+ * defence module keeps the entry's install root only when one of them is a
+ * file under that root's dist/ — the entry's install root, confirmed by a
+ * frame of code V8 actually loaded from that tree at registration. The
+ * defence module is loaded asynchronously, so the root itself is resolved
+ * once it has loaded; this reaction is attached first, so it runs before any
+ * proof that waits on the same load. Never throws, never blocks register().
+ * Not captured (an older dist, or a module that failed to load): the relay
+ * is not recognised and the direct rule's result stands.
+ */
+function captureRelayInstallRoot(frames: readonly string[]): void {
+  const run = (mod: DefenceModule | null) => {
+    try { mod?.captureOpenClawInstallRoot?.(frames); } catch { /* never wedge register() */ }
+  };
+  if (_defenceModOverride !== undefined) {
+    run(_defenceModOverride);
+    return;
+  }
+  void getDefenceModule().then(run).catch(() => {});
+}
+
 export function __setRuntimeForTest(runtime: OpenClawRuntime | null): void {
   _runtimeOverride = runtime;
   if (runtime) runtimePromise = null;
@@ -3051,7 +3128,12 @@ export function nativeProvenanceAdapter(defenceMod: unknown): InterceptorRuntime
  * holder directly, or through one shim — CURRENTLY shows, on every hop, a
  * recognised Claude CLI shape whose whole argv is the backend's generated
  * grammar with exactly one session option, the holder's Claude session (a
- * sampled observation, not launch provenance); AND the caller's own store
+ * sampled observation, not launch provenance), OR the holder (passing the
+ * same per-hop checks) runs under OpenClaw's own process relay, identified
+ * exactly — its anchor, optionally behind the spawn broker, running this
+ * gateway's executable from the install root captured at registration and
+ * confirmed by a register() caller frame loaded from that tree (see
+ * relayLaunchChain and captureRelayInstallRoot); AND the caller's own store
  * entry binds this session to it, with no other row the caller's AGENT
  * store returns naming it — per-agent uniqueness over returned, validated
  * rows, not a complete or global listing):
@@ -4924,6 +5006,12 @@ export default {
 
     if (_registered) return;
     _registered = true;
+
+    // #854 relay: bind the relay exception's install root to code this
+    // gateway loaded. The caller frames are read here, synchronously, before
+    // any await — OpenClaw calls register() synchronously from its own dist
+    // (see captureRelayInstallRoot).
+    captureRelayInstallRoot(collectRegisterCallerFrames());
 
     // #226: the host runtime's own version, before anything can throw. It is
     // the primary version evidence for the conversation-gate check — the
