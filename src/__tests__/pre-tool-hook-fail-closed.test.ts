@@ -113,7 +113,7 @@ const benign = (n: number): string => ('ls -la . ').repeat(Math.ceil(n / 9)).sli
 
 describe('enabled guard: an internal error denies', () => {
   it('an unexpected error inside the hook denies a benign request', async () => {
-    stubLib('harness-pid.mjs', "export function resolveHarnessPid() { throw new Error('injected internal error'); }\n");
+    stubLib('harness-pid.mjs', "export function resolveHarnessHolder() { throw new Error('injected internal error'); }\n");
     setGuard({ enabled: true, enforce: true });
     const r = await runHook('ls -la');
     expect({ code: r.code, decision: decision(r) }).toEqual({ code: 0, decision: 'deny' });
@@ -216,7 +216,7 @@ describe('enabled:false: unchanged, and no guard module is imported', () => {
       'tool-action-guard.js': `${recordImport}export function evaluateToolCall() { return { decision: 'allow', severity: 'benign', signals: [] }; }\n`,
       'enforcement-binding.js': `${recordImport}export function attachEnforcementBinding(e) { return e; }\n`,
     });
-    stubLib('harness-pid.mjs', "export function resolveHarnessPid() { throw new Error('injected internal error'); }\n");
+    stubLib('harness-pid.mjs', "export function resolveHarnessHolder() { throw new Error('injected internal error'); }\n");
 
     setGuard({ enabled: false });
     const off = await runHook(benign(CAP + 1));
