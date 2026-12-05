@@ -27,7 +27,7 @@ import Database from 'better-sqlite3';
 import type { SpawnSyncReturns } from 'child_process';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { expectNoLaunch, installLaunchTripwire, isolateHostEnv } from '../../__tests__/support/openclaw-host-isolation.js';
-import { LEGACY_INDEX_EXTRA_COLUMNS, LEGACY_INDEX_EXTRA_VALUES, nativeIndex, rosterRow } from '../../__tests__/support/openclaw-index-fixture.js';
+import { LEGACY_INDEX_EXTRA_COLUMNS, LEGACY_INDEX_EXTRA_VALUES, bundledKnowledgeRow, nativeIndex, npmInstallRecord, rosterRow } from '../../__tests__/support/openclaw-index-fixture.js';
 
 const tripwire = installLaunchTripwire();
 
@@ -143,7 +143,11 @@ function writeIndex(selected: string, version: string, recordVersion = version):
       index: nativeIndex({
         generatedAtMs: 1,
         installRecords: { [ID]: { source: 'npm', version: recordVersion, installPath: selected } },
-        plugins: [{ pluginId: ID, enabled: true, rootDir: selected }],
+        // r15: the realtime row as OpenClaw writes it (nativeIndex derives it
+        // from the real plugins/openclaw files) beside one of OpenClaw's own
+        // bundled rows, whose `packageBuild` carries `workerEntries` /
+        // `staticAssets` (Opus r13 BLOCKER-1).
+        plugins: [{ pluginId: ID, enabled: true, rootDir: selected }, bundledKnowledgeRow(path.join(home, 'openclaw-package'))],
       }),
     }));
   } finally {
@@ -2748,11 +2752,12 @@ describe('PR A r11: a snapshot proved by content, a TEXT legacy key, no forced r
     const db = new Database(dbFile());
     try {
       // r14: every column OpenClaw's migration reads, and a schema-valid roster row.
+      // r15: the record and the row as OpenClaw writes them.
       db.prepare(`CREATE TABLE installed_plugin_index (index_key TEXT PRIMARY KEY, install_records_json TEXT, plugins_json TEXT, warning TEXT, generated_at_ms INTEGER, ${LEGACY_INDEX_EXTRA_COLUMNS})`).run();
       for (const [key] of rows) {
         db.prepare('INSERT INTO installed_plugin_index VALUES (?, ?, ?, NULL, 1, ?, ?, ?, ?, ?, ?, ?)').run(
           key,
-          JSON.stringify({ [ID]: { source: 'npm', installPath: p.dir, version: SELF() } }),
+          JSON.stringify({ [ID]: npmInstallRecord({ source: 'npm', installPath: p.dir, version: SELF() }) }),
           JSON.stringify([rosterRow({ pluginId: ID, rootDir: p.dir, enabled: true })]),
           ...LEGACY_INDEX_EXTRA_VALUES,
         );
@@ -3000,9 +3005,9 @@ describe('PR A r11: a snapshot proved by content, a TEXT legacy key, no forced r
       expect(result.message).toContain(UNREAD);
     });
 
-    // ── item 2 (Sol r10 B2) ──
+    // r14/r15: the text names a missing required field (the record shape; unknown fields are kept, as by OpenClaw).
     // r14: the text now also names a missing or unknown field (strict record shape).
-    const REJECTED = 'OpenClaw\'s install index holds an install record that OpenClaw 2026.12.2 does not accept (a `source` or other value it does not know, a missing or unknown field, or a field of the wrong type), and OpenClaw does not load an index like that';
+    const REJECTED = 'OpenClaw\'s install index holds an install record that OpenClaw 2026.12.2 does not accept (a `source` or other value it does not know, a missing required field, or a field of the wrong type), and OpenClaw does not load an index like that';
 
     it.each([
       ['a `source` outside OpenClaw\'s enum, pins consistent', CONSISTENT, (r: Record<string, Record<string, unknown>>): void => { r[ID].source = 'unrecognized-fixture-source'; }],
@@ -3618,13 +3623,13 @@ describe('known gaps (#1075, the rolling Review debt issue): sibling defects in 
   });
 });
 
-describe('PR A r14: every object the managed-pin check consumes has OpenClaw 2026.12.2\'s strict shape, or the pins could not be checked', () => {
+describe('PR A r14: every object the managed-pin check consumes has the shape OpenClaw 2026.12.2 accepts, or the pins could not be checked', () => {
   const dbFile = (): string => path.join(home, '.openclaw', 'state', 'openclaw.sqlite');
   const cfgFile = (): string => path.join(home, '.openclaw', 'openclaw.json');
   const runner = (): string => path.join(home, 'fake-bin', 'openclaw');
   const backups = (root: string): string[] => fs.readdirSync(root).filter((f) => f.startsWith('package.json.repair-backup-'));
-  const RECORDS = 'OpenClaw\'s install index holds an install record that OpenClaw 2026.12.2 does not accept (a `source` or other value it does not know, a missing or unknown field, or a field of the wrong type), and OpenClaw does not load an index like that';
-  const INDEX = 'OpenClaw\'s install index does not have the shape OpenClaw 2026.12.2 loads (a missing or unknown field, or a wrong type or value, in the index or in its list of plugins), and OpenClaw does not load an index like that';
+  const RECORDS = 'OpenClaw\'s install index holds an install record that OpenClaw 2026.12.2 does not accept (a `source` or other value it does not know, a missing required field, or a field of the wrong type), and OpenClaw does not load an index like that';
+  const INDEX = 'OpenClaw\'s install index does not have the shape OpenClaw 2026.12.2 loads (a missing field, or a wrong type or value, in the index or in its list of plugins), and OpenClaw does not load an index like that';
   const LOAD_FIELD = '~/.openclaw/openclaw.json has a `plugins.load` field this check cannot read';
   const BACKEND = 'sets database.engine or database.families.state.engine to something other than sqlite';
   const policyText = (what: string): string => `~/.openclaw/openclaw.json has a ${what} this check cannot interpret, so the plugin policy was not verified`;
@@ -3692,9 +3697,11 @@ describe('PR A r14: every object the managed-pin check consumes has OpenClaw 202
   });
 
   // ── 1. the install index envelope (InstalledPluginIndexSchema) ──
+  // r15: native's envelope and stored value are mode `strip` (zod `object()`,
+  // installed-plugin-index-store-7b12q3Yq.mjs:5:2399; parseCachedInstalledPluginIndex
+  // reads only `revision` / `index`): their unknown-key rows moved to the r15
+  // "accepted and ignored" table.
   const INDEX_ROWS: Array<[string, (v: Json) => void]> = [
-    ['unknown key: a field the index schema does not define', (v) => { v.index.futureField = 1; }],
-    ['unknown key: a field beside `revision` and `index`', (v) => { v.futureField = 1; }],
     ['missing required: no `hostContractVersion`', (v) => { delete v.index.hostContractVersion; }],
     ['missing required: no `diagnostics`', (v) => { delete v.index.diagnostics; }],
     ['wrong type: `generatedAtMs` as a string', (v) => { v.index.generatedAtMs = '1'; }],
@@ -3702,8 +3709,8 @@ describe('PR A r14: every object the managed-pin check consumes has OpenClaw 202
     ['bad enum: a diagnostic with `level: "info"`', (v) => { v.index.diagnostics = [{ level: 'info', message: 'x' }]; }],
   ];
   // ── 2. the roster row (InstalledPluginIndexRecordSchema) ──
+  // r15: the roster row is mode `strip` (:5:695): its unknown-key row moved to the r15 table.
   const ROSTER_ROWS: Array<[string, (v: Json) => void]> = [
-    ['unknown key on the realtime roster row', (v) => { v.index.plugins[0].futureField = true; }],
     ['missing required: no `manifestPath` on the realtime roster row', (v) => { delete v.index.plugins[0].manifestPath; }],
     ['missing required: no `startup` on the realtime roster row', (v) => { delete v.index.plugins[0].startup; }],
     ['wrong type: `startup.sidecar` as a string', (v) => { v.index.plugins[0].startup.sidecar = 'no'; }],
@@ -3712,8 +3719,13 @@ describe('PR A r14: every object the managed-pin check consumes has OpenClaw 202
     ['Sol r12 SHOULD-FIX: a roster-only selection (no install record) whose row is sparse', (v) => { delete v.index.installRecords[ID]; v.index.plugins[0] = { pluginId: ID, enabled: true, rootDir: v.index.plugins[0].rootDir }; }],
   ];
   // ── 3. the install record (StrictPluginInstallRecordSchema) ──
+  // r15: a record is mode `passthrough` (plugin-install-record-map-BULaY3LO.mjs:3:65): its
+  // unknown-key row moved to the r15 table. Its `acceptedSurface` and each
+  // `sourceSnapshotDigests` entry are mode `strict` (zod-schema.installs-CV8ByVfb.mjs:3):
+  // an unknown key there is still refused.
   const RECORD_ROWS: Array<[string, (v: Json) => void]> = [
-    ['unknown key on the realtime record', (v) => { v.index.installRecords[ID].futureField = 'x'; }],
+    ['unknown key in the strict `acceptedSurface`', (v) => { v.index.installRecords[ID].acceptedSurface = { ...Object.fromEntries(['channels', 'providers', 'tools', 'contracts', 'hooks', 'mcpServers', 'cliCommands', 'cliBackends', 'skills', 'dangerousConfigFlags'].map((k) => [k, []])), futureField: [] }; }],
+    ['unknown key in a strict `sourceSnapshotDigests` entry', (v) => { v.index.installRecords[ID].sourceSnapshotDigests = { snap: { contentDigest: 'a'.repeat(64), dependencyClosureDigest: 'b'.repeat(64), futureField: 'c' } }; }],
     ['missing required: no `source`', (v) => { delete v.index.installRecords[ID].source; }],
     ['wrong type: `clawhubTrustPending` as a string', (v) => { v.index.installRecords[ID].clawhubTrustPending = 'yes'; }],
     ['bad enum: `source: "ftp"`', (v) => { v.index.installRecords[ID].source = 'ftp'; }],
@@ -3755,7 +3767,7 @@ describe('PR A r14: every object the managed-pin check consumes has OpenClaw 202
       db.prepare(`CREATE TABLE installed_plugin_index (index_key TEXT PRIMARY KEY, install_records_json TEXT, plugins_json TEXT, warning TEXT, generated_at_ms INTEGER${columns ? `, ${columns}` : ''})`).run();
       db.prepare(`INSERT INTO installed_plugin_index VALUES (?, ?, ?, NULL, 1${values.map(() => ', ?').join('')})`).run(
         'installed-plugin-index',
-        JSON.stringify({ [ID]: { source: 'npm', installPath: p.dir, version: SELF() } }),
+        JSON.stringify({ [ID]: npmInstallRecord({ source: 'npm', installPath: p.dir, version: SELF() }) }),
         JSON.stringify(plugins.length ? plugins : [rosterRow({ pluginId: ID, rootDir: p.dir, enabled: true })]),
         ...values,
       );
@@ -3930,5 +3942,196 @@ describe('PR A r14: every object the managed-pin check consumes has OpenClaw 202
     put(path.join(projects(), '.DS_Store'), 'x');
     expect((await checkOpenClawManagedPinDrift(home)).status).toBe('info');
     expect((await repairOpenClawManagedPins(home, undefined, fake.deps)).status).toBe('not-installed');
+  });
+});
+
+describe('PR A r15: the shapes mirror what OpenClaw 2026.12.2 ACCEPTS — strip and passthrough objects take unknown keys, which are never read', () => {
+  const dbFile = (): string => path.join(home, '.openclaw', 'state', 'openclaw.sqlite');
+  const runner = (): string => path.join(home, 'fake-bin', 'openclaw');
+  const backups = (root: string): string[] => fs.readdirSync(root).filter((f) => f.startsWith('package.json.repair-backup-'));
+  const INDEX = 'OpenClaw\'s install index does not have the shape OpenClaw 2026.12.2 loads (a missing field, or a wrong type or value, in the index or in its list of plugins), and OpenClaw does not load an index like that';
+  type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+  const readValue = (): Json => {
+    const db = new Database(dbFile());
+    try {
+      return JSON.parse((db.prepare('SELECT value_json FROM config_machine_state').get() as { value_json: string }).value_json);
+    } finally {
+      db.close();
+    }
+  };
+  const writeRaw = (valueJson: string): void => {
+    const db = new Database(dbFile());
+    try {
+      db.prepare('UPDATE config_machine_state SET value_json = ?').run(valueJson);
+    } finally {
+      db.close();
+    }
+  };
+  const editValue = (edit: (value: Json) => void): void => {
+    const value = readValue();
+    edit(value);
+    writeRaw(JSON.stringify(value));
+  };
+  const realPluginPackage = (): Json => JSON.parse(fs.readFileSync(path.join(process.cwd(), 'plugins', 'openclaw', 'package.json'), 'utf-8'));
+  /** Consistent pins: pass / clean. Drifting pins: the offer, and the repair heals the selected project. */
+  const certifies = async (setup: () => void): Promise<void> => {
+    matching(CONSISTENT);
+    setup();
+    expect((await checkOpenClawManagedPinDrift(home)).status).toBe('pass');
+    expect((await repairOpenClawManagedPins(home, undefined, fake.deps)).status).toBe('clean');
+  };
+  const heals = async (setup: () => void): Promise<{ root: string }> => {
+    const p = matching(DRIFT);
+    setup();
+    expect((await checkOpenClawManagedPinDrift(home)).fix).toMatch(/^Run `shieldcortex openclaw repair`/);
+    fake.bin = runner();
+    expect((await repairOpenClawManagedPins(home, undefined, fake.deps)).status).toBe('healed');
+    expect(backups(p.root)).toHaveLength(1);
+    return p;
+  };
+
+  // ── Opus r13 BLOCKER-1 ──
+  it('Opus r13 BLOCKER-1 reproducer: the realtime row carries the `packageBuild` OpenClaw copies from plugins/openclaw/package.json — consistent pins pass, drifting pins heal', async () => {
+    const build = { openclawVersion: '2026.9.6', pluginSdkVersion: '2026.9.6' };
+    await certifies(() => editValue((v) => { v.index.plugins[0].packageBuild = build; }));
+  });
+  it('Opus r13 BLOCKER-1 reproducer (drift): the same `packageBuild` — the offer, and the repair heals', async () => {
+    await heals(() => editValue((v) => { v.index.plugins[0].packageBuild = { openclawVersion: '2026.9.6', pluginSdkVersion: '2026.9.6' }; }));
+  });
+  it('the default-host fixture (the r13 end-to-end test\'s index) is the index OpenClaw writes: this plugin\'s row derived from plugins/openclaw, an npm install record, and a bundled row with `workerEntries` / `staticAssets`', async () => {
+    const p = matching(DRIFT);
+    const v = readValue();
+    const pkg = realPluginPackage();
+    const [mine, bundled] = v.index.plugins;
+    expect(mine.packageBuild).toEqual(pkg.openclaw.build);
+    expect(mine).toEqual(expect.objectContaining({
+      pluginId: ID, rootDir: p.dir, origin: 'global', packageName: pkg.name, installOwner: ID,
+      manifestPath: path.join(p.dir, 'openclaw.plugin.json'), source: path.join(p.dir, 'dist', 'index.js'),
+      packageJson: expect.objectContaining({ path: 'package.json' }), manifestFile: expect.objectContaining({ size: expect.any(Number) }),
+      startup: expect.objectContaining({ sidecar: true }), contributions: expect.objectContaining({ commandAliases: ['shieldcortex-status'] }),
+      installRecordHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+    }));
+    expect(bundled).toEqual(expect.objectContaining({ pluginId: 'knowledge', origin: 'bundled' }));
+    expect(Object.keys(bundled.packageBuild).sort()).toEqual(['bundledDist', 'staticAssets', 'workerEntries']);
+    expect(v.index.installRecords[ID]).toEqual(expect.objectContaining({
+      source: 'npm', installPath: p.dir, version: SELF(), resolvedName: PKG, resolvedVersion: SELF(), spec: expect.any(String), integrity: expect.any(String), shasum: expect.any(String), resolvedAt: expect.any(String),
+    }));
+    expect(v.index.warning).toMatch(/^DO NOT EDIT\./);
+  });
+
+  // ── strip / passthrough objects: an unknown key is accepted and ignored ──
+  // Each row names native's mode for the object it edits.
+  const ACCEPTED: Array<[string, (v: Json) => void]> = [
+    ['stored value (`strip`, parseCachedInstalledPluginIndex reads only revision / index): an unknown key beside them', (v) => { v.futureField = 1; }],
+    ['index envelope (`strip`, InstalledPluginIndexSchema :5:2399): an unknown key', (v) => { v.index.futureField = 1; }],
+    ['diagnostic (`strip`, PluginDiagnosticSchema :5:2107): an unknown key', (v) => { v.index.diagnostics = [{ level: 'warn', message: 'x', futureField: 1 }]; }],
+    ['roster row (`strip`, :5:695): an unknown key on this plugin\'s row', (v) => { v.index.plugins[0].futureField = true; }],
+    ['roster row (`strip`): an unknown key on the bundled row', (v) => { v.index.plugins[1].futureField = true; }],
+    ['roster `startup` (`strip`, :5:47): an unknown key', (v) => { v.index.plugins[0].startup.futureField = true; }],
+    ['roster `contributions` (`strip`, :5:206): an unknown key', (v) => { v.index.plugins[0].contributions.futureField = []; }],
+    ['roster `manifestFile` (`strip`, :5:585): an unknown key', (v) => { v.index.plugins[0].manifestFile.futureField = 1; }],
+    ['roster `packageJson` (`strip`): an unknown key', (v) => { v.index.plugins[0].packageJson.futureField = 1; }],
+    ['roster `packageBuild` (`strip`, :5:1217): an unknown key beside `bundledDist`', (v) => { v.index.plugins[0].packageBuild = { bundledDist: false, futureField: 1 }; }],
+    ['roster `packageInstall` / `packageChannel` / `sourceSnapshot` (`passthrough`, unknown()): any value', (v) => { Object.assign(v.index.plugins[0], { packageInstall: { anything: [1] }, packageChannel: 'x', sourceSnapshot: null }); }],
+    ['roster `sourceAdmissions` (`catch`): a malformed value', (v) => { v.index.plugins[0].sourceAdmissions = 'not a record'; }],
+    ['install record (`passthrough`, plugin-install-record-map-BULaY3LO.mjs:3:65): an unknown key on this plugin\'s record', (v) => { v.index.installRecords[ID].futureField = 'x'; }],
+    ['install record (`passthrough`): another plugin\'s record with an unknown key', (v) => { v.index.installRecords.other = { source: 'npm', futureField: 'x' }; }],
+    ['install record: the strict `acceptedSurface` and a strict `sourceSnapshotDigests` entry, both valid', (v) => {
+      Object.assign(v.index.installRecords[ID], {
+        acceptedSurface: Object.fromEntries(['channels', 'providers', 'tools', 'contracts', 'hooks', 'mcpServers', 'cliCommands', 'cliBackends', 'skills', 'dangerousConfigFlags'].map((k) => [k, []])),
+        sourceSnapshotDigests: { snap: { contentDigest: 'a'.repeat(64), dependencyClosureDigest: 'b'.repeat(64) } },
+      });
+    }],
+  ];
+  it.each(ACCEPTED)('accepted and ignored — %s: consistent pins pass / clean', async (_name, edit) => {
+    await certifies(() => editValue(edit));
+  });
+  it.each(ACCEPTED)('accepted and ignored — %s: drifting pins are offered the repair and heal', async (_name, edit) => {
+    await heals(() => editValue(edit));
+  });
+
+  // ── an ignored key never steers the selected path or the verdict ──
+  // A live copy outside the default roots is the lure: were it read, the
+  // selection would move to a copy in no managed project and the verdict change.
+  const lure = (): string => {
+    const dir = path.join(home, 'lure-copy');
+    put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version: '0.0.1', main: './dist/index.js' }));
+    put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: '0.0.1' }));
+    put(path.join(dir, 'dist', 'index.js'), '');
+    return dir;
+  };
+  const STEER: Array<[string, (v: Json, dir: string) => void]> = [
+    ['an `installPath2` on this plugin\'s record', (v, dir) => { v.index.installRecords[ID].installPath2 = dir; }],
+    ['an `installPathOverride` and a `sourcePath2` on this plugin\'s record', (v, dir) => { Object.assign(v.index.installRecords[ID], { installPathOverride: dir, sourcePath2: dir }); }],
+    ['a `rootDirOverride` on this plugin\'s roster row', (v, dir) => { v.index.plugins[0].rootDirOverride = dir; }],
+    ['a `rootDir` inside this plugin\'s `packageBuild`', (v, dir) => { v.index.plugins[0].packageBuild = { ...v.index.plugins[0].packageBuild, rootDir: dir }; }],
+    ['a `pluginsOverride` / `installRecordsOverride` beside the envelope\'s own', (v, dir) => {
+      v.index.pluginsOverride = [{ ...v.index.plugins[0], rootDir: dir }];
+      v.index.installRecordsOverride = { [ID]: { source: 'npm', installPath: dir, version: '0.0.1' } };
+    }],
+    ['an `index2` beside the stored value\'s `index`', (v, dir) => {
+      v.index2 = { ...v.index, plugins: [{ ...v.index.plugins[0], rootDir: dir }], installRecords: { [ID]: { source: 'npm', installPath: dir, version: '0.0.1' } } };
+    }],
+  ];
+  it.each(STEER)('an ignored key naming another live copy — %s: consistent pins still pass / clean (the selection is unchanged)', async (_name, edit) => {
+    await certifies(() => { const dir = lure(); editValue((v) => edit(v, dir)); });
+  });
+  it.each(STEER)('an ignored key naming another live copy — %s: drifting pins are still offered the repair, which heals the selected project only', async (_name, edit) => {
+    const dir = path.join(home, 'lure-copy');
+    await heals(() => { lure(); editValue((v) => edit(v, dir)); });
+    expect(fs.readdirSync(dir).some((f) => f.includes('repair-backup'))).toBe(false);
+  });
+
+  // ── Opus r13 NIT-1: a revision OpenClaw would not accept ──
+  it('Opus r13 NIT-1: a stored `revision` of 1e999 (Infinity once parsed) — could not be checked, no offer, no write', async () => {
+    const p = matching(DRIFT);
+    writeRaw(JSON.stringify(readValue()).replace(/^\{"revision":1,/, '{"revision":1e999,'));
+    expect(readValue().revision).toBe(Infinity);
+    fake.bin = runner();
+    const before = snapshot();
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect({ row: row.status, offered: /shieldcortex openclaw repair/.test(row.fix ?? ''), repair: result.status }).toEqual({ row: 'warn', offered: false, repair: 'failed' });
+    expect(result.message).toContain(INDEX);
+    expect(snapshot()).toEqual(before);
+    expect(fake.runs).toEqual([]);
+    expect(backups(p.root)).toEqual([]);
+  });
+  const legacyOnly = (columns: string, values: unknown[]): { root: string } => {
+    const p = project('drakon-systems-shieldcortex-realtime-aaa', SELF(), DRIFT);
+    fs.mkdirSync(path.dirname(dbFile()), { recursive: true });
+    const db = new Database(dbFile());
+    try {
+      db.prepare(`CREATE TABLE installed_plugin_index (index_key TEXT PRIMARY KEY, install_records_json TEXT, plugins_json TEXT, warning TEXT, generated_at_ms INTEGER, ${columns})`).run();
+      db.prepare(`INSERT INTO installed_plugin_index VALUES (?, ?, ?, NULL, 1${values.map(() => ', ?').join('')})`).run(
+        'installed-plugin-index',
+        JSON.stringify({ [ID]: npmInstallRecord({ source: 'npm', installPath: p.dir, version: SELF() }) }),
+        JSON.stringify([rosterRow({ pluginId: ID, rootDir: p.dir, enabled: true })]),
+        ...values,
+      );
+    } finally {
+      db.close();
+    }
+    openclawJson(true);
+    return p;
+  };
+  it.each([
+    ['`updated_at_ms` holding text that is not a number (the migrated revision is NaN)', LEGACY_INDEX_EXTRA_COLUMNS.replace('updated_at_ms INTEGER', 'updated_at_ms TEXT'), [...LEGACY_INDEX_EXTRA_VALUES.slice(0, 6), 'not-a-time']],
+    ['no `updated_at_ms` column at all (the migrated revision is NaN)', LEGACY_INDEX_EXTRA_COLUMNS.replace(', updated_at_ms INTEGER', ''), LEGACY_INDEX_EXTRA_VALUES.slice(0, 6)],
+  ] as const)('Opus r13 NIT-1 (legacy): %s — could not be checked, no offer, no write', async (_name, columns, values) => {
+    const p = legacyOnly(columns, [...values]);
+    fake.bin = runner();
+    const before = snapshot();
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect({ row: row.status, offered: /shieldcortex openclaw repair/.test(row.fix ?? ''), repair: result.status }).toEqual({ row: 'warn', offered: false, repair: 'failed' });
+    expect(result.message).toContain(INDEX);
+    expect(snapshot()).toEqual(before);
+    expect(fake.runs).toEqual([]);
+    expect(backups(p.root)).toEqual([]);
+  });
+  it('control (NIT-1, legacy): a numeric `updated_at_ms` — still read: the offer', async () => {
+    legacyOnly(LEGACY_INDEX_EXTRA_COLUMNS, [...LEGACY_INDEX_EXTRA_VALUES]);
+    expect((await checkOpenClawManagedPinDrift(home)).fix).toMatch(/^Run `shieldcortex openclaw repair`/);
   });
 });

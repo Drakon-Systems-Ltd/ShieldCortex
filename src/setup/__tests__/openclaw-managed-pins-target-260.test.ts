@@ -29,7 +29,7 @@ import Database from 'better-sqlite3';
 import type { SpawnSyncReturns } from 'child_process';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { expectNoLaunch, installLaunchTripwire, isolateHostEnv } from '../../__tests__/support/openclaw-host-isolation.js';
-import { LEGACY_INDEX_EXTRA_COLUMNS, LEGACY_INDEX_EXTRA_VALUES, nativeIndex, rosterRow } from '../../__tests__/support/openclaw-index-fixture.js';
+import { LEGACY_INDEX_EXTRA_COLUMNS, LEGACY_INDEX_EXTRA_VALUES, nativeIndex, npmInstallRecord, rosterRow } from '../../__tests__/support/openclaw-index-fixture.js';
 
 const tripwire = installLaunchTripwire();
 
@@ -149,7 +149,7 @@ function writeIndex(layout: 'new' | 'legacy', selected: string, version: string)
     } else {
       db.prepare(`CREATE TABLE installed_plugin_index (index_key TEXT PRIMARY KEY, generated_at_ms INTEGER, install_records_json TEXT, plugins_json TEXT, warning TEXT, ${LEGACY_INDEX_EXTRA_COLUMNS})`).run();
       db.prepare('INSERT INTO installed_plugin_index VALUES (?, 1, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)')
-        .run('installed-plugin-index', JSON.stringify(records), JSON.stringify(plugins.map(rosterRow)), ...LEGACY_INDEX_EXTRA_VALUES);
+        .run('installed-plugin-index', JSON.stringify({ [ID]: npmInstallRecord(records[ID]) }), JSON.stringify(plugins.map(rosterRow)), ...LEGACY_INDEX_EXTRA_VALUES);
     }
   } finally {
     db.close();
