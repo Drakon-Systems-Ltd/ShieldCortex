@@ -1056,6 +1056,43 @@ export function readManagedFdCapped(fd: number, cap: number = MANAGED_IDENTITY_M
 /** The managed step's cap for any file it reads (256 KiB). */
 export const MANAGED_FILE_MAX_BYTES = MANAGED_IDENTITY_MAX_BYTES;
 type FileId = { dev: bigint; ino: bigint };
+
+/**
+ * PR A r27 (Sol r25 BLOCKER 1): the ONE admission predicate of the managed
+ * row and step, applied to a descriptor the caller opened no-follow and
+ * non-blocking, so the rules cannot diverge between the first read and a
+ * gate. In order: a regular file; not `notFile` (exact BigInt dev + inode —
+ * the freshly admitted copy's package.json, for the project manifest);
+ * exactly ONE link (`nlink === 1n`: a second hard link, or a file unlinked
+ * while held, is refused); at most 256 KiB by size and by the hard-capped
+ * read ({@link readManagedFdCapped}). On success, the bytes read and the
+ * descriptor's exact stat — one bounded read per call.
+ *
+ * Callers: the identity admission ({@link readIdentityFileNoFollow}), the
+ * project manifest's read for Doctor, the preflight and the postflight
+ * ({@link readManagedManifestAt}), and the managed step's bound re-read
+ * (`readBoundExact` in setup/openclaw.ts) at every gate (before the backup,
+ * before staging, before the rename, the staged-file check, the backup's
+ * read-back, and the after-rename gate before `plugins enable`, the first
+ * install and the bare-spec retry).
+ */
+export type ManagedAdmissionRefusal = 'not-file' | 'same-as-copy' | 'hardlinked' | 'unlinked' | 'oversized';
+export type ManagedAdmission =
+  | { ok: true; bytes: Buffer; stat: fs.BigIntStats }
+  | { ok: false; refusal: ManagedAdmissionRefusal };
+export function admitManagedFile(fd: number, notFile?: FileId | null): ManagedAdmission {
+  const st = fs.fstatSync(fd, { bigint: true });
+  if (!st.isFile()) return { ok: false, refusal: 'not-file' };
+  if (notFile && st.dev === notFile.dev && st.ino === notFile.ino) return { ok: false, refusal: 'same-as-copy' };
+  if (st.nlink > 1n) return { ok: false, refusal: 'hardlinked' };
+  if (st.nlink !== 1n) return { ok: false, refusal: 'unlinked' };
+  if (st.size > BigInt(MANAGED_IDENTITY_MAX_BYTES)) return { ok: false, refusal: 'oversized' };
+  const bytes = readManagedFdCapped(fd);
+  if (bytes === null) return { ok: false, refusal: 'oversized' };
+  return { ok: true, bytes, stat: st };
+}
+/** r27: the no-follow, non-blocking, read-only open every admission uses. */
+export const MANAGED_ADMISSION_OPEN_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
 type IdentityRead =
   | { state: 'missing' }
   | { state: 'unreadable'; link: boolean }
@@ -1064,7 +1101,7 @@ type IdentityRead =
 function readIdentityFileNoFollow(file: string): IdentityRead {
   let fd: number;
   try {
-    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    fd = fs.openSync(file, MANAGED_ADMISSION_OPEN_FLAGS);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return { state: 'missing' };
@@ -1073,15 +1110,11 @@ function readIdentityFileNoFollow(file: string): IdentityRead {
   let raw: string;
   let id: FileId;
   try {
-    const st = fs.fstatSync(fd, { bigint: true });
-    if (!st.isFile()) return { state: 'unreadable', link: false };
-    if (st.nlink > 1n) return { state: 'hardlinked' };
-    if (st.size > BigInt(MANAGED_IDENTITY_MAX_BYTES)) return { state: 'unreadable', link: false };
-    id = { dev: st.dev, ino: st.ino };
-    // r25 (Sol r23 SF1): the hard cap (readManagedFdCapped).
-    const bytes = readManagedFdCapped(fd);
-    if (bytes === null) return { state: 'unreadable', link: false };
-    raw = bytes.toString('utf-8');
+    // r27 (Sol r25 BLOCKER 1): the one admission predicate (admitManagedFile).
+    const a = admitManagedFile(fd);
+    if (!a.ok) return a.refusal === 'hardlinked' ? { state: 'hardlinked' } : { state: 'unreadable', link: false };
+    id = { dev: a.stat.dev, ino: a.stat.ino };
+    raw = a.bytes.toString('utf-8');
   } catch {
     return { state: 'unreadable', link: false };
   } finally {
@@ -1268,6 +1301,15 @@ const managedCertifications = new WeakMap<object, ManagedCopyCertification>();
 /** r26: the admitted copy package.json's exact identity, per managed `selected` answer. */
 const managedCopyPackageIds = new WeakMap<object, FileId>();
 /**
+ * r27 (Sol r25 BLOCKER 1): the exact identity of the package.json the managed
+ * reader admitted for this `selected` answer (null for any other answer, or
+ * one this reader did not produce) — the file every gate's project-manifest
+ * admission must NOT be.
+ */
+export function managedSelectedCopyPackageId(selected: SelectedRealtimeInstall): FileId | null {
+  return selected.state === 'selected' ? managedCopyPackageIds.get(selected) ?? null : null;
+}
+/**
  * PR A r24: may this managed selection be certified (pass, clean, healed)?
  * Only a `selected` answer of the managed reader whose copy equals this CLI's
  * plugin exactly; a dangling record (no copy on disk) and any other answer
@@ -1343,9 +1385,10 @@ function readManagedCopyAt(dir: string): ManagedCopyRead {
  * ({@link readManagedCopyAt}) — its version, identity and certification come
  * from that one admission. Only a folder that is genuinely gone (ENOENT, or
  * neither identity file present) answers `none` with the copies the row
- * names (dangling) — the caller decides from there. The version texts the
- * copy and the record carry are compared exactly as written (r25, Sol r23
- * B1), never through semver normalisation.
+ * names (dangling) — the caller decides from there. The copy's package
+ * version is compared with the record's normalized effective claim
+ * (`resolvedVersion ?? version`, trimmed) without SemVer canonicalization
+ * (r25, Sol r23 B1; r27, Sol r25 NIT: not "as written").
  */
 function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): SelectedRealtimeInstall {
   // PR A r7 (Sol SF2): every unknown here carries one fixed, path-free reason,
@@ -1405,7 +1448,8 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
   // a semver version is unknown — the check is never skipped.
   // r17 (Sol r15 B1): checked BEFORE the dangling return below, so a record
   // whose build is gone cannot carry an unreadable version into a write.
-  // r25 (Sol r23 B1): validity is semver's; the claim is kept as written.
+  // r25 (Sol r23 B1): validity is semver's; the normalized effective claim
+  // is compared without SemVer canonicalization (r27 wording).
   const claimed = record?.resolvedVersion ?? record?.version;
   if (claimed !== undefined && (typeof claimed !== 'string' || semver.valid(claimed) === null)) {
     return unknown('OpenClaw\'s install record names a version this check cannot read');
@@ -1421,8 +1465,8 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
     };
   }
   // Compared with the installed copy only when a copy exists (above, the
-  // claimed version was already found readable). r25 (Sol r23 B1): as TEXT —
-  // `5.22.2+local.1` is not `5.22.2` — and a difference is an observed
+  // claimed version was already found readable). r25 (Sol r23 B1): without
+  // SemVer canonicalization — `5.22.2+local.1` is not `5.22.2` — and a difference is an observed
   // contradiction between the record and the copy it points to.
   if (claimed !== undefined && claimed !== copy.version) {
     const answer = unknown('OpenClaw\'s install record names a different version from the copy it points to');
@@ -1617,6 +1661,14 @@ export const MANIFEST_NOT_PLAIN_TEXT = 'is not a plain file in that project fold
 export const MANIFEST_SAME_AS_COPY_TEXT = 'is the plugin copy\'s own package.json (the same file), not a separate managed project manifest';
 export const MANIFEST_HARDLINKED_TEXT = 'has a second hard link, so it is not this project\'s own file';
 export const MANIFEST_OVERSIZED_TEXT = 'is larger than 256 KiB, so it was not read';
+/** r27: each admission refusal of the project manifest, as fixed text. */
+export const MANIFEST_ADMISSION_TEXT: Record<ManagedAdmissionRefusal, string> = {
+  'not-file': MANIFEST_NOT_PLAIN_TEXT,
+  'same-as-copy': MANIFEST_SAME_AS_COPY_TEXT,
+  hardlinked: MANIFEST_HARDLINKED_TEXT,
+  unlinked: 'was unlinked from its folder while it was read',
+  oversized: MANIFEST_OVERSIZED_TEXT,
+};
 export function readManagedManifestAt(projectDir: string, notFile?: { dev: bigint; ino: bigint }): ManagedManifestRead {
   const file = path.join(projectDir, 'package.json');
   const unknown = (reason: string, kind: ManagedManifestDoubt): ManagedManifestRead => ({ state: 'unknown', file, reason, kind });
@@ -1641,16 +1693,16 @@ export function readManagedManifestAt(projectDir: string, notFile?: { dev: bigin
   let raw: string;
   let binding: ManifestBinding;
   try {
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    const fd = fs.openSync(file, MANAGED_ADMISSION_OPEN_FLAGS);
     try {
+      // r27 (Sol r25 BLOCKER 1): the one admission predicate, shared with
+      // every gate of the managed step (admitManagedFile).
+      const a = admitManagedFile(fd, notFile);
+      if (!a.ok) return unknown(MANIFEST_ADMISSION_TEXT[a.refusal], a.refusal === 'oversized' || a.refusal === 'unlinked' ? 'unreadable' : 'not-plain');
+      const big = a.stat;
+      const bytes = a.bytes;
+      // The shared numeric shape (a stat, not a read).
       const fst = fs.fstatSync(fd);
-      if (!fst.isFile()) return unknown(MANIFEST_NOT_PLAIN_TEXT, 'not-plain');
-      const big = fs.fstatSync(fd, { bigint: true });
-      if (notFile && big.dev === notFile.dev && big.ino === notFile.ino) return unknown(MANIFEST_SAME_AS_COPY_TEXT, 'not-plain');
-      if (big.nlink > 1n) return unknown(MANIFEST_HARDLINKED_TEXT, 'not-plain');
-      if (big.size > BigInt(MANAGED_IDENTITY_MAX_BYTES)) return unknown(MANIFEST_OVERSIZED_TEXT, 'unreadable');
-      const bytes = readManagedFdCapped(fd);
-      if (bytes === null) return unknown(MANIFEST_OVERSIZED_TEXT, 'unreadable');
       raw = bytes.toString('utf-8');
       binding = {
         bytes,
@@ -1803,8 +1855,11 @@ export function readSelectedManagedManifest(
   // contained projects folder; one that escapes or cannot be inspected is unknown.
   const root = managedProjectsRoot(home);
   if (s.dangling && root.state === 'unknown') return { state: 'unknown', why: 'project', reason: root.reason, source: 'dangling-record' };
-  const named = danglingRecordProjectDir(home, evidence);
-  if (named) return at(named, 'dangling-record');
+  // r27 (Sol r25 BLOCKER 2): the dangling binding proves the live relation;
+  // a path in any other position inside the projects folder is unknown.
+  const named = danglingRecordProjectBinding(home, evidence);
+  if (named.state === 'project') return at(named.dir, 'dangling-record');
+  if (named.state === 'unknown') return { state: 'unknown', why: 'project', reason: named.reason, source: 'dangling-record' };
   // PR A r8 (Sol B4): the retired sidecar's veto comes before EVERY absence
   // verdict below (it never selects or authorises a write).
   const vetoed = (prefix: string): SelectedManagedManifest | null => {
@@ -1900,8 +1955,8 @@ export function managedPinProjectBinding(home: string, evidence: { selected: Sel
   const s = evidence.selected;
   if (s.state === 'selected') return managedProjectBindingOf(home, s.dir);
   if (s.state === 'none' && s.danglingDirs?.length) {
-    const dir = danglingRecordProjectDir(home, evidence);
-    return dir ? { state: 'project', dir } : { state: 'unknown', reason: 'the managed project the install record names could not be verified' };
+    const b = danglingRecordProjectBinding(home, evidence);
+    return b.state === 'none' ? { state: 'unknown', reason: 'the managed project the install record names could not be verified' } : b;
   }
   return { state: 'none' };
 }
@@ -1932,29 +1987,79 @@ export type ManagedManifestTarget =
 
 /**
  * r15 (owner ruling, Jarvis 4a): a record whose copy is gone from disk still
- * names its managed project. The real path of the one `npm/projects/<dir>`
- * every dangling path sits in; null if any sits in none, or they disagree.
+ * names its managed project. PR A r27 (Sol r25 BLOCKER 2): only through the
+ * same package-to-project relation as a live copy
+ * ({@link managedProjectBindingOf}), proved without the missing leaf: for
+ * each path the record names, the deepest EXISTING ancestor (walking up past
+ * ENOENT only) must have the real path `<projects>/<P>` — a direct child of
+ * the contained projects folder — and the missing remainder must be,
+ * lexically, exactly `node_modules/@drakon-systems/shieldcortex-realtime`
+ * (the embedded package name's segments). Three answers:
+ *  - `project`: every named path binds, all to the same project;
+ *  - `none`: a named path is outside the projects folder, its whole project
+ *    is gone too (the projects folder is the deepest existing ancestor and
+ *    the rest is exactly `<P>/node_modules/<name>`), or the paths bind
+ *    different projects (the caller's existing absence / disagreement rules);
+ *  - `unknown`: an ancestor could not be resolved (any error but ENOENT), the
+ *    projects folder cannot be trusted, or a path inside the projects folder
+ *    is in any other position (an ancestor deeper or shallower than
+ *    `<projects>/<P>`, another remainder). Never authorises a write.
  */
-function danglingRecordProjectDir(home: string, evidence: { selected: SelectedRealtimeInstall }): string | null {
+export const DANGLING_LAYOUT_DOUBT = 'the copy OpenClaw\'s install record names is gone, and its path is inside the managed npm projects folder but not at <project>/node_modules/@drakon-systems/shieldcortex-realtime under a project that still exists, so its managed project could not be identified';
+function danglingRecordProjectBinding(home: string, evidence: { selected: SelectedRealtimeInstall }): ManagedProjectBinding {
   const s = evidence.selected;
-  if (s.state !== 'none' || !s.danglingDirs?.length) return null;
-  const real = (p: string): string | null => {
-    try { return fs.realpathSync(p); } catch { return null; }
-  };
+  if (s.state !== 'none' || !s.danglingDirs?.length) return { state: 'none' };
   // PR A r8 (Sol B3): only a contained projects folder binds (managedProjectsRoot).
   const root = managedProjectsRoot(home);
-  if (root.state !== 'ok') return null;
+  if (root.state === 'missing') return { state: 'none' };
+  if (root.state === 'unknown') return { state: 'unknown', reason: root.reason };
   const projects = root.dir;
+  const suffix = ['node_modules', ...EMBEDDED_OPENCLAW_PLUGIN_PACKAGE.name.split('/')];
   const found = new Set<string>();
+  let outside = false;
   for (const dir of s.danglingDirs) {
-    let project: string | null = null;
-    for (let cur = path.resolve(dir); path.dirname(cur) !== cur; cur = path.dirname(cur)) {
-      if (projects && real(path.dirname(cur)) === projects) { project = real(cur); break; }
+    const lexical = path.resolve(dir);
+    let ancestor: string | null = null;
+    let realAncestor = '';
+    for (let cur = lexical; ; cur = path.dirname(cur)) {
+      try {
+        realAncestor = fs.realpathSync(cur);
+        ancestor = cur;
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          return { state: 'unknown', reason: 'the managed project the install record names could not be resolved' };
+        }
+      }
+      if (path.dirname(cur) === cur) break;
     }
-    if (!project || path.dirname(project) !== projects) return null;
-    found.add(project);
+    if (ancestor === null) return { state: 'unknown', reason: 'the managed project the install record names could not be resolved' };
+    const rel = path.relative(projects, realAncestor);
+    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+      outside = true;
+      continue;
+    }
+    const remainder = path.relative(ancestor, lexical);
+    const missing = remainder ? remainder.split(path.sep) : [];
+    const suffixIs = (tail: string[]): boolean => tail.length === suffix.length && suffix.every((segment, i) => tail[i] === segment);
+    // The whole project is gone too (the projects folder is the deepest
+    // existing ancestor, the rest exactly `<P>/node_modules/<name>`): no
+    // project survives to bind or write — the caller's absence rules apply.
+    if (rel === '' && missing.length === 1 + suffix.length && missing[0] !== '..' && suffixIs(missing.slice(1))) {
+      outside = true;
+      continue;
+    }
+    const exact = rel !== '' && !rel.includes(path.sep) && suffixIs(missing);
+    if (!exact) return { state: 'unknown', reason: DANGLING_LAYOUT_DOUBT };
+    found.add(path.join(projects, rel));
   }
-  return found.size === 1 ? [...found][0] : null;
+  if (outside || found.size !== 1) return { state: 'none' };
+  return { state: 'project', dir: [...found][0] };
+}
+/** The bound dangling project's folder, or null for any other answer. */
+function danglingRecordProjectDir(home: string, evidence: { selected: SelectedRealtimeInstall }): string | null {
+  const b = danglingRecordProjectBinding(home, evidence);
+  return b.state === 'project' ? b.dir : null;
 }
 
 /**

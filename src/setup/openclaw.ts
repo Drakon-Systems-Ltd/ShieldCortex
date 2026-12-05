@@ -77,8 +77,10 @@ import {
   managedPinProjectDir,
   managedPinProjectBinding,
   managedPinTextConflict,
-  readManagedFdCapped,
-  MANAGED_FILE_MAX_BYTES,
+  admitManagedFile,
+  managedSelectedCopyPackageId,
+  MANAGED_ADMISSION_OPEN_FLAGS,
+  type ManagedAdmissionRefusal,
   MANIFEST_NOT_PLAIN_TEXT,
 } from '../integrations/openclaw-realtime-install.js';
 
@@ -2728,24 +2730,44 @@ const nameStat = (file: string): fs.BigIntStats => fs.lstatSync(file, { bigint: 
  * inode, and the sha256 of exactly the bytes read. Throws on a link, a
  * non-regular file, or any read error.
  */
-function readBoundExact(file: string): ExactFileId & { sha256: string } {
+function readBoundExact(file: string, notFile: ExactFileId | null = null): ExactFileId & { sha256: string } {
   const noFollow = fs.constants.O_NOFOLLOW;
   if (typeof noFollow !== 'number') {
     const st = nameStat(file);
-    if (st.isSymbolicLink() || !st.isFile()) throw new Error('not a plain file');
+    if (st.isSymbolicLink() || !st.isFile()) throw new ManagedAdmissionRefused('not-file');
   }
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | (typeof noFollow === 'number' ? noFollow : 0) | (fs.constants.O_NONBLOCK ?? 0));
+  const fd = fs.openSync(file, MANAGED_ADMISSION_OPEN_FLAGS);
   try {
-    const id = fdId(fd);
-    if (!id.isFile) throw new Error('not a plain file');
-    // r26 (Sol r24 BLOCKER 1): the same hard cap as the first read.
-    const bytes = readManagedFdCapped(fd, MANAGED_FILE_MAX_BYTES);
-    if (bytes === null) throw new Error('larger than the cap');
-    return { dev: id.dev, ino: id.ino, sha256: createHash('sha256').update(bytes).digest('hex') };
+    // r27 (Sol r25 BLOCKER 1): the SAME admission predicate as the first read
+    // (admitManagedFile: regular, not `notFile`, one link, capped) on this one
+    // descriptor, then the caller's byte / identity binding — one bounded read.
+    const a = admitManagedFile(fd, notFile);
+    if (!a.ok) throw new ManagedAdmissionRefused(a.refusal);
+    return { dev: a.stat.dev, ino: a.stat.ino, sha256: createHash('sha256').update(a.bytes).digest('hex') };
   } finally {
     fs.closeSync(fd);
   }
 }
+
+/**
+ * r27 (Sol r25 BLOCKER 1): {@link readBoundExact}'s admission refused the
+ * file — an OBSERVED property of it (a second hard link, the copy's own
+ * package.json, not a regular file, unlinked, over the cap), never a read
+ * error.
+ */
+class ManagedAdmissionRefused extends Error {
+  constructor(readonly refusal: ManagedAdmissionRefusal) {
+    super(`not admitted (${refusal})`);
+  }
+}
+/** r27: what an admission refusal at a gate observed about the managed project's package.json. */
+const GATE_ADMISSION_TEXT: Record<ManagedAdmissionRefusal, string> = {
+  'not-file': 'it is no longer a regular file',
+  'same-as-copy': 'it is now the plugin copy\'s own package.json (the same file), not a separate managed project manifest',
+  hardlinked: 'it now has a second hard link, so it is not this project\'s own file',
+  unlinked: 'it was unlinked from its folder while it was read',
+  oversized: 'it is now larger than 256 KiB, so it was not read',
+};
 
 /**
  * PR A r21 (TARS A, Sol r19 B1): a file this step created, with its creating
@@ -2893,22 +2915,24 @@ function managedTargetRecheck(target: { projectDir: string; manifestPath: string
  * stat or read: `unverifiable`. r22 (Sol r20 B2): dev / inode / size / mtime
  * compared exactly (`BigIntStats`, ns mtime) against the first read's.
  */
-function managedBytesRecheck(file: string, read: ManifestBinding): Recheck {
+function managedBytesRecheck(file: string, read: ManifestBinding, notFile: ExactFileId | null): { outcome: Recheck; what?: string } {
   let st: fs.BigIntStats;
   try {
     st = nameStat(file);
   } catch {
-    return 'unverifiable';
+    return { outcome: 'unverifiable' };
   }
-  if (st.isSymbolicLink() || !st.isFile()) return 'differs';
-  if (!sameFileId(st, read.exact) || st.size !== read.exact.size || st.mtimeNs !== read.exact.mtimeNs) return 'differs';
+  if (st.isSymbolicLink() || !st.isFile()) return { outcome: 'differs' };
+  if (!sameFileId(st, read.exact) || st.size !== read.exact.size || st.mtimeNs !== read.exact.mtimeNs) return { outcome: 'differs' };
   let again: ExactFileId & { sha256: string };
   try {
-    again = readBoundExact(file);
-  } catch {
-    return 'unverifiable';
+    // r27 (Sol r25 BLOCKER 1): the first read's admission, again.
+    again = readBoundExact(file, notFile);
+  } catch (err) {
+    if (err instanceof ManagedAdmissionRefused) return { outcome: 'differs', what: GATE_ADMISSION_TEXT[err.refusal] };
+    return { outcome: 'unverifiable' };
   }
-  return sameFileId(again, read.exact) && again.sha256 === read.sha256 ? 'same' : 'differs';
+  return { outcome: sameFileId(again, read.exact) && again.sha256 === read.sha256 ? 'same' : 'differs' };
 }
 
 /**
@@ -3299,16 +3323,26 @@ export async function repairOpenClawManagedPins(
       if (resolved && named !== null && named !== target.projectDir) return { kind: 'rebind', outcome: 'differs', why: 'the copy OpenClaw selects is now in a different managed project' };
       return { kind: 'rebind', outcome: 'unverifiable', why: 'the project it names could not be re-verified as the one holding the copy OpenClaw selects' };
     }
+    // r27 (Sol r25 BLOCKER 1): the project manifest is admitted at every gate
+    // by the preflight's own predicate, against the copy package.json THIS
+    // gate's fresh selection admitted (a selected copy the managed reader did
+    // not admit is doubt; a dangling record has no copy file).
+    const copyIdNow = managedSelectedCopyPackageId(evidenceNow.selected);
+    if (evidenceNow.selected.state === 'selected' && !copyIdNow) return doubt('the copy OpenClaw selects was not admitted again, so its package.json could not be told apart from the managed project\'s');
     if (phase !== 'after-rename') {
-      const bytes = managedBytesRecheck(target.manifestPath, original);
-      if (bytes === 'differs') return { kind: 'bytes', outcome: 'differs', why: 'the managed project\'s package.json is no longer exactly what this repair read' };
-      if (bytes === 'unverifiable') return { kind: 'bytes', outcome: 'unverifiable', why: 'the managed project\'s package.json could not be re-verified (it could not be read again)' };
+      const bytes = managedBytesRecheck(target.manifestPath, original, copyIdNow);
+      if (bytes.outcome === 'differs') return { kind: 'bytes', outcome: 'differs', what: bytes.what, why: bytes.what ? `the managed project's package.json was not admitted again (${bytes.what})` : 'the managed project\'s package.json is no longer exactly what this repair read' };
+      if (bytes.outcome === 'unverifiable') return { kind: 'bytes', outcome: 'unverifiable', why: 'the managed project\'s package.json could not be re-verified (it could not be read again)' };
       return null;
     }
     let shaNow: string;
     try {
-      shaNow = readBoundExact(target.manifestPath).sha256;
-    } catch {
+      shaNow = readBoundExact(target.manifestPath, copyIdNow).sha256;
+    } catch (err) {
+      if (err instanceof ManagedAdmissionRefused) {
+        const what = GATE_ADMISSION_TEXT[err.refusal];
+        return { kind: 'bytes', outcome: 'differs', what, why: `the managed project's package.json was not admitted again (${what})` };
+      }
       return { kind: 'bytes', outcome: 'unverifiable', why: 'the managed project\'s package.json could not be re-verified (it could not be read again)' };
     }
     if (writtenSha256 === null || shaNow !== writtenSha256) return { kind: 'bytes', outcome: 'differs', why: 'the managed project\'s package.json is no longer exactly what this repair wrote' };
@@ -3402,7 +3436,7 @@ export async function repairOpenClawManagedPins(
     }
     if (d.kind === 'bytes') {
       return { status: 'failed', message: d.outcome === 'differs'
-        ? `The managed project's package.json changed while this repair was running; ${tail()}`
+        ? `The managed project's package.json changed while this repair was running${d.what ? ` (${d.what})` : ''}; ${tail()}`
         : `The managed project's package.json could not be re-verified while this repair was running (it could not be read again); ${tail()}` };
     }
     const lead = 'outcome' in d && d.outcome === 'differs' ? 'What this repair checked before it no longer holds' : 'This repair could not re-verify what it checked before';
@@ -3449,7 +3483,8 @@ export async function repairOpenClawManagedPins(
   // file (exact identity), other bytes, or no read at all.
   let readBack: 'same' | 'identity-differs' | 'bytes-differ' | 'unverifiable';
   try {
-    const again = readBoundExact(backupPath);
+    // r27: the same admission predicate; a refusal is "could not be read back".
+    const again = readBoundExact(backupPath, managedSelectedCopyPackageId(evidence.selected));
     readBack = !sameFileId(again, backupHeld) ? 'identity-differs' : again.sha256 !== original.sha256 ? 'bytes-differ' : 'same';
   } catch {
     readBack = 'unverifiable';
@@ -3520,11 +3555,12 @@ export async function repairOpenClawManagedPins(
       } else if (named.isSymbolicLink() || !named.isFile() || !sameFileId(named, mine)) {
         stagedVerdict = 'differs';
       } else {
-        const read = readBoundExact(tmp);
+        // r27: the same admission predicate (one link, capped, not the copy's file).
+        const read = readBoundExact(tmp, managedSelectedCopyPackageId(evidence.selected));
         stagedVerdict = sameFileId(read, mine) && read.sha256 === writtenSha256 ? 'same' : 'differs';
       }
-    } catch {
-      stagedVerdict = 'unverifiable';
+    } catch (err) {
+      stagedVerdict = err instanceof ManagedAdmissionRefused ? 'differs' : 'unverifiable';
     }
     if (stagedVerdict !== 'same') {
       return refuseBeforeWrite('before-rename', { kind: stagedVerdict === 'differs' ? 'staged-differs' : 'staged-unverified', why: '' }, cleanupStage());
@@ -3719,7 +3755,12 @@ export async function repairOpenClawManagedPins(
         ? 'the managed project holding the copy OpenClaw selected has no package.json'
         : after.state === 'absent' && after.why === 'not-managed'
           ? 'the copy OpenClaw selected is not in a managed npm project'
-          : 'could not tell which copy OpenClaw selected, so which managed project to check is unknown';
+          // r27 (Sol r25 SHOULD-FIX): a KNOWN selection whose managed project
+          // could not be verified (a position outside OpenClaw's layout, a
+          // real path that could not be read) says so — not "which copy".
+          : after.state === 'unknown' && after.why === 'project' && after.source === 'selected'
+            ? `OpenClaw's selected copy is known, but its managed project could not be verified: ${after.reason}`
+            : 'could not tell which copy OpenClaw selected, so which managed project to check is unknown';
     const lead = landed.ok ? `Reinstall landed v${landed.version}` : 'Reinstall exited 0';
     // Path-free (as before r12): "beside it", not the backup's path.
     return { status: 'failed', message: `${lead}, but the managed pins could not be verified afterwards: ${why}.${policyFact} Files were changed by this run (the managed manifest was rewritten and the reinstall ran); the manifest backup from this run was written beside it (this step did not remove it). ${MANAGED_PIN_INSPECT_HINT}` };
