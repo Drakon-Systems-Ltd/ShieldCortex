@@ -70,6 +70,12 @@ export interface UpdateSummaryInput {
     loaded?: 'yes' | 'no' | 'unknown';
     /** False when the running build is older than this CLI. */
     versionOk?: boolean;
+    /**
+     * #1180: the plugin check could not confirm which build OpenClaw uses (no
+     * reading of the selected copy, or its source failed the check). Never
+     * "behind": that needs a measured older version (`versionOk: false`).
+     */
+    versionUnconfirmed?: boolean;
     pluginVersion?: string | null;
     /** The plugin version this CLI expects (the CLI's own version). */
     expectedVersion?: string | null;
@@ -315,8 +321,20 @@ export function buildUpdateSummary(input: UpdateSummaryInput): UpdateSummary {
       rows.push({
         label: 'OpenClaw',
         mark: 'check',
-        text: 'plugin ' + (pv ? pv + ' ' : '') + (p.status === 'ok' ? 'loaded' : 'installed') + reloaded,
+        text: 'plugin ' + (pv ? pv + ' ' : '') + (p.status === 'ok' ? 'loaded' : 'installed')
+          + (p.versionUnconfirmed ? ', version unconfirmed' : '') + reloaded,
         ...restartIssue,
+      });
+    } else if (p.versionUnconfirmed) {
+      // #1180: installed, but which build OpenClaw uses was not confirmed.
+      // Yellow with the check's own next step; never "behind", never a tick.
+      rows.push({
+        label: 'OpenClaw',
+        mark: 'check',
+        text: 'plugin ' + (pv ? pv + ' ' : '') + 'installed, version unconfirmed' + reloaded,
+        why: 'The check could not confirm OpenClaw uses this update\'s plugin.',
+        command: p.nextCommand ?? 'shieldcortex doctor',
+        commandLabel: 'Check',
       });
     } else if (p.status === 'ok') {
       rows.push({ label: 'OpenClaw', mark: 'ok', text: 'plugin ' + (pv ? pv + ' ' : '') + 'loaded' + reloaded });
