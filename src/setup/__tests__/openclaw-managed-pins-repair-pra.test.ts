@@ -5112,7 +5112,8 @@ describe('PR A r20: identity-checked cleanup at create, operational messages sta
     const original = fs.readFileSync(manifest);
     const rename = fs.renameSync;
     jest.spyOn(fs, 'renameSync').mockImplementation(((from: fs.PathLike, to: fs.PathLike) => {
-      if (isStaged(String(from)) && String(to) === manifest) throw Object.assign(new Error('EXDEV: cross-device link not permitted, rename'), { code: 'EXDEV' });
+      // The repair renames onto the real path (a symlinked TMPDIR differs).
+      if (isStaged(String(from)) && String(to) === fs.realpathSync(manifest)) throw Object.assign(new Error('EXDEV: cross-device link not permitted, rename'), { code: 'EXDEV' });
       return rename(from, to);
     }) as typeof fs.renameSync);
     fake.bin = runner();
