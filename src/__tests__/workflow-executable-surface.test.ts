@@ -36,6 +36,7 @@ import {
   stripComment,
   workflowExecutableSteps,
   workflowExecutableText,
+  type WorkflowNode,
 } from './support/workflow-executable-surface.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -49,6 +50,63 @@ const job = (...lines: string[]): string => ['jobs:', '  ci:', ...lines.map((lin
 
 /** A one-job workflow whose `steps:` are the lines given. */
 const steps = (...lines: string[]): string => job('steps:', ...lines.map((line) => `  ${line}`));
+
+/** The value at a path of mapping keys, or `undefined`. */
+const at = (node: WorkflowNode | undefined, ...keys: string[]): WorkflowNode | undefined =>
+  keys.reduce<WorkflowNode | undefined>(
+    (found, key) => (found?.kind === 'map' ? found.entries.find(([k]) => k === key)?.[1] : undefined),
+    node,
+  );
+
+/** How the inspection step must take the guard from the base commit and run that copy, in this order. */
+const GOALPOST_BASE_COPY = [
+  'path=.github/goalpost-guard/goalpost_guard.py',
+  'trusted_guard="$RUNNER_TEMP/goalpost_guard.py"',
+  'git show "$BASE_SHA:$path" > "$trusted_guard"',
+  'python3 -I "$trusted_guard" "$BASE_SHA" "$HEAD_SHA" --report-only',
+];
+
+/**
+ * goalpost-guard.yml is two steps: a checkout pinned to a full commit SHA, then
+ * the BASE commit's copy of the checker under isolated Python, with no
+ * `npm ci`. A line-level pin of that shape against drift, not a shell analysis
+ * and not a replacement for reviewing the workflow.
+ */
+function expectGoalpostGuardContract(text: string): void {
+  // Counted on the parsed document too: the executable surface omits switched-off steps.
+  const jobs = at(parseWorkflow(text), 'jobs');
+  if (jobs?.kind !== 'map') throw new Error('goalpost-guard.yml: no jobs mapping');
+  expect(jobs.entries.length).toBe(1);
+  const declared = at(jobs.entries[0][1], 'steps');
+  if (declared?.kind !== 'seq') throw new Error('goalpost-guard.yml: no steps sequence');
+  expect(declared.items.length).toBe(2);
+  // A conditional job or inspection step could skip the check and still report green.
+  expect(at(jobs.entries[0][1], 'if')).toBeUndefined();
+  expect(at(declared.items[1], 'if')).toBeUndefined();
+
+  const surfaced = workflowExecutableSteps(text);
+  expect(surfaced.map((step) => step.kind)).toEqual(['uses', 'run']);
+  const [checkout, inspection] = surfaced;
+  expect(checkout.value).toMatch(/^actions\/checkout@[0-9a-f]{40}$/);
+  expect(inspection.value).not.toContain('npm ci');
+
+  for (const side of ['base', 'head']) {
+    expect(at(declared.items[1], 'env', `${side.toUpperCase()}_SHA`)).toEqual({
+      kind: 'scalar',
+      value: `\${{ github.event.pull_request.${side}.sha }}`,
+    });
+  }
+  const lines = inspection.value.split('\n').map((line) => line.trim());
+  // Every line that sets one of these names or mentions the Python command must be a pinned one.
+  expect(lines.filter((line) => /\b(BASE_SHA|HEAD_SHA|path|trusted_guard)=|\bpython/.test(line))).toEqual([
+    GOALPOST_BASE_COPY[0],
+    GOALPOST_BASE_COPY[1],
+    GOALPOST_BASE_COPY[3],
+  ]);
+  expect(lines.filter((line) => GOALPOST_BASE_COPY.includes(line))).toEqual(GOALPOST_BASE_COPY);
+  // Nothing between taking the copy and running it, and nothing after.
+  expect(lines.slice(-2)).toEqual(GOALPOST_BASE_COPY.slice(-2));
+}
 
 describe('#466 — comments are not code', () => {
   it('drops a whole-line comment', () => {
@@ -309,6 +367,10 @@ describe('#466 — the reader can read this repository’s real workflows', () =
     const file = files.find((f) => f.name === name);
     if (!file) throw new Error(`missing fixture ${name}`);
     const values = executableSurface(parseWorkflow(file.text)).map((step) => step.value);
+    if (name === 'goalpost-guard.yml') {
+      expectGoalpostGuardContract(file.text);
+      return;
+    }
     if (/^approval-policy/.test(name)) {
       // The approval-policy workflows (review-protocol P10) never check out or npm-install anything.
       // approval-policy.yml fetches the check and the policy from the default branch and runs them;
@@ -355,6 +417,56 @@ describe('#466 — the reader can read this repository’s real workflows', () =
     }
     // The rule is not vacuous on these files: what they DO run, it sees.
     expect(invokesScanner(all, 'npm')).toBe(true);
+  });
+});
+
+describe('the goalpost-guard.yml contract, on synthetic documents', () => {
+  // Parsed only, never run. Keeps the contract exercised whether or not the workflow file exists.
+  const valid = [
+    'jobs:',
+    '  goalpost-guard:',
+    '    steps:',
+    `      - uses: actions/checkout@${'0'.repeat(40)} # v4`,
+    '      - name: inspect',
+    '        env:',
+    '          BASE_SHA: ${{ github.event.pull_request.base.sha }}',
+    '          HEAD_SHA: ${{ github.event.pull_request.head.sha }}',
+    '        run: |',
+    ...GOALPOST_BASE_COPY.map((line) => `          ${line}`),
+  ].join('\n');
+
+  it('accepts the expected shape', () => {
+    expectGoalpostGuardContract(valid);
+  });
+
+  const [, , copy, inspect] = GOALPOST_BASE_COPY;
+
+  it.each([
+    ['a tag-pinned checkout', '0'.repeat(40), 'v4'],
+    ['an abbreviated SHA', '0'.repeat(40), '0'.repeat(7)],
+    ['a different action', 'actions/checkout@', 'example/checkout@'],
+    ['an extra step', '    steps:', '    steps:\n      - run: echo extra'],
+    ['an extra switched-off step', '    steps:', '    steps:\n      - if: false\n        run: echo extra'],
+    ['an extra job', 'jobs:', 'jobs:\n  other:\n    steps: []'],
+    ['a switched-off inspection step', '      - name: inspect', '      - if: false\n        name: inspect'],
+    ['an install command', inspect, `npm ci\n          ${inspect}`],
+    ['Python without -I', 'python3 -I', 'python3'],
+    ['a checker run from the checkout', 'python3 -I "$trusted_guard"', 'python3 -I "$path"'],
+    ['a second Python command', inspect, `${inspect}\n          python3 other.py`],
+    ['a copy taken from the head commit', '"$BASE_SHA:$path"', '"$HEAD_SHA:$path"'],
+    ['a base SHA bound to the head', 'pull_request.base.sha', 'pull_request.head.sha'],
+    ['a head SHA bound to the base', 'pull_request.head.sha', 'pull_request.base.sha'],
+    ['a reassigned head SHA', inspect, `HEAD_SHA="$BASE_SHA"\n          ${inspect}`],
+    ['a conditional job', '    steps:', "    if: github.actor == 'example'\n    steps:"],
+    ['a conditional inspection step', '      - name: inspect', "      - if: github.actor == 'example'\n        name: inspect"],
+    ['a command between the copy and the run', inspect, `echo between\n          ${inspect}`],
+    ['a command after the run', inspect, `${inspect}\n          echo after`],
+    ['a reassigned copy path', inspect, `trusted_guard="$path"\n          ${inspect}`],
+    ['a run before the copy', `${copy}\n          ${inspect}`, `${inspect}\n          ${copy}`],
+  ])('refuses %s', (_label, from, to) => {
+    const changed = valid.replace(from, to);
+    expect(changed).not.toBe(valid);
+    expect(() => expectGoalpostGuardContract(changed)).toThrow();
   });
 });
 
