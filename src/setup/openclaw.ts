@@ -2800,6 +2800,11 @@ export async function repairOpenClawManagedPins(
   if (scope.state === 'unknown') {
     return { status: 'failed', message: `The managed pins could not be checked, so nothing was changed: ${scope.text}. ${MANAGED_PIN_INSPECT_HINT}` };
   }
+  // PR A r7: the homes this command and OpenClaw could use disagree and none
+  // of them has OpenClaw — main's "not detected" (doctor says the same).
+  if (scope.state === 'absent') {
+    return { status: 'not-installed', message: 'OpenClaw not detected; no managed pins to reconcile.' };
+  }
   // PR A r5 (Sol B2): the env every OpenClaw child of this phase gets is fixed
   // HERE, before any check: this environment with HOME and OPENCLAW_HOME set
   // to `home`, which the scope check just proved is OpenClaw's default home
@@ -2897,8 +2902,13 @@ export async function repairOpenClawManagedPins(
   }
   const keep = assessRealtimeReplacement(evidence, pin);
   if (!keep.replace) {
-    const inspect = evidence.selected.state === 'unknown' ? ` ${MANAGED_PIN_INSPECT_HINT}` : '';
-    return { status: 'failed', message: `Realtime plugin ${keep.summary}; nothing was changed. To replace it with v${pin}: \`${installCommand}\`.${inspect}` };
+    // PR A r7 (Sol SF2): with which copy OpenClaw selected unknown, the
+    // refusal's advice is the read-only inspection alone — never the forced
+    // replacement it could not verify.
+    if (evidence.selected.state === 'unknown') {
+      return { status: 'failed', message: `Realtime plugin ${keep.summary}; nothing was changed. ${MANAGED_PIN_INSPECT_HINT}` };
+    }
+    return { status: 'failed', message: `Realtime plugin ${keep.summary}; nothing was changed. To replace it with v${pin}: \`${installCommand}\`.` };
   }
   // #260 r11 (Sol): the manifest rewritten below must be the one of the copy
   // the preflight just verified. `projectDir` comes from the disk resolver,
@@ -3118,8 +3128,11 @@ export async function repairOpenClawPlugin(): Promise<void> {
     // PR A r6 (envelope a): with a moved OpenClaw scope, a missing default
     // ~/.openclaw is not proof there is nothing to repair — the managed-pin
     // step (only) reports "could not be checked" and the command exits 1. The
-    // rest of this early exit is unchanged.
-    if (resolveManagedPinScope(home).state === 'unknown') {
+    // rest of this early exit is unchanged. PR A r7 (Opus SHOULD-FIX-1): only
+    // an explicit non-default OPENCLAW_* override does this; homes that merely
+    // disagree (sudo, a root shell) keep main's early exit and exit code.
+    const scope = resolveManagedPinScope(home);
+    if (scope.state === 'unknown' && scope.cause === 'override') {
       const pinResult = await repairOpenClawManagedPins(home);
       console.log(`  ✗ ${pinResult.message}`);
       console.log('');

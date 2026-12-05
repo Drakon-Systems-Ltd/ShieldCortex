@@ -8828,7 +8828,13 @@ export async function checkOpenClawManagedPinDrift(
   // repair uses too, so a moved home, state folder, profile or config is
   // "could not be checked" — never "OpenClaw not detected" because the
   // default ~/.openclaw happens to be missing.
+  // PR A r7 (Sol SF1, Opus SHOULD-FIX-1 / NIT-1): the home is the ONE
+  // decision the repair's managed-pin step makes too; homes that disagree
+  // with no OpenClaw under any of them are main's "not detected".
   const scope = resolveManagedPinScope(home);
+  if (scope.state === 'absent') {
+    return { label, status: 'info', message: 'skipped (OpenClaw not detected)' };
+  }
   if (scope.state === 'unknown') {
     return withInspect({
       label,
@@ -8916,6 +8922,10 @@ export async function checkOpenClawManagedPinDrift(
         ? 'Check it: `shieldcortex openclaw status`. Repair\'s managed-pin step will not change anything while which copy OpenClaw selected is unknown.'
         : 'Check it: `shieldcortex openclaw status`. Repair will not rewrite managed pins it could not read.';
   const notInstalled = read.state === 'absent' && read.why === 'not-installed';
+  // PR A r7 (Sol SF2): which copy OpenClaw selected is unknown — every verdict
+  // below says why (fixed text) and carries the read-only inspection hint.
+  const selectionUnknown = read.state === 'unknown' && read.why === 'selection';
+  const selectionReason = selectionUnknown ? `; ${read.reason}` : '';
   // Confirmed: nothing installed, or the measured project has no package.json.
   const confirmedNoPins = read.state === 'absent' && read.why !== 'not-managed';
   const driftDetail = risks.length ? ` (manifest still has a version-drifted pin: ${risks.map((r) => r.name).join(', ')})` : '';
@@ -8931,12 +8941,13 @@ export async function checkOpenClawManagedPinDrift(
   // add the plugin to the allow list / remove it from deny, which overrides
   // the policy. Nothing installed is still the info skip.
   if (policy.state === 'excluded' && !notInstalled) {
-    return {
+    const excludedRow: CheckResult = {
       label,
       status: 'warn',
-      message: `realtime plugin is excluded by OpenClaw's plugin policy (${POLICY_EXCLUSION_TEXT[policy.by]})${pinsText()}` + fileText(),
+      message: `realtime plugin is excluded by OpenClaw's plugin policy (${POLICY_EXCLUSION_TEXT[policy.by]})${pinsText()}${manifest ? selectionReason : ''}` + fileText(),
       fix: `Check it: \`shieldcortex openclaw status\`. Repair does not override OpenClaw's plugin policy; change ${MANAGED_PIN_CONFIG_LABEL} if the plugin should load.`,
     };
+    return selectionUnknown ? withInspect(excludedRow) : excludedRow;
   }
 
   // F2: the disabled state first — a plugin OpenClaw disabled is a failure
@@ -8947,7 +8958,7 @@ export async function checkOpenClawManagedPinDrift(
       return withTarget({
         label,
         status: 'fail',
-        message: `realtime plugin is DISABLED in OpenClaw config${driftDetail} — threat telemetry is not flowing (pins read from ${source})`,
+        message: `realtime plugin is DISABLED in OpenClaw config${driftDetail} — threat telemetry is not flowing (pins read from ${source})${selectionReason}`,
         fix: 'Run `shieldcortex openclaw repair` to reconcile the managed pins, reinstall, and re-enable the plugin.',
         needsOpenClawCli: { subcommand: 'plugins' },
       });
@@ -8977,13 +8988,15 @@ export async function checkOpenClawManagedPinDrift(
     const configText = policy.state === 'unknown'
       ? `; whether the plugin is enabled is unknown (${policy.text})`
       : '';
-    // PR A r6: a drifting manifest that only CONVICTS (which copy OpenClaw
-    // selected is unknown) says why the selection could not be checked.
-    const selectionText = read.state === 'unknown' && read.why === 'selection' ? `; ${read.reason}` : '';
+    // PR A r6/r7 (Sol SF2): a drifting manifest that only CONVICTS (which
+    // copy OpenClaw selected is unknown) is reported as what was measured,
+    // not as a prediction about a copy OpenClaw may not use.
     return withTarget({
       label,
       status: 'warn',
-      message: `managed-pin drift will EOVERRIDE on the next \`openclaw update\`: ${list} (in ${source})${selectionText}${configText}`,
+      message: selectionUnknown
+        ? `managed pins could not be checked: ${read.reason}; a managed npm project for this plugin has version-drifted pins, ${list} (in ${source}), but it may not be the copy OpenClaw uses, so this cannot be certified${configText}`
+        : `managed-pin drift will EOVERRIDE on the next \`openclaw update\`: ${list} (in ${source})${configText}`,
       fix: 'Run `shieldcortex openclaw repair` now to reconcile the pins before an update disables the plugin.',
       needsOpenClawCli: { subcommand: 'plugins' },
     });
