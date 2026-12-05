@@ -159,6 +159,10 @@ type DefenceModule = {
     keyFor: (id: string) => string | null | undefined;
     gatewayPid?: number;
   }) => Promise<{ verdict: 'same'; holder: string } | { verdict: 'other' } | { verdict: 'unproven'; why: string }>;
+  /** #854 relay — resolves this gateway's OpenClaw install root ONCE and
+   *  keeps it for the process lifetime; the relay proof reads only that
+   *  captured value. Optional: an older dist has no relay exception. */
+  captureOpenClawInstallRoot?: () => string | null;
   appendSessionGuardIndex?: (opts: { home?: string; entry: Record<string, unknown> }) => boolean;
   recordActionGuardDegraded?: (
     rawSessionId: string | undefined,
@@ -431,6 +435,27 @@ function summariseGuardSession(sessionId: string | null, origin: string): void {
   }
   void getDefenceModule().then(run).catch(() => {});
 }
+/**
+ * #854 relay: capture this gateway's OpenClaw install root once, at
+ * registration (gateway start), so the cross-plane proof's relay exception
+ * is bound to the tree this gateway loaded — a later change to the entry
+ * symlink or the tree cannot move it. The defence module is loaded
+ * asynchronously; this reaction is attached first, so it runs before any
+ * proof that waits on the same load. Never throws, never blocks register().
+ * Not captured (an older dist, or a module that failed to load): the relay
+ * is not recognised and the direct rule's result stands.
+ */
+function captureRelayInstallRoot(): void {
+  const run = (mod: DefenceModule | null) => {
+    try { mod?.captureOpenClawInstallRoot?.(); } catch { /* never wedge register() */ }
+  };
+  if (_defenceModOverride !== undefined) {
+    run(_defenceModOverride);
+    return;
+  }
+  void getDefenceModule().then(run).catch(() => {});
+}
+
 export function __setRuntimeForTest(runtime: OpenClawRuntime | null): void {
   _runtimeOverride = runtime;
   if (runtime) runtimePromise = null;
@@ -3051,7 +3076,11 @@ export function nativeProvenanceAdapter(defenceMod: unknown): InterceptorRuntime
  * holder directly, or through one shim — CURRENTLY shows, on every hop, a
  * recognised Claude CLI shape whose whole argv is the backend's generated
  * grammar with exactly one session option, the holder's Claude session (a
- * sampled observation, not launch provenance); AND the caller's own store
+ * sampled observation, not launch provenance), OR the holder (passing the
+ * same per-hop checks) runs under OpenClaw's own process relay, identified
+ * exactly — its anchor, optionally behind the spawn broker, running this
+ * gateway's executable from the install root captured at registration (see
+ * relayLaunchChain and captureRelayInstallRoot); AND the caller's own store
  * entry binds this session to it, with no other row the caller's AGENT
  * store returns naming it — per-agent uniqueness over returned, validated
  * rows, not a complete or global listing):
@@ -4924,6 +4953,11 @@ export default {
 
     if (_registered) return;
     _registered = true;
+
+    // #854 relay: bind the relay exception's install root to the tree this
+    // gateway loaded, once, as early as the plugin can (see
+    // captureRelayInstallRoot).
+    captureRelayInstallRoot();
 
     // #226: the host runtime's own version, before anything can throw. It is
     // the primary version evidence for the conversation-gate check — the
