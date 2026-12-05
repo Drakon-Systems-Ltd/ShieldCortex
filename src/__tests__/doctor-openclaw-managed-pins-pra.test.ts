@@ -93,8 +93,8 @@ const put = (file: string, text: string): void => {
 function project(name: string, version: string, manifest: unknown): { root: string; dir: string } {
   const root = path.join(home, '.openclaw', 'npm', 'projects', name);
   const dir = path.join(root, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
-  put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version, main: './dist/index.js' }));
-  put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version }));
+  put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version, main: './dist/index.js', openclaw: { extensions: ['./dist/index.js'] } }));
+  put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version, configSchema: {} }));
   put(path.join(dir, 'dist', 'index.js'), '');
   put(path.join(root, 'package.json'), typeof manifest === 'string' ? manifest : JSON.stringify(manifest));
   return { root, dir };
@@ -353,7 +353,7 @@ describe('PR A: host text in the new path lines is quoted and escaped — its ow
     // The selected copy's version is not exact, so which copy is selected is
     // unknown and the preflight's reason names that copy's path.
     const p = project(HOSTILE, '5.22.1', DRIFT);
-    put(path.join(p.dir, 'package.json'), JSON.stringify({ name: PKG, version: 'latest', main: './dist/index.js' }));
+    put(path.join(p.dir, 'package.json'), JSON.stringify({ name: PKG, version: 'latest', main: './dist/index.js', openclaw: { extensions: ['./dist/index.js'] } }));
     indexSelects(p.dir, '5.22.1');
     config(p.dir, true);
 

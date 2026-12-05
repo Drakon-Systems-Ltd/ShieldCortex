@@ -127,8 +127,8 @@ const projects = (): string => path.join(home, '.openclaw', 'npm', 'projects');
 function project(name: string, version: string, peer: string): { root: string; dir: string } {
   const root = path.join(projects(), name);
   const dir = path.join(root, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
-  put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version, main: './dist/index.js' }));
-  put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version }));
+  put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version, main: './dist/index.js', openclaw: { extensions: ['./dist/index.js'] } }));
+  put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version, configSchema: {} }));
   put(path.join(dir, 'dist', 'index.js'), '');
   // A peer pin co-present in overrides, so the heal has work (`peer: '1.0.0'` also drifts).
   put(path.join(root, 'package.json'), JSON.stringify({ dependencies: { peer }, overrides: { peer: '2.0.0' } }));
@@ -250,8 +250,8 @@ describe('#260 r11: no verified copy in a managed project — refused, nothing w
   it('the selected copy lives outside every managed project — nothing written', async () => {
     const managed = project('drakon-systems-shieldcortex-realtime-aaa', SELF(), '1.0.0');
     const elsewhere = path.join(home, 'elsewhere', 'shieldcortex-realtime');
-    put(path.join(elsewhere, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), main: './dist/index.js' }));
-    put(path.join(elsewhere, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF() }));
+    put(path.join(elsewhere, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), main: './dist/index.js', openclaw: { extensions: ['./dist/index.js'] } }));
+    put(path.join(elsewhere, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF(), configSchema: {} }));
     put(path.join(elsewhere, 'dist', 'index.js'), '');
     writeIndex('new', elsewhere, SELF());
     baseConfig();

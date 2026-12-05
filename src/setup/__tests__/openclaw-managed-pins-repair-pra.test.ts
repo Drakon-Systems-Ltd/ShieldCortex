@@ -125,8 +125,8 @@ const CONSISTENT = { dependencies: { peer: '2.0.0' }, overrides: { peer: '2.0.0'
 function project(name: string, version: string, manifest: unknown = DRIFT): { root: string; dir: string } {
   const root = path.join(projects(), name);
   const dir = path.join(root, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
-  put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version, main: './dist/index.js' }));
-  put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version }));
+  put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version, main: './dist/index.js', openclaw: { extensions: ['./dist/index.js'] } }));
+  put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version, configSchema: {} }));
   put(path.join(dir, 'dist', 'index.js'), '');
   put(path.join(root, 'package.json'), typeof manifest === 'string' ? manifest : JSON.stringify(manifest));
   return { root, dir };
@@ -1282,7 +1282,7 @@ describe('PR A r6 (envelope c, Sol B3 + SHOULD-FIX): ANY configured plugins.load
     }],
     ['the indexed folder itself with no declared extensions and a discoverable child plugin (Sol B3)', () => {
       const dir = path.join(home, 'parent');
-      put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG }));
+      put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, openclaw: { extensions: ['./dist/index.js'] } }));
       plugin(path.join(dir, 'child'), ID, PKG, ['./index.js']);
       return [dir];
     }],
@@ -1374,7 +1374,7 @@ describe('PR A r6 (envelope d, Sol B1): only the install index realtime row sele
     indexWithoutRealtime();
     const ext = path.join(home, '.openclaw', 'extensions', ID);
     put(path.join(ext, 'index.js'), '');
-    put(path.join(ext, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF() }));
+    put(path.join(ext, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF(), configSchema: {} }));
     put(path.join(home, '.openclaw', 'plugins', 'installs.json'), `{"installRecords":{"${ID}":{"source":"path","installPath":`);
     openclawJson(true);
     const before = snapshot();
@@ -1409,7 +1409,7 @@ describe('PR A r6 (envelope d, Sol B1): only the install index realtime row sele
     openclawJson(true);
     const ext = path.join(home, '.openclaw', 'extensions', ID);
     put(path.join(ext, 'index.js'), '');
-    put(path.join(ext, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF() }));
+    put(path.join(ext, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF(), configSchema: {} }));
     const before = snapshot();
 
     const row = await checkOpenClawManagedPinDrift(home);
@@ -1613,8 +1613,8 @@ describe('PR A r7: the envelope is enforced strictly — an alias config, no con
 
   it('Sol B4: no index, and the retired installs.json names a copy that exists OUTSIDE the default roots — could not be checked (the record vetoes "not installed", and selects nothing)', async () => {
     const checkout = path.join(home, 'dev', 'realtime');
-    put(path.join(checkout, 'package.json'), JSON.stringify({ name: PKG, version: SELF() }));
-    put(path.join(checkout, 'openclaw.plugin.json'), JSON.stringify({ id: ID }));
+    put(path.join(checkout, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), openclaw: { extensions: ['./dist/index.js'] } }));
+    put(path.join(checkout, 'openclaw.plugin.json'), JSON.stringify({ id: ID, configSchema: {} }));
     baseConfig(checkout);
     const { row, result } = await refusedBoth();
     const reason = 'there is no OpenClaw install index, but the retired plugins/installs.json names a copy of it that exists';
@@ -1692,8 +1692,8 @@ describe('PR A r7: the envelope is enforced strictly — an alias config, no con
       // A drifting, index-selected host under alice's home.
       const aliceProject = path.join(alice, '.openclaw', 'npm', 'projects', 'drakon-systems-shieldcortex-realtime-aaa');
       const dir = path.join(aliceProject, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
-      put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version: SELF() }));
-      put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF() }));
+      put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), openclaw: { extensions: ['./dist/index.js'] } }));
+      put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF(), configSchema: {} }));
       put(path.join(aliceProject, 'package.json'), JSON.stringify(DRIFT));
       put(path.join(alice, '.openclaw', 'openclaw.json'), JSON.stringify({ plugins: { allow: [ID], entries: { [ID]: { enabled: true } } } }));
       const before = fs.readFileSync(path.join(aliceProject, 'package.json'));
@@ -2021,8 +2021,8 @@ describe('PR A r8: the write path is pinned and checked — child scope, one ind
 
   it('Sol B4: a dangling index row and a retired record naming a live copy OUTSIDE the default roots — could not be checked, not "not installed"', async () => {
     const copy = path.join(home, 'old-plugins', 'realtime');
-    put(path.join(copy, 'package.json'), JSON.stringify({ name: PKG, version: SELF() }));
-    put(path.join(copy, 'openclaw.plugin.json'), JSON.stringify({ id: ID }));
+    put(path.join(copy, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), openclaw: { extensions: ['./dist/index.js'] } }));
+    put(path.join(copy, 'openclaw.plugin.json'), JSON.stringify({ id: ID, configSchema: {} }));
     writeIndex(path.join(home, 'gone'), SELF());
     baseConfig(copy);
     const { row, result } = await refusedBoth();
@@ -2317,8 +2317,8 @@ describe('PR A r9: the write path, continued — a private database copy, no con
   // ── item 5 (Opus NIT-1) ──
   it.each([['ShieldCortex-Realtime'], [' shieldcortex-realtime']] as const)('Opus NIT-1: the only index entry for the plugin is written %j (no record) and its copy is outside the default roots — could not be checked, not "not installed"', async (pluginId) => {
     const copy = path.join(home, 'elsewhere', 'realtime');
-    put(path.join(copy, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), main: './dist/index.js' }));
-    put(path.join(copy, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF() }));
+    put(path.join(copy, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), main: './dist/index.js', openclaw: { extensions: ['./dist/index.js'] } }));
+    put(path.join(copy, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF(), configSchema: {} }));
     writeIndex(copy, SELF());
     editIndex((index) => {
       index.installRecords = {};
@@ -3863,8 +3863,8 @@ describe('PR A r14: every object the managed-pin check consumes has the shape Op
   });
   it('Sol r12 B1: a dangling roster and a `sourcePath` naming a live copy outside the default roots — could not be checked, never "not installed"', async () => {
     const outside = path.join(home, 'outside-copy');
-    put(path.join(outside, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), main: './dist/index.js' }));
-    put(path.join(outside, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF() }));
+    put(path.join(outside, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), main: './dist/index.js', openclaw: { extensions: ['./dist/index.js'] } }));
+    put(path.join(outside, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF(), configSchema: {} }));
     put(path.join(outside, 'dist', 'index.js'), '');
     const gone = path.join(projects(), 'drakon-systems-shieldcortex-realtime-aaa', 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
     writeIndex(gone, SELF());
@@ -4055,8 +4055,8 @@ describe('PR A r15: the shapes mirror what OpenClaw 2026.12.2 ACCEPTS — strip 
   // selection would move to a copy in no managed project and the verdict change.
   const lure = (): string => {
     const dir = path.join(home, 'lure-copy');
-    put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version: '0.0.1', main: './dist/index.js' }));
-    put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: '0.0.1' }));
+    put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version: '0.0.1', main: './dist/index.js', openclaw: { extensions: ['./dist/index.js'] } }));
+    put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: '0.0.1', configSchema: {} }));
     put(path.join(dir, 'dist', 'index.js'), '');
     return dir;
   };
@@ -4315,8 +4315,8 @@ describe('PR A r16: records read as OpenClaw normalises them, over-cap legacy co
   // ── 4. Sol r14 SF2: a plain file where the managed projects folder should be ──
   it('Sol r14 SF2: ~/.openclaw/npm/projects is a plain file and the index selects a live copy outside it — could not be checked, never not-managed / no managed pins', async () => {
     const outside = path.join(home, 'outside-copy');
-    put(path.join(outside, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), main: './dist/index.js' }));
-    put(path.join(outside, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF() }));
+    put(path.join(outside, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), main: './dist/index.js', openclaw: { extensions: ['./dist/index.js'] } }));
+    put(path.join(outside, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF(), configSchema: {} }));
     put(path.join(outside, 'dist', 'index.js'), '');
     put(projects(), 'a plain file, not a folder');
     writeIndex(outside, SELF());
@@ -4332,8 +4332,8 @@ describe('PR A r16: records read as OpenClaw normalises them, over-cap legacy co
   });
   it('control (SF2): the same live copy outside the managed projects folder, with a real projects folder — still "no managed pins" (unchanged)', async () => {
     const outside = path.join(home, 'outside-copy');
-    put(path.join(outside, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), main: './dist/index.js' }));
-    put(path.join(outside, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF() }));
+    put(path.join(outside, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), main: './dist/index.js', openclaw: { extensions: ['./dist/index.js'] } }));
+    put(path.join(outside, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF(), configSchema: {} }));
     put(path.join(outside, 'dist', 'index.js'), '');
     fs.mkdirSync(projects(), { recursive: true });
     writeIndex(outside, SELF());
@@ -4379,8 +4379,8 @@ describe('PR A r17: one launch gate before every OpenClaw child; an unreadable v
     return p;
   };
   const rebuild = (dir: string): void => {
-    put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), main: './dist/index.js' }));
-    put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF() }));
+    put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), main: './dist/index.js', openclaw: { extensions: ['./dist/index.js'] } }));
+    put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF(), configSchema: {} }));
     put(path.join(dir, 'dist', 'index.js'), '');
   };
   const gateMessage = (message: string, lead: RegExp, done: string, why: string): void => {
@@ -5655,7 +5655,8 @@ describe('PR A r22: the selected copy is this plugin, exact file identity, three
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
     expect(cue.fired()).toBe(true);
     expect(result.status).toBe('failed');
-    expect(result.message).toMatch(/^This repair could not re-verify what it checked before, so nothing was changed: could not tell which copy OpenClaw selects \(the copy OpenClaw's install index names is a different plugin/);
+    // r23 (Opus r21 NIT-2): an observed contradiction, so the observed lead.
+    expect(result.message).toMatch(/^What this repair checked before it no longer holds, so nothing was changed: the copy OpenClaw selects is no longer this plugin as it ships \(the copy OpenClaw's install index names is a different plugin/);
     expect(fs.readFileSync(manifest).equals(original)).toBe(true);
     expect(backups(p.root)).toEqual([]);
     expect(fake.runs).toEqual([]);
@@ -5768,7 +5769,7 @@ describe('PR A r22: the selected copy is this plugin, exact file identity, three
       // A recorded copy (as new as any on disk) whose project folder has no
       // package.json: the shared resolver returns null for it.
       const copy = path.join(projects(), 'zz-no-manifest', 'node_modules', 'x');
-      put(path.join(copy, 'package.json'), JSON.stringify({ name: PKG, version: SELF() }));
+      put(path.join(copy, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), openclaw: { extensions: ['./dist/index.js'] } }));
       put(path.join(home, '.openclaw', 'plugins', 'installs.json'), JSON.stringify({ installRecords: { [ID]: { version: SELF(), installPath: copy } } }));
     });
     fake.bin = runner();
@@ -5920,5 +5921,230 @@ describe('PR A r22: the selected copy is this plugin, exact file identity, three
     expect(result.message).toMatch(/^Reinstall succeeded but pins still drift: peer\./);
     expect(result.message).toContain(`The manifest backup was written to ${path.join(fs.realpathSync(p.root), backup)} (this step did not remove it).`);
     expect(result.message).not.toMatch(/Manifest backup:|Backup:/);
+  });
+});
+
+describe('PR A r23: only the single-entry layout this plugin ships, observed contradictions, folder doubt, launch evidence, the start state', () => {
+  const cfgFile = (): string => path.join(home, '.openclaw', 'openclaw.json');
+  const runner = (): string => path.join(home, 'fake-bin', 'openclaw');
+  const backups = (root: string): string[] => fs.readdirSync(root).filter((f) => f.startsWith('package.json.repair-backup-'));
+  type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+  const editConfig = (edit: (cfg: Json) => void): void => {
+    const cfg = JSON.parse(fs.readFileSync(cfgFile(), 'utf-8'));
+    edit(cfg);
+    put(cfgFile(), JSON.stringify(cfg));
+  };
+  const errno = (code: string, call: string): Error => Object.assign(new Error(`${code}: injected, ${call}`), { code });
+  const atLine = (prefix: string, act: () => void): { fired: () => boolean } => {
+    let fired = false;
+    (console.log as unknown as jest.Mock).mockImplementation((...a: unknown[]) => {
+      if (!fired && String(a[0]).startsWith(prefix)) {
+        fired = true;
+        act();
+      }
+    });
+    return { fired: () => fired };
+  };
+  const HEADER = 'Reconciling OpenClaw managed plugin pins';
+  const realManifest = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'plugins', 'openclaw', 'openclaw.plugin.json'), 'utf-8')) as Json;
+  const realPackage = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'plugins', 'openclaw', 'package.json'), 'utf-8')) as Json;
+  const manifestText = (extra: Json = {}): string => JSON.stringify({ ...realManifest, version: SELF(), ...extra });
+  const packageText = (extra: Json = {}): string => JSON.stringify({ name: PKG, version: SELF(), main: './dist/index.js', openclaw: { extensions: ['./dist/index.js'] }, ...extra });
+  /** Replace `file` with a symlink to `target`, holding `text`. */
+  const linkTo = (file: string, target: string, text: string): void => {
+    put(target, text);
+    fs.rmSync(file, { force: true });
+    fs.symlinkSync(target, file);
+  };
+  const NOT_SINGLE = 'the copy OpenClaw\'s install index names is not the single-entry layout this plugin ships';
+  const UNIDENTIFIED = 'could not identify the selected copy';
+
+  // ── 1. Sol r21 BLOCKER / Opus r21 SF-1: only the exact layout this plugin ships ──
+  const LAYOUTS: Array<[string, (dir: string) => void, string]> = [
+    ['two extensions with manifest id shieldcortex-realtime', (dir) => {
+      put(path.join(dir, 'dist', 'other.js'), '');
+      put(path.join(dir, 'package.json'), packageText({ openclaw: { extensions: ['./dist/index.js', './dist/other.js'] } }));
+      put(path.join(dir, 'openclaw.plugin.json'), manifestText());
+    }, NOT_SINGLE],
+    ['a manifest symlinked to the same JSON outside the copy', (dir) => {
+      linkTo(path.join(dir, 'openclaw.plugin.json'), path.join(home, 'outside', 'openclaw.plugin.json'), manifestText());
+    }, UNIDENTIFIED],
+    ['a manifest symlinked to the same JSON inside the copy', (dir) => {
+      linkTo(path.join(dir, 'openclaw.plugin.json'), path.join(dir, 'manifest-target.json'), manifestText());
+    }, UNIDENTIFIED],
+    ['a package.json symlinked to the same JSON inside the copy', (dir) => {
+      put(path.join(dir, 'openclaw.plugin.json'), manifestText());
+      linkTo(path.join(dir, 'package.json'), path.join(dir, 'package-target.json'), packageText());
+    }, UNIDENTIFIED],
+    ['a manifest without configSchema', (dir) => {
+      const { configSchema: _drop, ...rest } = realManifest; // eslint-disable-line @typescript-eslint/no-unused-vars
+      put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ ...rest, version: SELF() }));
+    }, UNIDENTIFIED],
+    ['a manifest whose configSchema is not an object', (dir) => {
+      put(path.join(dir, 'openclaw.plugin.json'), manifestText({ configSchema: [] }));
+    }, UNIDENTIFIED],
+  ];
+  it.each(LAYOUTS)('Sol r21 BLOCKER (Doctor, consistent pins): %s — not pass, no repair offer', async (_label, mutate, text) => {
+    const p = matching(CONSISTENT);
+    mutate(p.dir);
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row.status).not.toBe('pass');
+    expect(row.message).toContain(text);
+    expect(row.fix ?? '').not.toMatch(/`shieldcortex openclaw repair`/);
+    expect(`${row.fix ?? ''}`).toContain(INSPECT);
+  });
+  it.each(LAYOUTS)('Sol r21 BLOCKER (repair, drifting pins): %s — refused before the backup; nothing written, no child, never clean or healed', async (_label, mutate, text) => {
+    const p = matching(DRIFT);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    mutate(p.dir);
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(result.message).toContain(text);
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(backups(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+  });
+  it.each(LAYOUTS)('Sol r21 BLOCKER (postflight): the install leaves %s at the selected folder — never healed', async (_label, mutate, text) => {
+    const p = matching(DRIFT);
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args[1] === 'install') mutate(p.dir);
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(fake.runs.map((r) => r[1])).toEqual(['install']);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^Reinstall exited 0, but could not tell which copy OpenClaw selected — /);
+    expect(result.message).toContain(text);
+  });
+  it('Opus r21 NIT-2: a multi-entry layout appears after the preflight — the gate refuses with the OBSERVED lead; no backup, no child', async () => {
+    const p = matching(DRIFT);
+    const cue = atLine(HEADER, () => LAYOUTS[0][1](p.dir));
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(cue.fired()).toBe(true);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^What this repair checked before it no longer holds, so nothing was changed: the copy OpenClaw selects is no longer this plugin as it ships \(the copy OpenClaw's install index names is not the single-entry layout this plugin ships/);
+    expect(backups(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+  });
+  it('Opus r21 NIT-2 (control): a symlinked manifest appears after the preflight — unreadable identity stays a doubt', async () => {
+    const p = matching(DRIFT);
+    atLine(HEADER, () => LAYOUTS[1][1](p.dir));
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^This repair could not re-verify what it checked before, so nothing was changed: could not tell which copy OpenClaw selects \(could not identify the selected copy/);
+    expect(backups(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+  });
+  it('pin: the published plugin package (plugins/openclaw package.json + openclaw.plugin.json) is the admitted layout — at the selected folder the repair proceeds as before', async () => {
+    // The admitted conditions, read from the real files.
+    expect(realManifest.id).toBe(ID);
+    expect(realManifest.configSchema !== null && typeof realManifest.configSchema === 'object' && !Array.isArray(realManifest.configSchema)).toBe(true);
+    expect(realPackage.name).toBe(PKG);
+    expect(Array.isArray(realPackage.openclaw?.extensions)).toBe(true);
+    expect(realPackage.openclaw.extensions).toEqual(['./dist/index.js']);
+    expect(realPackage.openclaw.plugin).toBeUndefined();
+    expect(realPackage.openclaw.channel).toBeUndefined();
+    const p = matching(DRIFT);
+    put(path.join(p.dir, 'package.json'), JSON.stringify({ ...realPackage, version: SELF() }));
+    put(path.join(p.dir, 'openclaw.plugin.json'), JSON.stringify({ ...realManifest, version: SELF() }));
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row.fix ?? '').toMatch(/`shieldcortex openclaw repair`/);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.message).toMatch(PROCEEDED);
+    expect(backups(p.root)).toHaveLength(1);
+  });
+
+  // ── 2. Sol r21 SF1: first-bind folder doubt is not "disagree" ──
+  /** EIO from every realpath of the managed project folder inside the first-bind target check. */
+  const eioAtProjectRealpath = (projectDir: string): { hits: () => number } => {
+    const realpath = fs.realpathSync;
+    const names = new Set([projectDir, realpath(projectDir)]);
+    let hits = 0;
+    jest.spyOn(fs, 'realpathSync').mockImplementation(((q: fs.PathLike, ...rest: unknown[]) => {
+      if (names.has(String(q)) && /\n\s*at managedManifestTarget(Bound)? \(/.test(new Error().stack ?? '')) {
+        hits++;
+        throw errno('EIO', 'realpath');
+      }
+      return (realpath as (...a: unknown[]) => unknown)(q, ...rest);
+    }) as typeof fs.realpathSync);
+    return { hits: () => hits };
+  };
+  const FOLDER_DOUBT = 'could not verify the plugin folder';
+  it('Sol r21 SF1 (repair, first bind): EIO at realpath of the unchanged project folder — "could not verify the plugin folder", never "disagree"; nothing written, no child', async () => {
+    const p = matching(DRIFT);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    const seam = eioAtProjectRealpath(p.root);
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(seam.hits()).toBeGreaterThan(0);
+    expect(result.status).toBe('failed');
+    expect(result.message).toContain(FOLDER_DOUBT);
+    expect(result.message).not.toMatch(/disagree|is not the one holding/);
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(backups(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+  });
+  it('Sol r21 SF1 (Doctor offer): the same EIO — the row says "could not verify the plugin folder", never that the folders differ, and offers no repair', async () => {
+    const p = matching(DRIFT);
+    const seam = eioAtProjectRealpath(p.root);
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(seam.hits()).toBeGreaterThan(0);
+    expect(row.fix ?? '').toContain(FOLDER_DOUBT);
+    expect(row.fix ?? '').not.toMatch(/disagree|is not the one holding/);
+    expect(row.fix ?? '').not.toMatch(/`shieldcortex openclaw repair`/);
+  });
+
+  // ── 3. Sol r21 SF2 / Opus r21 SF-2: launch evidence is a pid ──
+  it('Sol r21 SF2: the enable starts (a pid) and is stopped for ENOBUFS, and a deny appears — "started and was stopped (output limit); it may have made changes", never "could not start"', async () => {
+    matching(DRIFT, false);
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args[1] === 'enable') {
+        editConfig((cfg) => { cfg.plugins.deny = [ID]; });
+        return { ...ok(), pid: 12345, status: null, signal: 'SIGTERM', error: Object.assign(new Error('spawnSync openclaw ENOBUFS'), { code: 'ENOBUFS' }) } as unknown as SpawnSyncReturns<string>;
+      }
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(fake.runs.map((r) => r[1])).toEqual(['enable']);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(new RegExp(`^\`openclaw plugins enable ${ID}\` started and was stopped \\(output limit\\); it may have made changes, but what this repair checked before it no longer holds, so the reinstall did not run: `));
+    expect(result.message).toContain('the enable started and was stopped (output limit); it may have made changes');
+    expect(result.message).not.toContain('could not start');
+  });
+  it('Sol r21 SF2 (control): no pid (spawn ENOENT) is still "could not start"', async () => {
+    matching(DRIFT, false);
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args[1] === 'enable') {
+        editConfig((cfg) => { cfg.plugins.deny = [ID]; });
+        return { ...ok(), pid: 0, status: null, error: Object.assign(new Error('spawnSync openclaw ENOENT'), { code: 'ENOENT' }) } as unknown as SpawnSyncReturns<string>;
+      }
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(new RegExp(`^\`openclaw plugins enable ${ID}\` was attempted \\(it could not start\\), but `));
+    expect(result.message).not.toContain('may have made changes');
+  });
+
+  // ── 4. Sol r21 SF3: the start state is claimed only when observed ──
+  it('Sol r21 SF3: from `{}` (not registered) an entry disabled after the backup — the fresh disable only, never "it was enabled when this repair started"', async () => {
+    const p = matching(DRIFT);
+    put(cfgFile(), '{}');
+    atLine('  - safety backup: ', () => put(cfgFile(), JSON.stringify({ plugins: { entries: { [ID]: { enabled: false } } } })));
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.message).toMatch(PROCEEDED);
+    expect(result.message).toContain(' OpenClaw config now disables the plugin. Once `openclaw` is on PATH: ');
+    expect(result.message).not.toContain('it was enabled when this repair started');
+    expect(backups(p.root)).toHaveLength(1);
   });
 });

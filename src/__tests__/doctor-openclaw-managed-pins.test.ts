@@ -65,9 +65,9 @@ describe('doctor — OpenClaw managed-pin drift / disabled realtime plugin', () 
     const root = projectRoot();
     const pkgDir = path.join(root, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
     fs.mkdirSync(pkgDir, { recursive: true });
-    fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: '@drakon-systems/shieldcortex-realtime', version: '4.32.8' }));
+    fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: '@drakon-systems/shieldcortex-realtime', version: '4.32.8', openclaw: { extensions: ['./dist/index.js'] } }));
     // PR A r22 (Sol r20 B1): a realistic copy carries its plugin manifest, whose id names this plugin.
-    fs.writeFileSync(path.join(pkgDir, 'openclaw.plugin.json'), JSON.stringify({ id: 'shieldcortex-realtime', version: '4.32.8' }));
+    fs.writeFileSync(path.join(pkgDir, 'openclaw.plugin.json'), JSON.stringify({ id: 'shieldcortex-realtime', version: '4.32.8', configSchema: {} }));
     fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify(manifest, null, 2));
     // #260 r12: OpenClaw's install record names this copy, so it is the copy
     // OpenClaw selected and the repair's target check accepts this project.
@@ -168,8 +168,8 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
   function project(name: string, version: string, pin = 'peer'): { root: string; dir: string } {
     const root = path.join(home, '.openclaw', 'npm', 'projects', name);
     const dir = path.join(root, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
-    put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version, main: './dist/index.js' }));
-    put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version }));
+    put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version, main: './dist/index.js', openclaw: { extensions: ['./dist/index.js'] } }));
+    put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version, configSchema: {} }));
     put(path.join(dir, 'dist', 'index.js'), '');
     put(path.join(root, 'package.json'), JSON.stringify({ dependencies: { [pin]: '1.0.0' }, overrides: { [pin]: '2.0.0' } }));
     return { root, dir };

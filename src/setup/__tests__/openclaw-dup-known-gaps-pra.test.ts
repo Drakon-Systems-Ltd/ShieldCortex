@@ -74,20 +74,20 @@ const put = (file: string, text: string): void => {
 const candidate = (subdir: 'extensions' | 'hooks'): string => {
   const dir = oc(subdir, ID);
   put(path.join(dir, 'index.js'), '');
-  put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF() }));
+  put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF(), configSchema: {} }));
   return dir;
 };
 /** The canonical npm install doctor's row looks for. */
 const canonical = (): void => {
-  put(oc('npm', 'node_modules', '@drakon-systems', ID, 'package.json'), JSON.stringify({ name: PKG, version: SELF() }));
+  put(oc('npm', 'node_modules', '@drakon-systems', ID, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), openclaw: { extensions: ['./dist/index.js'] } }));
 };
 /** An npm project install OpenClaw records (installs.json), pins consistent. */
 const recordedNpmInstall = (): string => {
   const projectRoot = oc('npm', 'projects', 'drakon-systems-shieldcortex-realtime-abc');
   const dir = path.join(projectRoot, 'node_modules', '@drakon-systems', ID);
-  put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version: SELF() }));
+  put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), openclaw: { extensions: ['./dist/index.js'] } }));
   // PR A r22 (Sol r20 B1): a realistic copy carries its plugin manifest, whose id names this plugin.
-  put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF() }));
+  put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF(), configSchema: {} }));
   put(path.join(projectRoot, 'package.json'), JSON.stringify({ name: 'project', dependencies: { [PKG]: SELF() } }));
   put(oc('plugins', 'installs.json'), JSON.stringify({ installRecords: { [ID]: { source: 'npm', installPath: dir } } }));
   return dir;
