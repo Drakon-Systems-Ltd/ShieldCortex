@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import semver from 'semver';
+import { PLUGINS_KEYS, otherPluginEntryShape, pluginsSlotsShape, realtimePluginEntryShape } from './openclaw-managed-shapes.js';
 import { invokingUserHomeChecked, OPENCLAW_HOME_MARKERS } from '../setup/user-home.js';
 
 /**
@@ -924,6 +925,22 @@ export function realtimePluginPolicyFrom(read: ManagedPinConfig): RealtimePlugin
     if (!isPlainObject(value)) return shape('`plugins.entries` member');
     if (value.enabled !== undefined && typeof value.enabled !== 'boolean') return shape('`plugins.entries` member\'s `enabled` value');
   }
+  // PR A r14 (TARS): the rest of OpenClaw's strict `plugins` shape
+  // (openclaw-managed-shapes: zod-schema-C7sFMh7S.mjs:33 and
+  // zod-schema.root-support-cbigp4fq.mjs:7). A key `plugins` does not define
+  // (a typo, or the retired `installs`, whose records OpenClaw would merge
+  // over its index), a `slots` of the wrong shape, or an entry with a field
+  // `PluginEntrySchema` does not define or types differently, makes OpenClaw
+  // reject the config: the policy is unknown.
+  if (Object.keys(p).some((k) => !PLUGINS_KEYS.includes(k))) return shape('`plugins` key');
+  // (`plugins.load` is held to its strict shape — only `paths`, a list of
+  // strings — by the selection reader, `configuredLoadPathsDoubt`, which runs
+  // in Doctor, the preflight and the postflight sample alike.)
+  if (p.slots !== undefined && !pluginsSlotsShape(p.slots)) return shape('`plugins.slots` value');
+  for (const [key, value] of Object.entries((p.entries ?? {}) as Record<string, unknown>)) {
+    if (policyId(key) === REALTIME_POLICY_ID) continue;
+    if (!otherPluginEntryShape(value)) return shape('`plugins.entries` member');
+  }
   // Entry keys are normalised too; like OpenClaw, later keys for the same id
   // override earlier flags.
   let entry = false;
@@ -932,6 +949,7 @@ export function realtimePluginPolicyFrom(read: ManagedPinConfig): RealtimePlugin
     if (policyId(key) !== REALTIME_POLICY_ID) continue;
     if (!isPlainObject(value)) return shape(`\`plugins.entries.${PLUGIN_ID}\` value`);
     if (value.enabled !== undefined && typeof value.enabled !== 'boolean') return shape(`\`plugins.entries.${PLUGIN_ID}.enabled\` value`);
+    if (!realtimePluginEntryShape(value)) return shape(`\`plugins.entries.${PLUGIN_ID}\` value`);
     entry = true;
     if (typeof value.enabled === 'boolean') entryEnabled = value.enabled;
   }

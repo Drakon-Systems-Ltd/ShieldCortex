@@ -1482,7 +1482,19 @@ export function readPluginInstallIndex(home: string): PluginIndexRow | null {
  * (`WHERE index_key = 'installed-plugin-index'`) never matches it.
  */
 export type InstallIndexRowRead =
-  | { state: 'ok'; row: PluginIndexRow; canonicalKey?: boolean }
+  | {
+    state: 'ok';
+    row: PluginIndexRow;
+    canonicalKey?: boolean;
+    /**
+     * PR A r14: the value OpenClaw's own parser would see for this row —
+     * the machine-state row's parsed `{ revision, index }`, or, for a legacy
+     * row, the `{ revision, index }` its migration would write
+     * (managed-handoff-runtime.mjs:137238–137276). The managed-pin check
+     * holds it to OpenClaw's strict index shape (openclaw-managed-shapes).
+     */
+    native?: unknown;
+  }
   | { state: 'unreadable'; why: string };
 
 /**
@@ -1769,21 +1781,40 @@ function readLayoutsFrom(open: import('better-sqlite3').Database): InstallIndexL
       };
     };
     const machineRow = tableExists(open, MACHINE_STATE_TABLE) ? readMachineStateIndexRow(open) : null;
+    // PR A r14: the machine-state value as OpenClaw parses it, for the strict
+    // index shape (main's reader above keeps only the fields it uses).
+    let machineNative: unknown;
+    if (machineRow && machineRow.fault === null) {
+      const raw = open
+        .prepare(`SELECT CASE WHEN length(CAST(value_json AS BLOB)) > ? THEN NULL ELSE value_json END AS value_json FROM ${MACHINE_STATE_TABLE} WHERE state_key = ?`)
+        .get(INSTALL_INDEX_MAX_JSON_BYTES, MACHINE_STATE_INDEX_KEY) as { value_json: unknown } | undefined;
+      try {
+        machineNative = JSON.parse(String(raw?.value_json));
+      } catch {
+        machineNative = undefined;
+      }
+    }
     const legacy: InstallIndexRowRead[] = [];
     if (tableExists(open, LEGACY_INDEX_TABLE)) {
-      const hasKey = (open.prepare(`PRAGMA table_info(${LEGACY_INDEX_TABLE})`).all() as Array<{ name: string }>)
-        .some((c) => c.name === 'index_key');
+      const columns = new Set((open.prepare(`PRAGMA table_info(${LEGACY_INDEX_TABLE})`).all() as Array<{ name: string }>).map((c) => c.name));
+      const hasKey = columns.has('index_key');
+      // PR A r14: every column OpenClaw's migration reads to build the index
+      // (managed-handoff-runtime.mjs:137239–137276); a missing column is
+      // `undefined` there, as here.
+      const MIGRATED = ['version', 'host_contract_version', 'compat_registry_version', 'migration_version', 'policy_hash', 'workspace_dir', 'refresh_reason', 'diagnostics_json', 'updated_at_ms'] as const;
+      const capped = (c: string): string => (columns.has(c) ? `CASE WHEN length(CAST(${c} AS BLOB)) > @cap THEN NULL ELSE ${c} END AS ${c}` : `NULL AS ${c}`);
       const rows = open
         .prepare(
-          `SELECT coalesce(length(CAST(install_records_json AS BLOB)), 0) + coalesce(length(CAST(plugins_json AS BLOB)), 0) AS bytes, ` +
+          `SELECT coalesce(length(CAST(install_records_json AS BLOB)), 0) + coalesce(length(CAST(plugins_json AS BLOB)), 0)` +
+            `${columns.has('diagnostics_json') ? ' + coalesce(length(CAST(diagnostics_json AS BLOB)), 0)' : ''} AS bytes, ` +
             `CASE WHEN length(CAST(install_records_json AS BLOB)) > @cap THEN NULL ELSE install_records_json END AS install_records_json, ` +
             `CASE WHEN length(CAST(plugins_json AS BLOB)) > @cap THEN NULL ELSE plugins_json END AS plugins_json, ` +
-            `warning, generated_at_ms, ` +
+            `warning, generated_at_ms, ${MIGRATED.map(capped).join(', ')}, ` +
             // r11 (Sol r9 BLOCKER 2): the key's type and value judged by SQLite, never coerced here.
             `${hasKey ? "(typeof(index_key) = 'text' AND index_key = 'installed-plugin-index')" : '0'} AS canonical_key ` +
             `FROM ${LEGACY_INDEX_TABLE}`,
         )
-        .all({ cap: INSTALL_INDEX_MAX_JSON_BYTES }) as Array<{
+        .all({ cap: INSTALL_INDEX_MAX_JSON_BYTES }) as Array<Record<string, unknown> & {
           bytes: number | null; install_records_json: unknown; plugins_json: unknown; warning: string | null; generated_at_ms: unknown; canonical_key: unknown;
         }>;
       for (const r of rows) {
@@ -1802,11 +1833,56 @@ function readLayoutsFrom(open: import('better-sqlite3').Database): InstallIndexL
           legacy.push({ state: 'unreadable', why: 'the install index row is not valid JSON' });
           continue;
         }
-        legacy.push(judge({ layout: 'legacy', fault: null, installRecords, plugins, warning: r.warning ?? null, generatedAtMs }, canonicalKey));
+        const read = judge({ layout: 'legacy', fault: null, installRecords, plugins, warning: r.warning ?? null, generatedAtMs }, canonicalKey);
+        legacy.push(read.state === 'ok' ? { ...read, native: migratedLegacyIndex(r, columns, installRecords, plugins) } : read);
       }
     }
-    return { state: 'ok', machine: machineRow ? judge(machineRow) : null, legacy };
+    const machine = machineRow ? judge(machineRow) : null;
+    return { state: 'ok', machine: machine && machine.state === 'ok' ? { ...machine, native: machineNative } : machine, legacy };
   })();
+}
+
+/**
+ * PR A r14: the `{ revision, index }` value OpenClaw 2026.12.2's migration
+ * would write for this legacy row (managed-handoff-runtime.mjs:137239–137276),
+ * built the same way: numbers through `Number()`, the optional text fields
+ * only when they are strings (`warning` and `refresh_reason` only when
+ * non-empty), a missing column `undefined`. Its JSON columns are the ones
+ * already parsed; a diagnostics column that is not JSON is `undefined`.
+ */
+function migratedLegacyIndex(
+  r: Record<string, unknown>,
+  columns: ReadonlySet<string>,
+  installRecords: unknown,
+  plugins: unknown,
+): unknown {
+  const col = (c: string): unknown => (columns.has(c) ? r[c] : undefined);
+  let diagnostics: unknown;
+  try {
+    diagnostics = columns.has('diagnostics_json') ? JSON.parse(String(r.diagnostics_json)) : undefined;
+  } catch {
+    diagnostics = undefined;
+  }
+  const warning = col('warning');
+  const workspaceDir = col('workspace_dir');
+  const refreshReason = col('refresh_reason');
+  return {
+    revision: Number(col('updated_at_ms')),
+    index: {
+      version: Number(col('version')),
+      ...(typeof warning === 'string' && warning ? { warning } : {}),
+      hostContractVersion: col('host_contract_version'),
+      compatRegistryVersion: col('compat_registry_version'),
+      migrationVersion: Number(col('migration_version')),
+      policyHash: col('policy_hash'),
+      generatedAtMs: Number(col('generated_at_ms')),
+      ...(typeof workspaceDir === 'string' ? { workspaceDir } : {}),
+      ...(typeof refreshReason === 'string' && refreshReason ? { refreshReason } : {}),
+      installRecords: isPlainObject(installRecords) ? installRecords : null,
+      plugins,
+      diagnostics,
+    },
+  };
 }
 
 /**

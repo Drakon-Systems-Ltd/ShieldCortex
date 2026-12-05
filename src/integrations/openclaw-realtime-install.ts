@@ -3,6 +3,7 @@ import path from 'path';
 import { createHash } from 'crypto';
 import semver from 'semver';
 import { REALTIME_PLUGIN_PACKAGE, realtimePluginInstallCommand } from '../setup/openclaw-plugin-spec.js';
+import { PLUGINS_LOAD_KEYS, databaseShape, installRecordMapShape, machineStateIndexValueShape } from './openclaw-managed-shapes.js';
 import { MANAGED_STATE_SIDE_FILES_APPEARED, indexPathField, managedStateReadReason, readInstallIndexLayouts, readPluginInstallIndexState, safeForReason, type InstallIndexRowRead, type PluginIndexRow, type PluginInstallIndexState } from './openclaw-plugin-index.js';
 import {
   findEoverrideRiskPins,
@@ -631,97 +632,34 @@ export const MANAGED_PIN_INSPECT_HINT = 'Inspect it read-only with `openclaw plu
 export type ManagedPinIndexState = PluginInstallIndexState | { state: 'conflict'; why: string };
 
 /**
- * PR A r12 (Sol r10 B2): would OpenClaw 2026.12.2 accept this install-record
- * map? Its loader parses EVERY record with `StrictPluginInstallRecordSchema`
- * (`.passthrough()`; managed-handoff-runtime.mjs :178759–178849, used at
- * :180496/:180521); one record that fails makes the whole map invalid
- * (`parsePluginInstallRecordMap` :180503–180511, `inspectPluginInstallRecordMap`
- * :180513–180519; a present state without `installRecords` is invalid too,
- * :180796–180800), and `requireLoadablePluginInstallRecordState` throws
- * instead of using it or falling back (:181013–181015, via
- * `loadInstalledPluginIndexInstallRecordsSync` :181020–181028). The schema:
- * `source` is required and one of `npm`, `archive`, `path`, `clawhub`, `git`
- * (`InstallSourceSchema` :178762–178768) or `marketplace` (:178826); every
- * other field is optional, and when present must have its type: strings,
- * the listed enums, string arrays, booleans, non-negative integers, the
- * `contextEngineIdsByPlugin` record, the `acceptedSurface` strict object and
- * the `sourceSnapshotDigests` map (:178769–178848). JSON `null` is not
- * "absent" for an optional field. Unknown extra fields pass. Managed-pin
- * evidence only; main's shared reader is unchanged.
+ * PR A r12 (Sol r10 B2) / r14 (TARS): would OpenClaw 2026.12.2 accept this
+ * install index? Its loader parses EVERY record with
+ * `StrictPluginInstallRecordSchema` (zod-schema.installs-CV8ByVfb.mjs:3;
+ * managed-handoff-runtime.mjs :178759–178849); one record that fails makes the
+ * whole map invalid (`parsePluginInstallRecordMap`,
+ * plugin-install-record-map-BULaY3LO.mjs; :180503–180511), and
+ * `requireLoadablePluginInstallRecordState` throws instead of using it
+ * (:181013–181015). The index itself and every roster row must pass
+ * `InstalledPluginIndexSchema` (installed-plugin-index-store-7b12q3Yq.mjs:5),
+ * or `parseInstalledPluginIndex` returns null and OpenClaw does not use the
+ * index at all. r14: both are held to the strict shapes in
+ * openclaw-managed-shapes (unknown fields rejected too). Managed-pin evidence
+ * only; main's shared reader is unchanged.
  */
-const NATIVE_INSTALL_SOURCES: ReadonlySet<string> = new Set(['npm', 'archive', 'path', 'clawhub', 'git', 'marketplace']);
-const NATIVE_RECORD_STRINGS = [
-  'spec', 'sourcePath', 'installPath', 'version', 'resolvedName', 'resolvedVersion', 'resolvedSpec', 'integrity', 'shasum',
-  'resolvedAt', 'installedAt', 'clawhubUrl', 'clawhubPackage', 'clawhubTrustScanStatus', 'clawhubTrustModerationState',
-  'clawhubTrustCheckedAt', 'clawhubTrustAcknowledgedAt', 'npmIntegrity', 'npmShasum', 'npmTarballName', 'clawpackSha256',
-  'clawpackManifestSha256', 'gitUrl', 'gitRef', 'gitCommit', 'marketplaceName', 'marketplaceSource', 'marketplacePlugin',
-  'acceptedSurfaceHash', 'acceptedSurfaceAt', 'acceptedSurfaceIntegrity',
-] as const;
-const NATIVE_RECORD_ENUMS: Record<string, readonly string[]> = {
-  clawhubFamily: ['code-plugin', 'bundle-plugin'],
-  clawhubChannel: ['official', 'community', 'private'],
-  clawhubTrustDisposition: ['clean', 'review-recommended', 'review-required', 'blocked'],
-  artifactKind: ['legacy-zip', 'npm-pack'],
-  artifactFormat: ['zip', 'tgz'],
-};
-const NATIVE_ACCEPTED_SURFACE_KEYS = ['channels', 'providers', 'tools', 'contracts', 'hooks', 'mcpServers', 'cliCommands', 'cliBackends', 'skills', 'dangerousConfigFlags'] as const;
-const NATIVE_DIGEST = /^[a-f0-9]{64}$/;
-
-function nativeInstallRecordValid(record: unknown): boolean {
-  if (!isPlainObject(record)) return false;
-  const has = (k: string): boolean => Object.prototype.hasOwnProperty.call(record, k);
-  const isStringArray = (v: unknown, nonEmpty = false): boolean =>
-    Array.isArray(v) && v.every((x) => typeof x === 'string' && (!nonEmpty || x.length > 0));
-  if (typeof record.source !== 'string' || !NATIVE_INSTALL_SOURCES.has(record.source)) return false;
-  for (const k of NATIVE_RECORD_STRINGS) if (has(k) && typeof record[k] !== 'string') return false;
-  for (const [k, allowed] of Object.entries(NATIVE_RECORD_ENUMS)) {
-    if (has(k) && (typeof record[k] !== 'string' || !allowed.includes(record[k] as string))) return false;
-  }
-  if (has('clawhubTrustReasons') && !isStringArray(record.clawhubTrustReasons)) return false;
-  for (const k of ['clawhubTrustPending', 'clawhubTrustStale']) if (has(k) && typeof record[k] !== 'boolean') return false;
-  for (const k of ['clawpackSpecVersion', 'clawpackSize']) {
-    if (has(k) && !(typeof record[k] === 'number' && Number.isSafeInteger(record[k]) && (record[k] as number) >= 0)) return false;
-  }
-  if (has('contextEngineIdsByPlugin')) {
-    const v = record.contextEngineIdsByPlugin;
-    if (!isPlainObject(v) || Object.entries(v).some(([key, ids]) => key.length === 0 || !isStringArray(ids, true))) return false;
-  }
-  if (has('acceptedSurface')) {
-    const v = record.acceptedSurface;
-    if (!isPlainObject(v)) return false;
-    const keys = Object.keys(v);
-    if (keys.some((k) => !(NATIVE_ACCEPTED_SURFACE_KEYS as readonly string[]).includes(k))) return false;
-    if (NATIVE_ACCEPTED_SURFACE_KEYS.some((k) => !isStringArray(v[k], true))) return false;
-  }
-  if (has('sourceSnapshotDigests')) {
-    const v = record.sourceSnapshotDigests;
-    if (!isPlainObject(v)) return false;
-    for (const [key, digest] of Object.entries(v)) {
-      if (key.length === 0 || !isPlainObject(digest)) return false;
-      const dk = Object.keys(digest);
-      if (dk.length !== 2 || typeof digest.contentDigest !== 'string' || typeof digest.dependencyClosureDigest !== 'string') return false;
-      if (!NATIVE_DIGEST.test(digest.contentDigest) || !NATIVE_DIGEST.test(digest.dependencyClosureDigest)) return false;
-    }
-  }
-  return true;
-}
-
-/** r12: the whole map, as OpenClaw's loader judges it (one bad record rejects all). */
-function nativeInstallRecordMapValid(records: unknown): boolean {
-  return isPlainObject(records) && Object.values(records).every(nativeInstallRecordValid);
-}
-
-const NATIVE_REJECTS_RECORDS = 'OpenClaw\'s install index holds an install record that OpenClaw rejects (a `source` it does not know, or a field of the wrong type), and OpenClaw does not load an index like that';
+const NATIVE_REJECTS_RECORDS = 'OpenClaw\'s install index holds an install record that OpenClaw 2026.12.2 does not accept (a `source` or other value it does not know, a missing or unknown field, or a field of the wrong type), and OpenClaw does not load an index like that';
+const NATIVE_REJECTS_INDEX = 'OpenClaw\'s install index does not have the shape OpenClaw 2026.12.2 loads (a missing or unknown field, or a wrong type or value, in the index or in its list of plugins), and OpenClaw does not load an index like that';
 
 export function readManagedPinIndex(home: string): ManagedPinIndexState {
   const layouts = readInstallIndexLayouts(home);
   if (layouts.state === 'unreadable') return { state: 'unreadable', why: layouts.why };
   const { machine, legacy } = layouts;
   // r12 (Sol r10 B2): the index OpenClaw would load must be one its loader accepts.
-  const asState = (r: InstallIndexRowRead): ManagedPinIndexState =>
-    r.state !== 'ok'
-      ? { state: 'unreadable', why: r.why }
-      : nativeInstallRecordMapValid(r.row.installRecords) ? { state: 'ok', row: r.row } : { state: 'conflict', why: NATIVE_REJECTS_RECORDS };
+  // r14: and the index and its roster must have OpenClaw's strict shape.
+  const asState = (r: InstallIndexRowRead): ManagedPinIndexState => {
+    if (r.state !== 'ok') return { state: 'unreadable', why: r.why };
+    if (!machineStateIndexValueShape(r.native)) return { state: 'conflict', why: NATIVE_REJECTS_INDEX };
+    return installRecordMapShape(r.row.installRecords) ? { state: 'ok', row: r.row } : { state: 'conflict', why: NATIVE_REJECTS_RECORDS };
+  };
   if (machine) {
     if (machine.state !== 'ok') return asState(machine);
     const mine = realtimeIndexAnswer(machine.row);
@@ -752,18 +690,25 @@ export function readManagedPinIndex(home: string): ManagedPinIndexState {
   return asState(only);
 }
 
-/** The realtime plugin's answer in one index row: its roster folders and its record's installPath. */
+/**
+ * The realtime plugin's answer in one index row: its roster folders and its
+ * record's EFFECTIVE path (r14, Sol r12 B1: `installPath ?? sourcePath`, as
+ * {@link recordPathOf}), plus its sourcePath when both are given.
+ */
 function realtimeIndexAnswer(row: PluginIndexRow): { roster: unknown[]; record: unknown } {
+  const rec = row.installRecords?.[REALTIME_PLUGIN_ID] as { installPath?: unknown; sourcePath?: unknown } | undefined;
   return {
     roster: (row.plugins ?? []).filter((p) => p && policyIdOf(p.pluginId) === REALTIME_PLUGIN_ID).map((p) => p.rootDir),
-    record: row.installRecords?.[REALTIME_PLUGIN_ID]?.installPath,
+    record: rec === undefined ? undefined : [rec.installPath ?? rec.sourcePath, rec.installPath !== undefined ? rec.sourcePath : undefined],
   };
 }
 
 function sameRealtimeAnswer(a: { roster: unknown[]; record: unknown }, b: { roster: unknown[]; record: unknown }): boolean {
   const same = (x: unknown, y: unknown): boolean =>
     x === y || (typeof x === 'string' && typeof y === 'string' && path.isAbsolute(x) && path.isAbsolute(y) && sameDir(x, y));
-  if (!same(a.record, b.record)) return false;
+  const ra = Array.isArray(a.record) ? a.record : [a.record];
+  const rb = Array.isArray(b.record) ? b.record : [b.record];
+  if (ra.length !== rb.length || ra.some((x, i) => !same(x, rb[i]))) return false;
   if (a.roster.length !== b.roster.length) return false;
   const left = [...b.roster];
   for (const x of a.roster) {
@@ -796,8 +741,9 @@ export function managedProjectsRoot(home: string):
     try {
       real.push(fs.realpathSync(p));
     } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'missing' };
+      // r14 (Sol r12 NIT): only ENOENT is absence; ENOTDIR (something that
+      // is not a folder on the way) could not be inspected.
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { state: 'missing' };
       return { state: 'unknown', reason: 'OpenClaw\'s managed npm projects folder could not be inspected' };
     }
   }
@@ -830,6 +776,11 @@ function configuredLoadPathsDoubt(config: Record<string, unknown>): string | nul
   const load = plugins.load;
   if (load === undefined) return null;
   if (!isPlainObject(load)) return `${MANAGED_PIN_CONFIG_LABEL} has a \`plugins.load\` field this check cannot read`;
+  // r14 (Sol r12 B2): `plugins.load` is a strict object holding only an
+  // optional `paths` list of strings (zod-schema-C7sFMh7S.mjs:33); any other
+  // key (a typo such as `path`) makes OpenClaw reject the config, so it is
+  // never "no load paths" (Doctor, the preflight and the postflight sample).
+  if (Object.keys(load).some((k) => !PLUGINS_LOAD_KEYS.includes(k))) return `${MANAGED_PIN_CONFIG_LABEL} has a \`plugins.load\` field this check cannot read`;
   const paths = load.paths;
   if (paths === undefined) return null;
   if (!Array.isArray(paths)) return `${MANAGED_PIN_CONFIG_LABEL} has a \`plugins.load.paths\` field this check cannot read`;
@@ -865,6 +816,8 @@ function stateBackendDoubt(config: Record<string, unknown>): string | null {
     return Object.values(v as Record<string, unknown>).some((x) => hasInclude(x, depth + 1));
   };
   if (hasInclude(database)) return doubt;
+  // r14: the strict shape of the parts read here (zod-schema-C7sFMh7S.mjs:17).
+  if (!databaseShape(database)) return doubt;
   const sqliteOrAbsent = (v: unknown): boolean => v === undefined || v === 'sqlite';
   if (!sqliteOrAbsent(database.engine)) return doubt;
   const families = database.families;
@@ -881,10 +834,8 @@ type DefaultRootCopies =
   | { state: 'ok'; copies: string[]; projects: string[] }
   | { state: 'unknown'; where: string };
 
-const isMissing = (err: unknown): boolean => {
-  const code = (err as NodeJS.ErrnoException).code;
-  return code === 'ENOENT' || code === 'ENOTDIR';
-};
+/** r14 (Sol r12 NIT): only ENOENT is absence here; ENOTDIR could not be inspected. */
+const isMissing = (err: unknown): boolean => (err as NodeJS.ErrnoException).code === 'ENOENT';
 
 /**
  * (d) What is under OpenClaw's default artifact roots, by fixed name (no host
@@ -925,6 +876,16 @@ function realtimeCopiesUnderDefaultRoots(home: string): DefaultRootCopies {
   const entries = list(projectsDir);
   if (entries === null) return { state: 'unknown', where: 'the managed npm projects folder' };
   for (const entry of entries === 'missing' ? [] : entries) {
+    // r14: an entry that is not a folder (a stray file) holds no project — a
+    // fact read from the entry itself, not an ENOTDIR folded into absence.
+    let isDir: boolean;
+    try {
+      isDir = fs.statSync(path.join(projectsDir, entry)).isDirectory();
+    } catch (err) {
+      if (!isMissing(err)) return { state: 'unknown', where: 'a managed npm project' };
+      continue;
+    }
+    if (!isDir) continue;
     const copy = exists(path.join(projectsDir, entry, 'node_modules', ...pkgParts));
     if (copy === null) return { state: 'unknown', where: 'a managed npm project' };
     if (copy) copies.push('a managed npm project');
@@ -955,6 +916,33 @@ function realtimeCopiesUnderDefaultRoots(home: string): DefaultRootCopies {
 }
 
 /**
+ * PR A r14 (Sol r12 B1): the folder an install record names, as OpenClaw
+ * 2026.12.2 resolves it — `installPath ?? sourcePath`
+ * (`prepareInstalledPluginPaths`, managed-handoff-runtime.mjs:179766–179774,
+ * used for discovery at :180295–180305). A record with only `sourcePath`
+ * names that folder. When both are given they must be the same folder
+ * physically; otherwise the record names two folders and which one OpenClaw
+ * uses depends on what exists there — unknown. OpenClaw trims these fields and
+ * treats a blank one as absent; here a blank, untrimmed, relative or
+ * non-string path is unknown (stricter, fail closed).
+ */
+function recordPathOf(record: unknown):
+  | { state: 'ok'; field: ReturnType<typeof indexPathField> }
+  | { state: 'unknown'; why: string } {
+  if (!isPlainObject(record)) return { state: 'ok', field: { kind: 'absent' } };
+  const one = (v: unknown): ReturnType<typeof indexPathField> =>
+    typeof v === 'string' && v !== v.trim() ? { kind: 'unknown', why: 'has surrounding spaces' } : indexPathField(v);
+  const install = one(record.installPath);
+  const source = one(record.sourcePath);
+  if (install.kind === 'unknown') return { state: 'unknown', why: 'OpenClaw\'s install record for this plugin has an installPath this check cannot use' };
+  if (source.kind === 'unknown') return { state: 'unknown', why: 'OpenClaw\'s install record for this plugin has a sourcePath this check cannot use' };
+  if (install.kind === 'path' && source.kind === 'path' && !sameDir(install.path, source.path)) {
+    return { state: 'unknown', why: 'OpenClaw\'s install record for this plugin names two different folders (its installPath and its sourcePath disagree)' };
+  }
+  return { state: 'ok', field: install.kind === 'path' ? install : source };
+}
+
+/**
  * (d) The selection from the realtime row of OpenClaw's install index, and
  * nothing else. OpenClaw 2026.12.2 reads install records from its SQLite
  * index (`loadInstalledPluginIndexInstallRecordsSync`,
@@ -982,8 +970,9 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
   const roster = indexPathField(entry.rootDir);
   if (roster.kind !== 'path') return unknown('OpenClaw\'s install index lists this plugin without a folder this check can use');
   const record = row.row.installRecords?.[REALTIME_PLUGIN_ID];
-  const recordPath = indexPathField(record?.installPath);
-  if (recordPath.kind === 'unknown') return unknown('OpenClaw\'s install record for this plugin has an installPath this check cannot use');
+  const rp = recordPathOf(record);
+  if (rp.state === 'unknown') return unknown(rp.why);
+  const recordPath = rp.field;
   const named = [
     ...(roster.kind === 'path' ? [{ dir: roster.path, evidence: 'install index roster' }] : []),
     ...(recordPath.kind === 'path' ? [{ dir: recordPath.path, evidence: 'install index record' }] : []),
@@ -1175,8 +1164,8 @@ export function readManagedManifestAt(projectDir: string): ManagedManifestRead {
   try {
     st = fs.lstatSync(file);
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'absent', file };
+    // r14 (Sol r12 NIT): only ENOENT is absence.
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { state: 'absent', file };
     return unknown('cannot be read', 'unreadable');
   }
   if (st.isSymbolicLink() || !st.isFile()) return unknown(MANIFEST_NOT_PLAIN_TEXT, 'not-plain');
@@ -1200,7 +1189,7 @@ export function readManagedManifestAt(projectDir: string): ManagedManifestRead {
     }
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'absent', file };
+    if (code === 'ENOENT') return { state: 'absent', file };
     if (code === 'ELOOP') return unknown(MANIFEST_NOT_PLAIN_TEXT, 'not-plain');
     return unknown('cannot be read', 'unreadable');
   }

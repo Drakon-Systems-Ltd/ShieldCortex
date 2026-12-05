@@ -2997,13 +2997,15 @@ export async function repairOpenClawManagedPins(
   // PR A r13 (Sol r11 NIT): the late target-drift refusals keep the disabled
   // fact and the read-only native hint the earlier refusals carry.
   const lateFacts = `${disabledFact} ${MANAGED_PIN_INSPECT_HINT}`;
-  const changed = (): ManagedPinRepairResult => ({ status: 'failed', message: `The managed project changed while this repair was running (its folder moved, or its package.json was removed or replaced), so the manifest was not rewritten. Check it again: \`shieldcortex doctor\`.${lateFacts}` });
+  // r14 (Sol r12 NIT): after the backup, the message names the backup and
+  // says the manifest was not rewritten — never "nothing was changed".
+  const changed = (backupNote = ''): ManagedPinRepairResult => ({ status: 'failed', message: `The managed project changed while this repair was running (its folder moved, or its package.json was removed or replaced), so the manifest was not rewritten.${backupNote} Check it again: \`shieldcortex doctor\`.${lateFacts}` });
   // r13 (Sol): bind the read to the verified FILE. The type re-check alone let
   // a different regular file (or the same inode rewritten) be replaced with
   // bytes derived from the original — a lost update. Read once through a
   // no-follow descriptor, parse from exactly those bytes, and before the
   // backup and before the rename require the same file with the same bytes.
-  const fileChanged = (): ManagedPinRepairResult => ({ status: 'failed', message: `The managed project's package.json changed while this repair was running; nothing was changed. Check it again: \`shieldcortex doctor\`.${lateFacts}` });
+  const fileChanged = (backupNote = ''): ManagedPinRepairResult => ({ status: 'failed', message: `The managed project's package.json changed while this repair was running; ${backupNote ? 'the manifest was not rewritten.' : 'nothing was changed.'}${backupNote} Check it again: \`shieldcortex doctor\`.${lateFacts}` });
   let bound: BoundManifestRead;
   let work: Record<string, unknown>;
   try {
@@ -3045,11 +3047,11 @@ export async function repairOpenClawManagedPins(
     created = true;
     if (!managedManifestTargetStillHolds(target)) {
       fs.unlinkSync(tmp);
-      return { ...changed(), message: `${changed().message} Backup left at ${manifestPath}.repair-backup-${ts}.` };
+      return changed(` Backup left at ${manifestPath}.repair-backup-${ts}.`);
     }
     if (!boundManifestUnchanged(manifestPath, bound)) {
       fs.unlinkSync(tmp);
-      return { ...fileChanged(), message: `${fileChanged().message} A safety backup of the contents read earlier is at ${manifestPath}.repair-backup-${ts}.` };
+      return fileChanged(` A safety backup of the contents read earlier is at ${manifestPath}.repair-backup-${ts}.`);
     }
     fs.renameSync(tmp, manifestPath);
   } catch (err) {
