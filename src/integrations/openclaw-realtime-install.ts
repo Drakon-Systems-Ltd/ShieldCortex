@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { createHash } from 'crypto';
 import semver from 'semver';
+import { EMBEDDED_OPENCLAW_PLUGIN_MANIFEST, EMBEDDED_OPENCLAW_PLUGIN_PACKAGE } from './openclaw-plugin-metadata.generated.js';
 import { REALTIME_PLUGIN_PACKAGE, realtimePluginInstallCommand } from '../setup/openclaw-plugin-spec.js';
 import { PLUGINS_LOAD_KEYS, databaseShape, installRecordMapShape, machineStateIndexValueShape, normalizeInstallRecordMap } from './openclaw-managed-shapes.js';
 import { MANAGED_STATE_SIDE_FILES_APPEARED, indexPathField, managedStateReadReason, readInstallIndexLayouts, readPluginInstallIndexState, safeForReason, type InstallIndexRowRead, type PluginIndexRow, type PluginInstallIndexState } from './openclaw-plugin-index.js';
@@ -1001,25 +1002,29 @@ function recordPathOf(record: unknown):
  */
 /**
  * PR A r23 (Sol r21 BLOCKER / Opus r21 SF-1): read one identity file of the
- * selected copy as OpenClaw's plugin-root boundary does: never through a
- * link (`O_NOFOLLOW` on the file, which sits directly in the copy folder, so
- * its real path is inside that folder), a regular file only, at most
- * OpenClaw's 256 KiB manifest cap, strict JSON. OpenClaw 2026.12.2 opens the
- * manifest with symlinks rejected (`openRootFileSync`, dist
- * `managed-handoff-runtime.mjs:9409–9426`, through `openPluginRootFileSync` /
- * `readPluginCacheFile`, :153613–153625, :153834–153848). `O_NONBLOCK` keeps
- * a FIFO at that name from blocking the open. Managed-pin reader only.
- * r23b: a regular file with more than one hard link is `hardlinked`, judged
- * on the same descriptor the bytes are read from. For a plugin whose origin
- * is not `bundled` (nor a Nix-store root in Nix mode) OpenClaw rejects
- * hard-linked plugin files (`shouldRejectHardlinkedPluginFiles`,
- * :166474–166478, passed to `readPackageManifest` / `loadPluginManifest` by
- * `discoverPluginDirectory`, :179970–179976; the admission refuses
- * `stat.nlink > 1n`, :9294, :9382). The managed npm copy is neither, so the
- * Nix-store exception is not applied here.
+ * selected copy through ONE bounded admission: never through a link
+ * (`O_NOFOLLOW` on the file, which sits directly in the copy folder, so its
+ * real path is inside that folder), a regular file only, with one hard link,
+ * at most 256 KiB, strict JSON — the size and type judged on the descriptor
+ * before any byte is read, and the bytes read from that same descriptor.
+ * OpenClaw 2026.12.2 opens these files with symlinks rejected
+ * (`openRootFileSync`, dist `managed-handoff-runtime.mjs:9409–9426`, through
+ * `openPluginRootFileSync` / `readPluginCacheFile`, :153613–153625,
+ * :153834–153848) and, for a copy that is not bundled (nor a Nix-store root
+ * in Nix mode), refuses hard-linked plugin files
+ * (`shouldRejectHardlinkedPluginFiles`, :166474–166478; `discoverPluginDirectory`,
+ * :179970–179976; `stat.nlink > 1n`, :9294, :9382). `O_NONBLOCK` keeps a FIFO
+ * at that name from blocking the open. Managed-pin reader only.
+ * r24 (Sol r22 SHOULD-FIX): the managed selection reads the version, the
+ * identity and the certification from these same bytes; no plain read of
+ * either file precedes this admission. Only ENOENT is absence.
  */
 const MANAGED_IDENTITY_MAX_BYTES = 262144;
-type IdentityRead = JsonRead | { state: 'hardlinked' };
+type IdentityRead =
+  | { state: 'missing' }
+  | { state: 'unreadable'; link: boolean }
+  | { state: 'hardlinked' }
+  | { state: 'ok'; value: Record<string, unknown> };
 function readIdentityFileNoFollow(file: string): IdentityRead {
   let fd: number;
   try {
@@ -1027,36 +1032,41 @@ function readIdentityFileNoFollow(file: string): IdentityRead {
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return { state: 'missing' };
-    if (code === 'ELOOP') return { state: 'unreadable', why: `${file} is a link` };
-    return { state: 'unreadable', why: `cannot open ${file}: ${(err as Error).message}` };
+    return { state: 'unreadable', link: code === 'ELOOP' };
   }
   let raw: string;
   try {
     const st = fs.fstatSync(fd, { bigint: true });
-    if (!st.isFile()) return { state: 'unreadable', why: `${file} is not a regular file` };
+    if (!st.isFile()) return { state: 'unreadable', link: false };
     if (st.nlink > 1n) return { state: 'hardlinked' };
-    if (st.size > BigInt(MANAGED_IDENTITY_MAX_BYTES)) return { state: 'unreadable', why: `${file} is larger than OpenClaw reads` };
+    if (st.size > BigInt(MANAGED_IDENTITY_MAX_BYTES)) return { state: 'unreadable', link: false };
     raw = fs.readFileSync(fd, 'utf-8');
-  } catch (err) {
-    return { state: 'unreadable', why: `cannot read ${file}: ${(err as Error).message}` };
+  } catch {
+    return { state: 'unreadable', link: false };
   } finally {
     try { fs.closeSync(fd); } catch { /* read-only descriptor; nothing decided by its close */ }
   }
   try {
     const v = JSON.parse(raw) as unknown;
     if (v && typeof v === 'object' && !Array.isArray(v)) return { state: 'ok', value: v as Record<string, unknown> };
-    return { state: 'unreadable', why: `${file} is not a JSON object` };
-  } catch {
-    return { state: 'unreadable', why: `${file} is not strict JSON` };
-  }
+  } catch { /* not strict JSON */ }
+  return { state: 'unreadable', link: false };
+}
+
+/** Path-free text for a value read from the copy: only a plain package-name-like token is shown. */
+function shownToken(v: string): string {
+  const t = v.trim();
+  return /^[@A-Za-z0-9._/-]{1,64}$/.test(t) ? `"${t}"` : 'another id';
 }
 
 /**
  * PR A r22 (Sol r20 B1), narrowed in r23 (Sol r21 BLOCKER / Opus r21 SF-1):
- * is the copy at `dir` THIS plugin, in the exact layout this plugin ships?
- * Only that layout is admitted; anything else is never a selection. No
- * discovery is emulated: these are the two files at the folder the index
- * already selected.
+ * the REPLACEMENT identity rule (r24: what lets the preflight and every gate
+ * treat the selected copy as this plugin's, which the repair may back up,
+ * rewrite and reinstall). It is not a mirror of OpenClaw's admission: an old
+ * copy's optional manifest or package fields are not checked one by one
+ * here. A copy is only CERTIFIED (pass, clean, healed) when its metadata
+ * equals this CLI's own plugin exactly ({@link managedCopyCertification}).
  *
  * - `package.json` `openclaw.extensions` is an array of exactly ONE string
  *   (the published package: `["./dist/index.js"]`). Only then is the
@@ -1065,72 +1075,189 @@ function readIdentityFileNoFollow(file: string): IdentityRead {
  *   (dist `managed-handoff-runtime.mjs:179835–179844`, :180031–180037), and a
  *   loaded candidate's id is `candidate.effectivePluginId ?? manifest.id`
  *   (:182709–182722).
- * - `openclaw.plugin.json` and `package.json` are each read without following
- *   a link, as a regular file ({@link readIdentityFileNoFollow}).
+ * - Both files pass the one admission ({@link readIdentityFileNoFollow}).
  * - The manifest has an object `configSchema` and a trimmed `id` of exactly
- *   `shieldcortex-realtime`; OpenClaw's `loadPluginManifest` drops a manifest
- *   without either (:165661–165700).
+ *   `shieldcortex-realtime` (`loadPluginManifest`, :165661–165700).
  * - No package id hint (`openclaw.plugin.id`, `openclaw.channel.id`, the
  *   unscoped package name less a `-provider`/`-plugin` suffix, :179828–179834)
  *   names another id. Those are discovery hints, not the registry id; a
- *   contradicting one is refused here although OpenClaw would ignore it once
- *   the manifest has an id (stricter, fail-closed).
+ *   conflicting one is refused here (stricter, fail-closed).
+ * - r24 (Sol r22 B2): a manifest `version`, when present, is an exact semver
+ *   version equal to the copy's version (OpenClaw prefers the manifest's,
+ *   :165903–165906, :182416–182430).
  *
- * `differs`: an id is present and names another plugin (observed).
- * `multi-entry`: the package declares more than one extension (observed).
- * `hardlinked-manifest` / `hardlinked-package` (r23b): that identity file is
- * a regular file with more than one hard link, which OpenClaw does not load
- * for this origin (observed; see {@link readIdentityFileNoFollow}).
- * `unverifiable`: anything else that is not the admitted layout — a missing,
- * unreadable, linked, non-regular or non-strict-JSON file, no manifest id, no
- * object `configSchema`, or `openclaw.extensions` absent, empty or mistyped.
+ * `observed`: a contradiction in the files themselves (another id, a
+ * conflicting hint, more than one extension, a hard-linked file, two
+ * versions). `unverifiable`: anything else outside the rule.
  */
-type ManagedCopyIdentity = 'same' | 'differs' | 'multi-entry' | 'hardlinked-manifest' | 'hardlinked-package' | 'unverifiable';
-function managedCopyIdentity(dir: string): ManagedCopyIdentity {
-  const manifest = readIdentityFileNoFollow(path.join(dir, 'openclaw.plugin.json'));
-  if (manifest.state === 'hardlinked') return 'hardlinked-manifest';
-  if (manifest.state !== 'ok') return 'unverifiable';
+type ManagedCopyIdentity = { kind: 'same' } | { kind: 'observed'; why: string } | { kind: 'unverifiable' };
+function managedCopyIdentity(
+  manifest: IdentityRead,
+  pkg: IdentityRead,
+  version: string,
+): ManagedCopyIdentity {
+  const observed = (why: string): ManagedCopyIdentity => ({ kind: 'observed', why });
+  const unverifiable: ManagedCopyIdentity = { kind: 'unverifiable' };
+  if (manifest.state !== 'ok') return unverifiable;
   const id = typeof manifest.value.id === 'string' ? manifest.value.id.trim() : '';
-  if (!id) return 'unverifiable';
-  if (id !== REALTIME_PLUGIN_ID) return 'differs';
-  const pkg = readIdentityFileNoFollow(path.join(dir, 'package.json'));
-  if (pkg.state === 'hardlinked') return 'hardlinked-package';
-  if (pkg.state !== 'ok') return 'unverifiable';
+  if (!id) return unverifiable;
+  if (id !== REALTIME_PLUGIN_ID) return observed('the copy OpenClaw\'s install index names is a different plugin (its plugin manifest names another id)');
+  if (pkg.state !== 'ok') return unverifiable;
   const openclaw = pkg.value.openclaw;
-  if (!isPlainObject(openclaw)) return 'unverifiable';
+  if (!isPlainObject(openclaw)) return unverifiable;
   for (const key of ['plugin', 'channel'] as const) {
     const sub = openclaw[key];
     if (sub === undefined) continue;
-    if (!isPlainObject(sub)) return 'unverifiable';
+    if (!isPlainObject(sub)) return unverifiable;
     if (sub.id === undefined) continue;
-    if (typeof sub.id !== 'string') return 'unverifiable';
-    if (sub.id.trim() && sub.id.trim() !== REALTIME_PLUGIN_ID) return 'differs';
+    if (typeof sub.id !== 'string') return unverifiable;
+    // r24 (Sol r22 NIT): an observed hint conflict, not "a different plugin".
+    if (sub.id.trim() && sub.id.trim() !== REALTIME_PLUGIN_ID) {
+      return observed(`the copy OpenClaw's install index names has a conflicting id hint: the package's \`openclaw.${key}.id\` names ${shownToken(sub.id)}, not this plugin`);
+    }
   }
   const name = pkg.value.name;
   if (name !== undefined) {
-    if (typeof name !== 'string') return 'unverifiable';
+    if (typeof name !== 'string') return unverifiable;
     const unscoped = name.trim().slice(name.trim().lastIndexOf('/') + 1);
     const suffix = ['-provider', '-plugin'].find((x) => unscoped.endsWith(x) && unscoped.length > x.length);
     const hint = suffix ? unscoped.slice(0, -suffix.length) : unscoped;
-    if (hint && hint !== REALTIME_PLUGIN_ID) return 'differs';
+    if (hint && hint !== REALTIME_PLUGIN_ID) {
+      return observed(`the copy OpenClaw's install index names has a conflicting id hint: the package's \`name\` names ${shownToken(name)}, not this plugin`);
+    }
   }
   const extensions = openclaw.extensions;
-  if (!Array.isArray(extensions) || extensions.length === 0) return 'unverifiable';
-  if (extensions.length > 1) return 'multi-entry';
-  if (typeof extensions[0] !== 'string' || !extensions[0].trim()) return 'unverifiable';
-  if (!isPlainObject(manifest.value.configSchema)) return 'unverifiable';
-  return 'same';
+  if (!Array.isArray(extensions) || extensions.length === 0) return unverifiable;
+  if (extensions.length > 1) return observed('the copy OpenClaw\'s install index names is not the single-entry layout this plugin ships (its package declares more than one extension, so OpenClaw gives each entry its own id)');
+  if (typeof extensions[0] !== 'string' || !extensions[0].trim()) return unverifiable;
+  if (!isPlainObject(manifest.value.configSchema)) return unverifiable;
+  const mv = manifest.value.version;
+  if (mv !== undefined) {
+    const exact = typeof mv === 'string' ? semver.valid(mv.trim()) : null;
+    if (!exact) return unverifiable;
+    if (exact !== version) return observed(`the copy OpenClaw's install index names has two versions (its plugin manifest says ${exact}, its package.json says ${version})`);
+  }
+  return { kind: 'same' };
+}
+
+/** Deep equality of two values parsed from JSON (object key order ignored). */
+function jsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => jsonEqual(x, b[i]));
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    return ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && jsonEqual(a[k], b[k]));
+  }
+  return false;
+}
+
+/**
+ * PR A r24 (TARS design, Sol r22 B1/B2): CERTIFICATION — Doctor `pass`,
+ * repair `clean`, postflight `healed` — only when the selected copy's
+ * metadata equals this CLI's own plugin exactly: its `openclaw.plugin.json`
+ * as parsed deep-equals the embedded manifest, and from its `package.json`
+ * exactly `name`, `version` and the whole `openclaw` object deep-equal the
+ * embedded ones (other package.json keys, which npm may add, are not
+ * compared). The embedded metadata is generated from plugins/openclaw by
+ * scripts/sync-plugin-version.mjs. Both files come from the one admission.
+ */
+export type ManagedCopyCertification = { exact: true } | { exact: false; why: string };
+function managedCopyCertification(manifest: Record<string, unknown>, pkg: Record<string, unknown>, version: string): ManagedCopyCertification {
+  const ours = EMBEDDED_OPENCLAW_PLUGIN_PACKAGE.version;
+  if (version !== ours) {
+    return { exact: false, why: `the selected copy is version ${version}; this ShieldCortex can only verify its own plugin ${ours} exactly` };
+  }
+  const differs: string[] = [];
+  if (!jsonEqual(manifest, EMBEDDED_OPENCLAW_PLUGIN_MANIFEST)) differs.push('its openclaw.plugin.json');
+  for (const key of ['name', 'version', 'openclaw'] as const) {
+    if (!jsonEqual(pkg[key], EMBEDDED_OPENCLAW_PLUGIN_PACKAGE[key])) differs.push(`its package.json \`${key}\``);
+  }
+  if (differs.length > 0) {
+    return { exact: false, why: `the selected copy's plugin metadata is not exactly this ShieldCortex's plugin ${ours} (${differs.join(', ')} differ${differs.length === 1 ? 's' : ''})` };
+  }
+  return { exact: true };
 }
 
 /**
  * PR A r23 (Opus r21 NIT-2): the managed selections that are an OBSERVED
- * contradiction (the selected copy is a different plugin, or not the
- * single-entry layout), as opposed to doubt. Identity-keyed so the shared
- * selection type keeps its shape.
+ * contradiction, as opposed to doubt; r24: and each managed `selected`
+ * answer's certification. Identity-keyed so the shared selection type keeps
+ * its shape.
  */
 const managedContradictions = new WeakSet<object>();
 export function isManagedSelectionContradiction(selected: SelectedRealtimeInstall): boolean {
   return managedContradictions.has(selected);
+}
+const managedCertifications = new WeakMap<object, ManagedCopyCertification>();
+/**
+ * PR A r24: may this managed selection be certified (pass, clean, healed)?
+ * Only a `selected` answer of the managed reader whose copy equals this CLI's
+ * plugin exactly; a dangling record (no copy on disk) and any other answer
+ * are not.
+ */
+export function managedSelectionCertification(selected: SelectedRealtimeInstall): ManagedCopyCertification {
+  if (selected.state === 'selected') {
+    return managedCertifications.get(selected) ?? { exact: false, why: 'the selected copy was not read by the managed-pin check, so it is not certified' };
+  }
+  if (selected.state === 'none' && selected.dangling) {
+    return { exact: false, why: `${selected.dangling}, so there is no plugin copy to verify against this ShieldCortex's own plugin` };
+  }
+  return { exact: false, why: 'no plugin copy is selected, so there is nothing to verify against this ShieldCortex\'s own plugin' };
+}
+
+/**
+ * PR A r24 (Sol r22 SHOULD-FIX / B2): the selected folder read once, through
+ * the bounded admission, for its version, its replacement identity and its
+ * certification (replaces main's `readCopyAt` on the managed path only).
+ */
+type ManagedCopyRead =
+  | { state: 'absent' }
+  | { state: 'unknown'; why: string; observed: boolean }
+  | { state: 'ok'; version: string; certification: ManagedCopyCertification };
+const COPY_NOT_READ = 'the copy OpenClaw\'s install index names could not be read';
+const COPY_UNIDENTIFIED = 'could not identify the selected copy: the copy OpenClaw\'s install index names could not be identified as this plugin (its plugin manifest or package.json is missing, could not be read as a regular file without following a link, or is not the single-entry layout with an object configSchema that this plugin ships)';
+function readManagedCopyAt(dir: string): ManagedCopyRead {
+  const doubt = (why: string): ManagedCopyRead => ({ state: 'unknown', why, observed: false });
+  if (!path.isAbsolute(dir)) return doubt(COPY_NOT_READ);
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(dir);
+  } catch (err) {
+    // r14 (Sol r12 NIT): only a missing path (ENOENT) is gone.
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? { state: 'absent' } : doubt(COPY_NOT_READ);
+  }
+  if (!st.isDirectory()) return { state: 'absent' }; // it exists, and is not a plugin folder
+  const pkg = readIdentityFileNoFollow(path.join(dir, 'package.json'));
+  const manifest = readIdentityFileNoFollow(path.join(dir, 'openclaw.plugin.json'));
+  if (pkg.state === 'missing' && manifest.state === 'missing') return { state: 'absent' };
+  // r23b: a hard-linked identity file is an observed refusal. r24 (Sol r22
+  // NIT): for package.json, OpenClaw rejects the package file (it may still
+  // consider the plugin manifest), so that is what is said.
+  if (manifest.state === 'hardlinked') return { state: 'unknown', why: 'the selected copy\'s openclaw.plugin.json is hard-linked; OpenClaw does not load it', observed: true };
+  if (pkg.state === 'hardlinked') return { state: 'unknown', why: 'the selected copy\'s package.json is hard-linked; OpenClaw rejects this package file', observed: true };
+  if (pkg.state === 'unreadable') return doubt(pkg.link ? COPY_UNIDENTIFIED : COPY_NOT_READ);
+  // The version: package.json's, else (no version there) the plugin
+  // manifest's, as main's reader takes it; not an exact version is unknown.
+  let version: string | null = null;
+  const pv = pkg.state === 'ok' ? pkg.value.version : undefined;
+  if (pv !== undefined) {
+    version = typeof pv === 'string' ? semver.valid(pv.trim()) : null;
+    if (!version) return doubt(COPY_NOT_READ);
+  } else if (manifest.state === 'ok' && manifest.value.version !== undefined) {
+    const mv = manifest.value.version;
+    version = typeof mv === 'string' ? semver.valid(mv.trim()) : null;
+    if (!version) return doubt(COPY_NOT_READ);
+  } else if (manifest.state === 'unreadable' && !manifest.link && pkg.state === 'missing') {
+    return doubt(COPY_NOT_READ);
+  }
+  if (!version) return doubt(COPY_UNIDENTIFIED);
+  const identity = managedCopyIdentity(manifest, pkg, version);
+  if (identity.kind === 'observed') return { state: 'unknown', why: identity.why, observed: true };
+  if (identity.kind === 'unverifiable' || manifest.state !== 'ok' || pkg.state !== 'ok') return doubt(COPY_UNIDENTIFIED);
+  return { state: 'ok', version, certification: managedCopyCertification(manifest.value, pkg.value, version) };
 }
 
 function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): SelectedRealtimeInstall {
@@ -1166,37 +1293,23 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
   if (named.length === 2 && !sameDir(named[0].dir, named[1].dir)) {
     return unknown('OpenClaw\'s install index names two different folders for this plugin (its loaded list and its install record disagree)');
   }
-  const present: Array<{ dir: string; evidence: string; version: string }> = [];
+  const present: Array<{ dir: string; evidence: string; version: string; certification: ManagedCopyCertification }> = [];
   for (const n of named) {
-    const copy = readCopyAt(n.dir);
-    if (copy.state === 'unknown') return unknown('the copy OpenClaw\'s install index names could not be read');
-    // r14 (Sol r12 NIT): main's readCopyAt folds ENOTDIR (a path under
-    // something that is not a folder) into "absent". For the managed-pin
-    // evidence only a missing path (ENOENT) is gone; anything else could not
-    // be inspected and never becomes a dangling record ("not installed").
-    if (copy.state === 'absent' && !absenceStands(n.dir)) return unknown('the copy OpenClaw\'s install index names could not be read');
-    if (copy.state === 'ok') {
-      // r22 (Sol r20 B1): a folder holding ANOTHER plugin is a contradiction
-      // in the index's own answer, and one whose identity cannot be read is
-      // not this plugin either — never a selection (every gate and the
-      // postflight read through here).
-      // r23 (Sol r21 BLOCKER): only the exact single-entry layout this
-      // plugin ships is admitted; a different id or a multi-entry package is
-      // an observed contradiction (Opus r21 NIT-2), anything else unknown.
-      const identity = managedCopyIdentity(n.dir);
-      if (identity === 'differs' || identity === 'multi-entry' || identity === 'hardlinked-manifest' || identity === 'hardlinked-package') {
-        // r23b: a hard-linked identity file is observed too.
-        const contradiction = unknown(identity === 'differs'
-          ? 'the copy OpenClaw\'s install index names is a different plugin (its plugin manifest or package names another id)'
-          : identity === 'multi-entry'
-            ? 'the copy OpenClaw\'s install index names is not the single-entry layout this plugin ships (its package declares more than one extension, so OpenClaw gives each entry its own id)'
-            : `the selected copy's ${identity === 'hardlinked-manifest' ? 'openclaw.plugin.json' : 'package.json'} is hard-linked; OpenClaw does not load it`);
-        managedContradictions.add(contradiction);
-        return contradiction;
-      }
-      if (identity === 'unverifiable') return unknown('could not identify the selected copy: the copy OpenClaw\'s install index names could not be identified as this plugin (its plugin manifest or package.json is missing, could not be read as a regular file without following a link, or is not the single-entry layout with an object configSchema that this plugin ships)');
-      present.push({ ...n, version: copy.version });
+    // r24 (Sol r22 SHOULD-FIX / B2): one bounded admission per identity file
+    // gives the version, the replacement identity and the certification;
+    // main's `readCopyAt` (plain reads) is not used on the managed path.
+    // r22/r23/r23b: a folder holding ANOTHER plugin, outside the single-entry
+    // layout, or with a hard-linked identity file is an observed
+    // contradiction (Opus r21 NIT-2); one that cannot be identified is not
+    // this plugin either — never a selection (every gate and the postflight
+    // read through here).
+    const copy = readManagedCopyAt(n.dir);
+    if (copy.state === 'unknown') {
+      const answer = unknown(copy.why);
+      if (copy.observed) managedContradictions.add(answer);
+      return answer;
     }
+    if (copy.state === 'ok') present.push({ ...n, version: copy.version, certification: copy.certification });
   }
   // r16 (Sol r14 B1): `record` is already normalised as OpenClaw uses it (a
   // blank `resolvedVersion` is absent, so `version` speaks), and the version
@@ -1225,7 +1338,10 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
   if (recorded !== null && recorded !== versions[0]) return unknown('OpenClaw\'s install record names a different version from the copy it points to');
   const recordPresent = present.some((r) => r.evidence === 'install index record');
   const source = recordPresent && typeof record?.source === 'string' ? record.source : undefined;
-  return { state: 'selected', dir: present[0].dir, version: versions[0], evidence: present[0].evidence, ...(source ? { source } : {}) };
+  const selected: SelectedRealtimeInstall = { state: 'selected', dir: present[0].dir, version: versions[0], evidence: present[0].evidence, ...(source ? { source } : {}) };
+  // r24: what this answer may certify (pass, clean, healed).
+  managedCertifications.set(selected, present[0].certification);
+  return selected;
 }
 
 /**

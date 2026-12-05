@@ -74,6 +74,7 @@ import {
   managedManifestTargetBound,
   managedTargetFileRecheck,
   isManagedSelectionContradiction,
+  managedSelectionCertification,
 } from '../integrations/openclaw-realtime-install.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -3114,6 +3115,12 @@ export async function repairOpenClawManagedPins(
     typeof deps.shieldcortex === 'string' && !!selfVersion && deps.shieldcortex !== selfVersion;
 
   if (risks.length === 0 && !disabled && !staleShieldcortex) {
+    // PR A r24 (TARS design, Sol r22 B1/B2): `clean` certifies the selected
+    // copy — only one whose metadata equals this CLI's own plugin exactly.
+    const certification = managedSelectionCertification(evidence.selected);
+    if (!certification.exact) {
+      return { status: 'failed', message: `The managed pins could not be checked: ${certification.why}, so ${unchanged}. ${MANAGED_PIN_INSPECT_HINT}` };
+    }
     // "enabled" only on positive registration (PR A r3, Sol B1), from the
     // same snapshot as every check above (r4).
     const enabledText = policy.state === 'enabled'
@@ -3580,9 +3587,9 @@ export async function repairOpenClawManagedPins(
       enableFailed = enableNotStarted
         ? 'it could not be run'
         : enableTimedOut
-          ? 'it timed out'
+          ? 'it started and timed out; it may have made changes'
           : enableStopped !== null
-            ? `it started and was stopped (${enableStopped})`
+            ? `it started and was stopped (${enableStopped}); it may have made changes`
             : outcome.signal ? `stopped by ${outcome.signal}` : `exit ${String(outcome.exitCode)}`;
     }
     // r16 (Sol r14 SF1) → r17: the enable child reads fresh metadata and can
@@ -3693,6 +3700,12 @@ export async function repairOpenClawManagedPins(
       return { status: 'failed', message: `Reinstall exited 0, but ${landed.summary}.${policyWhy} ${inspectAfter}` };
     }
     return { status: 'failed', message: `Reinstall exited 0, but ${landed.summary}. Run \`openclaw ${ranArgs.join(' ')}\` then \`openclaw gateway restart\`. The manifest backup was ${backupWritten()}.` };
+  }
+  // PR A r24 (TARS design): `healed` certifies the copy OpenClaw now selects
+  // — only one whose metadata equals this CLI's own plugin exactly.
+  const certification = managedSelectionCertification(sample.selected);
+  if (!certification.exact) {
+    return { status: 'failed', message: `Reinstall landed v${landed.version}, but the copy OpenClaw selects could not be certified: ${certification.why}.${policyFact} ${inspectAfter}` };
   }
   const residual = findEoverrideRiskPins(after.manifest);
   if (residual.length > 0) {

@@ -130,6 +130,7 @@ import {
 } from '../setup/openclaw-plugin-spec.js';
 import {
   managedManifestTargetBound,
+  managedSelectionCertification,
   noRecordPinDoor,
   describeUnmeasuredPins,
   homeRelativePath,
@@ -9064,6 +9065,19 @@ export async function checkOpenClawManagedPinDrift(
     });
   }
 
+  // PR A r24 (TARS design, Sol r22 B1/B2): `pass` certifies the selected
+  // copy, so only a copy whose metadata equals this CLI's own plugin exactly;
+  // anything else could not be checked (the replacement rule may still let
+  // the repair replace it, and the result is then certified the same way).
+  const certification = managedSelectionCertification(evidence.selected);
+  if (!certification.exact) {
+    return withInspect({
+      label,
+      status: 'warn',
+      message: `managed pins could not be checked: ${certification.why}`,
+      fix: 'Check it: `shieldcortex openclaw status`. ShieldCortex certifies the managed pins only for a copy that is exactly its own plugin.',
+    });
+  }
   // PR A r3/r4 (Sol B1): "enabled" only on positive registration in config
   // (not proof the gateway loaded it), from the same snapshot.
   return {
