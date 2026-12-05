@@ -6698,10 +6698,13 @@ describe('PR A r25: exact version text, no plain read of the selected copy on th
     const p = matching(DRIFT);
     const file = path.join(p.dir, 'package.json');
     const real = fs.realpathSync(file);
+    const original = fs.readFileSync(file);
     const open = fs.openSync;
     const fstat = fs.fstatSync;
+    const close = fs.closeSync;
     const fds = new Set<number>();
-    let grownAt: bigint | null = null;
+    const grown = new Set<number>();
+    const statSizes: bigint[] = [];
     jest.spyOn(fs, 'openSync').mockImplementation(((q: fs.PathLike, ...rest: unknown[]) => {
       const fd = (open as (...a: unknown[]) => number)(q, ...rest);
       if (typeof q === 'string' && (q === file || q === real)) fds.add(fd);
@@ -6709,18 +6712,30 @@ describe('PR A r25: exact version text, no plain read of the selected copy on th
     }) as typeof fs.openSync);
     jest.spyOn(fs, 'fstatSync').mockImplementation(((fd: number, ...rest: unknown[]) => {
       const st = (fstat as (...a: unknown[]) => fs.BigIntStats)(fd, ...rest);
-      if (fds.has(fd) && grownAt === null) {
-        // The seam: the stat the admission judges is taken; then the file
-        // grows (valid JSON still: trailing whitespace) to past the cap.
-        grownAt = BigInt(st.size);
+      if (fds.has(fd) && !grown.has(fd)) {
+        // The seam: the stat the admission judges is taken (under the cap);
+        // then the file grows past the cap (still valid JSON: trailing
+        // whitespace) before the read.
+        statSizes.push(BigInt(st.size));
+        grown.add(fd);
         fs.appendFileSync(file, ' '.repeat(300 * 1024));
       }
       return st;
     }) as typeof fs.fstatSync);
+    jest.spyOn(fs, 'closeSync').mockImplementation(((fd: number) => {
+      const out = close(fd);
+      if (grown.delete(fd)) {
+        fds.delete(fd);
+        // ...and shrinks back after the admission closed it, so every later
+        // admission again sees a file under the cap at its fstat: only a cap
+        // on the read itself refuses it.
+        fs.writeFileSync(file, original);
+      }
+      return out;
+    }) as typeof fs.closeSync);
     const row = await checkOpenClawManagedPinDrift(home);
-    expect(grownAt).not.toBeNull();
-    expect(Number(grownAt)).toBeLessThan(262144);
-    expect(fs.statSync(file).size).toBeGreaterThan(262144);
+    expect(statSizes.length).toBeGreaterThan(0);
+    expect(statSizes.every((n) => n < 262144n)).toBe(true);
     expect(row.status).not.toBe('pass');
     expect(offered(row)).toBe(false);
     expect(row.message).toContain('the copy OpenClaw\'s install index names could not be read');
@@ -6729,5 +6744,6 @@ describe('PR A r25: exact version text, no plain read of the selected copy on th
     expect(result.status).toBe('failed');
     expect(backups(p.root)).toEqual([]);
     expect(fake.runs).toEqual([]);
+    expect(fs.readFileSync(file).equals(original)).toBe(true);
   });
 });
