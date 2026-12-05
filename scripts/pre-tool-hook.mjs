@@ -835,6 +835,27 @@ async function loadLease() {
 }
 
 /**
+ * #854 r7: the recogniser that POSITIVELY identifies a harness at the init
+ * boundary of the harness walk (resolveHarnessHolder's `isHarness`): the
+ * cross-plane module's recognised Claude CLI launch shapes — the same
+ * recogniser the bridge uses, not a copy. Undefined when the dist predates
+ * it or cannot be loaded: the walk then identifies nothing at that boundary
+ * (fail closed — the hold is recorded unverified, binding until it expires).
+ * Linux only: elsewhere the walk does not consult it.
+ */
+async function loadHarnessRecogniser() {
+  if (process.platform !== 'linux') return undefined;
+  try {
+    const mod = await import(
+      pathToFileURL(resolve(hookDistRoot(), 'defence', 'iron-dome', 'session-lease-cross-plane.js')).href
+    );
+    return typeof mod.isClaudeLaunchShape === 'function' ? mod.isClaudeLaunchShape : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Load the #509 readiness gate. Null when the dist build predates it; the
  * caller then ENFORCES (the tighter answer) — a posture that cannot measure
  * readiness must not fall back to shadow, which would be the looser one.
@@ -3599,9 +3620,10 @@ process.stdin.on('end', async () => {
     // #553: the persistent harness, past transient shells/launchers. #854
     // (SF-1): on Linux it is EVIDENCE only when the walk ran through a procfs
     // authenticated as this pid namespace's own and stopped at a persistent
-    // ancestor (resolveHarnessHolder). The identity fallback below keeps the
-    // walk's answer either way.
-    const harnessHolder = resolveHarnessHolder();
+    // ancestor — one whose parent is init only when it is positively a
+    // recognised Claude CLI shape (r7) — (resolveHarnessHolder). The identity
+    // fallback below keeps the walk's answer either way.
+    const harnessHolder = resolveHarnessHolder({ isHarness: await loadHarnessRecogniser() });
     const harnessPid = harnessHolder.pid;
     // Blank/missing ids keep the process holder. A nonblank id whose key cannot
     // be derived must not fall through to that holder — OpenClaw refuses, and

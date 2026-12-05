@@ -3150,14 +3150,20 @@ export function actionLeaseAdapters(
                 // Tamper evidence (DECISIONS.md changed) seen by EITHER gate
                 // travels with whatever is returned: the first gate already
                 // recorded the new hash, so nothing later would report it.
-                // Seen by BOTH (two edits inside one proof): the whole trail,
-                // first old hash -> the hash in between -> the retry's new
-                // one, so neither transition is dropped — not even a round
-                // trip back to the first hash (h0 -> h1 -> h0).
+                // Seen by BOTH (two edits inside one proof): when the retry's
+                // baseline is exactly the first gate's new hash, the whole
+                // trail, first old hash -> the hash in between -> the retry's
+                // new one, so neither transition is dropped — not even a
+                // round trip back to the first hash (h0 -> h1 -> h0). When it
+                // is not (another gate recorded a hash in between: A -> B,
+                // then C -> D), the two observations are NOT joined into a
+                // trail that never happened: both are kept as seen.
                 const first = gate.ledgerChanged;
                 const second = again?.ledgerChanged;
                 const evidence = first && second
-                  ? { fromHash: first.fromHash, viaHash: first.toHash, toHash: second.toHash }
+                  ? (first.toHash === second.fromHash
+                    ? { fromHash: first.fromHash, viaHash: first.toHash, toHash: second.toHash }
+                    : { fromHash: first.fromHash, toHash: first.toHash, later: { fromHash: second.fromHash, toHash: second.toHash } })
                   : second ?? first;
                 const withEvidence = (g: ActionLeaseGate): ActionLeaseGate =>
                   (evidence ? { ...g, ledgerChanged: evidence } : g);
@@ -3181,7 +3187,9 @@ export function actionLeaseAdapters(
                     verdict: 'unknown',
                     reason:
                       `${gate.scope} is held (${held.holder}` +
-                      (held.pid != null ? `, pid ${held.pid}` : '') +
+                      // An unverified hold's pid (an interim writer's) is
+                      // not evidence: never printed.
+                      (held.pid != null && held.pidNs !== 'unverified' ? `, pid ${held.pid}` : '') +
                       `), and ShieldCortex cannot prove whether that hold is this session's own Claude CLI child: ${proof.why}. ` +
                       `Refusing rather than guessing (#854) — it may be this session's own hold. ` +
                       // A hold recorded without a pid (the store's

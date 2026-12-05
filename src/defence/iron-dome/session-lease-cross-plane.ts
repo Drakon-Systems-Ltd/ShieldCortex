@@ -2,7 +2,7 @@
  * #854 — is the session holding this lease, on the OTHER enforcement plane,
  * this very session? Answered from host-owned evidence only.
  *
- * A Claude Code CLI launched by an OpenClaw gateway (the `claude-cli`
+ * A Claude Code CLI that an OpenClaw gateway runs (the `claude-cli`
  * backend) sends every tool call through two planes under two DIFFERENT ids:
  * the PreToolUse hook sees Claude's session id and leases as
  * sc-HMAC(claude id) with the claude child's pid; the gateway plugin sees
@@ -65,7 +65,7 @@
  * Nothing a tool call supplies (arguments, model output) is read.
  *
  * Known limits (not fixed here):
- *   - argv is self-reported. A process the gateway itself launched that
+ *   - argv is self-reported. A process descending from the gateway that
  *     controls its own argv and runs a program named `claude` (or a script
  *     so named) with the backend's argv — e.g. the gateway's exec tool
  *     running `sh -c 'exec node ./claude -p --session-id A'` — has a one-hop
@@ -242,9 +242,9 @@ export function readProcessInfo(pid: number, platform: NodeJS.Platform = process
  *     `claude` becomes. This is also the one shim shape (a claude launcher
  *     in front of the claude child).
  * Any other program — a shell (`sh -c`, `-sh` login shells), python, perl,
- * ruby, `node -e`, `node <some other script>` — is not a CLI the gateway
- * launched as that session, whatever words its argv carries: the hop is
- * `other`. Returns the CLI's own argument tokens, or null for any other shape.
+ * ruby, `node -e`, `node <some other script>` — is not a recognised Claude
+ * CLI shape, whatever words its argv carries: the hop is `other`. Returns the
+ * CLI's own argument tokens, or null for any other shape.
  */
 function claudeArgs(argv: string[]): string[] | null {
   const prog = path.basename(argv[0] ?? '');
@@ -256,6 +256,19 @@ function claudeArgs(argv: string[]): string[] | null {
     if (path.basename(norm) === 'claude' || /(?:^|\/)@anthropic-ai\/claude-code\/cli\.m?js$/.test(norm)) return argv.slice(2);
   }
   return null;
+}
+
+/**
+ * #854 r7: is this argv one of the recognised Claude CLI launch shapes
+ * (claudeArgs — the same recogniser, shape only: no option grammar and no
+ * session option required)? The installed hook's harness walk
+ * (scripts/lib/harness-pid.mjs) uses it as POSITIVE identification of a
+ * harness whose parent is init (pid 1, or 0): only such a candidate may be
+ * recorded as reapable holder evidence there. Anything malformed: false.
+ */
+export function isClaudeLaunchShape(argv: unknown): boolean {
+  if (!Array.isArray(argv) || argv.length === 0 || !argv.every((a) => typeof a === 'string')) return false;
+  return claudeArgs(argv as string[]) !== null;
 }
 
 /**
@@ -362,20 +375,22 @@ type LaunchChain =
   | { kind: 'foreign-owner' };
 
 /**
- * The launch-chain rule (header, rule 1): was `pid` launched by `gatewayPid`
- * as exactly one Claude session, and which one?
+ * The launch-chain rule (header, rule 1): does `pid`'s CURRENT path to
+ * `gatewayPid`, as /proc shows it now, show exactly one Claude session, and
+ * which one? (A sampled observation, not proof of who started the process.)
  *
  *   - the path does not reach the gateway within MAX_LAUNCH_CHAIN processes
- *     (or reaches pid 1 first): not-launched — not this gateway's CLI child;
+ *     (or reaches pid 1 first): not-launched — not shown as this gateway's
+ *     CLI child;
  *   - a hop on the path names no session (as its own argv tokens), has two
  *     session options, or names a different one than another hop:
  *     not-launched. This is
  *     `other`, not `unproven`, on purpose: the claude-cli backend puts the
- *     flag on every CLI child it starts, so such a hop is something the
- *     gateway did NOT start as that session — an agent's shell, another
- *     session's claude, a process one of them spawned. Saying "unproven"
- *     would tell the caller the hold "may be its own" about a process that
- *     demonstrably is not a CLI child launched as that session. Both refuse.
+ *     flag on every CLI child it starts, so such a hop does not show that
+ *     session — an agent's shell, another session's claude, a process one
+ *     of them spawned. Saying "unproven" would tell the caller the hold "may
+ *     be its own" about a process whose path shows something else. Both
+ *     refuse.
  *   - every hop names the same one id but some hop forks: fork (a genuine
  *     CLI child whose NEW id the host has not recorded — unproven);
  *   - a hop cannot be read (or its argv is not a lossless read): unreadable
@@ -596,7 +611,7 @@ export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promis
     const uid = input.uid ?? (typeof process.getuid === 'function' ? process.getuid() : undefined);
     if (typeof uid !== 'number') return unproven("this gateway's user could not be read");
 
-    // 1. The holder was launched by this gateway as one Claude session.
+    // 1. The holder's path to this gateway currently shows one Claude session.
     const chain = launchChain(pid, input.gatewayPid ?? process.pid, read, held.pidStart, uid);
     if (chain.kind === 'not-launched') return OTHER;
     if (chain.kind === 'unreadable') return unproven('the holder process could not be read');
@@ -606,7 +621,7 @@ export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promis
     const launchedAs = chain.as;
     let matches = false;
     try { matches = input.keyFor(launchedAs) === held.holder; } catch { matches = false; }
-    // The process was launched as a session whose key is not the holder: the
+    // The process currently shows a session whose key is not the holder: the
     // record does not describe this process (forged or stale), and nothing
     // ties the hold to the caller.
     if (!matches) return OTHER;
@@ -635,8 +650,8 @@ export async function proveCrossPlaneHolder(input: CrossPlaneProofInput): Promis
         'the host has not bound that CLI session to this session (a new CLI session is recorded only when its first run finishes)',
       );
     }
-    // This session is bound, live, to a DIFFERENT CLI session: the holder was
-    // launched as one this session is not.
+    // This session is bound, live, to a DIFFERENT CLI session: the holder
+    // shows one this session is not.
     if (live.id !== launchedAs) return OTHER;
 
     // 2b. The agent's rows AS RETURNED, each validated: the caller's own row

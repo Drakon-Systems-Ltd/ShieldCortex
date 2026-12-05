@@ -648,7 +648,7 @@ export function evaluateToolCallLease(
 
     const held = liveRecord(readLeaseFile(dir).leases[scope] as StoredLease | undefined, nowMs);
     const liveness = held ? holderLiveness(held) : undefined;
-    const decision = checkSessionLease({ scope, ledger, held, self, nowMs, holderAlive: liveness?.alive });
+    const decision = checkSessionLease({ scope, ledger, held: shownHold(held), self, nowMs, holderAlive: liveness?.alive });
 
     if (decision.verdict === 'allow') {
       const acquired = acquireOrRefreshLease({
@@ -658,7 +658,7 @@ export function evaluateToolCallLease(
         // Lost a race between check and acquire — re-decide with the winner.
         const winner = holderLiveness(acquired.record);
         const raced = checkSessionLease({
-          scope, ledger, held: acquired.record, self, nowMs, holderAlive: winner.alive,
+          scope, ledger, held: shownHold(acquired.record), self, nowMs, holderAlive: winner.alive,
         });
         return { scope, ...heldOutcome(raced, acquired.record, winner), acquired: false, ledgerChanged };
       }
@@ -669,6 +669,18 @@ export function evaluateToolCallLease(
   } catch {
     return null;
   }
+}
+
+/**
+ * #854 r7: the hold as a decision may SHOW it. A PID_UNVERIFIED record's pid
+ * is not evidence of anything — records this version writes carry none, but
+ * an interim (r5) writer stamped the marker beside a numeric pid — so it is
+ * never printed in a refusal nor handed on as the hold's pid. Liveness is
+ * unaffected: holderLiveness binds such a record on its marker, and the pure
+ * core never reaps a hold without a pid.
+ */
+function shownHold(rec: StoredLease | null): StoredLease | null {
+  return rec && rec.pidNs === PID_UNVERIFIED && rec.pid != null ? { ...rec, pid: null } : rec;
 }
 
 /**
@@ -695,7 +707,7 @@ function heldOutcome(
     decision: { ...decision, reason },
     held: {
       holder: held.holder,
-      pid: typeof held.pid === 'number' ? held.pid : null,
+      pid: typeof held.pid === 'number' && held.pidNs !== PID_UNVERIFIED ? held.pid : null,
       ...(typeof held.pidNs === 'string' && held.pidNs ? { pidNs: held.pidNs } : {}),
       ...(typeof held.timeNs === 'string' && held.timeNs ? { timeNs: held.timeNs } : {}),
       ...(typeof held.pidStart === 'number' && Number.isSafeInteger(held.pidStart) ? { pidStart: held.pidStart } : {}),

@@ -10,8 +10,10 @@ const parentLink = (ppid) => Number.isInteger(ppid) && ppid >= 0;
  * Read only process-table ancestry, never an inherited environment hint.
  * A READABLE row is returned whatever its parent is — a process whose parent
  * is init (PID 1), or that was reparented there, is still a real, readable
- * candidate (#854 r6). Whether the walk may go on to that parent is the
- * walk's decision (it never steps to PID 1 itself), not the reader's.
+ * candidate (#854 r6). Whether the walk may go on to that parent, and
+ * whether such a candidate counts as the harness, is the walk's decision
+ * (resolveHarnessHolder: it never steps to PID 1 or 0, and at that boundary
+ * only a positively identified harness is evidence), not the reader's.
  */
 export function readAncestor(pid, readFile = readFileSync) {
   try {
@@ -85,21 +87,35 @@ export function procfsViewIsOwn(readStatus = () => readFileSync('/proc/self/stat
  *     liveness) — true;
  *   - on Linux, only when this process's procfs is its own pid namespace's
  *     (procfsViewIsOwn) AND the walk stopped at a readable, persistent
- *     (non-transient) ancestor — including one whose parent is PID 1 (a
- *     harness started by init or a service manager, or reparented to it):
- *     that candidate is the stopping point, and the walk never steps to PID
- *     1 itself. A view of another namespace's numbering, an ancestor that
- *     cannot be read, a TRANSIENT one (a shell's `-c`, the hook launcher)
- *     with no usable next hop, or a walk that ran out of hops: the harness
- *     cannot be identified — false, and the caller must not record the pid
- *     as reapable evidence.
+ *     (non-transient) ancestor, AND — at the init boundary, where that
+ *     ancestor's parent is PID 1 (or 0: a parent outside this namespace) —
+ *     the ancestor is POSITIVELY identified as a harness: `isHarness(argv)`,
+ *     which the hook supplies as the cross-plane module's recognised Claude
+ *     CLI launch shapes (isClaudeLaunchShape; shape only). Not being on the
+ *     transient list is not identification: at that boundary a shell
+ *     wrapper the list does not know (`fish -c`), the hook launcher under a
+ *     versioned node name, or any unknown program may be a short-lived
+ *     child of a long-running PID 1, and its exit says nothing about the
+ *     session. Without a recogniser (an older dist), nothing at the boundary
+ *     is identified. Away from the boundary the walk is unchanged. The walk
+ *     never steps to PID 1 (or 0) itself. A view of another namespace's
+ *     numbering, an ancestor that cannot be read, a TRANSIENT one (a shell's
+ *     `-c`, the hook launcher) with no usable next hop, or a walk that ran
+ *     out of hops: the harness cannot be identified — false, and the caller
+ *     must not record the pid as reapable evidence.
  *
- * Known limit (availability only, fail closed): when the hook's parent IS
- * PID 1, or the walk reaches PID 1 only through transient hops, `pid` is the
- * hook itself or that transient hop — a new number on every call. A harness
- * that also sends no session id (the hook's `ppid:<pid>` identity fallback)
- * then gets a new identity per call, and its own earlier unverified hold
- * refuses it until that hold expires. Claude Code always sends a session id.
+ * Known limits (availability only, fail closed):
+ *   - a harness that is not a recognised Claude CLI shape and runs directly
+ *     under init (a custom harness in a container whose PID 1 started it, or
+ *     one reparented to PID 1) records an unverified hold: no pid, binding
+ *     until it expires, not freed when it crashes.
+ *   - with no session id, the hook's `ppid:<pid>` identity fallback uses
+ *     this `pid`. When it is a pid that changes from call to call (the hook
+ *     itself, when its parent IS PID 1, or a short-lived wrapper started for
+ *     each call), each call gets a new identity, and its own earlier
+ *     unverified hold refuses it until that hold expires. A wrapper that
+ *     persists across calls keeps one identity. Claude Code always sends a
+ *     session id.
  */
 export function resolveHarnessHolder({
   parentPid = process.ppid,
@@ -107,19 +123,27 @@ export function resolveHarnessHolder({
   maxHops = 8,
   platform = process.platform,
   viewIsOwn = procfsViewIsOwn,
+  isHarness = () => false,
 } = {}) {
   const linux = platform === 'linux';
   // The view is authenticated BEFORE any ancestor is read through it.
   const own = !linux || viewIsOwn();
+  const identified = (argv) => {
+    try { return isHarness(argv) === true; } catch { return false; }
+  };
   // One walk, the same steps as resolveHarnessPid; only a stop at a readable,
-  // persistent ancestor through our own view is evidence on Linux.
+  // persistent ancestor through our own view is evidence on Linux — and at
+  // the init boundary only a positively identified one.
   const unidentified = (pid) => ({ pid, verified: !linux });
   if (!validPid(parentPid)) return unidentified(process.pid);
   let pid = parentPid;
   for (let hop = 0; hop < maxHops; hop++) {
     const ancestor = read(pid);
     if (!ancestor) return unidentified(pid);
-    if (!isTransientAncestor(ancestor.argv)) return { pid, verified: own };
+    if (!isTransientAncestor(ancestor.argv)) {
+      const atInit = !validPid(ancestor.ppid);
+      return { pid, verified: own && (!linux || !atInit || identified(ancestor.argv)) };
+    }
     if (!validPid(ancestor.ppid)) return unidentified(pid);
     pid = ancestor.ppid;
   }
