@@ -7439,3 +7439,75 @@ describe('PR A r29: absence on the managed path is only an observed lstat ENOENT
     expect(fake.runs).toEqual([]);
   });
 });
+
+describe('PR A r30: an indexed non-folder is an observed unknown; absence is proved only for the exact plain absolute spelling looked up', () => {
+  const runner = (): string => path.join(home, 'fake-bin', 'openclaw');
+  const OURS = EMBEDDED_PLUGIN_VERSION;
+  const offered = (row: { fix?: string }): boolean => /`shieldcortex openclaw repair`/.test(row.fix ?? '');
+  const NOT_INSTALLED = 'skipped (realtime plugin not installed)';
+  const NOT_FOLDER = 'the path the OpenClaw index names for the plugin is not a folder';
+  const NOT_PLAIN = 'the indexed path is not in plain absolute form';
+  /** Doctor could not be checked (never the not-installed skip) naming `reason`; the repair fails (never not-installed), runs no child, writes nothing in `dir`. */
+  const notAbsence = async (reason: string, dir: string): Promise<void> => {
+    const before = fs.readdirSync(dir).sort();
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row.message).not.toBe(NOT_INSTALLED);
+    expect(row.status).not.toBe('info');
+    expect(row.message).toMatch(/could not be checked/);
+    expect(row.message).toContain(reason);
+    expect(row.fix ?? '').toContain(INSPECT);
+    expect(offered(row)).toBe(false);
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).not.toBe('not-installed');
+    expect(result.status).toBe('failed');
+    expect(result.message).toContain(reason);
+    expect(fake.runs).toEqual([]);
+    expect(fs.readdirSync(dir).sort()).toEqual(before);
+  };
+  const elsewhere = (): string => {
+    const dir = path.join(home, 'elsewhere');
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  };
+
+  // ── 1. Sol r28 B1(a): an indexed non-folder ──
+  it('Sol r28 B1(a): a regular file at the indexed copy path (outside the default roots) — could not be checked, never "not installed"; no write, no child', async () => {
+    const x = elsewhere();
+    const file = path.join(x, 'shieldcortex-realtime');
+    put(file, 'not a plugin folder');
+    writeIndex(file, OURS);
+    baseConfig();
+    await notAbsence(NOT_FOLDER, x);
+  });
+
+  // ── 2. Sol r28 B1(b): the exact spelling ──
+  it('Sol r28 B1(b): an indexed path <x>/dangling-link/../missing, with <x>/missing genuinely absent — could not be checked, never "not installed"', async () => {
+    const x = elsewhere();
+    fs.symlinkSync(path.join(home, 'no-such-target'), path.join(x, 'dangling-link'));
+    const spelled = `${x}${path.sep}dangling-link${path.sep}..${path.sep}missing`;
+    expect(fs.existsSync(path.join(x, 'missing'))).toBe(false);
+    writeIndex(spelled, OURS);
+    baseConfig();
+    await notAbsence(NOT_PLAIN, x);
+  });
+  it.each([
+    ['a doubled separator', (x: string): string => `${x}${path.sep}${path.sep}missing`],
+    ['a trailing separator', (x: string): string => `${x}${path.sep}missing${path.sep}`],
+  ])('Sol r28 B1(b): a non-normalized indexed path (%s), genuinely absent — could not be checked, never "not installed"', async (_label, spell) => {
+    const x = elsewhere();
+    writeIndex(spell(x), OURS);
+    baseConfig();
+    await notAbsence(NOT_PLAIN, x);
+  });
+  it('control (r30): the genuinely absent indexed folder in plain absolute form — still "not installed"', async () => {
+    const x = elsewhere();
+    writeIndex(path.join(x, 'missing'), OURS);
+    baseConfig();
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row).toEqual({ label: 'OpenClaw plugin pins', status: 'info', message: NOT_INSTALLED });
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('not-installed');
+    expect(fake.runs).toEqual([]);
+  });
+});
