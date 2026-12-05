@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, readdirSync, realpathSync, existsSync, statSync, renameSync, symlinkSync } from 'node:fs';
 import * as fs from 'node:fs';
@@ -7,7 +7,7 @@ import * as path from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { createInterceptor, DEFAULT_CONFIG } from '../../plugins/openclaw/interceptor.js';
 import { actionLeaseAdapters } from '../../plugins/openclaw/index.js';
@@ -1370,6 +1370,27 @@ describe('#854 relay — resolveOpenClawInstallRoot', () => {
       mkdirSync(join(inner, 'package.json'));
       writeFileSync(join(inner, 'dist', 'entry.js'), '');
       expect(resolveOpenClawInstallRoot(join(inner, 'dist', 'entry.js'))).toBeNull();
+    });
+
+    // fold r3 (Sol r2 SF): the open must not block. A blocking open would
+    // hang this process, so the resolver runs from the built module in a
+    // child with a short timeout: a hang fails by assertion, not by stalling.
+    itLinux('a FIFO named package.json (no writer): null, promptly, and the walk does not continue past it', () => {
+      const outer = tree('outer', { name: 'openclaw' });
+      const inner = join(outer, 'nested');
+      mkdirSync(join(inner, 'dist'), { recursive: true });
+      writeFileSync(join(inner, 'dist', 'entry.js'), '');
+      const fifo = spawnSync('mkfifo', [join(inner, 'package.json')]);
+      expect(fifo.status).toBe(0);
+      const mod = pathToFileURL(join(DIST_ROOT, 'defence', 'iron-dome', 'session-lease-cross-plane.js')).href;
+      const source = `import { resolveOpenClawInstallRoot } from ${JSON.stringify(mod)};\n`
+        + 'process.stdout.write(JSON.stringify(resolveOpenClawInstallRoot(process.argv[1])));\n';
+      const child = spawnSync(process.execPath, ['--input-type=module', '-e', source, join(inner, 'dist', 'entry.js')], {
+        encoding: 'utf8', timeout: 5000, killSignal: 'SIGKILL',
+      });
+      expect(child.signal).toBeNull();
+      expect(child.status).toBe(0);
+      expect(child.stdout).toBe('null');
     });
   });
 });
