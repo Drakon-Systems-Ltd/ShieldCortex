@@ -752,8 +752,11 @@ function realtimeIndexAnswer(row: PluginIndexRow): { roster: unknown[]; record: 
 }
 
 function sameRealtimeAnswer(a: { roster: unknown[]; record: unknown }, b: { roster: unknown[]; record: unknown }): boolean {
+  // r31 (Sol r29 BLOCKER): two spellings agree only as plain absolute paths
+  // naming one real folder ({@link samePlainFolder}, no `path.resolve`
+  // fallback); anything else is a different answer (conflict).
   const same = (x: unknown, y: unknown): boolean =>
-    x === y || (typeof x === 'string' && typeof y === 'string' && path.isAbsolute(x) && path.isAbsolute(y) && sameDir(x, y));
+    x === y || (typeof x === 'string' && typeof y === 'string' && samePlainFolder(x, y) === 'same');
   const ra = Array.isArray(a.record) ? a.record : [a.record];
   const rb = Array.isArray(b.record) ? b.record : [b.record];
   if (ra.length !== rb.length || ra.some((x, i) => !same(x, rb[i]))) return false;
@@ -1032,10 +1035,55 @@ function recordPathOf(record: unknown):
   const source = one(record.sourcePath);
   if (install.kind === 'unknown') return { state: 'unknown', why: 'OpenClaw\'s install record for this plugin has an installPath this check cannot use' };
   if (source.kind === 'unknown') return { state: 'unknown', why: 'OpenClaw\'s install record for this plugin has a sourcePath this check cannot use' };
-  if (install.kind === 'path' && source.kind === 'path' && !sameDir(install.path, source.path)) {
-    return { state: 'unknown', why: 'OpenClaw\'s install record for this plugin names two different folders (its installPath and its sourcePath disagree)' };
+  // r31 (Sol r29 BLOCKER): BOTH present fields are judged as stored, before
+  // the comparison below and before `installPath` takes precedence — a
+  // secondary `sourcePath` in another spelling is never compared away.
+  if ((install.kind === 'path' && !isPlainAbsolutePath(install.path)) || (source.kind === 'path' && !isPlainAbsolutePath(source.path))) {
+    return { state: 'unknown', why: INDEX_PATH_NOT_PLAIN };
+  }
+  if (install.kind === 'path' && source.kind === 'path') {
+    const same = samePlainFolder(install.path, source.path);
+    if (same === 'different') {
+      return { state: 'unknown', why: 'OpenClaw\'s install record for this plugin names two different folders (its installPath and its sourcePath disagree)' };
+    }
+    if (same === 'unknown') return { state: 'unknown', why: RECORD_PATHS_UNPROVED };
   }
   return { state: 'ok', field: install.kind === 'path' ? install : source };
+}
+
+/**
+ * r31 (Sol r29 BLOCKER): a path OpenClaw's install index stores for this
+ * plugin (the roster `rootDir`, the record's `installPath` or its
+ * `sourcePath`) in any spelling but plain absolute form. Every present field
+ * is judged as stored, even one that does not take precedence.
+ */
+export const INDEX_PATH_NOT_PLAIN = 'a path the OpenClaw index stores for the plugin is not in plain absolute form (its loaded-list folder, or its install record\'s installPath or sourcePath, is relative, has a `.` or `..` part, or a doubled or trailing separator), so which copy it names could not be checked';
+const RECORD_PATHS_UNPROVED = 'OpenClaw\'s install record for this plugin names its folder twice (its installPath and its sourcePath, spelled differently), and whether they are the same folder could not be checked';
+const INDEX_PATHS_UNPROVED = 'OpenClaw\'s install index names this plugin\'s folder twice (in its loaded list and its install record, spelled differently), and whether they are the same folder could not be checked';
+
+/**
+ * r31 (Sol r29 BLOCKER): agreement between two stored paths on the managed
+ * path, with no `path.resolve` fallback (main's shared `sameDir` keeps its
+ * own). Both must be in plain absolute form. When both resolve with
+ * `realpath`, the same real folder is `same` and two real folders are
+ * `different`; when neither resolves, the plain strings are compared exactly
+ * (never normalised text); when only one resolves, `unknown`. Every answer
+ * but `same` is refused by the callers.
+ */
+function samePlainFolder(a: string, b: string): 'same' | 'different' | 'unknown' {
+  if (!isPlainAbsolutePath(a) || !isPlainAbsolutePath(b)) return 'unknown';
+  const real = (p: string): string | null => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return null;
+    }
+  };
+  const ra = real(a);
+  const rb = real(b);
+  if (ra !== null && rb !== null) return ra === rb ? 'same' : 'different';
+  if (ra === null && rb === null) return a === b ? 'same' : 'different';
+  return 'unknown';
 }
 
 /**
@@ -1441,6 +1489,13 @@ function selectFromIndexRow(home: string, row: PluginInstallIndexState & { state
   if (!entry) return unknown('OpenClaw\'s install index lists this plugin under a differently written id');
   const roster = indexPathField(entry.rootDir);
   if (roster.kind !== 'path') return unknown('OpenClaw\'s install index lists this plugin without a folder this check can use');
+  // r31 (Sol r29 BLOCKER): the roster's `rootDir` is judged as stored, and
+  // `recordPathOf` judges the record's `installPath` and `sourcePath` the
+  // same way, all three before any lookup, comparison or precedence choice
+  // (r30 judged only the effective paths; a secondary `sourcePath` was
+  // compared away first). Doctor, the preflight, every gate and the
+  // postflight read the selection through this one function.
+  if (!isPlainAbsolutePath(roster.path)) return unknown(INDEX_PATH_NOT_PLAIN);
   const record = nativeRecordsRow(row.row).installRecords?.[REALTIME_PLUGIN_ID]; // r16: idempotent; also for an injected reader
   const rp = recordPathOf(record);
   if (rp.state === 'unknown') return unknown(rp.why);
@@ -1450,17 +1505,21 @@ function selectFromIndexRow(home: string, row: PluginInstallIndexState & { state
     ...(recordPath.kind === 'path' ? [{ dir: recordPath.path, evidence: 'install index record' }] : []),
   ];
   if (named.length === 0) return unknown('OpenClaw\'s install index has an entry for this plugin that names no copy');
-  // r30 (Sol r28 B1(b)): every path the row names must be in plain absolute
-  // form before any lookup, agreement or absence decision (main's shared
-  // index reader keeps paths as supplied; the refusal is on the managed path).
-  if (named.some((n) => !isPlainAbsolutePath(n.dir))) return unknown(COPY_PATH_NOT_PLAIN);
+  // r30 (Sol r28 B1(b)) / r31: every path the row stores is already judged
+  // in plain absolute form above (main's shared index reader keeps paths as
+  // supplied; the refusal is on the managed path).
   // PR A r7 (Sol B3): the roster and the install record are two answers from
   // one index. When they name different folders, which one OpenClaw uses is
   // not certain (its rebuild prefers the records, then a matching global
   // copy), WHATEVER the versions — never guessed. The post-install sample
-  // reads through here too.
-  if (named.length === 2 && !sameDir(named[0].dir, named[1].dir)) {
-    return unknown('OpenClaw\'s install index names two different folders for this plugin (its loaded list and its install record disagree)');
+  // reads through here too. r31: the agreement has no `path.resolve`
+  // fallback ({@link samePlainFolder}).
+  if (named.length === 2) {
+    const same = samePlainFolder(named[0].dir, named[1].dir);
+    if (same === 'different') {
+      return unknown('OpenClaw\'s install index names two different folders for this plugin (its loaded list and its install record disagree)');
+    }
+    if (same === 'unknown') return unknown(INDEX_PATHS_UNPROVED);
   }
   // r25 (Sol r23 SF1): the roster and the record agree (above), so they name
   // ONE folder: it is admitted once for this verdict, through the roster's
