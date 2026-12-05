@@ -913,15 +913,18 @@ describe('#854 relay — OpenClaw relay hops are recognised exactly', () => {
     });
 
     it('every relay qualifier is re-read (rows, executables, script realpaths, the gateway) after the store reads', async () => {
-      const { read, exeIdentity, realpath, result } = prove(viaBroker());
+      const { read, exeIdentity, realpath, statFile, result } = prove(viaBroker());
       await expect(result).resolves.toEqual(SAME);
       // Walk: holder and anchor (direct rule), broker (relay); then the re-read of all three.
       expect(read.mock.calls.map(([p]) => p)).toEqual([1002, 1001, 1500, 1002, 1001, 1500]);
       // Walk: gateway once, anchor, broker; re-read (fresh): anchor, broker, then the gateway.
       expect(exeIdentity.mock.calls.map(([p]) => p)).toEqual([GATEWAY, 1001, 1500, 1001, 1500, GATEWAY]);
-      // Both relay scripts' realpaths are re-established after the store reads.
-      const reread = realpath.mock.calls.map(([p]) => p).slice(-2);
-      expect(reread).toEqual([ANCHOR, BROKER]);
+      // Both relay scripts' realpaths, then the gateway's path, are re-established after the store reads.
+      const reread = realpath.mock.calls.map(([p]) => p).slice(-3);
+      expect(reread).toEqual([ANCHOR, BROKER, NODE]);
+      // ...and the file at the gateway's path is stat'ed again, last.
+      // (walk: once per gatewayExecutable call — anchor, broker, chain; re-read: once more)
+      expect(statFile.mock.calls.map(([p]) => p)).toEqual([NODE, NODE, NODE, NODE]);
     });
   });
 
@@ -1189,6 +1192,18 @@ describe('#854 relay — OpenClaw relay hops are recognised exactly', () => {
 
     it("the gateway's executable cannot be read at the re-read: unproven (path changed)", async () => {
       await expect(prove(viaBroker(), { duringStore: (h) => { h.gatewayExe = null; } }).result).resolves.toEqual(PATH_CHANGED);
+    });
+
+    // fold r3 (Sol r2 B2): the named-path half of gatewayExecutable runs again too.
+    it("the file at the gateway's executable path changes (new inode) while /proc is unchanged: unproven (path changed)", async () => {
+      const { statFile, result } = prove(viaAnchor(), { duringStore: (h) => { h.stat[NODE] = { dev: 1, ino: 4 }; } });
+      await expect(result).resolves.toEqual(PATH_CHANGED);
+      expect(statFile.mock.calls.map(([p]) => p).slice(-1)).toEqual([NODE]);
+    });
+
+    it("the gateway's executable path stops resolving and its file cannot be read, /proc unchanged: unproven (path changed)", async () => {
+      await expect(prove(viaBroker(), { duringStore: (h) => { h.realpath[NODE] = null; h.stat[NODE] = null; } }).result)
+        .resolves.toEqual(PATH_CHANGED);
     });
 
     it("the gateway's executable reads as deleted at the re-read: unproven (path changed)", async () => {
