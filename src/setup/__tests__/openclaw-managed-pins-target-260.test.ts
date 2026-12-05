@@ -350,7 +350,9 @@ describe.each(['new', 'legacy'] as const)('#260 r12: managed-pin repair writes o
     const result = await raceAtTmp(selected.root, (m) => fs.unlinkSync(m));
 
     expect(result.status).toBe('failed');
-    expect(result.message).toMatch(/changed while this repair was running/);
+    // PR A r21 (TARS B): a vanished path is "could not be re-verified", not an observed change.
+    expect(result.message).toMatch(/could not be re-verified while this repair was running/);
+    expect(result.message).not.toMatch(/changed while this repair was running/);
     expect(result.message).not.toMatch(/shieldcortex openclaw repair/);
     expect(fs.existsSync(path.join(selected.root, 'package.json'))).toBe(false);
     expect(fs.readdirSync(selected.root).filter((f) => f.endsWith('.tmp'))).toEqual([]);
@@ -468,7 +470,7 @@ describe.each(['new', 'legacy'] as const)('#260 r13: managed-pin repair rewrites
 
     expect(result.status).toBe('failed');
     // r14 (Sol r12 NIT): after the backup, "the manifest was not rewritten" and the backup is named.
-    expect(result.message).toMatch(/package\.json changed while this repair was running; the manifest was not rewritten\. A safety backup of the contents read earlier is at /);
+    expect(result.message).toMatch(/package\.json changed while this repair was running; the manifest was not rewritten\. A safety backup of the contents read earlier was written to /);
     expect(fs.lstatSync(manifest).ino).not.toBe(inodeBefore);
     expect(fs.readFileSync(manifest, 'utf-8')).toBe(REPLACEMENT);
     expect(tmps(selected.root)).toEqual([]);
@@ -485,7 +487,7 @@ describe.each(['new', 'legacy'] as const)('#260 r13: managed-pin repair rewrites
 
     expect(result.status).toBe('failed');
     // r14 (Sol r12 NIT): after the backup, "the manifest was not rewritten" and the backup is named.
-    expect(result.message).toMatch(/package\.json changed while this repair was running; the manifest was not rewritten\. A safety backup of the contents read earlier is at /);
+    expect(result.message).toMatch(/package\.json changed while this repair was running; the manifest was not rewritten\. A safety backup of the contents read earlier was written to /);
     expect(fs.lstatSync(manifest).ino).toBe(inodeBefore);
     expect(fs.readFileSync(manifest, 'utf-8')).toBe(REPLACEMENT);
     expect(tmps(selected.root)).toEqual([]);
@@ -516,7 +518,7 @@ describe.each(['new', 'legacy'] as const)('#260 r13: managed-pin repair rewrites
 
     expect(result.status).toBe('failed');
     // r14 (Sol r12 NIT): after the backup, "the manifest was not rewritten" and the backup is named.
-    expect(result.message).toMatch(/package\.json changed while this repair was running; the manifest was not rewritten\. A safety backup of the contents read earlier is at /);
+    expect(result.message).toMatch(/package\.json changed while this repair was running; the manifest was not rewritten\. A safety backup of the contents read earlier was written to /);
     expect(fs.readFileSync(manifest, 'utf-8')).toBe(sameSize);
     expect(tmps(selected.root)).toEqual([]);
   });
@@ -613,8 +615,10 @@ describe.each(['new', 'legacy'] as const)('#260 r15: the managed-pin repair keep
     let backupFd: number | undefined;
     jest.spyOn(fs, 'openSync').mockImplementation(((p: fs.PathLike, ...rest: unknown[]) => {
       const fd = (open as (...a: unknown[]) => number)(p, ...rest);
-      if (String(p).endsWith('.tmp')) tmpFd = fd;
-      if (String(p).includes('.repair-backup-')) backupFd = fd;
+      // r21: only the creating (`wx`) open — the read-back and the staged
+      // check now open these names again while the creating descriptor is held.
+      if (rest[0] === 'wx' && String(p).endsWith('.tmp')) tmpFd = fd;
+      if (rest[0] === 'wx' && String(p).includes('.repair-backup-')) backupFd = fd;
       return fd;
     }) as typeof fs.openSync);
     return { tmpFd: () => tmpFd, backupFd: () => backupFd };

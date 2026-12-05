@@ -2512,7 +2512,7 @@ describe('PR A r10: a committed index only, the authoritative store, the canonic
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
     expect(result.status).toBe('failed');
     expect(result.message).toMatch(/^Reinstall exited 0, but the managed pins could not be checked afterwards: ~\/\.openclaw\/\.env, which OpenClaw's CLI loads at startup, sets OPENCLAW_STATE_DIR to a value other than the default/);
-    expect(result.message).toContain('Files were changed by this run; the manifest backup is kept at');
+    expect(result.message).toContain('Files were changed by this run; the manifest backup was written to');
     expect(result.message).not.toMatch(/nothing was changed|healed/);
     expect(result.message).toContain(INSPECT);
     const backups = fs.readdirSync(p.root).filter((f) => f.startsWith('package.json.repair-backup-'));
@@ -2815,7 +2815,7 @@ describe('PR A r11: a snapshot proved by content, a TEXT legacy key, no forced r
     expect(result.status).toBe('failed');
     expect(result.message).toMatch(/^Reinstall exited 0, but could not tell which copy OpenClaw selected — ~\/\.openclaw\/openclaw\.json sets database\.engine or database\.families\.state\.engine to something other than sqlite/);
     expect(result.message).toContain('Also, OpenClaw\'s plugin policy excludes it (plugins.deny names it), which repair does not override.');
-    expect(result.message).toContain('Files were changed by this run (the managed manifest was rewritten and the reinstall ran); the manifest backup is kept at');
+    expect(result.message).toContain('Files were changed by this run (the managed manifest was rewritten and the reinstall ran); the manifest backup was written to');
     expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
     expect(result.message).not.toMatch(/openclaw plugins install|--force|Change ~\/\.openclaw\/openclaw\.json|plugins enable|nothing was changed/);
     expect(fake.runs).toHaveLength(1);
@@ -3332,7 +3332,7 @@ describe('PR A r11: a snapshot proved by content, a TEXT legacy key, no forced r
       const manifest = path.join(p.root, 'package.json');
       let raced = false;
       (console.log as unknown as jest.Mock).mockImplementation((...a: unknown[]) => {
-        if (!raced && String(a[0]).startsWith('  - plugin is disabled in config')) {
+        if (!raced && String(a[0]).startsWith('  - the plugin\'s entry is disabled in config')) {
           raced = true;
           fs.writeFileSync(manifest, JSON.stringify({ ...DRIFT, description: 'edited during the repair' }));
         }
@@ -4385,7 +4385,7 @@ describe('PR A r17: one launch gate before every OpenClaw child; an unreadable v
     expect(message).toMatch(lead);
     expect(message).toContain(why);
     expect(message).toContain(`Files were changed by this run (${done})`);
-    expect(message).toMatch(/the manifest backup is kept at .*package\.json\.repair-backup-/);
+    expect(message).toMatch(/the manifest backup was written to .*package\.json\.repair-backup-\S+ \(this step did not remove it\)/);
     expect(message.endsWith(` ${INSPECT}`)).toBe(true);
     expect(message).not.toMatch(/healed|re-enabled|openclaw plugins install/);
     // r18 (Sol r16 SHOULD-FIX): with no install child run, the transcript
@@ -4585,7 +4585,7 @@ describe('PR A r18: one gate for every side effect — the byte chain from the f
     expect(fs.readFileSync(path.join(p.root, backups(p.root)[0])).equals(original)).toBe(true);
     expect(fake.runs).toEqual([]);
     expect(fs.readdirSync(p.root).filter((f) => f.endsWith('.tmp'))).toEqual([]);
-    expect(result.message).toMatch(/^The managed project's package\.json changed while this repair was running; the manifest was not rewritten\. A safety backup of the contents read earlier is at .*package\.json\.repair-backup-/);
+    expect(result.message).toMatch(/^The managed project's package\.json changed while this repair was running; the manifest was not rewritten\. A safety backup of the contents read earlier was written to .*package\.json\.repair-backup-/);
     expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
   });
   it('r18 gate (before the rename): a deny added after the backup — the backup is kept, the manifest is not rewritten, no child', async () => {
@@ -4602,7 +4602,7 @@ describe('PR A r18: one gate for every side effect — the byte chain from the f
     expect(fake.runs).toEqual([]);
     expect(result.message).toMatch(/^What this repair checked before it no longer holds, so the manifest was not rewritten: /);
     expect(result.message).toContain(DENIED);
-    expect(result.message).toMatch(/ A safety backup of the contents read earlier is at .*package\.json\.repair-backup-/);
+    expect(result.message).toMatch(/ A safety backup of the contents read earlier was written to .*package\.json\.repair-backup-/);
     expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
   });
 
@@ -4755,7 +4755,7 @@ describe('PR A r19: the staging write is gated and bound, side files kept in eve
   /** Exclusive creates (`wx`) of a staging file, as the create helper opens them. */
   const watchStagingCreates = (onStaged?: (tmp: string) => void): string[] => {
     const open = fs.openSync;
-    const close = fs.closeSync;
+    const fsync = fs.fsyncSync;
     const creates: string[] = [];
     let stagedFd: number | null = null;
     let fired = false;
@@ -4767,14 +4767,16 @@ describe('PR A r19: the staging write is gated and bound, side files kept in eve
       }
       return fd;
     }) as typeof fs.openSync);
-    jest.spyOn(fs, 'closeSync').mockImplementation(((fd: number) => {
-      close(fd);
-      // Once the staged file is fully written and closed, before the rename.
+    // r21: the staged file's descriptor is now held until after the rename,
+    // so the hook fires once it is fully written (fsync returned), before
+    // the rename.
+    jest.spyOn(fs, 'fsyncSync').mockImplementation(((fd: number) => {
+      fsync(fd);
       if (onStaged && !fired && fd === stagedFd) {
         fired = true;
         onStaged(creates[0]);
       }
-    }) as typeof fs.closeSync);
+    }) as typeof fs.fsyncSync);
     return creates;
   };
 
@@ -4817,7 +4819,7 @@ describe('PR A r19: the staging write is gated and bound, side files kept in eve
     expect(backups(p.root)).toHaveLength(1);
     expect(stagedFiles(p.root)).toEqual([]);
     expect(fake.runs).toEqual([]);
-    expect(result.message).toMatch(/^The staged replacement of the managed project's package\.json is not the file this repair wrote \(it was replaced or changed\), so the manifest was not rewritten\. A safety backup of the contents read earlier is at /);
+    expect(result.message).toMatch(/^The staged replacement of the managed project's package\.json is not the file this repair wrote \(it was replaced or changed\), so the manifest was not rewritten\. A safety backup of the contents read earlier was written to /);
     expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
   });
   it('Sol r17 B1: the staged file is swapped for another file (a new inode, the very bytes written) before the rename — no rename, the manifest untouched, the other file left alone', async () => {
@@ -4899,7 +4901,7 @@ describe('PR A r19: the staging write is gated and bound, side files kept in eve
     expect(fs.readFileSync(manifest).equals(original)).toBe(true);
     expect(fake.runs).toEqual([]);
     expect(result.message).toMatch(/so the manifest was not rewritten/);
-    expect(result.message).toMatch(/A safety backup of the contents read earlier is at .*package\.json\.repair-backup-/);
+    expect(result.message).toMatch(/A safety backup of the contents read earlier was written to .*package\.json\.repair-backup-/);
     expect(result.message).toContain(SIDE_FILES);
     expect(result.message).not.toContain('nothing was changed');
   });
@@ -4915,7 +4917,7 @@ describe('PR A r19: the staging write is gated and bound, side files kept in eve
     expect(fake.runs).toEqual([]);
     const all = [...lines, result.message].join('\n');
     expect(all).not.toMatch(/plugins install|gateway restart|reinstalling|npm:@drakon-systems/);
-    expect(result.message).toMatch(/^Manifest reconciled, but `openclaw` is not on PATH to reinstall, so the reinstall did not run and nothing was checked again\. Files were changed by this run \(the managed manifest was rewritten\); the manifest backup is kept at .*package\.json\.repair-backup-\S+\. Once `openclaw` is on PATH: /);
+    expect(result.message).toMatch(/^Manifest reconciled, but `openclaw` is not on PATH to reinstall, so the reinstall did not run and nothing was checked again\. Files were changed by this run \(the managed manifest was rewritten\); the manifest backup was written to .*package\.json\.repair-backup-\S+ \(this step did not remove it\)\. Once `openclaw` is on PATH: /);
     expect(result.message.endsWith(INSPECT)).toBe(true);
   });
 
@@ -4955,7 +4957,7 @@ describe('PR A r20: identity-checked cleanup at create, operational messages sta
    */
   const onCreate = (
     which: (p: string) => boolean,
-    hooks: { fchmod?: (file: string) => void; fsync?: (file: string) => void; closed?: (file: string) => void },
+    hooks: { fchmod?: (file: string) => void; fsync?: (file: string) => void; fsynced?: (file: string) => void; closed?: (file: string) => void },
   ): { file: () => string } => {
     const open = fs.openSync;
     const fchmod = fs.fchmodSync;
@@ -4977,7 +4979,9 @@ describe('PR A r20: identity-checked cleanup at create, operational messages sta
     }) as typeof fs.fchmodSync);
     jest.spyOn(fs, 'fsyncSync').mockImplementation(((f: number) => {
       if (f === fd && hooks.fsync) hooks.fsync(file);
-      return fsync(f);
+      fsync(f);
+      // r21: fully written, the descriptor still held.
+      if (f === fd && hooks.fsynced) hooks.fsynced(file);
     }) as typeof fs.fsyncSync);
     jest.spyOn(fs, 'closeSync').mockImplementation(((f: number) => {
       close(f);
@@ -5012,8 +5016,8 @@ describe('PR A r20: identity-checked cleanup at create, operational messages sta
     // Not this run's file: never removed by it.
     expect(fs.existsSync(seen.file())).toBe(true);
     expect(fs.readFileSync(seen.file(), 'utf-8')).toBe(FOREIGN);
-    expect(result.message).toMatch(/^Could not write the project manifest \(EIO: i\/o error, fsync\); the manifest was not rewritten and no child ran\. Backup left at /);
-    expect(result.message).toContain(` The staged file at ${seen.file()} was left in place unverified.`);
+    expect(result.message).toMatch(/^Could not write the project manifest \(EIO: i\/o error, fsync\); the manifest was not rewritten and no child ran\. A safety backup of the contents read earlier was written to /);
+    expect(result.message).toContain(` The staged file this repair created at ${seen.file()} could not be verified or removed; it may remain.`);
     expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
   });
   it('Sol r18 B1 (staged, control): fsync fails with no swap — this run\'s own staged file is removed, nothing is said to be left', async () => {
@@ -5045,7 +5049,7 @@ describe('PR A r20: identity-checked cleanup at create, operational messages sta
     expect(fs.existsSync(seen.file())).toBe(true);
     expect(fs.readFileSync(seen.file(), 'utf-8')).toBe(FOREIGN);
     expect(result.message).toMatch(/^Could not write a safety backup of the project manifest \(EIO: i\/o error, fchmod\); no managed rewrite and no child ran\./);
-    expect(result.message).toContain(` The file at ${seen.file()} was left in place unverified (it may be a partial backup).`);
+    expect(result.message).toContain(` The backup file this repair created at ${seen.file()} could not be verified or removed; it may remain (it may be a partial backup).`);
     expect(result.message).not.toContain('nothing was changed');
     expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
   });
@@ -5070,13 +5074,13 @@ describe('PR A r20: identity-checked cleanup at create, operational messages sta
     const p = matching(DRIFT, true);
     const manifest = path.join(p.root, 'package.json');
     const original = fs.readFileSync(manifest);
-    const seen = onCreate(isBackup, { closed: (file) => fs.appendFileSync(file, ' ') });
+    const seen = onCreate(isBackup, { fsynced: (file) => fs.appendFileSync(file, ' ') });
     fake.bin = runner();
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
     expect(result.status).toBe('failed');
     expect(fs.readFileSync(manifest).equals(original)).toBe(true);
     expect(fake.runs).toEqual([]);
-    expect(result.message).toMatch(new RegExp(`^The safety backup written to ${seen.file().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} could not be verified \\(it did not read back as the bytes read earlier\\), so the manifest was not rewritten and no child ran\\.`));
+    expect(result.message).toMatch(new RegExp(`^The safety backup written to ${seen.file().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} could not be verified \\(it did not read back as the bytes read earlier\\), so the manifest was not rewritten and no child ran; this step did not remove it\\.`));
     expect(result.message).not.toContain('the file written is at');
     expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
   });
@@ -5087,7 +5091,7 @@ describe('PR A r20: identity-checked cleanup at create, operational messages sta
     const lstat = fs.lstatSync;
     let armed = '';
     let failed = 0;
-    const seen = onCreate(isStaged, { closed: (file) => { armed = file; } });
+    const seen = onCreate(isStaged, { fsynced: (file) => { armed = file; } });
     jest.spyOn(fs, 'lstatSync').mockImplementation(((p2: fs.PathLike, ...rest: unknown[]) => {
       if (armed !== '' && String(p2) === armed && failed === 0) {
         failed++;
@@ -5102,7 +5106,7 @@ describe('PR A r20: identity-checked cleanup at create, operational messages sta
     expect(fs.readFileSync(manifest).equals(original)).toBe(true);
     expect(fs.existsSync(seen.file())).toBe(false);
     expect(fake.runs).toEqual([]);
-    expect(result.message).toMatch(/^The staged replacement of the managed project's package\.json could not be verified as the file this repair wrote, so the manifest was not rewritten\. A safety backup of the contents read earlier is at /);
+    expect(result.message).toMatch(/^The staged replacement of the managed project's package\.json could not be verified as the file this repair wrote, so the manifest was not rewritten\. A safety backup of the contents read earlier was written to /);
     expect(result.message).not.toContain('replaced or changed');
     expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
   });
@@ -5123,7 +5127,7 @@ describe('PR A r20: identity-checked cleanup at create, operational messages sta
     expect(stagedFiles(p.root)).toEqual([]);
     expect(backups(p.root)).toHaveLength(1);
     expect(fake.runs).toEqual([]);
-    expect(result.message).toMatch(/^Could not write the project manifest \(EXDEV: cross-device link not permitted, rename\); the manifest was not rewritten and no child ran\. Backup left at /);
+    expect(result.message).toMatch(/^Could not write the project manifest \(EXDEV: cross-device link not permitted, rename\); the manifest was not rewritten and no child ran\. A safety backup of the contents read earlier was written to /);
     expect(result.message).not.toContain('left in place');
     expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
   });
@@ -5189,5 +5193,388 @@ describe('PR A r20: identity-checked cleanup at create, operational messages sta
     expect(result.message).toMatch(/^This repair could not rebind the managed project \(the project resolver now names a different project\), so /);
     expect(result.message).not.toContain('folder moved');
     expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+  });
+});
+
+describe('PR A r21: live references for every removal, three-state re-checks and cleanup, observed facts only', () => {
+  const cfgFile = (): string => path.join(home, '.openclaw', 'openclaw.json');
+  const runner = (): string => path.join(home, 'fake-bin', 'openclaw');
+  const backups = (root: string): string[] => fs.readdirSync(root).filter((f) => f.startsWith('package.json.repair-backup-'));
+  type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+  const editConfig = (edit: (cfg: Json) => void): void => {
+    const cfg = JSON.parse(fs.readFileSync(cfgFile(), 'utf-8'));
+    edit(cfg);
+    put(cfgFile(), JSON.stringify(cfg));
+  };
+  const isBackup = (p: string): boolean => path.basename(p).startsWith('package.json.repair-backup-');
+  const isStaged = (p: string): boolean => path.basename(p).startsWith('.package.json.repair-');
+  const errno = (code: string, call: string): Error => Object.assign(new Error(`${code}: injected, ${call}`), { code });
+  const NOT_REMOVED = 'could not be verified or removed; it may remain';
+  type Ev = { op: 'open' | 'close' | 'close-failed' | 'unlink' | 'rename'; file: string };
+  /**
+   * The fs calls on the first exclusive (`wx`) create whose name `which`
+   * matches: its open, every close of its descriptor (and whether it threw),
+   * every unlink and rename of its name — in order — plus narrow hooks.
+   */
+  const traceCreate = (
+    which: (p: string) => boolean,
+    hooks: {
+      fsynced?: (file: string) => void;
+      closeThrows?: boolean;
+      rename?: (from: string, to: string) => void;
+    } = {},
+  ): { events: Ev[]; file: () => string; failFstat: () => void; failLstat: (code: string) => void; clearFailures: () => void } => {
+    const open = fs.openSync;
+    const fsync = fs.fsyncSync;
+    const close = fs.closeSync;
+    const unlink = fs.unlinkSync;
+    const rename = fs.renameSync;
+    const fstat = fs.fstatSync;
+    const lstat = fs.lstatSync;
+    const events: Ev[] = [];
+    let fd: number | null = null;
+    let file = '';
+    let fstatFails = false;
+    let lstatFails: string | null = null;
+    jest.spyOn(fs, 'openSync').mockImplementation(((p: fs.PathLike, ...rest: unknown[]) => {
+      const got = (open as (...a: unknown[]) => number)(p, ...rest);
+      if (file === '' && rest[0] === 'wx' && which(String(p))) {
+        fd = got;
+        file = String(p);
+        events.push({ op: 'open', file });
+      }
+      return got;
+    }) as typeof fs.openSync);
+    jest.spyOn(fs, 'fsyncSync').mockImplementation(((f: number) => {
+      fsync(f);
+      if (f === fd && hooks.fsynced) hooks.fsynced(file);
+    }) as typeof fs.fsyncSync);
+    jest.spyOn(fs, 'closeSync').mockImplementation(((f: number) => {
+      if (f !== fd) return close(f);
+      fd = null;
+      // The descriptor is released either way (as on Linux), then the error.
+      close(f);
+      if (hooks.closeThrows) {
+        events.push({ op: 'close-failed', file });
+        throw errno('EIO', 'close');
+      }
+      events.push({ op: 'close', file });
+    }) as typeof fs.closeSync);
+    jest.spyOn(fs, 'unlinkSync').mockImplementation(((p: fs.PathLike) => {
+      if (file !== '' && String(p) === file) events.push({ op: 'unlink', file });
+      return unlink(p);
+    }) as typeof fs.unlinkSync);
+    jest.spyOn(fs, 'renameSync').mockImplementation(((from: fs.PathLike, to: fs.PathLike) => {
+      if (file !== '' && String(from) === file) {
+        events.push({ op: 'rename', file });
+        hooks.rename?.(String(from), String(to));
+      }
+      return rename(from, to);
+    }) as typeof fs.renameSync);
+    jest.spyOn(fs, 'fstatSync').mockImplementation(((f: number, ...rest: unknown[]) => {
+      if (fstatFails && f === fd) throw errno('EBADF', 'fstat');
+      return (fstat as (...a: unknown[]) => fs.Stats)(f, ...rest);
+    }) as typeof fs.fstatSync);
+    jest.spyOn(fs, 'lstatSync').mockImplementation(((p: fs.PathLike, ...rest: unknown[]) => {
+      if (lstatFails !== null && String(p) === file) throw errno(lstatFails, 'lstat');
+      return (lstat as (...a: unknown[]) => fs.Stats)(p, ...rest);
+    }) as typeof fs.lstatSync);
+    return {
+      events,
+      file: () => file,
+      failFstat: () => { fstatFails = true; },
+      failLstat: (code) => { lstatFails = code; },
+      clearFailures: () => { fstatFails = false; lstatFails = null; },
+    };
+  };
+  /** No unlink of the name after its creating descriptor was closed (or a close of it failed). */
+  const noUnlinkAfterClose = (events: Ev[]): void => {
+    const closed = events.findIndex((e) => e.op === 'close' || e.op === 'close-failed');
+    if (closed === -1) return;
+    expect(events.slice(closed).filter((e) => e.op === 'unlink')).toEqual([]);
+  };
+
+  // ── 1. TARS A / Sol r19 B1: a live reference for every removal ──
+  it('Sol r19 B1: close fails on the staged file\'s descriptor — the name is never unlinked after it (no unlink at all)', async () => {
+    const p = matching(DRIFT, true);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    const t = traceCreate(isStaged, { closeThrows: true });
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(t.file()).not.toBe('');
+    expect(t.events.map((e) => e.op)).toContain('close-failed');
+    expect(t.events.filter((e) => e.op === 'unlink')).toEqual([]);
+    noUnlinkAfterClose(t.events);
+    // Renamed while the descriptor was held, before the close: the decision did not rest on the close.
+    expect(t.events.map((e) => e.op)).toEqual(['open', 'rename', 'close-failed']);
+    expect(fs.readFileSync(manifest).equals(original)).toBe(false);
+    expect(result.message).toMatch(PROCEEDED);
+  });
+  it('Sol r19 B1: the staged descriptor is not known to be live at the cleanup (fstat fails) — never unlinked; "could not be verified or removed; it may remain"', async () => {
+    const p = matching(DRIFT, true);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    const t = traceCreate(isStaged, {
+      rename: (_from, to) => {
+        if (to !== fs.realpathSync(manifest)) return;
+        t.failFstat();
+        throw errno('EXDEV', 'rename');
+      },
+    });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    t.clearFailures();
+    expect(result.status).toBe('failed');
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(fake.runs).toEqual([]);
+    expect(t.events.filter((e) => e.op === 'unlink')).toEqual([]);
+    expect(fs.existsSync(t.file())).toBe(true);
+    expect(result.message).toContain(` The staged file this repair created at ${t.file()} ${NOT_REMOVED}.`);
+    expect(result.message).not.toContain('left in place');
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+  });
+  it('Sol r19 B1: the staged name is replaced, after the write, by another file with the same contents — the descriptor is held through the check, the other file is never removed', async () => {
+    const p = matching(DRIFT, true);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    let same: Buffer | null = null;
+    const t = traceCreate(isStaged, {
+      fsynced: (file) => {
+        same = fs.readFileSync(file);
+        fs.writeFileSync(`${file}.fixture`, same);
+        fs.renameSync(`${file}.fixture`, file);
+      },
+    });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(fake.runs).toEqual([]);
+    // Held through the check: no close of the creating descriptor before the decision.
+    expect(t.events[0].op).toBe('open');
+    expect(t.events.filter((e) => e.op === 'unlink')).toEqual([]);
+    noUnlinkAfterClose(t.events);
+    expect(fs.existsSync(t.file())).toBe(true);
+    expect(fs.readFileSync(t.file()).equals(same!)).toBe(true);
+    expect(result.message).toMatch(/^The staged replacement of the managed project's package\.json is not the file this repair wrote \(it was replaced or changed\)/);
+    expect(result.message).toContain(` The staged file this repair created at ${t.file()} ${NOT_REMOVED}.`);
+  });
+  it('Sol r19 B1 (control): a gate refusal after staging removes this run\'s staged file while its descriptor is still held — unlink before close', async () => {
+    const p = matching(DRIFT, true);
+    const t = traceCreate(isStaged, { fsynced: () => editConfig((cfg) => { cfg.plugins.deny = [ID]; }) });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(fake.runs).toEqual([]);
+    expect(fs.existsSync(t.file())).toBe(false);
+    expect(t.events.map((e) => e.op)).toEqual(['open', 'unlink', 'close']);
+    expect(backups(p.root)).toHaveLength(1);
+    expect(result.message).toContain(' The staged file this repair created was removed.');
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+  });
+  it('Sol r19 B1 (backup): close fails on the completed backup\'s descriptor — the backup is not unlinked; refused, "this step did not remove it"', async () => {
+    const p = matching(DRIFT, true);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    const t = traceCreate(isBackup, { closeThrows: true });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(fake.runs).toEqual([]);
+    expect(t.events.filter((e) => e.op === 'unlink')).toEqual([]);
+    expect(fs.existsSync(t.file())).toBe(true);
+    expect(fs.readFileSync(t.file()).equals(original)).toBe(true);
+    expect(result.message).toBe(`The safety backup could not be finished (closing it failed), so the manifest was not rewritten and no child ran. It was written to ${t.file()} (this step did not remove it). ${INSPECT}`);
+  });
+  it.each([
+    ['the staged write fails (fsync EIO)', 'fsync'],
+    ['the rename fails (EXDEV)', 'rename'],
+    ['a deny is added after staging', 'deny'],
+    ['the manifest changes after the backup', 'drift'],
+  ] as const)('Sol r19 B1 (backup pin): %s — the completed, verified backup is never unlinked', async (_name, how) => {
+    const p = matching(DRIFT, true);
+    const manifest = path.join(p.root, 'package.json');
+    // The real calls, taken before the trace wraps them.
+    const fsync = fs.fsyncSync;
+    const rename = fs.renameSync;
+    const backup = traceCreate(isBackup);
+    if (how === 'fsync') {
+      jest.spyOn(fs, 'fsyncSync').mockImplementation(((f: number) => {
+        if (fs.readdirSync(p.root).some(isStaged)) throw errno('EIO', 'fsync');
+        return fsync(f);
+      }) as typeof fs.fsyncSync);
+    }
+    if (how === 'rename') {
+      jest.spyOn(fs, 'renameSync').mockImplementation(((from: fs.PathLike, to: fs.PathLike) => {
+        if (isStaged(String(from))) throw errno('EXDEV', 'rename');
+        return rename(from, to);
+      }) as typeof fs.renameSync);
+    }
+    (console.log as unknown as jest.Mock).mockImplementation((...a: unknown[]) => {
+      if (!String(a[0]).startsWith('  - safety backup: ')) return;
+      if (how === 'deny') editConfig((cfg) => { cfg.plugins.deny = [ID]; });
+      if (how === 'drift') fs.writeFileSync(manifest, JSON.stringify({ ...DRIFT, description: 'edited' }));
+    });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(backup.events.filter((e) => e.op === 'unlink')).toEqual([]);
+    expect(fs.existsSync(backup.file())).toBe(true);
+    expect(result.message).toContain(`was written to ${backup.file()} (this step did not remove it)`);
+  });
+
+  // ── 2. TARS B / Sol r19 SF1: cleanup outcome and the backup reference ──
+  it('Sol r19 SF1: lstat of the staged name fails with EACCES at the cleanup — "could not be verified or removed; it may remain", never "left in place"', async () => {
+    const p = matching(DRIFT, true);
+    const manifest = path.join(p.root, 'package.json');
+    const t = traceCreate(isStaged, {
+      rename: (_from, to) => {
+        if (to !== fs.realpathSync(manifest)) return;
+        t.failLstat('EACCES');
+        throw errno('EXDEV', 'rename');
+      },
+    });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    t.clearFailures();
+    expect(result.status).toBe('failed');
+    expect(t.events.filter((e) => e.op === 'unlink')).toEqual([]);
+    expect(fs.existsSync(t.file())).toBe(true);
+    expect(result.message).toContain(` The staged file this repair created at ${t.file()} ${NOT_REMOVED}.`);
+    expect(result.message).not.toContain('left in place');
+  });
+  it('Sol r19 SF1: the manifest drifts after the backup — the refusal names where the backup was written and that this step did not remove it, not that it "is at" it', async () => {
+    const p = matching(DRIFT, true);
+    const manifest = path.join(p.root, 'package.json');
+    let backupLine = '';
+    (console.log as unknown as jest.Mock).mockImplementation((...a: unknown[]) => {
+      if (backupLine !== '' || !String(a[0]).startsWith('  - safety backup: ')) return;
+      backupLine = String(a[0]);
+      fs.writeFileSync(manifest, JSON.stringify({ ...DRIFT, description: 'edited after the backup' }));
+    });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(backupLine).not.toBe('');
+    expect(result.status).toBe('failed');
+    expect(fake.runs).toEqual([]);
+    const [backup] = backups(p.root);
+    expect(result.message).toContain(`A safety backup of the contents read earlier was written to ${path.join(fs.realpathSync(p.root), backup)} (this step did not remove it).`);
+    expect(result.message).not.toMatch(/ is at | is kept at |Backup left at/);
+  });
+
+  // ── 3. TARS B / Sol r19 SF2: a read error is never an observed move or edit ──
+  const atHeader = (act: () => void): void => {
+    let fired = false;
+    (console.log as unknown as jest.Mock).mockImplementation((...args: unknown[]) => {
+      if (!fired && String(args[0]).startsWith('Reconciling OpenClaw managed plugin pins')) {
+        fired = true;
+        act();
+      }
+    });
+  };
+  it('Sol r19 SF2 (target check): an unchanged plain package.json whose lstat fails with EIO — "could not be re-verified", not moved or replaced; nothing written, no child', async () => {
+    const p = matching(DRIFT, true);
+    const manifest = path.join(p.root, 'package.json');
+    const real = fs.realpathSync(manifest);
+    const original = fs.readFileSync(manifest);
+    const lstat = fs.lstatSync;
+    let armed = false;
+    let hits = 0;
+    jest.spyOn(fs, 'lstatSync').mockImplementation(((q: fs.PathLike, ...rest: unknown[]) => {
+      if (armed && (String(q) === real || String(q) === manifest)) {
+        hits++;
+        throw errno('EIO', 'lstat');
+      }
+      return (lstat as (...a: unknown[]) => fs.Stats)(q, ...rest);
+    }) as typeof fs.lstatSync);
+    atHeader(() => { armed = true; });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    armed = false;
+    expect(hits).toBeGreaterThan(0);
+    expect(result.status).toBe('failed');
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(backups(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+    expect(result.message).toMatch(/^The managed project could not be re-verified while this repair was running \(its package\.json could not be inspected again\), so nothing was changed\. /);
+    expect(result.message).not.toMatch(/moved|removed|replaced|changed while/);
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+  });
+  it('Sol r19 SF2 (bytes check): an unchanged plain package.json whose bound read fails with EIO — "could not be re-verified", not changed; nothing written, no child', async () => {
+    const p = matching(DRIFT, true);
+    const manifest = path.join(p.root, 'package.json');
+    const real = fs.realpathSync(manifest);
+    const original = fs.readFileSync(manifest);
+    const open = fs.openSync;
+    let armed = false;
+    let hits = 0;
+    jest.spyOn(fs, 'openSync').mockImplementation(((q: fs.PathLike, ...rest: unknown[]) => {
+      if (armed && rest[0] !== 'wx' && (String(q) === real || String(q) === manifest)) {
+        hits++;
+        throw errno('EIO', 'open');
+      }
+      return (open as (...a: unknown[]) => number)(q, ...rest);
+    }) as typeof fs.openSync);
+    atHeader(() => { armed = true; });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    armed = false;
+    expect(hits).toBeGreaterThan(0);
+    expect(result.status).toBe('failed');
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(backups(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+    expect(result.message).toMatch(/^The managed project's package\.json could not be re-verified while this repair was running \(it could not be read again\); nothing was changed\. /);
+    expect(result.message).not.toMatch(/changed while|no longer exactly/);
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+  });
+
+  // ── 4. Sol r19 N2: observed facts in the transcript and the late refusals ──
+  it('Sol r19 N2: the transcript states the disabled entry as observed, not as caused by a failed update', async () => {
+    matching(DRIFT, false);
+    const lines: string[] = [];
+    (console.log as unknown as jest.Mock).mockImplementation((...a: unknown[]) => { lines.push(a.map(String).join(' ')); });
+    await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(lines).toContain('  - the plugin\'s entry is disabled in config (`enabled: false`)');
+    expect(lines.join('\n')).not.toMatch(/failed update|auto-disabled/);
+  });
+  it('Sol r19 N2: the missing-binary return keeps the disabled fact as of the latest policy read', async () => {
+    matching(DRIFT, false);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.message).toMatch(PROCEEDED);
+    expect(result.message).toContain(' OpenClaw config also disables the plugin. Once `openclaw` is on PATH: ');
+    expect(result.message.endsWith(INSPECT)).toBe(true);
+  });
+  it('Sol r19 N2: an after-rename gate refusal keeps the disabled fact as of the latest policy read', async () => {
+    matching(DRIFT, false);
+    fake.onRun = (args) => {
+      if (args[1] === 'enable') editConfig((cfg) => { cfg.plugins.entries[ID].enabled = true; cfg.plugins.deny = [ID]; });
+      return ok();
+    };
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(fake.runs.map((r) => r[1])).toEqual(['enable']);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(new RegExp(`^\`openclaw plugins enable ${ID}\` ran, but what this repair checked before it no longer holds, so the reinstall did not run: `));
+    expect(result.message).toContain(' OpenClaw config disabled the plugin when this repair started.');
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+  });
+  it('Sol r19 N2: an enable child that could not start is "attempted (it could not start)", never "the enable ran"', async () => {
+    matching(DRIFT, false);
+    fake.onRun = (args) => {
+      if (args[1] === 'enable') {
+        editConfig((cfg) => { cfg.plugins.deny = [ID]; });
+        return { ...ok(), status: null, error: Object.assign(new Error('spawn openclaw ENOENT'), { code: 'ENOENT' }) } as unknown as SpawnSyncReturns<string>;
+      }
+      return ok();
+    };
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(fake.runs.map((r) => r[1])).toEqual(['enable']);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(new RegExp(`^\`openclaw plugins enable ${ID}\` was attempted \\(it could not start\\), but what this repair checked before it no longer holds, so the reinstall did not run: `));
+    expect(result.message).toContain('Files were changed by this run (the managed manifest was rewritten and the enable was attempted (it could not start))');
+    expect(result.message).not.toMatch(/the enable ran|` ran, but/);
   });
 });
