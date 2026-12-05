@@ -4,6 +4,7 @@ import path from 'path';
 import semver from 'semver';
 import { PLUGINS_KEYS, otherPluginEntryShape, pluginsSlotsShape, realtimePluginEntryShape } from './openclaw-managed-shapes.js';
 import { invokingUserHomeChecked, OPENCLAW_HOME_MARKERS } from '../setup/user-home.js';
+import { observedAbsence } from './openclaw-observed-absence.js';
 
 /**
  * Reading the OpenClaw realtime plugin's *actually-installed* version.
@@ -351,6 +352,49 @@ export function stripManagedPinsFromManifest(
     }
   }
   return manifest;
+}
+
+/**
+ * PR A r29 (Sol r27 SF1): the ONE replacement-preparation decision of the
+ * managed-pin step, shared by Doctor's offer and the repair, so the repair is
+ * offered only where it would get past this step. From exactly the admitted
+ * manifest bytes (`admittedText`): parse, strip the co-present (latent)
+ * peer pins, advance a stale `shieldcortex` pin to `selfVersion`, serialize
+ * (2-space JSON plus a newline) and check the result against `cap`. Any
+ * throw on the way (a `RangeError` from a deeply nested value included) and
+ * a result over the cap are fixed-text, path-free refusals — never an
+ * exception. The repair still runs its fresh before-backup gate immediately
+ * before writing anything.
+ */
+export const MANAGED_REPLACEMENT_TOO_LARGE = 'the managed project\'s package.json would be larger than 256 KiB once rewritten (the most this repair reads back and verifies)';
+export const MANAGED_REPLACEMENT_UNPREPARED = 'the managed project\'s package.json could not be prepared for rewriting (its JSON could not be written out again, for example because a value is nested too deeply)';
+export type ManagedReplacement =
+  | { ok: true; text: string; latentPins: string[]; staleShieldcortex: boolean }
+  | { ok: false; reason: string };
+export function prepareManagedReplacement(admittedText: string, selfVersion: string | null, cap: number): ManagedReplacement {
+  let text: string;
+  let latentPins: string[];
+  let staleShieldcortex: boolean;
+  try {
+    const work = JSON.parse(admittedText) as unknown;
+    if (!work || typeof work !== 'object' || Array.isArray(work)) return { ok: false, reason: MANAGED_REPLACEMENT_UNPREPARED };
+    const manifest = work as Record<string, unknown>;
+    latentPins = findLatentEoverridePins(manifest);
+    const deps = (typeof manifest.dependencies === 'object' && manifest.dependencies
+      ? manifest.dependencies
+      : {}) as Record<string, unknown>;
+    staleShieldcortex = typeof deps.shieldcortex === 'string' && !!selfVersion && deps.shieldcortex !== selfVersion;
+    // `deps` is the same object the strip mutates in place; shieldcortex is
+    // never override-shadowed, so it survives the strip.
+    stripManagedPinsFromManifest(manifest, latentPins);
+    if (staleShieldcortex && selfVersion) deps.shieldcortex = selfVersion;
+    manifest.dependencies = deps;
+    text = JSON.stringify(manifest, null, 2) + '\n';
+  } catch {
+    return { ok: false, reason: MANAGED_REPLACEMENT_UNPREPARED };
+  }
+  if (Buffer.byteLength(text, 'utf-8') > cap) return { ok: false, reason: MANAGED_REPLACEMENT_TOO_LARGE };
+  return { ok: true, text, latentPins, staleShieldcortex };
 }
 
 // ── OpenClaw's effective config, for the managed-pin check ONLY (PR A r5) ──
@@ -799,21 +843,24 @@ export function readManagedPinConfig(home: string, scope: ManagedPinScope = reso
   const label = MANAGED_PIN_CONFIG_LABEL;
   // PR A r7 (Sol B2): a regular file, checked before it is opened (a FIFO
   // would block the read; a folder or socket is not a config).
+  // r29 (Sol r27 B1): "no config" only as an OBSERVED absence
+  // (observedAbsence: `lstat` ENOENT up to an existing real folder); a
+  // dangling link or ENOTDIR on the way is could not be read.
+  const missingConfig = (err: unknown): boolean =>
+    (err as NodeJS.ErrnoException).code === 'ENOENT' && observedAbsence(scope.home, scope.configPath) === 'absent';
   try {
     if (!fs.statSync(scope.configPath).isFile()) {
       return { state: 'unknown', cause: 'unreadable', text: `${label} is not a regular file, so the plugin policy was not verified` };
     }
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'missing', scope };
+    if (missingConfig(err)) return { state: 'missing', scope };
     return { state: 'unknown', cause: 'unreadable', text: `${label} cannot be read, so the plugin policy was not verified` };
   }
   let raw: string;
   try {
     raw = fs.readFileSync(scope.configPath, 'utf-8');
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'missing', scope };
+    if (missingConfig(err)) return { state: 'missing', scope };
     return { state: 'unknown', cause: 'unreadable', text: `${label} cannot be read, so the plugin policy was not verified` };
   }
   let cfg: unknown;

@@ -15,6 +15,7 @@ import {
 } from './openclaw-gateway-roster.js';
 import { readRunningGatewayProcess } from './openclaw-gateway-process.js';
 import { REALTIME_PLUGIN_PACKAGE, exactPluginPin, realtimePluginInstallArgs } from '../setup/openclaw-plugin-spec.js';
+import { observedAbsence } from './openclaw-observed-absence.js';
 
 /**
  * Reconciling OpenClaw plugin-install state across its three authoritative
@@ -1979,6 +1980,10 @@ export function readInstallIndexLayouts(home: string): InstallIndexLayouts {
   const db = lookFile(dbPath);
   if (db === null) {
     // r12 (Sol r10 SF3): absent only when none of SQLite's side files is there either.
+    // r29 (Sol r27 B1): and only as an OBSERVED absence (observedAbsence:
+    // `lstat` ENOENT up to an existing real folder), so a dangling `state`
+    // link is could not be inspected, never "no index".
+    if (observedAbsence(home, dbPath) !== 'absent') return { state: 'unreadable', why: 'the OpenClaw state database could not be inspected' };
     const sides = ['-journal', '-wal', '-shm'].map((s) => lookFile(`${dbPath}${s}`));
     return sides.every((s) => s === null)
       ? { state: 'ok', machine: null, legacy: [] }

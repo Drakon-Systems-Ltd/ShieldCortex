@@ -26,7 +26,7 @@ import {
   type RealtimePluginPolicy,
   findEoverrideRiskPins,
   findLatentEoverridePins,
-  stripManagedPinsFromManifest,
+  prepareManagedReplacement,
 } from '../integrations/openclaw-plugin-state.js';
 import { summariseCommandOutput } from '../integrations/child-output.js';
 import { invokingUserHome, OPENCLAW_HOME_MARKERS } from './user-home.js';
@@ -3443,39 +3443,22 @@ export async function repairOpenClawManagedPins(
     const lead = 'outcome' in d && d.outcome === 'differs' ? 'What this repair checked before it no longer holds' : 'This repair could not re-verify what it checked before';
     return { status: 'failed', message: `${lead}, so ${backedUp ? 'the manifest was not rewritten' : nothingChanged()}: ${d.why}.${backedUp ? ` A safety backup of the contents read earlier was ${backupWritten()}.${stagedCleanupNote(stagedCleanup)}${sideFilesNote()}` : ''}${lateFacts()}` };
   };
-  const beforeBackup = sideEffectGate('before-backup');
-  if (beforeBackup) return refuseBeforeWrite('before-backup', beforeBackup);
   // r13 (Sol) → r18 (Sol r16 B1): what is rewritten derives from exactly the
-  // bytes the preflight judged (its first no-follow read), and the gate just
-  // proved the file still holds them; the backup IS those bytes.
-  let work: Record<string, unknown>;
-  try {
-    work = JSON.parse(original.text) as Record<string, unknown>;
-  } catch {
-    // r21: unreachable (the preflight parsed these very bytes); a doubt, not an observed edit.
-    return refuseBeforeWrite('before-backup', { kind: 'evidence', outcome: 'unverifiable', why: 'the manifest read earlier could not be parsed again' });
+  // bytes the preflight judged (its first no-follow read); the backup IS
+  // those bytes. r29 (Sol r27 SF1): the replacement is prepared by the one
+  // decision Doctor's offer also makes (prepareManagedReplacement: strip,
+  // advance the stale lib pin, serialize, cap; any throw or an over-cap
+  // result is a fixed-text refusal), before the before-backup gate, which
+  // then runs immediately before the backup is written.
+  const prepared = prepareManagedReplacement(original.text, selfVersion, MANAGED_FILE_MAX_BYTES);
+  if (!prepared.ok) {
+    return { status: 'failed', message: `${prepared.reason[0].toUpperCase()}${prepared.reason.slice(1)}, so ${nothingChanged()}.${lateFacts()}` };
   }
-  const workDeps = (typeof work.dependencies === 'object' && work.dependencies
-    ? work.dependencies
-    : {}) as Record<string, unknown>;
-  // 2. Strip co-present (latent) pins from deps AND managedPeerDependencies so
-  //    the reinstall re-derives them at the CURRENT override version, then
-  //    advance the stale shieldcortex lib pin. `workDeps` is the same object the
-  //    strip mutates in place; shieldcortex is never override-shadowed so it
-  //    survives the strip. r28 (Sol r26 NIT): done BEFORE the backup, so the
-  //    replacement's exact bytes are known first.
-  stripManagedPinsFromManifest(work, latentPins);
-  if (staleShieldcortex && selfVersion) workDeps.shieldcortex = selfVersion;
-  work.dependencies = workDeps;
   // r17: the exact bytes written, kept in memory; after the rename the gate
   // requires the manifest to still hold them before every child.
-  const writtenText = JSON.stringify(work, null, 2) + '\n';
-  // r28 (Sol r26 NIT): a compact original can expand past the cap when
-  // formatted; every later admission of the staged file and the rewritten
-  // manifest would refuse it, so refuse here — before the backup is written.
-  if (Buffer.byteLength(writtenText, 'utf-8') > MANAGED_FILE_MAX_BYTES) {
-    return { status: 'failed', message: `The managed project's package.json would be larger than 256 KiB once rewritten (the most this repair reads back and verifies), so ${nothingChanged()}.${lateFacts()}` };
-  }
+  const writtenText = prepared.text;
+  const beforeBackup = sideEffectGate('before-backup');
+  if (beforeBackup) return refuseBeforeWrite('before-backup', beforeBackup);
   writtenSha256 = createHash('sha256').update(writtenText, 'utf-8').digest('hex');
   // Mode and owner from the bound read's own descriptor (r15, Jarvis 2).
   const mode = original.mode & 0o777;

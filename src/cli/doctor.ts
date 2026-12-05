@@ -16,6 +16,7 @@ import {
   resolveRealtimePluginInstallPath,
   readInstalledRealtimePluginVersion,
   findEoverrideRiskPins,
+  prepareManagedReplacement,
   readManagedPinConfig,
   realtimePluginPolicyFrom,
   resolveManagedPinScope,
@@ -129,6 +130,7 @@ import {
 } from '../setup/openclaw-plugin-spec.js';
 import {
   managedManifestTargetBound,
+  MANAGED_FILE_MAX_BYTES,
   managedPinProjectDir,
   managedPinTextConflict,
   managedSelectionCertification,
@@ -8873,7 +8875,7 @@ export async function checkOpenClawManagedPinDrift(
   const evidence = readManagedPinReplacementEvidence(home, pinConfig);
   // The repair judges the same evidence through the same helper. r25 (Sol
   // r23 B2): with the selection unknown no stand-in manifest is read.
-  const { read, manifest, sourceText: source } = readManagedPinEvidence(home, evidence);
+  const { read, manifest, sourceText: source, binding } = readManagedPinEvidence(home, evidence);
   const risks = manifest ? findEoverrideRiskPins(manifest) : [];
 
   // #260 r12 (Sol): never offer the repair where its own target check (the
@@ -8920,7 +8922,16 @@ export async function checkOpenClawManagedPinDrift(
     // PR A r22 (Sol r20 SF1): three-state, as the repair binds it — "not a
     // plain file" only when observed; an lstat / realpath error is a doubt.
     const target = managedManifestTargetBound(home, evidence, projectDir);
-    if (target.ok) return row;
+    if (target.ok) {
+      // PR A r29 (Sol r27 SF1): the repair's own replacement preparation
+      // (prepareManagedReplacement, from exactly the admitted bytes): offered
+      // only where it succeeds; otherwise its fixed refusal reason.
+      const prepared = binding
+        ? prepareManagedReplacement(binding.text, pkg.version, MANAGED_FILE_MAX_BYTES)
+        : { ok: false as const, reason: 'the managed project\'s package.json was not read for this check' };
+      if (prepared.ok) return row;
+      return withInspect({ ...rest, fix: `Check it: \`shieldcortex openclaw status\`. Repair will not rewrite the managed pins here: ${prepared.reason}.` });
+    }
     // r15: the same door the repair prints when it refuses for this reason.
     // PR A (F4): that door's remedy is an `openclaw plugins install`, so the
     // row keeps the CLI gate (and votes on the config row's severity).

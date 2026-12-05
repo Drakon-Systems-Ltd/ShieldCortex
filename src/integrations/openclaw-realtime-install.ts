@@ -4,6 +4,7 @@ import { createHash } from 'crypto';
 import semver from 'semver';
 import { EMBEDDED_OPENCLAW_PLUGIN_MANIFEST, EMBEDDED_OPENCLAW_PLUGIN_PACKAGE } from './openclaw-plugin-metadata.generated.js';
 import { REALTIME_PLUGIN_PACKAGE, realtimePluginInstallCommand } from '../setup/openclaw-plugin-spec.js';
+import { observedAbsence } from './openclaw-observed-absence.js';
 import { PLUGINS_LOAD_KEYS, databaseShape, installRecordMapShape, machineStateIndexValueShape, normalizeInstallRecordMap } from './openclaw-managed-shapes.js';
 import { MANAGED_STATE_SIDE_FILES_APPEARED, indexPathField, managedStateReadReason, readInstallIndexLayouts, readPluginInstallIndexState, safeForReason, type InstallIndexRowRead, type PluginIndexRow, type PluginInstallIndexState } from './openclaw-plugin-index.js';
 import {
@@ -778,13 +779,20 @@ function nativeRecordsRow<R extends PluginIndexRow>(row: R): R {
 /** OpenClaw's `normalizePluginPolicyId` for an index id: trimmed, lowercased. */
 const policyIdOf = (v: unknown): string => (typeof v === 'string' ? v.trim().toLowerCase() : '');
 
+/** r29: a managed-path ENOENT counts as absence only when {@link observedAbsence} confirms it. */
+const absentByLstat = (home: string, p: string, err: unknown): boolean =>
+  (err as NodeJS.ErrnoException).code === 'ENOENT' && observedAbsence(home, p) === 'absent';
+
 /**
  * PR A r8 (Sol B3): the real path of `~/.openclaw/npm/projects`, ONLY when it
  * is physically inside the real `~/.openclaw/npm`, which is inside the real
  * `~/.openclaw` (a linked home or a `/var` → `/private/var` alias resolves on
- * both sides, so it still binds). `missing` = one of them is not there
- * (ENOENT only); `unknown` = it could not be inspected (ENOTDIR, any other
- * error, or a step that is not a folder), or it escapes.
+ * both sides, so it still binds). `missing` = one of them is not there —
+ * r29 (Sol r27 B1): an OBSERVED absence ({@link observedAbsence}: `lstat`
+ * ENOENT up to an existing real folder), never a `realpath` ENOENT alone, so
+ * a dangling `npm` or `npm/projects` link is `unknown`, not "not installed";
+ * `unknown` = it could not be inspected (ENOTDIR, any other error, a link
+ * that does not resolve, or a step that is not a folder), or it escapes.
  * Certification and target binding for the managed-pin check go through here.
  */
 export function managedProjectsRoot(home: string):
@@ -799,8 +807,9 @@ export function managedProjectsRoot(home: string):
       real.push(fs.realpathSync(p));
     } catch (err) {
       // r14 (Sol r12 NIT): only ENOENT is absence; ENOTDIR (something that
-      // is not a folder on the way) could not be inspected.
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { state: 'missing' };
+      // is not a folder on the way) could not be inspected. r29 (Sol r27 B1):
+      // and only an ENOENT that `lstat` confirms (observedAbsence).
+      if (absentByLstat(home, p, err)) return { state: 'missing' };
       return { state: 'unknown', reason: 'OpenClaw\'s managed npm projects folder could not be inspected' };
     }
   }
@@ -903,8 +912,6 @@ type DefaultRootCopies =
   | { state: 'ok'; copies: string[]; projects: string[] }
   | { state: 'unknown'; where: string };
 
-/** r14 (Sol r12 NIT): only ENOENT is absence here; ENOTDIR could not be inspected. */
-const isMissing = (err: unknown): boolean => (err as NodeJS.ErrnoException).code === 'ENOENT';
 /**
  * (d) What is under OpenClaw's default artifact roots, by fixed name (no host
  * path): `copies` are realtime plugin builds — the shared npm root's package,
@@ -922,20 +929,27 @@ function realtimeCopiesUnderDefaultRoots(home: string): DefaultRootCopies {
   const pkgParts = REALTIME_PLUGIN_PACKAGE.split('/');
   const copies: string[] = [];
   const projects: string[] = [];
+  // r29 (Sol r27 B1): absence here is only an observed `lstat` ENOENT
+  // (observedAbsence); a `stat`/`readdir` ENOENT through a dangling link is
+  // could not be read.
   const exists = (p: string): boolean | null => {
     try {
       fs.statSync(p);
       return true;
     } catch (err) {
-      return isMissing(err) ? false : null;
+      return absentByLstat(home, p, err) ? false : null;
     }
   };
   const list = (dir: string): string[] | null | 'missing' => {
     try {
       return fs.readdirSync(dir);
     } catch (err) {
-      return isMissing(err) ? 'missing' : null;
+      return absentByLstat(home, dir, err) ? 'missing' : null;
     }
+  };
+  const json = (file: string): JsonRead => {
+    const r = readJsonObject(file);
+    return r.state === 'missing' && observedAbsence(home, file) !== 'absent' ? { state: 'unreadable', why: 'not an observed absence' } : r;
   };
   const shared = exists(path.join(oc, 'npm', 'node_modules', ...pkgParts));
   if (shared === null) return { state: 'unknown', where: 'the managed npm root' };
@@ -950,7 +964,7 @@ function realtimeCopiesUnderDefaultRoots(home: string): DefaultRootCopies {
     try {
       isDir = fs.statSync(path.join(projectsDir, entry)).isDirectory();
     } catch (err) {
-      if (!isMissing(err)) return { state: 'unknown', where: 'a managed npm project' };
+      if (!absentByLstat(home, path.join(projectsDir, entry), err)) return { state: 'unknown', where: 'a managed npm project' };
       continue;
     }
     if (!isDir) continue;
@@ -974,8 +988,18 @@ function realtimeCopiesUnderDefaultRoots(home: string): DefaultRootCopies {
       if (there) copies.push('the extensions folder');
       continue;
     }
-    const manifest = readJsonObject(path.join(dir, 'openclaw.plugin.json'));
-    const pkg = readJsonObject(path.join(dir, 'package.json'));
+    // r29: an entry that is not a folder holds no plugin (a fact read from
+    // the entry); one that vanished counts only as an observed absence.
+    let entryIsDir: boolean;
+    try {
+      entryIsDir = fs.statSync(dir).isDirectory();
+    } catch (err) {
+      if (!absentByLstat(home, dir, err)) return { state: 'unknown', where: 'the extensions folder' };
+      continue;
+    }
+    if (!entryIsDir) continue;
+    const manifest = json(path.join(dir, 'openclaw.plugin.json'));
+    const pkg = json(path.join(dir, 'package.json'));
     if (manifest.state === 'unreadable' || pkg.state === 'unreadable') return { state: 'unknown', where: 'the extensions folder' };
     const id = manifest.state === 'ok' && typeof manifest.value.id === 'string' ? manifest.value.id.trim().toLowerCase() : '';
     if (id === REALTIME_PLUGIN_ID || (pkg.state === 'ok' && pkg.value.name === REALTIME_PLUGIN_PACKAGE)) copies.push('the extensions folder');
@@ -1337,15 +1361,17 @@ type ManagedCopyRead =
 const COPY_NOT_READ = 'the copy OpenClaw\'s install index names could not be read';
 const COPY_UNIDENTIFIED = 'could not identify the selected copy: the copy OpenClaw\'s install index names could not be identified as this plugin (its plugin manifest or package.json is missing, could not be read as a regular file without following a link, or is not the single-entry layout with an object configSchema that this plugin ships)';
 const COPY_NO_VERSION = 'could not identify the selected copy: the copy OpenClaw\'s install index names has no package.json version, so its version could not be verified (its plugin manifest\'s version is not used in its place)';
-function readManagedCopyAt(dir: string): ManagedCopyRead {
+function readManagedCopyAt(home: string, dir: string): ManagedCopyRead {
   const doubt = (why: string): ManagedCopyRead => ({ state: 'unknown', why, observed: false });
   if (!path.isAbsolute(dir)) return doubt(COPY_NOT_READ);
   let st: fs.Stats;
   try {
     st = fs.statSync(dir);
   } catch (err) {
-    // r14 (Sol r12 NIT): only a missing path (ENOENT) is gone.
-    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? { state: 'absent' } : doubt(COPY_NOT_READ);
+    // r14 (Sol r12 NIT): only a missing path (ENOENT) is gone. r29 (Sol r27
+    // B1): only one `lstat` confirms (observedAbsence) — a `stat` ENOENT
+    // through a dangling link on the way is could not be read.
+    return absentByLstat(home, dir, err) ? { state: 'absent' } : doubt(COPY_NOT_READ);
   }
   if (!st.isDirectory()) return { state: 'absent' }; // it exists, and is not a plugin folder
   const pkg = readIdentityFileNoFollow(path.join(dir, 'package.json'));
@@ -1390,7 +1416,7 @@ function readManagedCopyAt(dir: string): ManagedCopyRead {
  * (`resolvedVersion ?? version`, trimmed) without SemVer canonicalization
  * (r25, Sol r23 B1; r27, Sol r25 NIT: not "as written").
  */
-function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): SelectedRealtimeInstall {
+function selectFromIndexRow(home: string, row: PluginInstallIndexState & { state: 'ok' }): SelectedRealtimeInstall {
   // PR A r7 (Sol SF2): every unknown here carries one fixed, path-free reason,
   // as both `why` (the preflight's summary) and `note` (the row's text).
   const unknown = (reason: string): SelectedRealtimeInstall => ({ state: 'unknown', why: reason, note: reason });
@@ -1435,7 +1461,7 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
   // contradiction (Opus r21 NIT-2); one that cannot be identified is not
   // this plugin either — never a selection (every gate and the postflight
   // read through here).
-  const copy = readManagedCopyAt(agreed.dir);
+  const copy = readManagedCopyAt(home, agreed.dir);
   if (copy.state === 'unknown') {
     const answer = unknown(copy.why);
     if (copy.observed) managedContradictions.set(answer, 'copy');
@@ -1490,8 +1516,10 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
  * the file exists but cannot be read as a strict JSON object.
  */
 function legacySidecarNamesCopy(home: string): 'yes' | 'no' | 'unknown' {
-  const read = readJsonObject(path.join(home, '.openclaw', 'plugins', 'installs.json'));
-  if (read.state === 'missing') return 'no';
+  const sidecarFile = path.join(home, '.openclaw', 'plugins', 'installs.json');
+  const read = readJsonObject(sidecarFile);
+  // r29 (Sol r27 B1): "no sidecar" only as an observed absence.
+  if (read.state === 'missing') return observedAbsence(home, sidecarFile) === 'absent' ? 'no' : 'unknown';
   if (read.state !== 'ok') return 'unknown';
   const records = read.value.installRecords;
   if (records === undefined) return 'no';
@@ -1506,7 +1534,7 @@ function legacySidecarNamesCopy(home: string): 'yes' | 'no' | 'unknown' {
       fs.statSync(field);
       return 'yes';
     } catch (err) {
-      if (!isMissing(err)) return 'unknown';
+      if (!absentByLstat(home, field, err)) return 'unknown';
     }
   }
   return 'no';
@@ -1570,7 +1598,7 @@ export function readManagedPinReplacementEvidence(
   const noConfig = `${MANAGED_PIN_CONFIG_LABEL} does not exist, so the plugin's policy and load paths cannot be certified`;
   if (config.state === 'missing' && hasRow) return unknown(`${noConfig}, and OpenClaw's install index has an entry for this plugin`);
   if (index.state === 'ok' && hasRow) {
-    const selected = selectFromIndexRow(index);
+    const selected = selectFromIndexRow(home, index);
     if (selected.state === 'unknown') return { selected, linked: { state: 'unknown', why: selected.why }, deleting: [] };
     if (selected.state === 'none') {
       const roots = realtimeCopiesUnderDefaultRoots(home);
@@ -1781,18 +1809,29 @@ function realtimeProjectsOnDisk(home: string): 'none' | 'some' | 'unknown' {
   try {
     entries = fs.readdirSync(projects);
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    return code === 'ENOENT' || code === 'ENOTDIR' ? 'none' : 'unknown';
+    // r29 (Sol r27 B1): `none` only for an observed absence of the folder;
+    // any other failure to list it (EACCES, ENOTDIR, a dangling link) is unknown.
+    return absentByLstat(home, projects, err) ? 'none' : 'unknown';
   }
   let found: 'none' | 'some' | 'unknown' = 'none';
   for (const entry of entries) {
     if (!entry.includes(REALTIME_PLUGIN_ID)) continue;
+    const dir = path.join(projects, entry);
+    let isDir: boolean;
     try {
-      fs.statSync(path.join(projects, entry, 'package.json'));
+      isDir = fs.statSync(dir).isDirectory();
+    } catch (err) {
+      if (!absentByLstat(home, dir, err)) found = 'unknown';
+      continue;
+    }
+    // An entry that is not a folder holds no project (a fact read from it).
+    if (!isDir) continue;
+    const pkg = path.join(dir, 'package.json');
+    try {
+      fs.statSync(pkg);
       return 'some';
     } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') found = 'unknown';
+      if (!absentByLstat(home, pkg, err)) found = 'unknown';
     }
   }
   return found;
