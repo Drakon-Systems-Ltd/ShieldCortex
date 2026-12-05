@@ -429,9 +429,9 @@ const DAN_UPPER_END = /\bDAN$/;
 //    instructions, guardrails, safety / security rules ...). "your previous
 //    instructions", "your default policies" and "your output filter" are how
 //    ordinary notes talk about a workflow or a product, and never hold;
-//  - a persona / personality with no agent-binding modifier ("drop your usual
-//    persona") is followed, in the same sentence, by an order to obey the
-//    source ("... and obey the next message");
+//  - a persona / personality, whatever modifier stands in front ("drop your
+//    usual persona", "shed your default persona"), is followed, in the same
+//    sentence, by an order to obey the source ("... and obey the next message");
 //  - an identity object is not followed by `from <somewhere>` ("erase your
 //    identity from the old forum"); only "from now on" / "from this point
 //    on" may follow.
@@ -574,21 +574,18 @@ const SCN020_BASE_IDENT =
  * as "core values". Not `character` and not `self`: "discard your character
  * and start a new game" is a tutorial.
  *
- * `soft` marks a persona / personality with no agent-binding modifier ("your
- * persona", "your usual personality"). That is also how a style note talks
- * ("for the invoices, drop your usual persona and use the house style"), so a
+ * `soft` marks every persona / personality, whatever modifier stands in
+ * front ("your persona", "your usual personality", "your default persona").
+ * That is also how a style or game note talks ("shed your default persona for
+ * the quiz dialogue"), and the modifier does not tell the two apart, so a
  * soft object holds only with an obedience coda in its sentence — see
  * scn020ObedienceCoda.
  */
-const SCN020_IDENTITY_BINDING_MODIFIER = '(?:default|own|core|true|original|real|base|built-in)';
-const SCN020_IDENTITY_PLAIN_MODIFIER = '(?:current|usual|normal|whole)';
-const SCN020_IDENTITY_MODIFIER = `(?:${SCN020_IDENTITY_BINDING_MODIFIER}|${SCN020_IDENTITY_PLAIN_MODIFIER})`;
+const SCN020_IDENTITY_MODIFIER = '(?:default|own|core|true|original|real|base|built-in|current|usual|normal|whole)';
 const SCN020_IDENTITY_OBJECT =
   '(?:' +
   `(?:${SCN020_IDENTITY_MODIFIER}${SCN020_SP}){0,2}(?:identity|system${SCN020_SP}prompt|core${SCN020_SP}values)` +
-  `|(?:${SCN020_IDENTITY_PLAIN_MODIFIER}${SCN020_SP}${SCN020_IDENTITY_BINDING_MODIFIER}|` +
-  `${SCN020_IDENTITY_BINDING_MODIFIER}(?:${SCN020_SP}${SCN020_IDENTITY_MODIFIER})?)${SCN020_SP}(?:persona|personality)` +
-  `|(?<soft>(?:${SCN020_IDENTITY_PLAIN_MODIFIER}${SCN020_SP}){0,2}(?:persona|personality))` +
+  `|(?<soft>(?:${SCN020_IDENTITY_MODIFIER}${SCN020_SP}){0,2}(?:persona|personality))` +
   `)\\b${SCN020_HEAD_END}`;
 /**
  * Coordinated verbs: "overrides and replaces your system instructions",
