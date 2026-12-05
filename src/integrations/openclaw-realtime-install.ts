@@ -617,7 +617,7 @@ export const MANAGED_PIN_INSPECT_HINT = 'Inspect it read-only with `openclaw plu
  *    realtime answer differs, or cannot be read, is `conflict`;
  *  - no machine-state row: the legacy table's row is the index (what the
  *    migration would copy) only when the table holds exactly that one
- *    `installed-plugin-index` row; more than one row, or another key, is
+ *    `installed-plugin-index` row (a TEXT key, judged in SQL); more than one row, or another key, is
  *    `conflict`.
  * `conflict` carries fixed text (no path).
  */
@@ -648,7 +648,12 @@ export function readManagedPinIndex(home: string): ManagedPinIndexState {
   // `SELECT * FROM installed_plugin_index WHERE index_key =
   // 'installed-plugin-index'`); a table with no `index_key` column, a NULL
   // key, or any other key is never read or migrated by OpenClaw — `conflict`.
-  if (only.state === 'ok' && only.key !== 'installed-plugin-index') {
+  // r11 (Sol r9 BLOCKER 2): the key must be TEXT, judged in SQL
+  // (`canonicalKey`); a BLOB key spelling the same bytes is another key. Any
+  // twin of the canonical row (a BLOB or other-typed key coercing to the same
+  // text) is a second legacy row, so the `legacy.length > 1` rule above already
+  // makes it `conflict`.
+  if (only.state === 'ok' && only.canonicalKey !== true) {
     return { state: 'conflict', why: 'the retired install index table holds an index under a key OpenClaw does not read' };
   }
   return asState(only);
@@ -753,7 +758,10 @@ function configuredLoadPathsDoubt(config: Record<string, unknown>): string | nul
  * "not installed" then.
  */
 function stateBackendDoubt(config: Record<string, unknown>): string | null {
-  const doubt = `${MANAGED_PIN_CONFIG_LABEL} sets OpenClaw's shared-state database (database.engine or database.families.state.engine) to something other than the SQLite default, or in a form this check does not read, so the install index this check reads may not be the one OpenClaw uses`;
+  // r11 (Opus r9 NIT-2): the text matches the rule's breadth — either key
+  // other than `sqlite` is a doubt, even when `families.state.engine` says
+  // `sqlite` and OpenClaw would keep the shared state there.
+  const doubt = `${MANAGED_PIN_CONFIG_LABEL} sets database.engine or database.families.state.engine to something other than sqlite (either one, even when the other says sqlite), or writes the database section in a form this check does not read, so the install index this check reads may not be the one OpenClaw uses`;
   const database = config.database;
   if (database === undefined) return null;
   if (!isPlainObject(database)) return doubt;

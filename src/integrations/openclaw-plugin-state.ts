@@ -371,8 +371,10 @@ const MAX_WALK_DEPTH = 64;
 /**
  * PR A r6 (TARS: certify a narrow envelope, do not emulate OpenClaw). The
  * managed-pin check certifies ONLY OpenClaw's default scope, as the
- * environment this command runs in describes it (a gateway service
- * environment or `~/.config/openclaw/gateway.env` is not read):
+ * environment this command runs in describes it, plus the startup files
+ * OpenClaw loads (`<state>/.env` and `~/.config/openclaw/gateway.env`, read as
+ * startup files below). Only a gateway service process's own environment
+ * (what its service manager sets) is out of scope:
  *
  *  - `OPENCLAW_HOME` is unset, or resolves to the home OpenClaw would use
  *    without it (`HOME`, else `USERPROFILE`, else the OS home — OpenClaw
