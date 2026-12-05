@@ -66,6 +66,7 @@ import {
   managedManifestTarget,
   managedManifestTargetStillHolds,
   noRecordPinDoor,
+  homeRelativePath,
   describeUnmeasuredPins,
   readManagedPinEvidence,
   readManagedPinReplacementEvidence,
@@ -2700,9 +2701,10 @@ function readSelfVersion(): string | null {
  * hand the manifest to whoever ran the repair (under sudo: root, 0600). An
  * fchown that fails fails the create; there is no write that drops ownership.
  */
-function createExclusive(file: string, text: string | Uint8Array, mode: number, owner: { uid: number; gid: number }): void {
+function createExclusive(file: string, text: string | Uint8Array, mode: number, owner: { uid: number; gid: number }): { dev: number; ino: number } {
   const fd = fs.openSync(file, 'wx', mode);
   let ok = false;
+  let identity: { dev: number; ino: number } = { dev: -1, ino: -1 };
   try {
     try {
       fs.fchownSync(fd, owner.uid, owner.gid);
@@ -2712,6 +2714,10 @@ function createExclusive(file: string, text: string | Uint8Array, mode: number, 
     fs.fchmodSync(fd, mode);
     fs.writeFileSync(fd, text);
     fs.fsyncSync(fd);
+    // r19 (Sol r17 B1): the identity of the file this call created, from its
+    // own descriptor, so a caller can tell its file from one swapped in.
+    const st = fs.fstatSync(fd);
+    identity = { dev: st.dev, ino: st.ino };
     ok = true;
   } finally {
     fs.closeSync(fd);
@@ -2719,6 +2725,7 @@ function createExclusive(file: string, text: string | Uint8Array, mode: number, 
       try { fs.unlinkSync(file); } catch { /* already gone */ }
     }
   }
+  return identity;
 }
 
 /**
@@ -3003,9 +3010,13 @@ export async function repairOpenClawManagedPins(
     // and the replacement preflight above refuses an unknown selection.
     return { status: 'failed', message: `The managed pins could not be checked: the manifest analysed is not the one this repair would rewrite, so ${unchanged}.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
   }
-  type GatePhase = 'before-backup' | 'before-rename' | 'after-rename';
+  type GatePhase = 'before-backup' | 'before-stage' | 'before-rename' | 'after-rename';
   type GateDoubt = { kind: 'evidence' | 'target' | 'bytes'; why: string };
   let writtenSha256: string | null = null;
+  // r19 (Sol r17 SF1 / Opus r17 SHOULD-FIX): whether any read of OpenClaw's
+  // state database by this step (the preflight's, or a gate's) saw side files
+  // appear beside it. Sticky: every later refusal says so.
+  let stateTouched = !!evidence.stateTouched;
   const sideEffectGate = (phase: GatePhase): GateDoubt | null => {
     const doubt = (why: string): GateDoubt => ({ kind: 'evidence', why });
     const scopeNow = resolveManagedPinScope(home);
@@ -3015,6 +3026,7 @@ export async function repairOpenClawManagedPins(
     if (policyNow.state === 'unknown') return doubt(`OpenClaw config could not be checked (${policyNow.text})`);
     if (policyNow.state === 'excluded') return doubt(`OpenClaw's plugin policy now excludes the plugin (${POLICY_EXCLUSION_TEXT[policyNow.by]}); repair does not override that`);
     const evidenceNow = readManagedPinReplacementEvidence(home, configNow);
+    if (evidenceNow.stateTouched) stateTouched = true;
     if (evidenceNow.selected.state === 'unknown') return doubt(`could not tell which copy OpenClaw selects (${evidenceNow.selected.why})`);
     if (JSON.stringify(evidenceNow.selected) !== JSON.stringify(evidence.selected)) return doubt('OpenClaw\'s install index no longer selects the copy checked before');
     if (JSON.stringify(evidenceNow.linked) !== JSON.stringify(evidence.linked)) return doubt('whether the selected copy is a linked install is no longer what was checked before');
@@ -3057,18 +3069,31 @@ export async function repairOpenClawManagedPins(
   // PR A r13 (Sol r11 NIT): the late refusals keep the disabled fact and the
   // read-only native hint the earlier refusals carry.
   const lateFacts = `${disabledFact} ${MANAGED_PIN_INSPECT_HINT}`;
+  // r19 (Sol r17 SF1): the preflight's wording for "nothing was changed"
+  // once a state read saw side files appear (:2844), and the sentence later
+  // phases add to their own facts.
+  const nothingChanged = (): string => (stateTouched
+    ? 'the managed manifest and the installer were not touched (OpenClaw\'s state database may have gained side files while it was read)'
+    : 'nothing was changed');
+  const sideFilesNote = (): string => (stateTouched ? ' OpenClaw\'s state database may have gained side files while it was read.' : '');
   // r18: a pre-write gate refusal, by phase. Before the backup nothing was
-  // changed; after it (before the rename) the backup is kept and named and
-  // the manifest was not rewritten (r14, Sol r12 NIT). Inspection only.
-  const refuseBeforeWrite = (phase: 'before-backup' | 'before-rename', d: GateDoubt): ManagedPinRepairResult => {
-    const backedUp = phase === 'before-rename';
+  // changed; after it (before staging, or before the rename) the backup is
+  // kept and named and the manifest was not rewritten (r14, Sol r12 NIT).
+  // Inspection only. r19: `staged` — the staged replacement is not the file
+  // this run wrote.
+  const refuseBeforeWrite = (phase: 'before-backup' | 'before-stage' | 'before-rename', d: GateDoubt | { kind: 'staged'; why: string }): ManagedPinRepairResult => {
+    const backedUp = phase !== 'before-backup';
+    const facts = `${sideFilesNote()}${lateFacts}`;
+    if (d.kind === 'staged') {
+      return { status: 'failed', message: `The staged replacement of the managed project's package.json is not the file this repair wrote (it was replaced or changed), so the manifest was not rewritten. A safety backup of the contents read earlier is at ${backupPath}. Check it again: \`shieldcortex doctor\`.${facts}` };
+    }
     if (d.kind === 'target') {
-      return { status: 'failed', message: `The managed project changed while this repair was running (its folder moved, or its package.json was removed or replaced), so ${backedUp ? `the manifest was not rewritten. Backup left at ${backupPath}.` : 'nothing was changed.'} Check it again: \`shieldcortex doctor\`.${lateFacts}` };
+      return { status: 'failed', message: `The managed project changed while this repair was running (its folder moved, or its package.json was removed or replaced), so ${backedUp ? `the manifest was not rewritten. Backup left at ${backupPath}.` : `${nothingChanged()}.`} Check it again: \`shieldcortex doctor\`.${backedUp ? facts : lateFacts}` };
     }
     if (d.kind === 'bytes') {
-      return { status: 'failed', message: `The managed project's package.json changed while this repair was running; ${backedUp ? `the manifest was not rewritten. A safety backup of the contents read earlier is at ${backupPath}.` : 'nothing was changed.'} Check it again: \`shieldcortex doctor\`.${lateFacts}` };
+      return { status: 'failed', message: `The managed project's package.json changed while this repair was running; ${backedUp ? `the manifest was not rewritten. A safety backup of the contents read earlier is at ${backupPath}.` : `${nothingChanged()}.`} Check it again: \`shieldcortex doctor\`.${backedUp ? facts : lateFacts}` };
     }
-    return { status: 'failed', message: `What this repair checked before it no longer holds, so ${backedUp ? 'the manifest was not rewritten' : 'nothing was changed'}: ${d.why}.${backedUp ? ` A safety backup of the contents read earlier is at ${backupPath}.` : ''}${lateFacts}` };
+    return { status: 'failed', message: `What this repair checked before it no longer holds, so ${backedUp ? 'the manifest was not rewritten' : nothingChanged()}: ${d.why}.${backedUp ? ` A safety backup of the contents read earlier is at ${backupPath}.${sideFilesNote()}` : ''}${lateFacts}` };
   };
   const beforeBackup = sideEffectGate('before-backup');
   if (beforeBackup) return refuseBeforeWrite('before-backup', beforeBackup);
@@ -3091,7 +3116,7 @@ export async function repairOpenClawManagedPins(
     createExclusive(backupPath, original.bytes, mode, owner);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return { status: 'failed', message: `Could not write a safety backup of the project manifest (${msg}), so nothing was changed.` };
+    return { status: 'failed', message: `Could not write a safety backup of the project manifest (${msg}), so ${nothingChanged()}.` };
   }
   // r18: the backup must read back as exactly the original bytes.
   let backupSha: string | null = null;
@@ -3101,9 +3126,10 @@ export async function repairOpenClawManagedPins(
     backupSha = null;
   }
   if (backupSha !== original.sha256) {
-    return { status: 'failed', message: `The safety backup of the project manifest does not read back as the bytes read earlier, so the manifest was not rewritten; the file written is at ${backupPath}.${lateFacts}` };
+    return { status: 'failed', message: `The safety backup of the project manifest does not read back as the bytes read earlier, so the manifest was not rewritten; the file written is at ${backupPath}.${sideFilesNote()}${lateFacts}` };
   }
-  console.log(`  - safety backup: ${backupPath.replace(home, '~')}`);
+  // r19 (Opus r17 NIT-2): the shared home-relative display (symlink-safe).
+  console.log(`  - safety backup: ${homeRelativePath(home, backupPath)}`);
 
   // 2. Strip co-present (latent) pins from deps AND managedPeerDependencies so
   //    the reinstall re-derives them at the CURRENT override version, then
@@ -3118,28 +3144,59 @@ export async function repairOpenClawManagedPins(
   // requires the manifest to still hold them before every child.
   const writtenText = JSON.stringify(work, null, 2) + '\n';
   writtenSha256 = createHash('sha256').update(writtenText, 'utf-8').digest('hex');
-  let created = false;
+  // r19 (Sol r17 B1): staging is a side effect in the live project too —
+  // the full gate runs before the staged file is created.
+  const beforeStage = sideEffectGate('before-stage');
+  if (beforeStage) return refuseBeforeWrite('before-stage', beforeStage);
+  // The identity (dev + inode) of the staged file this run created; only that
+  // file is ever removed, and only that file, holding exactly `writtenText`,
+  // is renamed over the manifest.
+  let staged: { dev: number; ino: number } | null = null;
+  const isOwnStage = (): boolean => {
+    if (!staged) return false;
+    try {
+      const st = fs.lstatSync(tmp);
+      return !st.isSymbolicLink() && st.isFile() && st.dev === staged.dev && st.ino === staged.ino;
+    } catch {
+      return false;
+    }
+  };
+  const removeOwnStage = (): void => {
+    if (!isOwnStage()) return;
+    try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+  };
   try {
-    createExclusive(tmp, writtenText, mode, owner);
-    created = true;
+    staged = createExclusive(tmp, writtenText, mode, owner);
     const beforeRename = sideEffectGate('before-rename');
     if (beforeRename) {
-      fs.unlinkSync(tmp);
+      removeOwnStage();
       return refuseBeforeWrite('before-rename', beforeRename);
+    }
+    // The file about to be committed is the one this run staged: same
+    // dev + inode as created, and exactly the bytes written.
+    let stagedRead: { dev: number; ino: number; sha256: string } | null = null;
+    try {
+      stagedRead = isOwnStage() ? readBoundManifest(tmp) : null;
+    } catch {
+      stagedRead = null;
+    }
+    if (!stagedRead || stagedRead.dev !== staged.dev || stagedRead.ino !== staged.ino || stagedRead.sha256 !== writtenSha256) {
+      removeOwnStage();
+      return refuseBeforeWrite('before-rename', { kind: 'staged', why: '' });
     }
     fs.renameSync(tmp, manifestPath);
   } catch (err) {
-    if (created) {
-      try { fs.unlinkSync(tmp); } catch { /* already gone */ }
-    }
+    removeOwnStage();
     const msg = err instanceof Error ? err.message : String(err);
-    return { status: 'failed', message: `Could not write the project manifest (${msg}). Backup left at ${backupPath}.` };
+    return { status: 'failed', message: `Could not write the project manifest (${msg}). Backup left at ${backupPath}.${sideFilesNote()}` };
   }
 
   // 3. Resolve the openclaw binary.
   const openclawBin = resolveBin();
   if (!openclawBin) {
-    return { status: 'failed', message: 'Manifest reconciled, but `openclaw` is not on PATH to reinstall. Run `' + installCommand + '` then `openclaw gateway restart`.' };
+    // r19 (Sol r17 SF2 / Opus r17 NIT-1): no gate can run without the
+    // binary, so no install or restart is prescribed — inspection only.
+    return { status: 'failed', message: `Manifest reconciled, but \`openclaw\` is not on PATH to reinstall, so the reinstall did not run and nothing was checked again. Files were changed by this run (the managed manifest was rewritten); the manifest backup is kept at ${backupPath}.${sideFilesNote()} Once \`openclaw\` is on PATH: ${MANAGED_PIN_INSPECT_HINT}` };
   }
   // `spawnEnv` was fixed before the pre-checks (r5); every child below uses it.
 
@@ -3162,7 +3219,7 @@ export async function repairOpenClawManagedPins(
       : enableRan
         ? `\`openclaw plugins enable ${pluginId}\` ran, but what this repair checked before it no longer holds, so ${blocked} did not run`
         : `What this repair checked before it no longer holds, so ${blocked} did not run`;
-    return { status: 'failed', message: `${lead}: ${d.why}. Files were changed by this run (${doneText}); the manifest backup is kept at ${backupPath}. ${MANAGED_PIN_INSPECT_HINT}` };
+    return { status: 'failed', message: `${lead}: ${d.why}. Files were changed by this run (${doneText}); the manifest backup is kept at ${backupPath}.${sideFilesNote()} ${MANAGED_PIN_INSPECT_HINT}` };
   };
   if (disabled) {
     const d = sideEffectGate('after-rename');
