@@ -78,6 +78,7 @@ import {
   managedPinProjectBinding,
   managedPinTextConflict,
   admitManagedFile,
+  MANAGED_FILE_MAX_BYTES,
   managedSelectedCopyPackageId,
   MANAGED_ADMISSION_OPEN_FLAGS,
   type ManagedAdmissionRefusal,
@@ -3457,6 +3458,25 @@ export async function repairOpenClawManagedPins(
   const workDeps = (typeof work.dependencies === 'object' && work.dependencies
     ? work.dependencies
     : {}) as Record<string, unknown>;
+  // 2. Strip co-present (latent) pins from deps AND managedPeerDependencies so
+  //    the reinstall re-derives them at the CURRENT override version, then
+  //    advance the stale shieldcortex lib pin. `workDeps` is the same object the
+  //    strip mutates in place; shieldcortex is never override-shadowed so it
+  //    survives the strip. r28 (Sol r26 NIT): done BEFORE the backup, so the
+  //    replacement's exact bytes are known first.
+  stripManagedPinsFromManifest(work, latentPins);
+  if (staleShieldcortex && selfVersion) workDeps.shieldcortex = selfVersion;
+  work.dependencies = workDeps;
+  // r17: the exact bytes written, kept in memory; after the rename the gate
+  // requires the manifest to still hold them before every child.
+  const writtenText = JSON.stringify(work, null, 2) + '\n';
+  // r28 (Sol r26 NIT): a compact original can expand past the cap when
+  // formatted; every later admission of the staged file and the rewritten
+  // manifest would refuse it, so refuse here — before the backup is written.
+  if (Buffer.byteLength(writtenText, 'utf-8') > MANAGED_FILE_MAX_BYTES) {
+    return { status: 'failed', message: `The managed project's package.json would be larger than 256 KiB once rewritten (the most this repair reads back and verifies), so ${nothingChanged()}.${lateFacts()}` };
+  }
+  writtenSha256 = createHash('sha256').update(writtenText, 'utf-8').digest('hex');
   // Mode and owner from the bound read's own descriptor (r15, Jarvis 2).
   const mode = original.mode & 0o777;
   const owner = { uid: original.uid, gid: original.gid };
@@ -3507,19 +3527,8 @@ export async function repairOpenClawManagedPins(
   // r19 (Opus r17 NIT-2): the shared home-relative display (symlink-safe).
   console.log(`  - safety backup: ${homeRelativePath(home, backupPath)}`);
 
-  // 2. Strip co-present (latent) pins from deps AND managedPeerDependencies so
-  //    the reinstall re-derives them at the CURRENT override version, then
-  //    advance the stale shieldcortex lib pin. `workDeps` is the same object the
-  //    strip mutates in place; shieldcortex is never override-shadowed so it
-  //    survives the strip.
-  stripManagedPinsFromManifest(work, latentPins);
-  if (staleShieldcortex && selfVersion) workDeps.shieldcortex = selfVersion;
-  work.dependencies = workDeps;
+  // (Step 2, the strip and the replacement bytes, ran before the backup: r28.)
   const tmp = path.join(target.projectDir, `.package.json.repair-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
-  // r17: the exact bytes written, kept in memory; after the rename the gate
-  // requires the manifest to still hold them before every child.
-  const writtenText = JSON.stringify(work, null, 2) + '\n';
-  writtenSha256 = createHash('sha256').update(writtenText, 'utf-8').digest('hex');
   // r19 (Sol r17 B1): staging is a side effect in the live project too —
   // the full gate runs before the staged file is created.
   const beforeStage = sideEffectGate('before-stage');

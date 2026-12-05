@@ -1990,8 +1990,10 @@ export type ManagedManifestTarget =
  * names its managed project. PR A r27 (Sol r25 BLOCKER 2): only through the
  * same package-to-project relation as a live copy
  * ({@link managedProjectBindingOf}), proved without the missing leaf: for
- * each path the record names, the deepest EXISTING ancestor (walking up past
- * ENOENT only) must have the real path `<projects>/<P>` — a direct child of
+ * each path the record names, the deepest EXISTING entry (r28, Sol r26
+ * BLOCKER: walking up only past components whose `lstat` is ENOENT; that
+ * entry must be a real directory — not a link, dangling or not, and not a
+ * file) must have the real path `<projects>/<P>` — a direct child of
  * the contained projects folder — and the missing remainder must be,
  * lexically, exactly `node_modules/@drakon-systems/shieldcortex-realtime`
  * (the embedded package name's segments). Three answers:
@@ -2000,11 +2002,16 @@ export type ManagedManifestTarget =
  *    is gone too (the projects folder is the deepest existing ancestor and
  *    the rest is exactly `<P>/node_modules/<name>`), or the paths bind
  *    different projects (the caller's existing absence / disagreement rules);
- *  - `unknown`: an ancestor could not be resolved (any error but ENOENT), the
- *    projects folder cannot be trusted, or a path inside the projects folder
+ *  - `unknown`: an entry on the path exists but is not a real directory, an
+ *    `lstat` failed with anything but ENOENT, the surviving folder could not
+ *    be resolved, the projects folder cannot be trusted, or a path inside the projects folder
  *    is in any other position (an ancestor deeper or shallower than
  *    `<projects>/<P>`, another remainder). Never authorises a write.
  */
+/** r28 (Sol r26 BLOCKER): an entry on the named path exists but is not a plain folder. */
+export const DANGLING_ENTRY_DOUBT = 'the copy OpenClaw\'s install record names is gone, but an entry on its path still exists and is not a plain folder (a link, possibly dangling, or a file), so its managed project could not be identified';
+/** r28: an entry on the named path could not be inspected (an `lstat` error other than ENOENT). */
+export const DANGLING_UNINSPECTABLE_DOUBT = 'the copy OpenClaw\'s install record names is gone, and an entry on its path could not be inspected, so its managed project could not be identified';
 export const DANGLING_LAYOUT_DOUBT = 'the copy OpenClaw\'s install record names is gone, and its path is inside the managed npm projects folder but not at <project>/node_modules/@drakon-systems/shieldcortex-realtime under a project that still exists, so its managed project could not be identified';
 function danglingRecordProjectBinding(home: string, evidence: { selected: SelectedRealtimeInstall }): ManagedProjectBinding {
   const s = evidence.selected;
@@ -2019,21 +2026,34 @@ function danglingRecordProjectBinding(home: string, evidence: { selected: Select
   let outside = false;
   for (const dir of s.danglingDirs) {
     const lexical = path.resolve(dir);
+    // r28 (Sol r26 BLOCKER): "missing" means `lstat` ENOENT for every
+    // component counted in the missing remainder — never a `realpath`
+    // failure, which also covers an EXISTING entry that does not resolve (a
+    // dangling `node_modules` link). The first entry that exists in any form
+    // stops the walk, and it must be a real directory (not a link, not a
+    // file); any other `lstat` error is doubt.
     let ancestor: string | null = null;
-    let realAncestor = '';
+    let ancestorStat: fs.Stats | null = null;
     for (let cur = lexical; ; cur = path.dirname(cur)) {
       try {
-        realAncestor = fs.realpathSync(cur);
+        ancestorStat = fs.lstatSync(cur);
         ancestor = cur;
         break;
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-          return { state: 'unknown', reason: 'the managed project the install record names could not be resolved' };
-        }
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOTDIR' || code === 'ELOOP') return { state: 'unknown', reason: DANGLING_ENTRY_DOUBT };
+        if (code !== 'ENOENT') return { state: 'unknown', reason: DANGLING_UNINSPECTABLE_DOUBT };
       }
       if (path.dirname(cur) === cur) break;
     }
-    if (ancestor === null) return { state: 'unknown', reason: 'the managed project the install record names could not be resolved' };
+    if (ancestor === null || ancestorStat === null) return { state: 'unknown', reason: 'the managed project the install record names could not be resolved' };
+    if (ancestorStat.isSymbolicLink() || !ancestorStat.isDirectory()) return { state: 'unknown', reason: DANGLING_ENTRY_DOUBT };
+    let realAncestor: string;
+    try {
+      realAncestor = fs.realpathSync(ancestor);
+    } catch {
+      return { state: 'unknown', reason: 'the managed project the install record names could not be resolved' };
+    }
     const rel = path.relative(projects, realAncestor);
     if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
       outside = true;
