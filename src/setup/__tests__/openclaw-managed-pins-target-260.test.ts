@@ -681,7 +681,10 @@ describe.each(['new', 'legacy'] as const)('#260 r15: the managed-pin repair keep
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
 
     expect(result.status).toBe('failed');
-    expect(result.message).toMatch(/Could not write a safety backup .*could not keep the original owner.*so nothing was changed/);
+    // PR A r20 (Sol r18 SF1): only guaranteed facts — no managed rewrite and no child ran — then inspection.
+    expect(result.message).toMatch(/Could not write a safety backup .*could not keep the original owner.*; no managed rewrite and no child ran\./);
+    expect(result.message).not.toMatch(/left in place/);
+    expect(result.message).toContain("Inspect it read-only with `openclaw plugins list` and `openclaw config get plugins`.");
     expect(fs.readFileSync(manifest)).toEqual(bytes);
     expect(fs.readdirSync(selected.root).filter((f) => f.includes('.repair-backup-') || f.endsWith('.tmp'))).toEqual([]);
   });

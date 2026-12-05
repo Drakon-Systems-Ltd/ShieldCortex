@@ -4934,3 +4934,259 @@ describe('PR A r19: the staging write is gated and bound, side files kept in eve
     expect(line).toMatch(/^ {2}- safety backup: ~\/\.openclaw\/npm\/projects\/drakon-systems-shieldcortex-realtime-aaa\/package\.json\.repair-backup-\S+$/);
   });
 });
+
+describe('PR A r20: identity-checked cleanup at create, operational messages state only guaranteed facts, gate refusals from current evidence', () => {
+  const cfgFile = (): string => path.join(home, '.openclaw', 'openclaw.json');
+  const runner = (): string => path.join(home, 'fake-bin', 'openclaw');
+  const backups = (root: string): string[] => fs.readdirSync(root).filter((f) => f.startsWith('package.json.repair-backup-'));
+  const stagedFiles = (root: string): string[] => fs.readdirSync(root).filter((f) => f.startsWith('.package.json.repair-'));
+  type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+  const editConfig = (edit: (cfg: Json) => void): void => {
+    const cfg = JSON.parse(fs.readFileSync(cfgFile(), 'utf-8'));
+    edit(cfg);
+    put(cfgFile(), JSON.stringify(cfg));
+  };
+  const isBackup = (p: string): boolean => path.basename(p).startsWith('package.json.repair-backup-');
+  const isStaged = (p: string): boolean => path.basename(p).startsWith('.package.json.repair-');
+  /**
+   * The descriptor of the first exclusive (`wx`) create whose name `which`
+   * matches, and a hook on one fd-level call made on it (after the open, the
+   * create helper's chown / chmod / write / fsync), plus a close hook.
+   */
+  const onCreate = (
+    which: (p: string) => boolean,
+    hooks: { fchmod?: (file: string) => void; fsync?: (file: string) => void; closed?: (file: string) => void },
+  ): { file: () => string } => {
+    const open = fs.openSync;
+    const fchmod = fs.fchmodSync;
+    const fsync = fs.fsyncSync;
+    const close = fs.closeSync;
+    let fd: number | null = null;
+    let file = '';
+    jest.spyOn(fs, 'openSync').mockImplementation(((p: fs.PathLike, ...rest: unknown[]) => {
+      const got = (open as (...a: unknown[]) => number)(p, ...rest);
+      if (fd === null && rest[0] === 'wx' && which(String(p))) {
+        fd = got;
+        file = String(p);
+      }
+      return got;
+    }) as typeof fs.openSync);
+    jest.spyOn(fs, 'fchmodSync').mockImplementation(((f: number, m: fs.Mode) => {
+      if (f === fd && hooks.fchmod) hooks.fchmod(file);
+      return fchmod(f, m);
+    }) as typeof fs.fchmodSync);
+    jest.spyOn(fs, 'fsyncSync').mockImplementation(((f: number) => {
+      if (f === fd && hooks.fsync) hooks.fsync(file);
+      return fsync(f);
+    }) as typeof fs.fsyncSync);
+    jest.spyOn(fs, 'closeSync').mockImplementation(((f: number) => {
+      close(f);
+      if (f === fd) {
+        fd = null;
+        hooks.closed?.(file);
+      }
+    }) as typeof fs.closeSync);
+    return { file: () => file };
+  };
+  /** Put another file (a new inode) at `file`'s name, as another process could. */
+  const swapIn = (file: string, text: string): void => {
+    const side = `${file}.fixture`;
+    fs.writeFileSync(side, text);
+    fs.renameSync(side, file);
+  };
+  const eio = (call: string): Error => Object.assign(new Error(`EIO: i/o error, ${call}`), { code: 'EIO' });
+  const FOREIGN = '{"not":"this run\'s file"}\n';
+
+  // ── 1. Sol r18 B1: identity at create ──
+  it('Sol r18 B1 (staged): fsync fails after the staged name was swapped for another file — the other file survives, the message says the staged file was left in place unverified', async () => {
+    const p = matching(DRIFT, true);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    const seen = onCreate(isStaged, { fsync: (file) => { swapIn(file, FOREIGN); throw eio('fsync'); } });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(seen.file()).not.toBe('');
+    expect(result.status).toBe('failed');
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(fake.runs).toEqual([]);
+    // Not this run's file: never removed by it.
+    expect(fs.existsSync(seen.file())).toBe(true);
+    expect(fs.readFileSync(seen.file(), 'utf-8')).toBe(FOREIGN);
+    expect(result.message).toMatch(/^Could not write the project manifest \(EIO: i\/o error, fsync\); the manifest was not rewritten and no child ran\. Backup left at /);
+    expect(result.message).toContain(` The staged file at ${seen.file()} was left in place unverified.`);
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+  });
+  it('Sol r18 B1 (staged, control): fsync fails with no swap — this run\'s own staged file is removed, nothing is said to be left', async () => {
+    const p = matching(DRIFT, true);
+    const seen = onCreate(isStaged, { fsync: () => { throw eio('fsync'); } });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(seen.file()).not.toBe('');
+    expect(result.status).toBe('failed');
+    expect(fs.existsSync(seen.file())).toBe(false);
+    expect(stagedFiles(p.root)).toEqual([]);
+    expect(backups(p.root)).toHaveLength(1);
+    expect(fake.runs).toEqual([]);
+    expect(result.message).not.toContain('left in place');
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+  });
+  it('Sol r18 B1 (backup): chmod fails after the backup name was swapped for another file — the other file survives, the message says the backup file was left in place unverified', async () => {
+    const p = matching(DRIFT, true);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    const seen = onCreate(isBackup, { fchmod: (file) => { swapIn(file, FOREIGN); throw eio('fchmod'); } });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(seen.file()).not.toBe('');
+    expect(result.status).toBe('failed');
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(stagedFiles(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+    expect(fs.existsSync(seen.file())).toBe(true);
+    expect(fs.readFileSync(seen.file(), 'utf-8')).toBe(FOREIGN);
+    expect(result.message).toMatch(/^Could not write a safety backup of the project manifest \(EIO: i\/o error, fchmod\); no managed rewrite and no child ran\./);
+    expect(result.message).toContain(` The file at ${seen.file()} was left in place unverified (it may be a partial backup).`);
+    expect(result.message).not.toContain('nothing was changed');
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+  });
+  it('Sol r18 B1 (backup, control): fsync fails with no swap — this run\'s own backup file is removed, nothing is said to be left', async () => {
+    const p = matching(DRIFT, true);
+    const seen = onCreate(isBackup, { fsync: () => { throw eio('fsync'); } });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(seen.file()).not.toBe('');
+    expect(result.status).toBe('failed');
+    expect(fs.existsSync(seen.file())).toBe(false);
+    expect(backups(p.root)).toEqual([]);
+    expect(stagedFiles(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+    expect(result.message).toMatch(/^Could not write a safety backup of the project manifest \(EIO: i\/o error, fsync\); no managed rewrite and no child ran\./);
+    expect(result.message).not.toContain('left in place');
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+  });
+
+  // ── 2. Sol r18 SF1: operational messages ──
+  it('Sol r18 SF1 (read-back): the backup does not read back as the original bytes — "could not be verified", its path only as where it was written, no child, inspection', async () => {
+    const p = matching(DRIFT, true);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    const seen = onCreate(isBackup, { closed: (file) => fs.appendFileSync(file, ' ') });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(fake.runs).toEqual([]);
+    expect(result.message).toMatch(new RegExp(`^The safety backup written to ${seen.file().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} could not be verified \\(it did not read back as the bytes read earlier\\), so the manifest was not rewritten and no child ran\\.`));
+    expect(result.message).not.toContain('the file written is at');
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+  });
+  it('Sol r18 SF1 (staged check): the staged file cannot be inspected before the rename — "could not be verified", not "replaced or changed"; own staged file removed', async () => {
+    const p = matching(DRIFT, true);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    const lstat = fs.lstatSync;
+    let armed = '';
+    let failed = 0;
+    const seen = onCreate(isStaged, { closed: (file) => { armed = file; } });
+    jest.spyOn(fs, 'lstatSync').mockImplementation(((p2: fs.PathLike, ...rest: unknown[]) => {
+      if (armed !== '' && String(p2) === armed && failed === 0) {
+        failed++;
+        throw eio('lstat');
+      }
+      return (lstat as (...a: unknown[]) => fs.Stats)(p2, ...rest);
+    }) as typeof fs.lstatSync);
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(failed).toBe(1);
+    expect(result.status).toBe('failed');
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(fs.existsSync(seen.file())).toBe(false);
+    expect(fake.runs).toEqual([]);
+    expect(result.message).toMatch(/^The staged replacement of the managed project's package\.json could not be verified as the file this repair wrote, so the manifest was not rewritten\. A safety backup of the contents read earlier is at /);
+    expect(result.message).not.toContain('replaced or changed');
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+  });
+  it('Sol r18 SF1 (write error): the rename fails — the write-error message ends with the inspection hint; own staged file removed', async () => {
+    const p = matching(DRIFT, true);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    const rename = fs.renameSync;
+    jest.spyOn(fs, 'renameSync').mockImplementation(((from: fs.PathLike, to: fs.PathLike) => {
+      if (isStaged(String(from)) && String(to) === manifest) throw Object.assign(new Error('EXDEV: cross-device link not permitted, rename'), { code: 'EXDEV' });
+      return rename(from, to);
+    }) as typeof fs.renameSync);
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(stagedFiles(p.root)).toEqual([]);
+    expect(backups(p.root)).toHaveLength(1);
+    expect(fake.runs).toEqual([]);
+    expect(result.message).toMatch(/^Could not write the project manifest \(EXDEV: cross-device link not permitted, rename\); the manifest was not rewritten and no child ran\. Backup left at /);
+    expect(result.message).not.toContain('left in place');
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+  });
+
+  // ── 3. Sol r18 SF2: gate refusals from current evidence ──
+  const atHeader = (act: () => void): { fired: () => boolean } => {
+    let fired = false;
+    (console.log as unknown as jest.Mock).mockImplementation((...args: unknown[]) => {
+      if (!fired && String(args[0]).startsWith('Reconciling OpenClaw managed plugin pins')) {
+        fired = true;
+        act();
+      }
+    });
+    return { fired: () => fired };
+  };
+  it('Sol r18 SF2 (disabled fact): the entry is enabled by another process, then the index changes — the refusal does not say config still disables it', async () => {
+    const p = matching(DRIFT, false);
+    const other = project('drakon-systems-shieldcortex-realtime-bbb', SELF());
+    const cue = atHeader(() => {
+      editConfig((cfg) => { cfg.plugins.entries[ID].enabled = true; });
+      fs.rmSync(path.join(home, '.openclaw', 'state'), { recursive: true, force: true });
+      writeIndex(other.dir, SELF());
+    });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(cue.fired()).toBe(true);
+    expect(result.status).toBe('failed');
+    expect(backups(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+    expect(result.message).toContain('OpenClaw\'s install index no longer selects the copy checked before');
+    expect(result.message).not.toContain('OpenClaw config also disables the plugin');
+    expect(result.message).toContain('OpenClaw config disabled the plugin when this repair started.');
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+  });
+  it('Sol r18 SF2 (disabled fact, control): the entry stays disabled and the index changes — the fresh sample still disables it, so it says so', async () => {
+    matching(DRIFT, false);
+    const other = project('drakon-systems-shieldcortex-realtime-bbb', SELF());
+    atHeader(() => {
+      fs.rmSync(path.join(home, '.openclaw', 'state'), { recursive: true, force: true });
+      writeIndex(other.dir, SELF());
+    });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(result.message).toContain('OpenClaw config also disables the plugin.');
+    expect(result.message).not.toContain('when this repair started');
+  });
+  it('Sol r18 SF2 (target): the project resolver names a different project — the refusal says the project could not be rebound, not that its folder moved', async () => {
+    const p = matching(DRIFT, true);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    const other = project('drakon-systems-shieldcortex-realtime-bbb', SELF());
+    const cue = atHeader(() => {
+      put(path.join(home, '.openclaw', 'plugins', 'installs.json'), JSON.stringify({ installRecords: { [ID]: { version: SELF(), installPath: other.dir } } }));
+    });
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(cue.fired()).toBe(true);
+    expect(result.status).toBe('failed');
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(backups(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+    expect(result.message).toMatch(/^This repair could not rebind the managed project \(the project resolver now names a different project\), so /);
+    expect(result.message).not.toContain('folder moved');
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+  });
+});
