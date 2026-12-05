@@ -623,12 +623,98 @@ export const MANAGED_PIN_INSPECT_HINT = 'Inspect it read-only with `openclaw plu
  */
 export type ManagedPinIndexState = PluginInstallIndexState | { state: 'conflict'; why: string };
 
+/**
+ * PR A r12 (Sol r10 B2): would OpenClaw 2026.12.2 accept this install-record
+ * map? Its loader parses EVERY record with `StrictPluginInstallRecordSchema`
+ * (`.passthrough()`; managed-handoff-runtime.mjs :178759–178849, used at
+ * :180496/:180521); one record that fails makes the whole map invalid
+ * (`parsePluginInstallRecordMap` :180503–180511, `inspectPluginInstallRecordMap`
+ * :180513–180519; a present state without `installRecords` is invalid too,
+ * :180796–180800), and `requireLoadablePluginInstallRecordState` throws
+ * instead of using it or falling back (:181013–181015, via
+ * `loadInstalledPluginIndexInstallRecordsSync` :181020–181028). The schema:
+ * `source` is required and one of `npm`, `archive`, `path`, `clawhub`, `git`
+ * (`InstallSourceSchema` :178762–178768) or `marketplace` (:178826); every
+ * other field is optional, and when present must have its type: strings,
+ * the listed enums, string arrays, booleans, non-negative integers, the
+ * `contextEngineIdsByPlugin` record, the `acceptedSurface` strict object and
+ * the `sourceSnapshotDigests` map (:178769–178848). JSON `null` is not
+ * "absent" for an optional field. Unknown extra fields pass. Managed-pin
+ * evidence only; main's shared reader is unchanged.
+ */
+const NATIVE_INSTALL_SOURCES: ReadonlySet<string> = new Set(['npm', 'archive', 'path', 'clawhub', 'git', 'marketplace']);
+const NATIVE_RECORD_STRINGS = [
+  'spec', 'sourcePath', 'installPath', 'version', 'resolvedName', 'resolvedVersion', 'resolvedSpec', 'integrity', 'shasum',
+  'resolvedAt', 'installedAt', 'clawhubUrl', 'clawhubPackage', 'clawhubTrustScanStatus', 'clawhubTrustModerationState',
+  'clawhubTrustCheckedAt', 'clawhubTrustAcknowledgedAt', 'npmIntegrity', 'npmShasum', 'npmTarballName', 'clawpackSha256',
+  'clawpackManifestSha256', 'gitUrl', 'gitRef', 'gitCommit', 'marketplaceName', 'marketplaceSource', 'marketplacePlugin',
+  'acceptedSurfaceHash', 'acceptedSurfaceAt', 'acceptedSurfaceIntegrity',
+] as const;
+const NATIVE_RECORD_ENUMS: Record<string, readonly string[]> = {
+  clawhubFamily: ['code-plugin', 'bundle-plugin'],
+  clawhubChannel: ['official', 'community', 'private'],
+  clawhubTrustDisposition: ['clean', 'review-recommended', 'review-required', 'blocked'],
+  artifactKind: ['legacy-zip', 'npm-pack'],
+  artifactFormat: ['zip', 'tgz'],
+};
+const NATIVE_ACCEPTED_SURFACE_KEYS = ['channels', 'providers', 'tools', 'contracts', 'hooks', 'mcpServers', 'cliCommands', 'cliBackends', 'skills', 'dangerousConfigFlags'] as const;
+const NATIVE_DIGEST = /^[a-f0-9]{64}$/;
+
+function nativeInstallRecordValid(record: unknown): boolean {
+  if (!isPlainObject(record)) return false;
+  const has = (k: string): boolean => Object.prototype.hasOwnProperty.call(record, k);
+  const isStringArray = (v: unknown, nonEmpty = false): boolean =>
+    Array.isArray(v) && v.every((x) => typeof x === 'string' && (!nonEmpty || x.length > 0));
+  if (typeof record.source !== 'string' || !NATIVE_INSTALL_SOURCES.has(record.source)) return false;
+  for (const k of NATIVE_RECORD_STRINGS) if (has(k) && typeof record[k] !== 'string') return false;
+  for (const [k, allowed] of Object.entries(NATIVE_RECORD_ENUMS)) {
+    if (has(k) && (typeof record[k] !== 'string' || !allowed.includes(record[k] as string))) return false;
+  }
+  if (has('clawhubTrustReasons') && !isStringArray(record.clawhubTrustReasons)) return false;
+  for (const k of ['clawhubTrustPending', 'clawhubTrustStale']) if (has(k) && typeof record[k] !== 'boolean') return false;
+  for (const k of ['clawpackSpecVersion', 'clawpackSize']) {
+    if (has(k) && !(typeof record[k] === 'number' && Number.isSafeInteger(record[k]) && (record[k] as number) >= 0)) return false;
+  }
+  if (has('contextEngineIdsByPlugin')) {
+    const v = record.contextEngineIdsByPlugin;
+    if (!isPlainObject(v) || Object.entries(v).some(([key, ids]) => key.length === 0 || !isStringArray(ids, true))) return false;
+  }
+  if (has('acceptedSurface')) {
+    const v = record.acceptedSurface;
+    if (!isPlainObject(v)) return false;
+    const keys = Object.keys(v);
+    if (keys.some((k) => !(NATIVE_ACCEPTED_SURFACE_KEYS as readonly string[]).includes(k))) return false;
+    if (NATIVE_ACCEPTED_SURFACE_KEYS.some((k) => !isStringArray(v[k], true))) return false;
+  }
+  if (has('sourceSnapshotDigests')) {
+    const v = record.sourceSnapshotDigests;
+    if (!isPlainObject(v)) return false;
+    for (const [key, digest] of Object.entries(v)) {
+      if (key.length === 0 || !isPlainObject(digest)) return false;
+      const dk = Object.keys(digest);
+      if (dk.length !== 2 || typeof digest.contentDigest !== 'string' || typeof digest.dependencyClosureDigest !== 'string') return false;
+      if (!NATIVE_DIGEST.test(digest.contentDigest) || !NATIVE_DIGEST.test(digest.dependencyClosureDigest)) return false;
+    }
+  }
+  return true;
+}
+
+/** r12: the whole map, as OpenClaw's loader judges it (one bad record rejects all). */
+function nativeInstallRecordMapValid(records: unknown): boolean {
+  return isPlainObject(records) && Object.values(records).every(nativeInstallRecordValid);
+}
+
+const NATIVE_REJECTS_RECORDS = 'OpenClaw\'s install index holds an install record that OpenClaw rejects (a `source` it does not know, or a field of the wrong type), and OpenClaw does not load an index like that';
+
 export function readManagedPinIndex(home: string): ManagedPinIndexState {
   const layouts = readInstallIndexLayouts(home);
   if (layouts.state === 'unreadable') return { state: 'unreadable', why: layouts.why };
   const { machine, legacy } = layouts;
-  const asState = (r: InstallIndexRowRead): PluginInstallIndexState =>
-    r.state === 'ok' ? { state: 'ok', row: r.row } : { state: 'unreadable', why: r.why };
+  // r12 (Sol r10 B2): the index OpenClaw would load must be one its loader accepts.
+  const asState = (r: InstallIndexRowRead): ManagedPinIndexState =>
+    r.state !== 'ok'
+      ? { state: 'unreadable', why: r.why }
+      : nativeInstallRecordMapValid(r.row.installRecords) ? { state: 'ok', row: r.row } : { state: 'conflict', why: NATIVE_REJECTS_RECORDS };
   if (machine) {
     if (machine.state !== 'ok') return asState(machine);
     const mine = realtimeIndexAnswer(machine.row);

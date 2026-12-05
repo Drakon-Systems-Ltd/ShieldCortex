@@ -2849,6 +2849,11 @@ export async function repairOpenClawManagedPins(
   if (policy.state === 'excluded' && pinEvidence.read.state === 'unknown') {
     return { status: 'failed', message: `OpenClaw's plugin policy excludes the plugin (${POLICY_EXCLUSION_TEXT[policy.by]}); repair does not override that, so nothing was changed. Also, ${describeUnmeasuredPins(pinEvidence.read)}. ${MANAGED_PIN_INSPECT_HINT}` };
   }
+  // PR A r11 (Opus r9 NIT-1), r12 (Sol r10 SF2): a disabled entry the config
+  // states is kept beside every "could not be checked" refusal before the
+  // backup, as the exclusion is above — also when a manifest is present only
+  // as drift evidence (which copy is selected is unknown).
+  const disabledFact = policy.state === 'entry-disabled' ? ' OpenClaw config also disables the plugin.' : '';
   if (!manifest) {
     const read = pinEvidence.read;
     if (read.state === 'absent') {
@@ -2874,9 +2879,6 @@ export async function repairOpenClawManagedPins(
     // regular file (PR A r3, Sol B3: now judged before any verdict).
     // PR A r8 (Sol SF): a refusal for something it could not check advertises
     // no install; it ends with the read-only inspection.
-    // PR A r11 (Opus r9 NIT-1): a disabled entry the config states is kept
-    // beside the "could not be checked" refusal, as the exclusion is above.
-    const disabledFact = policy.state === 'entry-disabled' ? ' OpenClaw config also disables the plugin.' : '';
     if (read.state === 'unknown' && read.kind === 'not-plain') {
       return { status: 'failed', message: `${MANIFEST_NOT_PLAIN_REFUSAL}, so nothing was changed.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
     }
@@ -2938,7 +2940,7 @@ export async function repairOpenClawManagedPins(
   // PR A r8 (Sol SF): checked in this order, but never an (unpinned) install
   // suggestion: what could not be checked, then the read-only inspection.
   if (!pin) {
-    return { status: 'failed', message: `Could not read this CLI's exact version, so which build to install is unknown and nothing was changed${selectionDoubt ? `; also, ${selectionDoubt}` : ''}. ${MANAGED_PIN_INSPECT_HINT}` };
+    return { status: 'failed', message: `Could not read this CLI's exact version, so which build to install is unknown and nothing was changed${selectionDoubt ? `; also, ${selectionDoubt}` : ''}.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
   }
   const keep = assessRealtimeReplacement(evidence, pin);
   if (!keep.replace) {
@@ -2946,7 +2948,7 @@ export async function repairOpenClawManagedPins(
     // refusal's advice is the read-only inspection alone — never the forced
     // replacement it could not verify. r8: nor for any other unknown.
     if (evidence.selected.state === 'unknown' || keep.why === 'unknown') {
-      return { status: 'failed', message: `Realtime plugin ${keep.summary}; nothing was changed. ${MANAGED_PIN_INSPECT_HINT}` };
+      return { status: 'failed', message: `Realtime plugin ${keep.summary}; nothing was changed.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
     }
     return { status: 'failed', message: `Realtime plugin ${keep.summary}; nothing was changed. To replace it with v${pin}: \`${installCommand}\`.` };
   }
@@ -2968,7 +2970,7 @@ export async function repairOpenClawManagedPins(
       ? 'The plugin folders disagree: the managed project this repair would rewrite is not the one holding the copy OpenClaw selected'
       : MANIFEST_NOT_PLAIN_REFUSAL;
     // r8 (Sol SF): the target could not be bound — no install suggestion.
-    return { status: 'failed', message: `${why}, so nothing was changed. ${MANAGED_PIN_INSPECT_HINT}` };
+    return { status: 'failed', message: `${why}, so nothing was changed.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
   }
 
   console.log('Reconciling OpenClaw managed plugin pins (EOVERRIDE guard):');
@@ -3112,22 +3114,23 @@ export async function repairOpenClawManagedPins(
     ? ` Also, ${notEnabledText(policyAfter, configLabel)}.`
     : '';
   const changedNote = `Files were changed by this run (the managed manifest was rewritten and the reinstall ran); the manifest backup is kept at ${manifestPath}.repair-backup-${ts}.`;
+  const inspectAfter = `${changedNote} ${MANAGED_PIN_INSPECT_HINT}`;
   if (sample.selected.state === 'unknown') {
-    return { status: 'failed', message: `Reinstall exited 0, but could not tell which copy OpenClaw selected — ${sample.selected.why}.${policyFact} ${changedNote} ${MANAGED_PIN_INSPECT_HINT}` };
+    return { status: 'failed', message: `Reinstall exited 0, but could not tell which copy OpenClaw selected — ${sample.selected.why}.${policyFact} ${inspectAfter}` };
+  }
+  // PR A r12 (Sol r10 SF1): a policy that cannot be read after the install is
+  // the same doubt — no enable or config advice for a config it cannot read.
+  if (policyAfter.state === 'unknown') {
+    return { status: 'failed', message: `Reinstall exited 0, but the plugin's policy could not be checked afterwards: OpenClaw config could not be checked (${policyAfter.text}). ${inspectAfter}` };
   }
   const landed = landedVersionVerdict(selectedRealtimePluginVersion(sample.selected), pin);
-  if (!landed.ok) {
-    if (policyAfter.state !== 'enabled') {
-      const policyWhy = policyFact !== '' ? policyFact : ` Also, ${notEnabledText(policyAfter, configLabel)}.`;
-      return { status: 'failed', message: `Reinstall exited 0, but ${landed.summary}.${policyWhy} ${changedNote} ${MANAGED_PIN_INSPECT_HINT}` };
-    }
-    return { status: 'failed', message: `Reinstall exited 0, but ${landed.summary}. Run \`openclaw ${ranArgs.join(' ')}\` then \`openclaw gateway restart\`. Manifest backup: ${manifestPath}.repair-backup-${ts}` };
-  }
 
   // 6. Verify no residual drift. PR A (F6): in the managed manifest of the
   //    copy OpenClaw now selects, read tri-state — a manifest that is missing,
   //    cannot be read, or is not that project's own regular file is "not
   //    verified", never "no residual drift"; nor is any other project's.
+  //    r12 (Sol r10 SF1): judged BEFORE any version advice, and on the doubt
+  //    path (what changed, the backup, the known policy fact, inspection only).
   const after = readSelectedManagedManifest(home, sample);
   if (after.state !== 'present' || after.source !== 'selected') {
     const why = after.state === 'unknown' && after.why === 'manifest'
@@ -3137,7 +3140,18 @@ export async function repairOpenClawManagedPins(
         : after.state === 'absent' && after.why === 'not-managed'
           ? 'the copy OpenClaw selected is not in a managed npm project'
           : 'could not tell which copy OpenClaw selected, so which managed project to check is unknown';
-    return { status: 'failed', message: `Reinstall landed v${landed.version}, but the managed pins could not be verified afterwards: ${why}. The manifest backup from this run is kept beside it. Check it: \`shieldcortex doctor\`.` };
+    const lead = landed.ok ? `Reinstall landed v${landed.version}` : 'Reinstall exited 0';
+    // Path-free (as before r12): "kept beside it", not the backup's path.
+    return { status: 'failed', message: `${lead}, but the managed pins could not be verified afterwards: ${why}.${policyFact} Files were changed by this run (the managed manifest was rewritten and the reinstall ran); the manifest backup from this run is kept beside it. ${MANAGED_PIN_INSPECT_HINT}` };
+  }
+  // r11/r12: the reinstall advice for a wrong version only for a known
+  // selection (above), a verified project (above) and an enabling policy.
+  if (!landed.ok) {
+    if (policyAfter.state !== 'enabled') {
+      const policyWhy = policyFact !== '' ? policyFact : ` Also, ${notEnabledText(policyAfter, configLabel)}.`;
+      return { status: 'failed', message: `Reinstall exited 0, but ${landed.summary}.${policyWhy} ${inspectAfter}` };
+    }
+    return { status: 'failed', message: `Reinstall exited 0, but ${landed.summary}. Run \`openclaw ${ranArgs.join(' ')}\` then \`openclaw gateway restart\`. Manifest backup: ${manifestPath}.repair-backup-${ts}` };
   }
   const residual = findEoverrideRiskPins(after.manifest);
   if (residual.length > 0) {
@@ -3152,10 +3166,14 @@ export async function repairOpenClawManagedPins(
   //    refused a policy exclusion, so this never certifies an install that
   //    overrode one.)
   if (enableFailed !== null || policyAfter.state !== 'enabled') {
-    const why = enableFailed !== null
-      ? `\`openclaw plugins enable ${pluginId}\` failed (${enableFailed})`
-      : notEnabledText(policyAfter, configLabel);
-    const policyBlock = enableFailed === null && policyAfter.state === 'excluded';
+    // r12 (Sol r10 SF1): a known exclusion in the fresh config is reported
+    // as such even when the enable also failed — never enable advice then.
+    const policyBlock = policyAfter.state === 'excluded';
+    const why = policyBlock
+      ? `${notEnabledText(policyAfter, configLabel)}${enableFailed !== null ? `; \`openclaw plugins enable ${pluginId}\` also failed (${enableFailed})` : ''}`
+      : enableFailed !== null
+        ? `\`openclaw plugins enable ${pluginId}\` failed (${enableFailed})`
+        : notEnabledText(policyAfter, configLabel);
     const next = policyBlock
       ? `Change ${configLabel} if the plugin should load, then \`openclaw gateway restart\`, then \`shieldcortex doctor\` to confirm.`
       : `Run \`openclaw plugins enable ${pluginId}\`, then \`openclaw gateway restart\`, then \`shieldcortex doctor\` to confirm.`;
