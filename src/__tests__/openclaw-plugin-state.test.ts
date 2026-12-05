@@ -15,13 +15,14 @@ import {
 // fails these tests by assertion, not at import.
 import * as pluginState from '../integrations/openclaw-plugin-state.js';
 
-type ScopeReader = (home: string, env: NodeJS.ProcessEnv) => unknown;
+type ScopeReader = (home: string, env: NodeJS.ProcessEnv, probe?: unknown) => unknown;
 const scopeReader = (): ScopeReader => {
   const fn = (pluginState as Record<string, unknown>).resolveManagedPinScope;
   expect(typeof fn).toBe('function');
   return fn as ScopeReader;
 };
-const resolveManagedPinScope = (home: string, env: NodeJS.ProcessEnv): never => scopeReader()(home, env) as never;
+// r7: the third argument is the home decision's host reads (ignored before r7).
+const resolveManagedPinScope = (home: string, env: NodeJS.ProcessEnv, probe?: unknown): never => scopeReader()(home, env, probe) as never;
 import { readManagedManifestAt } from '../integrations/openclaw-realtime-install.js';
 
 /**
@@ -223,9 +224,14 @@ describe('realtime managed-project manifest + disabled-state helpers', () => {
     fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify(manifest, null, 2));
     return root;
   }
+  /**
+   * The home decision's host reads, all naming `h` (r7; ignored before r7):
+   * under Jest os.homedir() reads the runner's real env, not this suite's.
+   */
+  const agreeOn = (h: string) => ({ osHome: () => h, invokingHome: () => h, hasOpenClaw: (x: string) => fs.existsSync(path.join(x, '.openclaw')) });
   /** The policy in the default scope (HOME = `h`), whatever this process's env says (r5; before r5 there is no scope). */
   const policyOf = (h: string) => (typeof (pluginState as Record<string, unknown>).resolveManagedPinScope === 'function'
-    ? readRealtimePluginPolicy(h, resolveManagedPinScope(h, { HOME: h }))
+    ? readRealtimePluginPolicy(h, (resolveManagedPinScope as (...a: unknown[]) => ReturnType<typeof resolveManagedPinScope>)(h, { HOME: h }, agreeOn(h)))
     : (readRealtimePluginPolicy as (home: string) => ReturnType<typeof readRealtimePluginPolicy>)(h));
   function writeConfig(cfg: unknown): void {
     const dir = path.join(home, '.openclaw');
@@ -412,7 +418,8 @@ describe('realtime managed-project manifest + disabled-state helpers', () => {
       [{ ...H, OPENCLAW_HOME: '~' }, def],
       [{ ...H, OPENCLAW_HOME: path.join(home, 'alt') }, unknown(/^OPENCLAW_HOME points OpenClaw at a home other than the one it uses by default/)],
       [{ ...H, OPENCLAW_HOME: 'alt' }, unknown(/^OPENCLAW_HOME is a relative path, which OpenClaw resolves against its own working directory/)],
-      [{ HOME: path.join(home, 'other') }, unknown(/^this command is reading a home other than the one OpenClaw uses by default \(it runs under sudo, or with OPENCLAW_HOME set\)/)],
+      // r7: a HOME that is not the OS home / invoking home, with OpenClaw under one of them.
+      [{ HOME: path.join(home, 'other') }, unknown(/^this command and OpenClaw may use different homes \(HOME, the OS home and the invoking user's home are not all the same folder, as under sudo\)/)],
       [{ ...H, OPENCLAW_CONFIG_PATH: ' ~/.openclaw/openclaw.json ' }, def],
       [{ ...H, OPENCLAW_CONFIG_PATH: path.join(stateDir, 'openclaw.json') }, def],
       [{ ...H, OPENCLAW_CONFIG_PATH: '~/alt/oc.json' }, unknown(/^OPENCLAW_CONFIG_PATH names a config other than ~\/\.openclaw\/openclaw\.json/)],
@@ -427,8 +434,10 @@ describe('realtime managed-project manifest + disabled-state helpers', () => {
       // Stricter than OpenClaw (whose explicit state dir wins): any named profile is unknown.
       [{ ...H, OPENCLAW_STATE_DIR: stateDir, OPENCLAW_PROFILE: 'work' }, unknown(/^OPENCLAW_PROFILE selects a profile whose state is outside ~\/\.openclaw/)],
     ];
+    const scopeOf = resolveManagedPinScope as (...a: unknown[]) => ReturnType<typeof resolveManagedPinScope>;
+    const P = { osHome: () => home, invokingHome: () => home, hasOpenClaw: () => true };
     for (const [env, want] of cases) {
-      expect({ env, got: resolveManagedPinScope(home, env) }).toEqual({ env, got: want });
+      expect({ env, got: scopeOf(home, env, P) }).toEqual({ env, got: want });
     }
 
     // An alternate config is never read: the default file decides, or unknown.
@@ -436,12 +445,77 @@ describe('realtime managed-project manifest + disabled-state helpers', () => {
     const alt = path.join(home, 'alt', 'oc.json');
     fs.mkdirSync(path.dirname(alt), { recursive: true });
     fs.writeFileSync(alt, JSON.stringify({ plugins: { entries: { 'shieldcortex-realtime': { enabled: true } } } }));
-    expect(readRealtimePluginPolicy(home, resolveManagedPinScope(home, { ...H, OPENCLAW_CONFIG_PATH: '~/alt/oc.json' }))).toEqual(
+    expect(readRealtimePluginPolicy(home, scopeOf(home, { ...H, OPENCLAW_CONFIG_PATH: '~/alt/oc.json' }, P))).toEqual(
       expect.objectContaining({ state: 'unknown', cause: 'scope' }),
     );
     expect(policyOf(home)).toEqual({ state: 'excluded', by: 'denied' });
-    expect(readRealtimePluginPolicy(home, resolveManagedPinScope(home, { ...H, OPENCLAW_STATE_DIR: '/var/lib/openclaw' }))).toEqual(
+    expect(readRealtimePluginPolicy(home, scopeOf(home, { ...H, OPENCLAW_STATE_DIR: '/var/lib/openclaw' }, P))).toEqual(
       expect.objectContaining({ state: 'unknown', cause: 'scope' }),
     );
+  });
+
+  // PR A r7 (Sol B1): OPENCLAW_CONFIG_PATH is compared as a LITERAL path. With
+  // no state folder set, OpenClaw takes its npm and extensions folders from
+  // the folder that path is in, so an alias elsewhere that links to the
+  // default file is unknown; a literal spelling of the default is not.
+  it('resolveManagedPinScope: an OPENCLAW_CONFIG_PATH alias in another folder, linked to the default file, is unknown (cause override)', () => {
+    writeConfig({ plugins: { allow: ['shieldcortex-realtime'] } });
+    const alias = path.join(home, 'config-alias', 'openclaw.json');
+    fs.mkdirSync(path.dirname(alias), { recursive: true });
+    fs.symlinkSync(path.join(home, '.openclaw', 'openclaw.json'), alias);
+    const scopeOf = resolveManagedPinScope as (...a: unknown[]) => ReturnType<typeof resolveManagedPinScope>;
+    const P = agreeOn(home);
+    expect(scopeOf(home, { HOME: home, OPENCLAW_CONFIG_PATH: alias }, P)).toEqual({
+      state: 'unknown',
+      cause: 'override',
+      text: 'OPENCLAW_CONFIG_PATH names ~/.openclaw/openclaw.json through another path, and OpenClaw takes its plugin folders from the folder that path is in; this check reads only OpenClaw\'s default home, ~/.openclaw and ~/.openclaw/openclaw.json, so the plugin pins and policy were not checked',
+    });
+    // A folder link in the middle of the path counts the same way.
+    const dirAlias = path.join(home, 'oc-alias');
+    fs.symlinkSync(path.join(home, '.openclaw'), dirAlias);
+    expect(scopeOf(home, { HOME: home, OPENCLAW_CONFIG_PATH: path.join(dirAlias, 'openclaw.json') }, P)).toEqual(expect.objectContaining({ state: 'unknown', cause: 'override' }));
+    // Controls: the literal default, with or without `~`.
+    expect(scopeOf(home, { HOME: home, OPENCLAW_CONFIG_PATH: path.join(home, '.openclaw', 'openclaw.json') }, P)).toEqual(expect.objectContaining({ state: 'ok' }));
+    expect(scopeOf(home, { HOME: home, OPENCLAW_CONFIG_PATH: '~/.openclaw/openclaw.json' }, P)).toEqual(expect.objectContaining({ state: 'ok' }));
+  });
+
+  // PR A r7 (Sol SF1, Opus SHOULD-FIX-1 / NIT-1): ONE home decision. Homes
+  // that disagree with no OpenClaw under any of them are "not detected"
+  // (absent) — main's skip; with OpenClaw under one of them, unknown (cause
+  // home) for doctor's home and the repair's alike. An explicit non-default
+  // override stays cause override whatever the homes say.
+  it('resolveManagedPinScope: homes that disagree — absent with no OpenClaw anywhere, unknown (cause home) with OpenClaw under one; doctor and repair agree', () => {
+    const scopeOf = resolveManagedPinScope as (...a: unknown[]) => ReturnType<typeof resolveManagedPinScope>;
+    const other = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-r7-other-'));
+    try {
+      const has = new Set<string>();
+      const probe = (osHome: string, invoking: string) => ({ osHome: () => osHome, invokingHome: () => invoking, hasOpenClaw: (h: string) => has.has(h) });
+      const homeText = expect.stringMatching(/^this command and OpenClaw may use different homes/);
+
+      // Windows-shaped: HOME is not USERPROFILE (the OS home); doctor passes the OS home.
+      const win = { HOME: other, USERPROFILE: home };
+      expect(scopeOf(home, win, probe(home, home))).toEqual({ state: 'absent' });
+      has.add(other);
+      expect(scopeOf(home, win, probe(home, home))).toEqual({ state: 'unknown', cause: 'home', text: homeText });
+      has.clear();
+
+      // sudo-shaped: HOME and the OS home are root's (`home`), the invoking user's is `other`.
+      const sudo = { HOME: home };
+      const p = probe(home, other);
+      expect([scopeOf(home, sudo, p), scopeOf(other, sudo, p)]).toEqual([{ state: 'absent' }, { state: 'absent' }]);
+      has.add(other); // OpenClaw only under the invoking user
+      expect([scopeOf(home, sudo, p), scopeOf(other, sudo, p)]).toEqual([
+        { state: 'unknown', cause: 'home', text: homeText },
+        { state: 'unknown', cause: 'home', text: homeText },
+      ]);
+      has.clear();
+
+      // An explicit non-default override is `override`, also with no OpenClaw anywhere.
+      expect(scopeOf(home, { ...sudo, OPENCLAW_STATE_DIR: '/var/lib/openclaw' }, p)).toEqual(expect.objectContaining({ state: 'unknown', cause: 'override' }));
+      // Control: every candidate the same folder.
+      expect(scopeOf(home, sudo, probe(home, home))).toEqual({ state: 'ok', home, configPath: path.join(home, '.openclaw', 'openclaw.json') });
+    } finally {
+      fs.rmSync(other, { recursive: true, force: true });
+    }
   });
 });

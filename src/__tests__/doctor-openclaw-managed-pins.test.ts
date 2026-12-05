@@ -2,7 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it } from '@jest/globals';
+import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { checkOpenClawManagedPinDrift } from '../cli/doctor.js';
 
 /**
@@ -23,8 +23,13 @@ describe('doctor — OpenClaw managed-pin drift / disabled realtime plugin', () 
     home = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-ocpins-'));
     savedHome = process.env.HOME;
     process.env.HOME = home;
+    // PR A r7: the OS home is a candidate in the one home decision; under
+    // Jest os.homedir() would read the runner's real env, so it reads HOME
+    // as it does on POSIX.
+    jest.spyOn(os, 'homedir').mockImplementation(() => process.env.HOME ?? '');
   });
   afterEach(() => {
+    jest.restoreAllMocks();
     if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
     fs.rmSync(home, { recursive: true, force: true });
   });
@@ -120,8 +125,13 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
     home = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-ocpins-r12-'));
     savedHome = process.env.HOME;
     process.env.HOME = home;
+    // PR A r7: the OS home is a candidate in the one home decision; under
+    // Jest os.homedir() would read the runner's real env, so it reads HOME
+    // as it does on POSIX.
+    jest.spyOn(os, 'homedir').mockImplementation(() => process.env.HOME ?? '');
   });
   afterEach(() => {
+    jest.restoreAllMocks();
     if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
     fs.rmSync(home, { recursive: true, force: true });
   });

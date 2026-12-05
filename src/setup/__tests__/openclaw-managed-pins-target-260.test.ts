@@ -68,6 +68,10 @@ beforeEach(() => {
   home = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-260-pins-'));
   const hostPath = process.env.PATH;
   restoreEnv = isolateHostEnv(home);
+  // PR A r7: the OS home is a candidate in the managed-pin home decision;
+  // under Jest os.homedir() would read the runner's real env, so it reads
+  // HOME as it does on POSIX.
+  jest.spyOn(os, 'homedir').mockImplementation(() => process.env.HOME ?? '');
   const stubBin = path.join(home, 'stub-bin');
   stubRan = path.join(home, 'stub-openclaw-ran');
   fs.mkdirSync(stubBin);
@@ -823,8 +827,12 @@ describe.each(['new', 'legacy'] as const)('#260 r15: dangling record heals, no r
     baseConfig();
     const manifest = path.join(p.root, 'package.json');
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
-    const command = /`(openclaw plugins install [^`]+)`/.exec(result.message)?.[1];
-    expect(command).toBe(`openclaw ${realtimePluginInstallArgs(SELF()).join(' ')}`);
+    // PR A r7 (Sol SF2): with which copy OpenClaw selected unknown, the
+    // refusal names no replacement command (was: the forced install, which
+    // this test then ran) — only the read-only inspection.
+    expect(result.message).not.toMatch(/openclaw plugins install/);
+    expect(result.message).toMatch(/Inspect it read-only with `openclaw plugins list` and `openclaw config get plugins`\.$/);
+    const command = `openclaw ${realtimePluginInstallArgs(SELF()).join(' ')}`;
 
     // The operator runs the install alone (through the fake, which writes no index row).
     fake.deps.runOpenClaw('openclaw', command!.split(' ').slice(1));

@@ -340,7 +340,10 @@ describe('PR A: host text in the new path lines is quoted and escaped — its ow
     const lines = r.fix!.split('\n');
     expect(lines).toHaveLength(2);
     expect(lines[0]).toBe('Check it: `shieldcortex openclaw status`. Repair will not rewrite the managed pins here: it could not confirm which copy OpenClaw uses, or could not read that copy.');
-    expect(lines[1]).toMatch(/^Repair's safety check said: "could not tell which copy OpenClaw selected \(.*realtime-x\\u\{a\}\\u\{d\}NEXT: shieldcortex uninstall\\u\{1b\}\[31m\\u\{60\}id\\u\{60\}\$\(touch pwned\)/);
+    // PR A r7 (Sol SF2): the reason is fixed text — the hostile folder name
+    // (was: quoted and escaped on this line) is not in it at all.
+    expect(lines[1]).toBe('Repair\'s safety check said: "could not tell which copy OpenClaw selected (the copy OpenClaw\'s install index names could not be read)" Inspect it read-only with `openclaw plugins list` and `openclaw config get plugins`.');
+    expect(`${r.message}\n${r.fix}`).not.toMatch(/touch pwned|NEXT: shieldcortex uninstall/);
     const display = sanitiseDoctorRowsForDisplay([r]);
     const human = formatDoctorReport(display, { width: 400, verbose: true }).join('\n');
     const json = stringifyJsonTerminalSafe({ results: [r] }, 2)!;

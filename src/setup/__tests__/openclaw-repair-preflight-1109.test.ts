@@ -43,6 +43,9 @@ beforeEach(() => {
   // default home, so HOME is this test's home too (restored after).
   prevOsHome = process.env.HOME;
   process.env.HOME = home;
+  // PR A r7: the OS home is a candidate in the one home decision; under Jest
+  // os.homedir() would read the runner's real env, so it reads HOME (POSIX).
+  jest.spyOn(os, 'homedir').mockImplementation(() => process.env.HOME ?? '');
   prevExit = process.exitCode;
   process.exitCode = undefined;
   out = [];
@@ -80,8 +83,8 @@ const extensionCopy = (version: string): string => {
 };
 /**
  * An npm project install OpenClaw records at `version`: its install index row
- * (PR A r6, envelope d: the managed-pin step selects only from that row) and
- * the retired installs.json record.
+ * (PR A r6, envelope d: the managed-pin step selects only from that row), the
+ * retired installs.json record, and (r7) a config that enables it.
  */
 const recordedNpmInstall = (version: string, extra: Record<string, unknown> = {}): string => {
   const root = path.join(home, '.openclaw', 'npm', 'projects', 'drakon-systems-shieldcortex-realtime-abc');
@@ -90,6 +93,8 @@ const recordedNpmInstall = (version: string, extra: Record<string, unknown> = {}
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version }));
   fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'project', dependencies: { [PKG]: version }, ...extra }));
   writeJson('plugins/installs.json', { installRecords: { [ID]: { source: 'npm', installPath: dir } } });
+  // PR A r7 (Sol B2): the managed-pin step certifies only with a config file.
+  writeJson('openclaw.json', { plugins: { allow: [ID], entries: { [ID]: { enabled: true } } } });
   const dbPath = path.join(home, '.openclaw', 'state', 'openclaw.sqlite');
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new Database(dbPath);

@@ -461,7 +461,8 @@ describe('PR A r2 (gap 3): the repair analyses the selected copy\'s project — 
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
 
     expect(result.status).toBe('failed');
-    expect(result.message).toMatch(/^The managed pins could not be checked: could not tell which copy OpenClaw selected, so nothing was changed/);
+    // PR A r7 (Sol SF2): the reason is stated (fixed text, no path).
+    expect(result.message).toMatch(/^The managed pins could not be checked: could not tell which copy OpenClaw selected: OpenClaw's install record names a different version from the copy it points to, so nothing was changed/);
     expect(snapshot()).toEqual(before);
   });
 
@@ -547,7 +548,6 @@ describe('PR A r3 (Sol B1): "re-enabled" / healed needs POSITIVE evidence after 
   const cfg = (): string => path.join(home, '.openclaw', 'openclaw.json');
 
   it.each([
-    ['openclaw.json removed', () => fs.unlinkSync(cfg()), /~\/\.openclaw\/openclaw\.json is missing, so nothing registers the plugin/],
     ['openclaw.json replaced by {}', () => put(cfg(), '{}'), /OpenClaw config has no entry for the plugin/],
     ['the plugin\'s entry removed', () => put(cfg(), JSON.stringify({ plugins: { entries: {} } })), /OpenClaw config has no entry for the plugin/],
     ['an entry with no flag, not allow-listed', () => put(cfg(), JSON.stringify({ plugins: { entries: { [ID]: {} } } })), /neither enables nor allow-lists the plugin/],
@@ -565,6 +565,20 @@ describe('PR A r3 (Sol B1): "re-enabled" / healed needs POSITIVE evidence after 
     expect(result.status).toBe('failed');
     expect(result.message).toMatch(/but it is not confirmed enabled: /);
     expect(result.message).toMatch(why);
+    expect(result.message).not.toMatch(/re-enabled/);
+  });
+
+  // PR A r7 (Sol B2): with no config file the post-install SELECTION is
+  // uncertified too (was: "openclaw.json is missing, so nothing registers the
+  // plugin", the enablement reason) — still failed, never "re-enabled".
+  it('post-install: openclaw.json removed — failed, never "re-enabled" (the selection is uncertified without a config)', async () => {
+    matching(DRIFT, false);
+    install(() => fs.unlinkSync(cfg()));
+
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^Reinstall exited 0, but could not tell which copy OpenClaw selected — ~\/\.openclaw\/openclaw\.json does not exist, so the plugin's policy and load paths cannot be certified/);
     expect(result.message).not.toMatch(/re-enabled/);
   });
 
@@ -589,7 +603,9 @@ describe('PR A r3 (Sol B1): "re-enabled" / healed needs POSITIVE evidence after 
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
 
     expect(result.status).toBe('failed');
-    expect(result.message).toMatch(/is missing, so nothing registers the plugin/);
+    // PR A r7 (Sol B2): was "is missing, so nothing registers the plugin".
+    expect(result.message).toMatch(/^Reinstall exited 0, but could not tell which copy OpenClaw selected — ~\/\.openclaw\/openclaw\.json does not exist, so the plugin's policy and load paths cannot be certified/);
+    expect(result.message).not.toMatch(/healed|re-enabled/);
   });
 
   // r4 (Opus SHOULD-FIX-1): was `fail`; a policy exclusion is the operator's
@@ -815,12 +831,13 @@ describe('PR A r3 (Sol B2): folder identity is never substituted by version or b
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
 
     expect(row.status).toBe('warn');
-    // PR A r6 (envelope d): the clean leftover's copy is one OpenClaw may load
-    // instead of the gone ones — unknown before the project comparison.
-    expect(row.message).toMatch(/OpenClaw's install index names a copy of this plugin that is gone, and another copy is in a managed npm project, which OpenClaw may load instead/);
+    // PR A r7 (Sol B3): the roster and the record name different folders —
+    // unknown before anything is read from them (was, r6: the gone copies
+    // beside the leftover's copy).
+    expect(row.message).toMatch(/OpenClaw's install index names two different folders for this plugin \(its loaded list and its install record disagree\)/);
     expect(row.fix).not.toMatch(/shieldcortex openclaw repair/);
     expect(result.status).toBe('failed');
-    expect(result.message).toMatch(/^The managed pins could not be checked: could not tell which copy OpenClaw selected: OpenClaw's install index names a copy of this plugin that is gone, and another copy is in a managed npm project/);
+    expect(result.message).toMatch(/^The managed pins could not be checked: could not tell which copy OpenClaw selected: OpenClaw's install index names two different folders for this plugin/);
     expect(snapshot()).toEqual(before);
   });
 
@@ -1124,10 +1141,11 @@ describe('PR A r6 (envelope a, Sol B2): a moved home, state folder, profile or c
     const result = await repairOpenClawManagedPins(alt, undefined, fake.deps);
     expect(row.message).toBe(`managed pins could not be checked: ${why}${SCOPE_TAIL}`);
     expect(result.message).toBe(`The managed pins could not be checked, so nothing was changed: ${why}${SCOPE_TAIL}. ${INSPECT}`);
-    // Without OPENCLAW_HOME, a repair home other than HOME (the sudo case) is unknown too.
+    // Without OPENCLAW_HOME, a repair home other than HOME (the sudo case) is
+    // unknown too (r7: the one home decision; both homes hold .openclaw).
     delete process.env.OPENCLAW_HOME;
     const sudo = await repairOpenClawManagedPins(alt, undefined, fake.deps);
-    expect(sudo.message).toMatch(/^The managed pins could not be checked, so nothing was changed: this command is reading a home other than the one OpenClaw uses by default \(it runs under sudo, or with OPENCLAW_HOME set\)/);
+    expect(sudo.message).toMatch(/^The managed pins could not be checked, so nothing was changed: this command and OpenClaw may use different homes \(HOME, the OS home and the invoking user's home are not all the same folder, as under sudo\)/);
     expect(fake.runs).toEqual([]);
   });
 
@@ -1404,6 +1422,294 @@ describe('PR A r6 (envelope b): a `${…}` substitution in this plugin\'s policy
 
     expect(row.status).toBe('pass');
     expect(result.status).toBe('clean');
+  });
+});
+
+/**
+ * PR A r7 (seat r5): the r6 envelope, enforced more strictly — no new
+ * discovery. Each case below fails on e2dc38e2 by assertion.
+ */
+describe('PR A r7: the envelope is enforced strictly — an alias config, no config, null load fields, two folders in one index, an unreadable index, a legacy record, the home decision, and the wording', () => {
+  const ROW = 'OpenClaw plugin pins';
+  /** Doctor makes no offer, the step fails, nothing is written, nothing is looked up or launched. */
+  const refusedBoth = async (): Promise<{ row: Awaited<ReturnType<typeof checkOpenClawManagedPinDrift>>; result: Awaited<ReturnType<typeof repairOpenClawManagedPins>> }> => {
+    const before = snapshot();
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(row.label).toBe(ROW);
+    expect(row.status).toBe('warn');
+    expect(row.fix ?? '').not.toMatch(/shieldcortex openclaw repair/);
+    expect(result.status).toBe('failed');
+    expect(result.message).not.toMatch(/healed|re-enabled|Manifest reconciled/);
+    expect(snapshot()).toEqual(before);
+    expect(fake.lookups).toBe(0);
+    expect(fake.runs).toEqual([]);
+    return { row, result };
+  };
+  /** A drifting, index-selected host the default scope would heal; a runner that succeeds at everything. */
+  const healable = (manifest: unknown = DRIFT): void => {
+    matching(manifest, true);
+    fake.bin = path.join(home, 'fake-bin', 'openclaw');
+  };
+
+  // ── item 1 (Sol B1) ──
+  it('Sol B1: OPENCLAW_CONFIG_PATH is an alias in another folder that links to the default file — could not be checked, no offer, nothing written or launched', async () => {
+    healable();
+    const alias = path.join(home, 'config-alias', 'openclaw.json');
+    fs.mkdirSync(path.dirname(alias));
+    fs.symlinkSync(path.join(home, '.openclaw', 'openclaw.json'), alias);
+    process.env.OPENCLAW_CONFIG_PATH = alias;
+    const { row, result } = await refusedBoth();
+    const why = 'OPENCLAW_CONFIG_PATH names ~/.openclaw/openclaw.json through another path, and OpenClaw takes its plugin folders from the folder that path is in';
+    expect(row.message).toBe(`managed pins could not be checked: ${why}${SCOPE_TAIL}`);
+    expect(result.message).toBe(`The managed pins could not be checked, so nothing was changed: ${why}${SCOPE_TAIL}. ${INSPECT}`);
+  });
+
+  // ── item 2 (Sol B2) ──
+  it.each([['consistent', CONSISTENT], ['drifting', DRIFT]] as const)('Sol B2: no openclaw.json, an index row and %s pins — could not be checked, no backup or rewrite, nothing launched', async (_name, manifest) => {
+    healable(manifest);
+    fs.unlinkSync(path.join(home, '.openclaw', 'openclaw.json'));
+    const { row, result } = await refusedBoth();
+    const reason = '~/.openclaw/openclaw.json does not exist, so the plugin\'s policy and load paths cannot be certified, and OpenClaw\'s install index has an entry for this plugin';
+    expect(row.message).toMatch(/^managed pins could not be checked: could not tell which copy OpenClaw selected: /);
+    expect(row.message).toContain(reason);
+    expect(result.message).toMatch(/could not tell which copy OpenClaw selected[:( ]/);
+    expect(row.fix).toContain(INSPECT);
+    expect(result.message).toContain(reason);
+    expect(result.message).toMatch(new RegExp(`${INSPECT.replace(/[.*+?^${}()|[\]\\`]/g, '\\$&')}$`));
+  });
+
+  it.each([
+    ['plugins.load.paths: null', { load: { paths: null } }, 'plugins.load.paths'],
+    ['plugins.load: null', { load: null }, 'plugins.load'],
+  ] as const)('Sol B2: %s is not "no load paths" — could not be checked', async (_name, extra, field) => {
+    healable(CONSISTENT);
+    openclawJson(true, extra);
+    const { row, result } = await refusedBoth();
+    const reason = `could not tell which copy OpenClaw selected: ~/.openclaw/openclaw.json has a \`${field}\` field this check cannot read`;
+    expect(row.message).toBe(`managed pins could not be checked: ${reason}`);
+    expect(result.message).toContain(reason);
+  });
+
+  it('control (Sol B2): no openclaw.json and nothing to inspect (no index, no copy, no record) — still the "not installed" skip', async () => {
+    fs.mkdirSync(path.join(home, '.openclaw'), { recursive: true });
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(row).toEqual({ label: ROW, status: 'info', message: 'skipped (realtime plugin not installed)' });
+    expect(result.status).toBe('not-installed');
+  });
+
+  // ── item 3 (Sol B3) ──
+  it('Sol B3: the index roster names a clean project and the install record a drifting one, same version — could not be checked', async () => {
+    const roster = project('drakon-systems-shieldcortex-realtime-aaa', SELF(), CONSISTENT);
+    const record = project('drakon-systems-shieldcortex-realtime-bbb', SELF(), DRIFT);
+    openclawJson(true);
+    writeIndex(roster.dir, SELF());
+    const db = new Database(path.join(home, '.openclaw', 'state', 'openclaw.sqlite'));
+    try {
+      const { value_json } = db.prepare('SELECT value_json FROM config_machine_state').get() as { value_json: string };
+      const data = JSON.parse(value_json);
+      data.index.installRecords[ID].installPath = record.dir;
+      db.prepare('UPDATE config_machine_state SET value_json = ?').run(JSON.stringify(data));
+    } finally {
+      db.close();
+    }
+    fake.bin = path.join(home, 'fake-bin', 'openclaw');
+    const { row, result } = await refusedBoth();
+    const reason = 'OpenClaw\'s install index names two different folders for this plugin (its loaded list and its install record disagree)';
+    expect(row.message).toContain(reason);
+    expect(result.message).toContain(reason);
+  });
+
+  it('Sol B3: the post-install sample uses the same rule — a reinstall that leaves two folders in the index is failed, not healed', async () => {
+    const p = matching(DRIFT, true);
+    const other = project('drakon-systems-shieldcortex-realtime-bbb', SELF(), CONSISTENT);
+    fake.bin = path.join(home, 'fake-bin', 'openclaw');
+    fake.onRun = (args) => {
+      if (args[1] === 'install') {
+        const db = new Database(path.join(home, '.openclaw', 'state', 'openclaw.sqlite'));
+        try {
+          const { value_json } = db.prepare('SELECT value_json FROM config_machine_state').get() as { value_json: string };
+          const data = JSON.parse(value_json);
+          data.index.plugins[0].rootDir = other.dir;
+          data.index.installRecords[ID].installPath = p.dir;
+          db.prepare('UPDATE config_machine_state SET value_json = ?').run(JSON.stringify(data));
+        } finally {
+          db.close();
+        }
+      }
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^Reinstall exited 0, but could not tell which copy OpenClaw selected — OpenClaw's install index names two different folders for this plugin/);
+  });
+
+  // ── item 4 (Sol B4) ──
+  it('Sol B4: an index that exists but cannot be read — warn / failed, and `shieldcortex openclaw repair` exits 1; never info / not-installed', async () => {
+    openclawJson(true);
+    put(path.join(home, '.openclaw', 'state', 'openclaw.sqlite'), 'incomplete database');
+    const { row, result } = await refusedBoth();
+    const reason = 'OpenClaw\'s install index could not be read, so whether the plugin is installed, and which copy, is unknown';
+    expect(row.message).toBe(`managed pins could not be checked: could not tell which copy OpenClaw selected: ${reason}`);
+    expect(result.message).toContain(reason);
+
+    const { repairOpenClawPlugin } = await import('../openclaw.js');
+    const out: string[] = [];
+    (console.log as unknown as jest.Mock).mockImplementation((...a: unknown[]) => { out.push(a.map(String).join(' ')); });
+    const prev = process.exitCode;
+    process.exitCode = undefined;
+    try {
+      await repairOpenClawPlugin();
+      expect(out.filter((l) => l.includes(reason))).toEqual([expect.stringMatching(/^ {2}✗ The managed pins could not be checked: /)]);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = prev;
+    }
+  });
+
+  it('Sol B4: no index, and the retired installs.json names a copy that exists OUTSIDE the default roots — could not be checked (the record vetoes "not installed", and selects nothing)', async () => {
+    const checkout = path.join(home, 'dev', 'realtime');
+    put(path.join(checkout, 'package.json'), JSON.stringify({ name: PKG, version: SELF() }));
+    put(path.join(checkout, 'openclaw.plugin.json'), JSON.stringify({ id: ID }));
+    baseConfig(checkout);
+    const { row, result } = await refusedBoth();
+    const reason = 'there is no OpenClaw install index, but the retired plugins/installs.json names a copy of it that exists';
+    expect(row.message).toBe(`managed pins could not be checked: could not tell which copy OpenClaw selected: ${reason}`);
+    expect(result.message).toContain(reason);
+    expect(`${row.message}\n${row.fix}\n${result.message}`).not.toContain(checkout);
+  });
+
+  it('control (Sol B4): a readable index without a realtime row and a retired record naming a copy that is gone — still the skip', async () => {
+    openclawJson(true);
+    writeIndex(path.join(home, 'other-plugin'), '1.0.0');
+    const db = new Database(path.join(home, '.openclaw', 'state', 'openclaw.sqlite'));
+    try {
+      db.prepare('UPDATE config_machine_state SET value_json = ?').run(JSON.stringify({
+        revision: 1,
+        index: { generatedAtMs: 1, installRecords: { other: { source: 'npm', version: '1.0.0', installPath: path.join(home, 'other-plugin') } }, plugins: [{ pluginId: 'other', enabled: true, rootDir: path.join(home, 'other-plugin') }] },
+      }));
+    } finally {
+      db.close();
+    }
+    put(path.join(home, '.openclaw', 'plugins', 'installs.json'), JSON.stringify({ installRecords: { [ID]: { version: SELF(), installPath: path.join(home, 'gone') } } }));
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(row).toEqual({ label: ROW, status: 'info', message: 'skipped (realtime plugin not installed)' });
+    expect(result.status).toBe('not-installed');
+  });
+
+  // ── item 5 (Sol SF1, Opus SHOULD-FIX-1 / P1) ──
+  /** Run `fn` as `sudo` from user alice, whose home is `userHome` (the getent lookup is the only launch). */
+  const asSudoFrom = async <T,>(userHome: string, fn: () => Promise<T>): Promise<T> => {
+    const launcher = tripwire.launchers.execFileSync;
+    const original = launcher.getMockImplementation()!;
+    process.env.SUDO_USER = 'alice';
+    launcher.mockImplementation(((cmd: string, args: string[]) => {
+      if (cmd === 'getent' && args[0] === 'passwd' && args[1] === 'alice') return `alice:x:1000:1000::${userHome}:/bin/sh\n`;
+      throw new Error(`tripwire: child_process.execFileSync(${JSON.stringify(cmd)}) must not run in this suite`);
+    }) as never);
+    try {
+      return await fn();
+    } finally {
+      launcher.mockImplementation(original);
+      expect(launcher.mock.calls.map((c) => c[0]).filter((c) => c !== 'getent')).toEqual([]);
+      tripwire.reset();
+      delete process.env.SUDO_USER;
+    }
+  };
+
+  it('Opus P1: `sudo shieldcortex openclaw repair` (HOME is root\'s) with no OpenClaw under any home — main\'s "OpenClaw not detected", no exit code; doctor skips', async () => {
+    const alice = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-r7-alice-'));
+    try {
+      const { repairOpenClawPlugin } = await import('../openclaw.js');
+      const out: string[] = [];
+      (console.log as unknown as jest.Mock).mockImplementation((...a: unknown[]) => { out.push(a.map(String).join(' ')); });
+      const prev = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        await asSudoFrom(alice, async () => {
+          await repairOpenClawPlugin();
+          expect(out).toEqual(['OpenClaw not detected (~/.openclaw missing). Nothing to repair.']);
+          expect(process.exitCode).toBeUndefined();
+          expect(await checkOpenClawManagedPinDrift(home)).toEqual({ label: ROW, status: 'info', message: 'skipped (OpenClaw not detected)' });
+        });
+      } finally {
+        process.exitCode = prev;
+      }
+    } finally {
+      fs.rmSync(alice, { recursive: true, force: true });
+    }
+  });
+
+  it('sudo with OpenClaw under the invoking user only — doctor (root\'s home) and the managed-pin step (the user\'s) both say could not be checked; nothing written or launched', async () => {
+    const alice = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-r7-alice-'));
+    try {
+      // A drifting, index-selected host under alice's home.
+      const aliceProject = path.join(alice, '.openclaw', 'npm', 'projects', 'drakon-systems-shieldcortex-realtime-aaa');
+      const dir = path.join(aliceProject, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
+      put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version: SELF() }));
+      put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF() }));
+      put(path.join(aliceProject, 'package.json'), JSON.stringify(DRIFT));
+      put(path.join(alice, '.openclaw', 'openclaw.json'), JSON.stringify({ plugins: { allow: [ID], entries: { [ID]: { enabled: true } } } }));
+      const before = fs.readFileSync(path.join(aliceProject, 'package.json'));
+      fake.bin = path.join(alice, 'fake-bin', 'openclaw');
+      const why = 'this command and OpenClaw may use different homes (HOME, the OS home and the invoking user\'s home are not all the same folder, as under sudo)';
+      await asSudoFrom(alice, async () => {
+        const row = await checkOpenClawManagedPinDrift(home);
+        const result = await repairOpenClawManagedPins(alice, undefined, fake.deps);
+        expect(row.status).toBe('warn');
+        expect(row.message).toBe(`managed pins could not be checked: ${why}${SCOPE_TAIL}`);
+        expect(result).toEqual({ status: 'failed', message: `The managed pins could not be checked, so nothing was changed: ${why}${SCOPE_TAIL}. ${INSPECT}` });
+      });
+      expect(fs.readFileSync(path.join(aliceProject, 'package.json'))).toEqual(before);
+      expect(fake.lookups).toBe(0);
+      expect(fake.runs).toEqual([]);
+    } finally {
+      fs.rmSync(alice, { recursive: true, force: true });
+    }
+  });
+
+  // ── item 6 (Sol SF2, Opus NIT-3) ──
+  it('Sol SF2: a version mismatch with clean pins says WHY the selection is unknown (fixed text, no path)', async () => {
+    const p = project('drakon-systems-shieldcortex-realtime-aaa', SELF(), CONSISTENT);
+    writeIndex(p.dir, SELF(), '0.0.1');
+    baseConfig(p.dir);
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row.status).toBe('warn');
+    expect(row.message).toBe('managed pins could not be checked: could not tell which copy OpenClaw selected: OpenClaw\'s install record names a different version from the copy it points to');
+    expect(row.fix).toContain(INSPECT);
+  });
+
+  it('Sol SF2: drift measured where the selection is unknown is reported as measured, not as "will EOVERRIDE"; the refusal gives the read-only inspection and NO forced-install command', async () => {
+    const p = project('drakon-systems-shieldcortex-realtime-aaa', SELF(), DRIFT);
+    writeIndex(p.dir, SELF(), '0.0.1');
+    baseConfig(p.dir);
+    fake.bin = path.join(home, 'fake-bin', 'openclaw');
+    const { row, result } = await refusedBoth();
+    expect(row.message).toMatch(/^managed pins could not be checked: could not tell which copy OpenClaw selected: OpenClaw's install record names a different version from the copy it points to; a managed npm project for this plugin has version-drifted pins, peer \(dep 1\.0\.0 ≠ override 2\.0\.0\) \(in a managed project on disk \(which copy OpenClaw selected could not be told\)\), but it may not be the copy OpenClaw uses, so this cannot be certified$/);
+    expect(row.message).not.toMatch(/will EOVERRIDE/);
+    expect(row.fix).toContain(INSPECT);
+    expect(result.message).toBe(`Realtime plugin left alone — could not tell which copy OpenClaw selected (OpenClaw's install record names a different version from the copy it points to); nothing was changed. ${INSPECT}`);
+    expect(result.message).not.toMatch(/openclaw plugins install/);
+  });
+
+  it('Opus NIT-3: a realtime-named managed project with no plugin build and no index row says "a managed npm project for it exists", not "a copy"', async () => {
+    openclawJson(true);
+    put(path.join(projects(), 'drakon-systems-shieldcortex-realtime-aaa', 'package.json'), JSON.stringify(CONSISTENT));
+    const { row } = await refusedBoth();
+    expect(row.message).toBe('managed pins could not be checked: could not tell which copy OpenClaw selected: there is no OpenClaw install index, but a managed npm project for it exists');
+    expect(row.message).not.toMatch(/a copy of it/);
+  });
+
+  it('Sol SF2: a policy exclusion where the selection is ALSO unknown keeps the exclusion verdict, with the uncertainty reason and the inspection hint', async () => {
+    const p = project('drakon-systems-shieldcortex-realtime-aaa', SELF(), DRIFT);
+    writeIndex(p.dir, SELF(), '0.0.1');
+    openclawJson(true, { deny: [ID] });
+    const { row } = await refusedBoth();
+    expect(row.message).toMatch(/^realtime plugin is excluded by OpenClaw's plugin policy \(plugins\.deny names it\)/);
+    expect(row.message).toContain('; could not tell which copy OpenClaw selected: OpenClaw\'s install record names a different version from the copy it points to');
+    expect(row.fix).toContain(INSPECT);
   });
 });
 
