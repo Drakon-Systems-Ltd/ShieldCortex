@@ -819,7 +819,7 @@ describe('#854 relay — OpenClaw relay hops are recognised exactly', () => {
   const brokerArgv = [NODE, BROKER];
 
   /** A process-table row; uids/start default to the gateway's user and the hold's start, exe to the gateway's node. */
-  type Row = { ppid: number; argv: string[]; uids?: number[]; start?: number; exe?: string | null };
+  type Row = { ppid: number; argv: string[]; uids?: number[]; start?: number; exe?: string | null; exeIno?: number };
   type Table = Record<number, Row | null>;
 
   const OTHER_VERDICT = { verdict: 'other' };
@@ -830,28 +830,44 @@ describe('#854 relay — OpenClaw relay hops are recognised exactly', () => {
 
   const bound = (id: string) => ({ sessionId: SID, cliSessionBindings: { 'claude-cli': { sessionId: id } } });
 
+  /** The host's mutable evidence besides the process table: the gateway's executable, realpaths, file identities. */
+  type Host = {
+    gatewayExe: string | null; gatewayIno: number;
+    realpath: Record<string, string | null>; stat: Record<string, { dev: number; ino: number } | null>;
+  };
+
   function prove(table: Table, opts: {
     pid?: number; platform?: NodeJS.Platform; root?: () => string | null; omitRelayEvidence?: boolean;
-    realpath?: Record<string, string | null>; gatewayExe?: string | null;
+    realpath?: Record<string, string | null>; gatewayExe?: string | null; gatewayIno?: number;
+    stat?: Record<string, { dev: number; ino: number } | null>;
     /** Runs during the store read — between the walk and the re-read. */
-    duringStore?: () => void;
+    duringStore?: (host: Host) => void;
   } = {}) {
+    const host: Host = {
+      gatewayExe: opts.gatewayExe === undefined ? NODE : opts.gatewayExe,
+      gatewayIno: opts.gatewayIno ?? 1,
+      realpath: { ...opts.realpath },
+      stat: { [NODE]: { dev: 1, ino: 1 }, ...opts.stat },
+    };
     const read = jest.fn((pid: number): ProcessInfo | null => {
       const row = table[pid];
       if (!row) return null;
-      const { exe: _exe, ...info } = row;
+      const { exe: _exe, exeIno: _ino, ...info } = row;
       return { uids: [UID, UID, UID, UID], start: START, ...info };
     });
-    const readExe = jest.fn((pid: number): string | null => {
-      if (pid === GATEWAY) return opts.gatewayExe === undefined ? NODE : opts.gatewayExe;
+    // `/proc/<pid>/exe`: link text plus the running file's identity (dev 1; inode 1 = the gateway's node).
+    const exeIdentity = jest.fn((pid: number): { path: string; dev: number; ino: number } | null => {
+      if (pid === GATEWAY) return host.gatewayExe === null ? null : { path: host.gatewayExe, dev: 1, ino: host.gatewayIno };
       const row = table[pid];
       if (!row) return null;
-      return row.exe === undefined ? NODE : row.exe;
+      const exe = row.exe === undefined ? NODE : row.exe;
+      return exe === null ? null : { path: exe, dev: 1, ino: row.exeIno ?? 1 };
     });
-    const realpath = jest.fn((p: string): string | null => (opts.realpath && p in opts.realpath ? opts.realpath[p] : p));
+    const statFile = jest.fn((p: string) => (p in host.stat ? host.stat[p] : null));
+    const realpath = jest.fn((p: string): string | null => (p in host.realpath ? host.realpath[p] : p));
     const root = jest.fn(opts.root ?? (() => ROOT));
     const store = {
-      getSessionEntryAsync: async () => { opts.duringStore?.(); return bound(A); },
+      getSessionEntryAsync: async () => { opts.duringStore?.(host); return bound(A); },
       listSessionEntriesAsync: async () => [{ sessionKey: SK, entry: bound(A) }],
     };
     // An untyped input: the relay fields are new, and this suite must load
@@ -866,9 +882,9 @@ describe('#854 relay — OpenClaw relay hops are recognised exactly', () => {
       procView: () => ({ pidNs: NS, timeNs: TNS, procfsOwn: true }),
       platform: opts.platform ?? 'linux',
       uid: UID,
-      ...(opts.omitRelayEvidence ? {} : { openclawRoot: root, readExe, realpath }),
+      ...(opts.omitRelayEvidence ? {} : { openclawRoot: root, exeIdentity, statFile, realpath }),
     };
-    return { read, readExe, realpath, root, result: proveCrossPlaneHolder(input as never) };
+    return { read, exeIdentity, statFile, realpath, root, result: proveCrossPlaneHolder(input as never) };
   }
 
   /** gateway -> anchor -> claude */
@@ -896,13 +912,16 @@ describe('#854 relay — OpenClaw relay hops are recognised exactly', () => {
       await expect(prove(viaAnchor({}, { argv: claude('--resume', A) })).result).resolves.toEqual(SAME);
     });
 
-    it('every relay hop is re-read (argv and executable) after the store reads', async () => {
-      const { read, readExe, result } = prove(viaBroker());
+    it('every relay qualifier is re-read (rows, executables, script realpaths, the gateway) after the store reads', async () => {
+      const { read, exeIdentity, realpath, result } = prove(viaBroker());
       await expect(result).resolves.toEqual(SAME);
       // Walk: holder and anchor (direct rule), broker (relay); then the re-read of all three.
       expect(read.mock.calls.map(([p]) => p)).toEqual([1002, 1001, 1500, 1002, 1001, 1500]);
-      // Walk: gateway once, anchor, broker; re-read: anchor, broker.
-      expect(readExe.mock.calls.map(([p]) => p)).toEqual([GATEWAY, 1001, 1500, 1001, 1500]);
+      // Walk: gateway once, anchor, broker; re-read (fresh): anchor, broker, then the gateway.
+      expect(exeIdentity.mock.calls.map(([p]) => p)).toEqual([GATEWAY, 1001, 1500, 1001, 1500, GATEWAY]);
+      // Both relay scripts' realpaths are re-established after the store reads.
+      const reread = realpath.mock.calls.map(([p]) => p).slice(-2);
+      expect(reread).toEqual([ANCHOR, BROKER]);
     });
   });
 
@@ -1102,12 +1121,108 @@ describe('#854 relay — OpenClaw relay hops are recognised exactly', () => {
     });
   });
 
+  // fold r2 (Sol B2): the executable is identified by the running file, not by path text.
+  describe('refused: the executable is not positively the gateway\'s own', () => {
+    it("the gateway's executable reads as deleted: other", async () => {
+      const deleted = `${NODE} (deleted)`;
+      const t = viaAnchor({ argv: [deleted, ANCHOR], exe: deleted });
+      await expect(prove(t, { gatewayExe: deleted, stat: { [deleted]: { dev: 1, ino: 1 } } }).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("the anchor's executable reads as deleted: other", async () => {
+      await expect(prove(viaAnchor({ exe: `${NODE} (deleted)` })).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("the broker's executable reads as deleted: other", async () => {
+      await expect(prove(viaBroker({ exe: `${NODE} (deleted)` })).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("the anchor's executable has the gateway's path text but is a different file: other", async () => {
+      await expect(prove(viaAnchor({ exeIno: 2 })).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("the broker's executable has the gateway's path text but is a different file: other", async () => {
+      await expect(prove(viaBroker({ exeIno: 2 })).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("argv[0] equals the gateway's path but the anchor runs another file: other", async () => {
+      await expect(prove(viaAnchor({ argv: [NODE, ANCHOR], exe: NODE, exeIno: 9 })).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("the broker's executable cannot be read: other", async () => {
+      await expect(prove(viaBroker({ exe: null })).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("the gateway's executable path is not canonical (realpath differs): other", async () => {
+      await expect(prove(viaAnchor(), { realpath: { [NODE]: '/usr/lib/node/bin/node' } }).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("the file at the gateway's executable path is not the file the gateway runs: other", async () => {
+      await expect(prove(viaAnchor(), { stat: { [NODE]: { dev: 1, ino: 7 } } }).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("the file at the gateway's executable path cannot be read: other", async () => {
+      await expect(prove(viaAnchor(), { stat: { [NODE]: null } }).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("a relative executable path, even on every hop: other", async () => {
+      const t = viaAnchor({ argv: ['node', ANCHOR], exe: 'node' });
+      await expect(prove(t, { gatewayExe: 'node', stat: { node: { dev: 1, ino: 1 } } }).result).resolves.toEqual(OTHER_VERDICT);
+    });
+  });
+
+  // fold r2 (Sol S1): every mutable qualifier is re-established after the store reads.
+  describe('refused: a relay qualifier changes before the re-read', () => {
+    it("the anchor script's realpath changes before the re-read: unproven (path changed)", async () => {
+      await expect(prove(viaAnchor(), { duringStore: (h) => { h.realpath[ANCHOR] = '/tmp/elsewhere/anchor.js'; } }).result)
+        .resolves.toEqual(PATH_CHANGED);
+    });
+
+    it("the broker script stops resolving before the re-read: unproven (path changed)", async () => {
+      await expect(prove(viaBroker(), { duringStore: (h) => { h.realpath[BROKER] = null; } }).result)
+        .resolves.toEqual(PATH_CHANGED);
+    });
+
+    it("the gateway's executable identity changes before the re-read: unproven (path changed)", async () => {
+      await expect(prove(viaAnchor(), { duringStore: (h) => { h.gatewayIno = 5; } }).result).resolves.toEqual(PATH_CHANGED);
+    });
+
+    it("the gateway's executable cannot be read at the re-read: unproven (path changed)", async () => {
+      await expect(prove(viaBroker(), { duringStore: (h) => { h.gatewayExe = null; } }).result).resolves.toEqual(PATH_CHANGED);
+    });
+
+    it("the gateway's executable reads as deleted at the re-read: unproven (path changed)", async () => {
+      await expect(prove(viaAnchor(), { duringStore: (h) => { h.gatewayExe = `${NODE} (deleted)`; } }).result)
+        .resolves.toEqual(PATH_CHANGED);
+    });
+
+    it("the anchor's executable identity changes before the re-read: unproven (path changed)", async () => {
+      const t = viaAnchor();
+      await expect(prove(t, { duringStore: () => { t[1001] = { ppid: GATEWAY, argv: anchorArgv, exeIno: 3 }; } }).result)
+        .resolves.toEqual(PATH_CHANGED);
+    });
+
+    it("the broker's executable identity changes before the re-read: unproven (path changed)", async () => {
+      const t = viaBroker();
+      await expect(prove(t, { duringStore: () => { t[1500] = { ppid: GATEWAY, argv: brokerArgv, exeIno: 3 }; } }).result)
+        .resolves.toEqual(PATH_CHANGED);
+    });
+
+    it('control: a direct (non-relay) chain does not read any executable', async () => {
+      const t: Table = { 1002: { ppid: GATEWAY, argv: claude('--session-id', A) } };
+      const { exeIdentity, statFile, result } = prove(t);
+      await expect(result).resolves.toEqual(SAME);
+      expect(exeIdentity).not.toHaveBeenCalled();
+      expect(statFile).not.toHaveBeenCalled();
+    });
+  });
+
   describe('off Linux: refused with today\'s platform wording', () => {
     it('darwin: the relay path is unproven, Linux only, and nothing is read', async () => {
-      const { read, readExe, root, result } = prove(viaAnchor(), { platform: 'darwin' });
+      const { read, exeIdentity, root, result } = prove(viaAnchor(), { platform: 'darwin' });
       await expect(result).resolves.toEqual(LINUX_ONLY);
       expect(read).not.toHaveBeenCalled();
-      expect(readExe).not.toHaveBeenCalled();
+      expect(exeIdentity).not.toHaveBeenCalled();
       expect(root).not.toHaveBeenCalled();
     });
 
@@ -1182,5 +1297,55 @@ describe('#854 relay — resolveOpenClawInstallRoot', () => {
   it('the root directory itself does not realpath to itself: null', () => {
     const disk = io({ [`${ROOT}/package.json`]: OC }, { [ROOT]: '/elsewhere/openclaw' });
     expect(resolveOpenClawInstallRoot(`${ROOT}/openclaw.mjs`, disk)).toBeNull();
+  });
+
+  // fold r2 (Sol B1): manifests are read without following links, and an
+  // existing but unusable candidate stops the walk. Real files: Linux only
+  // (O_NOFOLLOW and POSIX symlinks; the resolver is Linux-only anyway).
+  describe('on disk (Linux): manifest candidates are not followed or walked past', () => {
+    const itLinux = process.platform === 'linux' ? it : it.skip;
+    let dir: string;
+    beforeEach(() => { dir = realpathSync(mkdtempSync(join(tmpdir(), 'sc-oc-root-'))); });
+    afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+    /** <dir>/<name>/{openclaw.mjs, dist/entry.js}, optionally with a regular package.json. */
+    function tree(name: string, pkg?: unknown): string {
+      const root = join(dir, name);
+      mkdirSync(join(root, 'dist'), { recursive: true });
+      writeFileSync(join(root, 'openclaw.mjs'), '');
+      writeFileSync(join(root, 'dist', 'entry.js'), '');
+      if (pkg !== undefined) writeFileSync(join(root, 'package.json'), JSON.stringify(pkg));
+      return root;
+    }
+
+    itLinux('control: a regular package.json named openclaw gives the root', () => {
+      const root = tree('oc', { name: 'openclaw' });
+      expect(resolveOpenClawInstallRoot(join(root, 'dist', 'entry.js'))).toBe(root);
+    });
+
+    itLinux('a symlinked package.json pointing at an openclaw manifest elsewhere: null', () => {
+      const elsewhere = tree('elsewhere', { name: 'openclaw' });
+      const root = tree('oc');
+      symlinkSync(join(elsewhere, 'package.json'), join(root, 'package.json'));
+      expect(resolveOpenClawInstallRoot(join(root, 'dist', 'entry.js'))).toBeNull();
+    });
+
+    itLinux('a dangling package.json symlink: null (the walk does not continue past it)', () => {
+      const outer = tree('outer', { name: 'openclaw' });
+      const inner = join(outer, 'nested');
+      mkdirSync(join(inner, 'dist'), { recursive: true });
+      writeFileSync(join(inner, 'dist', 'entry.js'), '');
+      symlinkSync(join(dir, 'missing.json'), join(inner, 'package.json'));
+      expect(resolveOpenClawInstallRoot(join(inner, 'dist', 'entry.js'))).toBeNull();
+    });
+
+    itLinux('a directory named package.json: null', () => {
+      const outer = tree('outer', { name: 'openclaw' });
+      const inner = join(outer, 'nested');
+      mkdirSync(join(inner, 'dist'), { recursive: true });
+      mkdirSync(join(inner, 'package.json'));
+      writeFileSync(join(inner, 'dist', 'entry.js'), '');
+      expect(resolveOpenClawInstallRoot(join(inner, 'dist', 'entry.js'))).toBeNull();
+    });
   });
 });
