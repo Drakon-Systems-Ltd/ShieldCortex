@@ -4008,7 +4008,7 @@ describe('PR A r15: the shapes mirror what OpenClaw 2026.12.2 ACCEPTS — strip 
       pluginId: ID, rootDir: p.dir, origin: 'global', packageName: pkg.name, installOwner: ID,
       manifestPath: path.join(p.dir, 'openclaw.plugin.json'), source: path.join(p.dir, 'dist', 'index.js'),
       packageJson: expect.objectContaining({ path: 'package.json' }), manifestFile: expect.objectContaining({ size: expect.any(Number) }),
-      startup: expect.objectContaining({ sidecar: true }), contributions: expect.objectContaining({ commandAliases: ['shieldcortex-status'] }),
+      startup: expect.objectContaining({ sidecar: true }), contributions: expect.objectContaining({ commandAliases: [] }), // r16 (Sol r14 NIT): native reads only an array; the shipped object form gives none
       installRecordHash: expect.stringMatching(/^[a-f0-9]{64}$/),
     }));
     expect(bundled).toEqual(expect.objectContaining({ pluginId: 'knowledge', origin: 'bundled' }));
@@ -4133,5 +4133,210 @@ describe('PR A r15: the shapes mirror what OpenClaw 2026.12.2 ACCEPTS — strip 
   it('control (NIT-1, legacy): a numeric `updated_at_ms` — still read: the offer', async () => {
     legacyOnly(LEGACY_INDEX_EXTRA_COLUMNS, [...LEGACY_INDEX_EXTRA_VALUES]);
     expect((await checkOpenClawManagedPinDrift(home)).fix).toMatch(/^Run `shieldcortex openclaw repair`/);
+  });
+});
+
+describe('PR A r16: records read as OpenClaw normalises them, over-cap legacy columns, the enable phase boundary, a plain-file projects root', () => {
+  const dbFile = (): string => path.join(home, '.openclaw', 'state', 'openclaw.sqlite');
+  const cfgFile = (): string => path.join(home, '.openclaw', 'openclaw.json');
+  const runner = (): string => path.join(home, 'fake-bin', 'openclaw');
+  const backups = (root: string): string[] => fs.readdirSync(root).filter((f) => f.startsWith('package.json.repair-backup-'));
+  const enableArgs = ['plugins', 'enable', ID];
+  const DIFFERENT = 'OpenClaw\'s install record names a different version from the copy it points to';
+  const UNREADABLE_VERSION = 'OpenClaw\'s install record names a version this check cannot read';
+  type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+  const editRecord = (edit: (rec: Json) => void): void => {
+    const db = new Database(dbFile());
+    try {
+      const value = JSON.parse((db.prepare('SELECT value_json FROM config_machine_state').get() as { value_json: string }).value_json);
+      edit(value.index.installRecords[ID]);
+      db.prepare('UPDATE config_machine_state SET value_json = ?').run(JSON.stringify(value));
+    } finally {
+      db.close();
+    }
+  };
+  const editConfig = (edit: (cfg: Json) => void): void => {
+    const cfg = JSON.parse(fs.readFileSync(cfgFile(), 'utf-8'));
+    edit(cfg);
+    put(cfgFile(), JSON.stringify(cfg));
+  };
+  const refused = async (why: string): Promise<void> => {
+    const before = snapshot();
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect({ status: row.status, offered: /shieldcortex openclaw repair/.test(row.fix ?? ''), repair: result.status })
+      .toEqual({ status: 'warn', offered: false, repair: 'failed' });
+    expect(row.message).toContain(why);
+    expect(result.message).toContain(why);
+    expect(snapshot()).toEqual(before);
+    expect(fake.lookups).toBe(0);
+    expect(fake.runs).toEqual([]);
+  };
+
+  // ── 1. Sol r14 B1: a record's strings as OpenClaw's parsePluginInstallRecord leaves them ──
+  const MASKING: Array<[string, (rec: Json) => void, string]> = [
+    ['a blank `resolvedVersion` beside a `version` that disagrees with the copy', (rec) => { rec.resolvedVersion = ''; rec.version = '0.0.1'; }, DIFFERENT],
+    ['a whitespace-only `resolvedVersion` beside a disagreeing `version`', (rec) => { rec.resolvedVersion = '   '; rec.version = '0.0.1'; }, DIFFERENT],
+    ['a `resolvedVersion` that is not a version (`latest`)', (rec) => { rec.resolvedVersion = 'latest'; }, UNREADABLE_VERSION],
+    ['no `resolvedVersion` and a `version` that is not a version (`^5`)', (rec) => { delete rec.resolvedVersion; rec.version = '^5'; }, UNREADABLE_VERSION],
+  ];
+  it.each(MASKING)('Sol r14 B1: %s, pins consistent — could not be checked: no pass or clean', async (_name, edit, why) => {
+    matching(CONSISTENT);
+    editRecord(edit);
+    fake.bin = runner();
+    await refused(why);
+  });
+  it.each(MASKING)('Sol r14 B1: %s, pins drifting — no offer, no backup, no installer', async (_name, edit, why) => {
+    const p = matching(DRIFT);
+    editRecord(edit);
+    fake.bin = runner();
+    await refused(why);
+    expect(backups(p.root)).toEqual([]);
+  });
+  it.each(MASKING)('Sol r14 B1: %s, left by the install — postflight doubt: files changed, backup kept, inspection only', async (_name, edit, why) => {
+    const p = matching(DRIFT);
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args[1] === 'install') editRecord(edit);
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^Reinstall (landed v\S+|exited 0), but could not tell which copy OpenClaw selected — /);
+    expect(result.message).toContain(why);
+    expect(result.message).toContain('Files were changed by this run');
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+    expect(fake.runs).toEqual([realtimePluginInstallArgs(SELF())]);
+    expect(backups(p.root)).toHaveLength(1);
+  });
+  // Padded fields: the verdict OpenClaw's trimmed value gives.
+  const PADDED: Array<[string, (rec: Json, dir: string) => void]> = [
+    ['`installPath` padded with spaces (OpenClaw trims it)', (rec, dir) => { rec.installPath = `  ${dir} `; }],
+    ['a blank `installPath` beside a `sourcePath` naming the copy (OpenClaw drops the blank one and uses `sourcePath`)', (rec, dir) => { rec.installPath = ''; rec.sourcePath = dir; }],
+    ['`sourcePath` padded beside the same `installPath`', (rec, dir) => { rec.sourcePath = `\t${dir}\n`; }],
+    ['`resolvedVersion` and `version` padded', (rec) => { rec.resolvedVersion = ` ${SELF()} `; rec.version = `${SELF()}  `; }],
+  ];
+  it.each(PADDED)('Sol r14 B1: %s, pins consistent — pass / clean, as for the trimmed value', async (_name, edit) => {
+    const p = matching(CONSISTENT);
+    editRecord((rec) => edit(rec, p.dir));
+    expect((await checkOpenClawManagedPinDrift(home)).status).toBe('pass');
+    expect((await repairOpenClawManagedPins(home, undefined, fake.deps)).status).toBe('clean');
+  });
+  it.each(PADDED)('Sol r14 B1: %s, pins drifting — the offer, and the repair heals, as for the trimmed value', async (_name, edit) => {
+    const p = matching(DRIFT);
+    editRecord((rec) => edit(rec, p.dir));
+    expect((await checkOpenClawManagedPinDrift(home)).fix).toMatch(/^Run `shieldcortex openclaw repair`/);
+    fake.bin = runner();
+    expect((await repairOpenClawManagedPins(home, undefined, fake.deps)).status).toBe('healed');
+    expect(backups(p.root)).toHaveLength(1);
+  });
+  it('Sol r14 B1: a padded `version` that disagrees once trimmed — could not be checked', async () => {
+    matching(DRIFT);
+    editRecord((rec) => { delete rec.resolvedVersion; rec.version = ' 0.0.1 '; });
+    fake.bin = runner();
+    await refused(DIFFERENT);
+  });
+
+  // ── 2. Sol r14 B2: an over-cap legacy column is not SQL NULL ──
+  const legacyRow = (updatedAtSql: string): { root: string } => {
+    const p = project('drakon-systems-shieldcortex-realtime-aaa', SELF(), DRIFT);
+    fs.mkdirSync(path.dirname(dbFile()), { recursive: true });
+    const db = new Database(dbFile());
+    try {
+      const cols = LEGACY_INDEX_EXTRA_COLUMNS.replace('updated_at_ms INTEGER', 'updated_at_ms');
+      db.prepare(`CREATE TABLE installed_plugin_index (index_key TEXT PRIMARY KEY, install_records_json TEXT, plugins_json TEXT, warning TEXT, generated_at_ms INTEGER, ${cols})`).run();
+      db.prepare(`INSERT INTO installed_plugin_index VALUES (?, ?, ?, NULL, 1, ?, ?, ?, ?, ?, ?, ${updatedAtSql})`).run(
+        'installed-plugin-index',
+        JSON.stringify({ [ID]: npmInstallRecord({ source: 'npm', installPath: p.dir, version: SELF() }) }),
+        JSON.stringify([rosterRow({ pluginId: ID, rootDir: p.dir, enabled: true })]),
+        ...LEGACY_INDEX_EXTRA_VALUES.slice(0, 6),
+      );
+    } finally {
+      db.close();
+    }
+    openclawJson(true);
+    return p;
+  };
+  it('Sol r14 B2: an `updated_at_ms` holding text over the size cap (OpenClaw would read NaN) — could not be checked, never revision 0: no offer, no write', async () => {
+    // 2 × 8 MiB + 2 hex digits, all `x`: over the 16 MiB cap, and not a number.
+    const p = legacyRow(`replace(hex(zeroblob(${8 * 1024 * 1024 + 1})), '0', 'x')`);
+    fake.bin = runner();
+    await refused('OpenClaw\'s install index could not be read, so whether the plugin is installed, and which copy, is unknown');
+    expect(backups(p.root)).toEqual([]);
+  });
+  it('control (B2): a genuine SQL NULL `updated_at_ms` follows OpenClaw\'s migration (`Number(null)` = 0, a valid revision) — the offer', async () => {
+    legacyRow('NULL');
+    expect((await checkOpenClawManagedPinDrift(home)).fix).toMatch(/^Run `shieldcortex openclaw repair`/);
+  });
+
+  // ── 3. Sol r14 SF1: the evidence is judged again between `plugins enable` and the forced install ──
+  const ENABLE_EDITS: Array<[string, () => void, string]> = [
+    ['adds the plugin to `plugins.deny`', () => editConfig((c) => { c.plugins.entries[ID].enabled = true; c.plugins.deny = [ID]; }), 'OpenClaw\'s plugin policy now excludes the plugin'],
+    ['adds a configured load path', () => editConfig((c) => { c.plugins.entries[ID].enabled = true; c.plugins.load = { paths: ['/elsewhere'] }; }), 'could not tell which copy OpenClaw selects'],
+    ['makes the config unreadable', () => put(cfgFile(), '{ not json'), 'OpenClaw config could not be checked'],
+    ['points the install record at another copy', () => {
+      const other = project('drakon-systems-shieldcortex-realtime-bbb', SELF(), CONSISTENT);
+      editConfig((c) => { c.plugins.entries[ID].enabled = true; });
+      editRecord((rec) => { rec.installPath = other.dir; });
+    }, 'could not tell which copy OpenClaw selects'],
+  ];
+  it.each(ENABLE_EDITS)('Sol r14 SF1: the `plugins enable` child %s — the installer is not called, the backup is kept, the message says the enable ran, inspection only', async (_name, effect, why) => {
+    const p = matching(DRIFT, false);
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args.join(' ') === enableArgs.join(' ')) effect();
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(fake.runs).toEqual([enableArgs]);
+    expect(result.message).toMatch(new RegExp(`^\`openclaw plugins enable ${ID}\` ran, but what this repair checked before it no longer holds, so the reinstall did not run: `));
+    expect(result.message).toContain(why);
+    expect(result.message).toContain('Files were changed by this run (the managed manifest was rewritten and the enable ran)');
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+    expect(result.message).not.toMatch(/healed|re-enabled|openclaw plugins install/);
+    expect(backups(p.root)).toHaveLength(1);
+  });
+  it('control (SF1): the enable child only enables the entry — the install runs and the repair heals', async () => {
+    const p = matching(DRIFT, false);
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args.join(' ') === enableArgs.join(' ')) openclawJson(true);
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('healed');
+    expect(fake.runs).toEqual([enableArgs, realtimePluginInstallArgs(SELF())]);
+    expect(backups(p.root)).toHaveLength(1);
+  });
+
+  // ── 4. Sol r14 SF2: a plain file where the managed projects folder should be ──
+  it('Sol r14 SF2: ~/.openclaw/npm/projects is a plain file and the index selects a live copy outside it — could not be checked, never not-managed / no managed pins', async () => {
+    const outside = path.join(home, 'outside-copy');
+    put(path.join(outside, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), main: './dist/index.js' }));
+    put(path.join(outside, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF() }));
+    put(path.join(outside, 'dist', 'index.js'), '');
+    put(projects(), 'a plain file, not a folder');
+    writeIndex(outside, SELF());
+    openclawJson(true);
+    fake.bin = runner();
+    const before = snapshot();
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect({ row: row.status, repair: result.status }).toEqual({ row: 'warn', repair: 'failed' });
+    expect(result.message).not.toMatch(/nothing to reconcile|not installed/i);
+    expect(snapshot()).toEqual(before);
+    expect(fake.runs).toEqual([]);
+  });
+  it('control (SF2): the same live copy outside the managed projects folder, with a real projects folder — still "no managed pins" (unchanged)', async () => {
+    const outside = path.join(home, 'outside-copy');
+    put(path.join(outside, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), main: './dist/index.js' }));
+    put(path.join(outside, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF() }));
+    put(path.join(outside, 'dist', 'index.js'), '');
+    fs.mkdirSync(projects(), { recursive: true });
+    writeIndex(outside, SELF());
+    openclawJson(true);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('no-managed-pins');
   });
 });

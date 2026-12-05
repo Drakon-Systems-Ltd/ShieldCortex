@@ -25,16 +25,31 @@
  *    `version`, `warning` (INSTALLED_PLUGIN_INDEX_WARNING), `hostContractVersion`,
  *    `compatRegistryVersion`, `migrationVersion`, `policyHash`,
  *    `generatedAtMs`, `installRecords`, `plugins`, `diagnostics`.
- *  - npm install records: `plugins install` (plugins-install-command-BRWMzMmP.mjs,
- *    `{ source: 'npm', spec, installPath, version, ...buildNpmResolutionFields }`;
- *    `buildNpmResolutionFields`, npm-registry-spec-D06XlvdA.mjs: `resolvedName`,
- *    `resolvedVersion`, `resolvedSpec`, `integrity`, `shasum`, `resolvedAt`).
+ *  - npm install records: the plugin installer's record
+ *    (management-install-CoHAKQj5.mjs:14:8712: `{ source: 'npm', spec,
+ *    installPath, version, ...buildNpmResolutionFields }`; r16, Sol r14 NIT:
+ *    the r15 citation of plugins-install-command-BRWMzMmP.mjs named the HOOK
+ *    installer) with `buildNpmResolutionFields` (npm-registry-spec-D06XlvdA.mjs:3):
+ *    `resolvedName`, `resolvedVersion`, `resolvedSpec`, `integrity`, `shasum`,
+ *    `resolvedAt`.
  *  - the bundled row ({@link bundledKnowledgeRow}): OpenClaw 2026.12.2's own
  *    `dist/extensions/knowledge` (package.json `openclaw.build` copied
  *    verbatim: `bundledDist`, `workerEntries`, `staticAssets`; manifest
  *    `kind: 'memory'`, `activation.onStartup`, `contracts.tools`).
- * File signatures and the knowledge package's hashes are fixed fixture values
- * (no consumer reads them; the shapes check their types).
+ *
+ * FIXTURE-ONLY values (r16, Sol r14 NIT) — not what a real host would hold,
+ * and never read by the code under test (the shapes check only their types):
+ *  - every file signature (`manifestFile`, `packageJson.fileSignature`):
+ *    real sizes for this plugin's files, a fixed timestamp for both times;
+ *  - the `knowledge` row's `manifestHash`, `packageJson.hash` and signatures;
+ *  - another plugin's `manifestHash`;
+ *  - the envelope's `compatRegistryVersion`, `policyHash` and default
+ *    `generatedAtMs`;
+ *  - the npm record's synthetic resolution metadata (`spec`, `integrity`,
+ *    `shasum`, `resolvedAt`), derived from the test's version, not from a
+ *    registry;
+ *  - `packageVersion` taken from the install record's version (native takes
+ *    the installed package.json's; the same in every fixture here).
  */
 import crypto from 'crypto';
 import fs from 'fs';
@@ -76,6 +91,21 @@ const ACTIVATION_COMPAT_CODES: Array<[string, string]> = [
   ['onCapabilities', 'activation-capability-hint'],
 ];
 
+/**
+ * r16 (Sol r14 NIT): OpenClaw's `normalizeManifestCommandAliases`
+ * (manifest-command-aliases-CYBau4H4.mjs:3) accepts only an ARRAY (of names or
+ * `{ name }` objects); anything else — such as the object form the shipped
+ * plugins/openclaw manifest uses — gives no aliases, so the contribution list
+ * is empty.
+ */
+function manifestCommandAliasNames(aliases: unknown): string[] {
+  if (!Array.isArray(aliases)) return [];
+  return aliases
+    .map((a) => (typeof a === 'string' ? a : a && typeof a === 'object' && !Array.isArray(a) ? (a as Json).name : undefined))
+    .filter((n): n is string => typeof n === 'string' && n.trim() !== '')
+    .map((n) => n.trim());
+}
+
 /** The manifest-derived parts of a roster row (`buildStartupInfo`, `buildContributionInfo`, compat codes). */
 function fromManifest(m: Json): Json {
   const activation = (m.activation ?? {}) as Record<string, unknown>;
@@ -97,7 +127,7 @@ function fromManifest(m: Json): Json {
       modelSupportPrefixes: [],
       modelSupportPatterns: [],
       autoEnableProviderIds: sortedUnique(m.autoEnableWhenConfiguredProviders),
-      commandAliases: sortedUnique(Array.isArray(aliases) ? aliases.map((a) => (a as Json)?.name) : Object.keys((aliases as object) ?? {})),
+      commandAliases: sortedUnique(manifestCommandAliasNames(aliases)),
       contracts: Object.fromEntries(Object.entries(contracts).map(([k, v]) => [k, sortedUnique(v)])),
     },
     compat: ACTIVATION_COMPAT_CODES.filter(([k]) => Array.isArray(activation[k]) && (activation[k] as unknown[]).length > 0).map(([, c]) => c).sort(),
