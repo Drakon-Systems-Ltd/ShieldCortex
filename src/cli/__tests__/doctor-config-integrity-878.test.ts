@@ -225,7 +225,7 @@ const EXEMPT: Record<string, string> = {
   checkAttestationCoverage: 'SQLite only',
   checkStaleShieldCortexCopies: 'install-copy scan only',
   checkClaudeCodeVersion: 'claude binary version only',
-  checkOptionalMlStack: 'package resolve and resolved module file stat only, no config.json read',
+  checkOptionalMlStack: 'package resolve, resolved module file stat, onnxruntime-node resolve + binding stat only, no config.json read',
   checkModelCache: 'model cache directory only',
 };
 
