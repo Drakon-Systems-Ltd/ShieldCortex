@@ -13,3 +13,9 @@ export function screenAutoCaptureCandidate(
   content: unknown,
   title?: unknown,
 ): { indicator: 'memory_directive' | 'non_authoritative_instruction'; patterns: string[] } | null;
+/** Test seam only: the hook's block-audit writer with an explicit chain writer (`null` = none). */
+export function __writeBlockAuditForTests(
+  db: Database.Database,
+  fields: { project: string | null; sourceType: string; sourceIdentifier: string; reason: string; indicators: string[]; patterns: string[] },
+  chain: { insertChainedAuditRow: (db: Database.Database, values: Record<string, unknown>) => number; noteAuditWriteFailure?: ((err: unknown) => void) | null } | null,
+): void;
