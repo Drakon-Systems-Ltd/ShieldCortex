@@ -6148,3 +6148,74 @@ describe('PR A r23: only the single-entry layout this plugin ships, observed con
     expect(backups(p.root)).toHaveLength(1);
   });
 });
+
+describe('PR A r23b: a hard-linked identity file is not admitted (OpenClaw rejects hard-linked plugin files for a managed npm copy)', () => {
+  const runner = (): string => path.join(home, 'fake-bin', 'openclaw');
+  const backups = (root: string): string[] => fs.readdirSync(root).filter((f) => f.startsWith('package.json.repair-backup-'));
+  const atLine = (prefix: string, act: () => void): { fired: () => boolean } => {
+    let fired = false;
+    (console.log as unknown as jest.Mock).mockImplementation((...a: unknown[]) => {
+      if (!fired && String(a[0]).startsWith(prefix)) {
+        fired = true;
+        act();
+      }
+    });
+    return { fired: () => fired };
+  };
+  /** A second hard link to the copy's `name`, outside the copy (same filesystem). */
+  const hardLink = (dir: string, name: string): void => {
+    fs.linkSync(path.join(dir, name), path.join(home, `second-link-${name}`));
+    expect(fs.statSync(path.join(dir, name)).nlink).toBe(2);
+  };
+  const FILES = [['openclaw.plugin.json'], ['package.json']] as const;
+  it.each(FILES)('r23b: a hard-linked %s, consistent pins — Doctor not pass, no repair offer', async (name) => {
+    const p = matching(CONSISTENT);
+    hardLink(p.dir, name);
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row.status).not.toBe('pass');
+    expect(row.message).toContain(`the selected copy's ${name} is hard-linked; OpenClaw does not load it`);
+    expect(row.fix ?? '').not.toMatch(/`shieldcortex openclaw repair`/);
+    expect(`${row.fix ?? ''}`).toContain(INSPECT);
+  });
+  it.each(FILES)('r23b: a hard-linked %s, drifting pins — the repair refuses before the backup: nothing written, no child', async (name) => {
+    const p = matching(DRIFT);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    hardLink(p.dir, name);
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(result.message).toContain(`the selected copy's ${name} is hard-linked; OpenClaw does not load it`);
+    expect(result.message.endsWith(` ${INSPECT}`)).toBe(true);
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(backups(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+  });
+  it.each(FILES)('r23b: the install leaves a hard-linked %s at the selected folder — the postflight never reports healed', async (name) => {
+    const p = matching(DRIFT);
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args[1] === 'install') hardLink(p.dir, name);
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(fake.runs.map((r) => r[1])).toEqual(['install']);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^Reinstall exited 0, but could not tell which copy OpenClaw selected — /);
+    expect(result.message).toContain(`the selected copy's ${name} is hard-linked; OpenClaw does not load it`);
+  });
+  it('r23b: a hard link to openclaw.plugin.json created after the preflight, before the backup — the gate refuses (observed): no backup, no child', async () => {
+    const p = matching(DRIFT);
+    const manifest = path.join(p.root, 'package.json');
+    const original = fs.readFileSync(manifest);
+    const cue = atLine('Reconciling OpenClaw managed plugin pins', () => hardLink(p.dir, 'openclaw.plugin.json'));
+    fake.bin = runner();
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(cue.fired()).toBe(true);
+    expect(result.status).toBe('failed');
+    expect(result.message).toMatch(/^What this repair checked before it no longer holds, so nothing was changed: the copy OpenClaw selects is no longer this plugin as it ships \(the selected copy's openclaw\.plugin\.json is hard-linked; OpenClaw does not load it\)/);
+    expect(fs.readFileSync(manifest).equals(original)).toBe(true);
+    expect(backups(p.root)).toEqual([]);
+    expect(fake.runs).toEqual([]);
+  });
+});
