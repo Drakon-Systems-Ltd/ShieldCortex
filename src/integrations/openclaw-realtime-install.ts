@@ -1009,9 +1009,18 @@ function recordPathOf(record: unknown):
  * `managed-handoff-runtime.mjs:9409–9426`, through `openPluginRootFileSync` /
  * `readPluginCacheFile`, :153613–153625, :153834–153848). `O_NONBLOCK` keeps
  * a FIFO at that name from blocking the open. Managed-pin reader only.
+ * r23b: a regular file with more than one hard link is `hardlinked`, judged
+ * on the same descriptor the bytes are read from. For a plugin whose origin
+ * is not `bundled` (nor a Nix-store root in Nix mode) OpenClaw rejects
+ * hard-linked plugin files (`shouldRejectHardlinkedPluginFiles`,
+ * :166474–166478, passed to `readPackageManifest` / `loadPluginManifest` by
+ * `discoverPluginDirectory`, :179970–179976; the admission refuses
+ * `stat.nlink > 1n`, :9294, :9382). The managed npm copy is neither, so the
+ * Nix-store exception is not applied here.
  */
 const MANAGED_IDENTITY_MAX_BYTES = 262144;
-function readIdentityFileNoFollow(file: string): JsonRead {
+type IdentityRead = JsonRead | { state: 'hardlinked' };
+function readIdentityFileNoFollow(file: string): IdentityRead {
   let fd: number;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
@@ -1025,6 +1034,7 @@ function readIdentityFileNoFollow(file: string): JsonRead {
   try {
     const st = fs.fstatSync(fd, { bigint: true });
     if (!st.isFile()) return { state: 'unreadable', why: `${file} is not a regular file` };
+    if (st.nlink > 1n) return { state: 'hardlinked' };
     if (st.size > BigInt(MANAGED_IDENTITY_MAX_BYTES)) return { state: 'unreadable', why: `${file} is larger than OpenClaw reads` };
     raw = fs.readFileSync(fd, 'utf-8');
   } catch (err) {
@@ -1068,18 +1078,23 @@ function readIdentityFileNoFollow(file: string): JsonRead {
  *
  * `differs`: an id is present and names another plugin (observed).
  * `multi-entry`: the package declares more than one extension (observed).
+ * `hardlinked-manifest` / `hardlinked-package` (r23b): that identity file is
+ * a regular file with more than one hard link, which OpenClaw does not load
+ * for this origin (observed; see {@link readIdentityFileNoFollow}).
  * `unverifiable`: anything else that is not the admitted layout — a missing,
  * unreadable, linked, non-regular or non-strict-JSON file, no manifest id, no
  * object `configSchema`, or `openclaw.extensions` absent, empty or mistyped.
  */
-type ManagedCopyIdentity = 'same' | 'differs' | 'multi-entry' | 'unverifiable';
+type ManagedCopyIdentity = 'same' | 'differs' | 'multi-entry' | 'hardlinked-manifest' | 'hardlinked-package' | 'unverifiable';
 function managedCopyIdentity(dir: string): ManagedCopyIdentity {
   const manifest = readIdentityFileNoFollow(path.join(dir, 'openclaw.plugin.json'));
+  if (manifest.state === 'hardlinked') return 'hardlinked-manifest';
   if (manifest.state !== 'ok') return 'unverifiable';
   const id = typeof manifest.value.id === 'string' ? manifest.value.id.trim() : '';
   if (!id) return 'unverifiable';
   if (id !== REALTIME_PLUGIN_ID) return 'differs';
   const pkg = readIdentityFileNoFollow(path.join(dir, 'package.json'));
+  if (pkg.state === 'hardlinked') return 'hardlinked-package';
   if (pkg.state !== 'ok') return 'unverifiable';
   const openclaw = pkg.value.openclaw;
   if (!isPlainObject(openclaw)) return 'unverifiable';
@@ -1169,10 +1184,13 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
       // plugin ships is admitted; a different id or a multi-entry package is
       // an observed contradiction (Opus r21 NIT-2), anything else unknown.
       const identity = managedCopyIdentity(n.dir);
-      if (identity === 'differs' || identity === 'multi-entry') {
+      if (identity === 'differs' || identity === 'multi-entry' || identity === 'hardlinked-manifest' || identity === 'hardlinked-package') {
+        // r23b: a hard-linked identity file is observed too.
         const contradiction = unknown(identity === 'differs'
           ? 'the copy OpenClaw\'s install index names is a different plugin (its plugin manifest or package names another id)'
-          : 'the copy OpenClaw\'s install index names is not the single-entry layout this plugin ships (its package declares more than one extension, so OpenClaw gives each entry its own id)');
+          : identity === 'multi-entry'
+            ? 'the copy OpenClaw\'s install index names is not the single-entry layout this plugin ships (its package declares more than one extension, so OpenClaw gives each entry its own id)'
+            : `the selected copy's ${identity === 'hardlinked-manifest' ? 'openclaw.plugin.json' : 'package.json'} is hard-linked; OpenClaw does not load it`);
         managedContradictions.add(contradiction);
         return contradiction;
       }
