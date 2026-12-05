@@ -67,7 +67,7 @@
 
 import { closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'fs';
 import { mkdirSecure } from './lib/state-perms.mjs';
-import { resolveHarnessPid } from './lib/harness-pid.mjs';
+import { resolveHarnessHolder } from './lib/harness-pid.mjs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'path';
 import { homedir, tmpdir } from 'os';
 import { spawn } from 'child_process';
@@ -831,6 +831,31 @@ async function loadLease() {
     return typeof mod.evaluateToolCallLease === 'function' ? mod : null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * #854 r7/r8: the check a harness candidate at the init boundary of the
+ * harness walk must pass (resolveHarnessHolder's `isHarness`): the
+ * cross-plane module's isClaudeLaunchCmdline — the bridge's own lossless
+ * `/proc/<pid>/cmdline` decoding and Claude CLI argv-shape recogniser, not a
+ * copy — over the candidate's RAW cmdline bytes. A match is an argv shape,
+ * not proof of the executable: a same-user process with that shape can be
+ * taken for the harness (no weaker than the walk before #854). Undefined
+ * when the dist predates it or cannot be loaded: the walk then matches
+ * nothing at that boundary (fail closed — the hold is recorded unverified,
+ * binding until it expires). Linux only: elsewhere the walk does not consult
+ * it.
+ */
+async function loadHarnessRecogniser() {
+  if (process.platform !== 'linux') return undefined;
+  try {
+    const mod = await import(
+      pathToFileURL(resolve(hookDistRoot(), 'defence', 'iron-dome', 'session-lease-cross-plane.js')).href
+    );
+    return typeof mod.isClaudeLaunchCmdline === 'function' ? mod.isClaudeLaunchCmdline : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -3596,7 +3621,15 @@ process.stdin.on('end', async () => {
     // missing module is treated as no-lease — a broken lease layer must never
     // become a new way to deny everything — while state UNreadability fails
     // closed to 'unknown' inside the store itself.
-    const harnessPid = resolveHarnessPid();
+    // #553: the persistent harness, past transient shells/launchers. #854
+    // (SF-1): on Linux it is EVIDENCE only when the walk ran through a procfs
+    // authenticated as this pid namespace's own and stopped at a persistent
+    // ancestor — one whose parent is init only when its raw cmdline, decoded
+    // losslessly, matches a recognised Claude CLI argv shape (r7/r8) —
+    // (resolveHarnessHolder). The identity
+    // fallback below keeps the walk's answer either way.
+    const harnessHolder = resolveHarnessHolder({ isHarness: await loadHarnessRecogniser() });
+    const harnessPid = harnessHolder.pid;
     // Blank/missing ids keep the process holder. A nonblank id whose key cannot
     // be derived must not fall through to that holder — OpenClaw refuses, and
     // sharing ppid would let two invalid named ids re-enter each other.
@@ -3623,7 +3656,14 @@ process.stdin.on('end', async () => {
             };
           }
         } else {
-          leaseGate = lease.evaluateToolCallLease(toolName, toolInput, { self: leaseSelf, holderPid: harnessPid });
+          // An unidentified harness is recorded with NO pid at all (the
+          // store's PID_UNVERIFIED marker: binds until TTL) — nothing a reader
+          // of any version could signal or reap. A dist that predates the
+          // marker gets today's call unchanged.
+          const holderOpts = harnessHolder.verified || typeof lease.PID_UNVERIFIED !== 'string'
+            ? { holderPid: harnessPid }
+            : { holderPidUnverified: true };
+          leaseGate = lease.evaluateToolCallLease(toolName, toolInput, { self: leaseSelf, ...holderOpts });
           if (leaseGate && leaseGate.ledgerChanged) {
             console.error(
               `[shieldcortex] DECISIONS.md changed since last read (${String(leaseGate.ledgerChanged.fromHash).slice(0, 12)} → ${String(leaseGate.ledgerChanged.toHash).slice(0, 12)}) — tamper evidence, review the ledger`,
