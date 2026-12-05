@@ -8919,6 +8919,8 @@ export async function checkOpenClawManagedPinDrift(
       fix: 'Check it: `shieldcortex openclaw status`. Repair will not rewrite the managed pins here: ' +
         (target.why === 'folders-disagree'
           ? 'the managed project holding this manifest is not the one holding the copy OpenClaw selected.'
+          : target.why === 'folders-unverifiable'
+            ? 'it could not verify the plugin folder (whether the managed project holding this manifest is the one holding the copy OpenClaw selected could not be confirmed).'
           : target.why === 'manifest-unverifiable'
             ? 'the managed project\'s package.json in the folder holding the copy OpenClaw selected could not be verified as a plain file (it could not be inspected).'
             : NOT_PLAIN_REFUSAL),

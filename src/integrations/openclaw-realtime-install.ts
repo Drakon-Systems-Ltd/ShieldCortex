@@ -1000,39 +1000,96 @@ function recordPathOf(record: unknown):
  * with the copies the row names (dangling) — the caller decides from there.
  */
 /**
- * PR A r22 (Sol r20 B1): is the copy at `dir` THIS plugin? OpenClaw 2026.12.2
- * takes a single-entry package plugin's effective id from its plugin manifest
- * (`openclaw.plugin.json` `id`, trimmed), not from the install record that
- * names the folder; a manifest it cannot load drops the candidate
- * (dist `managed-handoff-runtime.mjs:179975–179980,180013–180037,182708–182722`).
- * Its package.json id hints (`openclaw.plugin.id`, `openclaw.channel.id`, the
- * unscoped package name less a `-provider`/`-plugin` suffix, :179828–179834)
- * must not contradict it either. `differs`: an id is present and names
- * another plugin. `unverifiable`: the plugin manifest is missing, unreadable,
- * not a strict JSON object, or has no id, or a package.json hint field is
- * unreadable or mistyped. Managed-pin reader only; the shared `readCopyAt`
- * keeps its contract.
+ * PR A r23 (Sol r21 BLOCKER / Opus r21 SF-1): read one identity file of the
+ * selected copy as OpenClaw's plugin-root boundary does: never through a
+ * link (`O_NOFOLLOW` on the file, which sits directly in the copy folder, so
+ * its real path is inside that folder), a regular file only, at most
+ * OpenClaw's 256 KiB manifest cap, strict JSON. OpenClaw 2026.12.2 opens the
+ * manifest with symlinks rejected (`openRootFileSync`, dist
+ * `managed-handoff-runtime.mjs:9409–9426`, through `openPluginRootFileSync` /
+ * `readPluginCacheFile`, :153613–153625, :153834–153848). `O_NONBLOCK` keeps
+ * a FIFO at that name from blocking the open. Managed-pin reader only.
  */
-function managedCopyIdentity(dir: string): 'same' | 'differs' | 'unverifiable' {
-  const manifest = readJsonObject(path.join(dir, 'openclaw.plugin.json'));
+const MANAGED_IDENTITY_MAX_BYTES = 262144;
+function readIdentityFileNoFollow(file: string): JsonRead {
+  let fd: number;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return { state: 'missing' };
+    if (code === 'ELOOP') return { state: 'unreadable', why: `${file} is a link` };
+    return { state: 'unreadable', why: `cannot open ${file}: ${(err as Error).message}` };
+  }
+  let raw: string;
+  try {
+    const st = fs.fstatSync(fd, { bigint: true });
+    if (!st.isFile()) return { state: 'unreadable', why: `${file} is not a regular file` };
+    if (st.size > BigInt(MANAGED_IDENTITY_MAX_BYTES)) return { state: 'unreadable', why: `${file} is larger than OpenClaw reads` };
+    raw = fs.readFileSync(fd, 'utf-8');
+  } catch (err) {
+    return { state: 'unreadable', why: `cannot read ${file}: ${(err as Error).message}` };
+  } finally {
+    try { fs.closeSync(fd); } catch { /* read-only descriptor; nothing decided by its close */ }
+  }
+  try {
+    const v = JSON.parse(raw) as unknown;
+    if (v && typeof v === 'object' && !Array.isArray(v)) return { state: 'ok', value: v as Record<string, unknown> };
+    return { state: 'unreadable', why: `${file} is not a JSON object` };
+  } catch {
+    return { state: 'unreadable', why: `${file} is not strict JSON` };
+  }
+}
+
+/**
+ * PR A r22 (Sol r20 B1), narrowed in r23 (Sol r21 BLOCKER / Opus r21 SF-1):
+ * is the copy at `dir` THIS plugin, in the exact layout this plugin ships?
+ * Only that layout is admitted; anything else is never a selection. No
+ * discovery is emulated: these are the two files at the folder the index
+ * already selected.
+ *
+ * - `package.json` `openclaw.extensions` is an array of exactly ONE string
+ *   (the published package: `["./dist/index.js"]`). Only then is the
+ *   effective registry id the bare manifest id: with more than one entry
+ *   OpenClaw 2026.12.2 gives each entry `<manifest id>/<entry basename>`
+ *   (dist `managed-handoff-runtime.mjs:179835–179844`, :180031–180037), and a
+ *   loaded candidate's id is `candidate.effectivePluginId ?? manifest.id`
+ *   (:182709–182722).
+ * - `openclaw.plugin.json` and `package.json` are each read without following
+ *   a link, as a regular file ({@link readIdentityFileNoFollow}).
+ * - The manifest has an object `configSchema` and a trimmed `id` of exactly
+ *   `shieldcortex-realtime`; OpenClaw's `loadPluginManifest` drops a manifest
+ *   without either (:165661–165700).
+ * - No package id hint (`openclaw.plugin.id`, `openclaw.channel.id`, the
+ *   unscoped package name less a `-provider`/`-plugin` suffix, :179828–179834)
+ *   names another id. Those are discovery hints, not the registry id; a
+ *   contradicting one is refused here although OpenClaw would ignore it once
+ *   the manifest has an id (stricter, fail-closed).
+ *
+ * `differs`: an id is present and names another plugin (observed).
+ * `multi-entry`: the package declares more than one extension (observed).
+ * `unverifiable`: anything else that is not the admitted layout — a missing,
+ * unreadable, linked, non-regular or non-strict-JSON file, no manifest id, no
+ * object `configSchema`, or `openclaw.extensions` absent, empty or mistyped.
+ */
+type ManagedCopyIdentity = 'same' | 'differs' | 'multi-entry' | 'unverifiable';
+function managedCopyIdentity(dir: string): ManagedCopyIdentity {
+  const manifest = readIdentityFileNoFollow(path.join(dir, 'openclaw.plugin.json'));
   if (manifest.state !== 'ok') return 'unverifiable';
   const id = typeof manifest.value.id === 'string' ? manifest.value.id.trim() : '';
   if (!id) return 'unverifiable';
   if (id !== REALTIME_PLUGIN_ID) return 'differs';
-  const pkg = readJsonObject(path.join(dir, 'package.json'));
-  if (pkg.state === 'unreadable') return 'unverifiable';
-  if (pkg.state === 'missing') return 'same';
+  const pkg = readIdentityFileNoFollow(path.join(dir, 'package.json'));
+  if (pkg.state !== 'ok') return 'unverifiable';
   const openclaw = pkg.value.openclaw;
-  if (openclaw !== undefined) {
-    if (!isPlainObject(openclaw)) return 'unverifiable';
-    for (const key of ['plugin', 'channel'] as const) {
-      const sub = openclaw[key];
-      if (sub === undefined) continue;
-      if (!isPlainObject(sub)) return 'unverifiable';
-      if (sub.id === undefined) continue;
-      if (typeof sub.id !== 'string') return 'unverifiable';
-      if (sub.id.trim() && sub.id.trim() !== REALTIME_PLUGIN_ID) return 'differs';
-    }
+  if (!isPlainObject(openclaw)) return 'unverifiable';
+  for (const key of ['plugin', 'channel'] as const) {
+    const sub = openclaw[key];
+    if (sub === undefined) continue;
+    if (!isPlainObject(sub)) return 'unverifiable';
+    if (sub.id === undefined) continue;
+    if (typeof sub.id !== 'string') return 'unverifiable';
+    if (sub.id.trim() && sub.id.trim() !== REALTIME_PLUGIN_ID) return 'differs';
   }
   const name = pkg.value.name;
   if (name !== undefined) {
@@ -1042,7 +1099,23 @@ function managedCopyIdentity(dir: string): 'same' | 'differs' | 'unverifiable' {
     const hint = suffix ? unscoped.slice(0, -suffix.length) : unscoped;
     if (hint && hint !== REALTIME_PLUGIN_ID) return 'differs';
   }
+  const extensions = openclaw.extensions;
+  if (!Array.isArray(extensions) || extensions.length === 0) return 'unverifiable';
+  if (extensions.length > 1) return 'multi-entry';
+  if (typeof extensions[0] !== 'string' || !extensions[0].trim()) return 'unverifiable';
+  if (!isPlainObject(manifest.value.configSchema)) return 'unverifiable';
   return 'same';
+}
+
+/**
+ * PR A r23 (Opus r21 NIT-2): the managed selections that are an OBSERVED
+ * contradiction (the selected copy is a different plugin, or not the
+ * single-entry layout), as opposed to doubt. Identity-keyed so the shared
+ * selection type keeps its shape.
+ */
+const managedContradictions = new WeakSet<object>();
+export function isManagedSelectionContradiction(selected: SelectedRealtimeInstall): boolean {
+  return managedContradictions.has(selected);
 }
 
 function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): SelectedRealtimeInstall {
@@ -1092,9 +1165,18 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
       // in the index's own answer, and one whose identity cannot be read is
       // not this plugin either — never a selection (every gate and the
       // postflight read through here).
+      // r23 (Sol r21 BLOCKER): only the exact single-entry layout this
+      // plugin ships is admitted; a different id or a multi-entry package is
+      // an observed contradiction (Opus r21 NIT-2), anything else unknown.
       const identity = managedCopyIdentity(n.dir);
-      if (identity === 'differs') return unknown('the copy OpenClaw\'s install index names is a different plugin (its plugin manifest or package names another id)');
-      if (identity === 'unverifiable') return unknown('the copy OpenClaw\'s install index names could not be identified as this plugin (its plugin manifest is missing or could not be read)');
+      if (identity === 'differs' || identity === 'multi-entry') {
+        const contradiction = unknown(identity === 'differs'
+          ? 'the copy OpenClaw\'s install index names is a different plugin (its plugin manifest or package names another id)'
+          : 'the copy OpenClaw\'s install index names is not the single-entry layout this plugin ships (its package declares more than one extension, so OpenClaw gives each entry its own id)');
+        managedContradictions.add(contradiction);
+        return contradiction;
+      }
+      if (identity === 'unverifiable') return unknown('could not identify the selected copy: the copy OpenClaw\'s install index names could not be identified as this plugin (its plugin manifest or package.json is missing, could not be read as a regular file without following a link, or is not the single-entry layout with an object configSchema that this plugin ships)');
       present.push({ ...n, version: copy.version });
     }
   }
@@ -1727,14 +1809,34 @@ export function managedTargetFileRecheck(projectDir: string, manifestPath: strin
  * Doctor's offer — {@link managedManifestTarget}, with its non-plain answer
  * split: `manifest-not-plain-file` only when that was observed,
  * `manifest-unverifiable` when the file could not be inspected. The shared
- * function keeps its contract.
+ * function keeps its contract. r23 (Sol r21 SF1): likewise `folders-disagree`
+ * only when two resolved folders differ; `folders-unverifiable` when the
+ * resolver returned no project, the selected copy confirms none, or a
+ * realpath failed.
  */
 export function managedManifestTargetBound(
   home: string,
   evidence: { selected: SelectedRealtimeInstall },
   projectDir: string | null,
-): ManagedManifestTarget | { ok: false; why: 'manifest-unverifiable' } {
+): ManagedManifestTarget | { ok: false; why: 'manifest-unverifiable' | 'folders-unverifiable' } {
   const target = managedManifestTarget(home, evidence, projectDir);
+  // r23 (Sol r21 SF1): the shared answer `folders-disagree` also covers a
+  // resolver that returned no project, a selected copy that confirms none,
+  // and a realpath that failed. "Disagree" only when both folders were
+  // resolved and are different; otherwise the plugin folder could not be
+  // verified.
+  if (!target.ok && target.why === 'folders-disagree') {
+    if (!projectDir) return { ok: false, why: 'folders-unverifiable' };
+    const verified = verifiedRealtimeProjectDir(home, evidence) ?? danglingRecordProjectDir(home, evidence);
+    if (!verified) return { ok: false, why: 'folders-unverifiable' };
+    let real: string;
+    try {
+      real = fs.realpathSync(projectDir);
+    } catch {
+      return { ok: false, why: 'folders-unverifiable' };
+    }
+    return real !== verified ? target : { ok: false, why: 'folders-unverifiable' };
+  }
   if (target.ok || target.why !== 'manifest-not-plain-file' || !projectDir) return target;
   let verified: string;
   try {

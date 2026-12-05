@@ -73,6 +73,7 @@ import {
   type ManifestBinding,
   managedManifestTargetBound,
   managedTargetFileRecheck,
+  isManagedSelectionContradiction,
 } from '../integrations/openclaw-realtime-install.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -3157,6 +3158,8 @@ export async function repairOpenClawManagedPins(
   if (!target.ok) {
     const why = target.why === 'folders-disagree'
       ? 'The plugin folders disagree: the managed project this repair would rewrite is not the one holding the copy OpenClaw selected'
+      : target.why === 'folders-unverifiable'
+        ? 'This repair could not verify the plugin folder: whether the managed project it would rewrite is the one holding the copy OpenClaw selected could not be confirmed (a folder could not be resolved)'
       : target.why === 'manifest-unverifiable'
         ? MANIFEST_UNVERIFIABLE_REFUSAL
         : MANIFEST_NOT_PLAIN_REFUSAL;
@@ -3218,7 +3221,13 @@ export async function repairOpenClawManagedPins(
     if (policyNow.state === 'excluded') return observed(`OpenClaw's plugin policy now excludes the plugin (${POLICY_EXCLUSION_TEXT[policyNow.by]}); repair does not override that`);
     const evidenceNow = readManagedPinReplacementEvidence(home, configNow);
     if (evidenceNow.stateTouched) stateTouched = true;
-    if (evidenceNow.selected.state === 'unknown') return doubt(`could not tell which copy OpenClaw selects (${evidenceNow.selected.why})`);
+    // r23 (Opus r21 NIT-2): a selected copy now observed to be a different
+    // plugin, or not the single-entry layout, is an observed change, not doubt.
+    if (evidenceNow.selected.state === 'unknown') {
+      return isManagedSelectionContradiction(evidenceNow.selected)
+        ? observed(`the copy OpenClaw selects is no longer this plugin as it ships (${evidenceNow.selected.why})`)
+        : doubt(`could not tell which copy OpenClaw selects (${evidenceNow.selected.why})`);
+    }
     if (JSON.stringify(evidenceNow.selected) !== JSON.stringify(evidence.selected)) return observed('OpenClaw\'s install index no longer selects the copy checked before');
     if (JSON.stringify(evidenceNow.linked) !== JSON.stringify(evidence.linked)) return observed('whether the selected copy is a linked install is no longer what was checked before');
     if (!assessRealtimeReplacement(evidenceNow, pin).replace) return observed('the selected copy is no longer one this repair may replace');
@@ -3294,10 +3303,15 @@ export async function repairOpenClawManagedPins(
   // after-rename gate refusal.
   // r22 (Sol r20 SF3): the latest gate sample first — an entry disabled
   // after this repair started is reported too.
+  // r23 (Sol r21 SF3): "it was enabled when this repair started" only when
+  // the preflight positively observed it enabled; from `not-registered` (or
+  // any other start) only the fresh disable is reported.
   const disabledNow = (): string => (gatePolicy?.state === 'entry-disabled'
     ? disabled
       ? ' OpenClaw config also disables the plugin.'
-      : ' OpenClaw config now disables the plugin (it was enabled when this repair started).'
+      : policy.state === 'enabled'
+        ? ' OpenClaw config now disables the plugin (it was enabled when this repair started).'
+        : ' OpenClaw config now disables the plugin.'
     : disabled
       ? ' OpenClaw config disabled the plugin when this repair started.'
       : '');
@@ -3516,6 +3530,13 @@ export async function repairOpenClawManagedPins(
   // r22 (Sol r20 SF3): one that started and timed out may have made changes.
   let enableNotStarted = false;
   let enableTimedOut = false;
+  // r23 (Sol r21 SF2 / Opus r21 SF-2): launch evidence is a positive pid. A
+  // child that started and was then stopped for another error (ENOBUFS: its
+  // output passed the buffer limit) may have made changes too.
+  let enableStopped: string | null = null;
+  const enableStartedText = (): string => (enableTimedOut
+    ? 'started and timed out (it may have made changes)'
+    : `started and was stopped (${enableStopped}); it may have made changes`);
   const refuseAfterRename = (blocked: string, d: GateDoubt): ManagedPinRepairResult => {
     // r22 (Sol r20 SF1): "no longer holds" only for an observed difference.
     const checked = d.outcome === 'differs' ? 'what this repair checked before it no longer holds' : 'this repair could not re-verify what it checked before';
@@ -3524,8 +3545,8 @@ export async function repairOpenClawManagedPins(
     if (enableRan) {
       done.push(enableNotStarted
         ? 'the enable was attempted (it could not start)'
-        : enableTimedOut
-          ? 'the enable started and timed out (it may have made changes)'
+        : enableTimedOut || enableStopped !== null
+          ? `the enable ${enableStartedText()}`
           : enableFailed !== null ? `the enable ran and failed (${enableFailed})` : 'the enable ran');
     }
     if (firstInstallRan) done.push('the first install attempt ran');
@@ -3533,7 +3554,7 @@ export async function repairOpenClawManagedPins(
     const lead = firstInstallRan
       ? `The first install attempt ran (OpenClaw refused its \`npm:\` source), but ${checked}, so ${blocked} did not run`
       : enableRan
-        ? `\`openclaw plugins enable ${pluginId}\` ${enableNotStarted ? 'was attempted (it could not start)' : enableTimedOut ? 'started and timed out (it may have made changes)' : 'ran'}, but ${checked}, so ${blocked} did not run`
+        ? `\`openclaw plugins enable ${pluginId}\` ${enableNotStarted ? 'was attempted (it could not start)' : enableTimedOut || enableStopped !== null ? enableStartedText() : 'ran'}, but ${checked}, so ${blocked} did not run`
         : `${checked[0].toUpperCase()}${checked.slice(1)}, so ${blocked} did not run`;
     const why = d.kind === 'rebind' ? `this repair could not rebind the managed project (${d.why})` : d.why;
     return { status: 'failed', message: `${lead}: ${why}. Files were changed by this run (${doneText}); the manifest backup was ${backupWritten()}.${sideFilesNote()}${disabledNow()} ${MANAGED_PIN_INSPECT_HINT}` };
@@ -3547,14 +3568,22 @@ export async function repairOpenClawManagedPins(
       // Fixed text only: the child's output can carry host text.
       // r22 (Sol r20 SF3): the shared classifier — a timeout is a child that
       // started; only a spawn error without a timeout could not start.
+      // r23 (Sol r21 SF2): "could not start" only without a pid (spawn
+      // ENOENT / EACCES); a pid with another error started and was stopped.
       const outcome = spawnOutcome(enabled);
+      const started = typeof enabled.pid === 'number' && enabled.pid > 0;
       enableTimedOut = outcome.timedOut === true;
-      enableNotStarted = !!enabled.error && !enableTimedOut;
+      enableNotStarted = !!enabled.error && !enableTimedOut && !started;
+      if (enabled.error && !enableTimedOut && started) {
+        enableStopped = (enabled.error as NodeJS.ErrnoException).code === 'ENOBUFS' ? 'output limit' : 'an error';
+      }
       enableFailed = enableNotStarted
         ? 'it could not be run'
         : enableTimedOut
           ? 'it timed out'
-          : outcome.signal ? `stopped by ${outcome.signal}` : `exit ${String(outcome.exitCode)}`;
+          : enableStopped !== null
+            ? `it started and was stopped (${enableStopped})`
+            : outcome.signal ? `stopped by ${outcome.signal}` : `exit ${String(outcome.exitCode)}`;
     }
     // r16 (Sol r14 SF1) → r17: the enable child reads fresh metadata and can
     // write the config (an operator can edit it meanwhile too); the gate
