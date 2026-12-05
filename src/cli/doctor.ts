@@ -8954,17 +8954,20 @@ export async function checkOpenClawManagedPinDrift(
   // add the plugin to the allow list / remove it from deny, which overrides
   // the policy. Nothing installed is still the info skip.
   if (policy.state === 'excluded' && !notInstalled) {
+    // PR A r10 (Sol SHOULD-FIX): ANY unknown evidence (which copy is
+    // selected, its project, its manifest), not just an unknown selection.
+    const evidenceUnknown = read.state === 'unknown';
     const excludedRow: CheckResult = {
       label,
       status: 'warn',
       message: `realtime plugin is excluded by OpenClaw's plugin policy (${POLICY_EXCLUSION_TEXT[policy.by]})${pinsText()}${manifest ? selectionReason : ''}` + fileText(),
       // PR A r8 (Sol SF): with which copy is selected unknown, the advice is
       // the read-only inspection — no config change it could not verify.
-      fix: selectionUnknown
+      fix: evidenceUnknown
         ? 'Check it: `shieldcortex openclaw status`. Repair does not override OpenClaw\'s plugin policy.'
         : `Check it: \`shieldcortex openclaw status\`. Repair does not override OpenClaw's plugin policy; change ${MANAGED_PIN_CONFIG_LABEL} if the plugin should load.`,
     };
-    return selectionUnknown ? withInspect(excludedRow) : excludedRow;
+    return evidenceUnknown ? withInspect(excludedRow) : excludedRow;
   }
 
   // F2: the disabled state first — a plugin OpenClaw disabled is a failure

@@ -643,7 +643,12 @@ export function readManagedPinIndex(home: string): ManagedPinIndexState {
   if (legacy.length === 0) return { state: 'absent' };
   if (legacy.length > 1) return { state: 'conflict', why: 'the retired install index table holds more than one index' };
   const only = legacy[0];
-  if (only.state === 'ok' && only.key !== undefined && only.key !== 'installed-plugin-index') {
+  // PR A r10 (Sol BLOCKER 2b): OpenClaw migrates ONLY the row keyed
+  // `installed-plugin-index` (managed-handoff-runtime.mjs:137239
+  // `SELECT * FROM installed_plugin_index WHERE index_key =
+  // 'installed-plugin-index'`); a table with no `index_key` column, a NULL
+  // key, or any other key is never read or migrated by OpenClaw — `conflict`.
+  if (only.state === 'ok' && only.key !== 'installed-plugin-index') {
     return { state: 'conflict', why: 'the retired install index table holds an index under a key OpenClaw does not read' };
   }
   return asState(only);
@@ -731,6 +736,43 @@ function configuredLoadPathsDoubt(config: Record<string, unknown>): string | nul
   if (paths === undefined) return null;
   if (!Array.isArray(paths)) return `${MANAGED_PIN_CONFIG_LABEL} has a \`plugins.load.paths\` field this check cannot read`;
   return paths.length === 0 ? null : `${said}; ${why}`;
+}
+
+/**
+ * PR A r10 (Sol BLOCKER 2a): the store OpenClaw reads its install index from.
+ * OpenClaw 2026.12.2 keeps the shared `state` family (which holds
+ * `plugins.installedIndex`) in SQLite unless the config selects PostgreSQL:
+ * `selectDatabaseEngine` (managed-handoff-runtime.mjs:47796–47800) takes
+ * `database.families.state.engine`, else `postgres` when `database.engine`
+ * is `postgres`, else `sqlite`; the schema admits only `sqlite`/`postgres`
+ * for both (`DatabaseFamilySchema` :76150, `DatabaseConfigSchema` :76155).
+ * This check reads only the SQLite file, so anything but an absent value or
+ * the explicit `sqlite` for either key — or a `database` section in a shape
+ * or with an `$include` this check does not read — is a doubt (fixed text).
+ * The check comes before the index read, so a missing SQLite file is never
+ * "not installed" then.
+ */
+function stateBackendDoubt(config: Record<string, unknown>): string | null {
+  const doubt = `${MANAGED_PIN_CONFIG_LABEL} sets OpenClaw's shared-state database (database.engine or database.families.state.engine) to something other than the SQLite default, or in a form this check does not read, so the install index this check reads may not be the one OpenClaw uses`;
+  const database = config.database;
+  if (database === undefined) return null;
+  if (!isPlainObject(database)) return doubt;
+  const hasInclude = (v: unknown, depth = 0): boolean => {
+    if (!v || typeof v !== 'object') return false;
+    if (depth > 16) return true;
+    if (Object.prototype.hasOwnProperty.call(v, '$include')) return true;
+    return Object.values(v as Record<string, unknown>).some((x) => hasInclude(x, depth + 1));
+  };
+  if (hasInclude(database)) return doubt;
+  const sqliteOrAbsent = (v: unknown): boolean => v === undefined || v === 'sqlite';
+  if (!sqliteOrAbsent(database.engine)) return doubt;
+  const families = database.families;
+  if (families === undefined) return null;
+  if (!isPlainObject(families)) return doubt;
+  const state = families.state;
+  if (state === undefined) return null;
+  if (!isPlainObject(state)) return doubt;
+  return sqliteOrAbsent(state.engine) ? null : doubt;
 }
 
 /** Copies of the realtime plugin under OpenClaw's default artifact roots. */
@@ -947,6 +989,9 @@ export function readManagedPinReplacementEvidence(
   if (config.state === 'ok') {
     const loadDoubt = configuredLoadPathsDoubt(config.config);
     if (loadDoubt) return unknown(loadDoubt);
+    // r10 (Sol BLOCKER 2a): before the index read — never "not installed".
+    const backendDoubt = stateBackendDoubt(config.config);
+    if (backendDoubt) return unknown(backendDoubt);
   }
   const index: ManagedPinIndexState = (options.readIndex ?? readManagedPinIndex)(home);
   if (index.state === 'conflict') return unknown(`${index.why}, so which copy OpenClaw uses is unknown`);

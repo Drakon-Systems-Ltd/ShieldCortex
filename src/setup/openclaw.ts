@@ -2840,6 +2840,15 @@ export async function repairOpenClawManagedPins(
   const pinEvidence = readManagedPinEvidence(home, evidence);
   const projectDir = resolveRealtimeProjectDir(home);
   const manifest = pinEvidence.manifest;
+  // PR A r10 (Sol SHOULD-FIX): the operator's policy excludes the plugin AND
+  // some evidence could not be checked (which copy is selected, its project,
+  // or its manifest — read or not). Both facts are kept, with the read-only
+  // inspection; nothing is changed and no config change is suggested. Judged
+  // before the "could not be checked" return below, which would drop the
+  // known exclusion.
+  if (policy.state === 'excluded' && pinEvidence.read.state === 'unknown') {
+    return { status: 'failed', message: `OpenClaw's plugin policy excludes the plugin (${POLICY_EXCLUSION_TEXT[policy.by]}); repair does not override that, so nothing was changed. Also, ${describeUnmeasuredPins(pinEvidence.read)}. ${MANAGED_PIN_INSPECT_HINT}` };
+  }
   if (!manifest) {
     const read = pinEvidence.read;
     if (read.state === 'absent') {
@@ -2888,10 +2897,8 @@ export async function repairOpenClawManagedPins(
   // says what could not be checked, and ends with the read-only inspection —
   // no config change it could not verify.
   const selectionDoubt = pinEvidence.read.state === 'unknown' && pinEvidence.read.why === 'selection' ? pinEvidence.read.reason : null;
+  // (r10: an exclusion with any unknown evidence was answered above.)
   if (policy.state === 'excluded') {
-    if (selectionDoubt) {
-      return { status: 'failed', message: `OpenClaw's plugin policy excludes the plugin (${POLICY_EXCLUSION_TEXT[policy.by]}); repair does not override that, so nothing was changed. Also, ${selectionDoubt}. ${MANAGED_PIN_INSPECT_HINT}` };
-    }
     return { status: 'failed', message: `OpenClaw's plugin policy excludes the plugin (${POLICY_EXCLUSION_TEXT[policy.by]}); repair does not override that, so nothing was changed. Change ${configLabel} if the plugin should load, then run \`shieldcortex doctor\`.` };
   }
 
@@ -3075,9 +3082,20 @@ export async function repairOpenClawManagedPins(
   // PR A r3 (Sol B3): ONE sample of which copy OpenClaw selects backs both
   // the version check and the pin check — no second read of the selection
   // between them.
+  // PR A r10 (Sol BLOCKER 3): the scope is judged AGAIN after the children
+  // exit — the whole decision (homes, the four selectors, the startup files,
+  // the container key), not the object from before the install. The pinned
+  // children say where they ran; they are not evidence that the host still
+  // meets the envelope. Files have changed by now, so this is a failure with
+  // the backup kept, never "nothing was changed".
+  const scopeAfter = resolveManagedPinScope(home);
+  if (scopeAfter.state !== 'ok') {
+    const why = scopeAfter.state === 'unknown' ? scopeAfter.text : 'OpenClaw is no longer detected for this home';
+    return { status: 'failed', message: `Reinstall exited 0, but the managed pins could not be checked afterwards: ${why}. Files were changed by this run; the manifest backup is kept at ${manifestPath}.repair-backup-${ts}. ${MANAGED_PIN_INSPECT_HINT}` };
+  }
   // r5: one snapshot of the same effective config backs the post-install
   // selection AND the post-install policy below.
-  const pinConfigAfter = readManagedPinConfig(home, scope);
+  const pinConfigAfter = readManagedPinConfig(home, scopeAfter);
   const sample = readManagedPinReplacementEvidence(home, pinConfigAfter);
   const landed = landedVersionVerdict(selectedRealtimePluginVersion(sample.selected), pin);
   if (!landed.ok) {

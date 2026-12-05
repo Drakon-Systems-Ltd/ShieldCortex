@@ -1508,14 +1508,24 @@ export type InstallIndexLayouts =
  * copy is what gets opened; the folder is removed afterwards. Only regular
  * files are copied. A copy that fails, or a file whose size or mtime changed
  * while it was copied (or a `-wal` that appeared or vanished), is
- * `unreadable`. The live files are only ever read.
+ * `unreadable`. The live files are only ever read. Removing the folder is
+ * best effort (a crash between copy and cleanup can leave it behind).
+ *
+ * PR A r10 (Opus BLOCKER-1, Sol BLOCKER 1): a rollback journal beside the
+ * database (`-journal`) means a DELETE-mode write is in progress or was
+ * interrupted: the file may hold pages SQLite would roll back, and a copy
+ * without the journal reads them as committed. So a `-journal` present before
+ * or after the copy — hot or not — or one that cannot be inspected is
+ * `unreadable` (fixed text). No journal recovery is attempted.
  */
 type PrivateDbCopy =
   | { state: 'absent' }
   | { state: 'unreadable'; why: string }
-  | { state: 'ok'; dbPath: string; cleanup: () => void };
+  | { state: 'ok'; dbPath: string; wal: boolean; cleanup: () => void };
 
 const PRIVATE_COPY_FAILED = 'the OpenClaw state database could not be copied for a read-only look (it changed while it was copied, or could not be read)';
+const ROLLBACK_JOURNAL_PRESENT = 'a rollback journal is beside the OpenClaw state database (a write to it is in progress or was interrupted), so what it has committed could not be read';
+const JOURNAL_MODE_MISMATCH = 'the OpenClaw state database\'s journal mode does not match the files beside it, so what it has committed could not be read';
 
 function copyLiveDatabasePrivately(dbPath: string): PrivateDbCopy {
   const missing = (err: unknown): boolean => {
@@ -1536,6 +1546,9 @@ function copyLiveDatabasePrivately(dbPath: string): PrivateDbCopy {
   const walPath = `${dbPath}-wal`;
   const wal = look(walPath);
   if (wal === 'error' || (wal !== null && !wal.isFile())) return { state: 'unreadable', why: PRIVATE_COPY_FAILED };
+  // r10: any rollback journal (or one that cannot be inspected) — before the copy.
+  const journalPath = `${dbPath}-journal`;
+  if (look(journalPath) !== null) return { state: 'unreadable', why: ROLLBACK_JOURNAL_PRESENT };
   const same = (before: fs.Stats | null, after: fs.Stats | null | 'error'): boolean =>
     after !== 'error'
     && (before === null
@@ -1568,7 +1581,12 @@ function copyLiveDatabasePrivately(dbPath: string): PrivateDbCopy {
       cleanup();
       return { state: 'unreadable', why: PRIVATE_COPY_FAILED };
     }
-    return { state: 'ok', dbPath: copy, cleanup };
+    // r10: and after it (a journal that appeared while the file was copied).
+    if (look(journalPath) !== null) {
+      cleanup();
+      return { state: 'unreadable', why: ROLLBACK_JOURNAL_PRESENT };
+    }
+    return { state: 'ok', dbPath: copy, wal: wal !== null, cleanup };
   } catch {
     cleanup();
     return { state: 'unreadable', why: PRIVATE_COPY_FAILED };
@@ -1586,6 +1604,13 @@ export function readInstallIndexLayouts(home: string): InstallIndexLayouts {
     // r9 (Sol B1): the private copy, never the live file.
     db = new Database(copied.dbPath, { readonly: true, fileMustExist: true });
     const open = db;
+    // r10 (hardening): the copy's journal mode must agree with the files
+    // copied — `wal` exactly when a `-wal` was copied; with none, `delete`, or
+    // `wal` with nothing left to replay. Anything else is unreadable.
+    const mode = String(open.pragma('journal_mode', { simple: true })).toLowerCase();
+    if (copied.wal ? mode !== 'wal' : mode !== 'delete' && mode !== 'wal') {
+      return { state: 'unreadable', why: JOURNAL_MODE_MISMATCH };
+    }
     return open.transaction((): InstallIndexLayouts => {
       const judge = (found: LocatedIndexRow, key?: string): InstallIndexRowRead => {
         if (found.fault !== null) return { state: 'unreadable', why: found.fault };
