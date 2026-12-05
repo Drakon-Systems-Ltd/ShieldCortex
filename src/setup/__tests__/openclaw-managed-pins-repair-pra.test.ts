@@ -32,7 +32,7 @@ import { LEGACY_INDEX_EXTRA_COLUMNS, LEGACY_INDEX_EXTRA_VALUES, bundledKnowledge
 const tripwire = installLaunchTripwire();
 
 const { repairOpenClawManagedPins } = await import('../openclaw.js');
-const { realtimePluginInstallArgs } = await import('../openclaw-plugin-spec.js');
+const { bareFallbackArgs, realtimePluginInstallArgs } = await import('../openclaw-plugin-spec.js');
 const { checkOpenClawManagedPinDrift, checkOpenClawPluginLoadState, checkOpenClawPluginVersion } = await import('../../cli/doctor.js');
 const { __setManagedPinHomeProbeForTest, resolveManagedPinScope } = await import('../../integrations/openclaw-plugin-state.js');
 const indexModule = await import('../../integrations/openclaw-plugin-index.js');
@@ -4338,5 +4338,153 @@ describe('PR A r16: records read as OpenClaw normalises them, over-cap legacy co
     openclawJson(true);
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
     expect(result.status).toBe('no-managed-pins');
+  });
+});
+
+describe('PR A r17: one launch gate before every OpenClaw child; an unreadable version on a bound dangling record', () => {
+  const cfgFile = (): string => path.join(home, '.openclaw', 'openclaw.json');
+  const dbFile = (): string => path.join(home, '.openclaw', 'state', 'openclaw.sqlite');
+  const runner = (): string => path.join(home, 'fake-bin', 'openclaw');
+  const backups = (root: string): string[] => fs.readdirSync(root).filter((f) => f.startsWith('package.json.repair-backup-'));
+  const enableArgs = ['plugins', 'enable', ID];
+  const UNREADABLE_VERSION = 'OpenClaw\'s install record names a version this check cannot read';
+  const BYTES_CHANGED = 'the managed project\'s package.json is no longer exactly what this repair wrote';
+  const DENIED = 'OpenClaw\'s plugin policy now excludes the plugin';
+  type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+  const editRecord = (edit: (rec: Json) => void): void => {
+    const db = new Database(dbFile());
+    try {
+      const value = JSON.parse((db.prepare('SELECT value_json FROM config_machine_state').get() as { value_json: string }).value_json);
+      edit(value.index.installRecords[ID]);
+      db.prepare('UPDATE config_machine_state SET value_json = ?').run(JSON.stringify(value));
+    } finally {
+      db.close();
+    }
+  };
+  const editConfig = (edit: (cfg: Json) => void): void => {
+    const cfg = JSON.parse(fs.readFileSync(cfgFile(), 'utf-8'));
+    edit(cfg);
+    put(cfgFile(), JSON.stringify(cfg));
+  };
+  const installArgs = (): string[] => realtimePluginInstallArgs(SELF());
+  /** The anchored `npm:` refusal an OpenClaw older than the prefix prints (openclaw-plugin-spec.ts ALLOWED_REFUSAL_LINES). */
+  const legacyRefusal = (): SpawnSyncReturns<string> => ({ ...exit(1), stderr: 'Error: unsupported npm spec: protocol specs are not allowed\n' });
+  /** A managed project whose plugin build is gone while the index still names it (the bound dangling case). */
+  const boundDangling = (edit?: (rec: Json) => void): { root: string; dir: string } => {
+    const p = matching(DRIFT);
+    fs.rmSync(path.join(p.root, 'node_modules'), { recursive: true, force: true });
+    if (edit) editRecord(edit);
+    return p;
+  };
+  const rebuild = (dir: string): void => {
+    put(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version: SELF(), main: './dist/index.js' }));
+    put(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version: SELF() }));
+    put(path.join(dir, 'dist', 'index.js'), '');
+  };
+  const gateMessage = (message: string, lead: RegExp, done: string, why: string): void => {
+    expect(message).toMatch(lead);
+    expect(message).toContain(why);
+    expect(message).toContain(`Files were changed by this run (${done})`);
+    expect(message).toMatch(/the manifest backup is kept at .*package\.json\.repair-backup-/);
+    expect(message.endsWith(` ${INSPECT}`)).toBe(true);
+    expect(message).not.toMatch(/healed|re-enabled|openclaw plugins install/);
+  };
+
+  // ── 1. Sol r15 B1: the claimed version is read before the dangling return ──
+  it.each([
+    ['`resolvedVersion: \'latest\'` (Sol r15)', (rec: Json) => { rec.resolvedVersion = 'latest'; }],
+    ['no `resolvedVersion` and `version: \'^5\'`', (rec: Json) => { delete rec.resolvedVersion; rec.version = '^5'; }],
+  ] as const)('Sol r15 B1: a bound dangling record with %s — could not be checked in Doctor and repair: no offer, no backup, no installer', async (_name, edit) => {
+    boundDangling(edit);
+    fake.bin = runner();
+    const before = snapshot();
+    const row = await checkOpenClawManagedPinDrift(home);
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect({ row: row.status, offered: /shieldcortex openclaw repair/.test(row.fix ?? ''), repair: result.status })
+      .toEqual({ row: 'warn', offered: false, repair: 'failed' });
+    expect(row.message).toContain(UNREADABLE_VERSION);
+    expect(result.message).toContain(UNREADABLE_VERSION);
+    expect(snapshot()).toEqual(before);
+    expect(fake.runs).toEqual([]);
+  });
+  it('control (B1): a bound dangling record with a valid version — the offer, and the repair heals', async () => {
+    const p = boundDangling();
+    expect((await checkOpenClawManagedPinDrift(home)).fix).toMatch(/^Run `shieldcortex openclaw repair`/);
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args[1] === 'install') rebuild(p.dir);
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('healed');
+    expect(fake.runs).toEqual([installArgs()]);
+    expect(backups(p.root)).toHaveLength(1);
+  });
+
+  // ── 2. Sol r15 B2: the manifest bytes are bound at every launch ──
+  it.each([
+    ['truncates the manifest to incomplete JSON (Sol r15)', (m: string) => put(m, '{ incomplete')],
+    ['rewrites the manifest as valid JSON with different pins', (m: string) => put(m, JSON.stringify({ dependencies: { peer: '1.0.0' }, overrides: { peer: '3.0.0' } }, null, 2) + '\n')],
+  ] as const)('Sol r15 B2: the `plugins enable` child %s — the installer is not called, the backup is kept, the message says the manifest was rewritten and the enable ran', async (_name, effect) => {
+    const p = matching(DRIFT, false);
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args.join(' ') === enableArgs.join(' ')) {
+        openclawJson(true);
+        effect(path.join(p.root, 'package.json'));
+      }
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(fake.runs).toEqual([enableArgs]);
+    gateMessage(result.message, new RegExp(`^\`openclaw plugins enable ${ID}\` ran, but what this repair checked before it no longer holds, so the reinstall did not run: `), 'the managed manifest was rewritten and the enable ran', BYTES_CHANGED);
+    expect(backups(p.root)).toHaveLength(1);
+  });
+  it('r17 gate (no enable): the manifest changes after the write and before the first install — the installer is not called, the backup is kept', async () => {
+    const p = matching(DRIFT, true);
+    // The binary lookup runs after the manifest write and before the first launch.
+    const deps = { ...fake.deps, resolveOpenClawBin: (): string | null => { put(path.join(p.root, 'package.json'), JSON.stringify(DRIFT)); return runner(); } };
+    const result = await repairOpenClawManagedPins(home, undefined, deps);
+    expect(result.status).toBe('failed');
+    expect(fake.runs).toEqual([]);
+    gateMessage(result.message, /^What this repair checked before it no longer holds, so the reinstall did not run: /, 'the managed manifest was rewritten', BYTES_CHANGED);
+    expect(backups(p.root)).toHaveLength(1);
+  });
+  it('r17 gate (before enable): the policy changes after the write and before `plugins enable` — no child runs at all, the backup is kept', async () => {
+    const p = matching(DRIFT, false);
+    const deps = { ...fake.deps, resolveOpenClawBin: (): string | null => { editConfig((c) => { c.plugins.deny = [ID]; }); return runner(); } };
+    const result = await repairOpenClawManagedPins(home, undefined, deps);
+    expect(result.status).toBe('failed');
+    expect(fake.runs).toEqual([]);
+    gateMessage(result.message, new RegExp(`^What this repair checked before it no longer holds, so \`openclaw plugins enable ${ID}\` and the reinstall did not run: `), 'the managed manifest was rewritten', DENIED);
+    expect(backups(p.root)).toHaveLength(1);
+  });
+
+  // ── 3. Sol r15 SHOULD-FIX: the bare-spec retry goes through the gate too (public path: a stub child prints the legacy refusal) ──
+  it('Sol r15 SHOULD-FIX: the first install takes the legacy-refusal branch and adds a deny while it runs — the retry is not launched, the message says the first install was attempted', async () => {
+    const p = matching(DRIFT, true);
+    fake.bin = runner();
+    fake.onRun = (args) => {
+      if (args.join(' ') === installArgs().join(' ')) {
+        editConfig((c) => { c.plugins.deny = [ID]; });
+        return legacyRefusal();
+      }
+      return ok();
+    };
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('failed');
+    expect(fake.runs).toEqual([installArgs()]);
+    gateMessage(result.message, /^The first install attempt ran \(OpenClaw refused its `npm:` source\), but what this repair checked before it no longer holds, so the retry with the bare package name did not run: /, 'the managed manifest was rewritten and the first install attempt ran', DENIED);
+    expect(backups(p.root)).toHaveLength(1);
+  });
+  it('control (SHOULD-FIX): the legacy refusal with nothing changed — the one bare-spec retry runs through the gate and the repair heals', async () => {
+    const p = matching(DRIFT, true);
+    fake.bin = runner();
+    fake.onRun = (args) => (args.join(' ') === installArgs().join(' ') ? legacyRefusal() : ok());
+    const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
+    expect(result.status).toBe('healed');
+    expect(fake.runs).toEqual([installArgs(), bareFallbackArgs(installArgs())]);
+    expect(backups(p.root)).toHaveLength(1);
   });
 });
