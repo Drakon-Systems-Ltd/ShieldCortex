@@ -1208,6 +1208,15 @@ describe('#854 relay — OpenClaw relay hops are recognised exactly', () => {
         .resolves.toEqual(PATH_CHANGED);
     });
 
+    it("the broker's process entry cannot be read at the walk: other (as before)", async () => {
+      await expect(prove({ ...viaBroker(), 1500: null }).result).resolves.toEqual(OTHER_VERDICT);
+    });
+
+    it("the anchor's process entry cannot be read: the direct rule's unreadable result (unproven), unchanged", async () => {
+      await expect(prove({ ...viaAnchor(), 1001: null }).result)
+        .resolves.toEqual({ verdict: 'unproven', why: 'the holder process could not be read' });
+    });
+
     it('control: a direct (non-relay) chain does not read any executable', async () => {
       const t: Table = { 1002: { ppid: GATEWAY, argv: claude('--session-id', A) } };
       const { exeIdentity, statFile, result } = prove(t);
