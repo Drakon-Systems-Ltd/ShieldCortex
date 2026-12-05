@@ -550,31 +550,72 @@ export function readRealtimeReplacementEvidence(
 }
 
 /**
- * #260 r11 (Sol): the managed npm project folder that physically holds the
- * copy a replacement preflight verified — the real path of the
- * `~/.openclaw/npm/projects/<dir>` the selected copy's real location sits in.
- * Null when the preflight verified no specific copy, or that copy is in no
- * managed project, or a real path cannot be read. A write whose target comes
- * from the disk resolver (`resolveRealtimeProjectDir`) goes to this folder or
- * does not happen: the resolver can choose a different copy than OpenClaw did.
+ * PR A r26 (Sol r24 BLOCKER 1): the managed npm project that holds a plugin
+ * copy, ONLY in OpenClaw's exact managed layout. OpenClaw 2026.12.2 treats a
+ * project folder as a managed npm project only when it is a direct child of
+ * the projects folder and the package it owns is at
+ * `<project>/node_modules/<package name split on "/">`
+ * (`isPluginNpmProjectDir`, dist managed-handoff-runtime.mjs:166948–166964;
+ * the reverse mapping, package folder → `node_modules` → project root, is
+ * `resolveRetainedManagedNpmInstallPackageInfo`, :167084–167099; projects are
+ * admitted by their own `package.json`, :167063–167077). So the copy's real
+ * path must be exactly
+ * `<projects>/<P>/node_modules/@drakon-systems/shieldcortex-realtime` (the
+ * package name embedded from plugins/openclaw), and `<projects>/<P>` is the
+ * project. Only that relation is mirrored (not native's project-name
+ * pattern). Three answers:
+ *  - `project`: that layout; the project folder differs from the copy folder;
+ *  - `none`: observed — there is no projects folder, or the copy is outside it;
+ *  - `unknown`: a real path could not be read, the projects folder cannot be
+ *    trusted, or the copy is inside the projects folder in any OTHER position
+ *    (the project folder itself, nested deeper, another package path).
+ */
+export type ManagedProjectBinding =
+  | { state: 'project'; dir: string }
+  | { state: 'none' }
+  | { state: 'unknown'; reason: string };
+export const MANAGED_LAYOUT_DOUBT = 'the copy OpenClaw selected is inside the managed npm projects folder but not at <project>/node_modules/@drakon-systems/shieldcortex-realtime, the layout OpenClaw gives a managed npm install, so its managed project could not be identified';
+function managedProjectBindingOf(home: string, copyDir: string): ManagedProjectBinding {
+  // PR A r8 (Sol B3): only a projects folder physically inside the default
+  // npm root, itself inside ~/.openclaw, binds a write.
+  const root = managedProjectsRoot(home);
+  if (root.state === 'missing') return { state: 'none' };
+  if (root.state === 'unknown') return { state: 'unknown', reason: root.reason };
+  let real: string;
+  try {
+    real = fs.realpathSync(copyDir);
+  } catch {
+    return { state: 'unknown', reason: 'the real path of the copy OpenClaw selected could not be read' };
+  }
+  const rel = path.relative(root.dir, real);
+  if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+    // `rel` empty: the copy IS the projects folder — inside it, not a project.
+    return rel ? { state: 'none' } : { state: 'unknown', reason: MANAGED_LAYOUT_DOUBT };
+  }
+  const parts = rel.split(path.sep);
+  const pkg = EMBEDDED_OPENCLAW_PLUGIN_PACKAGE.name.split('/');
+  const exact = parts.length === 2 + pkg.length
+    && parts[1] === 'node_modules'
+    && pkg.every((segment, i) => parts[2 + i] === segment);
+  if (!exact) return { state: 'unknown', reason: MANAGED_LAYOUT_DOUBT };
+  const project = path.join(root.dir, parts[0]);
+  if (project === real) return { state: 'unknown', reason: MANAGED_LAYOUT_DOUBT };
+  return { state: 'project', dir: project };
+}
+
+/**
+ * #260 r11 (Sol): the managed npm project folder that holds the copy a
+ * replacement preflight verified. r26 (Sol r24 BLOCKER 1): only in
+ * OpenClaw's exact managed layout ({@link managedProjectBindingOf}); null
+ * for any other answer.
  */
 export function verifiedRealtimeProjectDir(
   home: string,
   evidence: { selected: SelectedRealtimeInstall },
 ): string | null {
   if (evidence.selected.state !== 'selected') return null;
-  // PR A r8 (Sol B3): only a projects folder physically inside the default
-  // npm root, itself inside ~/.openclaw, binds a write.
-  const root = managedProjectsRoot(home);
-  if (root.state !== 'ok') return null;
-  try {
-    const projects = root.dir;
-    const rel = path.relative(projects, fs.realpathSync(evidence.selected.dir));
-    if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return null;
-    return path.join(projects, rel.split(path.sep)[0]);
-  } catch {
-    return null;
-  }
+  const b = managedProjectBindingOf(home, evidence.selected.dir);
+  return b.state === 'project' ? b.dir : null;
 }
 
 // ── The managed-pin check's own selection (PR A r5/r6) ──────────────────────
@@ -995,11 +1036,31 @@ function recordPathOf(record: unknown):
  * read of either file follows it anywhere on the managed row or step.
  */
 const MANAGED_IDENTITY_MAX_BYTES = 262144;
+/**
+ * r25 (Sol r23 SF1): a HARD cap, not only the size fstat reported: at most
+ * cap+1 bytes are read from `fd` into a fixed buffer. Null when there were
+ * more than `cap` (a file that grew after the fstat). r26 (Sol r24 BLOCKER
+ * 1): shared by the identity admission, the managed project manifest's read
+ * and the managed step's byte re-checks.
+ */
+export function readManagedFdCapped(fd: number, cap: number = MANAGED_IDENTITY_MAX_BYTES): Buffer | null {
+  const buf = Buffer.alloc(cap + 1);
+  let got = 0;
+  while (got < buf.length) {
+    const n = fs.readSync(fd, buf, got, buf.length - got, got);
+    if (n === 0) break;
+    got += n;
+  }
+  return got > cap ? null : buf.subarray(0, got);
+}
+/** The managed step's cap for any file it reads (256 KiB). */
+export const MANAGED_FILE_MAX_BYTES = MANAGED_IDENTITY_MAX_BYTES;
+type FileId = { dev: bigint; ino: bigint };
 type IdentityRead =
   | { state: 'missing' }
   | { state: 'unreadable'; link: boolean }
   | { state: 'hardlinked' }
-  | { state: 'ok'; value: Record<string, unknown> };
+  | { state: 'ok'; value: Record<string, unknown>; id: FileId };
 function readIdentityFileNoFollow(file: string): IdentityRead {
   let fd: number;
   try {
@@ -1010,23 +1071,17 @@ function readIdentityFileNoFollow(file: string): IdentityRead {
     return { state: 'unreadable', link: code === 'ELOOP' };
   }
   let raw: string;
+  let id: FileId;
   try {
     const st = fs.fstatSync(fd, { bigint: true });
     if (!st.isFile()) return { state: 'unreadable', link: false };
     if (st.nlink > 1n) return { state: 'hardlinked' };
     if (st.size > BigInt(MANAGED_IDENTITY_MAX_BYTES)) return { state: 'unreadable', link: false };
-    // r25 (Sol r23 SF1): a HARD cap, not only the size fstat reported: at most
-    // cap+1 bytes are read from this descriptor into a fixed buffer, and more
-    // than the cap (a file that grew after the fstat) is refused.
-    const buf = Buffer.alloc(MANAGED_IDENTITY_MAX_BYTES + 1);
-    let got = 0;
-    while (got < buf.length) {
-      const n = fs.readSync(fd, buf, got, buf.length - got, got);
-      if (n === 0) break;
-      got += n;
-    }
-    if (got > MANAGED_IDENTITY_MAX_BYTES) return { state: 'unreadable', link: false };
-    raw = buf.toString('utf-8', 0, got);
+    id = { dev: st.dev, ino: st.ino };
+    // r25 (Sol r23 SF1): the hard cap (readManagedFdCapped).
+    const bytes = readManagedFdCapped(fd);
+    if (bytes === null) return { state: 'unreadable', link: false };
+    raw = bytes.toString('utf-8');
   } catch {
     return { state: 'unreadable', link: false };
   } finally {
@@ -1034,7 +1089,7 @@ function readIdentityFileNoFollow(file: string): IdentityRead {
   }
   try {
     const v = JSON.parse(raw) as unknown;
-    if (v && typeof v === 'object' && !Array.isArray(v)) return { state: 'ok', value: v as Record<string, unknown> };
+    if (v && typeof v === 'object' && !Array.isArray(v)) return { state: 'ok', value: v as Record<string, unknown>, id };
   } catch { /* not strict JSON */ }
   return { state: 'unreadable', link: false };
 }
@@ -1210,6 +1265,8 @@ export function managedPinTextConflict(selected: SelectedRealtimeInstall, pin: s
   return `the selected copy's version is written ${shownVersion(selected.version)}, not exactly this CLI's ${pin} (they are the same version only once semver drops build metadata or formatting)`;
 }
 const managedCertifications = new WeakMap<object, ManagedCopyCertification>();
+/** r26: the admitted copy package.json's exact identity, per managed `selected` answer. */
+const managedCopyPackageIds = new WeakMap<object, FileId>();
 /**
  * PR A r24: may this managed selection be certified (pass, clean, healed)?
  * Only a `selected` answer of the managed reader whose copy equals this CLI's
@@ -1234,7 +1291,7 @@ export function managedSelectionCertification(selected: SelectedRealtimeInstall)
 type ManagedCopyRead =
   | { state: 'absent' }
   | { state: 'unknown'; why: string; observed: boolean }
-  | { state: 'ok'; version: string; certification: ManagedCopyCertification };
+  | { state: 'ok'; version: string; certification: ManagedCopyCertification; packageId: FileId };
 const COPY_NOT_READ = 'the copy OpenClaw\'s install index names could not be read';
 const COPY_UNIDENTIFIED = 'could not identify the selected copy: the copy OpenClaw\'s install index names could not be identified as this plugin (its plugin manifest or package.json is missing, could not be read as a regular file without following a link, or is not the single-entry layout with an object configSchema that this plugin ships)';
 const COPY_NO_VERSION = 'could not identify the selected copy: the copy OpenClaw\'s install index names has no package.json version, so its version could not be verified (its plugin manifest\'s version is not used in its place)';
@@ -1271,7 +1328,7 @@ function readManagedCopyAt(dir: string): ManagedCopyRead {
   const identity = managedCopyIdentity(manifest, pkg, version);
   if (identity.kind === 'observed') return { state: 'unknown', why: identity.why, observed: true };
   if (identity.kind === 'unverifiable' || manifest.state !== 'ok' || pkg.state !== 'ok') return doubt(COPY_UNIDENTIFIED);
-  return { state: 'ok', version, certification: managedCopyCertification(manifest.value, pkg.value, version) };
+  return { state: 'ok', version, certification: managedCopyCertification(manifest.value, pkg.value, version), packageId: pkg.id };
 }
 
 /**
@@ -1376,6 +1433,9 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
   const selected: SelectedRealtimeInstall = { state: 'selected', dir: agreed.dir, version: copy.version, evidence: agreed.evidence, ...(source ? { source } : {}) };
   // r24: what this answer may certify (pass, clean, healed).
   managedCertifications.set(selected, copy.certification);
+  // r26 (Sol r24 BLOCKER 1): the admitted package.json's identity, so the
+  // project manifest is proven to be a DIFFERENT file.
+  managedCopyPackageIds.set(selected, copy.packageId);
   return selected;
 }
 
@@ -1546,7 +1606,18 @@ export interface ManifestBinding extends BoundManifestRead {
 /** Fixed text for a `not-plain` manifest. */
 export const MANIFEST_NOT_PLAIN_TEXT = 'is not a plain file in that project folder (it is a link, not a regular file, or resolves outside the folder)';
 
-export function readManagedManifestAt(projectDir: string): ManagedManifestRead {
+/**
+ * r26 (Sol r24 BLOCKER 1): the project manifest is read through the same
+ * bounded admission as the identity files — one no-follow, non-blocking
+ * descriptor, a regular file with ONE link, at most 256 KiB by a hard cap on
+ * the read ({@link readManagedFdCapped}) — once per verdict. `notFile` is the
+ * selected copy's admitted package.json: the project manifest must be a
+ * DIFFERENT file (exact dev + inode), never the plugin's own package.json.
+ */
+export const MANIFEST_SAME_AS_COPY_TEXT = 'is the plugin copy\'s own package.json (the same file), not a separate managed project manifest';
+export const MANIFEST_HARDLINKED_TEXT = 'has a second hard link, so it is not this project\'s own file';
+export const MANIFEST_OVERSIZED_TEXT = 'is larger than 256 KiB, so it was not read';
+export function readManagedManifestAt(projectDir: string, notFile?: { dev: bigint; ino: bigint }): ManagedManifestRead {
   const file = path.join(projectDir, 'package.json');
   const unknown = (reason: string, kind: ManagedManifestDoubt): ManagedManifestRead => ({ state: 'unknown', file, reason, kind });
   let st: fs.Stats;
@@ -1570,12 +1641,16 @@ export function readManagedManifestAt(projectDir: string): ManagedManifestRead {
   let raw: string;
   let binding: ManifestBinding;
   try {
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
     try {
       const fst = fs.fstatSync(fd);
       if (!fst.isFile()) return unknown(MANIFEST_NOT_PLAIN_TEXT, 'not-plain');
       const big = fs.fstatSync(fd, { bigint: true });
-      const bytes = fs.readFileSync(fd);
+      if (notFile && big.dev === notFile.dev && big.ino === notFile.ino) return unknown(MANIFEST_SAME_AS_COPY_TEXT, 'not-plain');
+      if (big.nlink > 1n) return unknown(MANIFEST_HARDLINKED_TEXT, 'not-plain');
+      if (big.size > BigInt(MANAGED_IDENTITY_MAX_BYTES)) return unknown(MANIFEST_OVERSIZED_TEXT, 'unreadable');
+      const bytes = readManagedFdCapped(fd);
+      if (bytes === null) return unknown(MANIFEST_OVERSIZED_TEXT, 'unreadable');
       raw = bytes.toString('utf-8');
       binding = {
         bytes,
@@ -1641,37 +1716,11 @@ function malformedPinField(m: Record<string, unknown>): string | null {
   return null;
 }
 
-/**
- * The `~/.openclaw/npm/projects/<dir>` (real path) that physically holds
- * `dir`, as one of three answers: `project`, `none` (there is no projects
- * folder, or `dir` is not inside it), or `unknown` (a real path could not be
- * read). Unlike {@link verifiedRealtimeProjectDir}, "could not read" is kept
- * apart from "not in one".
- */
-function managedProjectHolding(
-  home: string,
-  dir: string,
-): { state: 'project'; dir: string } | { state: 'none' } | { state: 'unknown'; reason?: string } {
-  // PR A r8 (Sol B3): the projects folder must be physically inside the
-  // default npm root (see managedProjectsRoot); one that escapes is unknown.
-  const root = managedProjectsRoot(home);
-  if (root.state === 'missing') return { state: 'none' };
-  if (root.state === 'unknown') return { state: 'unknown', reason: root.reason };
-  const projects = root.dir;
-  let real: string;
-  try {
-    real = fs.realpathSync(dir);
-  } catch {
-    return { state: 'unknown' };
-  }
-  const rel = path.relative(projects, real);
-  if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return { state: 'none' };
-  return { state: 'project', dir: path.join(projects, rel.split(path.sep)[0]) };
-}
 
 /**
  * Whether any realtime managed project with a `package.json` is on disk —
- * the confirmation behind "not installed" when the disk resolver finds none.
+ * the confirmation behind "not installed" for a dangling record (r26: no
+ * disk resolver is asked; this only stats each project's package.json).
  * `unknown` when the projects folder or an entry cannot be read.
  */
 function realtimeProjectsOnDisk(home: string): 'none' | 'some' | 'unknown' {
@@ -1728,8 +1777,8 @@ export function readSelectedManagedManifest(
   evidence: { selected: SelectedRealtimeInstall } = readManagedPinReplacementEvidence(home),
 ): SelectedManagedManifest {
   const s = evidence.selected;
-  const at = (projectDir: string, source: ManagedManifestSource): SelectedManagedManifest => {
-    const r = readManagedManifestAt(projectDir);
+  const at = (projectDir: string, source: ManagedManifestSource, notFile?: FileId): SelectedManagedManifest => {
+    const r = readManagedManifestAt(projectDir, notFile);
     if (r.state === 'present') return { state: 'present', source, projectDir, file: r.file, manifest: r.manifest, binding: r.binding };
     if (r.state === 'absent') return { state: 'absent', why: 'no-manifest', source, file: r.file };
     return { state: 'unknown', why: 'manifest', reason: r.reason, source, file: r.file, kind: r.kind };
@@ -1738,10 +1787,17 @@ export function readSelectedManagedManifest(
     return { state: 'unknown', why: 'selection', reason: `could not tell which copy OpenClaw selected${s.note ? `: ${s.note}` : ''}` };
   }
   if (s.state === 'selected') {
-    const holder = managedProjectHolding(home, s.dir);
-    if (holder.state === 'project') return at(holder.dir, 'selected');
+    // r26 (Sol r24 BLOCKER 1): only OpenClaw's exact managed layout binds a
+    // project; any other position inside the projects folder is unknown,
+    // before the project manifest is read.
+    const holder = managedProjectBindingOf(home, s.dir);
+    if (holder.state === 'project') {
+      const copyPackage = managedCopyPackageIds.get(s);
+      if (!copyPackage) return { state: 'unknown', why: 'project', reason: 'the copy OpenClaw selected was not admitted by the managed-pin check, so its managed project is not bound', source: 'selected' };
+      return at(holder.dir, 'selected', copyPackage);
+    }
     if (holder.state === 'none') return { state: 'absent', why: 'not-managed', source: 'selected' };
-    return { state: 'unknown', why: 'project', reason: holder.reason ?? 'the managed project of the copy OpenClaw selected could not be located', source: 'selected' };
+    return { state: 'unknown', why: 'project', reason: holder.reason, source: 'selected' };
   }
   // PR A r8 (Sol B3): a dangling record binds a project only inside a
   // contained projects folder; one that escapes or cannot be inspected is unknown.
@@ -1759,9 +1815,9 @@ export function readSelectedManagedManifest(
   };
   // PR A r3 (Sol B2): install records name copies that are gone, but not one
   // managed project (they disagree, or one is in none). Which folder OpenClaw
-  // would use is unknown — an unrelated project on disk is never the primary
-  // evidence (it may still convict, see readManagedPinEvidence). With no
-  // realtime project on disk at all there is nothing to measure.
+  // would use is unknown — an unrelated project on disk is never evidence
+  // here (r25: nor a stand-in that convicts). With no realtime project on
+  // disk at all there is nothing to measure.
   if (s.dangling) {
     const scan = realtimeProjectsOnDisk(home);
     if (scan === 'none') return vetoed('OpenClaw\'s install index names a copy of this plugin that is gone') ?? { state: 'absent', why: 'not-installed' };
@@ -1798,9 +1854,9 @@ export interface ManagedPinEvidence {
   /** Where `manifest` came from ('' when null). */
   sourceText: string;
   /**
-   * r18: the byte/identity binding of `manifest`'s first read — only when it
-   * is the selected (or dangling-record) project's own manifest. A manifest
-   * that stands in only to convict has none, so nothing can be written from it.
+   * r18: the byte/identity binding of `manifest`'s first read — the selected
+   * (or dangling-record) project's own manifest, the only manifest read
+   * (r25: no stand-in; null exactly when `manifest` is).
    */
   binding: ManifestBinding | null;
 }
@@ -1818,16 +1874,36 @@ export function readManagedPinEvidence(
  * r25 (Sol r23 B2): the managed project the managed-pin row and step compare
  * against, from the admitted evidence only — the real path of the managed
  * npm project that holds the selected copy (whose path, identity and version
- * came from the one bounded admission), or the one project a dangling record
- * names. Realpath and containment only: no file is read. It replaces main's
+ * came from the one bounded admission) in OpenClaw's exact managed layout
+ * (r26, {@link managedProjectBindingOf}), or the one project a dangling
+ * record names. Realpath and containment only: no file is read. It replaces main's
  * disk resolver (`resolveRealtimeProjectDir` → `scanRealtimeInstalls` /
  * `readPackageVersionAt`, plain path reads of each copy's package.json) in
  * Doctor's offer, the repair's preflight, every gate and the postflight;
- * sibling callers keep the resolver. Null when the evidence confirms no
- * managed project.
+ * sibling callers keep the resolver. Null when no managed project is bound
+ * (observed none, or could not be verified; see managedPinProjectBinding).
  */
 export function managedPinProjectDir(home: string, evidence: { selected: SelectedRealtimeInstall }): string | null {
-  return verifiedRealtimeProjectDir(home, evidence) ?? danglingRecordProjectDir(home, evidence);
+  const b = managedPinProjectBinding(home, evidence);
+  return b.state === 'project' ? b.dir : null;
+}
+
+/**
+ * r26 (Sol r24 SHOULD-FIX 1): {@link managedPinProjectDir} as three answers,
+ * so a gate can tell "the selected copy is observed in no managed project"
+ * from "its managed project could not be re-verified" (a realpath error, an
+ * untrusted projects folder, a position outside OpenClaw's layout). A
+ * dangling record binds through {@link danglingRecordProjectDir}; it giving
+ * no project is reported as could not be verified, never as observed.
+ */
+export function managedPinProjectBinding(home: string, evidence: { selected: SelectedRealtimeInstall }): ManagedProjectBinding {
+  const s = evidence.selected;
+  if (s.state === 'selected') return managedProjectBindingOf(home, s.dir);
+  if (s.state === 'none' && s.danglingDirs?.length) {
+    const dir = danglingRecordProjectDir(home, evidence);
+    return dir ? { state: 'project', dir } : { state: 'unknown', reason: 'the managed project the install record names could not be verified' };
+  }
+  return { state: 'none' };
 }
 
 /**

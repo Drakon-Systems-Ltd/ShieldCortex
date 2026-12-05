@@ -75,7 +75,11 @@ import {
   managedSelectionContradictionKind,
   managedSelectionCertification,
   managedPinProjectDir,
+  managedPinProjectBinding,
   managedPinTextConflict,
+  readManagedFdCapped,
+  MANAGED_FILE_MAX_BYTES,
+  MANIFEST_NOT_PLAIN_TEXT,
 } from '../integrations/openclaw-realtime-install.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -2730,11 +2734,13 @@ function readBoundExact(file: string): ExactFileId & { sha256: string } {
     const st = nameStat(file);
     if (st.isSymbolicLink() || !st.isFile()) throw new Error('not a plain file');
   }
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | (typeof noFollow === 'number' ? noFollow : 0));
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (typeof noFollow === 'number' ? noFollow : 0) | (fs.constants.O_NONBLOCK ?? 0));
   try {
     const id = fdId(fd);
     if (!id.isFile) throw new Error('not a plain file');
-    const bytes = fs.readFileSync(fd);
+    // r26 (Sol r24 BLOCKER 1): the same hard cap as the first read.
+    const bytes = readManagedFdCapped(fd, MANAGED_FILE_MAX_BYTES);
+    if (bytes === null) throw new Error('larger than the cap');
     return { dev: id.dev, ino: id.ino, sha256: createHash('sha256').update(bytes).digest('hex') };
   } finally {
     fs.closeSync(fd);
@@ -2971,10 +2977,11 @@ export async function repairOpenClawManagedPins(
   const pluginId = 'shieldcortex-realtime';
 
   // PR A r2: judge the same evidence doctor's pin row judges, through the
-  // same helper — the managed manifest of the copy OpenClaw SELECTED (another
-  // copy may only convict, when the selection is unknown), read tri-state.
-  // `projectDir` (the disk resolver) stays what the target check and the
-  // no-record door compare and name, exactly as before.
+  // same helper — the managed manifest of the copy OpenClaw SELECTED, read
+  // tri-state. r25/r26: no other copy's manifest stands in for an unknown
+  // selection, and `projectDir` is the managed project bound from the
+  // selected copy in OpenClaw's exact managed layout (managedPinProjectDir),
+  // never the disk resolver.
   //
   // PR A r6 (envelope a): the scope is judged FIRST, from the environment
   // this command runs in, by the same resolver doctor's row uses — a moved
@@ -3073,7 +3080,10 @@ export async function repairOpenClawManagedPins(
     // PR A r8 (Sol SF): a refusal for something it could not check advertises
     // no install; it ends with the read-only inspection.
     if (read.state === 'unknown' && read.kind === 'not-plain') {
-      return { status: 'failed', message: `${MANIFEST_NOT_PLAIN_REFUSAL}, so ${unchanged}.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
+      // r26 (Sol r24 BLOCKER 1): a second hard link, or the plugin copy's own
+      // package.json, is said as such (fixed text), not as "a link".
+      const what = read.reason === MANIFEST_NOT_PLAIN_TEXT ? MANIFEST_NOT_PLAIN_REFUSAL : `The managed project's package.json ${read.reason}`;
+      return { status: 'failed', message: `${what}, so ${unchanged}.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
     }
     // Unknown is never "not installed": nothing is changed, and doctor says
     // the same ("managed pins could not be checked").
@@ -3257,8 +3267,8 @@ export async function repairOpenClawManagedPins(
     // r20 (Sol r18 SF2): the target refusal names what was observed. "Moved,
     // removed or replaced" only when the bound folder or its package.json was
     // seen to change; otherwise the project could not be bound again, and the
-    // refusal says why: the selected copy now confirms no managed project, a
-    // different one, or one that could not be re-verified. r25 (Sol r23 B2):
+    // refusal says why: the selected copy now confirms no managed project
+    // (observed), a different one, or one that could not be re-verified. r25 (Sol r23 B2):
     // that project comes from the fresh admitted evidence, not the resolver.
     // r21 (TARS B): each target and byte re-check is three-state; a read
     // error is "could not be re-verified", never an observed move or edit.
@@ -3267,7 +3277,11 @@ export async function repairOpenClawManagedPins(
     if (held.outcome !== 'same') {
       return { kind: 'target', outcome: held.outcome, what: held.what, why: `the managed project this repair ${rewrote} ${held.outcome === 'differs' ? `changed (${held.what})` : `could not be re-verified (${held.what})`}` };
     }
-    const projectNow = managedPinProjectDir(home, evidenceNow);
+    // r26 (Sol r24 SHOULD-FIX 1): three answers — found, observed none, or
+    // could not be re-verified (a realpath error is never "confirms none").
+    const bindingNow = managedPinProjectBinding(home, evidenceNow);
+    if (bindingNow.state === 'unknown') return { kind: 'rebind', outcome: 'unverifiable', why: `it could not re-verify the managed project of the copy OpenClaw selects: ${bindingNow.reason}` };
+    const projectNow = bindingNow.state === 'project' ? bindingNow.dir : null;
     const targetNow = managedManifestTargetBound(home, evidenceNow, projectNow);
     if (!targetNow.ok && (targetNow.why === 'manifest-not-plain-file' || targetNow.why === 'manifest-unverifiable') && projectNow) {
       const file = managedTargetFileRecheck(projectNow, target.manifestPath);
@@ -3278,9 +3292,10 @@ export async function repairOpenClawManagedPins(
       let named: string | null = null;
       let resolved = true;
       try { named = projectNow ? fs.realpathSync(projectNow) : null; } catch { resolved = false; }
-      // r22 (Sol r20 SF1): no project is also what a failed realpath gives —
-      // "confirms no managed project" is what was observed, not a change.
-      if (!projectNow) return { kind: 'rebind', outcome: 'unverifiable', why: 'the copy OpenClaw selects now confirms no managed project' };
+      // r26 (Sol r24 SHOULD-FIX 1): a binding that could not be re-verified
+      // returned above, so no project here was OBSERVED (the copy's real path
+      // is now outside the managed projects folder): an observed change.
+      if (!projectNow) return { kind: 'rebind', outcome: 'differs', why: 'the copy OpenClaw selects now confirms no managed project' };
       if (resolved && named !== null && named !== target.projectDir) return { kind: 'rebind', outcome: 'differs', why: 'the copy OpenClaw selects is now in a different managed project' };
       return { kind: 'rebind', outcome: 'unverifiable', why: 'the project it names could not be re-verified as the one holding the copy OpenClaw selects' };
     }

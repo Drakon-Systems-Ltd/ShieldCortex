@@ -132,6 +132,7 @@ import {
   managedPinProjectDir,
   managedPinTextConflict,
   managedSelectionCertification,
+  MANIFEST_NOT_PLAIN_TEXT,
   noRecordPinDoor,
   describeUnmeasuredPins,
   homeRelativePath,
@@ -8948,7 +8949,7 @@ export async function checkOpenClawManagedPinDrift(
   /** The fix for a manifest that was not measured. */
   const unmeasuredFix = (): string =>
     read.state === 'unknown' && read.kind === 'not-plain'
-      ? `Check it: \`shieldcortex openclaw status\`. Repair will not rewrite the managed pins here: ${NOT_PLAIN_REFUSAL}`
+      ? `Check it: \`shieldcortex openclaw status\`. Repair will not rewrite the managed pins here: ${read.reason === MANIFEST_NOT_PLAIN_TEXT ? NOT_PLAIN_REFUSAL : `the managed project's package.json ${read.reason}.`}`
       : read.state === 'unknown' && read.why === 'selection'
         ? 'Check it: `shieldcortex openclaw status`. Repair\'s managed-pin step will not change anything while which copy OpenClaw selected is unknown.'
         : 'Check it: `shieldcortex openclaw status`. Repair will not rewrite managed pins it could not read.';
