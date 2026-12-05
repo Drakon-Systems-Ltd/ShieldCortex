@@ -59,7 +59,8 @@
  *      Those relay hops name no session; they are identified by exact argv,
  *      executable identity and parent, never by "not a known-bad shape",
  *      and every qualifier is re-read with the rest. Relay evidence that
- *      cannot be read or identified leaves the rule above's result (`other`).
+ *      cannot be read or identified leaves the rule above's result (for
+ *      relay-only evidence, `other`).
  *   2. The gateway's own session store (api.runtime.agent.session) binds THIS
  *      OpenClaw session — its live incarnation (`entry.sessionId` equals the
  *      calling session), in its CURRENT `cliSessionBindings` binding, not
@@ -784,8 +785,11 @@ function gatewayExecutable(gatewayPid: number, ev: RelayEvidence): ExeIdentity |
  *     shell between the anchor and the CLI;
  *   - the install root was captured and determined (captureOpenClawInstallRoot);
  *     when it was not, the relay path is not recognised.
- * Any read failure on that evidence gives null too, so unreadable relay
- * evidence refuses exactly as before (`other`). A holder that forks gives
+ * Any read failure on that evidence gives null too, so unreadable
+ * relay-only evidence (the root, an executable, a script realpath, the
+ * broker's process row) refuses exactly as before (`other`). The holder's and
+ * the anchor's process rows are read by the direct rule first: either
+ * unreadable is the direct rule's `unreadable` (unproven), unchanged. A holder that forks gives
  * `fork`, as on the direct path. Every hop (holder, anchor, broker) joins
  * `hops`, the relay hops with their executable identity and script path,
  * and the chain carries the gateway's executable, so unchangedHops re-reads
