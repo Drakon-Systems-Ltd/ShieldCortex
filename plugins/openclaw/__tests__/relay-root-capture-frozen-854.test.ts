@@ -39,7 +39,8 @@ if (mode === 'freeze') Object.freeze(Error);
 if (mode === 'accessor') {
   Object.defineProperty(Error, 'prepareStackTrace', {
     configurable: true,
-    get() { return () => ['/opt/oc/lib/node_modules/openclaw/dist/ambient.mjs']; },
+    // Two entries: if its output were taken, the second would pass as a caller.
+    get() { return () => ['/srv/elsewhere/own.mjs', '/opt/oc/lib/node_modules/openclaw/dist/ambient.mjs']; },
     set() {},
   });
 }
