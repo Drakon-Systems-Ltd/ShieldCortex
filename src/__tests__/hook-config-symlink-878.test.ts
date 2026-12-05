@@ -546,7 +546,7 @@ describe('#878 r5 B1 — symlinked config.json: only a verifying signature is ho
     const copy = join(home, 'hook-copy', 'scripts');
     mkdirSync(join(copy, 'lib'), { recursive: true });
     copyFileSync(join(repoRoot, 'scripts', 'pre-tool-hook.mjs'), join(copy, 'pre-tool-hook.mjs'));
-    for (const dep of ['state-perms.mjs', 'harness-pid.mjs']) copyFileSync(join(repoRoot, 'scripts', 'lib', dep), join(copy, 'lib', dep));
+    for (const dep of ['state-perms.mjs', 'harness-pid.mjs', 'fallback-row-scan.mjs']) copyFileSync(join(repoRoot, 'scripts', 'lib', dep), join(copy, 'lib', dep));
     writeIntegrityKey();
     linkRaw(signedBody(OFF_BOTH));
     const command = `${process.execPath} ${join(copy, 'pre-tool-hook.mjs')}`;

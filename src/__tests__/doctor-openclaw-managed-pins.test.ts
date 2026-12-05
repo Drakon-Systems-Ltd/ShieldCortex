@@ -144,7 +144,11 @@ describe('doctor — OpenClaw managed-pin drift / disabled realtime plugin', () 
 describe('#260 r12: doctor offers the managed-pin repair only where its target check accepts', () => {
   const ID = 'shieldcortex-realtime';
   const PKG = '@drakon-systems/shieldcortex-realtime';
+  // Synthetic versions keep the on-disk ordering independent of release bumps.
+  const SELECTED_VERSION = '1.2.3';
+  const NEWER_VERSION = '2.3.4';
   let home: string;
+  const missingLegacyPath = (): string => path.join(home, '.openclaw', 'plugins', 'missing-copy');
   // PR A r6 (envelope a): HOME is this test's home, as above.
   let savedHome: string | undefined;
   beforeEach(() => {
@@ -190,9 +194,9 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
       db.close();
     }
   }
-  function config(installsPath: string, enabled = true): void {
+  function config(installsPath: string, enabled = true, version = SELECTED_VERSION): void {
     put(path.join(home, '.openclaw', 'openclaw.json'), JSON.stringify({ plugins: { allow: [ID], entries: { [ID]: { enabled } } } }));
-    put(path.join(home, '.openclaw', 'plugins', 'installs.json'), JSON.stringify({ installRecords: { [ID]: { version: '5.22.1', installPath: installsPath } } }));
+    put(path.join(home, '.openclaw', 'plugins', 'installs.json'), JSON.stringify({ installRecords: { [ID]: { version, installPath: installsPath } } }));
   }
   const expectDiagnosticOnly = (fix: string | undefined, why: RegExp): void => {
     expect(fix).toBeDefined();
@@ -206,11 +210,11 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
   // selection, not the disk resolver (which preferred the newer leftover, so
   // the folders "disagreed"); the selected project is the target, so the
   // repair is offered and the row still reads only the selected project.
-  it('Sol\'s mismatch fixture (empty installs.json path; the index selects 5.22.1, a 5.23.0 leftover beside it) — warn, the repair of the selected project offered', async () => {
-    const selected = project('drakon-systems-shieldcortex-realtime-aaa', '5.22.1');
+  it('Sol\'s mismatch fixture (empty installs.json path; the index selects the older copy, a newer leftover beside it) — warn, the repair of the selected project offered', async () => {
+    const selected = project('drakon-systems-shieldcortex-realtime-aaa', SELECTED_VERSION);
     // PR A (F7): the leftover drifts on a DIFFERENT pin, so the row shows which project it read.
-    project('drakon-systems-shieldcortex-realtime-bbb', '5.23.0', 'leftover');
-    indexSelects(selected.dir, '5.22.1');
+    project('drakon-systems-shieldcortex-realtime-bbb', NEWER_VERSION, 'leftover');
+    indexSelects(selected.dir, SELECTED_VERSION);
     config('');
 
     const r = await checkOpenClawManagedPinDrift(home);
@@ -223,9 +227,9 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
   });
 
   it('the same mismatch with the plugin disabled — fail, the repair of the selected project offered', async () => {
-    const selected = project('drakon-systems-shieldcortex-realtime-aaa', '5.22.1');
-    project('drakon-systems-shieldcortex-realtime-bbb', '5.23.0', 'leftover');
-    indexSelects(selected.dir, '5.22.1');
+    const selected = project('drakon-systems-shieldcortex-realtime-aaa', SELECTED_VERSION);
+    project('drakon-systems-shieldcortex-realtime-bbb', NEWER_VERSION, 'leftover');
+    indexSelects(selected.dir, SELECTED_VERSION);
     config('', false);
 
     const r = await checkOpenClawManagedPinDrift(home);
@@ -239,11 +243,11 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
   });
 
   it('the verified project\'s package.json is a symlink into another project — warn, no repair command', async () => {
-    const selected = project('drakon-systems-shieldcortex-realtime-aaa', '5.22.1');
-    const other = project('other-managed-project', '5.23.0');
+    const selected = project('drakon-systems-shieldcortex-realtime-aaa', SELECTED_VERSION);
+    const other = project('other-managed-project', NEWER_VERSION);
     fs.unlinkSync(path.join(selected.root, 'package.json'));
     fs.symlinkSync(path.join(other.root, 'package.json'), path.join(selected.root, 'package.json'));
-    indexSelects(selected.dir, '5.22.1');
+    indexSelects(selected.dir, SELECTED_VERSION);
     config(selected.dir);
 
     const r = await checkOpenClawManagedPinDrift(home);
@@ -253,7 +257,7 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
   });
 
   it('no record selects any copy — warn, no repair command (the repair refuses: no record names the project)', async () => {
-    project('drakon-systems-shieldcortex-realtime-aaa', '5.22.1');
+    project('drakon-systems-shieldcortex-realtime-aaa', SELECTED_VERSION);
     put(path.join(home, '.openclaw', 'openclaw.json'), JSON.stringify({ plugins: { allow: [ID], entries: { [ID]: { enabled: true } } } }));
 
     const r = await checkOpenClawManagedPinDrift(home);
@@ -268,10 +272,11 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
     expect(`${r.message}\n${r.fix}`).not.toContain(home);
   });
 
-  it('matching control: the index and the resolver name the same project — the repair command is still offered', async () => {
-    const selected = project('drakon-systems-shieldcortex-realtime-aaa', '5.22.1');
-    indexSelects(selected.dir, '5.22.1');
-    config(selected.dir);
+  it('matching control: the index selects the newer project resolved from the same two copies — the repair command is still offered', async () => {
+    project('drakon-systems-shieldcortex-realtime-aaa', SELECTED_VERSION);
+    const selected = project('drakon-systems-shieldcortex-realtime-bbb', NEWER_VERSION);
+    indexSelects(selected.dir, NEWER_VERSION);
+    config(missingLegacyPath(), true, NEWER_VERSION);
 
     const r = await checkOpenClawManagedPinDrift(home);
 
