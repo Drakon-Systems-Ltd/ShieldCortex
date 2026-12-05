@@ -21,7 +21,7 @@ import {
   readManagedPinConfig,
   realtimePluginPolicyFrom,
   resolveManagedPinScope,
-  managedPinConfigLabel,
+  MANAGED_PIN_CONFIG_LABEL,
   POLICY_EXCLUSION_TEXT,
   type RealtimePluginPolicy,
   findEoverrideRiskPins,
@@ -69,6 +69,7 @@ import {
   readManagedPinEvidence,
   readManagedPinReplacementEvidence,
   readSelectedManagedManifest,
+  MANAGED_PIN_INSPECT_HINT,
   readBoundManifest,
   boundManifestUnchanged,
   type BoundManifestRead,
@@ -2791,16 +2792,22 @@ export async function repairOpenClawManagedPins(
   // `projectDir` (the disk resolver) stays what the target check and the
   // no-record door compare and name, exactly as before.
   //
+  // PR A r6 (envelope a): the scope is judged FIRST, from the environment
+  // this command runs in, by the same resolver doctor's row uses — a moved
+  // home (OPENCLAW_HOME, sudo), state folder, profile or config refuses here,
+  // before anything is read for a verdict, written or launched.
+  const scope = resolveManagedPinScope(home);
+  if (scope.state === 'unknown') {
+    return { status: 'failed', message: `The managed pins could not be checked, so nothing was changed: ${scope.text}. ${MANAGED_PIN_INSPECT_HINT}` };
+  }
   // PR A r5 (Sol B2): the env every OpenClaw child of this phase gets is fixed
-  // HERE, before any check, and the config the checks read is the one THAT
-  // env selects (its config-path / state-dir overrides,
-  // `resolveManagedPinScope`). The `enable` and install children below are
-  // launched with this same object, so they cannot use a different config
-  // from the one the pre-checks judged; a scope this check cannot follow is
-  // `unknown` and refuses before anything is written or launched.
+  // HERE, before any check: this environment with HOME and OPENCLAW_HOME set
+  // to `home`, which the scope check just proved is OpenClaw's default home
+  // (and its state-folder / profile / config keys, passed through unchanged,
+  // the default ones). The `enable` and install children below are launched
+  // with this same object, so they use the config the pre-checks judged.
   const spawnEnv = openClawChildEnv({}, home);
-  const scope = resolveManagedPinScope(home, spawnEnv);
-  const configLabel = managedPinConfigLabel(scope);
+  const configLabel = MANAGED_PIN_CONFIG_LABEL;
   // PR A r4/r5: ONE snapshot of that config for every pre-check below — the
   // policy and the managed-pin selection's strict rules (which other commands
   // do not use) both judge it; the verdicts and their wording come from it.
@@ -2822,8 +2829,8 @@ export async function repairOpenClawManagedPins(
         return {
           status: 'failed',
           message: read.why === 'not-installed'
-            ? `The managed pins could not be checked, so nothing was changed: no install record or copy was found, but the plugin config, which can name one, was not read (${policy.text}). Check it: \`shieldcortex openclaw status\`.`
-            : `${said}, but could not tell whether the plugin is enabled, so nothing was changed: ${policy.text}. Check it: \`shieldcortex openclaw status\`.`,
+            ? `The managed pins could not be checked, so nothing was changed: no install record or copy was found, but the plugin config, which can name one, was not read (${policy.text}). Check it: \`shieldcortex openclaw status\`. ${MANAGED_PIN_INSPECT_HINT}`
+            : `${said}, but could not tell whether the plugin is enabled, so nothing was changed: ${policy.text}. Check it: \`shieldcortex openclaw status\`. ${MANAGED_PIN_INSPECT_HINT}`,
         };
       }
       if (read.why === 'not-installed') {
@@ -2839,12 +2846,13 @@ export async function repairOpenClawManagedPins(
     // Unknown is never "not installed": nothing is changed, and doctor says
     // the same ("managed pins could not be checked").
     const configNote = read.state === 'unknown' && read.why === 'selection' && policy.state === 'unknown' ? ` (${policy.text})` : '';
-    return { status: 'failed', message: `The managed pins could not be checked: ${describeUnmeasuredPins(read)}${configNote}, so nothing was changed. Check it: \`shieldcortex openclaw status\`, then \`shieldcortex doctor\`.` };
+    const inspect = read.state === 'unknown' && read.why === 'selection' ? ` ${MANAGED_PIN_INSPECT_HINT}` : '';
+    return { status: 'failed', message: `The managed pins could not be checked: ${describeUnmeasuredPins(read)}${configNote}, so nothing was changed. Check it: \`shieldcortex openclaw status\`, then \`shieldcortex doctor\`.${inspect}` };
   }
   // A config that cannot be read says nothing about whether the plugin is
   // enabled: never "clean … the plugin is enabled", never a rewrite.
   if (policy.state === 'unknown') {
-    return { status: 'failed', message: `Could not tell whether the plugin is enabled, so nothing was changed: ${policy.text}. Check it: \`shieldcortex openclaw status\`.` };
+    return { status: 'failed', message: `Could not tell whether the plugin is enabled, so nothing was changed: ${policy.text}. Check it: \`shieldcortex openclaw status\`. ${MANAGED_PIN_INSPECT_HINT}` };
   }
   // PR A r3/r4: the operator's policy keeps the plugin out (global disable,
   // deny, or an allow list without it). OpenClaw's install would add it to the
@@ -2889,7 +2897,8 @@ export async function repairOpenClawManagedPins(
   }
   const keep = assessRealtimeReplacement(evidence, pin);
   if (!keep.replace) {
-    return { status: 'failed', message: `Realtime plugin ${keep.summary}; nothing was changed. To replace it with v${pin}: \`${installCommand}\`.` };
+    const inspect = evidence.selected.state === 'unknown' ? ` ${MANAGED_PIN_INSPECT_HINT}` : '';
+    return { status: 'failed', message: `Realtime plugin ${keep.summary}; nothing was changed. To replace it with v${pin}: \`${installCommand}\`.${inspect}` };
   }
   // #260 r11 (Sol): the manifest rewritten below must be the one of the copy
   // the preflight just verified. `projectDir` comes from the disk resolver,
@@ -3106,6 +3115,16 @@ export async function repairOpenClawPlugin(): Promise<void> {
   const pluginId = 'shieldcortex-realtime';
 
   if (!fs.existsSync(openclawDir)) {
+    // PR A r6 (envelope a): with a moved OpenClaw scope, a missing default
+    // ~/.openclaw is not proof there is nothing to repair — the managed-pin
+    // step (only) reports "could not be checked" and the command exits 1. The
+    // rest of this early exit is unchanged.
+    if (resolveManagedPinScope(home).state === 'unknown') {
+      const pinResult = await repairOpenClawManagedPins(home);
+      console.log(`  ✗ ${pinResult.message}`);
+      console.log('');
+      process.exitCode = 1;
+    }
     console.log('OpenClaw not detected (~/.openclaw missing). Nothing to repair.');
     return;
   }

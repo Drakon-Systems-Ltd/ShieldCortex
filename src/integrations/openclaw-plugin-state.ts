@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import semver from 'semver';
 
@@ -367,25 +368,31 @@ const REALTIME_POLICY_ID = policyId(PLUGIN_ID);
 const MAX_WALK_DEPTH = 64;
 
 /**
- * Which config file OpenClaw uses for this home, resolved as OpenClaw
- * 2026.12.2 does for a child started with `OPENCLAW_HOME` = home (what
- * `openClawChildEnv` passes): managed-handoff-runtime.mjs `resolveConfigPath`
- * (:29171–29175), `resolveStateDir` (:27555–27569), `resolveProfileStateDir`
- * (:27475–27479), `resolveUserPath` / `expandHomePrefix` (:27380–27446).
+ * PR A r6 (TARS: certify a narrow envelope, do not emulate OpenClaw). The
+ * managed-pin check certifies ONLY OpenClaw's default scope, as the
+ * environment this command runs in describes it (a gateway service
+ * environment or `~/.config/openclaw/gateway.env` is not read):
  *
- *  - The state dir is `OPENCLAW_STATE_DIR`, else `~/.openclaw-<profile>` for
- *    a named `OPENCLAW_PROFILE`, else `~/.openclaw`. The config is
- *    `OPENCLAW_CONFIG_PATH`, else `<state dir>/openclaw.json`.
- *  - A leading `~` (`~`, `~/`, `~\`) is the home. Any other relative value
- *    resolves against OpenClaw's own working base, which is not known here.
+ *  - `OPENCLAW_HOME` is unset, or resolves to the home OpenClaw would use
+ *    without it (`HOME`, else `USERPROFILE`, else the OS home — OpenClaw
+ *    2026.12.2 managed-handoff-runtime.mjs `resolveRawHomeDir` :12384);
+ *  - the home this command reads IS that home. Doctor passes the OS home and
+ *    repair passes its own (`OPENCLAW_HOME`, or the sudo user's home); both
+ *    go through this one resolver, so they agree, or both say unknown;
+ *  - `OPENCLAW_STATE_DIR` is unset or resolves to `<home>/.openclaw`
+ *    (`resolveStateDir` :27555–27569);
+ *  - `OPENCLAW_PROFILE` is unset or `default` (`normalizeProfileName`
+ *    :27461–27467; a named profile moves the state, :27475–27479);
+ *  - `OPENCLAW_CONFIG_PATH` is unset or resolves to
+ *    `<home>/.openclaw/openclaw.json` (`resolveConfigPath` :29175).
  *
- * Every other reader of this check (install index, npm projects, extensions)
- * reads `~/.openclaw`, so a state dir anywhere else (and any named profile,
- * conservatively) is `unknown`. A config file elsewhere is followed:
- * `override` says the config is not `~/.openclaw/openclaw.json`.
+ * A leading `~` is the home; any other relative value resolves against
+ * OpenClaw's own working directory, which is not known here. Anything else
+ * is `unknown`: this check does not follow a moved home, state folder or
+ * config (an alternate config also moves OpenClaw's npm and extensions roots).
  */
 export type ManagedPinScope =
-  | { state: 'ok'; configPath: string; override: boolean }
+  | { state: 'ok'; home: string; configPath: string }
   | { state: 'unknown'; text: string };
 
 /** OpenClaw's `normalizePathForComparison`: the real path, else the resolved one. */
@@ -398,42 +405,57 @@ function comparablePath(p: string): string {
   }
 }
 
+/** The one display name of the config this check reads (no host path). */
+export const MANAGED_PIN_CONFIG_LABEL = '~/.openclaw/openclaw.json';
+
 export function resolveManagedPinScope(home: string, env: NodeJS.ProcessEnv = process.env): ManagedPinScope {
-  const stateDir = path.join(home, '.openclaw');
-  const defaultConfig = path.join(stateDir, 'openclaw.json');
-  // `resolveUserPath` with the effective home known; null = relative to a base
-  // this check does not know.
-  const userPath = (raw: string): string | null => {
-    if (/^~(?=$|[\\/])/.test(raw)) return path.resolve(raw.replace(/^~(?=$|[\\/])/, () => home));
+  const unknown = (what: string): ManagedPinScope => ({
+    state: 'unknown',
+    text: `${what}; this check reads only OpenClaw's default home, ~/.openclaw and ${MANAGED_PIN_CONFIG_LABEL}, so the plugin pins and policy were not checked`,
+  });
+  const relative = (name: string): ManagedPinScope =>
+    unknown(`${name} is a relative path, which OpenClaw resolves against its own working directory`);
+  const norm = (v: string | undefined): string | undefined => (v?.trim() ? v.trim() : undefined);
+  const tildeRe = /^~(?=$|[\\/])/;
+  // `resolveUserPath` against a known home; null = relative to an unknown base.
+  const userPath = (raw: string, against: string): string | null => {
+    if (tildeRe.test(raw)) return path.resolve(raw.replace(tildeRe, () => against));
     return path.isAbsolute(raw) ? path.resolve(raw) : null;
   };
-  const notFollowed = (what: string): ManagedPinScope => ({
-    state: 'unknown',
-    text: `${what}, which this check does not follow, so the plugin policy was not verified`,
-  });
-  const stateOverride = env.OPENCLAW_STATE_DIR?.trim();
+  let osHome: string | undefined;
+  try {
+    osHome = norm(os.homedir());
+  } catch {
+    osHome = undefined;
+  }
+  const base = norm(env.HOME) ?? norm(env.USERPROFILE) ?? osHome;
+  if (!base || !path.isAbsolute(base)) return unknown('the home OpenClaw would use could not be determined');
+  const explicit = norm(env.OPENCLAW_HOME);
+  if (explicit) {
+    const resolved = userPath(explicit, base);
+    if (!resolved) return relative('OPENCLAW_HOME');
+    if (comparablePath(resolved) !== comparablePath(base)) return unknown('OPENCLAW_HOME points OpenClaw at a home other than the one it uses by default');
+  }
+  if (comparablePath(home) !== comparablePath(base)) {
+    return unknown('this command is reading a home other than the one OpenClaw uses by default (it runs under sudo, or with OPENCLAW_HOME set)');
+  }
+  const stateDir = path.join(home, '.openclaw');
+  const configPath = path.join(stateDir, 'openclaw.json');
+  const stateOverride = norm(env.OPENCLAW_STATE_DIR);
   if (stateOverride) {
-    const resolved = userPath(stateOverride);
-    if (!resolved) return notFollowed('OPENCLAW_STATE_DIR is a relative path (OpenClaw resolves it against its own working directory)');
-    if (comparablePath(resolved) !== comparablePath(stateDir)) return notFollowed('OPENCLAW_STATE_DIR moves OpenClaw\'s state outside ~/.openclaw');
-  } else {
-    const profile = env.OPENCLAW_PROFILE?.trim();
-    if (profile && profile.toLowerCase() !== 'default') return notFollowed('OPENCLAW_PROFILE selects a profile whose state is outside ~/.openclaw');
+    const resolved = userPath(stateOverride, home);
+    if (!resolved) return relative('OPENCLAW_STATE_DIR');
+    if (comparablePath(resolved) !== comparablePath(stateDir)) return unknown('OPENCLAW_STATE_DIR moves OpenClaw\'s state outside ~/.openclaw');
   }
-  const configOverride = env.OPENCLAW_CONFIG_PATH?.trim();
+  const profile = norm(env.OPENCLAW_PROFILE);
+  if (profile && profile.toLowerCase() !== 'default') return unknown('OPENCLAW_PROFILE selects a profile whose state is outside ~/.openclaw');
+  const configOverride = norm(env.OPENCLAW_CONFIG_PATH);
   if (configOverride) {
-    const resolved = userPath(configOverride);
-    if (!resolved) return notFollowed('OPENCLAW_CONFIG_PATH is a relative path (OpenClaw resolves it against its own working directory)');
-    if (comparablePath(resolved) !== comparablePath(defaultConfig)) return { state: 'ok', configPath: resolved, override: true };
+    const resolved = userPath(configOverride, home);
+    if (!resolved) return relative('OPENCLAW_CONFIG_PATH');
+    if (comparablePath(resolved) !== comparablePath(configPath)) return unknown(`OPENCLAW_CONFIG_PATH names a config other than ${MANAGED_PIN_CONFIG_LABEL}`);
   }
-  return { state: 'ok', configPath: defaultConfig, override: false };
-}
-
-/** The config file a scope reads, as fixed display text (no host path). */
-export function managedPinConfigLabel(scope: ManagedPinScope): string {
-  return scope.state === 'ok' && scope.override
-    ? 'the OpenClaw config OPENCLAW_CONFIG_PATH names'
-    : '~/.openclaw/openclaw.json';
+  return { state: 'ok', home, configPath };
 }
 
 /** Why the effective config could not be judged. */
@@ -476,9 +498,9 @@ function realtimeKeys(o: unknown): string[] {
  * object that holds it (managed-handoff-runtime.mjs :28838–28891), so these
  * are: the root, `plugins` itself, `plugins.enabled` / `allow` / `deny` /
  * `load` (anywhere inside, arrays included), `plugins.entries` and
- * `plugins.installs` themselves, and the realtime plugin's own entry and
- * install record. An include inside ANOTHER plugin's entry, or outside
- * `plugins`, cannot.
+ * `plugins.installs` themselves, and the realtime plugin's own entry (not
+ * its `config` object, r6) and install record. An include inside ANOTHER
+ * plugin's entry, or outside `plugins`, cannot.
  */
 function includeAffectsRealtime(cfg: Record<string, unknown>): boolean {
   if (hasOwn(cfg, '$include')) return true;
@@ -490,9 +512,22 @@ function includeAffectsRealtime(cfg: Record<string, unknown>): boolean {
   for (const k of ['entries', 'installs']) {
     const o = p[k];
     if (Array.isArray(o) ? hasConfigInclude(o) : hasOwn(o, '$include')) return true;
-    if (realtimeKeys(o).some((key) => hasConfigInclude((o as Record<string, unknown>)[key]))) return true;
+    if (realtimeKeys(o).some((key) => realtimeRecordInclude(k, (o as Record<string, unknown>)[key]))) return true;
   }
   return false;
+}
+
+/**
+ * The realtime plugin's own entry or install record. PR A r6 (Opus NIT-3):
+ * an include nested in the ENTRY's own `config` object merges into that
+ * object only, so it cannot change the entry's `enabled` and is not counted
+ * (the same reasoning as a `${…}` there). Anywhere else in the entry, an own
+ * `$include` on it, or anywhere in the install record counts.
+ */
+function realtimeRecordInclude(container: string, value: unknown): boolean {
+  if (container !== 'entries' || !isPlainObject(value)) return hasConfigInclude(value);
+  if (hasOwn(value, '$include')) return true;
+  return Object.entries(value).some(([k, v]) => k !== 'config' && hasConfigInclude(v));
 }
 
 /**
@@ -532,7 +567,7 @@ function substitutionAffectsRealtime(cfg: Record<string, unknown>): boolean {
  */
 export function readManagedPinConfig(home: string, scope: ManagedPinScope = resolveManagedPinScope(home)): ManagedPinConfig {
   if (scope.state === 'unknown') return { state: 'unknown', cause: 'scope', text: scope.text };
-  const label = managedPinConfigLabel(scope);
+  const label = MANAGED_PIN_CONFIG_LABEL;
   let raw: string;
   try {
     raw = fs.readFileSync(scope.configPath, 'utf-8');
@@ -616,7 +651,7 @@ export function readRealtimePluginPolicy(home: string, scope: ManagedPinScope = 
 export function realtimePluginPolicyFrom(read: ManagedPinConfig): RealtimePluginPolicy {
   if (read.state === 'unknown') return { state: 'unknown', cause: read.cause, text: read.text };
   if (read.state === 'missing') return { state: 'not-registered', why: 'no-config' };
-  const label = managedPinConfigLabel(read.scope);
+  const label = MANAGED_PIN_CONFIG_LABEL;
   const cfg = read.config;
   const shape = (what: string): RealtimePluginPolicy => ({
     state: 'unknown',

@@ -10,6 +10,7 @@ import {
   resolveLocalExtensionInstall,
   resolveRealtimeProjectDir,
   readManagedPinConfig,
+  MANAGED_PIN_CONFIG_LABEL,
   type ManagedPinConfig,
 } from './openclaw-plugin-state.js';
 
@@ -572,14 +573,21 @@ export function verifiedRealtimeProjectDir(
   }
 }
 
-// ── The managed-pin check's own selection (PR A r5) ─────────────────────────
+// ── The managed-pin check's own selection (PR A r5/r6) ──────────────────────
 //
-// TARS's r5 decision: the strict selection rules — the effective config
-// scope, `$include` / `${…}` doubt, configured copies that outrank the install
-// index — apply to doctor's `OpenClaw plugin pins` row and the managed-pin
-// repair phase ONLY. `update`, setup install, the metadata reconcile and the
-// duplicate repair read {@link readRealtimeReplacementEvidence} /
-// {@link readSelectedRealtimeInstall}, which are main's.
+// TARS's r5 decision: the strict rules apply to doctor's `OpenClaw plugin
+// pins` row and the managed-pin repair phase ONLY. `update`, setup install,
+// the metadata reconcile and the duplicate repair read
+// {@link readRealtimeReplacementEvidence} / {@link readSelectedRealtimeInstall},
+// which are main's.
+//
+// TARS's r6 decision: certify a narrow envelope instead of emulating more of
+// OpenClaw's discovery. The managed-pin check certifies a copy ONLY when
+// (a) the scope is the default and (b) the default config is strict JSON with
+// no `$include` / `${…}` that can affect this plugin (both judged by
+// `readManagedPinConfig`), (c) `plugins.load.paths` is absent or empty, and
+// (d) the copy comes from the realtime row of OpenClaw's install index.
+// Everything else is `unknown`, with a stated reason.
 
 /** The evidence the managed-pin check judges: same shape as the shared one, nothing deleted. */
 export interface ManagedPinReplacementEvidence {
@@ -588,191 +596,228 @@ export interface ManagedPinReplacementEvidence {
   deleting: [];
 }
 
-type LoadPathScan =
-  | { state: 'ok'; ours: Array<{ dir: string; at: string }> }
-  | { state: 'unknown'; note: string; why: string };
-
-/** OpenClaw's `normalizePluginPolicyId` for a file name's id hint. */
-const idHint = (v: string): string => v.trim().toLowerCase();
-
 /**
- * The effective config's `plugins.load.paths`, discovered the way OpenClaw
- * 2026.12.2 does where that can be matched exactly, else `unknown`
- * (managed-handoff-runtime.mjs `discoverConfiguredPaths` :180161–180168,
- * `discoverFromPath` :180130–180160, `discoverPluginDirectory` :179963–180040,
- * `inspectPluginLoadPath` :166440–166452):
- *  - non-string and blank entries are skipped; entries are trimmed;
- *  - `~` / `~/` is the home; any other relative entry resolves against
- *    OpenClaw's own working base (`resolveUserPath` → `resolveAgainstUserBase`,
- *    :27387–27398), not provably `~/.openclaw` — `unknown`;
- *  - nothing there, or neither a file nor a directory: nothing is loaded;
- *  - a file: its folder is the candidate; the realtime plugin's folder is
- *    ours; a file NAMED for the plugin elsewhere (OpenClaw's id hint) is
- *    `unknown`;
- *  - a directory that is the realtime plugin's own folder is ours. Any other
- *    directory is `unknown` — OpenClaw discovers plugins INSIDE a directory
- *    that is not itself a plugin (`discoverInDirectory`), and this check does
- *    not search it: an unsearched directory is never proof of absence. The one
- *    exception matched exactly: a single other plugin (its
- *    `openclaw.plugin.json` names another id, and its package.json lists one
- *    `openclaw.extensions` entry), which OpenClaw takes as that plugin and
- *    does not search.
- * Configured copies outrank a record-matched one (`resolveDuplicatePrecedenceRank`,
- * :182628–182640), so every one found here is judged by the caller.
+ * The read-only native inspection the managed-pin check points to when it
+ * could not check something. Neither command changes anything.
  */
-function scanConfiguredLoadPaths(home: string, config: Record<string, unknown>): LoadPathScan {
-  const unknown = (note: string, why: string): LoadPathScan => ({ state: 'unknown', note, why });
+export const MANAGED_PIN_INSPECT_HINT = 'Inspect it read-only with `openclaw plugins list` and `openclaw config get plugins`.';
+
+/**
+ * (c) Any configured `plugins.load.paths` entry. OpenClaw ranks a configured
+ * copy above an installed one (managed-handoff-runtime.mjs
+ * `resolveDuplicatePrecedenceRank` :182628–182640) and discovers plugins
+ * inside a configured folder (`discoverFromPath` :180130–180160,
+ * `discoverPluginDirectory` :179963–180040); this check does not follow
+ * either, so ANY entry — even one that holds only other plugins (a known
+ * false warning) — is `unknown`. Fixed text, or null when there is none.
+ */
+function configuredLoadPathsDoubt(config: Record<string, unknown>): string | null {
+  const said = `${MANAGED_PIN_CONFIG_LABEL} sets plugins.load.paths`;
+  const why = 'OpenClaw loads plugins from configured paths ahead of installed copies, and this check does not follow them';
   const plugins = config.plugins;
-  if (plugins === undefined) return { state: 'ok', ours: [] };
-  if (!plugins || typeof plugins !== 'object' || Array.isArray(plugins)) {
-    return unknown('the config\'s `plugins` field is not an object this check can read', 'openclaw config: plugins is not an object');
-  }
-  const load = (plugins as Record<string, unknown>).load;
-  if (load === undefined) return { state: 'ok', ours: [] };
-  if (!load || typeof load !== 'object' || Array.isArray(load)) {
-    return unknown('the config\'s `plugins.load` field is not an object this check can read', 'openclaw config: plugins.load is not an object');
-  }
-  const paths = (load as Record<string, unknown>).paths;
-  if (paths === undefined) return { state: 'ok', ours: [] };
-  if (!Array.isArray(paths)) {
-    return unknown('the config\'s `plugins.load.paths` field is not a list this check can read', 'openclaw config: plugins.load.paths is not a list');
-  }
-  const ours: Array<{ dir: string; at: string }> = [];
-  for (const p of paths) {
-    if (typeof p !== 'string' || !p.trim()) continue;
-    const raw = p.trim();
-    const expanded = /^~(?=$|[\\/])/.test(raw) ? raw.replace(/^~(?=$|[\\/])/, () => home) : raw;
-    if (!path.isAbsolute(expanded)) {
-      return unknown('a plugins.load.paths entry is a relative path, which OpenClaw resolves against its own working directory, not one this check knows', `plugins.load.paths entry ${raw} is relative`);
-    }
-    const resolved = path.resolve(expanded);
-    let st: fs.Stats;
-    try {
-      st = fs.statSync(resolved);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ENOTDIR') continue;
-      return unknown('a plugins.load.paths entry could not be read', `cannot stat ${resolved}: ${(err as Error).message}`);
-    }
-    if (st.isFile()) {
-      const id = identifyPluginDir(path.dirname(resolved));
-      if (id.state === 'unknown') return unknown('the folder of a plugins.load.paths file could not be read', id.why);
-      if (id.state === 'ours') {
-        ours.push({ dir: id.dir, at: raw });
-        continue;
-      }
-      if (idHint(path.basename(resolved, path.extname(resolved))) === REALTIME_PLUGIN_ID) {
-        return unknown('a plugins.load.paths file is named for this plugin, and this check cannot tell which plugin OpenClaw takes it for', `${resolved} is named for the plugin`);
-      }
-      continue;
-    }
-    if (!st.isDirectory()) continue;
-    const id = identifyPluginDir(resolved);
-    if (id.state === 'unknown') return unknown('a plugins.load.paths folder could not be read', id.why);
-    if (id.state === 'ours') {
-      ours.push({ dir: id.dir, at: raw });
-      continue;
-    }
-    if (isSingleOtherPlugin(resolved)) continue;
-    return unknown(
-      'a plugins.load.paths entry names a folder that is not this plugin\'s own; OpenClaw also loads plugins found inside such a folder, and this check does not search it',
-      `plugins.load.paths folder ${resolved} was not searched`,
-    );
-  }
-  return { state: 'ok', ours };
+  if (plugins === undefined || plugins === null) return null;
+  if (!isPlainObject(plugins)) return `${MANAGED_PIN_CONFIG_LABEL} has a \`plugins\` field this check cannot read`;
+  const load = plugins.load;
+  if (load === undefined || load === null) return null;
+  if (!isPlainObject(load)) return `${MANAGED_PIN_CONFIG_LABEL} has a \`plugins.load\` field this check cannot read`;
+  const paths = load.paths;
+  if (paths === undefined || paths === null) return null;
+  if (!Array.isArray(paths)) return `${MANAGED_PIN_CONFIG_LABEL} has a \`plugins.load.paths\` field this check cannot read`;
+  return paths.length === 0 ? null : `${said}; ${why}`;
 }
 
-/** A folder OpenClaw takes as exactly one plugin that is not this one (see above). */
-function isSingleOtherPlugin(dir: string): boolean {
-  const manifest = readJsonObject(path.join(dir, 'openclaw.plugin.json'));
-  const pkg = readJsonObject(path.join(dir, 'package.json'));
-  if (manifest.state !== 'ok' || pkg.state !== 'ok') return false;
-  const id = manifest.value.id;
-  if (typeof id !== 'string' || !id.trim() || idHint(id) === REALTIME_PLUGIN_ID) return false;
-  const openclaw = pkg.value.openclaw as { extensions?: unknown } | undefined;
-  return !!openclaw && typeof openclaw === 'object' && Array.isArray(openclaw.extensions) && openclaw.extensions.length === 1;
+/** Copies of the realtime plugin under OpenClaw's default artifact roots. */
+type DefaultRootCopies =
+  | { state: 'ok'; copies: string[]; projects: string[] }
+  | { state: 'unknown'; where: string };
+
+const isMissing = (err: unknown): boolean => {
+  const code = (err as NodeJS.ErrnoException).code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+};
+
+/**
+ * (d) What is under OpenClaw's default artifact roots, by fixed name (no host
+ * path): `copies` are realtime plugin builds — the shared npm root's package,
+ * a package in any managed npm project, and any extensions folder whose name,
+ * `openclaw.plugin.json` id or package name is this plugin's; `projects` are
+ * realtime-named managed npm projects with a package.json. OpenClaw recovers
+ * install records from the managed npm root and its projects even without an
+ * index row (`mergeRecoveredManagedNpmInstallRecords` /
+ * `buildRecoveredManagedNpmInstallRecords`, managed-handoff-runtime.mjs
+ * :180896–181018), and discovers the extensions folder itself. Anything that
+ * could not be read is `unknown`, never absence.
+ */
+function realtimeCopiesUnderDefaultRoots(home: string): DefaultRootCopies {
+  const oc = path.join(home, '.openclaw');
+  const pkgParts = REALTIME_PLUGIN_PACKAGE.split('/');
+  const copies: string[] = [];
+  const projects: string[] = [];
+  const exists = (p: string): boolean | null => {
+    try {
+      fs.statSync(p);
+      return true;
+    } catch (err) {
+      return isMissing(err) ? false : null;
+    }
+  };
+  const list = (dir: string): string[] | null | 'missing' => {
+    try {
+      return fs.readdirSync(dir);
+    } catch (err) {
+      return isMissing(err) ? 'missing' : null;
+    }
+  };
+  const shared = exists(path.join(oc, 'npm', 'node_modules', ...pkgParts));
+  if (shared === null) return { state: 'unknown', where: 'the managed npm root' };
+  if (shared) copies.push('the managed npm root');
+  const projectsDir = path.join(oc, 'npm', 'projects');
+  const entries = list(projectsDir);
+  if (entries === null) return { state: 'unknown', where: 'the managed npm projects folder' };
+  for (const entry of entries === 'missing' ? [] : entries) {
+    const copy = exists(path.join(projectsDir, entry, 'node_modules', ...pkgParts));
+    if (copy === null) return { state: 'unknown', where: 'a managed npm project' };
+    if (copy) copies.push('a managed npm project');
+    if (entry.includes(REALTIME_PLUGIN_ID)) {
+      const manifest = exists(path.join(projectsDir, entry, 'package.json'));
+      if (manifest === null) return { state: 'unknown', where: 'a managed npm project' };
+      if (manifest) projects.push(path.join(projectsDir, entry));
+    }
+  }
+  const extDir = path.join(oc, 'extensions');
+  const exts = list(extDir);
+  if (exts === null) return { state: 'unknown', where: 'the extensions folder' };
+  for (const entry of exts === 'missing' ? [] : exts) {
+    const dir = path.join(extDir, entry);
+    if (entry.trim().toLowerCase() === REALTIME_PLUGIN_ID) {
+      const there = exists(dir);
+      if (there === null) return { state: 'unknown', where: 'the extensions folder' };
+      if (there) copies.push('the extensions folder');
+      continue;
+    }
+    const manifest = readJsonObject(path.join(dir, 'openclaw.plugin.json'));
+    const pkg = readJsonObject(path.join(dir, 'package.json'));
+    if (manifest.state === 'unreadable' || pkg.state === 'unreadable') return { state: 'unknown', where: 'the extensions folder' };
+    const id = manifest.state === 'ok' && typeof manifest.value.id === 'string' ? manifest.value.id.trim().toLowerCase() : '';
+    if (id === REALTIME_PLUGIN_ID || (pkg.state === 'ok' && pkg.value.name === REALTIME_PLUGIN_PACKAGE)) copies.push('the extensions folder');
+  }
+  return { state: 'ok', copies, projects };
 }
 
 /**
- * PR A r5: which copy OpenClaw selected, for the managed-pin check, judged
- * from ONE read of the effective config (`config`, see
- * `readManagedPinConfig`): main's selection ({@link readSelectedRealtimeInstall},
- * one index read), then these rules on top — each can only make the answer
- * `unknown`, never pick a different copy:
- *  - the effective config's scope is not followed, or it uses `$include` /
- *    `${…}` where that affects this plugin — the policy reader says why,
- *    from the same snapshot (a config that cannot be read or parsed leaves
- *    the selection as main reads it; its policy is unknown, which never
- *    passes);
- *  - Sol B2: the config is not `~/.openclaw/openclaw.json`
- *    (`OPENCLAW_CONFIG_PATH`) and the selection did not come from the install
- *    index (the other record and load-path readers read ~/.openclaw);
- *  - Sol B3: a configured load path is a folder this check cannot search or a
- *    relative path, or names a copy of this plugin in a DIFFERENT folder from
- *    the one selected (any version — the configured copy outranks it), or one
- *    the records do not select at all.
- * Sol SF1 / Opus NIT-2: the configured copies are read from the config's
- * load paths only. With an install index, the retired `plugins/installs.json`
- * sidecar is not read at all — OpenClaw reads install records from its SQLite
+ * (d) The selection from the realtime row of OpenClaw's install index, and
+ * nothing else. OpenClaw 2026.12.2 reads install records from its SQLite
  * index (`loadInstalledPluginIndexInstallRecordsSync`,
- * managed-handoff-runtime.mjs :181021–181028; installed-plugin-index-store-path-*.mjs
- * calls the JSON file "a retired JSON format") — so a stale or unreadable
- * sidecar neither selects nor blocks. `linked` follows the same rule.
+ * managed-handoff-runtime.mjs :181021–181028); installed-plugin-index-store-path-*.mjs
+ * calls `plugins/installs.json` "a retired JSON format", so that sidecar
+ * never selects or links here. The rules for the row itself are the shared
+ * reader's index branch ({@link readSelectedRealtimeInstall}), unchanged; but
+ * where the shared reader falls through to discovery, this answers `none`
+ * with the copies the row names (dangling) — the caller decides from there.
+ */
+function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): SelectedRealtimeInstall {
+  const entry = row.row.plugins?.find((p) => p && p.pluginId === REALTIME_PLUGIN_ID);
+  const roster = indexPathField(entry?.rootDir);
+  if (entry && roster.kind !== 'path') {
+    return { state: 'unknown', why: `OpenClaw's install index lists the plugin with no usable rootDir${roster.kind === 'unknown' ? ` — its rootDir ${roster.why}` : ''}` };
+  }
+  const record = row.row.installRecords?.[REALTIME_PLUGIN_ID];
+  const recordPath = indexPathField(record?.installPath);
+  if (recordPath.kind === 'unknown') {
+    return { state: 'unknown', why: `OpenClaw's install record's installPath ${recordPath.why}, so which copy it names is unknown` };
+  }
+  const named = [
+    ...(roster.kind === 'path' ? [{ dir: roster.path, evidence: 'install index roster' }] : []),
+    ...(recordPath.kind === 'path' ? [{ dir: recordPath.path, evidence: 'install index record' }] : []),
+  ];
+  if (named.length === 0) {
+    return { state: 'unknown', why: 'OpenClaw\'s install index has an entry for the plugin that names no copy', note: 'OpenClaw\'s install index has an entry for this plugin that names no copy' };
+  }
+  const present: Array<{ dir: string; evidence: string; version: string }> = [];
+  for (const n of named) {
+    const copy = readCopyAt(n.dir);
+    if (copy.state === 'unknown') return { state: 'unknown', why: `the copy OpenClaw's ${n.evidence} names: ${copy.why}` };
+    if (copy.state === 'ok') present.push({ ...n, version: copy.version });
+  }
+  if (present.length === 0) {
+    return {
+      state: 'none',
+      dangling: `the copy OpenClaw's ${named.map((n) => n.evidence).join(' and ')} name${named.length === 1 ? 's' : ''} is not on disk (${named[0].dir})`,
+      danglingDirs: named.map((n) => n.dir),
+    };
+  }
+  const versions = present.map((r) => r.version);
+  if (present.length === 2 && !sameDir(present[0].dir, present[1].dir) && versions[0] !== versions[1]) {
+    return { state: 'unknown', why: `OpenClaw's install index names two copies (v${versions[0]} loaded, v${versions[1]} recorded)` };
+  }
+  const recorded = semver.valid(String(record?.resolvedVersion ?? record?.version ?? '')) ?? null;
+  if (recorded && recorded !== versions[0]) {
+    return { state: 'unknown', why: `OpenClaw's install record says v${recorded}, but the copy it selected is v${versions[0]}` };
+  }
+  const recordPresent = present.some((r) => r.evidence === 'install index record');
+  const source = recordPresent && typeof record?.source === 'string' ? record.source : undefined;
+  return { state: 'selected', dir: present[0].dir, version: versions[0], evidence: present[0].evidence, ...(source ? { source } : {}) };
+}
+
+/**
+ * PR A r6: which copy OpenClaw selected, for the managed-pin check, inside the
+ * certify envelope (see above), from ONE read of the default config (`config`,
+ * see `readManagedPinConfig`) and ONE read of the install index:
+ *  - (a)/(b) the config could not be judged → `unknown` (its own text);
+ *  - (c) any `plugins.load.paths` entry → `unknown`;
+ *  - (d) the index has a realtime row → that row's selection (the shared
+ *    reader's index rules). A row whose copies are all gone is `none`
+ *    (dangling, the record's managed project) only when no other realtime
+ *    copy is under the default roots; otherwise `unknown`;
+ *  - (d) no realtime row (the index is readable without one, absent, or
+ *    unreadable) → `none` (not installed) only when no realtime copy or
+ *    realtime project is under the default roots; otherwise `unknown`.
+ * `linked` comes from the index row's own record only.
  */
 export function readManagedPinReplacementEvidence(
   home: string,
   config: ManagedPinConfig = readManagedPinConfig(home),
   options: SelectedReadOptions = {},
 ): ManagedPinReplacementEvidence {
-  const index = (options.readIndex ?? readPluginInstallIndexState)(home);
-  const shared = readRealtimeReplacementEvidence(home, { readIndex: () => index });
-  const unknown = (why: string, note?: string): ManagedPinReplacementEvidence => ({
-    selected: { state: 'unknown', why, ...(note ? { note } : {}) },
-    linked: shared.linked,
+  const unknown = (note: string, why: string = note): ManagedPinReplacementEvidence => ({
+    selected: { state: 'unknown', why, note },
+    linked: { state: 'unknown', why },
     deleting: [],
   });
-  // A scope, include or substitution this check cannot follow can add or
-  // move a configured copy: the selection is unknown. A config that could not
-  // be read or parsed at all leaves main's selection as it is (r4): the
-  // policy from the same snapshot is unknown, which never passes, never
-  // `clean`, and refuses before any write.
-  if (config.state === 'unknown') {
-    if (config.cause === 'scope' || config.cause === 'include' || config.cause === 'substitution') return unknown(config.text);
-    return { selected: shared.selected, linked: shared.linked, deleting: [] };
+  // The config's own reason is the policy's text, which the callers print next
+  // to this note; the note says only that the config was not read.
+  if (config.state === 'unknown') return unknown('the OpenClaw config was not read', config.text);
+  if (config.state === 'ok') {
+    const loadDoubt = configuredLoadPathsDoubt(config.config);
+    if (loadDoubt) return unknown(loadDoubt);
   }
-  const s = shared.selected;
-  if (s.state === 'unknown') return { selected: s, linked: shared.linked, deleting: [] };
-  if (config.scope.override) {
-    const fromOtherConfig = 'OpenClaw reads the config OPENCLAW_CONFIG_PATH names, and without an install index entry for this plugin, this check reads install records and load paths only from ~/.openclaw';
-    if (index.state !== 'ok') return unknown('OPENCLAW_CONFIG_PATH is set and there is no install index', fromOtherConfig);
-    if (s.state === 'selected' && s.evidence === 'plugins.load.paths') {
-      return unknown('the selected copy came from ~/.openclaw/openclaw.json load paths, not the config OpenClaw uses', fromOtherConfig);
+  const index = (options.readIndex ?? readPluginInstallIndexState)(home);
+  const record = index.state === 'ok' ? index.row.installRecords?.[REALTIME_PLUGIN_ID] : undefined;
+  const hasRow = index.state === 'ok'
+    && (record !== undefined || !!index.row.plugins?.some((p) => p && p.pluginId === REALTIME_PLUGIN_ID));
+  if (index.state === 'ok' && hasRow) {
+    const selected = selectFromIndexRow(index);
+    if (selected.state === 'unknown') return { selected, linked: { state: 'unknown', why: selected.why }, deleting: [] };
+    if (selected.state === 'none') {
+      const roots = realtimeCopiesUnderDefaultRoots(home);
+      if (roots.state === 'unknown') return unknown(`OpenClaw's install index names a copy of this plugin that is gone, and ${roots.where} could not be read`);
+      if (roots.copies.length > 0) {
+        return unknown(`OpenClaw's install index names a copy of this plugin that is gone, and another copy is in ${roots.copies[0]}, which OpenClaw may load instead`);
+      }
     }
+    const where = pathRecordWhere(record);
+    return { selected, linked: where ? { state: 'linked', at: where } : { state: 'absent' }, deleting: [] };
   }
-  const scan = config.state === 'ok' ? scanConfiguredLoadPaths(home, config.config) : { state: 'ok' as const, ours: [] };
-  if (scan.state === 'unknown') return unknown(scan.why, scan.note);
-  for (const copy of scan.ours) {
-    if (s.state !== 'selected') {
-      return unknown(`a plugins.load.paths copy (${copy.dir}) is not one the install records select`, 'a plugins.load.paths entry names a copy of this plugin that OpenClaw\'s install records do not select');
-    }
-    if (!sameDir(copy.dir, s.dir)) {
-      return unknown(
-        `a plugins.load.paths copy (${copy.dir}) and the ${s.evidence} copy (v${s.version}, ${s.dir}) are different folders`,
-        'a plugins.load.paths copy of this plugin and the copy the install records select are different folders, and OpenClaw ranks the configured one first',
-      );
-    }
-  }
-  // Linked: with an index, from the index record, the effective config's own
-  // legacy record, and its load paths — never from the retired sidecar.
-  let linked: LinkedRealtimeInstall = shared.linked;
-  if (index.state === 'ok') {
-    const legacy = config.state === 'ok'
-      ? pathRecordWhere((config.config.plugins as { installs?: Record<string, unknown> } | undefined)?.installs?.[REALTIME_PLUGIN_ID])
-      : null;
-    const where = pathRecordWhere(index.row.installRecords?.[REALTIME_PLUGIN_ID]) ?? scan.ours[0]?.at ?? legacy;
-    linked = where ? { state: 'linked', at: where } : { state: 'absent' };
-  }
-  return { selected: s, linked, deleting: [] };
+  const roots = realtimeCopiesUnderDefaultRoots(home);
+  const noRow = index.state === 'ok'
+    ? 'OpenClaw\'s install index has no entry for this plugin'
+    : index.state === 'absent'
+      ? 'there is no OpenClaw install index'
+      : 'OpenClaw\'s install index could not be read';
+  if (roots.state === 'unknown') return unknown(`${noRow}, and ${roots.where} could not be read`);
+  const found = roots.copies[0] ?? (roots.projects.length > 0 ? 'a managed npm project' : null);
+  if (found) return unknown(`${noRow}, but a copy of it is in ${found}`);
+  return { selected: { state: 'none' }, linked: { state: 'absent' }, deleting: [] };
 }
 
 // ── The managed-project manifest that was actually measured (PR A) ──────────
@@ -948,11 +993,11 @@ function realtimeProjectsOnDisk(home: string): 'none' | 'some' | 'unknown' {
  *  - `selected`: the project holding the copy OpenClaw selected (its install
  *    index / records — not the newest copy on disk);
  *  - `dangling-record`: the project an install record still names after its
- *    copy was removed (the same project the repair's target check binds);
- *  - `on-disk`: no record selects any copy, so the only measurement is the
- *    disk resolver's project (the one the no-record door names).
+ *    copy was removed (the same project the repair's target check binds).
+ * PR A r6 (envelope d): with no index row nothing is measured on disk; the
+ * answer is a confirmed absence or `unknown`.
  */
-export type ManagedManifestSource = 'selected' | 'dangling-record' | 'on-disk';
+export type ManagedManifestSource = 'selected' | 'dangling-record';
 
 export type SelectedManagedManifest =
   | { state: 'present'; source: ManagedManifestSource; projectDir: string; file: string; manifest: Record<string, unknown> }
@@ -963,10 +1008,10 @@ export type SelectedManagedManifest =
 
 /**
  * PR A (F1/F2/F6): read the managed manifest of the copy OpenClaw SELECTED,
- * as one tri-state answer. The disk resolver (`resolveRealtimeProjectDir`)
- * prefers the newest on-disk install, which can be a leftover project; it is
- * consulted only when no record selects any copy. Every failure to read is
- * `unknown`, never `absent`.
+ * as one tri-state answer. The selection is the install index realtime row's
+ * (PR A r6, envelope d); the disk resolver (`resolveRealtimeProjectDir`),
+ * which prefers the newest on-disk install and reads the retired sidecar, is
+ * never consulted here. Every failure to read is `unknown`, never `absent`.
  */
 export function readSelectedManagedManifest(
   home: string,
@@ -1000,18 +1045,17 @@ export function readSelectedManagedManifest(
     if (scan === 'none') return { state: 'absent', why: 'not-installed' };
     return { state: 'unknown', why: 'selection', reason: 'OpenClaw\'s install records name copies that are gone, and not in one managed project, so which project OpenClaw uses is unknown' };
   }
-  const onDisk = resolveRealtimeProjectDir(home);
-  if (onDisk) return at(onDisk, 'on-disk');
-  const scan = realtimeProjectsOnDisk(home);
-  if (scan === 'none') return { state: 'absent', why: 'not-installed' };
-  return { state: 'unknown', why: 'project', reason: 'a managed project on disk could not be read', source: 'on-disk' };
+  // PR A r6 (envelope d): `none` with no dangling record is the managed-pin
+  // reader's CONFIRMED absence — no index row, and no realtime copy or project
+  // under OpenClaw's default roots. No disk resolver (which also reads the
+  // retired sidecar) picks a project here.
+  return { state: 'absent', why: 'not-installed' };
 }
 
 /** Where a measured managed manifest came from, as row and message text. */
 export const MANAGED_MANIFEST_SOURCE_TEXT: Record<ManagedManifestSource, string> = {
   selected: 'the managed project of the copy OpenClaw selected',
   'dangling-record': 'the managed project OpenClaw\'s install record names',
-  'on-disk': 'the managed project on disk (no install record selects a copy)',
 };
 
 /**
