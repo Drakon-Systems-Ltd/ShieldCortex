@@ -3,7 +3,7 @@ import path from 'path';
 import { createHash } from 'crypto';
 import semver from 'semver';
 import { REALTIME_PLUGIN_PACKAGE, realtimePluginInstallCommand } from '../setup/openclaw-plugin-spec.js';
-import { PLUGINS_LOAD_KEYS, databaseShape, installRecordMapShape, machineStateIndexValueShape } from './openclaw-managed-shapes.js';
+import { PLUGINS_LOAD_KEYS, databaseShape, installRecordMapShape, machineStateIndexValueShape, normalizeInstallRecordMap } from './openclaw-managed-shapes.js';
 import { MANAGED_STATE_SIDE_FILES_APPEARED, indexPathField, managedStateReadReason, readInstallIndexLayouts, readPluginInstallIndexState, safeForReason, type InstallIndexRowRead, type PluginIndexRow, type PluginInstallIndexState } from './openclaw-plugin-index.js';
 import {
   findEoverrideRiskPins,
@@ -660,7 +660,11 @@ export function readManagedPinIndex(home: string): ManagedPinIndexState {
   const asState = (r: InstallIndexRowRead): ManagedPinIndexState => {
     if (r.state !== 'ok') return { state: 'unreadable', why: r.why };
     if (!machineStateIndexValueShape(r.native)) return { state: 'conflict', why: NATIVE_REJECTS_INDEX };
-    return installRecordMapShape(r.row.installRecords) ? { state: 'ok', row: r.row } : { state: 'conflict', why: NATIVE_REJECTS_RECORDS };
+    if (!installRecordMapShape(r.row.installRecords)) return { state: 'conflict', why: NATIVE_REJECTS_RECORDS };
+    // r16 (Sol r14 B1): from here on, every consumer (selection, version,
+    // linked path, the post-install sample) sees each record as OpenClaw uses
+    // it — trimmed, blank fields absent.
+    return { state: 'ok', row: nativeRecordsRow(r.row) };
   };
   if (machine) {
     if (machine.state !== 'ok') return asState(machine);
@@ -698,7 +702,8 @@ export function readManagedPinIndex(home: string): ManagedPinIndexState {
  * {@link recordPathOf}), plus its sourcePath when both are given.
  */
 function realtimeIndexAnswer(row: PluginIndexRow): { roster: unknown[]; record: unknown } {
-  const rec = row.installRecords?.[REALTIME_PLUGIN_ID] as { installPath?: unknown; sourcePath?: unknown } | undefined;
+  // r16 (Sol r14 B1): the record as OpenClaw uses it (trimmed, blank fields absent).
+  const rec = nativeRecordsRow(row).installRecords?.[REALTIME_PLUGIN_ID] as { installPath?: unknown; sourcePath?: unknown } | undefined;
   return {
     roster: (row.plugins ?? []).filter((p) => p && policyIdOf(p.pluginId) === REALTIME_PLUGIN_ID).map((p) => p.rootDir),
     record: rec === undefined ? undefined : [rec.installPath ?? rec.sourcePath, rec.installPath !== undefined ? rec.sourcePath : undefined],
@@ -719,6 +724,15 @@ function sameRealtimeAnswer(a: { roster: unknown[]; record: unknown }, b: { rost
     left.splice(i, 1);
   }
   return true;
+}
+
+/**
+ * r16 (Sol r14 B1): the row with its install records normalised as OpenClaw's
+ * `parsePluginInstallRecord` does (openclaw-managed-shapes
+ * `normalizeInstallRecord`). A copy; main's shared reader is unchanged.
+ */
+function nativeRecordsRow<R extends PluginIndexRow>(row: R): R {
+  return row.installRecords === undefined ? row : { ...row, installRecords: normalizeInstallRecordMap(row.installRecords) as R['installRecords'] };
 }
 
 /** OpenClaw's `normalizePluginPolicyId` for an index id: trimmed, lowercased. */
@@ -748,6 +762,18 @@ export function managedProjectsRoot(home: string):
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { state: 'missing' };
       return { state: 'unknown', reason: 'OpenClaw\'s managed npm projects folder could not be inspected' };
     }
+  }
+  // r16 (Sol r14 SF2): realpath succeeds on a plain file too; every step,
+  // the final `projects` one included, must be a folder, or it could not be
+  // inspected (never "not managed").
+  for (const r of real) {
+    let isDir = false;
+    try {
+      isDir = fs.statSync(r).isDirectory();
+    } catch {
+      isDir = false;
+    }
+    if (!isDir) return { state: 'unknown', reason: 'OpenClaw\'s managed npm projects folder could not be inspected' };
   }
   const inside = (child: string, parent: string): boolean => {
     const rel = path.relative(parent, child);
@@ -937,9 +963,13 @@ function realtimeCopiesUnderDefaultRoots(home: string): DefaultRootCopies {
  * used for discovery at :180295–180305). A record with only `sourcePath`
  * names that folder. When both are given they must be the same folder
  * physically; otherwise the record names two folders and which one OpenClaw
- * uses depends on what exists there — unknown. OpenClaw trims these fields and
- * treats a blank one as absent; here a blank, untrimmed, relative or
- * non-string path is unknown (stricter, fail closed).
+ * uses depends on what exists there — unknown. r16 (Sol r14 B1): the record
+ * reaching here is normalised as OpenClaw normalises it (trimmed, a blank
+ * field absent), so a padded path is its trimmed value and a blank one falls
+ * back to the other, as in native. The padding check below stays as a guard
+ * for a caller passing a raw record. A relative path is still unknown
+ * (OpenClaw resolves it with `resolveUserPath`; stricter, fail closed, and
+ * OpenClaw never writes one).
  */
 function recordPathOf(record: unknown):
   | { state: 'ok'; field: ReturnType<typeof indexPathField> }
@@ -984,7 +1014,7 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
   if (!entry) return unknown('OpenClaw\'s install index lists this plugin under a differently written id');
   const roster = indexPathField(entry.rootDir);
   if (roster.kind !== 'path') return unknown('OpenClaw\'s install index lists this plugin without a folder this check can use');
-  const record = row.row.installRecords?.[REALTIME_PLUGIN_ID];
+  const record = nativeRecordsRow(row.row).installRecords?.[REALTIME_PLUGIN_ID]; // r16: idempotent; also for an injected reader
   const rp = recordPathOf(record);
   if (rp.state === 'unknown') return unknown(rp.why);
   const recordPath = rp.field;
@@ -1021,9 +1051,16 @@ function selectFromIndexRow(row: PluginInstallIndexState & { state: 'ok' }): Sel
     };
   }
   const versions = present.map((r) => r.version);
-  const recorded = semver.valid(String(record?.resolvedVersion ?? record?.version ?? '')) ?? null;
-  if (recorded && recorded !== versions[0]) {
-    return unknown('OpenClaw\'s install record names a different version from the copy it points to');
+  // r16 (Sol r14 B1): `record` is already normalised as OpenClaw uses it (a
+  // blank `resolvedVersion` is absent, so `version` speaks), and the version
+  // it claims is then `resolvedVersion ?? version`, as native takes it
+  // (managed-handoff-runtime.mjs:180959–180960). A claimed version that is not
+  // an exact semver version is unknown — the check is never skipped.
+  const claimed = record?.resolvedVersion ?? record?.version;
+  if (claimed !== undefined) {
+    const recorded = typeof claimed === 'string' ? semver.valid(claimed) : null;
+    if (!recorded) return unknown('OpenClaw\'s install record names a version this check cannot read');
+    if (recorded !== versions[0]) return unknown('OpenClaw\'s install record names a different version from the copy it points to');
   }
   const recordPresent = present.some((r) => r.evidence === 'install index record');
   const source = recordPresent && typeof record?.source === 'string' ? record.source : undefined;
@@ -1111,7 +1148,7 @@ export function readManagedPinReplacementEvidence(
     const read = unknown(`OpenClaw's install index could not be read, so whether the plugin is installed, and which copy, is unknown${reason ? ` (${reason})` : ''}`);
     return index.why === MANAGED_STATE_SIDE_FILES_APPEARED ? { ...read, stateTouched: true } : read;
   }
-  const record = index.state === 'ok' ? index.row.installRecords?.[REALTIME_PLUGIN_ID] : undefined;
+  const record = index.state === 'ok' ? nativeRecordsRow(index.row).installRecords?.[REALTIME_PLUGIN_ID] : undefined;
   const hasRow = index.state === 'ok'
     && (record !== undefined || !!index.row.plugins?.some((p) => p && policyIdOf(p.pluginId) === REALTIME_PLUGIN_ID));
   const noConfig = `${MANAGED_PIN_CONFIG_LABEL} does not exist, so the plugin's policy and load paths cannot be certified`;

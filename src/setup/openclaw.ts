@@ -2980,6 +2980,28 @@ export async function repairOpenClawManagedPins(
     return { status: 'failed', message: `${why}, so ${unchanged}.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
   }
 
+  // r16 (Sol r14 SF1): the pre-checks above, judged again from fresh reads —
+  // null when every one still gives the same answer, else a fixed, path-free
+  // reason. Used between `plugins enable` and the forced install.
+  const preflightStillHolds = (): string | null => {
+    const scopeNow = resolveManagedPinScope(home);
+    if (scopeNow.state !== 'ok') return scopeNow.state === 'unknown' ? scopeNow.text : 'OpenClaw is no longer detected for this home';
+    const configNow = readManagedPinConfig(home, scopeNow);
+    const policyNow = realtimePluginPolicyFrom(configNow);
+    if (policyNow.state === 'unknown') return `OpenClaw config could not be checked (${policyNow.text})`;
+    if (policyNow.state === 'excluded') return `OpenClaw's plugin policy now excludes the plugin (${POLICY_EXCLUSION_TEXT[policyNow.by]}); repair does not override that`;
+    const evidenceNow = readManagedPinReplacementEvidence(home, configNow);
+    if (evidenceNow.selected.state === 'unknown') return `could not tell which copy OpenClaw selects (${evidenceNow.selected.why})`;
+    if (JSON.stringify(evidenceNow.selected) !== JSON.stringify(evidence.selected)) return 'OpenClaw\'s install index no longer selects the copy checked before';
+    if (JSON.stringify(evidenceNow.linked) !== JSON.stringify(evidence.linked)) return 'whether the selected copy is a linked install is no longer what was checked before';
+    if (!assessRealtimeReplacement(evidenceNow, pin).replace) return 'the selected copy is no longer one this repair may replace';
+    const targetNow = managedManifestTarget(home, evidenceNow, resolveRealtimeProjectDir(home));
+    if (!targetNow.ok || targetNow.projectDir !== target.projectDir || targetNow.manifestPath !== target.manifestPath || !managedManifestTargetStillHolds(target)) {
+      return 'the managed project this repair rewrote is no longer the one holding the copy OpenClaw selects';
+    }
+    return null;
+  };
+
   console.log('Reconciling OpenClaw managed plugin pins (EOVERRIDE guard):');
   if (risks.length) console.log(`  - version-drifted now: ${risks.map((r) => `${r.name} (${r.dependencyVersion}→${r.overrideVersion})`).join(', ')}`);
   if (latentPins.length) console.log(`  - stripping override-shadowed peer pin(s): ${latentPins.join(', ')} (re-derived at the current override on reinstall)`);
@@ -3078,6 +3100,18 @@ export async function repairOpenClawManagedPins(
     if (enabled.status !== 0) {
       // Fixed text only: the child's output can carry host text.
       enableFailed = enabled.error ? 'it could not be run' : enabled.signal ? `stopped by ${enabled.signal}` : `exit ${String(enabled.status)}`;
+    }
+    // r16 (Sol r14 SF1): the enable child reads fresh metadata and can write
+    // the config (an operator can edit it meanwhile too), so the evidence the
+    // checks above judged is judged AGAIN before the forced install: scope,
+    // policy and exclusion, load paths and state backend, which copy the
+    // index selects and whether it is linked, the replacement decision, and
+    // the manifest target. Anything changed or now unknown refuses: the
+    // install does not run, the backup is kept, and the message says what
+    // already changed (the manifest rewrite and the enable).
+    const doubt = preflightStillHolds();
+    if (doubt) {
+      return { status: 'failed', message: `\`openclaw plugins enable ${pluginId}\` ran, but what this repair checked before it no longer holds, so the reinstall did not run: ${doubt}. Files were changed by this run (the managed manifest was rewritten and the enable ran); the manifest backup is kept at ${manifestPath}.repair-backup-${ts}. ${MANAGED_PIN_INSPECT_HINT}` };
     }
   }
 

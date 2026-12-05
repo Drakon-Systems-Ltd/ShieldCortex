@@ -210,6 +210,42 @@ export const installRecordShape: Shape = open({ source: INSTALL_SOURCE }, {
 /** The record map: an object; ONE bad record rejects the whole map (`parsePluginInstallRecordMap`, plugin-install-record-map-BULaY3LO.mjs:3). */
 export const installRecordMapShape: Shape = recordOf(installRecordShape);
 
+/**
+ * r16 (Sol r14 B1): a record as OpenClaw 2026.12.2 USES it, after
+ * `parsePluginInstallRecord` (plugin-install-record-map-BULaY3LO.mjs:3): each
+ * of its NORMALIZED_STRING_FIELDS (the same list as {@link RECORD_STRING_FIELDS})
+ * is trimmed, and deleted when that leaves it empty; `clawhubTrustReasons` is
+ * trimmed member by member, empty members dropped, and deleted when none is
+ * left. Applied after {@link installRecordShape} has accepted the raw record
+ * (native validates first, then normalises); a value that is not a string is
+ * left as it is. Returns a copy; anything that is not an object is returned
+ * unchanged. `source` is not normalised (native checks it exactly against
+ * its enum).
+ */
+export function normalizeInstallRecord(record: unknown): unknown {
+  if (!isJsonObject(record)) return record;
+  const out: Record<string, unknown> = { ...record };
+  for (const k of RECORD_STRING_FIELDS) {
+    const v = out[k];
+    if (typeof v !== 'string') continue;
+    const t = v.trim();
+    if (t) out[k] = t;
+    else delete out[k];
+  }
+  if (Array.isArray(out.clawhubTrustReasons)) {
+    const reasons = out.clawhubTrustReasons.map((r) => (typeof r === 'string' ? r.trim() : r)).filter((r) => r !== '');
+    if (reasons.length > 0) out.clawhubTrustReasons = reasons;
+    else delete out.clawhubTrustReasons;
+  }
+  return out;
+}
+
+/** r16: every record of a record map normalised as {@link normalizeInstallRecord}. */
+export function normalizeInstallRecordMap(records: unknown): unknown {
+  if (!isJsonObject(records)) return records;
+  return Object.fromEntries(Object.entries(records).map(([k, r]) => [k, normalizeInstallRecord(r)]));
+}
+
 // ── the installed-plugin index (installed-plugin-index-store-7b12q3Yq.mjs:5) ─
 // Every object schema below is zod `object()`: mode `strip`.
 const STRING_ARRAY = arrayOf(str);

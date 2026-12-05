@@ -1803,24 +1803,35 @@ function readLayoutsFrom(open: import('better-sqlite3').Database): InstallIndexL
       // `undefined` there, as here.
       const MIGRATED = ['version', 'host_contract_version', 'compat_registry_version', 'migration_version', 'policy_hash', 'workspace_dir', 'refresh_reason', 'diagnostics_json', 'updated_at_ms'] as const;
       const capped = (c: string): string => (columns.has(c) ? `CASE WHEN length(CAST(${c} AS BLOB)) > @cap THEN NULL ELSE ${c} END AS ${c}` : `NULL AS ${c}`);
+      // r16 (Sol r14 B2): an over-cap value is NOT SQL NULL. `capped` keeps
+      // it out of memory as NULL, so whether ANY migrated column (or
+      // `warning` / `generated_at_ms`) was over the cap is selected apart:
+      // such a row is unreadable — never a NULL that `Number()` would turn
+      // into 0. A genuine SQL NULL stays NULL and becomes what OpenClaw's
+      // migration makes of it (`Number(null)` = 0 for the numeric fields,
+      // managed-handoff-runtime.mjs:137261–137276).
+      const overCapColumns = ['warning', 'generated_at_ms', ...MIGRATED].filter((c) => columns.has(c));
+      const overCap = overCapColumns.length
+        ? `(${overCapColumns.map((c) => `coalesce(length(CAST(${c} AS BLOB)) > @cap, 0)`).join(' OR ')})`
+        : '0';
       const rows = open
         .prepare(
           `SELECT coalesce(length(CAST(install_records_json AS BLOB)), 0) + coalesce(length(CAST(plugins_json AS BLOB)), 0)` +
             `${columns.has('diagnostics_json') ? ' + coalesce(length(CAST(diagnostics_json AS BLOB)), 0)' : ''} AS bytes, ` +
             `CASE WHEN length(CAST(install_records_json AS BLOB)) > @cap THEN NULL ELSE install_records_json END AS install_records_json, ` +
             `CASE WHEN length(CAST(plugins_json AS BLOB)) > @cap THEN NULL ELSE plugins_json END AS plugins_json, ` +
-            `warning, generated_at_ms, ${MIGRATED.map(capped).join(', ')}, ` +
+            `warning, generated_at_ms, ${MIGRATED.map(capped).join(', ')}, ${overCap} AS over_cap, ` +
             // r11 (Sol r9 BLOCKER 2): the key's type and value judged by SQLite, never coerced here.
             `${hasKey ? "(typeof(index_key) = 'text' AND index_key = 'installed-plugin-index')" : '0'} AS canonical_key ` +
             `FROM ${LEGACY_INDEX_TABLE}`,
         )
         .all({ cap: INSTALL_INDEX_MAX_JSON_BYTES }) as Array<Record<string, unknown> & {
-          bytes: number | null; install_records_json: unknown; plugins_json: unknown; warning: string | null; generated_at_ms: unknown; canonical_key: unknown;
+          bytes: number | null; install_records_json: unknown; plugins_json: unknown; warning: string | null; generated_at_ms: unknown; canonical_key: unknown; over_cap: unknown;
         }>;
       for (const r of rows) {
         const canonicalKey = r.canonical_key === 1;
         const generatedAtMs = typeof r.generated_at_ms === 'number' ? r.generated_at_ms : undefined;
-        if (typeof r.bytes === 'number' && r.bytes > INSTALL_INDEX_MAX_JSON_BYTES) {
+        if ((typeof r.bytes === 'number' && r.bytes > INSTALL_INDEX_MAX_JSON_BYTES) || r.over_cap === 1) {
           legacy.push({ state: 'unreadable', why: 'the install index row is over the size cap' });
           continue;
         }
