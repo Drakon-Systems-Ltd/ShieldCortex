@@ -1516,7 +1516,7 @@ export type InstallIndexLayouts =
  *    with SQLITE_BUSY; a hot journal makes a read-only connection fail with
  *    SQLITE_READONLY_ROLLBACK. Both are `unreadable`. A read-only connection in
  *    rollback mode creates no file. Guards: before the open, `-wal`, `-shm`
- *    and `-journal` must be absent (ENOENT/ENOTDIR only); after it,
+ *    and `-journal` must be absent (ENOENT only; r13: ENOTDIR is unknown); after it,
  *    `PRAGMA journal_mode` must be `delete`, `truncate` or `persist`; after the
  *    close, `-wal`, `-shm` and `-journal` must still be absent. Any violation
  *    is `unreadable`. Residual: a switch to WAL mode by another process inside
@@ -1542,15 +1542,33 @@ const PRIVATE_COPY_FAILED = 'the OpenClaw state database could not be copied for
 const ROLLBACK_JOURNAL_PRESENT = 'a rollback journal is beside the OpenClaw state database (a write to it is in progress or was interrupted), so what it has committed could not be read';
 const ROLLBACK_JOURNAL_UNCHECKED = 'whether a rollback journal is beside the OpenClaw state database could not be checked, so what it has committed could not be read';
 const JOURNAL_MODE_MISMATCH = 'the OpenClaw state database\'s journal mode does not match the files beside it, so what it has committed could not be read';
+const WAL_HEADER_UNREAD = 'the OpenClaw state database\'s write-ahead log has a header this check could not read (too short, or its salts differ between two copies), so what it has committed could not be read';
 const STATE_DB_LOCKED = 'the OpenClaw state database was locked by a write in progress, so what it has committed could not be read';
 const STATE_DB_HEADER = 'the OpenClaw state database\'s header could not be read as a SQLite database in a journal mode this check reads';
 const STATE_DB_CHANGED_FILES = 'files appeared beside the OpenClaw state database while it was read (a write, or a journal-mode change), so what it has committed could not be read';
 const STATE_DB_ORPHANED = 'the OpenClaw state database is missing but files SQLite keeps beside it are there (or could not be inspected), so whether OpenClaw has state could not be checked';
 
-const isMissingErr = (err: unknown): boolean => {
-  const code = (err as NodeJS.ErrnoException).code;
-  return code === 'ENOENT' || code === 'ENOTDIR';
-};
+// r13 (Sol r11 SF1): for the state database and its side files only ENOENT
+// is absence; ENOTDIR (a path component that is not a folder) is unknown, as
+// OpenClaw's own existence probe ignores only ENOENT (native :67964–67971).
+/**
+ * r13 (Sol r11 SF2): the fixed, path-free reasons this reader gives for a
+ * state database it could not read, so the managed-pin callers can show the
+ * reason (it never carries host text). `null` for any other text.
+ */
+const MANAGED_STATE_READ_REASONS: ReadonlySet<string> = new Set([
+  PRIVATE_COPY_FAILED, ROLLBACK_JOURNAL_PRESENT, ROLLBACK_JOURNAL_UNCHECKED, JOURNAL_MODE_MISMATCH, WAL_HEADER_UNREAD,
+  STATE_DB_LOCKED, STATE_DB_HEADER, STATE_DB_CHANGED_FILES, STATE_DB_ORPHANED,
+  'the OpenClaw state database could not be read', 'the OpenClaw state database could not be inspected',
+  'the OpenClaw state database is not a regular file',
+]);
+export function managedStateReadReason(why: string): string | null {
+  return MANAGED_STATE_READ_REASONS.has(why) ? why : null;
+}
+/** r13: the reason given when files appeared beside the database during the live read (it may have gained them). */
+export const MANAGED_STATE_SIDE_FILES_APPEARED = STATE_DB_CHANGED_FILES;
+
+const isMissingErr = (err: unknown): boolean => (err as NodeJS.ErrnoException).code === 'ENOENT';
 const lookFile = (file: string): fs.Stats | null | 'error' => {
   try {
     return fs.lstatSync(file);
@@ -1607,12 +1625,19 @@ function sameBytes(a: string, b: string): boolean {
   }
 }
 
-/** r12: the `-wal` header salts (bytes 16–23); null when the file is shorter than its 32-byte header. */
-function walSalts(file: string): Buffer | null {
+/**
+ * r12: the `-wal` header salts (bytes 16–23). r13 (Opus r11 BLOCKER-1): a
+ * 0-byte `-wal` carries no frames (SQLite reads it as an empty WAL; a
+ * read-only open, or a `wal_checkpoint(TRUNCATE)`, leaves exactly that), so it
+ * is `empty`; 1–31 bytes (shorter than the header) is `short`.
+ */
+function walSalts(file: string): Buffer | 'empty' | 'short' {
   const fd = fs.openSync(file, 'r');
   try {
     const header = Buffer.alloc(32);
-    return fs.readSync(fd, header, 0, 32, 0) < 32 ? null : header.subarray(16, 24);
+    const n = fs.readSync(fd, header, 0, 32, 0);
+    if (n === 0) return 'empty';
+    return n < 32 ? 'short' : header.subarray(16, 24);
   } finally {
     fs.closeSync(fd);
   }
@@ -1626,7 +1651,7 @@ function walSalts(file: string): Buffer | null {
  * `mkdtemp` folder (mode 0700) and the copy is opened; the folder is removed
  * afterwards (best effort: a crash can leave it). Only regular files are
  * copied. The copy is taken twice:
- *   1. `-journal` absent (ENOENT/ENOTDIR only; anything else is unknown);
+ *   1. `-journal` absent (ENOENT only since r13; anything else is unknown);
  *   2. copy A (the database, and its `-wal` when there is one);
  *   3. `-journal` absent again;
  *   4. copy B (the same files);
@@ -1693,9 +1718,11 @@ function copyWalDatabasePrivately(dbPath: string, db: fs.Stats): PrivateDbCopy {
       return fail(PRIVATE_COPY_FAILED);
     }
     if (copyA.wal) {
+      // r13: both copies byte-identical by now; an empty -wal has no salts to compare.
       const sa = walSalts(`${a}-wal`);
       const sb = walSalts(`${b}-wal`);
-      if (sa === null || sb === null || !sa.equals(sb)) return fail(PRIVATE_COPY_FAILED);
+      const bothEmpty = sa === 'empty' && sb === 'empty';
+      if (!bothEmpty && (!Buffer.isBuffer(sa) || !Buffer.isBuffer(sb) || !sa.equals(sb))) return fail(WAL_HEADER_UNREAD);
     }
     // The mode was read from the live header before the copies; A must still say WAL.
     if (sqliteHeaderMode(a) !== 'wal') return fail(JOURNAL_MODE_MISMATCH);
@@ -1712,10 +1739,15 @@ function copyWalDatabasePrivately(dbPath: string, db: fs.Stats): PrivateDbCopy {
   }
 }
 
-/** r12 test seam: called just before and just after the live rollback-mode read (null outside tests). */
+/**
+ * r12 test seam: called just before and just after the live rollback-mode read.
+ * r13 (Opus r11 NIT-3): inert outside Jest — the setter ignores a hook unless
+ * `JEST_WORKER_ID` is set (as the registration probe further down does), so
+ * the hook stays null in every production process and nothing in src sets it.
+ */
 let liveReadHookForTest: ((when: 'before' | 'after') => void) | null = null;
 export function __setManagedPinLiveReadHookForTest(hook: ((when: 'before' | 'after') => void) | null): void {
-  liveReadHookForTest = hook;
+  liveReadHookForTest = process.env.JEST_WORKER_ID === undefined ? null : hook;
 }
 
 /** The layouts from an open, read-only connection, in one read transaction. */
@@ -1777,7 +1809,12 @@ function readLayoutsFrom(open: import('better-sqlite3').Database): InstallIndexL
   })();
 }
 
-/** r12: rollback mode — the live file, read-only, under SQLite's own locks. */
+/**
+ * r12: rollback mode — the live file, read-only, under SQLite's own locks.
+ * r13 (Opus r11 NIT-1): this relies on the filesystem's advisory locks
+ * working, as OpenClaw's own reads do; where locks are no-ops, a write rolled
+ * back entirely inside the read window could escape both journal looks.
+ */
 function readRollbackModeLive(dbPath: string): InstallIndexLayouts {
   const sides = { wal: `${dbPath}-wal`, shm: `${dbPath}-shm`, journal: `${dbPath}-journal` };
   const wal = lookFile(sides.wal);

@@ -3,7 +3,7 @@ import path from 'path';
 import { createHash } from 'crypto';
 import semver from 'semver';
 import { REALTIME_PLUGIN_PACKAGE, realtimePluginInstallCommand } from '../setup/openclaw-plugin-spec.js';
-import { indexPathField, readInstallIndexLayouts, readPluginInstallIndexState, safeForReason, type InstallIndexRowRead, type PluginIndexRow, type PluginInstallIndexState } from './openclaw-plugin-index.js';
+import { MANAGED_STATE_SIDE_FILES_APPEARED, indexPathField, managedStateReadReason, readInstallIndexLayouts, readPluginInstallIndexState, safeForReason, type InstallIndexRowRead, type PluginIndexRow, type PluginInstallIndexState } from './openclaw-plugin-index.js';
 import {
   findEoverrideRiskPins,
   findLatentEoverridePins,
@@ -598,6 +598,13 @@ export interface ManagedPinReplacementEvidence {
   selected: SelectedRealtimeInstall;
   linked: LinkedRealtimeInstall;
   deleting: [];
+  /**
+   * r13 (Sol r11 SF2): files appeared beside OpenClaw's state database while
+   * the live rollback-mode read ran (a write, or a switch to WAL mode during
+   * the read, may have made SQLite create them), so a refusal must not say
+   * "nothing was changed" about that database.
+   */
+  stateTouched?: true;
 }
 
 /**
@@ -1090,7 +1097,10 @@ export function readManagedPinReplacementEvidence(
   const index: ManagedPinIndexState = (options.readIndex ?? readManagedPinIndex)(home);
   if (index.state === 'conflict') return unknown(`${index.why}, so which copy OpenClaw uses is unknown`);
   if (index.state !== 'ok' && index.state !== 'absent') {
-    return unknown('OpenClaw\'s install index could not be read, so whether the plugin is installed, and which copy, is unknown');
+    // r13 (Sol r11 SF2): the reader's fixed reason travels with the verdict.
+    const reason = managedStateReadReason(index.why);
+    const read = unknown(`OpenClaw's install index could not be read, so whether the plugin is installed, and which copy, is unknown${reason ? ` (${reason})` : ''}`);
+    return index.why === MANAGED_STATE_SIDE_FILES_APPEARED ? { ...read, stateTouched: true } : read;
   }
   const record = index.state === 'ok' ? index.row.installRecords?.[REALTIME_PLUGIN_ID] : undefined;
   const hasRow = index.state === 'ok'

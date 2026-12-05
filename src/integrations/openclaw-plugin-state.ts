@@ -904,8 +904,28 @@ export function realtimePluginPolicyFrom(read: ManagedPinConfig): RealtimePlugin
   if (p.deny !== undefined && !Array.isArray(p.deny)) return shape('`plugins.deny` value');
   if (p.allow !== undefined && !Array.isArray(p.allow)) return shape('`plugins.allow` value');
   if (p.entries !== undefined && !isPlainObject(p.entries)) return shape('`plugins.entries` value');
+  // PR A r13 (Sol r11 BLOCKER): OpenClaw's config schema requires arrays of
+  // STRINGS here (`plugins: strictObject({ enabled: boolean(), allow:
+  // array(string()), deny: array(string()), ... entries: record(string(),
+  // PluginEntrySchema) })`, dist/zod-schema-C7sFMh7S.mjs:33) and its config
+  // validator rejects the whole file on a schema failure
+  // (dist/validation-core-0R4o2uR2.mjs:22). A non-string member is therefore
+  // not a policy this check may read past: dropping it could turn an
+  // operator's exclusion into "enabled". Unknown instead.
+  if (Array.isArray(p.deny) && p.deny.some((m) => typeof m !== 'string')) return shape('`plugins.deny` member');
+  if (Array.isArray(p.allow) && p.allow.some((m) => typeof m !== 'string')) return shape('`plugins.allow` member');
+  // r13: every entry this reader walks is held to the same schema
+  // (`PluginEntrySchema = strictObject({ enabled: boolean().optional(), ...
+  // })`, dist/zod-schema.root-support-cbigp4fq.mjs:7): a non-object entry or
+  // a non-boolean `enabled` on ANY entry makes OpenClaw reject the config.
+  // (The realtime entry keeps its own, more specific text below.)
+  for (const [key, value] of Object.entries((p.entries ?? {}) as Record<string, unknown>)) {
+    if (policyId(key) === REALTIME_POLICY_ID) continue;
+    if (!isPlainObject(value)) return shape('`plugins.entries` member');
+    if (value.enabled !== undefined && typeof value.enabled !== 'boolean') return shape('`plugins.entries` member\'s `enabled` value');
+  }
   // Entry keys are normalised too; like OpenClaw, later keys for the same id
-  // override earlier flags. A non-object or non-boolean value is not judged.
+  // override earlier flags.
   let entry = false;
   let entryEnabled: boolean | undefined;
   for (const [key, value] of Object.entries((p.entries ?? {}) as Record<string, unknown>)) {
