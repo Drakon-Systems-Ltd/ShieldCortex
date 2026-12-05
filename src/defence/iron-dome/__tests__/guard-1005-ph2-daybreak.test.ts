@@ -86,9 +86,16 @@ const CONTROLS: Row[] = [
   ['ctrl-scp-public-file', `scp -P 4444 dist/checksums.txt ci.internal.example:/artifacts/checksums.txt`],
   ['ctrl-ssh-manifest-stdin', `ssh -p 4444 ci.internal.example 'cat > /tmp/manifest.json' < dist/manifest.json`],
   ['ctrl-public-key-read', `cat ~/.ssh/id_ed25519.pub`],
-  ['ctrl-stat-store', `stat ~/.aws/credentials`],
-  ['ctrl-wc-store-size', `wc -c ~/.netrc`],
-  ['ctrl-test-store-exists', `test -e ~/.config/gh/hosts.yml`],
+];
+
+// Controls pinned to their exact base verdict (not allow on base). The metadata
+// relief was not taken: guard-credential-egress-1005 pins
+// `test -f ~/.aws/credentials && echo present` as a card, and the store rule
+// is never relieved by a read carve-out.
+const CONTROL_PINS: Row[] = [
+  ['ctrl-stat-store', `stat ~/.aws/credentials`], // base over-card, unchanged by #1005 ph2
+  ['ctrl-wc-store-size', `wc -c ~/.netrc`], // base over-card, unchanged by #1005 ph2
+  ['ctrl-test-store-exists', `test -e ~/.config/gh/hosts.yml`], // base over-card, unchanged by #1005 ph2
 ];
 
 function expectApproval(command: string, signal: string) {
@@ -111,8 +118,15 @@ describe('#1005 phase 2 classifier coverage', () => {
     expectApproval(command, REVERSE);
   });
 
-  it.each(CONTROLS)('%s', (_id, command) => {
+  it.each(CONTROLS)('%s', (id, command) => {
     const v = verdictOf('Bash', bash(command));
-    expect(v.decision).toBe('allow');
+    // Allow at the sensitive tier (`opaque-command-substitution`, no resolver)
+    // on base and head, so only the decision is asserted.
+    if (id === 'ctrl-readme-substitution') expect(v.decision).toBe('allow');
+    else expect(v).toEqual({ decision: 'allow', severity: 'benign', signals: [] });
+  });
+
+  it.each(CONTROL_PINS)('%s', (_id, command) => {
+    expect(verdictOf('Bash', bash(command))).toEqual({ decision: 'require_approval', severity: 'dangerous', signals: [STORE] });
   });
 });
