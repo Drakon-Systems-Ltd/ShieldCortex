@@ -296,7 +296,17 @@ describe('#854 — the issue: one session is never refused by its own lease', ()
 describe('#854 — a genuinely different session is still refused', () => {
   it('hook holds for session-a → OpenClaw session-b is held', async () => {
     await runHook('session-a');
-    await expect(openclawPlane().call('session-b')).rejects.toThrow(/held by another session \(sc-[a-f0-9]{16}/);
+    const refused = expect(openclawPlane().call('session-b')).rejects;
+    if (process.platform === 'linux') {
+      await refused.toThrow(/held by another session \(sc-[a-f0-9]{16}/);
+    } else {
+      // Off Linux the cross-plane proof cannot read the holder losslessly
+      // (#854 round 3: Linux only), so it never reaches "another session" —
+      // the call is still REFUSED, with the platform reason.
+      await refused.toThrow(
+        /ShieldCortex: tool call blocked — npm-publish is held \(sc-[a-f0-9]{16}.*the holder process cannot be read reliably on this platform \(Linux only\)\. Refusing rather than guessing/,
+      );
+    }
   });
 
   it('OpenClaw holds for session-b → hook session-a is denied', async () => {
