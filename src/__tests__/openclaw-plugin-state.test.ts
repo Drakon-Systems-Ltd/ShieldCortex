@@ -223,9 +223,9 @@ describe('realtime managed-project manifest + disabled-state helpers', () => {
     fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify(manifest, null, 2));
     return root;
   }
-  /** The policy in the default scope, whatever this process's env says (r5; before r5 there is no scope). */
+  /** The policy in the default scope (HOME = `h`), whatever this process's env says (r5; before r5 there is no scope). */
   const policyOf = (h: string) => (typeof (pluginState as Record<string, unknown>).resolveManagedPinScope === 'function'
-    ? readRealtimePluginPolicy(h, resolveManagedPinScope(h, {}))
+    ? readRealtimePluginPolicy(h, resolveManagedPinScope(h, { HOME: h }))
     : (readRealtimePluginPolicy as (home: string) => ReturnType<typeof readRealtimePluginPolicy>)(h));
   function writeConfig(cfg: unknown): void {
     const dir = path.join(home, '.openclaw');
@@ -352,7 +352,9 @@ describe('realtime managed-project manifest + disabled-state helpers', () => {
       [JSON.stringify({ plugins: { deny: [{ $include: './deny.json' }] } }), 'include', included],
       [JSON.stringify({ plugins: { entries: { $include: './entries.json' } } }), 'include', included],
       [JSON.stringify({ plugins: { entries: { ' ShieldCortex-Realtime ': { $include: './rt.json' } } } }), 'include', included],
-      [JSON.stringify({ plugins: { entries: { 'shieldcortex-realtime': { config: { $include: './rt.json' } } } } }), 'include', included],
+      // PR A r6 (Opus NIT-3): an include in the realtime entry's own `config`
+      // no longer counts (see the controls below); elsewhere in the entry it does.
+      [JSON.stringify({ plugins: { entries: { 'shieldcortex-realtime': { enabled: { $include: './flag.json' } } } } }), 'include', included],
       [JSON.stringify({ plugins: { installs: { 'shieldcortex-realtime': { $include: './rec.json' } } } }), 'include', included],
       [JSON.stringify({ plugins: { allow: ['${PLUGIN}'] } }), 'substitution', substituted],
       [JSON.stringify({ plugins: { deny: ['${DENY}'] } }), 'substitution', substituted],
@@ -380,6 +382,10 @@ describe('realtime managed-project manifest + disabled-state helpers', () => {
       { plugins: { allow: ['shieldcortex-realtime'], entries: { other: { config: { $include: './x.json' } } } } },
       { plugins: { allow: ['shieldcortex-realtime'], entries: { other: { $include: './other.json' } } } },
       { plugins: { allow: ['shieldcortex-realtime'], entries: { 'shieldcortex-realtime': { config: { apiKey: '${SC_KEY}' } } } } },
+      // PR A r6 (Opus NIT-3): an include nested in the realtime entry's own
+      // `config` merges into that object only; it cannot change `enabled`.
+      { plugins: { allow: ['shieldcortex-realtime'], entries: { 'shieldcortex-realtime': { config: { $include: './rt.json' } } } } },
+      { plugins: { allow: ['shieldcortex-realtime'], entries: { 'shieldcortex-realtime': { config: { nested: { $include: './rt.json' } } } } } },
       { agents: { list: ['${AGENT}'] }, plugins: { allow: ['shieldcortex-realtime'] } },
     ]) {
       fs.writeFileSync(path.join(dir, 'openclaw.json'), JSON.stringify(cfg));
@@ -387,45 +393,54 @@ describe('realtime managed-project manifest + disabled-state helpers', () => {
     }
   });
 
-  // PR A r5 (Sol B2): the config OpenClaw uses for this home, resolved as
-  // OpenClaw 2026.12.2 does (resolveConfigPath / resolveStateDir).
-  it('resolveManagedPinScope: follows OPENCLAW_CONFIG_PATH; a state dir or profile elsewhere, or a relative value, is unknown', () => {
+  // PR A r6 (envelope a): the managed-pin check certifies only OpenClaw's
+  // DEFAULT scope, from the environment this command runs in — a home, state
+  // folder, profile or config other than the default is unknown, never followed.
+  it('resolveManagedPinScope: the default scope only — any override that does not resolve to the default is unknown', () => {
     const stateDir = path.join(home, '.openclaw');
-    const def = { state: 'ok', configPath: path.join(stateDir, 'openclaw.json'), override: false };
-    const unknown = (re: RegExp) => expect.objectContaining({ state: 'unknown', text: expect.stringMatching(re) });
+    const def = { state: 'ok', home, configPath: path.join(stateDir, 'openclaw.json') };
+    const unknown = (re: RegExp) => expect.objectContaining({
+      state: 'unknown',
+      text: expect.stringMatching(new RegExp(`${re.source}; this check reads only OpenClaw's default home, ~/\\.openclaw and ~/\\.openclaw/openclaw\\.json, so the plugin pins and policy were not checked$`)),
+    });
+    const H = { HOME: home };
     const cases: Array<[NodeJS.ProcessEnv, unknown]> = [
-      [{}, def],
-      [{ OPENCLAW_CONFIG_PATH: '  ', OPENCLAW_STATE_DIR: '', OPENCLAW_PROFILE: ' ' }, def],
-      [{ OPENCLAW_CONFIG_PATH: ' ~/.openclaw/openclaw.json ' }, def],
-      [{ OPENCLAW_CONFIG_PATH: path.join(stateDir, 'openclaw.json') }, def],
-      [{ OPENCLAW_CONFIG_PATH: '~/alt/oc.json' }, { state: 'ok', configPath: path.join(home, 'alt', 'oc.json'), override: true }],
-      [{ OPENCLAW_CONFIG_PATH: '/etc/openclaw/oc.json' }, { state: 'ok', configPath: '/etc/openclaw/oc.json', override: true }],
-      [{ OPENCLAW_CONFIG_PATH: 'alt/oc.json' }, unknown(/^OPENCLAW_CONFIG_PATH is a relative path .*so the plugin policy was not verified$/)],
-      [{ OPENCLAW_STATE_DIR: stateDir }, def],
-      [{ OPENCLAW_STATE_DIR: '~/.openclaw' }, def],
-      [{ OPENCLAW_STATE_DIR: '/var/lib/openclaw' }, unknown(/^OPENCLAW_STATE_DIR moves OpenClaw's state outside ~\/\.openclaw, which this check does not follow/)],
-      [{ OPENCLAW_STATE_DIR: 'state' }, unknown(/^OPENCLAW_STATE_DIR is a relative path/)],
-      [{ OPENCLAW_PROFILE: 'work' }, unknown(/^OPENCLAW_PROFILE selects a profile whose state is outside ~\/\.openclaw/)],
-      [{ OPENCLAW_PROFILE: ' Default ' }, def],
-      // An explicit state dir wins over the profile, as in OpenClaw.
-      [{ OPENCLAW_STATE_DIR: stateDir, OPENCLAW_PROFILE: 'work' }, def],
-      [{ OPENCLAW_PROFILE: 'work', OPENCLAW_CONFIG_PATH: '~/.openclaw/openclaw.json' }, unknown(/^OPENCLAW_PROFILE/)],
+      [H, def],
+      [{ USERPROFILE: home }, def],
+      [{ ...H, OPENCLAW_CONFIG_PATH: '  ', OPENCLAW_STATE_DIR: '', OPENCLAW_PROFILE: ' ', OPENCLAW_HOME: ' ' }, def],
+      [{ ...H, OPENCLAW_HOME: home }, def],
+      [{ ...H, OPENCLAW_HOME: '~' }, def],
+      [{ ...H, OPENCLAW_HOME: path.join(home, 'alt') }, unknown(/^OPENCLAW_HOME points OpenClaw at a home other than the one it uses by default/)],
+      [{ ...H, OPENCLAW_HOME: 'alt' }, unknown(/^OPENCLAW_HOME is a relative path, which OpenClaw resolves against its own working directory/)],
+      [{ HOME: path.join(home, 'other') }, unknown(/^this command is reading a home other than the one OpenClaw uses by default \(it runs under sudo, or with OPENCLAW_HOME set\)/)],
+      [{ ...H, OPENCLAW_CONFIG_PATH: ' ~/.openclaw/openclaw.json ' }, def],
+      [{ ...H, OPENCLAW_CONFIG_PATH: path.join(stateDir, 'openclaw.json') }, def],
+      [{ ...H, OPENCLAW_CONFIG_PATH: '~/alt/oc.json' }, unknown(/^OPENCLAW_CONFIG_PATH names a config other than ~\/\.openclaw\/openclaw\.json/)],
+      [{ ...H, OPENCLAW_CONFIG_PATH: '/etc/openclaw/oc.json' }, unknown(/^OPENCLAW_CONFIG_PATH names a config other than ~\/\.openclaw\/openclaw\.json/)],
+      [{ ...H, OPENCLAW_CONFIG_PATH: 'alt/oc.json' }, unknown(/^OPENCLAW_CONFIG_PATH is a relative path, which OpenClaw resolves against its own working directory/)],
+      [{ ...H, OPENCLAW_STATE_DIR: stateDir }, def],
+      [{ ...H, OPENCLAW_STATE_DIR: '~/.openclaw' }, def],
+      [{ ...H, OPENCLAW_STATE_DIR: '/var/lib/openclaw' }, unknown(/^OPENCLAW_STATE_DIR moves OpenClaw's state outside ~\/\.openclaw/)],
+      [{ ...H, OPENCLAW_STATE_DIR: 'state' }, unknown(/^OPENCLAW_STATE_DIR is a relative path, which OpenClaw resolves against its own working directory/)],
+      [{ ...H, OPENCLAW_PROFILE: 'work' }, unknown(/^OPENCLAW_PROFILE selects a profile whose state is outside ~\/\.openclaw/)],
+      [{ ...H, OPENCLAW_PROFILE: ' Default ' }, def],
+      // Stricter than OpenClaw (whose explicit state dir wins): any named profile is unknown.
+      [{ ...H, OPENCLAW_STATE_DIR: stateDir, OPENCLAW_PROFILE: 'work' }, unknown(/^OPENCLAW_PROFILE selects a profile whose state is outside ~\/\.openclaw/)],
     ];
     for (const [env, want] of cases) {
       expect({ env, got: resolveManagedPinScope(home, env) }).toEqual({ env, got: want });
     }
 
-    // The policy is read from THAT config: the default file denies the
-    // plugin, the one OPENCLAW_CONFIG_PATH names enables it.
+    // An alternate config is never read: the default file decides, or unknown.
     writeConfig({ plugins: { deny: ['shieldcortex-realtime'] } });
     const alt = path.join(home, 'alt', 'oc.json');
     fs.mkdirSync(path.dirname(alt), { recursive: true });
     fs.writeFileSync(alt, JSON.stringify({ plugins: { entries: { 'shieldcortex-realtime': { enabled: true } } } }));
-    expect(readRealtimePluginPolicy(home, resolveManagedPinScope(home, { OPENCLAW_CONFIG_PATH: '~/alt/oc.json' }))).toEqual({ state: 'enabled', via: 'entry' });
+    expect(readRealtimePluginPolicy(home, resolveManagedPinScope(home, { ...H, OPENCLAW_CONFIG_PATH: '~/alt/oc.json' }))).toEqual(
+      expect.objectContaining({ state: 'unknown', cause: 'scope' }),
+    );
     expect(policyOf(home)).toEqual({ state: 'excluded', by: 'denied' });
-    fs.rmSync(alt);
-    expect(readRealtimePluginPolicy(home, resolveManagedPinScope(home, { OPENCLAW_CONFIG_PATH: '~/alt/oc.json' }))).toEqual({ state: 'not-registered', why: 'no-config' });
-    expect(readRealtimePluginPolicy(home, resolveManagedPinScope(home, { OPENCLAW_STATE_DIR: '/var/lib/openclaw' }))).toEqual(
+    expect(readRealtimePluginPolicy(home, resolveManagedPinScope(home, { ...H, OPENCLAW_STATE_DIR: '/var/lib/openclaw' }))).toEqual(
       expect.objectContaining({ state: 'unknown', cause: 'scope' }),
     );
   });

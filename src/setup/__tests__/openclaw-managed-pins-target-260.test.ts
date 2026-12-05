@@ -215,8 +215,9 @@ describe('#260 r11: no verified copy in a managed project — refused, nothing w
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
 
     expect(result.status).toBe('failed');
-    // r15 (Jarvis 4b): refused as before; the reason is now "no record" (see the r15 no-record tests).
-    expect(result.message).toMatch(/No install record names the managed project/);
+    // r15 (Jarvis 4b): refused as before. PR A r6 (envelope d): with no index
+    // row, a copy under the default roots makes the selection unknown.
+    expect(result.message).toMatch(/could not tell which copy OpenClaw selected \(there is no OpenClaw install index, but a copy of it is in a managed npm project\)/);
     expect(fs.readFileSync(path.join(onlyOnDisk.root, 'package.json'))).toEqual(before);
     expect(backups(onlyOnDisk.root)).toEqual([]);
   });
@@ -692,6 +693,9 @@ describe.each(['new', 'legacy'] as const)('#260 r15: the managed-pin repair keep
  *  (b) NO record — still REFUSED (owner decision: writing a project no record
  *      names is the r11 fail-open), but with a door that works: a reinstall
  *      alone keeps the drifted pin, so the advice names the pins and the file.
+ *  PR A r6 (envelope d): (b) is now "could not be checked" — with no index
+ *      row, a copy under the default roots makes the selection unknown, so the
+ *      no-record door is not reached from the managed-pin path.
  */
 describe.each(['new', 'legacy'] as const)('#260 r15: dangling record heals, no record refuses with a working door (%s index layout)', (layout) => {
   const leftovers = (root: string): string[] => fs.readdirSync(root).filter((f) => f.includes('.repair-backup-') || f.endsWith('.tmp'));
@@ -748,7 +752,9 @@ describe.each(['new', 'legacy'] as const)('#260 r15: dangling record heals, no r
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
 
     expect(result.status).toBe('failed');
-    expect(result.message).toMatch(/plugin folders disagree/);
+    // PR A r6 (envelope d): the other project's copy is one OpenClaw may load
+    // instead of the gone one, so the selection is unknown before any folder check.
+    expect(result.message).toMatch(/OpenClaw's install index names a copy of this plugin that is gone, and another copy is in a managed npm project, which OpenClaw may load instead/);
     expect([named.root, other.root].map((r) => fs.readFileSync(path.join(r, 'package.json')))).toEqual(before);
     expect(leftovers(named.root)).toEqual([]);
     expect(leftovers(other.root)).toEqual([]);
@@ -759,6 +765,9 @@ describe.each(['new', 'legacy'] as const)('#260 r15: dangling record heals, no r
   it('(a\') dangling record whose package.json is a link — refused by the same plain-file check', async () => {
     const named = dangling('drakon-systems-shieldcortex-realtime-aaa');
     const other = project('other-managed-project', SELF(), '1.0.0');
+    // PR A r6: the other project holds no plugin build (a copy there would make
+    // the selection unknown first, envelope d), so the plain-file check is reached.
+    fs.rmSync(path.join(other.root, 'node_modules'), { recursive: true, force: true });
     fs.unlinkSync(path.join(named.root, 'package.json'));
     fs.symlinkSync(path.join(other.root, 'package.json'), path.join(named.root, 'package.json'));
     writeIndex(layout, named.dir, SELF());
@@ -773,7 +782,10 @@ describe.each(['new', 'legacy'] as const)('#260 r15: dangling record heals, no r
     expect(leftovers(named.root)).toEqual([]);
   });
 
-  it('(b) no record at all — refused, nothing written; the advice names the pins and the file, not "the install heals it"; doctor gives the same door', async () => {
+  // PR A r6 (envelope d): with no realtime index row, a copy under the
+  // default roots is "could not be checked" — the r15 no-record door is no
+  // longer reached from the managed-pin path, and nothing certifies the host.
+  it('(b) no record at all — refused, nothing written: could not be checked (no index row, a copy on disk); doctor agrees and does not offer the repair', async () => {
     const p = project('drakon-systems-shieldcortex-realtime-aaa', SELF(), '1.0.0');
     baseConfig();
     if (layout === 'new') {
@@ -787,6 +799,9 @@ describe.each(['new', 'legacy'] as const)('#260 r15: dangling record heals, no r
     }
     const manifest = path.join(p.root, 'package.json');
     const before = fs.readFileSync(manifest);
+    const reason = layout === 'new'
+      ? 'OpenClaw\'s install index has no entry for this plugin, but a copy of it is in a managed npm project'
+      : 'there is no OpenClaw install index, but a copy of it is in a managed npm project';
 
     const result = await repairOpenClawManagedPins(home, undefined, fake.deps);
 
@@ -794,22 +809,16 @@ describe.each(['new', 'legacy'] as const)('#260 r15: dangling record heals, no r
     expect(fs.readFileSync(manifest)).toEqual(before);
     expect(leftovers(p.root)).toEqual([]);
     expect(fake.lookups).toBe(0);
-    expect(result.message).toMatch(/No install record names the managed project .*an owner decision.*a reinstall alone keeps them/);
-    expect(result.message).toMatch(/Remove dependencies\.peer /);
-    expect(result.message).toMatch(/then `shieldcortex doctor` to confirm/);
-    expect(result.message).not.toMatch(/reinstall (it )?cleanly|re-deriv|heals?\b/i);
-    // The path is on its own detail line, `~`-relative; never on the command line.
-    const lines = result.message.split('\n');
-    expect(lines).toHaveLength(2);
-    // PR A r3 (Sol S2): the path is quoted like every other host-text line.
-    expect(lines[1]).toBe('File: "~/.openclaw/npm/projects/drakon-systems-shieldcortex-realtime-aaa/package.json"');
-    expect(lines[0]).not.toContain('.openclaw/npm');
+    expect(result.message).toContain(`could not tell which copy OpenClaw selected (${reason})`);
+    expect(result.message).toMatch(/Inspect it read-only with `openclaw plugins list` and `openclaw config get plugins`\.$/);
     expect(result.message).not.toContain(home);
-    // Doctor's advice is the same door.
-    expect((await checkOpenClawManagedPinDrift(home)).fix).toBe(result.message);
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row.status).toBe('warn');
+    expect(row.message).toContain(reason);
+    expect(row.fix).not.toMatch(/shieldcortex openclaw repair/);
   });
 
-  it('(b) measured with the injected fake: running only the suggested install leaves the drifted pin; doing what the door says clears doctor', async () => {
+  it('(b) no record at all: neither the install alone nor removing the drifted pin by hand makes doctor pass — without an index row nothing is certified', async () => {
     const p = project('drakon-systems-shieldcortex-realtime-aaa', SELF(), '1.0.0');
     baseConfig();
     const manifest = path.join(p.root, 'package.json');
@@ -817,15 +826,16 @@ describe.each(['new', 'legacy'] as const)('#260 r15: dangling record heals, no r
     const command = /`(openclaw plugins install [^`]+)`/.exec(result.message)?.[1];
     expect(command).toBe(`openclaw ${realtimePluginInstallArgs(SELF()).join(' ')}`);
 
-    // The operator runs the install alone (through the fake): the pin is still there.
+    // The operator runs the install alone (through the fake, which writes no index row).
     fake.deps.runOpenClaw('openclaw', command!.split(' ').slice(1));
     expect(findEoverrideRiskPins(JSON.parse(fs.readFileSync(manifest, 'utf-8')))).toEqual([{ name: 'peer', dependencyVersion: '1.0.0', overrideVersion: '2.0.0' }]);
     expect((await checkOpenClawManagedPinDrift(home)).status).toBe('warn');
 
-    // Doing what the door says first — remove the named pin from that file — clears the row.
     const m = JSON.parse(fs.readFileSync(manifest, 'utf-8')) as { dependencies: Record<string, string> };
     delete m.dependencies.peer;
     fs.writeFileSync(manifest, JSON.stringify(m));
-    expect((await checkOpenClawManagedPinDrift(home)).status).toBe('pass');
+    const row = await checkOpenClawManagedPinDrift(home);
+    expect(row.status).toBe('warn');
+    expect(row.message).toMatch(/^managed pins could not be checked: could not tell which copy OpenClaw selected: /);
   });
 });

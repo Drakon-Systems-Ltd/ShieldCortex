@@ -44,8 +44,15 @@ const SELF = (): string => JSON.parse(
 const OLD = '5.0.0';
 const ENABLED = { allow: [ID], entries: { [ID]: { enabled: true } } };
 
-type Shape = 'plugins-include' | 'root-include' | 'other-entry-include' | 'stale-installs-json';
-const SHAPES: Shape[] = ['plugins-include', 'root-include', 'other-entry-include', 'stale-installs-json'];
+type Shape =
+  | 'plugins-include' | 'root-include' | 'other-entry-include' | 'stale-installs-json'
+  | 'load-paths' | 'override-env' | 'sidecar-path-no-index-row';
+const SHAPES: Shape[] = [
+  'plugins-include', 'root-include', 'other-entry-include', 'stale-installs-json',
+  // PR A r6: the managed-pin envelope's refusals (any load path, a moved
+  // scope, no index row) must not reach these callers either.
+  'load-paths', 'override-env', 'sidecar-path-no-index-row',
+];
 
 let home: string;
 let pluginSource: string;
@@ -152,13 +159,47 @@ function host(shape: Shape, version: string): void {
       // A stale, truncated sidecar from before the SQLite index.
       put(oc('plugins', 'installs.json'), `{"installRecords":{"${ID}":{"source":"npm","version":"4.0.0","installPath":`);
       break;
+    case 'load-paths': {
+      // A configured load path holding ANOTHER plugin.
+      const other = path.join(home, 'plugins', 'other');
+      put(path.join(other, 'openclaw.plugin.json'), JSON.stringify({ id: 'other' }));
+      put(path.join(other, 'package.json'), JSON.stringify({ name: 'other-plugin', openclaw: { extensions: ['./index.js'] } }));
+      put(path.join(other, 'index.js'), '');
+      put(oc('openclaw.json'), JSON.stringify({ plugins: { ...ENABLED, load: { paths: [other] } } }));
+      break;
+    }
+    case 'override-env':
+      put(oc('openclaw.json'), JSON.stringify({ plugins: ENABLED }));
+      process.env.OPENCLAW_PROFILE = 'work';
+      break;
+    case 'sidecar-path-no-index-row': {
+      put(oc('openclaw.json'), JSON.stringify({ plugins: ENABLED }));
+      // A readable index without a realtime row; the retired sidecar holds a
+      // `source: path` record naming the managed project's copy.
+      const db = new Database(oc('state', 'openclaw.sqlite'));
+      try {
+        db.prepare('UPDATE config_machine_state SET value_json = ?').run(JSON.stringify({
+          revision: 1,
+          index: { generatedAtMs: 1, installRecords: { other: { source: 'npm', version: '1.0.0', installPath: path.join(home, 'other') } }, plugins: [{ pluginId: 'other', enabled: true, rootDir: path.join(home, 'other') }] },
+        }));
+      } finally {
+        db.close();
+      }
+      put(oc('plugins', 'installs.json'), JSON.stringify({ installRecords: { [ID]: { source: 'path', sourcePath: projectDir(), installPath: projectDir() } } }));
+      break;
+    }
   }
 }
 
 const installArgs = (): string[] => ['plugins', 'install', '--force', `npm:${PKG}@${SELF()}`];
 /** main's refusal on a host whose retired sidecar cannot be read (linked state unknown). */
+// main's shared reader reads the retired sidecar when the index has no row
+// for the plugin, so a `source: path` record there makes every shared caller
+// treat the plugin as a linked install. The managed-pin check never does.
+const LINKED_AT = (version: string): string =>
+  `the plugin is a linked install (v${version}) at ${projectDir()}`;
 const LINK_UNKNOWN = /^left alone — could not tell whether the plugin is a linked install \(\S*\/\.openclaw\/plugins\/installs\.json is not strict JSON\)$/;
-const healthy = (shape: Shape): boolean => shape !== 'stale-installs-json';
+const healthy = (shape: Shape): boolean => shape !== 'stale-installs-json' && shape !== 'sidecar-path-no-index-row';
 
 describe.each(SHAPES)('PR A r5 item 0 — %s: main\'s results for every caller outside the managed-pin check', (shape) => {
   it('update: the plugin step installs the pin and reports the transition (stale sidecar: main\'s linked-unknown refusal)', async () => {
@@ -179,6 +220,9 @@ describe.each(SHAPES)('PR A r5 item 0 — %s: main\'s results for every caller o
     if (healthy(shape)) {
       expect(result).toMatchObject({ status: 'ok', summary: `${OLD} → ${SELF()}` });
       expect(calls).toEqual([['openclaw', ...installArgs()]]);
+    } else if (shape === 'sidecar-path-no-index-row') {
+      expect(result).toMatchObject({ status: 'warn', unfinished: true, summary: `left alone — ${LINKED_AT(OLD)}` });
+      expect(calls).toEqual([]);
     } else {
       expect(result).toMatchObject({ status: 'warn', unfinished: true });
       expect((result as { summary: string }).summary).toMatch(LINK_UNKNOWN);
@@ -201,6 +245,10 @@ describe.each(SHAPES)('PR A r5 item 0 — %s: main\'s results for every caller o
     if (healthy(shape)) {
       expect(calls.filter((a) => a[1] === 'install')).toEqual([installArgs()]);
       expect(said).toContain(`Installed real-time plugin v${SELF()} via OpenClaw package install.`);
+    } else if (shape === 'sidecar-path-no-index-row') {
+      expect(calls.filter((a) => a[1] === 'install')).toEqual([]);
+      expect(said.map((l) => l.trim())).toEqual([`Real-time plugin not installed: ${LINKED_AT(OLD)}.`]);
+      expect(process.exitCode).toBe(1);
     } else {
       expect(calls.filter((a) => a[1] === 'install')).toEqual([]);
       expect(said.map((l) => l.trim())).toEqual([
@@ -246,6 +294,15 @@ describe.each(SHAPES)('PR A r5 item 0 — %s: main\'s results for every caller o
       expect(res.verdict.state).toBe('version-regressed');
       expect(calls).toEqual([installArgs()]);
       expect(steps[0]).toEqual({ kind: 'openclaw-install-pinned', ok: true, detail: '' });
+    } else if (shape === 'sidecar-path-no-index-row') {
+      // main refuses the pinned reinstall (twice: before and after its
+      // gateway reload) and never launches it.
+      expect(res.verdict.state).toBe('load-unproven');
+      expect(calls).toEqual([]);
+      const refusal = { kind: 'openclaw-install-pinned', ok: false, detail: `left alone — ${LINKED_AT(OLD)}; to replace it with v${SELF()}: \`openclaw ${installArgs().join(' ')}\`` };
+      expect(steps.map((st) => st.kind)).toEqual(['openclaw-install-pinned', 'gateway-reload', 'self-check', 'openclaw-install-pinned', 'gateway-reload', 'self-check']);
+      expect(steps[0]).toEqual(refusal);
+      expect(steps[3]).toEqual(refusal);
     } else {
       expect(res.verdict.state).toBe('version-regressed');
       expect(calls).toEqual([]);
@@ -278,6 +335,10 @@ describe.each(SHAPES)('PR A r5 item 0 — %s: main\'s results for every caller o
         'Repair complete. Restart the OpenClaw gateway to apply.',
       ]);
       expect(fs.existsSync(dup)).toBe(false);
+    } else if (shape === 'sidecar-path-no-index-row') {
+      expect(section.slice(0, 3)).toEqual(['Found 1 duplicate install(s):', `  - ~/.openclaw/extensions/${ID}-old`, '']);
+      expect(section[3]).toBe(`Not repairing: ${LINKED_AT(SELF())}. Nothing was changed.`);
+      expect(fs.existsSync(dup)).toBe(true);
     } else {
       expect(section.slice(0, 3)).toEqual(['Found 1 duplicate install(s):', `  - ~/.openclaw/extensions/${ID}-old`, '']);
       expect(section[3]).toMatch(/^Not repairing: could not tell whether the plugin is a linked install \(\S*\/\.openclaw\/plugins\/installs\.json is not strict JSON\)\. Nothing was changed\.$/);

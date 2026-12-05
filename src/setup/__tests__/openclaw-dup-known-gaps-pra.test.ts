@@ -17,6 +17,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import type { SpawnSyncReturns } from 'child_process';
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { expectNoLaunch, installLaunchTripwire, isolateHostEnv } from '../../__tests__/support/openclaw-host-isolation.js';
 
@@ -89,6 +90,27 @@ const recordedNpmInstall = (): string => {
   return dir;
 };
 const said = (): string => out.join('\n');
+/**
+ * PR A r6: OpenClaw's install index records the npm project copy too. The
+ * managed-pin step (which runs before the duplicate repair) certifies only an
+ * index-selected copy (envelope d); with this row it is clean and quiet, as it
+ * was before r6 on the installs.json-only host, so the pins below still
+ * measure only the duplicate repair.
+ */
+const indexRecords = (dir: string): void => {
+  const dbPath = oc('state', 'openclaw.sqlite');
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new Database(dbPath);
+  try {
+    db.prepare('CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER)').run();
+    db.prepare('INSERT INTO config_machine_state VALUES (?, ?, 1)').run('plugins.installedIndex', JSON.stringify({
+      revision: 1,
+      index: { generatedAtMs: 1, installRecords: { [ID]: { source: 'npm', version: SELF(), installPath: dir } }, plugins: [{ pluginId: ID, enabled: true, rootDir: dir }] },
+    }));
+  } finally {
+    db.close();
+  }
+};
 
 describe('known gaps (#1075): the duplicate-install row and the sticky repair, pinned as they are', () => {
   if (!root) {
@@ -134,7 +156,7 @@ describe('known gaps (#1075): the duplicate-install row and the sticky repair, p
   });
 
   it('known gap: #1075 — the sticky repair warns that the config restore failed, then prints "Repair complete"', async () => {
-    recordedNpmInstall();
+    indexRecords(recordedNpmInstall());
     candidate('hooks');
     put(oc('openclaw.json'), JSON.stringify({ plugins: { allow: [ID], entries: { [ID]: { enabled: true } } } }));
     __setRealtimePublishCheckForTest(() => ({ ok: true }));

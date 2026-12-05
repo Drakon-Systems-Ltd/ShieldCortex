@@ -16,8 +16,18 @@ describe('doctor — OpenClaw managed-pin drift / disabled realtime plugin', () 
   let home: string;
   const HASH = 'abc123';
 
-  beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-ocpins-')); });
-  afterEach(() => { fs.rmSync(home, { recursive: true, force: true }); });
+  // PR A r6 (envelope a): the row certifies only OpenClaw's default home, so
+  // HOME is this test's home (and restored after).
+  let savedHome: string | undefined;
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-ocpins-'));
+    savedHome = process.env.HOME;
+    process.env.HOME = home;
+  });
+  afterEach(() => {
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
 
   function projectRoot(): string {
     return path.join(home, '.openclaw', 'npm', 'projects', `drakon-systems-shieldcortex-realtime-${HASH}`);
@@ -32,9 +42,20 @@ describe('doctor — OpenClaw managed-pin drift / disabled realtime plugin', () 
     fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify(manifest, null, 2));
     // #260 r12: OpenClaw's install record names this copy, so it is the copy
     // OpenClaw selected and the repair's target check accepts this project.
-    const plugins = path.join(home, '.openclaw', 'plugins');
-    fs.mkdirSync(plugins, { recursive: true });
-    fs.writeFileSync(path.join(plugins, 'installs.json'), JSON.stringify({ installRecords: { 'shieldcortex-realtime': { version: '4.32.8', installPath: pkgDir } } }));
+    // PR A r6 (envelope d): the record is OpenClaw's install index row — the
+    // retired installs.json sidecar no longer selects for this check.
+    const dbPath = path.join(home, '.openclaw', 'state', 'openclaw.sqlite');
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const db = new Database(dbPath);
+    try {
+      db.prepare('CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER)').run();
+      db.prepare('INSERT INTO config_machine_state VALUES (?, ?, 1)').run('plugins.installedIndex', JSON.stringify({
+        revision: 1,
+        index: { generatedAtMs: 1, installRecords: { 'shieldcortex-realtime': { source: 'npm', version: '4.32.8', installPath: pkgDir } }, plugins: [{ pluginId: 'shieldcortex-realtime', enabled: true, rootDir: pkgDir }] },
+      }));
+    } finally {
+      db.close();
+    }
   }
   function setEnabled(enabled: boolean): void {
     const dir = path.join(home, '.openclaw');
@@ -43,6 +64,7 @@ describe('doctor — OpenClaw managed-pin drift / disabled realtime plugin', () 
   }
 
   it('skips (info) when ~/.openclaw does not exist', async () => {
+    process.env.HOME = path.join(home, 'nope');
     const r = await checkOpenClawManagedPinDrift(path.join(home, 'nope'));
     expect(r.status).toBe('info');
     expect(r.message).toMatch(/skipped/i);
@@ -92,8 +114,17 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
   const ID = 'shieldcortex-realtime';
   const PKG = '@drakon-systems/shieldcortex-realtime';
   let home: string;
-  beforeEach(() => { home = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-ocpins-r12-')); });
-  afterEach(() => { fs.rmSync(home, { recursive: true, force: true }); });
+  // PR A r6 (envelope a): HOME is this test's home, as above.
+  let savedHome: string | undefined;
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-ocpins-r12-'));
+    savedHome = process.env.HOME;
+    process.env.HOME = home;
+  });
+  afterEach(() => {
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
 
   const put = (file: string, text: string): void => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -187,14 +218,13 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
     const r = await checkOpenClawManagedPinDrift(home);
 
     expect(r.status).toBe('warn');
-    // r15 (Jarvis 4b): the door the repair prints — the pins to remove by hand
-    // and the file (on its own line), then the install, then doctor.
+    // PR A r6 (envelope d): no index row and a copy on disk — "could not be
+    // checked" with the reason, the read-only native hint, no repair command
+    // (the r15 no-record door is no longer reached from this row).
     expect(r.fix).not.toMatch(/shieldcortex openclaw repair/);
-    expect(r.fix).toMatch(/No install record names the managed project/);
-    expect(r.fix).toMatch(/Remove dependencies\.peer .*then run `openclaw plugins install .*`, then `openclaw gateway restart`, then `shieldcortex doctor` to confirm/);
-    // PR A r3 (Sol S2): the path is quoted like every other host-text line.
-    expect(r.fix).toMatch(/\nFile: "~\/\.openclaw\/npm\/projects\/drakon-systems-shieldcortex-realtime-aaa\/package\.json"$/);
-    expect(r.fix).not.toContain(home);
+    expect(r.message).toContain('could not tell which copy OpenClaw selected: there is no OpenClaw install index, but a copy of it is in a managed npm project');
+    expect(r.fix).toMatch(/Inspect it read-only with `openclaw plugins list` and `openclaw config get plugins`\.$/);
+    expect(`${r.message}\n${r.fix}`).not.toContain(home);
   });
 
   it('matching control: the index and the resolver name the same project — the repair command is still offered', async () => {

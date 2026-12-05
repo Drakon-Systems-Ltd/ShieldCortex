@@ -10,8 +10,9 @@
  *    (array, null, primitive) is unknown — a warn that says it could not be
  *    checked, never "not installed" and never a pass. The disabled state is
  *    checked before any skip.
- *  - F4: the no-record door's remedy is an `openclaw plugins install`, so the
- *    row keeps its OpenClaw CLI gate and votes on the config row's severity.
+ *  - F4: a row whose fix names `openclaw` commands keeps the OpenClaw CLI
+ *    gate and votes on the config row's severity (r6: the "could not be
+ *    checked" rows' read-only native hint, with a fallback fix).
  *  - Host text: a path in a new line is on its own line, quoted and escaped,
  *    in both the human report and `--json`.
  *
@@ -237,7 +238,9 @@ describe('PR A F2: a manifest doctor could not read is unknown, never "not insta
     expect(r.status).toBe('warn');
     // r4 (Sol SHOULD-FIX 1): no rewrite advice. r5 (Sol SF3): "could not be
     // parsed" (JSON5 or a syntax error), never "is JSON5"; the POLICY was not verified.
-    expect(r.message).toBe('no managed-pin drift in the managed project of the copy OpenClaw selected, but whether the plugin is enabled could not be checked: ~/.openclaw/openclaw.json could not be parsed as strict JSON (it may use JSON5 syntax, which OpenClaw also reads, or it may have a syntax error), so the plugin policy was not verified');
+    // r6 (envelope b): an unparsed config also leaves the selection uncertified
+    // (its load paths were not read).
+    expect(r.message).toBe('managed pins could not be checked: could not tell which copy OpenClaw selected: the OpenClaw config was not read (~/.openclaw/openclaw.json could not be parsed as strict JSON (it may use JSON5 syntax, which OpenClaw also reads, or it may have a syntax error), so the plugin policy was not verified)');
     expect(`${r.message}\n${r.fix}`).not.toMatch(/rewrit|flatten/i);
   });
 
@@ -260,24 +263,29 @@ describe('PR A F2: a manifest doctor could not read is unknown, never "not insta
   });
 });
 
-describe('PR A F4: the no-record door keeps its OpenClaw CLI gate', () => {
-  it('no record selects any copy: the row carries the plugins gate, and with a blocked config it keeps the config row at fail', async () => {
+describe('PR A F4 / r6: a "could not be checked" row\'s native hint keeps the OpenClaw CLI gate, with a fallback', () => {
+  // r6 (envelope d): with no index row, a copy on disk makes the selection
+  // unknown, so the r15 no-record door is no longer reached. The drifting
+  // manifest still convicts; the fix names read-only native commands, which
+  // an invalid OpenClaw config makes unfollowable — the gate then falls back.
+  it('no record selects any copy (no index, a drifting project on disk): the row carries the plugins gate with a fallback; with a blocked config the fallback replaces the fix and the config row stays a failure', async () => {
     project('drakon-systems-shieldcortex-realtime-aaa', '5.22.1', DRIFT);
     config(null, true);
 
     const r = await checkOpenClawManagedPinDrift(home);
 
     expect(r.status).toBe('warn');
-    expect(r.fix).toMatch(/No install record names the managed project/);
-    expect(r.needsOpenClawCli).toEqual({ subcommand: 'plugins' });
+    expect(r.message).toContain('could not tell which copy OpenClaw selected: there is no OpenClaw install index, but a copy of it is in a managed npm project');
+    expect(r.fix).not.toMatch(/shieldcortex openclaw repair/);
+    expect(r.fix!.endsWith(' Inspect it read-only with `openclaw plugins list` and `openclaw config get plugins`.')).toBe(true);
+    const fallback = r.fix!.slice(0, -' Inspect it read-only with `openclaw plugins list` and `openclaw config get plugins`.'.length);
+    expect(r.needsOpenClawCli).toEqual({ subcommand: 'plugins', fallbackFix: fallback });
 
     const configRow: CheckResult = { label: 'OpenClaw config', status: 'fail', message: 'openclaw.json is invalid', openClawCliBlocked: true };
     const [gatedConfig, gatedPins] = applyOpenClawCliGate([configRow, r]);
-    // The door's remedy is an `openclaw plugins install`: unfollowable while
-    // the config is invalid, so it is withdrawn and the row says so…
-    expect(gatedPins.fix).toBeUndefined();
+    expect(gatedPins.fix).toBe(fallback);
+    expect(gatedPins.fix).not.toMatch(/openclaw plugins list|openclaw config get/);
     expect(gatedPins.message).toMatch(/\[remedy blocked — fix the OpenClaw config first/);
-    // …and it is a fault that depends on the config, so the config row stays a failure.
     expect(gatedConfig.status).toBe('fail');
   });
 });
@@ -341,7 +349,8 @@ describe('PR A: host text in the new path lines is quoted and escaped — its ow
       expect(text).not.toContain('`id`');
     }
     const commands = human.split('\n').filter((l) => /^\s*\$ /.test(l));
-    expect(commands.map((l) => l.trim())).toEqual(['$ shieldcortex openclaw status']);
+    // r6: the selection is unknown, so the fix adds the read-only native inspection.
+    expect(commands.map((l) => l.trim())).toEqual(['$ shieldcortex openclaw status', '$ openclaw plugins list', '$ openclaw config get plugins']);
   });
 
   it('unreadable manifest (warn row)', async () => {
@@ -394,19 +403,24 @@ describe('PR A r3 (Sol B4 / Opus BLOCKER-1): a symlinked HOME still shows `~/…
     expect(r.message).not.toContain(link);
   });
 
-  it('the no-record door: its File: line is `~`-relative too', async () => {
+  // r6 (envelope d): the no-record door is no longer reached (no index row +
+  // a copy on disk is "could not be checked"); that row names no host path at all.
+  it('no record (could not be checked): neither the real path nor the link appears in the row', async () => {
     project('drakon-systems-shieldcortex-realtime-aaa', '5.22.1', DRIFT);
     config(null, true);
 
     const r = await checkOpenClawManagedPinDrift(home);
 
-    expect(r.fix).toMatch(/\nFile: "~\/\.openclaw\/npm\/projects\/drakon-systems-shieldcortex-realtime-aaa\/package\.json"$/);
-    expect(r.fix).not.toContain(fs.realpathSync(link));
+    expect(r.status).toBe('warn');
+    expect(`${r.message}\n${r.fix}`).not.toContain(fs.realpathSync(link));
+    expect(`${r.message}\n${r.fix}`).not.toContain(link);
   });
 });
 
-describe('PR A r3 (Sol S2): the no-record door\'s path can never form a command span', () => {
-  it('a backtick and $(…) in the project folder name: quoted and escaped in the fix; no `$` line and no NEXT carries it', async () => {
+describe('PR A r3 (Sol S2): a no-record host\'s project path can never form a command span', () => {
+  // r6 (envelope d): the no-record door is no longer reached; the row for this
+  // host is "could not be checked" and must still carry no hostile span.
+  it('a backtick and $(…) in the project folder name: no `$` line and no NEXT carries it', async () => {
     const name = 'drakon-systems-shieldcortex-realtime-`touch pwned`$(id)';
     project(name, '5.22.1', DRIFT);
     config(null, true);
@@ -414,8 +428,7 @@ describe('PR A r3 (Sol S2): the no-record door\'s path can never form a command 
     const r = await checkOpenClawManagedPinDrift(home);
 
     expect(r.status).toBe('warn');
-    expect(r.fix).toMatch(/No install record names the managed project/);
-    expect(r.fix!.split('\n')[1]).toBe('File: "~/.openclaw/npm/projects/drakon-systems-shieldcortex-realtime-\\u{60}touch pwned\\u{60}$(id)/package.json"');
+    expect(r.message).toContain('could not tell which copy OpenClaw selected');
     const display = sanitiseDoctorRowsForDisplay([r]);
     const human = formatDoctorReport(display, { width: 400, verbose: true }).join('\n');
     const json = stringifyJsonTerminalSafe({ results: [r] }, 2)!;
