@@ -907,7 +907,9 @@ function directLaunchChain(pid: number, gatewayPid: number, read: ReadProcess, h
  * fails. For the relay path every mutable qualifier is re-established too,
  * freshly (never from the walk's memo): each relay hop's executable (link
  * text and running-file identity), each relay script's realpath, and the
- * gateway's own executable (link text and identity) as the walk saw it.
+ * gateway's own executable by the full gatewayExecutable check (usable link
+ * text, realpath(P) === P, stat(P) the running file), which must then give
+ * the path and identity the walk saw.
  */
 function unchangedHops(
   hops: Hop[], read: ReadProcess, fresh: RelayEvidence, gatewayPid: number, gateway: ExeIdentity | undefined,
@@ -924,8 +926,11 @@ function unchangedHops(
   if (!rows) return false;
   if (!hops.some((h) => h.relay)) return true;
   if (!gateway) return false;
-  const gw = fresh.exe(gatewayPid);
-  return usableExe(gw) && gw.path === gateway.path && sameFile(gw, gateway);
+  // The whole gatewayExecutable check again, on fresh readers: a usable
+  // /proc/<gw>/exe, realpath(P) === P, stat(P) the running file — then the
+  // same path and identity the walk saw. Any failed read or change: false.
+  const gw = gatewayExecutable(gatewayPid, fresh);
+  return gw !== null && gw.path === gateway.path && sameFile(gw, gateway);
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
