@@ -47,7 +47,7 @@ import * as crossPlane from '../defence/iron-dome/session-lease-cross-plane.js';
 type Holder = { pid: number; verified: boolean };
 type HolderOpts = {
   parentPid?: number; read?: (pid: number) => Ancestor | null; maxHops?: number;
-  platform?: string; viewIsOwn?: () => boolean; isHarness?: (argv: string[]) => boolean;
+  platform?: string; viewIsOwn?: () => boolean; isHarness?: (cmdline: Uint8Array) => boolean;
 };
 const h = harness as unknown as {
   resolveHarnessPid: (p?: number, r?: unknown, m?: number) => number;
@@ -123,21 +123,26 @@ describe('#854 r5 — the harness pid is evidence only through an authenticated 
 // file reader so the table rows are exact; the pids are above any pid_max, so
 // no real process is read by mistake.
 const r6 = harness as unknown as { readAncestor: (pid: number, readFile?: (p: string, enc?: string) => string | Buffer) => Ancestor | null };
-const procTable = (rows: Record<number, { ppid: number; argv: string[]; comm?: string }>) => (p: string) => {
+type ProcRow = { ppid: number; argv: string[]; comm?: string; raw?: Buffer };
+const procTable = (rows: Record<number, ProcRow>) => (p: string) => {
   const m = /^\/proc\/(\d+)\/(stat|cmdline)$/.exec(p);
   const row = m ? rows[Number(m[1])] : undefined;
   if (!m || !row) throw Object.assign(new Error(`ENOENT ${p}`), { code: 'ENOENT' });
   return m[2] === 'stat'
     ? `${m[1]} (${row.comm ?? 'node'}) S ${row.ppid} ${m[1]} ${m[1]} 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 777 0 0`
-    : Buffer.from(`${row.argv.join('\0')}\0`);
+    : (row.raw ?? Buffer.from(`${row.argv.join('\0')}\0`));
 };
 // r7: the hook hands the walk the cross-plane module's recogniser; the tests
 // use the same export. Read loosely so this file still loads on a tree that
 // predates it (there every boundary case fails by assertion, not import).
 const isClaudeLaunchShape = (crossPlane as unknown as { isClaudeLaunchShape?: (argv: unknown) => boolean }).isClaudeLaunchShape
   ?? (() => false);
-const readerHolder = (rows: Record<number, { ppid: number; argv: string[] }>, parentPid: number,
-  isHarness: ((argv: string[]) => boolean) | undefined = isClaudeLaunchShape) => {
+// r8: what the hook actually hands the walk — the bridge's lossless decoding
+// of the RAW cmdline bytes, then the same shape recogniser.
+const isClaudeLaunchCmdline = (crossPlane as unknown as { isClaudeLaunchCmdline?: (raw: unknown) => boolean }).isClaudeLaunchCmdline
+  ?? (() => false);
+const readerHolder = (rows: Record<number, ProcRow>, parentPid: number,
+  isHarness: ((cmdline: Uint8Array) => boolean) | undefined = isClaudeLaunchCmdline) => {
   const read = (pid: number) => r6.readAncestor(pid, procTable(rows));
   return holderOf({ parentPid, read, platform: 'linux', viewIsOwn: () => true, isHarness });
 };
@@ -147,11 +152,11 @@ describe('#854 r6 — a readable candidate whose parent is PID 1 is a valid stop
 
   linuxIt('the reader returns a readable row whose parent is PID 1 (it is not "unreadable")', () => {
     expect(r6.readAncestor(9000001, procTable({ 9000001: { ppid: 1, argv: ['/usr/bin/node', '/srv/harness.mjs'] } })))
-      .toEqual({ ppid: 1, argv: ['/usr/bin/node', '/srv/harness.mjs'] });
+      .toEqual({ ppid: 1, argv: ['/usr/bin/node', '/srv/harness.mjs'], cmdline: Buffer.from('/usr/bin/node\0/srv/harness.mjs\0') });
   });
 
   // r7 (changed expectation): a harness at the init boundary must be
-  // POSITIVELY a Claude CLI shape — r6 accepted `node /srv/harness.mjs`.
+  // MATCH a recognised Claude CLI argv shape — r6 accepted `node /srv/harness.mjs`.
   linuxIt('a persistent, claude-shaped harness whose parent is PID 1 is the verified holder', () => {
     expect(readerHolder({ 9000001: { ppid: 1, argv: ['/usr/bin/node', '/srv/bin/claude', '-p'] } }, 9000001))
       .toEqual({ pid: 9000001, verified: true });
@@ -182,13 +187,13 @@ describe('#854 r6 — a readable candidate whose parent is PID 1 is a valid stop
   });
 });
 
-// #854 r7 (Sol B-1 at 482b6367): POSITIVE identification at the init
+// #854 r7 (Sol B-1 at 482b6367): a positive argv-shape match at the init
 // boundary. Not being on the transient list is not identification: where the
 // candidate's parent is PID 1 (or 0), only a recognised Claude CLI launch
 // shape — the cross-plane module's own recogniser, shape only — is the
 // harness. Everything else there stays unverified (the hook then records no
 // pid). Away from the boundary the walk is unchanged.
-describe('#854 r7 — at the init boundary only a positively identified harness is evidence', () => {
+describe('#854 r7 — at the init boundary only a harness whose argv matches a recognised Claude CLI shape is evidence', () => {
   const linuxIt = process.platform === 'linux' ? it : it.skip;
   const at = (ppid: number, argv: string[]) => readerHolder({ 9000001: { ppid, argv } }, 9000001);
 
@@ -221,7 +226,7 @@ describe('#854 r7 — at the init boundary only a positively identified harness 
     const reads: number[] = [];
     const table = procTable({ 9000002: { ppid: 0, argv: ['/bin/sh', '-c', 'x'] } });
     const read = (pid: number) => { reads.push(pid); return r6.readAncestor(pid, table); };
-    expect(holderOf({ parentPid: 9000002, read, platform: 'linux', viewIsOwn: () => true, isHarness: isClaudeLaunchShape }))
+    expect(holderOf({ parentPid: 9000002, read, platform: 'linux', viewIsOwn: () => true, isHarness: isClaudeLaunchCmdline }))
       .toEqual({ pid: 9000002, verified: false });
     expect(reads).toEqual([9000002]);
   });
@@ -242,7 +247,7 @@ describe('#854 r7 — at the init boundary only a positively identified harness 
 
   linuxIt('control: an unauthenticated view is never evidence, even for a claude-shaped harness at the boundary', () => {
     const read = (pid: number) => r6.readAncestor(pid, procTable({ 9000001: { ppid: 1, argv: ['/usr/local/bin/claude'] } }));
-    expect(holderOf({ parentPid: 9000001, read, platform: 'linux', viewIsOwn: () => false, isHarness: isClaudeLaunchShape }))
+    expect(holderOf({ parentPid: 9000001, read, platform: 'linux', viewIsOwn: () => false, isHarness: isClaudeLaunchCmdline }))
       .toEqual({ pid: 9000001, verified: false });
   });
 
@@ -252,5 +257,71 @@ describe('#854 r7 — at the init boundary only a positively identified harness 
     expect(isClaudeLaunchShape([])).toBe(false);
     expect(isClaudeLaunchShape('claude')).toBe(false);
     expect(isClaudeLaunchShape([1, 2])).toBe(false);
+  });
+});
+
+// #854 r8 (Sol B-1 at 127f6a14): the init-boundary check classifies the RAW
+// /proc/<pid>/cmdline bytes through the bridge's lossless decoding
+// (splitCmdline: NUL-terminated, valid UTF-8, every position kept). The
+// walk's legacy split drops empty slots and accepts an unterminated sample;
+// at the boundary an ambiguous read must never become a match. Every case
+// enters through the raw reader (readAncestor over fake procfs bytes).
+describe('#854 r8 — at the init boundary the candidate is classified from a lossless cmdline read', () => {
+  const linuxIt = process.platform === 'linux' ? it : it.skip;
+  const rawAt = (ppid: number, raw: Buffer, argv: string[] = ['claude']) =>
+    readerHolder({ 9000001: { ppid, argv, raw } }, 9000001);
+
+  linuxIt('control: a well-formed claude argv (NUL-terminated, valid UTF-8, no empty slot) is verified', () => {
+    expect(rawAt(1, Buffer.from('/usr/bin/node\0/srv/bin/claude\0-p\0'))).toEqual({ pid: 9000001, verified: true });
+    expect(rawAt(1, Buffer.from('/usr/local/bin/claude\0'))).toEqual({ pid: 9000001, verified: true });
+  });
+
+  const ambiguous: Array<[string, Buffer]> = [
+    ['an empty LEADING slot (the lossy split would read argv[0] = claude)', Buffer.from('\0/usr/local/bin/claude\0-p\0')],
+    ['an empty slot after the program (the lossy split would drop it)', Buffer.from('/usr/local/bin/claude\0\0-p\0')],
+    ['an empty slot between node and the claude script', Buffer.from('/usr/bin/node\0\0/srv/bin/claude\0')],
+    ['an UNTERMINATED sample (no final NUL)', Buffer.from('/usr/local/bin/claude\0-p')],
+    ['invalid UTF-8', Buffer.concat([Buffer.from('/usr/local/bin/claude\0'), Buffer.from([0xff, 0xfe]), Buffer.from('\0')])],
+    ['an empty read', Buffer.alloc(0)],
+  ];
+  for (const [what, raw] of ambiguous) {
+    linuxIt(`ambiguous read at PPID 1 — ${what}: unverified (the hook records no pid)`, () => {
+      expect(rawAt(1, raw)).toEqual({ pid: 9000001, verified: false });
+    });
+  }
+
+  linuxIt('the same ambiguity at PPID 0 is unverified too', () => {
+    expect(rawAt(0, Buffer.from('\0/usr/local/bin/claude\0'))).toEqual({ pid: 9000001, verified: false });
+    expect(rawAt(0, Buffer.from('/usr/local/bin/claude'))).toEqual({ pid: 9000001, verified: false });
+  });
+
+  linuxIt('a row with no raw bytes (an injected or non-procfs read) does not match at the boundary', () => {
+    const read = () => ({ ppid: 1, argv: ['/usr/local/bin/claude'] });
+    expect(holderOf({ parentPid: 9000001, read, platform: 'linux', viewIsOwn: () => true, isHarness: isClaudeLaunchCmdline }))
+      .toEqual({ pid: 9000001, verified: false });
+  });
+
+  linuxIt('the boundary check never sees the lossy argv: a recogniser handed bytes only', () => {
+    const seen: unknown[] = [];
+    const isHarness = (c: Uint8Array) => { seen.push(c); return isClaudeLaunchCmdline(c); };
+    readerHolder({ 9000001: { ppid: 1, argv: ['x'], raw: Buffer.from('/usr/local/bin/claude\0') } }, 9000001, isHarness);
+    expect(seen).toHaveLength(1);
+    expect(ArrayBuffer.isView(seen[0])).toBe(true);
+  });
+
+  linuxIt('control: away from the boundary the legacy walk is unchanged (an ambiguous read with a real parent is still verified)', () => {
+    expect(rawAt(9000000, Buffer.from('\0/opt/acme/bin/harness\0'), ['/opt/acme/bin/harness']))
+      .toEqual({ pid: 9000001, verified: true });
+  });
+
+  it('isClaudeLaunchCmdline is the bridge decoding: shape on a clean read, false on any ambiguity or non-bytes', () => {
+    expect(isClaudeLaunchCmdline(Buffer.from('claude\0'))).toBe(true);
+    expect(isClaudeLaunchCmdline(new Uint8Array(Buffer.from('node\0/a/claude\0')))).toBe(true);
+    expect(isClaudeLaunchCmdline(Buffer.from('claude'))).toBe(false);
+    expect(isClaudeLaunchCmdline(Buffer.from('\0claude\0'))).toBe(false);
+    expect(isClaudeLaunchCmdline(Buffer.from('claude\0\0'))).toBe(false);
+    expect(isClaudeLaunchCmdline(Buffer.from('/bin/sh\0-c\0claude\0'))).toBe(false);
+    expect(isClaudeLaunchCmdline(['claude'])).toBe(false);
+    expect(isClaudeLaunchCmdline('claude\0')).toBe(false);
   });
 });

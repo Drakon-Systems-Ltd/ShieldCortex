@@ -403,7 +403,7 @@ function runAsPid1Harness(harnessRel: string): Pid1Run {
   return res;
 }
 
-describe('#854 r6/r7 — a harness whose parent is pid 1: reaped after it crashes only when positively a Claude CLI (Sol B-1, real reader)', () => {
+describe('#854 r6/r7 — a harness whose parent is pid 1: reaped after it crashes only when its argv matches a recognised Claude CLI shape (Sol B-1, real reader)', () => {
   // r7: the harness is a script NAMED `claude` run by node — a recognised
   // Claude CLI launch shape (the r6 fixture was `node <home>/pid1-harness.mjs`,
   // which is not one, and is now the negative case below).
