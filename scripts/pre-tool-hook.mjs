@@ -2213,7 +2213,7 @@ async function alertGuardOutcome(notifyOrPromise, { toolName, toolInput, verdict
         retryStep = retry.mod.recordDenialFingerprint(
           {
             hash: retry.mod.hashToolCall(toolName, toolInput),
-            tool: safeToolName(toolName),
+            tool: toolName === 'mcp__openclaw__exec' ? 'mcp__openclaw__exec' : safeToolName(toolName),
             actionId: id,
             signals: safeSignalList(verdict?.signals),
             redactedSurface: redactedActionSurface(toolName, toolInput),
