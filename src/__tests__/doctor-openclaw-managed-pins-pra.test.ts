@@ -186,8 +186,10 @@ describe('PR A F1/F7: doctor diagnoses the managed project of the copy OpenClaw 
     expect(r.status).toBe('warn');
     expect(r.message).toContain('peer (dep 1.0.0 ≠ override 2.0.0)');
     expect(r.message).not.toContain('other');
-    // The folders disagree, so the repair would refuse: no repair command.
-    expect(r.fix).not.toMatch(/shieldcortex openclaw repair/);
+    // r25 (Sol r23 B2): the repair binds the selected copy's own project (from
+    // the admitted selection, not main's resolver, which preferred the newer
+    // leftover so the folders "disagreed"), so the offer stands.
+    expect(r.fix).toMatch(/`shieldcortex openclaw repair`/);
   });
 });
 
@@ -353,26 +355,28 @@ describe('PR A: host text in the new path lines is quoted and escaped — its ow
     expect(nextCommandForFailures(display)).not.toContain('touch pwned');
   };
 
-  it('F3 refusal: the preflight\'s summary (which names the selected copy\'s path) is one quoted line in the fix, never a command', async () => {
-    // The selected copy's version is not exact, so which copy is selected is
-    // unknown and the preflight's reason names that copy's path.
-    const p = project(HOSTILE, '5.22.1', DRIFT);
-    put(path.join(p.dir, 'package.json'), pluginPackageText('latest'));
-    indexSelects(p.dir, '5.22.1');
+  it('F3 refusal: the preflight\'s summary is one quoted line in the fix, never a command', async () => {
+    // r25 (Sol r23 B2): an unknown selection is no longer convicted from a
+    // re-read stand-in manifest, so the preflight refusal is reached from a
+    // KNOWN selection the repair may not replace: the selected copy in the
+    // hostile folder is newer than this CLI.
+    const newer = semver.inc(EMBEDDED_PLUGIN_VERSION, 'minor') as string;
+    const p = project(HOSTILE, newer, DRIFT);
+    indexSelects(p.dir, newer);
     config(p.dir, true);
 
     const r = await checkOpenClawManagedPinDrift(home);
 
-    // Convicted by the drifting manifest on disk; the repair is not offered.
-    expect(r.status).toBe('warn');
-    expect(r.message).toContain('(in a managed project on disk (which copy OpenClaw selected could not be told))');
+    // The drifting selected manifest; the repair is not offered.
+    expect(['warn', 'fail']).toContain(r.status);
+    expect(r.message).toContain('peer (dep 1.0.0 ≠ override 2.0.0)');
     expect(r.fix).not.toMatch(/shieldcortex openclaw repair/);
     const lines = r.fix!.split('\n');
     expect(lines).toHaveLength(2);
-    expect(lines[0]).toBe('Check it: `shieldcortex openclaw status`. Repair will not rewrite the managed pins here: it could not confirm which copy OpenClaw uses, or could not read that copy.');
+    expect(lines[0]).toBe('Check it: `shieldcortex openclaw status`. Repair will not rewrite the managed pins here: a copy on disk is newer than this CLI.');
     // PR A r7 (Sol SF2): the reason is fixed text — the hostile folder name
-    // (was: quoted and escaped on this line) is not in it at all.
-    expect(lines[1]).toBe('Repair\'s safety check said: "could not tell which copy OpenClaw selected (the copy OpenClaw\'s install index names could not be read)" Inspect it read-only with `openclaw plugins list` and `openclaw config get plugins`.');
+    // is not in it at all.
+    expect(lines[1]).toBe(`Repair's safety check said: "the plugin is on v${newer}, newer than this CLI (v${EMBEDDED_PLUGIN_VERSION})"`);
     expect(`${r.message}\n${r.fix}`).not.toMatch(/touch pwned|NEXT: shieldcortex uninstall/);
     const display = sanitiseDoctorRowsForDisplay([r]);
     const human = formatDoctorReport(display, { width: 400, verbose: true }).join('\n');
@@ -382,8 +386,8 @@ describe('PR A: host text in the new path lines is quoted and escaped — its ow
       expect(text).not.toContain('`id`');
     }
     const commands = human.split('\n').filter((l) => /^\s*\$ /.test(l));
-    // r6: the selection is unknown, so the fix adds the read-only native inspection.
-    expect(commands.map((l) => l.trim())).toEqual(['$ shieldcortex openclaw status', '$ openclaw plugins list', '$ openclaw config get plugins']);
+    // r25: the selection is known (newer), so no read-only native inspection is added.
+    expect(commands.map((l) => l.trim())).toEqual(['$ shieldcortex openclaw status']);
   });
 
   it('unreadable manifest (warn row)', async () => {

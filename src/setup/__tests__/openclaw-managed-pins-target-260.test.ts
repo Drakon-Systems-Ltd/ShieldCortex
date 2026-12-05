@@ -8,7 +8,10 @@
  *
  * The write target is now bound to the copy the preflight verified (real
  * paths compared): a disagreement, or no verified copy in a managed project,
- * refuses with nothing written. Both SQLite index layouts.
+ * refuses with nothing written. Both SQLite index layouts. PR A r25 (Sol r23
+ * B2): the managed-pin step no longer asks the disk resolver at all — its
+ * project comes from the admitted selection — so a newer leftover can no
+ * longer redirect (or block) the write.
  *
  * Nothing here can run a native process (#260 r15, Jarvis 1). The repair
  * takes its `openclaw` lookup and runner as an explicit parameter, and every
@@ -179,8 +182,9 @@ describe.each(['new', 'legacy'] as const)('#260 r11: managed-pin repair writes o
     // PR A r2: the repair judges the SELECTED copy's project (pins consistent
     // here), not the newer leftover's drift — so it is clean, as doctor says.
     // (It used to read the leftover and refuse: "plugin folders disagree".)
-    // A drifting selected project behind a leftover is still refused with
-    // nothing written: openclaw-managed-pins-repair-pra.test.ts.
+    // A drifting selected project behind a leftover is repaired in its own
+    // project only, the leftover untouched (PR A r25):
+    // openclaw-managed-pins-repair-pra.test.ts.
     expect(result.status).toBe('clean');
     expect(fake.lookups).toBe(0);
     expect([selected.root, newer.root].map((r) => fs.readFileSync(path.join(r, 'package.json')))).toEqual(before);
@@ -243,7 +247,9 @@ describe('#260 r11: no verified copy in a managed project — refused, nothing w
     expect(result.status).toBe('failed');
     // r15 (Jarvis 4b): refused as before. PR A r6 (envelope d): with no index
     // row, a copy under the default roots makes the selection unknown.
-    expect(result.message).toMatch(/could not tell which copy OpenClaw selected \(there is no OpenClaw install index, but a copy of it is in a managed npm project\)/);
+    // PR A r25 (Sol r23 B2): reported as "could not be checked" (no stand-in
+    // manifest is re-read to convict, so the replacement preflight is not reached).
+    expect(result.message).toMatch(/^The managed pins could not be checked: could not tell which copy OpenClaw selected: there is no OpenClaw install index, but a copy of it is in a managed npm project, so nothing was changed\./);
     expect(fs.readFileSync(path.join(onlyOnDisk.root, 'package.json'))).toEqual(before);
     expect(backups(onlyOnDisk.root)).toEqual([]);
   });
@@ -853,7 +859,8 @@ describe.each(['new', 'legacy'] as const)('#260 r15: dangling record heals, no r
     expect(fs.readFileSync(manifest)).toEqual(before);
     expect(leftovers(p.root)).toEqual([]);
     expect(fake.lookups).toBe(0);
-    expect(result.message).toContain(`could not tell which copy OpenClaw selected (${reason})`);
+    // PR A r25 (Sol r23 B2): "could not be checked" — no stand-in manifest is re-read.
+    expect(result.message).toContain(`The managed pins could not be checked: could not tell which copy OpenClaw selected: ${reason}, so nothing was changed.`);
     expect(result.message).toMatch(/Inspect it read-only with `openclaw plugins list` and `openclaw config get plugins`\.$/);
     expect(result.message).not.toContain(home);
     const row = await checkOpenClawManagedPinDrift(home);

@@ -202,7 +202,11 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
     expect(fix).not.toContain(home);
   };
 
-  it('Sol\'s mismatch fixture (empty installs.json path; the index selects 5.22.1, the resolver a 5.23.0 project) — warn, no repair command', async () => {
+  // PR A r25 (Sol r23 B2): the repair's project comes from the index's own
+  // selection, not the disk resolver (which preferred the newer leftover, so
+  // the folders "disagreed"); the selected project is the target, so the
+  // repair is offered and the row still reads only the selected project.
+  it('Sol\'s mismatch fixture (empty installs.json path; the index selects 5.22.1, a 5.23.0 leftover beside it) — warn, the repair of the selected project offered', async () => {
     const selected = project('drakon-systems-shieldcortex-realtime-aaa', '5.22.1');
     // PR A (F7): the leftover drifts on a DIFFERENT pin, so the row shows which project it read.
     project('drakon-systems-shieldcortex-realtime-bbb', '5.23.0', 'leftover');
@@ -214,14 +218,11 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
     expect(r.status).toBe('warn');
     expect(r.message).toContain('peer (dep 1.0.0 ≠ override 2.0.0) (in the managed project of the copy OpenClaw selected)');
     expect(r.message).not.toContain('leftover');
-    expectDiagnosticOnly(r.fix, /not the one holding the copy OpenClaw selected/);
-    // PR A r8 (Sol SF): the refusal ends with the read-only inspection, gated
-    // on a usable OpenClaw config (the fallback is the same fix without it).
-    expect(r.fix).toMatch(/ Inspect it read-only with `openclaw plugins list` and `openclaw config get plugins`\.$/);
-    expect(r.needsOpenClawCli).toEqual({ subcommand: 'plugins', fallbackFix: r.fix!.replace(/ Inspect it read-only with .*$/, '') });
+    expect(r.fix).toMatch(/`shieldcortex openclaw repair`/);
+    expect(r.fix).not.toContain(home);
   });
 
-  it('the same mismatch with the plugin disabled — fail, no repair command', async () => {
+  it('the same mismatch with the plugin disabled — fail, the repair of the selected project offered', async () => {
     const selected = project('drakon-systems-shieldcortex-realtime-aaa', '5.22.1');
     project('drakon-systems-shieldcortex-realtime-bbb', '5.23.0', 'leftover');
     indexSelects(selected.dir, '5.22.1');
@@ -233,7 +234,8 @@ describe('#260 r12: doctor offers the managed-pin repair only where its target c
     expect(r.message).toContain('version-drifted pin: peer)');
     expect(r.message).toContain('pins read from the managed project of the copy OpenClaw selected');
     expect(r.message).not.toContain('leftover');
-    expectDiagnosticOnly(r.fix, /not the one holding the copy OpenClaw selected/);
+    expect(r.fix).toMatch(/`shieldcortex openclaw repair`/);
+    expect(r.fix).not.toContain(home);
   });
 
   it('the verified project\'s package.json is a symlink into another project — warn, no repair command', async () => {
