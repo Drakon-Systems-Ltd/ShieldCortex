@@ -15,6 +15,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import readline from 'readline/promises';
+import { checkedSettingsFile, claudeSettingsTarget } from './settings-hooks.js';
 
 export type HostId = 'claude' | 'openclaw' | 'hermes' | 'codex' | 'copilot';
 
@@ -155,8 +156,21 @@ function claudePresent(home: string): boolean {
   return dirExists(path.join(home, '.claude')) || dirExists(path.join(home, '.claude.json'));
 }
 
+/**
+ * Display only: does the PreToolUse list name ShieldCortex at all? The host
+ * table and posture lines show this; no write is decided by it (update,
+ * repair and doctor --repair use claudeHooksWiredState in settings-hooks.ts).
+ * The file is read through the same validated target as every other Claude
+ * settings reader, so a link out of the home reads as not wired.
+ */
 function claudeWired(home: string): boolean {
-  const raw = readText(path.join(home, '.claude', 'settings.json'));
+  let settingsPath: string;
+  try {
+    settingsPath = checkedSettingsFile(claudeSettingsTarget(path.resolve(home)));
+  } catch {
+    return false;
+  }
+  const raw = readText(settingsPath);
   if (!raw) return false;
   let parsed: unknown;
   try {

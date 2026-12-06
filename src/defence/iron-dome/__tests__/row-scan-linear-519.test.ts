@@ -45,8 +45,11 @@ const RANDOM_CASES = 25_000;
 const RANDOM_FROMS = 8;
 
 const here = dirname(fileURLToPath(import.meta.url));
-const ROWS = __rowScanForTest.rows();
-const SPECS = __rowScanForTest.specs();
+// This suite covers the two package-manager rows; the other RowScan rows and
+// the row finders have their own suite (row-finder-linear.test.ts).
+const isPackageRow = (row: RegExp): boolean => /^\\b\(\?:npm\|yarn\|pnpm\|bun\)\\b/.test(row.source);
+const ROWS = __rowScanForTest.rows().filter(isPackageRow);
+const SPECS = __rowScanForTest.specs().filter((spec) => isPackageRow(spec.row));
 /** The table row (as attached) for a spec, by exact source and flags. */
 const rowOf = (spec: { row: RegExp }): RegExp =>
   ROWS.find((r) => r.source === spec.row.source && r.flags === spec.row.flags)!;
@@ -359,10 +362,20 @@ describe('#519 row scan: work is linear in the input (no clock)', () => {
    * charged one full read), moves cursors at most once more over each list,
    * and charges each sticky run up to its bounding separator. Measured when
    * this was written: 4.0 to 9.67 per character, the same at every size.
+   *
+   * The same call also searches the other linear rows (row-finder-linear.test.ts).
+   * None of their leading words occurs in these shapes, so each of them reads
+   * the text once to build its leading-word list and stops: OTHER_ROWS more
+   * per character (measured exactly that). Fixed, and the attached count is
+   * asserted, so a new attachment fails here instead of loosening the bound.
    */
-  const STEPS_PER_CHAR = 12;
-  /** The dense no-match input matches nothing, so no sticky run is charged (measured 6.62). */
-  const NO_MATCH_STEPS_PER_CHAR = 8;
+  const OTHER_ROWS = 8;
+  it('exactly OTHER_ROWS other rows are searched linearly', () => {
+    expect(__rowScanForTest.rows().length + __rowScanForTest.finderRows().length - ROWS.length).toBe(OTHER_ROWS);
+  });
+  const STEPS_PER_CHAR = 12 + OTHER_ROWS;
+  /** The dense no-match input matches nothing, so no sticky run is charged (measured 6.62, plus OTHER_ROWS). */
+  const NO_MATCH_STEPS_PER_CHAR = 8 + OTHER_ROWS;
   /** One row's scan of the dense no-match input on its own (measured 3.3 per row). */
   const ONE_ROW_NO_MATCH_STEPS_PER_CHAR = 6;
 

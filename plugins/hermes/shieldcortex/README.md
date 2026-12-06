@@ -23,8 +23,17 @@ no approval prompt).
   OpenClaw interceptor and Claude Code hook) still runs. While the API is
   unreachable, its bounded fallback scan blocks the self-protection and
   catastrophic shapes it recognises in every mode, and recognised dangerous
-  shapes while enforcing (the default). In advisory mode, only the recognised
-  self-protection and catastrophic shapes are blocked by the fallback.
+  shapes while enforcing (the default). In advisory mode, the fallback blocks
+  only the recognised self-protection and catastrophic shapes, and a fallback
+  surface it cannot read in full (below). To
+  bound guard evaluation cost, the fallback measures the surface it scans:
+  the command, path, URL and data fields it reads (the same fields for
+  every tool), joined with three spaces, counted in code points. A surface
+  longer than 2,304 code points is blocked while enforcing, with its own
+  size-limit reason ("restore the scanner or submit a smaller task"), not
+  as a pattern match. One longer than 4,096 code points, which the fallback
+  cannot read in full, is blocked in every mode: it fails closed when the
+  guard cannot read the complete fallback surface.
   Anything the fallback does not recognise still fails open — a down scanner
   must not wedge an agent doing normal work. Every degraded decision is logged
   AND leaves a `gate_degraded` entry in the shared

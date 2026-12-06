@@ -11,7 +11,7 @@ python3 -m unittest discover -s plugins/hermes/shieldcortex/tests -p 'test_claim
 ```
 
 - **Claims source:** `README.md` (v2, 5.18), the shieldcortex.ai product copy, `docs/UPDATING.md` (version 5.18.2)
-- **Proof:** `src/__tests__/claims-proof.test.ts` — 35 tests; `plugins/hermes/shieldcortex/tests/test_claims_proof.py` — 12 tests (7 against the real policy module, 5 through the real plugin wiring)
+- **Proof:** `src/__tests__/claims-proof.test.ts` — 40 tests; `plugins/hermes/shieldcortex/tests/test_claims_proof.py` — 12 tests (7 against the real policy module, 5 through the real plugin wiring)
 - **Pillars:** 🧠 Memory (what it *stores*) · 🔓 Recall/ACL (what it *releases*) · 🛡️ Iron Dome (what it *does*, and what the shipped posture does with that) · 🪪 Cards (what the operator is *shown*) · 🌐 Environment Firewall (what it *sees*) · 🧾 Forensics · 🚧 Fleet isolation (who can read whom) · 📣 Reports changes (what it *tells you*)
 
 Fixture identities are neutral (`agent-a`, `agent-b`, `box-a`). Secret-shaped fixtures are
@@ -34,7 +34,8 @@ assembled at runtime so no credential-shaped literal is committed.
 | 10 | A dangerous call classifies as `require_approval`, never `allow`; benign work stays `allow` | README "a suspicious call gets a plain-English card and is held" | C·claim 10 (core verdict) — broad `rm`, `sudo`, force-push all `require_approval/dangerous` with a firing signal; (precision) — `ls && npm test`, a `Read` stay `allow` | ✅ |
 | 10a | **Shipped posture:** Action Guard stays **off until you turn it on**; once on and enforcing, a dangerous call is held and a catastrophic one is a hard stop | README "Where it can block"; site "What it is not: on by default" | C2·claim 10a (shipped default) — the real Claude Code hook, `actionGuard.enabled:false`, emits **no decision for any tier**, dangerous or catastrophic, while the core verdict for the same calls is unchanged; (turned on) — `enabled:true, enforce:true`: dangerous → `ask`, catastrophic → `deny`, benign → no decision | ✅ |
 | 10b | A call that would switch the guard off or change its configuration is held | site "A call it recognises as switching itself off … is held too"; UPDATING 5.4 "self-protection floor" | C·claim 10b (core) — `shieldcortex config --action-guard-disable` is not `allow` and carries `disable-action-guard`; C2·claim 10b (hook) — with the guard on, the same call is `ask` | ✅ |
-| 10c | If the Claude Code hook fails to load, a bounded fallback still blocks recognised catastrophic commands, even with the guard off; unmatched calls stay fail-open | README "Host details and limits"; UPDATING "Claude Code hook fallback" | C2·claim 10c — `shieldcortex hook pre-tool` over an install copy with an unloadable hook and `enabled:false`: `rm -rf /` → `deny`, `ls` → no decision | ✅ |
+| 10c | If the Claude Code hook script, or a helper it imports, fails to load or the hook exits with an error, recognised catastrophic commands still get a specific denial, even with the guard off (every Claude Code build) | README "Host details and limits"; UPDATING "Claude Code hook fallback" | C2·claim 10c (×3: hook script fails to load, static helper fails to load, hook exits with an error) — `shieldcortex hook pre-tool` over an install copy with `enabled:false`: `rm -rf /` → `deny` | ✅ |
+| 10d | On Claude Code 2.1.295 and later (per the Claude Code changelog), when the effective synchronous hook fails, the call is blocked, even with the guard off: the other calls in 10c's cases, and every call while the hook cannot start or answer at all (a generic block, no specific denial); fail-closed is not supported on older builds (upgrade) | README "Host details and limits"; UPDATING "Claude Code hook fallback" | C2·claim 10d (×3, the same three cases) — the shipped PreToolUse entry carries `onFailure: "block"`, and with `enabled:false` the launcher answers `ls` with no decision and a non-zero exit (the failure Claude Code blocks on). Claude Code itself is not run here, and a hook that cannot start or answer is not reproduced: the block is Claude Code's documented handling of a failing hook, taken from its changelog | ✅ |
 | 11 | Environment Firewall detects hidden web injection; enforce redacts before the model sees it (advisory by default) | README Environment Firewall (earlier releases); SKILL.md | D·claim 11 — advisory flags but passes through; enforce withholds/redacts; a clean page is not flagged in either mode | ✅ |
 | 12 | Provenance ledger records read/write/delete with content hashes | SKILL.md; site "audit trail … logged" | E·claim 12 — ledger rows written for each operation, each carrying a content hash | ✅ |
 | 13 | Cross-agent contamination is blocked: peers cannot fetch each other's RESTRICTED rows, cannot become the owner by declaring it, and a web- or tool-sourced write does not bootstrap another agent's `get_context` | SCOPE P4 "zero cross-contamination" | F·claim 13 (×4) — `agent-b` cannot `get_memory`/`recall` `agent-a`'s RESTRICTED row; declared `user:*`/`cli:*` sources are clamped to `cli:mcp`; `web:` and `tool_response:` canaries are absent from both agents' `get_context` | ✅ |
@@ -55,7 +56,7 @@ was the **core verdict** (a dangerous call classifies as `require_approval`), no
 **shipped posture**: since 5.x the shared `actionGuard.enabled` setting defaults to
 `false`, and the Claude Code hook emits no decision for any call while it is off,
 catastrophic included (C2·claim 10a, shipped default). The only config-independent
-protection on that plane is the hook load-failure fallback (claim 10c). The two are now
+protection on that plane is the hook load-failure fallback (claims 10c and 10d). The two are now
 separate rows, each with its own firing test, and the README's "stays off until you turn
 it on" is asserted rather than contradicted. No runtime default changed.
 
@@ -65,7 +66,7 @@ Each new or changed protection was removed once, in source, and the matching pro
 before the source was restored (evidence in the PR that landed this revision): hook
 `enabled` check forced true → claim 10a (turned on) and 10b (hook) fail; forced false →
 claim 10a (shipped default) fails; launcher `launcherCatastrophicMatch` → `false` → 10c
-fails; the `--action-guard-disable` rule removed → 10b (core) fails; `safeTarget`
+fails (10d's call matches nothing either way); the `--action-guard-disable` rule removed → 10b (core) fails; `safeTarget`
 credential withholding removed → 14 fails; `fixedTemplateAction` passing text through →
 15 (egress) fails; config-watch diff discarded → 16 fails; autocheck `changed` detection
 disabled → 17 fails; Hermes `require_approval` never blocking → two of the 18 tests fail.

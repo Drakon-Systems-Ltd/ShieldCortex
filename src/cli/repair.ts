@@ -13,6 +13,7 @@
  *     gateway.
  */
 
+import os from 'os';
 import { ensureNativeBinding } from '../setup/native-binding.js';
 import { secureStatePermissions } from '../setup/state-permissions.js';
 import { getConfigDir } from '../cloud/config.js';
@@ -44,9 +45,11 @@ export const REPAIR_FLAGS = [ALLOW_CONVERSATION_ACCESS_FLAG] as const;
 
 export const REPAIR_HELP = `Usage: shieldcortex repair
 
-Heal a broken install in place. Rebuilds and re-verifies the better-sqlite3
-native binding, reconciles the OpenClaw realtime plugin's install metadata, and
-re-hardens the state-tree permissions. This MUTATES the install.
+Heal a broken install in place. Reconciles the ShieldCortex hooks in an
+already-wired ~/.claude/settings.json (the same step \`setup claude\` and
+\`update\` run), rebuilds and re-verifies the better-sqlite3 native binding,
+reconciles the OpenClaw realtime plugin's install metadata, and re-hardens the
+state-tree permissions. This MUTATES the install.
 
 Options:
       --allow-conversation-access
@@ -87,18 +90,25 @@ export function parseRepairOptions(
  */
 export async function runRepair(
   args: string[] = [],
-  deps: { run?: (options: RepairOptions) => Promise<void>; env?: NodeJS.ProcessEnv } = {},
+  deps: { run?: (options: RepairOptions) => Promise<void>; env?: NodeJS.ProcessEnv; home?: string } = {},
 ): Promise<void> {
   const gate = helpGate(args, REPAIR_HELP, { command: 'repair', known: REPAIR_FLAGS });
   if (gate !== null) {
     process.exitCode = gate;
     return;
   }
-  await (deps.run ?? repairInstall)(parseRepairOptions(args, deps.env ?? process.env));
+  // The CLI entry point: the one place repair reads the operator's home. Only
+  // that home owns this process's ShieldCortex config and watch state.
+  const home = deps.home ?? os.homedir();
+  const ownState = deps.home === undefined;
+  await (deps.run ?? ((options: RepairOptions) => repairInstall(options, home, ownState)))(
+    parseRepairOptions(args, deps.env ?? process.env),
+  );
 }
 
-async function repairInstall(options: RepairOptions): Promise<void> {
+async function repairInstall(options: RepairOptions, home: string, ownState: boolean): Promise<void> {
   process.stdout.write(`\n  ${c('35', '◆')} ${c('1', 'ShieldCortex repair')}\n\n`);
+  await runClaudeHookReconcilePass(home, { ownState });
   process.stdout.write(`  ${c('90', 'Checking the native database engine (better-sqlite3)…')}\n`);
 
   const r = await ensureNativeBinding();
@@ -223,4 +233,28 @@ export function formatEngineFailureDetail(
   }
   out += '\n';
   return out;
+}
+
+/**
+ * First repair pass: when `<home>/.claude/settings.json` already carries a hook
+ * ShieldCortex wrote, run the reconcile `setup claude` and `update` run
+ * (settings-hooks.ts setupHooks), so the drift doctor reports (a missing
+ * onFailure, a short timeout, a bare command path) heals here too. A home with
+ * no such hook is not wired by repair; `shieldcortex setup` asks first. Only
+ * that one home's settings file is read or written. Exported for its test.
+ */
+export async function runClaudeHookReconcilePass(home: string, options: { ownState?: boolean } = {}): Promise<void> {
+  process.stdout.write(`  ${c('90', 'Checking the Claude Code hook entries…')}\n`);
+  try {
+    const { claudeSettingsTarget, reconcileWiredClaudeHooks } = await import('../setup/settings-hooks.js');
+    const target = claudeSettingsTarget(home, options);
+    const ran = reconcileWiredClaudeHooks(target);
+    process.stdout.write(ran
+      ? `  ${c('32', '✓')}  Claude Code hooks: reconciled in ${target.path}\n\n`
+      : `  ${c('90', 'Claude Code hooks: not wired here (run `shieldcortex setup claude` to wire them)')}\n\n`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    process.stdout.write(`  ${c('31', '✗')}  Claude Code hooks: could not reconcile — ${msg}\n\n`);
+    process.exitCode = 1;
+  }
 }
