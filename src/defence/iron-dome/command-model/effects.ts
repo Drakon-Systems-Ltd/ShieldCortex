@@ -339,7 +339,11 @@ export function isCredentialName(name: string): boolean {
   if (parts.length === 0) return false;
   if (parts.length > 1 && NON_SECRET_LAST.has(parts[parts.length - 1]!)) return false;
   return parts.some(p => {
-    const bare = p.replace(/\d+$/, '');
+    // Strip trailing digits with one reverse scan (no regex backtracking on
+    // the synchronous guard path).
+    let end = p.length;
+    while (end > 0 && p.charCodeAt(end - 1) >= 48 && p.charCodeAt(end - 1) <= 57) end--;
+    const bare = p.slice(0, end);
     return SECRET_PARTS.has(bare) || SECRET_SUFFIX_RE.test(bare);
   });
 }
@@ -626,6 +630,8 @@ function namesIn(text: string, names: string[]): string[] {
  *   wget -e/--execute, --config   wgetrc commands (`input = ...`, `base = ...`)
  */
 const SHORT_INDIRECT: Record<ShadowSink, string> = { curl: 'GK', wget: 'iBe' };
+/** The letters GNU Wget accepts after `-n` (`-nv`, `-nc`, `-nd`, `-nH`, `-np`). */
+const WGET_N_VALUE_RE = /^[vcdHp]+$/;
 const LONG_INDIRECT: Record<ShadowSink, readonly string[]> = {
   curl: ['--get', '--url-query', '--config', '--variable'],
   wget: ['--input-file', '--input-metalink', '--base', '--execute', '--config'],
@@ -797,6 +803,15 @@ function urlOperands(sink: ShadowSink, words: WordToken[], names: string[]): str
     const lettersEnd = markerAt >= 0 ? markerAt : a.length;
     let valueStarted = false;
     for (let k = 1; k < lettersEnd; k++) {
+      // GNU Wget's `-n` takes the rest of the cluster (or the next word) as
+      // a set of compound-switch letters (`-nv`, `-nc`, `-nd`, `-nH`, `-np`).
+      // Only an attached, all-literal set of those letters has known arity;
+      // any other shape (`-n v`, `-nO`, `-n$X`) is not guessed.
+      if (sink === 'wget' && a[k] === 'n') {
+        if (!WGET_N_VALUE_RE.test(a.slice(k + 1))) return 'sink-indirect-url';
+        valueStarted = true;
+        break;
+      }
       if (SHORT_INDIRECT[sink].includes(a[k]!)) return 'sink-indirect-url';
       if (SHORT_WITH_VALUE[sink].includes(a[k]!)) {
         if (k === a.length - 1) expectValue = true;
