@@ -457,9 +457,17 @@ type StackProperty = 'stackTraceLimit' | 'prepareStackTrace';
 type StackHost = Record<StackProperty, unknown>;
 
 /**
- * Whether `Error[key]` may be set for one read: a writable data property, or
- * absent while `Error` is extensible. Never an accessor (an accessor may
- * ignore the assignment, or run code), never a read-only property.
+ * Whether `Error[key]` may be set for one read. Exactly two cases are
+ * allowed: an OWN writable data property of `Error`, or an absent own
+ * property while `Error` is extensible. An own accessor (it may ignore the
+ * assignment, or run code) and an own read-only property are refused.
+ *
+ * Only `Error`'s own descriptor is inspected. An inherited accessor put on
+ * the prototype chain by code already inside the gateway process, or
+ * descriptors that such code changes during the read, are inside the
+ * same-process trust: restoration is not promised in that case, and the
+ * callback-ran check in readCallSiteFiles still keeps any output but this
+ * read's own from being used.
  */
 function stackPropertySettable(key: StackProperty): { ok: boolean; had: boolean; saved: unknown } {
   const desc = Object.getOwnPropertyDescriptor(Error, key);
@@ -480,10 +488,11 @@ function restoreStackProperty(key: StackProperty, state: { had: boolean; saved: 
  * The V8 call-site file names of this read, in stack order (null where a
  * frame has no file path), or null when the structured read is not
  * possible. Error.stackTraceLimit and Error.prepareStackTrace are set only
- * when both are writable data properties (or absent on an extensible
- * Error); each change is guarded on its own and only what was changed is
- * restored. The result counts only if THIS read's prepareStackTrace
- * callback actually ran, so an ambient formatter's output is never taken.
+ * when each is an own writable data property of Error or an absent own
+ * property on an extensible Error (stackPropertySettable); each change is
+ * guarded on its own and only what was changed is restored. The result
+ * counts only if THIS read's prepareStackTrace callback actually ran, so
+ * an ambient formatter's output is never taken.
  */
 function readCallSiteFiles(): (string | null)[] | null {
   const limit = stackPropertySettable('stackTraceLimit');
