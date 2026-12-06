@@ -35,6 +35,11 @@
  *     `timeout`, `xargs`, `bash -c`, ...)          -> `wrapper`
  *     (the real client is a later word or a string the mapper does not read;
  *     taking the wrapper as the command would report a false clean record)
+ *   - a statement whose command word holds any expansion placeholder (`$X`,
+ *     `${X}`, `/bin/$X`, `cu$X`; in any statement, after prefix assignments)
+ *                                                 -> `dynamic-command`
+ *     (the executable is only known at run time, so neither an effect nor
+ *     its absence can be read from the statement)
  *
  * PAYLOAD. Enums only. No command text, no variable name, no URL, no host,
  * no span offset and no hash ever enters the record.
@@ -66,7 +71,8 @@ export type ShadowUnresolvedReason =
   | 'control-character'
   | 'placeholder-collision'
   | 'continuation'
-  | 'wrapper';
+  | 'wrapper'
+  | 'dynamic-command';
 
 export interface ShadowEffectsObservation {
   model: typeof SHADOW_EFFECTS_MODEL;
@@ -225,7 +231,9 @@ const wordText = (w: WordToken): string => w.segments.map(s => s.text).join('');
 /**
  * Command words that run another command given in later words or in a string
  * argument. The mapper does not unwrap them: a statement led by one is
- * `unresolved` (`wrapper`), never a clean `resolved`.
+ * `unresolved` (`wrapper`), never a clean `resolved`. A bare `time` is refused
+ * earlier by the lexer (reserved word), but a quoted or path-qualified one
+ * (`/usr/bin/time`) reaches this set, so `time` stays.
  */
 const WRAPPERS: ReadonlySet<string> = new Set([
   'sudo', 'doas', 'su', 'runuser', 'env', 'timeout', 'nohup', 'nice', 'ionice', 'stdbuf', 'setsid',
@@ -235,12 +243,10 @@ const WRAPPERS: ReadonlySet<string> = new Set([
 ]);
 
 function isWrapper(command: string): boolean {
-  if (command.includes(MARKER)) return false;
   return WRAPPERS.has(command.slice(command.lastIndexOf('/') + 1));
 }
 
 function sinkOf(command: string): ShadowSink | null {
-  if (command.includes(MARKER)) return null; // the command itself is a variable: unknown
   const base = command.slice(command.lastIndexOf('/') + 1);
   return base === 'curl' || base === 'wget' ? base : null;
 }
@@ -320,6 +326,9 @@ export function shadowEffectsForCommand(command: string): ShadowEffectsObservati
     const cmd = words.find(w => w.role === 'command');
     if (!cmd) return null;
     const cmdText = wordText(cmd);
+    // The executable itself comes from an expansion: unknown, never a clean
+    // `resolved`. Checked before the wrapper and sink lookups.
+    if (cmdText.includes(MARKER)) return 'dynamic-command';
     if (isWrapper(cmdText)) return 'wrapper';
     const sink = sinkOf(cmdText);
     if (!sink) return null;
