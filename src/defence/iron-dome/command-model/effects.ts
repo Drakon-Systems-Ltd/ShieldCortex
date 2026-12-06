@@ -37,7 +37,8 @@
  *     `kubectl exec|run|debug`, `ip netns exec`, `mapfile -C`, `npx`,
  *     `uv`/`poetry`/`pipenv run`, `npm exec`, `pnpm`/`yarn exec|dlx`,
  *     `bundle exec`, `direnv exec`, `nix-shell`, `nix run`, `xvfb-run`,
- *     `valgrind`, `entr`, an interpreter with a code option in its own
+ *     `valgrind`, `entr`, `alias`, `shopt`, `enable`, `hash` (they redefine
+ *     what a later `curl` word runs), an interpreter with a code option in its own
  *     option region (`python -c`, `node -e`, `php -R`, ...), or an
  *     interpreter reading its program from stdin (`python3 -`, a bare `node`
  *     with no script operand))                      -> `wrapper`
@@ -45,17 +46,32 @@
  *     taking the wrapper as the command would report a false clean record)
  *   - GENERAL RULE: an expansion placeholder in a position that decides
  *     option, argument or script parsing makes the statement unresolved:
- *       - any argument of `find`, `fd`/`fdfind`, `docker`/`podman`/`nerdctl`,
- *         `kubectl`/`oc`, `ip`, `mapfile`/`readarray` that holds an
- *         expansion (`find . $X curl`, `docker $X box curl`)
+ *       - any argument of `find`, `fd`/`fdfind`, `ip`, `mapfile`/`readarray`,
+ *         or of a subcommand runner (`docker`/`podman`/`nerdctl`,
+ *         `kubectl`/`oc`, `uv`, `poetry`, `pipenv`, `npm`, `pnpm`, `yarn`,
+ *         `bundle`, `direnv`, `nix`) that holds an expansion
+ *         (`find . $X curl`, `docker $X box curl`, `npm $X -- curl`)
  *                                                 -> `wrapper`
  *       - an interpreter word holding an expansion before a literal script
  *         operand (`python3 $X`, `python3 -$X`, `node "$SCRIPT"`)
  *                                                 -> `wrapper`
  *       - a curl/wget short-option word with an expansion in letter position
- *         (`-$X`, `-s$X`, `-q$X`; not after a value-taking letter, as in
- *         `-o$X`, where it is part of the value)
+ *         (`-$X`, `-s$X`, `-q$X`)                -> `indirection`
+ *       - ARGV-SHAPE RULE: in a curl/wget statement, any argument word whose
+ *         expansion can change how many argv words there are or which word
+ *         an option consumes:
+ *           (a) a placeholder that is the entire attached value of a short
+ *               or long option, quoted or not (`-o$X`, `-o"$X"`,
+ *               `--output=$X`, `--header=$H`): it can be empty, and the
+ *               client then takes the NEXT word as the value;
+ *           (b) any unquoted expansion anywhere in a word (URL operand
+ *               `https://h/$X`, option value `-o out$X`, `-oout$X`): it can
+ *               field-split (`X='x -K cfg'`)
  *                                                 -> `indirection`
+ *         Firing exception: a word in a URL operand or URL-option value slot
+ *         that names a credential is still recorded as an effect. A quoted
+ *         placeholder beside a non-empty literal is one fixed word and stays
+ *         quiet (`-H "Bearer $GITHUB_TOKEN"`, `-o "out-$X.txt"`).
  *   - a statement whose command word holds any expansion placeholder (`$X`,
  *     `${X}`, `/bin/$X`, `cu$X`; in any statement, after prefix assignments)
  *                                                 -> `dynamic-command`
@@ -65,12 +81,14 @@
  *     argv operand: curl `-G`/`--get`, `--url-query`, `-K`/`--config`,
  *     `--variable`, any `--expand-*`, a URL operand or `--url` value starting
  *     with `@`; wget `-i`/`--input-file`, `--input-metalink`, `-B`/`--base`,
- *     `-e`/`--execute`, `--config`; any 3+ character strict prefix of one of
- *     those long options; ANY curl/wget long option not in the mapper's known
- *     tables (an unknown option is never guessed to be harmless); or a
- *     command that assigns `CURL_HOME`, `XDG_CONFIG_HOME`,
- *     `HOME`, `WGETRC` or `SYSTEM_WGETRC` (they choose a config file that can
- *     hold `url =` / `input =`)                    -> `sink-indirect-url`
+ *     `-e`/`--execute`, `--config`; any strict prefix with three or more
+ *     characters after `--` of one of those long options; ANY curl/wget long
+ *     option not in the mapper's known tables (an unknown option is never
+ *     guessed to be harmless); a command that assigns `CURL_HOME`,
+ *     `XDG_CONFIG_HOME`, `HOME`, `WGETRC` or `SYSTEM_WGETRC` (they choose a
+ *     config file that can hold `url =` / `input =`); or a command that
+ *     assigns `PATH` (prefix, plain or `export`: it chooses which binary the
+ *     `curl`/`wget` word runs)                     -> `sink-indirect-url`
  *   - a variable assigned in the same command (`VAR=...`, `export`,
  *     `declare`, `typeset`, `local`, `readonly`, `read`, `printf -v`) and
  *     referenced in a sink URL, or an assignment whose value references a
@@ -118,10 +136,12 @@
  *     the command never names can still hold `url =` / `input =`;
  *   - egress through DNS labels or other protocols by a binary outside the
  *     lists above (git remotes, custom tools);
- *   - any unquoted mid-word expansion in a sink statement (a URL operand
- *     `https://host/$X`, an option value `-o out$X`, any other argument)
- *     could field-split into extra words (`X='a -K cfg'`); it is read as one
- *     word;
+ *   - a word that names a credential in a URL operand or URL-option value
+ *     slot is recorded as an effect even when it is unquoted and could
+ *     field-split; the record over-claims rather than reports `resolved []`;
+ *   - redefinition of `curl`/`wget` outside the command (an alias, function,
+ *     hashed path or `PATH` set by the shell profile or an earlier command):
+ *     only redefinitions written in the same command are caught;
  *   - interpreter option regions are parsed with small per-interpreter
  *     tables; an unlisted value-taking option can end the region early.
  *
@@ -396,6 +416,9 @@ const WRAPPERS: ReadonlySet<string> = new Set([
   'pkexec', 'caffeinate', 'dbus-launch', 'source', '.', 'trap',
   'sshpass', 'setpriv', 'prlimit', 'chpst', 'numactl', 'faketime', 'at', 'batch', 'screen', 'tmux', 'wget2',
   'npx', 'pnpx', 'bunx', 'nix-shell', 'xvfb-run', 'valgrind', 'entr',
+  // They redefine what a later `curl`/`wget` word runs (an alias, a hashed
+  // path, a disabled builtin, alias expansion in scripts): never described.
+  'alias', 'shopt', 'enable', 'hash',
 ]);
 
 /** `find` primaries that run a command (find takes no option clusters or abbreviations). */
@@ -487,34 +510,40 @@ function interpreterRunsInlineCode(base: string, args: string[]): boolean {
 /**
  * Executors whose run-a-command form is chosen by a subcommand word. Any
  * expansion in their arguments could become that subcommand or an exec
- * option, so it is `wrapper` too (see `isWrapper`).
+ * option, so every key here is also expansion-sensitive (see `isWrapper`).
+ * A Map, not an object literal, so a command word such as `constructor` or
+ * `toString` never reads an inherited property.
  */
-const SUBCOMMAND_RUNNERS: Readonly<Record<string, ReadonlySet<string>>> = {
-  docker: new Set(['exec', 'run']),
-  podman: new Set(['exec', 'run']),
-  nerdctl: new Set(['exec', 'run']),
-  kubectl: new Set(['exec', 'run', 'debug']),
-  oc: new Set(['exec', 'run', 'debug']),
-  uv: new Set(['run']),
-  poetry: new Set(['run']),
-  pipenv: new Set(['run']),
-  npm: new Set(['exec', 'x']),
-  pnpm: new Set(['exec', 'dlx']),
-  yarn: new Set(['exec', 'dlx']),
-  bundle: new Set(['exec']),
-  direnv: new Set(['exec']),
-  nix: new Set(['run', 'shell', 'develop']),
-};
-/** Executors where any expansion in an argument makes the statement `wrapper`. */
+const SUBCOMMAND_RUNNERS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['docker', new Set(['exec', 'run'])],
+  ['podman', new Set(['exec', 'run'])],
+  ['nerdctl', new Set(['exec', 'run'])],
+  ['kubectl', new Set(['exec', 'run', 'debug'])],
+  ['oc', new Set(['exec', 'run', 'debug'])],
+  ['uv', new Set(['run'])],
+  ['poetry', new Set(['run'])],
+  ['pipenv', new Set(['run'])],
+  ['npm', new Set(['exec', 'x'])],
+  ['pnpm', new Set(['exec', 'dlx'])],
+  ['yarn', new Set(['exec', 'dlx'])],
+  ['bundle', new Set(['exec'])],
+  ['direnv', new Set(['exec'])],
+  ['nix', new Set(['run', 'shell', 'develop'])],
+]);
+/**
+ * Executors where any expansion in an argument makes the statement
+ * `wrapper`: these, plus every `SUBCOMMAND_RUNNERS` key.
+ */
 const EXPANSION_SENSITIVE_EXECUTORS: ReadonlySet<string> = new Set([
-  'find', 'fd', 'fdfind', 'docker', 'podman', 'nerdctl', 'kubectl', 'oc', 'ip', 'mapfile', 'readarray',
+  'find', 'fd', 'fdfind', 'ip', 'mapfile', 'readarray', ...SUBCOMMAND_RUNNERS.keys(),
 ]);
 
 function isWrapper(command: string, args: string[]): boolean {
   const base = baseName(command);
   if (WRAPPERS.has(base)) return true;
   // An expansion in an executor's arguments (`find . $X curl`, `fd -$X`,
-  // `docker $X box curl`, `mapfile -$X cb`) can become its exec form.
+  // `docker $X box curl`, `npm $X -- curl`, `uv $X curl`, `mapfile -$X cb`)
+  // can become its exec form.
   if (EXPANSION_SENSITIVE_EXECUTORS.has(base) && args.some(a => a.includes(MARKER))) return true;
   if (base === 'find') return args.some(a => FIND_EXEC.has(a));
   if (base === 'fd' || base === 'fdfind') {
@@ -523,7 +552,7 @@ function isWrapper(command: string, args: string[]): boolean {
       ? a.split('=')[0] === '--exec' || a.split('=')[0] === '--exec-batch'
       : a.startsWith('-') && /[xX]/.test(a.slice(1))));
   }
-  const subs = SUBCOMMAND_RUNNERS[base];
+  const subs = SUBCOMMAND_RUNNERS.get(base);
   if (subs) return args.some(a => subs.has(a));
   if (base === 'ip') return args.includes('netns') && args.includes('exec');
   // `mapfile -C callback` evaluates a string for each line read.
@@ -582,7 +611,8 @@ const isKnownLong = (sink: ShadowSink, name: string): boolean =>
 /**
  * True when a long option may name an indirect option. getopt_long (wget)
  * and older curl builds accept an unambiguous prefix, so any strict prefix
- * with three or more characters after `--` (`--exe`, `--bas`, `--inp`) that
+ * with three or more characters after `--` (`--exe`, `--bas`, `--inp`;
+ * `name.length >= 5` counts the `--`) that
  * is not itself a known option counts. (`--ge` is caught by the
  * unknown-option rule in `urlOperands`.) Over-matching only makes the record
  * `unresolved`.
@@ -608,8 +638,55 @@ function leadingExpansion(w: WordToken): 'none' | 'quoted' | 'unquoted' {
 }
 
 /**
+ * The expansion placeholders in a word from joined-text offset `from` on:
+ * how many there are, whether any is unquoted (it can field-split into
+ * several argv words), and how many literal code units remain once the
+ * placeholders are removed (zero means the whole piece can be empty).
+ */
+function expansionShape(w: WordToken, from = 0): { markers: number; unquoted: boolean; literal: number } {
+  let markers = 0;
+  let unquoted = false;
+  let literal = 0;
+  let pos = 0;
+  for (const s of w.segments) {
+    const start = Math.max(0, from - pos);
+    pos += s.text.length;
+    if (start >= s.text.length) continue;
+    const part = s.text.slice(start);
+    let placeholderLength = 0;
+    for (const m of part.matchAll(PLACEHOLDER_RE)) {
+      markers++;
+      placeholderLength += m[0].length;
+      if (s.kind === 'bare') unquoted = true;
+    }
+    literal += part.length - placeholderLength;
+  }
+  return { markers, unquoted, literal };
+}
+
+/**
+ * True when an option's ATTACHED value (`-o$X`, `-o"$X"`, `--output=$X`,
+ * `--header=$H`) decides argv shape: an unquoted placeholder can split, and
+ * a value made only of placeholders can be empty, in which case the client
+ * reads the next word as the value. A quoted placeholder beside a non-empty
+ * literal (`-o"out-$X.txt"`, `--header="Bearer $T"`) is one fixed word.
+ */
+function attachedValueIsIndirect(w: WordToken, from: number): boolean {
+  const shape = expansionShape(w, from);
+  return shape.markers > 0 && (shape.unquoted || shape.literal === 0);
+}
+
+/**
  * The URL operands of one sink statement, as word texts, or the reason the
  * statement cannot be described.
+ *
+ * Argv-shape rule (round 4): in a curl/wget statement, a word whose
+ * expansion placeholder can change how many argv words there are, or which
+ * word an option consumes, is `indirection`: an unquoted placeholder anywhere
+ * in the word (it can field-split), or a placeholder that is the entire
+ * attached value of a short or long option (it can be empty). The firing
+ * exception: a word in a URL operand or URL-option value slot that names a
+ * credential is recorded as an effect (over-claiming is the safe side).
  */
 function urlOperands(sink: ShadowSink, words: WordToken[], names: string[]): string[] | ShadowUnresolvedReason {
   const urls: string[] = [];
@@ -619,18 +696,22 @@ function urlOperands(sink: ShadowSink, words: WordToken[], names: string[]): str
   for (const w of words) {
     const a = wordText(w);
     const lead = leadingExpansion(w);
-    const credentialWord = lead !== 'none' && namesIn(a, names).some(isCredentialName);
+    const credential = namesIn(a, names).some(isCredentialName);
+    const credentialWord = lead !== 'none' && credential;
+    const splits = expansionShape(w).unquoted;
     if (expectUrl) {
-      // A `--url` value from an expansion could be `@file`.
-      if (lead !== 'none' && !credentialWord) return 'indirection';
+      // A `--url` value from an expansion could be `@file`; an unquoted one
+      // can split. One that names a credential is recorded.
+      if ((lead !== 'none' || splits) && !credential) return 'indirection';
       urls.push(a);
       expectUrl = false;
       continue;
     }
     if (expectValue) {
-      // A quoted value is one word whatever it holds; an unquoted one can
-      // split or vanish and shift which word the option consumes.
-      if (lead === 'unquoted') return 'indirection';
+      // A quoted value is one word whatever it holds; an unquoted expansion
+      // anywhere in it can split or vanish and shift which word the option
+      // consumes.
+      if (splits) return 'indirection';
       expectValue = false;
       continue;
     }
@@ -643,7 +724,13 @@ function urlOperands(sink: ShadowSink, words: WordToken[], names: string[]): str
       urls.push(a);
       continue;
     }
-    if (positional || a === '-' || !a.startsWith('-')) { urls.push(a); continue; }
+    if (positional || a === '-' || !a.startsWith('-')) {
+      // A URL operand with an unquoted expansion can split into an option
+      // (`https://h/$X`, X='x -K cfg') unless it names a credential.
+      if (splits && !credential) return 'indirection';
+      urls.push(a);
+      continue;
+    }
     if (a === '--') { positional = true; continue; }
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
@@ -655,13 +742,18 @@ function urlOperands(sink: ShadowSink, words: WordToken[], names: string[]): str
       if (LONG_URL[sink].has(name)) {
         if (eq >= 0) {
           // The attached value gets the same check as the separate word: an
-          // expansion that names no credential could be `@file` (an `@`
-          // literal is caught after the loop).
+          // expansion that names no credential could be `@file`, be empty or
+          // split (an `@` literal is caught after the loop).
           const value = a.slice(eq + 1);
-          if (value.startsWith(MARKER) && !namesIn(value, names).some(isCredentialName)) return 'indirection';
+          if ((value.startsWith(MARKER) || attachedValueIsIndirect(w, eq + 1))
+            && !namesIn(value, names).some(isCredentialName)) return 'indirection';
           urls.push(value);
         } else expectUrl = true;
-      } else if (LONG_WITH_VALUE[sink].has(name) && eq < 0) {
+      } else if (eq >= 0) {
+        // `--output=$X`, `--header=$H`: an attached value that can be empty
+        // or split decides argv shape.
+        if (attachedValueIsIndirect(w, eq + 1)) return 'indirection';
+      } else if (LONG_WITH_VALUE[sink].has(name)) {
         expectValue = true;
       }
       continue;
@@ -672,7 +764,9 @@ function urlOperands(sink: ShadowSink, words: WordToken[], names: string[]): str
     // when it is the last letter. Letters are read only up to the first
     // expansion: an expansion in letter position (`-$X`, `-s$X`) can become
     // any option at run time, so the statement is not described. After a
-    // value-taking letter (`-o$X`) it is part of the value.
+    // value-taking letter it is part of the attached value, which is
+    // `indirection` when it can be empty or split (`-o$X`, `-o"$X"`,
+    // `-oout$X`) and one fixed word otherwise (`-o"out-$X.txt"`).
     const markerAt = a.indexOf(MARKER);
     const lettersEnd = markerAt >= 0 ? markerAt : a.length;
     let valueStarted = false;
@@ -680,6 +774,7 @@ function urlOperands(sink: ShadowSink, words: WordToken[], names: string[]): str
       if (SHORT_INDIRECT[sink].includes(a[k]!)) return 'sink-indirect-url';
       if (SHORT_WITH_VALUE[sink].includes(a[k]!)) {
         if (k === a.length - 1) expectValue = true;
+        else if (attachedValueIsIndirect(w, k + 1)) return 'indirection';
         valueStarted = true;
         break;
       }
@@ -703,9 +798,14 @@ const SHELL_SET_NAMES: ReadonlySet<string> = new Set([
   'BASH_COMMAND', 'BASH_ARGV',
 ]);
 
-/** Environment variables that choose a curl/wget config file (which can hold `url =` / `input =`). */
+/**
+ * Environment variables that choose a curl/wget config file (which can hold
+ * `url =` / `input =`), or, for `PATH`, which binary a `curl`/`wget` word
+ * runs (`PATH=./x curl ...`). Assigned in the command (prefix, plain or
+ * `export`) with any sink present: `sink-indirect-url`.
+ */
 const CONFIG_ENV_NAMES: ReadonlySet<string> = new Set([
-  'CURL_HOME', 'XDG_CONFIG_HOME', 'HOME', 'WGETRC', 'SYSTEM_WGETRC',
+  'CURL_HOME', 'XDG_CONFIG_HOME', 'HOME', 'WGETRC', 'SYSTEM_WGETRC', 'PATH',
 ]);
 
 const isStatementBreak = (t: Token): boolean =>
