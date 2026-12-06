@@ -8973,6 +8973,8 @@ export function evaluateToolCall(
  * `shadowEffects` field: every other field is copied unchanged, and a throw
  * or a non-object from the observer leaves the field absent. Exported for
  * the fault-containment test, which passes its own observer.
+ *
+ * @internal Test seam only; not part of the public API.
  */
 export function withShadowEffects(
   v: ToolGuardVerdict,

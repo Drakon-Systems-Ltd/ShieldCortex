@@ -13,7 +13,7 @@
  * off. Nothing here is executed; it only calls the classifier.
  */
 import { describe, expect, it } from '@jest/globals';
-import { evaluateToolCall, withShadowEffects } from '../tool-action-guard.js';
+import { classifyFamily, evaluateToolCall, extractCommand, withShadowEffects } from '../tool-action-guard.js';
 import type { ToolGuardOptions, ToolGuardVerdict } from '../tool-action-guard.js';
 import { GUARD_PRECISION_CORPUS } from '../guard-precision-corpus.js';
 import { FROZEN_CORPUS } from './fixtures/adr002/index.js';
@@ -52,19 +52,26 @@ describe('#1065 Phase 2 PR 1 — verdict parity with and without shadowEffects',
     const off = run(row);
     const on = run(row, { shadowEffects: true });
     expect(off).not.toHaveProperty('shadowEffects');
-    expect(strip(on)).toEqual(off);
+    expect(strip(on)).toStrictEqual(off);
   });
 
-  it('the record is present on every exec-family row with a command (the detector is armed)', () => {
-    let observed = 0;
-    for (const row of ROWS) {
-      const on = run(row, { shadowEffects: true });
-      if (on.shadowEffects) {
-        observed++;
-        expect(on.shadowEffects.model).toBe(SHADOW_EFFECTS_MODEL);
-      }
+  // Per row: the record is present exactly when the row is an exec-family
+  // call with a non-empty command, and absent on every other row.
+  it.each(ROWS.map(r => [r.id, r] as const))('%s: record present iff exec-family with a command (the detector is armed)', (_id, row) => {
+    const eligible = classifyFamily(row.tool) === 'exec' && extractCommand(row.args).length > 0;
+    const on = run(row, { shadowEffects: true });
+    if (eligible) {
+      expect(on).toHaveProperty('shadowEffects');
+      expect(on.shadowEffects!.model).toBe(SHADOW_EFFECTS_MODEL);
+    } else {
+      expect(on).not.toHaveProperty('shadowEffects');
     }
-    expect(observed).toBeGreaterThan(100);
+  });
+
+  it('the eligible rows are non-trivial', () => {
+    const eligible = ROWS.filter(r => classifyFamily(r.tool) === 'exec' && extractCommand(r.args).length > 0);
+    expect(eligible.length).toBeGreaterThan(100);
+    expect(ROWS.length - eligible.length).toBeGreaterThan(0);
   });
 });
 

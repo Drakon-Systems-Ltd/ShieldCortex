@@ -27,6 +27,14 @@
  *   - source already containing the placeholder marker
  *                                                 -> `placeholder-collision`
  *   - compound grammar, comments, reserved words  -> `compound-grammar` (lexer)
+ *   - a backslash-newline continuation outside single quotes
+ *                                                 -> `continuation`
+ *     (the pre-pass reads names before the shell would join the lines, so a
+ *     name split across a continuation would be recorded partially)
+ *   - a statement whose command word is a known wrapper (`sudo`, `env`,
+ *     `timeout`, `xargs`, `bash -c`, ...)          -> `wrapper`
+ *     (the real client is a later word or a string the mapper does not read;
+ *     taking the wrapper as the command would report a false clean record)
  *
  * PAYLOAD. Enums only. No command text, no variable name, no URL, no host,
  * no span offset and no hash ever enters the record.
@@ -53,7 +61,12 @@ export interface ShadowEffect {
   position: ShadowPosition;
 }
 
-export type ShadowUnresolvedReason = UnresolvedReason | 'control-character' | 'placeholder-collision';
+export type ShadowUnresolvedReason =
+  | UnresolvedReason
+  | 'control-character'
+  | 'placeholder-collision'
+  | 'continuation'
+  | 'wrapper';
 
 export interface ShadowEffectsObservation {
   model: typeof SHADOW_EFFECTS_MODEL;
@@ -107,6 +120,11 @@ export function placeholderPrepass(source: string): Prepassed | { reason: Shadow
       // the lexer applies the real escape rules).
       const next = source[i + 1];
       if (next !== undefined && isRefusedControl(next.charCodeAt(0))) return { reason: 'control-character' };
+      // A backslash-newline outside single quotes is a line continuation: the
+      // shell deletes the pair before it reads names, so `$AB\<newline>CD`
+      // names `ABCD`. Names here were read before that join, so the whole
+      // command is not described rather than recorded with a partial name.
+      if (next === '\n') return { reason: 'continuation' };
       out.push(c, next ?? '');
       i += next === undefined ? 1 : 2;
       continue;
@@ -204,6 +222,23 @@ const LONG_WITH_VALUE: Record<ShadowSink, ReadonlySet<string>> = {
 
 const wordText = (w: WordToken): string => w.segments.map(s => s.text).join('');
 
+/**
+ * Command words that run another command given in later words or in a string
+ * argument. The mapper does not unwrap them: a statement led by one is
+ * `unresolved` (`wrapper`), never a clean `resolved`.
+ */
+const WRAPPERS: ReadonlySet<string> = new Set([
+  'sudo', 'doas', 'su', 'runuser', 'env', 'timeout', 'nohup', 'nice', 'ionice', 'stdbuf', 'setsid',
+  'chroot', 'command', 'builtin', 'exec', 'eval', 'xargs', 'time', 'watch', 'unbuffer', 'flock',
+  'strace', 'ltrace', 'torsocks', 'proxychains', 'proxychains4', 'busybox', 'parallel',
+  'bash', 'sh', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'fish',
+]);
+
+function isWrapper(command: string): boolean {
+  if (command.includes(MARKER)) return false;
+  return WRAPPERS.has(command.slice(command.lastIndexOf('/') + 1));
+}
+
 function sinkOf(command: string): ShadowSink | null {
   if (command.includes(MARKER)) return null; // the command itself is a variable: unknown
   const base = command.slice(command.lastIndexOf('/') + 1);
@@ -273,18 +308,21 @@ export function shadowEffectsForCommand(command: string): ShadowEffectsObservati
   const effects: ShadowEffect[] = [];
   const seen = new Set<string>();
   let statement: WordToken[] = [];
-  const flush = (): boolean => {
+  /** Records the statement's effects; returns a reason when it cannot be described. */
+  const flush = (): ShadowUnresolvedReason | null => {
     const words = statement;
     statement = [];
     for (const w of words) {
       // `$X=y` is a command word in the shell, not an assignment; the lexer
       // cannot tell, so the statement is not described.
-      if (w.role === 'assignment' && (w.assignmentName ?? '').includes(MARKER)) return false;
+      if (w.role === 'assignment' && (w.assignmentName ?? '').includes(MARKER)) return 'expansion';
     }
     const cmd = words.find(w => w.role === 'command');
-    if (!cmd) return true;
-    const sink = sinkOf(wordText(cmd));
-    if (!sink) return true;
+    if (!cmd) return null;
+    const cmdText = wordText(cmd);
+    if (isWrapper(cmdText)) return 'wrapper';
+    const sink = sinkOf(cmdText);
+    if (!sink) return null;
     const args = words.filter(w => w.role === 'argument' && w.span.start > cmd.span.start).map(wordText);
     for (const url of urlOperands(sink, args)) {
       if (!namesIn(url, pre.names).some(isCredentialName)) continue;
@@ -293,12 +331,16 @@ export function shadowEffectsForCommand(command: string): ShadowEffectsObservati
       seen.add(key);
       effects.push({ kind: 'env-credential-egress', sink, position: 'url' });
     }
-    return true;
+    return null;
   };
   for (const t of lexed.tokens) {
     if (t.kind === 'word') statement.push(t);
-    else if (isStatementBreak(t) && !flush()) return { ...base, outcome: 'unresolved', reason: 'expansion', effects: [] };
+    else if (isStatementBreak(t)) {
+      const reason = flush();
+      if (reason) return { ...base, outcome: 'unresolved', reason, effects: [] };
+    }
   }
-  if (!flush()) return { ...base, outcome: 'unresolved', reason: 'expansion', effects: [] };
+  const reason = flush();
+  if (reason) return { ...base, outcome: 'unresolved', reason, effects: [] };
   return { ...base, outcome: 'resolved', effects };
 }
