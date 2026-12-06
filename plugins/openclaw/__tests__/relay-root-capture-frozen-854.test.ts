@@ -63,7 +63,8 @@ afterAll(() => {
 function run(mode: string, nodeFlags: string[] = []) {
   const child = spawnSync(process.execPath, [...nodeFlags, driver, mode], {
     encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL',
-    env: { ...process.env, HOME: join(dir, 'home'), NODE_OPTIONS: '' },
+    // USERPROFILE too: os.homedir() reads it on Windows instead of HOME.
+    env: { ...process.env, HOME: join(dir, 'home'), USERPROFILE: join(dir, 'home'), NODE_OPTIONS: '' },
   });
   expect(child.signal).toBeNull();
   expect(child.status).toBe(0);
