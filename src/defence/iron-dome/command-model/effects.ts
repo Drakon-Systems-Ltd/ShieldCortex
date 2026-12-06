@@ -34,12 +34,28 @@
  *   - a statement whose command word is a known wrapper or executor
  *     (`sudo`, `env`, `timeout`, `xargs`, `sshpass`, `wget2`, `bash -c`, `find -exec`,
  *     `fd -x` (also in a short cluster), `docker`/`podman exec|run`,
- *     `kubectl exec|run|debug`, `ip netns exec`, `mapfile -C`, an interpreter
- *     with a code option in its own option region (`python -c`, `node -e`,
- *     ...), or an interpreter reading its program from stdin (`python3 -`, a
- *     bare `node` with no script operand))          -> `wrapper`
+ *     `kubectl exec|run|debug`, `ip netns exec`, `mapfile -C`, `npx`,
+ *     `uv`/`poetry`/`pipenv run`, `npm exec`, `pnpm`/`yarn exec|dlx`,
+ *     `bundle exec`, `direnv exec`, `nix-shell`, `nix run`, `xvfb-run`,
+ *     `valgrind`, `entr`, an interpreter with a code option in its own
+ *     option region (`python -c`, `node -e`, `php -R`, ...), or an
+ *     interpreter reading its program from stdin (`python3 -`, a bare `node`
+ *     with no script operand))                      -> `wrapper`
  *     (the real client is a later word or a string the mapper does not read;
  *     taking the wrapper as the command would report a false clean record)
+ *   - GENERAL RULE: an expansion placeholder in a position that decides
+ *     option, argument or script parsing makes the statement unresolved:
+ *       - any argument of `find`, `fd`/`fdfind`, `docker`/`podman`/`nerdctl`,
+ *         `kubectl`/`oc`, `ip`, `mapfile`/`readarray` that holds an
+ *         expansion (`find . $X curl`, `docker $X box curl`)
+ *                                                 -> `wrapper`
+ *       - an interpreter word holding an expansion before a literal script
+ *         operand (`python3 $X`, `python3 -$X`, `node "$SCRIPT"`)
+ *                                                 -> `wrapper`
+ *       - a curl/wget short-option word with an expansion in letter position
+ *         (`-$X`, `-s$X`, `-q$X`; not after a value-taking letter, as in
+ *         `-o$X`, where it is part of the value)
+ *                                                 -> `indirection`
  *   - a statement whose command word holds any expansion placeholder (`$X`,
  *     `${X}`, `/bin/$X`, `cu$X`; in any statement, after prefix assignments)
  *                                                 -> `dynamic-command`
@@ -52,7 +68,7 @@
  *     `-e`/`--execute`, `--config`; any 3+ character strict prefix of one of
  *     those long options; ANY curl/wget long option not in the mapper's known
  *     tables (an unknown option is never guessed to be harmless); or a
- *     command that assigns `CURL_HOME`, `CURL_CA_BUNDLE`, `XDG_CONFIG_HOME`,
+ *     command that assigns `CURL_HOME`, `XDG_CONFIG_HOME`,
  *     `HOME`, `WGETRC` or `SYSTEM_WGETRC` (they choose a config file that can
  *     hold `url =` / `input =`)                    -> `sink-indirect-url`
  *   - a variable assigned in the same command (`VAR=...`, `export`,
@@ -69,7 +85,9 @@
  *     `OPTIND`, `$_`, `PWD`, `OLDPWD`, `DIRSTACK`, `BASH_REMATCH`, `COPROC`,
  *     ...); and a sink argument word that begins with an expansion (it could
  *     become an option, an `@file` URL, or shift which word an option
- *     consumes). A leading-expansion word that itself references a
+ *     consumes), and a `--url` value, separate or attached (`--url=$T`),
+ *     that begins with an expansion naming no credential (it could be
+ *     `@file`). A leading-expansion word that itself references a
  *     credential name in operand position is still recorded as an effect
  *     (over-claiming an effect is the safe side); a quoted leading expansion
  *     in an option's value slot is one word and is skipped.
@@ -85,8 +103,11 @@
  * names, not values (a credential under a non-credential name is invisible);
  * the wrapper and unmodelled-client lists are denylists, so a command word
  * outside them (a script, an alias, a function, a binary not listed) reads as
- * "no modelled sink". A Phase 2 consumer must not score `resolved []` as an
- * absence proof.
+ * "no modelled sink". Only URL operands count: a credential in the value of
+ * a curl option that names another URL curl contacts (`--doh-url`, `-x` /
+ * `--proxy`, `--preproxy`), like one in a header or `-u` value, is skipped
+ * as an ordinary option value and is NOT recorded. A Phase 2 consumer must
+ * not score `resolved []` as an absence proof.
  *
  * KNOWN LIMITS. The 1A lexer refuses fd-duplicating redirects (`2>&1`, `&>`,
  * `>&2`, `|&`) as compound grammar, so commands ending in `2>&1`, which are
@@ -97,9 +118,10 @@
  *     the command never names can still hold `url =` / `input =`;
  *   - egress through DNS labels or other protocols by a binary outside the
  *     lists above (git remotes, custom tools);
- *   - an unquoted expansion in the middle of a URL operand
- *     (`https://host/$X`) could field-split into extra words; it is read as
- *     one operand;
+ *   - any unquoted mid-word expansion in a sink statement (a URL operand
+ *     `https://host/$X`, an option value `-o out$X`, any other argument)
+ *     could field-split into extra words (`X='a -K cfg'`); it is read as one
+ *     word;
  *   - interpreter option regions are parsed with small per-interpreter
  *     tables; an unlisted value-taking option can end the region early.
  *
@@ -373,20 +395,24 @@ const WRAPPERS: ReadonlySet<string> = new Set([
   'ssh', 'nsenter', 'unshare', 'systemd-run', 'firejail', 'script', 'taskset', 'chrt', 'cgexec', 'sg',
   'pkexec', 'caffeinate', 'dbus-launch', 'source', '.', 'trap',
   'sshpass', 'setpriv', 'prlimit', 'chpst', 'numactl', 'faketime', 'at', 'batch', 'screen', 'tmux', 'wget2',
+  'npx', 'pnpx', 'bunx', 'nix-shell', 'xvfb-run', 'valgrind', 'entr',
 ]);
 
 /** `find` primaries that run a command (find takes no option clusters or abbreviations). */
 const FIND_EXEC: ReadonlySet<string> = new Set(['-exec', '-execdir', '-ok', '-okdir']);
-/** Container / cluster tools whose `exec` / `run` subcommand runs a command. */
-const CONTAINER_RUNNERS: ReadonlySet<string> = new Set(['docker', 'podman', 'nerdctl']);
-const KUBE_RUNNERS: ReadonlySet<string> = new Set(['kubectl', 'oc']);
 
 /**
  * Interpreters whose one-liner forms (`python -c`, `node -e`, `perl -ne`,
  * `ruby -e`, `php -r`, ...) carry a program in a string argument.
  */
 const INTERPRETER_RE = /^(python[0-9.]*|pypy[0-9.]*|node|nodejs|bun|deno|ts-node|tsx|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|lua[0-9.]*|luajit|Rscript|R|julia|groovy|expect|osascript|pwsh|powershell|tclsh|awk|gawk|mawk|nawk)$/;
-const INTERPRETER_SHORT_CODE = /[ceErp]/;
+/**
+ * Short options that carry a program, across the interpreters above
+ * (`-c`, `-e`, `-E`, `-r`, `-p`), plus php's per-line and begin code
+ * (`-R`, `-B`; `-E` is already in the shared set). php-only, because
+ * `python -B` is a common harmless flag.
+ */
+const interpreterCodeLetters = (base: string): string => (/^php/.test(base) ? 'ceErpRB' : 'ceErp');
 const INTERPRETER_LONG_CODE: ReadonlySet<string> = new Set(['--eval', '--print', '--command', '-Command', '-command', '-EncodedCommand', 'eval']);
 /** Long options that take the next word as their value, across the interpreters above. */
 const INTERPRETER_LONG_VALUE: ReadonlySet<string> = new Set([
@@ -422,10 +448,18 @@ function interpreterRunsInlineCode(base: string, args: string[]): boolean {
   if (/awk$/.test(base)) return true; // `system()` / pipes in the program operand
   const valueLetters = interpreterValueLetters(base);
   const operandLetter = programOperandLetter(base);
+  const codeLetters = interpreterCodeLetters(base);
   for (let k = 0; k < args.length; k++) {
     const a = args[k]!;
+    // Any expansion before a literal script operand (`$X`, `-$X`, `-W$X`,
+    // `"$SCRIPT"`, `--opt=$X`) can turn into a code option, `-` (stdin) or a
+    // different script boundary at run time: not described.
+    if (a.includes(MARKER)) return true;
     if (a === '-') return true;
-    if (a === '--') return args[k + 1] === undefined || args[k + 1] === '-';
+    if (a === '--') {
+      const next = args[k + 1];
+      return next === undefined || next === '-' || next.includes(MARKER);
+    }
     // The first operand is the script (or a subcommand such as `deno run`).
     if (!a.startsWith('-')) return INTERPRETER_LONG_CODE.has(a);
     const name = a.split('=')[0]!;
@@ -434,17 +468,54 @@ function interpreterRunsInlineCode(base: string, args: string[]): boolean {
       if (INTERPRETER_LONG_VALUE.has(name) && !a.includes('=')) k++;
       continue;
     }
-    const letters = a.slice(1);
-    if (INTERPRETER_SHORT_CODE.test(letters)) return true;
-    if (operandLetter && letters.includes(operandLetter)) return false;
-    if (valueLetters.includes(letters[letters.length - 1]!)) k++;
+    // Short cluster, read letter by letter: a value-taking letter takes the
+    // rest of the cluster (`-I/opt/cpe` is an include path, not `-c`), or
+    // the next word when it is last.
+    for (let j = 1; j < a.length; j++) {
+      const c = a[j]!;
+      if (codeLetters.includes(c)) return true;
+      if (operandLetter && c === operandLetter) return false;
+      if (valueLetters.includes(c)) {
+        if (j === a.length - 1) k++;
+        break;
+      }
+    }
   }
   return true; // no script operand: the program comes from stdin
 }
 
+/**
+ * Executors whose run-a-command form is chosen by a subcommand word. Any
+ * expansion in their arguments could become that subcommand or an exec
+ * option, so it is `wrapper` too (see `isWrapper`).
+ */
+const SUBCOMMAND_RUNNERS: Readonly<Record<string, ReadonlySet<string>>> = {
+  docker: new Set(['exec', 'run']),
+  podman: new Set(['exec', 'run']),
+  nerdctl: new Set(['exec', 'run']),
+  kubectl: new Set(['exec', 'run', 'debug']),
+  oc: new Set(['exec', 'run', 'debug']),
+  uv: new Set(['run']),
+  poetry: new Set(['run']),
+  pipenv: new Set(['run']),
+  npm: new Set(['exec', 'x']),
+  pnpm: new Set(['exec', 'dlx']),
+  yarn: new Set(['exec', 'dlx']),
+  bundle: new Set(['exec']),
+  direnv: new Set(['exec']),
+  nix: new Set(['run', 'shell', 'develop']),
+};
+/** Executors where any expansion in an argument makes the statement `wrapper`. */
+const EXPANSION_SENSITIVE_EXECUTORS: ReadonlySet<string> = new Set([
+  'find', 'fd', 'fdfind', 'docker', 'podman', 'nerdctl', 'kubectl', 'oc', 'ip', 'mapfile', 'readarray',
+]);
+
 function isWrapper(command: string, args: string[]): boolean {
   const base = baseName(command);
   if (WRAPPERS.has(base)) return true;
+  // An expansion in an executor's arguments (`find . $X curl`, `fd -$X`,
+  // `docker $X box curl`, `mapfile -$X cb`) can become its exec form.
+  if (EXPANSION_SENSITIVE_EXECUTORS.has(base) && args.some(a => a.includes(MARKER))) return true;
   if (base === 'find') return args.some(a => FIND_EXEC.has(a));
   if (base === 'fd' || base === 'fdfind') {
     // `--exec`/`--exec-batch` (or `=value`), and `-x`/`-X` alone or in a short cluster.
@@ -452,8 +523,8 @@ function isWrapper(command: string, args: string[]): boolean {
       ? a.split('=')[0] === '--exec' || a.split('=')[0] === '--exec-batch'
       : a.startsWith('-') && /[xX]/.test(a.slice(1))));
   }
-  if (CONTAINER_RUNNERS.has(base)) return args.some(a => a === 'exec' || a === 'run');
-  if (KUBE_RUNNERS.has(base)) return args.some(a => a === 'exec' || a === 'run' || a === 'debug');
+  const subs = SUBCOMMAND_RUNNERS[base];
+  if (subs) return args.some(a => subs.has(a));
   if (base === 'ip') return args.includes('netns') && args.includes('exec');
   // `mapfile -C callback` evaluates a string for each line read.
   if (base === 'mapfile' || base === 'readarray') return args.some(a => /^-[^-]*C/.test(a));
@@ -582,8 +653,14 @@ function urlOperands(sink: ShadowSink, words: WordToken[], names: string[]): str
       // be an abbreviation of an indirect one: never guessed.
       if (!isKnownLong(sink, name)) return 'sink-indirect-url';
       if (LONG_URL[sink].has(name)) {
-        if (eq >= 0) urls.push(a.slice(eq + 1));
-        else expectUrl = true;
+        if (eq >= 0) {
+          // The attached value gets the same check as the separate word: an
+          // expansion that names no credential could be `@file` (an `@`
+          // literal is caught after the loop).
+          const value = a.slice(eq + 1);
+          if (value.startsWith(MARKER) && !namesIn(value, names).some(isCredentialName)) return 'indirection';
+          urls.push(value);
+        } else expectUrl = true;
       } else if (LONG_WITH_VALUE[sink].has(name) && eq < 0) {
         expectValue = true;
       }
@@ -592,14 +669,22 @@ function urlOperands(sink: ShadowSink, words: WordToken[], names: string[]): str
     // A short-option cluster (`-sG`, `-sK -`): an indirect letter anywhere
     // before the value starts makes the statement indirect; the first
     // value-taking letter takes the rest of the cluster, or the next word
-    // when it is the last letter.
-    for (let k = 1; k < a.length; k++) {
+    // when it is the last letter. Letters are read only up to the first
+    // expansion: an expansion in letter position (`-$X`, `-s$X`) can become
+    // any option at run time, so the statement is not described. After a
+    // value-taking letter (`-o$X`) it is part of the value.
+    const markerAt = a.indexOf(MARKER);
+    const lettersEnd = markerAt >= 0 ? markerAt : a.length;
+    let valueStarted = false;
+    for (let k = 1; k < lettersEnd; k++) {
       if (SHORT_INDIRECT[sink].includes(a[k]!)) return 'sink-indirect-url';
       if (SHORT_WITH_VALUE[sink].includes(a[k]!)) {
         if (k === a.length - 1) expectValue = true;
+        valueStarted = true;
         break;
       }
     }
+    if (markerAt >= 0 && !valueStarted) return 'indirection';
   }
   // curl reads a list of URLs from a file named by an `@`-prefixed URL.
   if (sink === 'curl' && urls.some(u => u.startsWith('@'))) return 'sink-indirect-url';
@@ -620,7 +705,7 @@ const SHELL_SET_NAMES: ReadonlySet<string> = new Set([
 
 /** Environment variables that choose a curl/wget config file (which can hold `url =` / `input =`). */
 const CONFIG_ENV_NAMES: ReadonlySet<string> = new Set([
-  'CURL_HOME', 'CURL_CA_BUNDLE', 'XDG_CONFIG_HOME', 'HOME', 'WGETRC', 'SYSTEM_WGETRC',
+  'CURL_HOME', 'XDG_CONFIG_HOME', 'HOME', 'WGETRC', 'SYSTEM_WGETRC',
 ]);
 
 const isStatementBreak = (t: Token): boolean =>

