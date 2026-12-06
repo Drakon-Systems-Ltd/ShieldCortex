@@ -13,6 +13,7 @@
  * Nothing here spawns `openclaw` or `npm`: every refusal below happens before
  * the first child, and the publication check is answered through its seam.
  */
+import Database from 'better-sqlite3';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -20,6 +21,29 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import { repairOpenClawPlugin, __setRealtimePublishCheckForTest, confirmRealtimePluginPublishedSync } from '../openclaw.js';
 import { __runQuietForTest } from '../../cli/update.js';
 import { parseNpmViewVersion } from '../openclaw-plugin-spec.js';
+import { __setManagedPinHomeProbeForTest } from '../../integrations/openclaw-plugin-state.js';
+import { nativeIndex } from '../../__tests__/support/openclaw-index-fixture.js';
+import { pluginManifestText, pluginPackageText } from '../../__tests__/support/openclaw-plugin-metadata-fixture.js';
+
+// PR A r8 (Opus NIT-4): the managed-pin home decision reads an agreeing probe
+// (the OS and invoking-user homes are this suite's home), so the healable
+// fixtures do not depend on the host — run as root, the real lookup scans
+// /home. Tests that exercise the real lookup restore it (null).
+const agreeingHomeProbe = {
+  osHome: (): string => os.homedir(),
+  invokingHome: (): string => os.homedir(),
+  hasOpenClaw: (h: string): boolean | 'unknown' => {
+    try {
+      fs.statSync(path.join(h, '.openclaw'));
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      return code === 'ENOENT' || code === 'ENOTDIR' ? false : 'unknown';
+    }
+  },
+};
+beforeEach(() => __setManagedPinHomeProbeForTest(agreeingHomeProbe));
+afterEach(() => __setManagedPinHomeProbeForTest(null));
 
 const ID = 'shieldcortex-realtime';
 const PKG = '@drakon-systems/shieldcortex-realtime';
@@ -29,6 +53,7 @@ const SELF = (): string => JSON.parse(
 
 let home: string;
 let prevHome: string | undefined;
+let prevOsHome: string | undefined;
 let prevExit: typeof process.exitCode;
 let out: string[];
 
@@ -37,6 +62,13 @@ beforeEach(() => {
   fs.mkdirSync(path.join(home, '.openclaw', 'plugins'), { recursive: true });
   prevHome = process.env.OPENCLAW_HOME;
   process.env.OPENCLAW_HOME = home;
+  // PR A r6 (envelope a): the managed-pin step certifies only OpenClaw's
+  // default home, so HOME is this test's home too (restored after).
+  prevOsHome = process.env.HOME;
+  process.env.HOME = home;
+  // PR A r7: the OS home is a candidate in the one home decision; under Jest
+  // os.homedir() would read the runner's real env, so it reads HOME (POSIX).
+  jest.spyOn(os, 'homedir').mockImplementation(() => process.env.HOME ?? '');
   prevExit = process.exitCode;
   process.exitCode = undefined;
   out = [];
@@ -53,6 +85,8 @@ afterEach(() => {
   jest.restoreAllMocks();
   if (prevHome === undefined) delete process.env.OPENCLAW_HOME;
   else process.env.OPENCLAW_HOME = prevHome;
+  if (prevOsHome === undefined) delete process.env.HOME;
+  else process.env.HOME = prevOsHome;
   process.exitCode = prevExit;
   fs.rmSync(home, { recursive: true, force: true });
 });
@@ -67,17 +101,37 @@ const extensionCopy = (version: string): string => {
   const dir = path.join(home, '.openclaw', 'extensions', ID);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'index.js'), '');
-  fs.writeFileSync(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version }));
+  fs.writeFileSync(path.join(dir, 'openclaw.plugin.json'), pluginManifestText(version));
   return dir;
 };
-/** An npm project install OpenClaw records (installs.json) at `version`. */
+/**
+ * An npm project install OpenClaw records at `version`: its install index row
+ * (PR A r6, envelope d: the managed-pin step selects only from that row), the
+ * retired installs.json record, and (r7) a config that enables it.
+ */
 const recordedNpmInstall = (version: string, extra: Record<string, unknown> = {}): string => {
   const root = path.join(home, '.openclaw', 'npm', 'projects', 'drakon-systems-shieldcortex-realtime-abc');
   const dir = path.join(root, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version }));
+  fs.writeFileSync(path.join(dir, 'package.json'), pluginPackageText(version));
+  // PR A r22 (Sol r20 B1): a realistic copy carries its plugin manifest, whose id names this plugin.
+  fs.writeFileSync(path.join(dir, 'openclaw.plugin.json'), pluginManifestText(version));
   fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'project', dependencies: { [PKG]: version }, ...extra }));
   writeJson('plugins/installs.json', { installRecords: { [ID]: { source: 'npm', installPath: dir } } });
+  // PR A r7 (Sol B2): the managed-pin step certifies only with a config file.
+  writeJson('openclaw.json', { plugins: { allow: [ID], entries: { [ID]: { enabled: true } } } });
+  const dbPath = path.join(home, '.openclaw', 'state', 'openclaw.sqlite');
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new Database(dbPath);
+  try {
+    db.prepare('CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER)').run();
+    db.prepare('INSERT INTO config_machine_state VALUES (?, ?, 1)').run('plugins.installedIndex', JSON.stringify({
+      revision: 1,
+      index: nativeIndex({ generatedAtMs: 1, installRecords: { [ID]: { source: 'npm', version, installPath: dir } }, plugins: [{ pluginId: ID, enabled: true, rootDir: dir }] }),
+    }));
+  } finally {
+    db.close();
+  }
   return dir;
 };
 const said = (): string => out.join('\n');
@@ -215,12 +269,17 @@ describe('managed-pin heal — a failure reaches the exit code', () => {
     // …but the plugin is a linked checkout, so the heal refuses to reinstall over it.
     const checkout = path.join(home, 'src', 'ShieldCortex', 'plugins', 'openclaw');
     fs.mkdirSync(checkout, { recursive: true });
-    fs.writeFileSync(path.join(checkout, 'package.json'), JSON.stringify({ name: PKG, version: SELF() }));
+    fs.writeFileSync(path.join(checkout, 'package.json'), pluginPackageText(SELF()));
     writeJson('openclaw.json', { plugins: { load: { paths: [checkout] } } });
 
     await repairOpenClawPlugin();
 
-    expect(said()).toMatch(/✗ Realtime plugin left alone — the plugin is a linked install/);
+    // PR A r6 (envelope c): the checkout is reached through plugins.load.paths,
+    // and any configured load path makes the managed-pin selection unknown —
+    // still refused before any change, and still exit 1. PR A r25 (Sol r23
+    // B2): no stand-in manifest is re-read for an unknown selection, so it is
+    // "could not be checked" rather than the replacement preflight's refusal.
+    expect(said()).toMatch(/✗ The managed pins could not be checked: could not tell which copy OpenClaw selected: ~\/\.openclaw\/openclaw\.json sets plugins\.load\.paths; OpenClaw loads plugins from configured paths ahead of installed copies, and this check does not follow them, so nothing was changed\./);
     expect(said()).toMatch(/No duplicate shieldcortex-realtime installs detected/);
     expect(process.exitCode).toBe(1);
   });
