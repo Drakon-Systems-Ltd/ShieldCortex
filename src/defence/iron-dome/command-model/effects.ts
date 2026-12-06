@@ -40,6 +40,33 @@
  *                                                 -> `dynamic-command`
  *     (the executable is only known at run time, so neither an effect nor
  *     its absence can be read from the statement)
+ *   - a curl/wget statement whose URL can come from somewhere other than an
+ *     argv operand: curl `-G`/`--get`, `--url-query`, `-K`/`--config`,
+ *     `--variable`, any `--expand-*`; wget `-i`/`--input-file`, `-B`/`--base`,
+ *     `-e`/`--execute`, `--config`                 -> `sink-indirect-url`
+ *   - a variable assigned in the same command (`VAR=...`, `export`,
+ *     `declare`, `typeset`, `local`, `readonly`, `read`, `printf -v`) and
+ *     referenced in a sink URL, or an assignment whose value references a
+ *     credential-named variable while any sink is present
+ *                                                 -> `indirection`
+ *     (conservative: no taint tracking, just "the URL may carry a value the
+ *     mapper did not see")
+ *   - a network client the mapper does not model (`http`/`https` (HTTPie),
+ *     `xh`, `aria2c`, `nc`, `ncat`, `netcat`, `socat`) -> `unmodelled-sink`
+ *
+ * WHAT `resolved` MEANS. `outcome: 'resolved'` with `effects: []` means only:
+ * "no modelled curl/wget argv statement has a credential-named reference in a
+ * URL operand". It is NOT a proof of no credential egress. The mapper reads
+ * names, not values (a credential under a non-credential name is invisible);
+ * the wrapper and unmodelled-client lists are denylists, so a command word
+ * outside them (a script, an alias, a function, a binary not listed) reads as
+ * "no modelled sink". A Phase 2 consumer must not score `resolved []` as an
+ * absence proof.
+ *
+ * KNOWN LIMIT. The 1A lexer refuses fd-duplicating redirects (`2>&1`, `&>`,
+ * `>&2`, `|&`) as compound grammar, so commands ending in `2>&1`, which are
+ * common, are `unresolved` (`compound-grammar`). Safe direction, but it keeps
+ * the shadow resolved rate low; read Phase 2 metrics with that in mind.
  *
  * PAYLOAD. Enums only. No command text, no variable name, no URL, no host,
  * no span offset and no hash ever enters the record.
@@ -72,10 +99,20 @@ export type ShadowUnresolvedReason =
   | 'placeholder-collision'
   | 'continuation'
   | 'wrapper'
-  | 'dynamic-command';
+  | 'dynamic-command'
+  | 'sink-indirect-url'
+  | 'indirection'
+  | 'unmodelled-sink';
 
 export interface ShadowEffectsObservation {
   model: typeof SHADOW_EFFECTS_MODEL;
+  /**
+   * `resolved`: the command was fully read. With `effects: []` it means only
+   * "no modelled curl/wget argv statement with a credential-named reference
+   * in a URL operand", NOT "no credential egress" (see the module header).
+   * `unresolved`: the mapper could not describe the command (`reason` says
+   * why); neither an effect nor its absence is claimed. `skipped`: too long.
+   */
   outcome: 'resolved' | 'unresolved' | 'skipped';
   /** Present only when `outcome` is `unresolved`. */
   reason?: ShadowUnresolvedReason;
@@ -183,11 +220,23 @@ const NON_SECRET_LAST: ReadonlySet<string> = new Set([
   'LEN', 'LENGTH', 'TTL', 'EXPIRY', 'EXPIRES', 'HEADER', 'PREFIX', 'SCOPE', 'SCOPES',
 ]);
 
+/**
+ * A part that ends in one of these (after any trailing digits) is a secret
+ * even when glued to a prefix: `GITHUBTOKEN`, `APITOKEN`, `SECRETKEY`.
+ * Short words (`PAT`, `KEY`, `PASS`, `AUTH`) are matched whole only, so
+ * `COMPAT`, `MONKEY`, `BYPASS` and `OAUTH` stay non-secret.
+ */
+const SECRET_SUFFIX_RE = /(TOKEN|TOKENS|SECRET|SECRETS|PASSWORD|PASSWD|PASSPHRASE|APIKEY|SECRETKEY|PRIVATEKEY|CREDENTIALS?)$/;
+
 export function isCredentialName(name: string): boolean {
-  const parts = name.toUpperCase().split('_').filter(p => p.length > 0);
+  // camelCase / PascalCase boundaries count as separators: `ghToken`, `apiKey`.
+  const parts = name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase().split('_').filter(p => p.length > 0);
   if (parts.length === 0) return false;
   if (parts.length > 1 && NON_SECRET_LAST.has(parts[parts.length - 1]!)) return false;
-  return parts.some(p => SECRET_PARTS.has(p));
+  return parts.some(p => {
+    const bare = p.replace(/\d+$/, '');
+    return SECRET_PARTS.has(bare) || SECRET_SUFFIX_RE.test(bare);
+  });
 }
 
 /**
@@ -239,11 +288,43 @@ const WRAPPERS: ReadonlySet<string> = new Set([
   'sudo', 'doas', 'su', 'runuser', 'env', 'timeout', 'nohup', 'nice', 'ionice', 'stdbuf', 'setsid',
   'chroot', 'command', 'builtin', 'exec', 'eval', 'xargs', 'time', 'watch', 'unbuffer', 'flock',
   'strace', 'ltrace', 'torsocks', 'proxychains', 'proxychains4', 'busybox', 'parallel',
-  'bash', 'sh', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'fish',
+  'bash', 'sh', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'fish', 'tcsh', 'csh', 'rbash',
+  'ssh', 'nsenter', 'unshare', 'systemd-run', 'firejail', 'script', 'taskset', 'chrt', 'cgexec', 'sg',
+  'pkexec', 'caffeinate', 'dbus-launch', 'source', '.', 'trap',
 ]);
 
-function isWrapper(command: string): boolean {
-  return WRAPPERS.has(command.slice(command.lastIndexOf('/') + 1));
+/** Run a command given after `-exec`-style options (`find`, `fd`). */
+const EXEC_OPTION_RUNNERS: ReadonlySet<string> = new Set(['find', 'fd', 'fdfind']);
+const EXEC_OPTIONS: ReadonlySet<string> = new Set([
+  '-exec', '-execdir', '-ok', '-okdir', '-x', '-X', '--exec', '--exec-batch',
+]);
+
+/**
+ * Interpreters whose one-liner forms (`python -c`, `node -e`, `perl -ne`,
+ * `ruby -e`, `php -r`, ...) carry a program in a string argument.
+ */
+const INTERPRETER_RE = /^(python[0-9.]*|pypy[0-9.]*|node|nodejs|bun|deno|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|lua[0-9.]*|luajit|Rscript|osascript|pwsh|powershell|tclsh|awk|gawk|mawk|nawk)$/;
+const INTERPRETER_SHORT_CODE = /[ceErp]/;
+const INTERPRETER_LONG_CODE: ReadonlySet<string> = new Set(['--eval', '--print', '--command', '-Command', '-command', 'eval']);
+
+/** Network clients the mapper does not model: never a clean `resolved`. */
+const UNMODELLED_CLIENTS: ReadonlySet<string> = new Set([
+  'http', 'https', 'xh', 'xhs', 'aria2c', 'nc', 'ncat', 'netcat', 'socat',
+]);
+
+const baseName = (command: string): string => command.slice(command.lastIndexOf('/') + 1);
+
+function isWrapper(command: string, args: string[]): boolean {
+  const base = baseName(command);
+  if (WRAPPERS.has(base)) return true;
+  if (EXEC_OPTION_RUNNERS.has(base)) return args.some(a => EXEC_OPTIONS.has(a.split('=')[0]!));
+  if (INTERPRETER_RE.test(base)) {
+    // `awk` runs `system()` / pipes in its program operand: always a wrapper.
+    if (/awk$/.test(base)) return true;
+    return args.some(a => INTERPRETER_LONG_CODE.has(a.split('=')[0]!)
+      || (a.startsWith('-') && !a.startsWith('--') && INTERPRETER_SHORT_CODE.test(a.slice(1))));
+  }
+  return false;
 }
 
 function sinkOf(command: string): ShadowSink | null {
@@ -261,8 +342,40 @@ function namesIn(text: string, names: string[]): string[] {
   return found;
 }
 
-/** The URL operands of one sink statement, as word texts. */
-function urlOperands(sink: ShadowSink, args: string[]): string[] {
+/**
+ * Options that take the URL, or build it, from somewhere other than an argv
+ * operand: a statement with any of them is `sink-indirect-url`.
+ *   curl -G/--get        moves -d data into the query string
+ *   curl --url-query     appends to the query string
+ *   curl -K/--config     reads `url = ...` from a file or stdin
+ *   curl --variable, --expand-*   curl's own variable expansion (no shell `$`)
+ *   wget -i/--input-file reads URLs from a file or stdin
+ *   wget -B/--base       resolves relative input URLs against a base
+ *   wget -e/--execute, --config   wgetrc commands (`input = ...`, `base = ...`)
+ */
+const SHORT_INDIRECT: Record<ShadowSink, string> = { curl: 'GK', wget: 'iBe' };
+const LONG_INDIRECT: Record<ShadowSink, readonly string[]> = {
+  curl: ['--get', '--url-query', '--config', '--variable'],
+  wget: ['--input-file', '--base', '--execute', '--config'],
+};
+
+/**
+ * True when a long option names an indirect option. getopt_long (wget) and
+ * some curl builds accept an unambiguous prefix, so a prefix of at least six
+ * characters (`--conf`, `--inpu`t) that is not itself a known option also
+ * counts. Over-matching only makes the record `unresolved`.
+ */
+function isIndirectLong(sink: ShadowSink, name: string): boolean {
+  if (sink === 'curl' && name.startsWith('--expand-')) return true;
+  for (const full of LONG_INDIRECT[sink]) {
+    if (name === full) return true;
+    if (name.length >= 6 && full.startsWith(name) && !LONG_URL[sink].has(name) && !LONG_WITH_VALUE[sink].has(name)) return true;
+  }
+  return false;
+}
+
+/** The URL operands of one sink statement, as word texts, or `indirect`. */
+function urlOperands(sink: ShadowSink, args: string[]): string[] | 'indirect' {
   const urls: string[] = [];
   let expectValue = false;
   let expectUrl = false;
@@ -275,6 +388,7 @@ function urlOperands(sink: ShadowSink, args: string[]): string[] {
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       const name = eq >= 0 ? a.slice(0, eq) : a;
+      if (isIndirectLong(sink, name)) return 'indirect';
       if (LONG_URL[sink].has(name)) {
         if (eq >= 0) urls.push(a.slice(eq + 1));
         else expectUrl = true;
@@ -283,9 +397,12 @@ function urlOperands(sink: ShadowSink, args: string[]): string[] {
       }
       continue;
     }
-    // A short-option cluster: the first value-taking letter takes the rest of
-    // the cluster, or the next word when it is the last letter.
+    // A short-option cluster (`-sG`, `-sK -`): an indirect letter anywhere
+    // before the value starts makes the statement indirect; the first
+    // value-taking letter takes the rest of the cluster, or the next word
+    // when it is the last letter.
     for (let k = 1; k < a.length; k++) {
+      if (SHORT_INDIRECT[sink].includes(a[k]!)) return 'indirect';
       if (SHORT_WITH_VALUE[sink].includes(a[k]!)) {
         if (k === a.length - 1) expectValue = true;
         break;
@@ -311,13 +428,19 @@ export function shadowEffectsForCommand(command: string): ShadowEffectsObservati
   const lexed = lex(pre.text);
   if (lexed.kind === 'unresolved') return { ...base, outcome: 'unresolved', reason: lexed.reason, effects: [] };
 
+  // Split into statements first: the indirection check needs every name the
+  // command assigns before it reads any sink URL.
+  const statements: WordToken[][] = [[]];
+  for (const t of lexed.tokens) {
+    if (t.kind === 'word') statements[statements.length - 1]!.push(t);
+    else if (isStatementBreak(t)) statements.push([]);
+  }
+
+  const assigned = scanAssignments(statements, pre.names);
   const effects: ShadowEffect[] = [];
   const seen = new Set<string>();
-  let statement: WordToken[] = [];
   /** Records the statement's effects; returns a reason when it cannot be described. */
-  const flush = (): ShadowUnresolvedReason | null => {
-    const words = statement;
-    statement = [];
+  const flush = (words: WordToken[]): ShadowUnresolvedReason | null => {
     for (const w of words) {
       // `$X=y` is a command word in the shell, not an assignment; the lexer
       // cannot tell, so the statement is not described.
@@ -329,12 +452,20 @@ export function shadowEffectsForCommand(command: string): ShadowEffectsObservati
     // The executable itself comes from an expansion: unknown, never a clean
     // `resolved`. Checked before the wrapper and sink lookups.
     if (cmdText.includes(MARKER)) return 'dynamic-command';
-    if (isWrapper(cmdText)) return 'wrapper';
+    const args = words.filter(w => w.role === 'argument' && w.span.start > cmd.span.start).map(wordText);
+    if (isWrapper(cmdText, args)) return 'wrapper';
+    if (UNMODELLED_CLIENTS.has(baseName(cmdText))) return 'unmodelled-sink';
     const sink = sinkOf(cmdText);
     if (!sink) return null;
-    const args = words.filter(w => w.role === 'argument' && w.span.start > cmd.span.start).map(wordText);
-    for (const url of urlOperands(sink, args)) {
-      if (!namesIn(url, pre.names).some(isCredentialName)) continue;
+    // A value assigned in this command may carry a credential under another
+    // name; the mapper does not track values, so it does not guess.
+    if (assigned.credentialValue) return 'indirection';
+    const urls = urlOperands(sink, args);
+    if (urls === 'indirect') return 'sink-indirect-url';
+    for (const url of urls) {
+      const refs = namesIn(url, pre.names);
+      if (refs.some(n => assigned.names.has(n))) return 'indirection';
+      if (!refs.some(isCredentialName)) continue;
       const key = `${sink}/url`;
       if (seen.has(key) || effects.length >= SHADOW_MAX_EFFECTS) continue;
       seen.add(key);
@@ -342,14 +473,78 @@ export function shadowEffectsForCommand(command: string): ShadowEffectsObservati
     }
     return null;
   };
-  for (const t of lexed.tokens) {
-    if (t.kind === 'word') statement.push(t);
-    else if (isStatementBreak(t)) {
-      const reason = flush();
-      if (reason) return { ...base, outcome: 'unresolved', reason, effects: [] };
+  for (const s of statements) {
+    const reason = flush(s);
+    if (reason) return { ...base, outcome: 'unresolved', reason, effects: [] };
+  }
+  return { ...base, outcome: 'resolved', effects };
+}
+
+/** Builtins whose name-like arguments assign (or, for `read`, fill) a variable. */
+const ASSIGNING_BUILTINS: ReadonlySet<string> = new Set([
+  'export', 'declare', 'typeset', 'local', 'readonly', 'let', 'read', 'mapfile', 'readarray', 'getopts',
+]);
+const NAME_ARG_RE = /^([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+?=|$)/;
+
+interface Assignments {
+  /** Every variable name the command assigns, by any of the forms above. */
+  names: Set<string>;
+  /**
+   * Some assignment's value (or a `printf -v` statement) references a
+   * credential name, or a builtin assigns through a dynamic name.
+   */
+  credentialValue: boolean;
+}
+
+/**
+ * Conservative, name-level scan of what the command assigns: prefix and bare
+ * `VAR=...` words, `export`/`declare`/`typeset`/`local`/`readonly`/`let`
+ * arguments, `read`/`mapfile`/`readarray`/`getopts` names, and `printf -v`.
+ * No value is evaluated and nothing is tracked through a value: this only
+ * decides whether a sink URL might carry something the mapper did not see.
+ */
+function scanAssignments(statements: WordToken[][], names: string[]): Assignments {
+  const out: Assignments = { names: new Set(), credentialValue: false };
+  const valueHasCredential = (text: string): boolean => namesIn(text, names).some(isCredentialName);
+  for (const words of statements) {
+    for (const w of words) {
+      if (w.role !== 'assignment') continue;
+      if (w.assignmentName !== undefined) out.names.add(w.assignmentName.replace(/\[.*$/, '').replace(/\+$/, ''));
+      const text = wordText(w);
+      if (valueHasCredential(text.slice(text.indexOf('=') + 1))) out.credentialValue = true;
+    }
+    const cmd = words.find(w => w.role === 'command');
+    if (!cmd) continue;
+    const base = baseName(wordText(cmd));
+    const args = words.filter(w => w.role === 'argument' && w.span.start > cmd.span.start).map(wordText);
+    if (base === 'printf') {
+      for (let k = 0; k < args.length; k++) {
+        const a = args[k]!;
+        if (a === '-v' && args[k + 1] !== undefined) out.names.add(args[k + 1]!.replace(/\[.*$/, ''));
+        else if (a.startsWith('-v') && a.length > 2) out.names.add(a.slice(2).replace(/\[.*$/, ''));
+        else continue;
+        // Any credential in the statement, or a dynamic target name.
+        if (args.some(valueHasCredential) || (args[k] === '-v' ? args[k + 1]! : a).includes(MARKER)) out.credentialValue = true;
+      }
+      continue;
+    }
+    if (!ASSIGNING_BUILTINS.has(base)) continue;
+    const fills = base === 'read' || base === 'mapfile' || base === 'readarray' || base === 'getopts';
+    for (const a of args) {
+      if (a.startsWith('-') || a.startsWith('+')) continue;
+      const eq = a.indexOf('=');
+      if ((eq >= 0 ? a.slice(0, eq) : a).includes(MARKER)) {
+        // A name that is itself an expansion (`export $X=...`, `read "$N"`):
+        // what it assigns is unknown, so treat it as possibly a credential.
+        // (A `read -p "...$X"` prompt lands here too: conservative.)
+        out.credentialValue = true;
+        continue;
+      }
+      const m = NAME_ARG_RE.exec(a);
+      if (!m) continue;
+      out.names.add(m[1]!);
+      if (m[3] !== '' && !fills && valueHasCredential(a.slice(eq + 1))) out.credentialValue = true;
     }
   }
-  const reason = flush();
-  if (reason) return { ...base, outcome: 'unresolved', reason, effects: [] };
-  return { ...base, outcome: 'resolved', effects };
+  return out;
 }

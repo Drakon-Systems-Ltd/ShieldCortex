@@ -8926,6 +8926,8 @@ export function evaluateToolCall(
 ): ToolGuardVerdict {
   // A rescan pass: no evidence pass (the outer call already ran it, and
   // re-running it here would recurse), no drift observation.
+  // The rescan path is intentionally unobserved: it skips `withShadowEffects`,
+  // so its verdict carries no shadow record (absent = not observed, #1065).
   if (skipSchema) return evaluateToolCallCore(toolName, args, config, options, true);
 
   const evidence = commandEvidencePass(toolName, args, config, options);
