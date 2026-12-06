@@ -1380,7 +1380,8 @@ describe('#854 relay — resolveOpenClawInstallRoot', () => {
       const inner = join(outer, 'nested');
       mkdirSync(join(inner, 'dist'), { recursive: true });
       writeFileSync(join(inner, 'dist', 'entry.js'), '');
-      const fifo = spawnSync('mkfifo', [join(inner, 'package.json')]);
+      const fifo = spawnSync('mkfifo', [join(inner, 'package.json')], { timeout: 5000, killSignal: 'SIGKILL' });
+      expect(fifo.signal).toBeNull();
       expect(fifo.status).toBe(0);
       const mod = pathToFileURL(join(DIST_ROOT, 'defence', 'iron-dome', 'session-lease-cross-plane.js')).href;
       const source = `import { resolveOpenClawInstallRoot } from ${JSON.stringify(mod)};\n`
