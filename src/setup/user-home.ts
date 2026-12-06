@@ -92,6 +92,79 @@ export function invokingUserHome(markers: readonly string[]): string {
   return home;
 }
 
+/**
+ * PR A r8 (Sol B4, Opus NIT-1): {@link invokingUserHome}, step for step, for
+ * the managed-pin home decision ONLY — but a folder it depends on that cannot
+ * be inspected (any error other than ENOENT/ENOTDIR) is `null`, "could not
+ * tell", never "not there". Where every probe answers, the result is the same
+ * home `invokingUserHome` returns. `invokingUserHome` itself is unchanged (the
+ * repair, update and Hermes keep it).
+ */
+export function invokingUserHomeChecked(markers: readonly string[]): string | null {
+  const missing = (err: unknown): boolean => {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR';
+  };
+  /** true / false (ENOENT, ENOTDIR) / null (could not inspect). */
+  const there = (p: string): boolean | null => {
+    try {
+      fs.statSync(p);
+      return true;
+    } catch (err) {
+      return missing(err) ? false : null;
+    }
+  };
+  const sudoUser = process.env.SUDO_USER;
+  if (sudoUser && SAFE_USERNAME.test(sudoUser)) {
+    let entry: string | null = null;
+    try {
+      entry = execFileSync('getent', ['passwd', sudoUser], { encoding: 'utf-8', timeout: 5000 }).trim();
+    } catch {
+      entry = null; // getent not available (macOS) — the standard locations below
+    }
+    const homeDir = entry?.split(':')[5];
+    if (homeDir) {
+      const found = there(homeDir);
+      if (found === null) return null;
+      if (found) return homeDir;
+    }
+    for (const dir of [`/Users/${sudoUser}`, `/home/${sudoUser}`]) {
+      const found = there(dir);
+      if (found === null) return null;
+      if (found) return dir;
+    }
+  }
+
+  const home = os.homedir();
+  if (home === '/root' || (process.getuid && process.getuid() === 0)) {
+    let users: string[];
+    try {
+      users = fs.readdirSync('/home');
+    } catch (err) {
+      if (!missing(err)) return null;
+      users = [];
+    }
+    for (const username of users) {
+      const userHome = path.join('/home', username);
+      let st: fs.Stats;
+      try {
+        st = fs.statSync(userHome);
+      } catch (err) {
+        if (missing(err)) continue;
+        return null;
+      }
+      if (!st.isDirectory()) continue;
+      for (const marker of markers) {
+        const found = there(path.join(userHome, marker));
+        if (found === null) return null;
+        if (found) return userHome;
+      }
+    }
+  }
+
+  return home;
+}
+
 /** The markers each integration recognises as "a human lives here". */
 export const OPENCLAW_HOME_MARKERS = ['.openclaw', '.claude'] as const;
 export const HERMES_HOME_MARKERS = ['.hermes'] as const;
