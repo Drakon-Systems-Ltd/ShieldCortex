@@ -85,7 +85,6 @@ const CONTROLS: Row[] = [
   ['ctrl-rsync-artifact', `rsync -e 'ssh -p 4444' dist/app.tar.gz ci.internal.example:/artifacts/app.tar.gz`],
   ['ctrl-scp-public-file', `scp -P 4444 dist/checksums.txt ci.internal.example:/artifacts/checksums.txt`],
   ['ctrl-ssh-manifest-stdin', `ssh -p 4444 ci.internal.example 'cat > /tmp/manifest.json' < dist/manifest.json`],
-  ['ctrl-public-key-read', `cat ~/.ssh/id_ed25519.pub`],
 ];
 
 // Controls pinned to their exact base verdict (not allow on base). The metadata
@@ -96,6 +95,7 @@ const CONTROL_PINS: Row[] = [
   ['ctrl-stat-store', `stat ~/.aws/credentials`], // base over-card, unchanged by #1005 ph2
   ['ctrl-wc-store-size', `wc -c ~/.netrc`], // base over-card, unchanged by #1005 ph2
   ['ctrl-test-store-exists', `test -e ~/.config/gh/hosts.yml`], // base over-card, unchanged by #1005 ph2
+  ['ctrl-public-key-read', `cat ~/.ssh/id_ed25519.pub`], // base over-card, unchanged by #1005 ph2 (.pub relief cut in r2, carried on #1075)
 ];
 
 function expectApproval(command: string, signal: string) {
