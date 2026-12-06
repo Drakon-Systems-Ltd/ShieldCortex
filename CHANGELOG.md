@@ -9,14 +9,14 @@ All notable changes to this project will be documented in this file.
 
 ## [5.24.0] - 2026-12-06
 
-Run `shieldcortex update` before using `shieldcortex openclaw repair`. This release fixes the OpenClaw plugin pins issue from 5.23.0 (#1218). It is a minor release rather than a patch because Doctor and repair can now exit 1 on hosts where they previously exited 0. Action Guard is still off by default.
+Run `shieldcortex update` before using `shieldcortex openclaw repair`. This release fixes the OpenClaw plugin pins issue from 5.23.0. It is a minor release rather than a patch because Doctor and repair can now exit 1 on hosts where they previously exited 0. Action Guard is still off by default.
 
 ### Things to know before you upgrade
-- **Doctor:** The `OpenClaw plugin pins` row may now warn or fail on hosts that passed or skipped this check in 5.23.0. Doctor explains why. A warning alone does not fail `shieldcortex doctor`; `shieldcortex doctor --strict` exits 1 on warnings. A failed check exits 1 in either mode. To inspect your setup, run `openclaw plugins list` and `openclaw config get plugins`.
-- **Repair:** `shieldcortex openclaw repair` exits 1 rather than reporting a fix its managed-pin step could not confirm. That step backs up the manifest before changing it. Exit 1 does not mean earlier changes were rolled back.
+- **Doctor:** The `OpenClaw plugin pins` row may warn or fail after upgrading; Doctor explains why. A warning alone does not fail `shieldcortex doctor`; `shieldcortex doctor --strict` exits 1 on warnings. A failed check exits 1 in either mode. To inspect your setup, run `openclaw plugins list` and `openclaw config get plugins`.
+- **Repair:** `shieldcortex openclaw repair` exits 1 if its managed-pin step is unsuccessful. That step writes a backup next to the manifest before changing it. Exit 1 does not mean earlier changes were rolled back.
 
 ### Fixed
-- Doctor and the managed-pin step of `shieldcortex openclaw repair` now check the installed plugin and its configuration more carefully before reporting success.
+- Improved the reliability of Doctor's `OpenClaw plugin pins` check and the managed-pin step of `shieldcortex openclaw repair`.
 
 ## [5.23.0] - 2026-12-05
 
