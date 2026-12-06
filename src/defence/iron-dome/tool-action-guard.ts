@@ -3279,6 +3279,50 @@ const LOCAL_INSTALL_SCAN: RowScanSpec = {
   },
 };
 
+// Rows of the same shape as LOCAL_INSTALL_SCAN: a leading word, a span that
+// cannot cross the row's separators, then one tail. Each spec is the row's own
+// text split at the span (the tail keeps the row's own groups; only its start
+// positions are listed), and `accepts` is LOCAL_INSTALL_SCAN's. No tail here
+// can start on a separator, so `tail <= sep` is `tail < sep` for these rows.
+const singleTail = (row: RegExp, lead: RegExp, sep: RegExp, tail: RegExp): RowScanSpec => ({
+  row,
+  lead,
+  sep,
+  tails: [tail],
+  accepts(q, p, len) {
+    const x = p + len;
+    const s = q.sep(0, x);
+    return q.tail(0, x) <= s ? s : -1;
+  },
+});
+
+const SINGLE_TAIL_SCANS: RowScanSpec[] = [
+  // CATASTROPHIC `raw-disk-write`
+  singleTail(
+    /\bdd\b[^|;&\n]*\bof=\/dev\/(sd|nvme|hd|disk|mmcblk|vd)/i,
+    /(?=(\bdd\b))/gi, /[|;&\n]/g, /(?=\bof=\/dev\/(sd|nvme|hd|disk|mmcblk|vd))/gi,
+  ),
+  // CATASTROPHIC `shred-device`
+  singleTail(
+    /\b(?:shred|wipe)\b[^|;&\n]*\/dev\/(?!null\b|stdout\b|stderr\b|fd\/\d)/i,
+    /(?=(\b(?:shred|wipe)\b))/gi, /[|;&\n]/g, /(?=\/dev\/(?!null\b|stdout\b|stderr\b|fd\/\d))/gi,
+  ),
+  // DANGEROUS `truncate-to-zero`
+  singleTail(
+    /\btruncate\b[^|;&\n]*(?:-s\s*0\b|--size(?:=|\s+)0\b)/i,
+    /(?=(\btruncate\b))/gi, /[|;&\n]/g, /(?=(?:-s\s*0\b|--size(?:=|\s+)0\b))/gi,
+  ),
+  // DANGEROUS `dd-overwrite`
+  singleTail(/\bdd\b[^|;&\n]*\bof=/i, /(?=(\bdd\b))/gi, /[|;&\n]/g, /(?=\bof=)/gi),
+  // SENSITIVE `git-mutate`
+  singleTail(
+    /\bgit\b[^|\n]*\b(push|commit|reset|rebase|merge|checkout)\b/i,
+    /(?=(\bgit\b))/gi, /[|\n]/g, /(?=\b(push|commit|reset|rebase|merge|checkout)\b)/gi,
+  ),
+  // SENSITIVE `local-package-install` (pip)
+  singleTail(/\bpip\d?\b[^|;&\n]*\binstall\b/i, /(?=(\bpip\d?\b))/gi, /[|;&\n]/g, /(?=\binstall\b)/gi),
+];
+
 interface AttachedRowScan {
   spec: RowScanSpec;
   /** The row's regex, sticky: run once at the computed start. */
@@ -3340,7 +3384,12 @@ class RowScan implements RowScanQuery {
       if (rowScanMeter) rowScanSteps += end - p + 1;
       this.a.sticky.lastIndex = p;
       const m = this.a.sticky.exec(this.text);
-      if (m !== null) return m;
+      if (m !== null) {
+        // A tail that starts on the separator may read on past it (whitespace
+        // across a line break): charge what the match actually covered.
+        if (rowScanMeter) rowScanSteps += Math.max(0, m.index + m[0].length - (end + 1));
+        return m;
+      }
       // The computed start disagreed with the regex: answer with the regex,
       // the plain unanchored search from the caller's own start.
       rowScanFallbacks += 1;
@@ -3352,10 +3401,324 @@ class RowScan implements RowScanQuery {
   }
 }
 
-/** A scan for `p` over `text`, or null when the row has no linear scan. */
-function rowScanFor(p: Pattern, text: string): RowScan | null {
+// ── Row finders: a linear search that also yields the match ────────────────
+//
+// Two CATASTROPHIC rows do not have RowScan's shape (a leading word, one span,
+// then tails, with the row's own regex deciding the match). For these two rows
+// the finder below computes the match as well as its position, from the row's
+// own definition, and returns
+// it in the shape `RegExp.prototype.exec` returns for these group-free rows:
+// [text], index, input, groups (undefined).
+//
+// Same standard as RowScan: every position list is read by a forward-only
+// ListCursor. Within one search every query asks for a larger position than
+// the one before, so a search is O(text length) and O(1) per candidate,
+// amortised; a new search from an earlier start rewinds each cursor once.
+// Each per-position table is built once per text in one pass. The test meter
+// (off by default) charges every list and table build, cursor move, candidate,
+// target probe and the copy of the match.
+//
+// The row literals are unchanged. A finder attaches only to a row with
+// identical source and flags (see ROW_FINDERS), so editing a row detaches its
+// finder and the row is searched by its plain regex again. The test checks
+// that every hand-copied piece (leading word, separator class, literals, the
+// target group) is a verbatim piece of its row, and that every hand-coded
+// character class equals the regex class it stands for on every code unit;
+// the differential test holds each finder to the plain search: null, index,
+// text and groups, from 0, from random starts and over a global iteration.
+
+/** What a row search exposes to the matchers: the next match at or after `from`. */
+interface RowExec {
+  exec(from: number): RegExpExecArray | null;
+}
+
+/** The first entry of `cur`'s list at or after x, or `none`. */
+function firstFrom(cur: ListCursor, x: number, none: number): number {
+  const i = cur.seek(x);
+  return i < cur.list.length ? cur.list[i]! : none;
+}
+
+/** The array `exec` returns for a match without capture groups. */
+function groupFreeMatch(text: string, index: number, end: number): RegExpExecArray {
+  if (rowScanMeter) rowScanSteps += end - index + 1;
+  const m = [text.slice(index, end)] as unknown as RegExpExecArray;
+  m.index = index;
+  m.input = text;
+  m.groups = undefined;
+  return m;
+}
+
+/** `\w` (no u flag, with or without i): ASCII letters, digits and underscore. */
+function isAsciiWordCode(c: number): boolean {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+/** `\s` (ECMAScript WhiteSpace and LineTerminator), by code unit. */
+function isJsSpaceCode(c: number): boolean {
+  return (c >= 9 && c <= 13) || c === 32 || c === 160 || c === 0x1680 || (c >= 0x2000 && c <= 0x200a)
+    || c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff;
+}
+
+/** `[\w.\/-]` with the row's i flag: what the flag alternatives' lookbehind rejects. */
+function isFlagGuardCode(c: number): boolean {
+  return isAsciiWordCode(c) || c === 46 || c === 47 || c === 45;
+}
+
+/** `r` and `f` with the row's i flag. */
+const isLetterRCode = (c: number): boolean => c === 114 || c === 82;
+const isLetterFCode = (c: number): boolean => c === 102 || c === 70;
+
+const RM_WORD_LEAD = /(?=(\brm\b))/gi;
+const RM_SEP = /[|;&\n]/g;
+
+/** Positions of `re` over `text`, metered as one full read. */
+function meteredList(re: RegExp, text: string): ListCursor {
+  if (rowScanMeter) rowScanSteps += text.length;
+  return new ListCursor(lookaheadPositions(re, text));
+}
+
+// CATASTROPHIC `recursive-force-delete` (the shell row):
+//   \brm\b [^|;&\n]*? (?: F1 | F2 | (?=[^|;&\n]*--recursive)(?=[^|;&\n]*--force) )
+// with F1 = (?<![\w.\/-])-\w*r\w*f\w*, F2 the same with f before r, flag i.
+//
+// A match starts at an `rm` word p (x = p + 2). The lazy span then tries the
+// alternatives at j = x, x + 1, ... while text[x .. j) holds no separator, so
+// j runs up to S, the first separator at or after x, and the first j where an
+// alternative matches decides the match.
+//   - F1 or F2 at j: text[j] is `-`, the character before it is not one of
+//     [\w./-] and the \w run after it holds an r and an f in either order
+//     (`\w*` may stop at any r and any later f; F1 covers r before f, F2 f
+//     before r). Either way the trailing \w* is greedy and nothing follows,
+//     so the match ends where that \w run ends.
+//   - The lookahead pair at j: `--recursive` and `--force` each start
+//     somewhere in [j, S). Holding at j, it holds at every earlier j' >= x,
+//     so if it holds at all it holds at j = x; and F1/F2 cannot match at x,
+//     because the character before x is the m of rm. The match is then
+//     text[p .. x).
+// So the match at p is text[p .. x) when both flags start in [x, S), else
+// text[p .. end of run) for the first F1/F2 start in [x, S), else none; and
+// the search's match is the one at the first p, in order, that has one.
+const RECURSIVE_FLAG = /--recursive/gi;
+const FORCE_FLAG = /--force/gi;
+
+class RecursiveForceDeleteFinder implements RowExec {
+  private leads: ListCursor | null = null;
+  private seps: ListCursor | null = null;
+  private recursive: ListCursor | null = null;
+  private force: ListCursor | null = null;
+  /** Starts of F1/F2 matches, ascending, and where each one's \w run ends. */
+  private flags: ListCursor | null = null;
+  private flagEnds: number[] = [];
+
+  constructor(private readonly text: string) {}
+
+  /** Built on the first candidate: separators, both long flags, F1/F2 starts. */
+  private prepare(): void {
+    const t = this.text;
+    this.seps = meteredList(RM_SEP, t);
+    this.recursive = meteredList(RECURSIVE_FLAG, t);
+    this.force = meteredList(FORCE_FLAG, t);
+    // One pass: a `-` not preceded by [\w./-], then its \w run. Runs after
+    // different starts are disjoint (`-` is not \w), so every code unit is
+    // read once, by the outer loop or by one run.
+    const starts: number[] = [];
+    for (let j = 0; j < t.length; j++) {
+      if (t.charCodeAt(j) !== 45 || (j > 0 && isFlagGuardCode(t.charCodeAt(j - 1)))) continue;
+      let k = j + 1;
+      let r = false;
+      let f = false;
+      for (; k < t.length; k++) {
+        const c = t.charCodeAt(k);
+        if (!isAsciiWordCode(c)) break;
+        if (isLetterRCode(c)) r = true;
+        else if (isLetterFCode(c)) f = true;
+      }
+      if (r && f) {
+        starts.push(j);
+        this.flagEnds.push(k);
+      }
+      j = k - 1;
+    }
+    if (rowScanMeter) rowScanSteps += t.length;
+    this.flags = new ListCursor(starts);
+  }
+
+  exec(from: number): RegExpExecArray | null {
+    const t = this.text;
+    if (this.leads === null) this.leads = meteredList(RM_WORD_LEAD, t);
+    if (rowScanMeter && from > 0) rowScanResumes += 1;
+    const leads = this.leads.list;
+    for (let i = this.leads.seek(from); i < leads.length; i++) {
+      if (rowScanMeter) rowScanSteps += 1;
+      if (this.flags === null) this.prepare();
+      const p = leads[i]!;
+      const x = p + 2;
+      const s = firstFrom(this.seps!, x, t.length);
+      if (firstFrom(this.recursive!, x, Infinity) < s && firstFrom(this.force!, x, Infinity) < s) {
+        return groupFreeMatch(t, p, x);
+      }
+      const k = this.flags!.seek(x);
+      if (k < this.flags!.list.length && this.flags!.list[k]! < s) return groupFreeMatch(t, p, this.flagEnds[k]!);
+    }
+    return null;
+  }
+}
+
+// CATASTROPHIC `delete-root-or-home`:
+//   \brm\b [^|;&\n]* \s (?:-\w+\s+)* TARGET
+// with TARGET = (?:\/|~|\$HOME|\/\*|\*|\.\/\*|\.\/|\.)(?:\s|$), flag i. From an
+// `rm` word at p (x = p + 2):
+//   - the greedy span ends at some q in [x, S] (S as above) where `\s`
+//     matches, so q < S, or q = S when that separator is a newline. The span
+//     is greedy, so the largest q that leads to a match is the one taken.
+//   - from q + 1, each `-\w+\s+` must take its whole \w run (the next
+//     character has to be \s) and, to be followed by `-` or a target, its
+//     whole \s run; so the flag chain from q + 1 is one fixed walk, and the
+//     only place a target can match is where that walk ends (a target never
+//     starts with `-` or \s). The star is greedy, so the walk's end is tried
+//     first, and it is the only position that can succeed.
+//   - at that end c, the row's own TARGET group, run sticky at c, decides
+//     whether it matches and where the match ends: nothing follows TARGET in
+//     the row, so its first success there is the row's.
+// So with good(q) = "text[q] is \s and TARGET matches at the end of the walk
+// from q + 1", the row matches at p iff some good q lies in [x, S'] (S' = S
+// when text[S] is a newline, else S - 1), and the match is the one through the
+// largest such q.
+const RM_ROOT_TARGET = /(?:\/|~|\$HOME|\/\*|\*|\.\/\*|\.\/|\.)(?:\s|$)/iy;
+/** Code units one TARGET probe can read: the longest literal plus the \s after it. */
+const RM_ROOT_TARGET_READ = 6;
+
+class DeleteRootOrHomeFinder implements RowExec {
+  private leads: ListCursor | null = null;
+  private seps: ListCursor | null = null;
+  /** End of the flag walk that starts at i. */
+  private walkEnd: Int32Array = new Int32Array(0);
+  /** The largest good q <= i, or -1. */
+  private lastGood: Int32Array = new Int32Array(0);
+
+  constructor(private readonly text: string) {}
+
+  /** Where TARGET, run sticky at c, ends; -1 when it does not match. */
+  private targetEnd(c: number): number {
+    if (rowScanMeter) rowScanSteps += RM_ROOT_TARGET_READ;
+    RM_ROOT_TARGET.lastIndex = c;
+    return RM_ROOT_TARGET.test(this.text) ? RM_ROOT_TARGET.lastIndex : -1;
+  }
+
+  /** Built on the first candidate: separators, then three passes over the text. */
+  private prepare(): void {
+    const t = this.text;
+    const n = t.length;
+    this.seps = meteredList(RM_SEP, t);
+    // Right to left: the end of the \w run and of the \s run at each i.
+    const wordEnd = new Int32Array(n + 1);
+    const spaceEnd = new Int32Array(n + 1);
+    wordEnd[n] = n;
+    spaceEnd[n] = n;
+    for (let i = n - 1; i >= 0; i--) {
+      const c = t.charCodeAt(i);
+      wordEnd[i] = isAsciiWordCode(c) ? wordEnd[i + 1]! : i;
+      spaceEnd[i] = isJsSpaceCode(c) ? spaceEnd[i + 1]! : i;
+    }
+    // Right to left: the end of the flag walk from i.
+    const walkEnd = new Int32Array(n + 1);
+    walkEnd[n] = n;
+    for (let i = n - 1; i >= 0; i--) {
+      walkEnd[i] = i;
+      if (t.charCodeAt(i) !== 45) continue;
+      const w = wordEnd[i + 1]!;
+      if (w === i + 1) continue;
+      const s = spaceEnd[w]!;
+      if (s === w) continue;
+      walkEnd[i] = walkEnd[s]!;
+    }
+    // Left to right: the largest good q at or before each position.
+    const lastGood = new Int32Array(n);
+    let good = -1;
+    for (let q = 0; q < n; q++) {
+      if (isJsSpaceCode(t.charCodeAt(q)) && this.targetEnd(walkEnd[q + 1]!) >= 0) good = q;
+      lastGood[q] = good;
+    }
+    if (rowScanMeter) rowScanSteps += 3 * n;
+    this.walkEnd = walkEnd;
+    this.lastGood = lastGood;
+  }
+
+  exec(from: number): RegExpExecArray | null {
+    const t = this.text;
+    const n = t.length;
+    if (this.leads === null) this.leads = meteredList(RM_WORD_LEAD, t);
+    if (rowScanMeter && from > 0) rowScanResumes += 1;
+    const leads = this.leads.list;
+    for (let i = this.leads.seek(from); i < leads.length; i++) {
+      if (rowScanMeter) rowScanSteps += 1;
+      if (this.seps === null) this.prepare();
+      const p = leads[i]!;
+      const x = p + 2;
+      const s = firstFrom(this.seps!, x, n);
+      const last = s < n && t.charCodeAt(s) === 10 ? s : s - 1;
+      if (last < x) continue;
+      const q = this.lastGood[last]!;
+      if (q < x) continue;
+      return groupFreeMatch(t, p, this.targetEnd(this.walkEnd[q + 1]!));
+    }
+    return null;
+  }
+}
+
+interface RowFinderSpec {
+  /** Exactly the table row this finder was derived from. */
+  row: RegExp;
+  /** The row's leading word, captured inside a zero-width lookahead (global). */
+  lead: RegExp;
+  /** The characters the row's middle span cannot cross (global). */
+  sep: RegExp;
+  /** Every other hand-copied piece of the row, as source text. */
+  pieces: string[];
+  /** Hand-coded character tests, each with the regex class (row flags) it stands for. */
+  classes: Array<{ re: RegExp; test: (c: number) => boolean }>;
+  make(text: string): RowExec;
+}
+
+const ROW_FINDER_SPECS: RowFinderSpec[] = [
+  {
+    row: /\brm\b[^|;&\n]*?(?:(?<![\w.\/-])-\w*r\w*f\w*|(?<![\w.\/-])-\w*f\w*r\w*|(?=[^|;&\n]*--recursive)(?=[^|;&\n]*--force))/i,
+    lead: RM_WORD_LEAD,
+    sep: RM_SEP,
+    pieces: [
+      RECURSIVE_FLAG.source, FORCE_FLAG.source,
+      String.raw`(?<![\w.\/-])-\w*r\w*f\w*`, String.raw`(?<![\w.\/-])-\w*f\w*r\w*`,
+    ],
+    classes: [
+      { re: /[\w.\/-]/i, test: isFlagGuardCode },
+      { re: /\w/i, test: isAsciiWordCode },
+      { re: /r/i, test: isLetterRCode },
+      { re: /f/i, test: isLetterFCode },
+    ],
+    make: (text) => new RecursiveForceDeleteFinder(text),
+  },
+  {
+    row: /\brm\b[^|;&\n]*\s(?:-\w+\s+)*(?:\/|~|\$HOME|\/\*|\*|\.\/\*|\.\/|\.)(?:\s|$)/i,
+    lead: RM_WORD_LEAD,
+    sep: RM_SEP,
+    pieces: [RM_ROOT_TARGET.source, String.raw`\s(?:-\w+\s+)*`],
+    classes: [
+      { re: /\w/i, test: isAsciiWordCode },
+      { re: /\s/i, test: isJsSpaceCode },
+    ],
+    make: (text) => new DeleteRootOrHomeFinder(text),
+  },
+];
+
+/** Table row regex -> its finder. Filled after the tables, below. */
+const ROW_FINDERS = new Map<RegExp, RowFinderSpec>();
+
+/** A linear search for `p` over `text`, or null when the row has none. */
+function rowScanFor(p: Pattern, text: string): RowExec | null {
   const a = ROW_SCANS.get(p.re);
-  return a ? new RowScan(a, text) : null;
+  if (a) return new RowScan(a, text);
+  const f = ROW_FINDERS.get(p.re);
+  return f ? f.make(text) : null;
 }
 
 /** `text.match(p.re)` for a non-global row. */
@@ -3365,7 +3728,7 @@ function rowMatch(p: Pattern, text: string): RegExpMatchArray | null {
 }
 
 /** `text.matchAll(g)` over a row's scan: every match, left to right. */
-function* rowScanAll(scan: RowScan): Generator<RegExpExecArray> {
+function* rowScanAll(scan: RowExec): Generator<RegExpExecArray> {
   let from = 0;
   for (;;) {
     const m = scan.exec(from);
@@ -3375,32 +3738,42 @@ function* rowScanAll(scan: RowScan): Generator<RegExpExecArray> {
   }
 }
 
-function attachedScan(row: RegExp): AttachedRowScan {
-  const a = ROW_SCANS.get(row);
-  if (!a) throw new Error('no linear scan for this row');
-  return a;
+/** The linear search for a table row, for the test hooks; throws when it has none. */
+function rowExecFor(row: RegExp, text: string): RowExec {
+  const scan = rowScanFor({ re: row, signal: '' }, text);
+  if (!scan) throw new Error('no linear scan for this row');
+  return scan;
 }
 
+const ROW_SCAN_SPECS: RowScanSpec[] = [INSTALL_GLOBAL_SCAN, LOCAL_INSTALL_SCAN, ...SINGLE_TAIL_SCANS];
+
 /**
- * @internal Test hooks for #519 (not exported from the package entry): the
- * attached rows, the specs (to check every hand-copied piece against its row),
- * the scan's matches for a row, a live scan for interleaving, and the work
- * meter. `matchAll` mirrors `text.matchAll(new RegExp(row.source, row.flags + 'g'))`.
+ * @internal Test hooks for #519 and #1065 (not exported from the package
+ * entry): the attached rows (RowScan and finder), the specs (to check every
+ * hand-copied piece against its row), the search's matches for a row, a live
+ * search for interleaving, and the work meter. `matchAll` mirrors
+ * `text.matchAll(new RegExp(row.source, row.flags + 'g'))`.
  */
 export const __rowScanForTest = {
+  /** Rows searched by RowScan. */
   rows(): RegExp[] { return [...ROW_SCANS.keys()]; },
   specs(): Array<{ row: RegExp; lead: RegExp; sep: RegExp; tails: RegExp[]; verb?: RegExp }> {
-    return [INSTALL_GLOBAL_SCAN, LOCAL_INSTALL_SCAN].map(({ row, lead, sep, tails, verb }) => ({ row, lead, sep, tails, verb }));
+    return ROW_SCAN_SPECS.map(({ row, lead, sep, tails, verb }) => ({ row, lead, sep, tails, verb }));
+  },
+  /** Rows searched by a finder that yields the match itself (no sticky run). */
+  finderRows(): RegExp[] { return [...ROW_FINDERS.keys()]; },
+  finderSpecs(): Array<Omit<RowFinderSpec, 'make'>> {
+    return ROW_FINDER_SPECS.map(({ row, lead, sep, pieces, classes }) => ({ row, lead, sep, pieces, classes }));
   },
   exec(row: RegExp, text: string, from: number): RegExpExecArray | null {
-    return new RowScan(attachedScan(row), text).exec(from);
+    return rowExecFor(row, text).exec(from);
   },
   open(row: RegExp, text: string): { exec(from: number): RegExpExecArray | null } {
-    const scan = new RowScan(attachedScan(row), text);
+    const scan = rowExecFor(row, text);
     return { exec: (from: number) => scan.exec(from) };
   },
   matchAll(row: RegExp, text: string): RegExpExecArray[] {
-    return [...rowScanAll(new RowScan(attachedScan(row), text))];
+    return [...rowScanAll(rowExecFor(row, text))];
   },
   meter(on: boolean): void { rowScanMeter = on; },
   /** `resumed`: searches that started past 0 (a global iteration resuming), metered only. */
@@ -3410,7 +3783,7 @@ export const __rowScanForTest = {
   reset(): void { rowScanSteps = 0; rowScanFallbacks = 0; rowScanResumes = 0; },
 };
 
-for (const spec of [INSTALL_GLOBAL_SCAN, LOCAL_INSTALL_SCAN]) {
+for (const spec of ROW_SCAN_SPECS) {
   for (const p of [...CATASTROPHIC, ...DANGEROUS, ...SENSITIVE]) {
     if (p.re.source !== spec.row.source || p.re.flags !== spec.row.flags) continue;
     ROW_SCANS.set(p.re, {
@@ -3418,6 +3791,11 @@ for (const spec of [INSTALL_GLOBAL_SCAN, LOCAL_INSTALL_SCAN]) {
       sticky: new RegExp(p.re.source, p.re.flags + 'y'),
       global: new RegExp(p.re.source, p.re.flags + 'g'),
     });
+  }
+}
+for (const spec of ROW_FINDER_SPECS) {
+  for (const p of [...CATASTROPHIC, ...DANGEROUS, ...SENSITIVE]) {
+    if (p.re.source === spec.row.source && p.re.flags === spec.row.flags) ROW_FINDERS.set(p.re, spec);
   }
 }
 

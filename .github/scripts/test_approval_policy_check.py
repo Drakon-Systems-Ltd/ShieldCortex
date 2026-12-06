@@ -26,7 +26,7 @@ def base_case():
         "files": [{"filename": "src/app.ts", "patch": "+x"}],
         "reviews": [],
         "comments": [{"user": "lane-bot", "created_at": "2026-11-28T10:00:00Z",
-                      "body": "REVIEW head %s | sol: APPROVE | reports: r/7-sol.md" % HEAD}],
+                      "body": "REVIEW head %s | sol: APPROVE | reports: reports/r/7-sol.md" % HEAD}],
         "checks": [{"name": "test", "status": "completed", "conclusion": "success", "app": "github-actions"}],
         "statuses": [],
     }
@@ -291,7 +291,7 @@ class QuotesAndEdits(unittest.TestCase):
 
     def test_edited_withdrawal_wins_over_later_created_approval(self):
         c = apply_patch(base_case(), {"comments": [
-            {"user": "lane-bot", "created_at": "2026-11-28T10:00:00Z", "body": "REVIEW head %s | sol: APPROVE | reports: r.md" % HEAD},
+            {"user": "lane-bot", "created_at": "2026-11-28T10:00:00Z", "body": "REVIEW head %s | sol: APPROVE | reports: reports/r/sol.md" % HEAD},
             {"user": "CASE-Drakon", "created_at": "2026-11-28T09:00:00Z", "updated_at": "2026-11-28T12:00:00Z",
              "body": "CHANGES REQUESTED: withdrawn"},
             {"user": "CASE-Drakon", "created_at": "2026-11-28T11:00:00Z", "body": "x: APPROVE at %s" % HEAD}]})
@@ -305,7 +305,7 @@ class PathWaiver(unittest.TestCase):
         p["ci"]["required_unless_all_paths"] = ["**/*.md", "/LICENSE"]
         c = apply_patch(base_case(), {"files": [{"filename": "CLAUDE.md", "patch": "+x"}], "checks": [],
                                       "comments": [{"user": "lane-bot", "created_at": "t", "body":
-                                                    "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: r.md" % HEAD},
+                                                    "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md" % HEAD},
                                                    {"user": "lane-bot", "created_at": "u", "body":
                                                     "FABLE GREEN-LIGHT head %s | decision: MERGE | ref: reports/fable-greenlights/x.md" % HEAD}]})
         self.assertEqual(run(c, p)["state"], "success")
@@ -401,7 +401,7 @@ REPO = "Example-Org/example"
 
 class V3Rules(unittest.TestCase):
     """One test per v3 rule (DECISIONS 2026-11-29 08:31Z; threat model: our own agents' mistakes)."""
-    REV = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: r/sol.md, r/opus.md" % HEAD
+    REV = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md, reports/r/opus.md" % HEAD
     GATE = "MIGRATION GATE head %s | downgrade: round-trip 0050->0049->0050 ok | backward-compatible: yes | backup: bk-1" % HEAD
 
     def review(self, user, state, sha, t):
@@ -662,7 +662,7 @@ class V31Rules(unittest.TestCase):
         self.assertIn("from seat(s): sol", joined)
         self.assertIn("Typecheck + tests", joined)
         # with the seat and CI evidenced it goes green: the rule adds requirements, it does not wedge the PR
-        c["comments"] = [{"user": "lane-bot", "created_at": "t", "body": "REVIEW head %s | sol: APPROVE | reports: r/sol.md" % HEAD}]
+        c["comments"] = [{"user": "lane-bot", "created_at": "t", "body": "REVIEW head %s | sol: APPROVE | reports: reports/r/sol.md" % HEAD}]
         ci = [{"name": "Typecheck + tests", "status": "completed", "conclusion": "success", "app": "github-actions"}]
         res = apc.evaluate(p, c["pr"], c["files"], [], c["comments"], ci, [])
         self.assertEqual(res["state"], "success", res["reasons"])
@@ -817,8 +817,370 @@ class V31Rules(unittest.TestCase):
         for lab in ("sol", " SOL ", "gpt-6.2-sol", "Opus", "claude-opus-5-5"):
             self.assertIsNotNone(apc.seat_of(lab, seats), lab)
         c = apply_patch(base_case(), {"comments": [{"user": "lane-bot", "created_at": "t",
-                                                    "body": "REVIEW head %s | not-sol: APPROVE | reports: r/x.md" % HEAD}]})
+                                                    "body": "REVIEW head %s | not-sol: APPROVE | reports: reports/r/x.md" % HEAD}]})
         self.assertIn("from seat(s): sol", " ".join(run(c)["reasons"]))
+
+
+def shipped_policy_path():
+    """This repo's own policy: next to the tests in the selftest job, one level up in the checkout."""
+    for p in (os.path.join(HERE, "approval-policy.yml"), os.path.join(HERE, "..", "approval-policy.yml")):
+        if os.path.exists(p):
+            return p
+    raise AssertionError("approval-policy.yml not found next to the tests or one level up")
+
+
+class V32Rules(unittest.TestCase):
+    """SCI#277 (TARS on ShieldCortex#1193, comment 7258214892): (a) a seat's CHANGES_REQUESTED stays blocking
+    until a qualifying later APPROVE; (b) each seat APPROVE is bound to its own report; (c) `release: vX.Y.Z`."""
+    T1, T2, T3, T4 = "2026-12-01T01:00:00Z", "2026-12-01T02:00:00Z", "2026-12-01T03:00:00Z", "2026-12-01T04:00:00Z"
+
+    def line(self, t, body, user="lane-bot"):
+        return {"user": user, "created_at": t, "body": body}
+
+    def tars_formal(self, t=None):  # a fleet stand-in that would fill the sol seat (fleet_stand_in: true)
+        return {"user": "TARSDrakon", "state": "APPROVED", "commit_id": HEAD, "submitted_at": t or self.T3}
+
+    def reasons(self, c, policy=None):
+        return " | ".join(run(c, policy)["reasons"])
+
+    # (a) ------------------------------------------------------------------------------------------------
+    def test_a1_seat_change_request_on_an_older_head_still_blocks(self):
+        c = apply_patch(base_case(), {"comments": [
+            self.line(self.T1, "REVIEW head %s | sol: CHANGES_REQUESTED | reports: reports/r/sol.md" % OLD)],
+            "reviews": [self.tars_formal()]})
+        res = run(c)
+        self.assertEqual(res["state"], "failure", res["reasons"])
+        self.assertIn("seat sol CHANGES_REQUESTED at bbbbbbb", " | ".join(res["reasons"]))
+
+    def test_a2_qualifying_later_approve_at_head_clears_it(self):
+        c = apply_patch(base_case(), {"comments": [
+            self.line(self.T1, "REVIEW head %s | sol: CHANGES_REQUESTED | reports: reports/r/sol.md" % OLD),
+            self.line(self.T2, "REVIEW head %s | sol: APPROVE | reports: reports/r/sol-r2.md" % HEAD)]})
+        self.assertEqual(run(c)["state"], "success", run(c)["reasons"])
+
+    def test_a3_approve_without_its_own_report_does_not_clear_it(self):
+        for later in ("REVIEW head %s | sol: APPROVE" % HEAD,
+                      "REVIEW head %s | sol: APPROVE | reports: none" % HEAD,
+                      "REVIEW head %s | sol: NO VERDICT (timed out) | reports: reports/r/sol.md" % HEAD):
+            c = apply_patch(base_case(), {"comments": [
+                self.line(self.T1, "REVIEW head %s | sol: CHANGES_REQUESTED | reports: reports/r/sol.md" % HEAD),
+                self.line(self.T2, later)], "reviews": [self.tars_formal()]})
+            res = run(c)
+            self.assertEqual(res["state"], "failure", later)
+            self.assertIn("seat sol CHANGES_REQUESTED at head", " | ".join(res["reasons"]), later)
+
+    def test_a4_approve_on_an_older_head_does_not_clear_it(self):
+        c = apply_patch(base_case(), {"comments": [
+            self.line(self.T1, "REVIEW head %s | sol: CHANGES_REQUESTED | reports: reports/r/sol.md" % OLD),
+            self.line(self.T2, "REVIEW head %s | sol: APPROVE | reports: reports/r/sol.md" % OLD)],
+            "reviews": [self.tars_formal()]})
+        self.assertIn("seat sol CHANGES_REQUESTED at bbbbbbb", self.reasons(c))
+
+    def test_a5_change_request_after_the_approve_wins(self):
+        c = apply_patch(base_case(), {"comments": [
+            self.line(self.T1, "REVIEW head %s | sol: APPROVE | reports: reports/r/sol.md" % HEAD),
+            self.line(self.T2, "REVIEW head %s | sol: CHANGES_REQUESTED | reports: reports/r/sol-late.md" % OLD)]})
+        self.assertIn("seat sol CHANGES_REQUESTED at bbbbbbb", self.reasons(c))
+
+    def test_a6_same_comment_approve_does_not_clear_its_own_change_request(self):
+        body = "REVIEW head %s | sol: CHANGES_REQUESTED | reports: reports/r/sol.md\n" \
+               "REVIEW head %s | sol: APPROVE | reports: reports/r/sol-2.md" % (OLD, HEAD)
+        c = apply_patch(base_case(), {"comments": [self.line(self.T1, body)], "reviews": [self.tars_formal()]})
+        self.assertIn("seat sol CHANGES_REQUESTED", self.reasons(c))
+
+    def test_a7_Q3_owner_formal_approve_at_head_clears_older_seat_blocks_only(self):
+        own = {"user": "owner-login", "state": "APPROVED", "commit_id": HEAD, "submitted_at": self.T2}
+        c = apply_patch(base_case(), {"comments": [
+            self.line(self.T1, "REVIEW head %s | sol: CHANGES_REQUESTED | reports: reports/r/sol.md" % OLD)], "reviews": [own]})
+        self.assertEqual(run(c)["state"], "success", run(c)["reasons"])
+        c2 = apply_patch(c, {"comments": [
+            self.line(self.T3, "REVIEW head %s | sol: CHANGES_REQUESTED | reports: reports/r/sol.md" % HEAD)]})
+        self.assertIn("seat sol CHANGES_REQUESTED at head", self.reasons(c2))
+
+    def test_a8_untrusted_author_seat_lines_count_for_nothing(self):
+        c = apply_patch(base_case(), {"comments": [
+            self.line(self.T1, "REVIEW head %s | sol: CHANGES_REQUESTED | reports: reports/r/sol.md" % OLD, user="stranger"),
+            self.line(self.T2, "REVIEW head %s | sol: APPROVE | reports: reports/r/sol.md" % HEAD)]})
+        self.assertEqual(run(c)["state"], "success", run(c)["reasons"])
+
+    # (b) ------------------------------------------------------------------------------------------------
+    SEC = [{"filename": "src/auth/a.ts", "patch": "+x"}]  # security class: sol + opus
+
+    def sec(self, body):
+        return apply_patch(base_case(), {"files": self.SEC, "comments": [self.line(self.T1, body)]})
+
+    def test_b1_each_seat_needs_its_own_report(self):
+        res = run(self.sec("REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: reports/r/sol.md" % HEAD))
+        self.assertEqual(res["state"], "failure")
+        joined = " | ".join(res["reasons"])
+        self.assertIn("from seat(s): opus", joined)
+        self.assertIn("seat opus APPROVE at aaaaaaa cites no report of its own", joined)
+        ok = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: reports/r/x/1193-sol.md, reports/r/x/1193-claude-opus-5-5.md" % HEAD
+        self.assertEqual(run(self.sec(ok))["state"], "success", run(self.sec(ok))["reasons"])
+
+    def test_b2_a_shared_directory_or_file_binds_no_seat(self):
+        for body in ("REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: reports/panel-1193/" % HEAD,
+                     "INDEPENDENT REVIEW PANEL head %s | sol: APPROVE | opus: APPROVE | reports: r.md" % HEAD,
+                     "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: reports/r/sol-and-opus.md" % HEAD):
+            res = run(self.sec(body))
+            self.assertEqual(res["state"], "failure", body)
+            self.assertIn("from seat(s): opus, sol", " | ".join(res["reasons"]), body)
+
+    def test_b3_report_named_inside_the_seat_field_binds_that_seat(self):
+        body = "REVIEW head %s | sol: APPROVE (opus substitute, sol silent 2 runs) reports/x/sub-1.md | " \
+               "opus: APPROVE reports/x/o.md" % HEAD
+        self.assertEqual(run(self.sec(body))["state"], "success", run(self.sec(body))["reasons"])
+
+    def test_b4_one_report_never_serves_two_seats(self):
+        for body in ("REVIEW head %s | sol: APPROVE reports/x/a.md | opus: APPROVE reports/x/a.md" % HEAD,
+                     "REVIEW head %s | sol: APPROVE (opus substitute) reports/x/sub.md | opus: APPROVE "
+                     "reports/x/sub.md" % HEAD):
+            res = run(self.sec(body))
+            self.assertEqual(res["state"], "failure", body)
+            self.assertIn("APPROVE of seat(s) opus, sol", " | ".join(res["reasons"]), body)
+        # an inline report whose file name names ANOTHER seat binds nothing (panel r1, Opus F4)
+        body = "REVIEW head %s | sol: APPROVE (opus substitute) reports/x/opus.md | opus: APPROVE | " \
+               "reports: reports/x/opus.md" % HEAD
+        self.assertIn("seat sol APPROVE at aaaaaaa cites no report of its own", self.reasons(self.sec(body)))
+        # across comments too: a later line may not reuse another seat's report
+        c = apply_patch(base_case(), {"files": self.SEC, "comments": [
+            self.line(self.T1, "REVIEW head %s | opus: APPROVE reports/x/a.md" % HEAD),
+            self.line(self.T2, "REVIEW head %s | sol: APPROVE reports/x/a.md" % HEAD)]})
+        self.assertIn("APPROVE of seat(s) opus, sol", self.reasons(c))
+
+    def test_b5_any_seats_counts_only_bound_seats(self):
+        docs = [{"filename": "docs/a.md", "patch": "+x"}]
+        c = apply_patch(base_case(), {"files": docs, "comments": [
+            self.line(self.T1, "REVIEW head %s | opus: APPROVE | reports: reports/panel/" % HEAD)]})
+        self.assertIn("needs 1 reviewer APPROVE", self.reasons(c))
+
+    # panel round 1 on #287 / ShieldCortex#1198 (Sol + Opus) ---------------------------------------------
+    def test_r1_shared_report_approve_does_not_clear_a_seat_block(self):  # Sol F1
+        c = apply_patch(base_case(), {"files": self.SEC, "comments": [
+            self.line(self.T1, "REVIEW head %s | sol: CHANGES_REQUESTED | reports: reports/r/sol.md" % OLD),
+            self.line(self.T2, "REVIEW head %s | sol: APPROVE reports/x/a.md | opus: APPROVE reports/x/a.md" % HEAD)],
+            "reviews": [self.tars_formal()]})
+        res = run(c)
+        self.assertEqual(res["state"], "failure", res["reasons"])
+        self.assertIn("seat sol CHANGES_REQUESTED at bbbbbbb", " | ".join(res["reasons"]))
+
+    def test_r2_listed_reports_must_be_files(self):  # Sol F2, Opus F1
+        for val in ("sol, opus", "reports/p/ (sol opus)", "reports/p-sol reports/p-opus", "reports/p/sol, reports/p/opus"):
+            body = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: %s" % (HEAD, val)
+            res = run(self.sec(body))
+            self.assertEqual(res["state"], "failure", val)
+            self.assertIn("from seat(s): opus, sol", " | ".join(res["reasons"]), val)
+        for val in ("`reports/p/1-sol.md`, `reports/p/1-opus.md`", "<reports/p/1-sol.md> reports/p/1-opus.md;"):
+            body = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: %s" % (HEAD, val)
+            self.assertEqual(run(self.sec(body))["state"], "success", (val, run(self.sec(body))["reasons"]))
+
+    def test_r3_one_report_spelt_two_ways_is_still_one_report(self):  # Sol F4, Opus F2
+        for body in ("REVIEW head %s | sol: APPROVE reports/x/1.md | opus: APPROVE reports/x/./1.md" % HEAD,
+                     "REVIEW head %s | sol: APPROVE reports/x/1.md | opus: APPROVE `reports/X/1.md`" % HEAD):
+            res = run(self.sec(body))
+            self.assertEqual(res["state"], "failure", body)
+
+    def test_r4_each_seat_field_binds_its_own_report(self):  # Sol F3
+        # a report-less APPROVE field does not borrow the report of another field for the same seat
+        body = "REVIEW head %s | sol: APPROVE | sol: NO VERDICT reports/x/s.md | opus: APPROVE reports/x/o.md" % HEAD
+        res = run(self.sec(body))
+        self.assertEqual(res["state"], "failure", res["reasons"])
+        self.assertIn("seat sol APPROVE at aaaaaaa cites no report of its own", " | ".join(res["reasons"]))
+        # and a later duplicate field does not strip a valid citation from an earlier APPROVE field
+        body = "REVIEW head %s | sol: APPROVE reports/x/s.md | sol: NO VERDICT | opus: APPROVE reports/x/o.md" % HEAD
+        self.assertEqual(run(self.sec(body))["state"], "success", run(self.sec(body))["reasons"])
+
+    def test_r5_inline_report_naming_another_seat_binds_nothing(self):  # Opus F4
+        body = "REVIEW head %s | sol: APPROVE reports/x/1193-opus.md | opus: APPROVE reports/x/o2.md" % HEAD
+        res = run(self.sec(body))
+        self.assertEqual(res["state"], "failure", res["reasons"])
+        self.assertIn("seat sol APPROVE at aaaaaaa cites no report of its own", " | ".join(res["reasons"]))
+
+    def test_r6_editing_an_older_approve_does_not_clear_a_later_block(self):  # Opus F5
+        old = self.line(self.T1, "REVIEW head %s | sol: APPROVE | reports: reports/r/sol.md" % HEAD)
+        old["updated_at"] = self.T3
+        c = apply_patch(base_case(), {"comments": [
+            old, self.line(self.T2, "REVIEW head %s | sol: CHANGES_REQUESTED | reports: reports/r/sol-2.md" % HEAD)],
+            "reviews": [self.tars_formal()]})
+        self.assertIn("seat sol CHANGES_REQUESTED at head", self.reasons(c))
+
+    def test_r7_later_no_verdict_keeps_an_earlier_qualifying_approve(self):  # Opus#1198 F1: pinned on purpose
+        c = apply_patch(base_case(), {"files": self.SEC, "comments": [
+            self.line(self.T1, "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: reports/p/1-sol.md, "
+                               "reports/p/1-opus.md" % HEAD),
+            self.line(self.T2, "REVIEW head %s | sol: NO VERDICT (timed out) | reports: reports/p/2-sol.md" % HEAD)]})
+        self.assertEqual(run(c)["state"], "success", run(c)["reasons"])
+
+    def test_r8_a_superseded_approve_report_is_not_reusable_by_another_seat(self):  # Opus#1198 F3
+        first = [self.line(self.T1, "REVIEW head %s | opus: APPROVE reports/x/a.md" % HEAD),
+                 self.line(self.T2, "REVIEW head %s | opus: APPROVE reports/x/b.md" % HEAD)]
+        ok = apply_patch(base_case(), {"files": self.SEC, "comments": first + [
+            self.line(self.T3, "REVIEW head %s | sol: APPROVE reports/x/c.md" % HEAD)]})
+        self.assertEqual(run(ok)["state"], "success", run(ok)["reasons"])  # control: own files only
+        bad = apply_patch(base_case(), {"files": self.SEC, "comments": first + [
+            self.line(self.T3, "REVIEW head %s | sol: APPROVE reports/x/a.md" % HEAD)]})
+        res = run(bad)
+        self.assertEqual(res["state"], "failure", res["reasons"])
+        # r2 (Sol F5/F6): only the reusing APPROVE is disqualified; opus keeps its own newer report
+        self.assertIn("from seat(s): sol", " | ".join(res["reasons"]))
+        self.assertIn("APPROVE of seat(s) sol", " | ".join(res["reasons"]))
+
+    # panel round 2 -------------------------------------------------------------------------------------
+    def test_r9_a_later_reused_citation_does_not_undo_a_qualifying_approve(self):  # Sol r2 F5/F6
+        base = [self.line(self.T1, "REVIEW head %s | opus: APPROVE reports/x/a.md" % HEAD),
+                self.line(self.T2, "REVIEW head %s | opus: APPROVE reports/x/b.md | sol: APPROVE reports/x/c.md" % HEAD)]
+        reuse = self.line(self.T4, "REVIEW head %s | sol: APPROVE reports/x/a.md" % HEAD)
+        ok = apply_patch(base_case(), {"files": self.SEC, "comments": base + [reuse]})
+        self.assertEqual(run(ok)["state"], "success", run(ok)["reasons"])
+        # but a reused citation never lifts a block posted after the last qualifying APPROVE
+        cr = self.line(self.T3, "REVIEW head %s | sol: CHANGES_REQUESTED | reports: reports/r/sol-cr.md" % HEAD)
+        bad = apply_patch(base_case(), {"files": self.SEC, "comments": base + [cr, reuse]})
+        self.assertIn("seat sol CHANGES_REQUESTED at head", self.reasons(bad))
+
+    def test_r10_inline_citations_are_parsed_whole(self):  # Sol r2 F7 / #287 F2, Opus r2 F5
+        ok = "REVIEW head %s | sol: APPROVE ./reports/p/1-s.md | opus: APPROVE (reports/p/1-o.md)" % HEAD
+        self.assertEqual(run(self.sec(ok))["state"], "success", run(self.sec(ok))["reasons"])
+        bad = "REVIEW head %s | sol: APPROVE reports/p/1-s.md-backup | opus: APPROVE reports/p/1-o.md" % HEAD
+        self.assertIn("seat sol APPROVE at aaaaaaa cites no report of its own", self.reasons(self.sec(bad)))
+        same = "REVIEW head %s | sol: APPROVE ./reports/x/1.md | opus: APPROVE reports/x/1.md" % HEAD
+        self.assertIn("APPROVE of seat(s) opus, sol", self.reasons(self.sec(same)))
+
+    def test_r11_placeholder_words_void_the_field_but_not_a_path(self):  # Sol #287 r2 F6
+        ok = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: reports/pending/1-sol.md, reports/pending/1-opus.md" % HEAD
+        self.assertEqual(run(self.sec(ok))["state"], "success", run(self.sec(ok))["reasons"])
+        bad = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: reports/p/1-sol.md, reports/p/1-opus.md (pending)" % HEAD
+        self.assertIn("from seat(s): opus, sol", self.reasons(self.sec(bad)))
+
+    def test_r13_wrapped_or_punctuated_placeholders_void_the_field(self):  # Sol #287 r3 F7 / #1198 r3 F8
+        for word in ("(none)", "TBD.", "none.", "`n/a`", "[TBD]", "**none**", "<todo>", "(N/A),", "skipped;", "(?)",
+                     "'none'", "(none", "none)", "-."):
+            for where in ("%s, reports/p/1-sol.md, reports/p/1-opus.md", "reports/p/1-sol.md, reports/p/1-opus.md %s",
+                          "reports/p/1-sol.md %s reports/p/1-opus.md extra words"):
+                val = where % word
+                body = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: %s" % (HEAD, val)
+                self.assertIn("from seat(s): opus, sol", self.reasons(self.sec(body)), val)
+        # a wrapped placeholder voids only the `reports:` field; a seat field's own inline report is unaffected,
+        # and ordinary wrapping of a real path still binds (r10)
+        ok = ("REVIEW head %s | sol: APPROVE reports/p/1-sol.md | opus: APPROVE (reports/p/1-opus.md) "
+              "| reports: (none)" % HEAD)
+        self.assertEqual(run(self.sec(ok))["state"], "success", run(self.sec(ok))["reasons"])
+        ok2 = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: (reports/p/1-sol.md), `reports/p/1-opus.md`." % HEAD
+        self.assertEqual(run(self.sec(ok2))["state"], "success", run(self.sec(ok2))["reasons"])
+
+    def test_r14_any_non_path_entry_voids_the_reports_field(self):  # Daybreak #288 r4 F1, Sol #1200 r4 F1
+        # Structural rule (DECISIONS 2026-12-01 08:37Z): a `reports:` field holds report paths only; ANY entry
+        # that is not a report path cancels the whole field (fails closed), whatever its punctuation.
+        for word in ("TBD?", "none?", "(none?)", "n/a?", "TBD!", "none!!", "TBD…", "none...", "TBD？", "none‽",
+                     "¿n/a?", "«none»", "“TBD”", "none。", "blah", "and", "(no blockers)", "(daybreak skipped)",
+                     "see-thread", "sol", "—", "&", "reports/p/1-sol.md?", "https://x.test/reports/p/1.md"):
+            for where in ("%s, reports/p/1-sol.md, reports/p/1-opus.md", "reports/p/1-sol.md, reports/p/1-opus.md %s",
+                          "reports/p/1-sol.md %s reports/p/1-opus.md"):
+                val = where % word
+                body = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: %s" % (HEAD, val)
+                self.assertIn("from seat(s): opus, sol", self.reasons(self.sec(body)), val)
+            self.assertEqual(apc.listed_reports(["reports: reports/p/1-sol.md %s" % word]), [], word)
+        # path-only lines keep working, with commas, spaces, wrapping or a trailing full stop
+        for val in ("reports/p/1-sol.md, reports/p/1-opus.md", "reports/p/1-sol.md reports/p/1-opus.md",
+                    "`reports/p/1-sol.md`, (reports/p/1-opus.md).", "./reports/p/1-sol.md,reports/p/1-opus.md"):
+            body = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: %s" % (HEAD, val)
+            self.assertEqual(run(self.sec(body))["state"], "success", (val, run(self.sec(body))["reasons"]))
+        # a voided `reports:` field leaves a seat field's own inline report standing
+        ok = "REVIEW head %s | sol: APPROVE reports/p/1-sol.md | opus: APPROVE reports/p/1-opus.md | reports: TBD?" % HEAD
+        self.assertEqual(run(self.sec(ok))["state"], "success", run(self.sec(ok))["reasons"])
+
+    def test_r15_reports_field_grammar_round5(self):  # Sol #288/#1200 r5 F1, Daybreak #288 r5 F1, Opus #1200 r5 F1-F3
+        # `;` separates entries like `,` (with or without spaces around it)
+        for val in ("reports/p/1-sol.md;reports/p/1-opus.md", "reports/p/1-sol.md ; reports/p/1-opus.md",
+                    "reports/p/1-sol.md; reports/p/1-opus.md;", "`reports/p/1-sol.md`;`reports/p/1-opus.md`."):
+            body = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: %s" % (HEAD, val)
+            self.assertEqual(run(self.sec(body))["state"], "success", (val, run(self.sec(body))["reasons"]))
+        # the seat list is per LINE: a void `reports:` field voids every `reports:` field on that line, either order
+        good = "reports: reports/p/1-sol.md, reports/p/1-opus.md"
+        for bad in ("reports: TBD?", "reports: none", "reports: reports/p/1-sol.md and"):
+            for parts in ([good, bad], [bad, good]):
+                self.assertEqual(apc.listed_reports(parts), [], parts)
+                body = "REVIEW head %s | sol: APPROVE | opus: APPROVE | %s" % (HEAD, " | ".join(parts))
+                self.assertIn("from seat(s): opus, sol", self.reasons(self.sec(body)), parts)
+        # a listed entry must be a file under reports/, like an inline one: a path-shaped placeholder is no report
+        for word in ("n/a.md", "TBD/1-sol.md", "tmp/1-sol.md", "pending/later.md", "x.test/reports/1-sol.md"):
+            self.assertEqual(apc.listed_reports(["reports: reports/p/1-opus.md, %s" % word]), [], word)
+            body = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: reports/p/1-opus.md, %s" % (HEAD, word)
+            self.assertIn("from seat(s): opus, sol", self.reasons(self.sec(body)), word)
+
+    def test_r12_listed_reports_need_a_directory(self):  # Opus #287 r2 F6
+        for val in ("sol-6.2, opus-5.5", "claude-opus-5.5 gpt-6.2-sol", "sol.md opus.md"):
+            body = "REVIEW head %s | sol: APPROVE | opus: APPROVE | reports: %s" % (HEAD, val)
+            self.assertIn("from seat(s): opus, sol", self.reasons(self.sec(body)), val)
+
+    # (c) ------------------------------------------------------------------------------------------------
+    def test_c1_release_title_convention_is_the_full_panel_class(self):
+        p = apc.load_policy(shipped_policy_path())
+        docs = [{"filename": "docs/CHANGELOG.md"}]
+        for title in ("release: v5.23.0", "release: v10.0.0", "Release: v5.23.0-rc.1", "chore(release): v5.23.0",
+                      "release(v5.23.0): notes", "release v5.23.0"):
+            _pf, lvl, _pr = apc.classify(p, {"labels": [], "title": title}, docs)
+            self.assertIn("security", lvl, title)
+        for title in ("docs: releases page", "fix: prerelease flag", "chore: bump"):
+            _pf, lvl, _pr = apc.classify(p, {"labels": [], "title": title}, docs)
+            self.assertNotIn("security", lvl, title)
+
+    def test_c2_release_title_needs_every_panel_seat(self):
+        p = apc.load_policy(shipped_policy_path())
+        lane = p["trusted"]["lane"][0]
+        c = apply_patch(base_case(), {"pr": {"title": "release: v5.23.0", "author": lane},
+                                      "files": [{"filename": "docs/CHANGELOG.md", "patch": "+x"}],
+                                      "comments": [self.line(self.T1, "REVIEW head %s | sol: APPROVE | reports: reports/r/sol.md"
+                                                             % HEAD, user=lane)]})
+        # read the panel and CI names from the shipped policy: the same test runs in every repo copy
+        c["checks"] = [{"name": n, "status": "completed", "conclusion": "success", "app": "github-actions"}
+                       for n in p["ci"]["required"]]
+        panel = [cl for cl in p["classes"] if cl["name"] == "security"][0]["require"]["seats"]
+        res = run(c, p)
+        self.assertEqual(res["state"], "failure")
+        self.assertIn("from seat(s): %s" % ", ".join(sorted(set(panel) - {"sol"})), " | ".join(res["reasons"]))
+
+    def test_c3_release_title_passes_with_the_full_shipped_panel(self):  # Sol #288 r4 F3 / r5 F3
+        p = apc.load_policy(shipped_policy_path())
+        lane = p["trusted"]["lane"][0]
+        panel = sorted([cl for cl in p["classes"] if cl["name"] == "security"][0]["require"]["seats"])
+        line = "REVIEW head %s | %s | reports: %s" % (
+            HEAD, " | ".join("%s: APPROVE" % s for s in panel), ", ".join("reports/p/1-%s.md" % s for s in panel))
+        for title in ("release: v5.23.0", "chore(release): v5.23.0"):
+            c = apply_patch(base_case(), {"pr": {"title": title, "author": lane},
+                                          "files": [{"filename": "docs/CHANGELOG.md", "patch": "+x"}],
+                                          "comments": [self.line(self.T1, line, user=lane)]})
+            c["checks"] = [{"name": n, "status": "completed", "conclusion": "success", "app": "github-actions"}
+                           for n in p["ci"]["required"]]
+            res = run(c, p)
+            self.assertEqual(res["state"], "success", (title, res["reasons"]))
+            # and the same line with one non-path entry in `reports:` fills no seat
+            c["comments"] = [self.line(self.T1, line + " TBD?", user=lane)]
+            self.assertIn("from seat(s): %s" % ", ".join(panel), " | ".join(run(c, p)["reasons"]), title)
+
+    # small #277 items ----------------------------------------------------------------------------------
+    MIG = "from alembic import op\n\ndef upgrade():\n    op.add_column('t', 'c')\n\ndef downgrade():\n    op.drop_column('t', 'c')\n"
+
+    def test_n1_crlf_migration_reads_like_lf(self):  # Opus r3 nit: pin today's (correct) behaviour
+        text, why = apc.without_python_downgrade("m.py", self.MIG.replace("\n", "\r\n"))
+        self.assertIsNone(why)
+        self.assertNotIn("drop_column", text)
+        bad = self.MIG.replace("op.add_column('t', 'c')", "op.drop_table('x')").replace("\n", "\r\n")
+        text, why = apc.without_python_downgrade("m.py", bad)
+        self.assertIn("drop_table", text)
+
+    def test_n2_lone_cr_migration_is_unknown(self):  # Opus r3 nit: a lone-CR file cannot be read, so owner-only
+        text, why = apc.without_python_downgrade("m.py", self.MIG.replace("\n", "\r"))
+        self.assertIsNone(text)
+        self.assertIn("destructive change not ruled out", why)
+
+    def test_n3_copy_without_old_name_never_reports_ci_green(self):  # Opus r3 nit: "CI green (0)" misled
+        p = apc.load_policy(POLICY)
+        p["ci"]["required"] = ["test"]
+        p["ci"]["required_unless_all_paths"] = ["**/*.md"]
+        f = {"filename": "docs/a.md", "status": "copied", "patch": "+x"}
+        ok, msg = apc.ci_state(p, [], [], ["docs-tests", "default"], [f])
+        self.assertFalse(ok, msg)
+        self.assertNotIn("CI green", msg)
 
 
 class FakeGitHub:
@@ -885,7 +1247,7 @@ class FakeGitHub:
         self.routes[("GET", "%s/pulls/%d/reviews" % (base, num))] = (200, reviews or [])
         self.routes[("GET", "%s/issues/%d/comments" % (base, num))] = (200, comments if comments is not None else [
             {"user": {"login": "lane-bot"}, "created_at": "2026-11-28T10:00:00Z",
-             "body": "REVIEW head %s | sol: APPROVE | reports: r.md" % sha}])
+             "body": "REVIEW head %s | sol: APPROVE | reports: reports/r/sol.md" % sha}])
         self.routes[("GET", "%s/commits/%s/check-runs" % (base, sha))] = (200, {"check_runs": [
             {"name": "test", "status": "completed", "conclusion": "success", "id": 1, "check_suite": {"id": 1},
              "app": {"slug": "github-actions"}}]})
