@@ -354,7 +354,7 @@ export function isCredentialName(name: string): boolean {
  */
 const SHORT_WITH_VALUE: Record<ShadowSink, string> = {
   curl: 'AbCcDdEeFHhKmoPQrTtUuwXxYyz',
-  wget: 'aABDeIilOoPQTtUwX',
+  wget: 'aABDeIilOoPQRTtUwX',
 };
 /** Long options whose value is a URL-position operand (`--request-target` is sent as the request path). */
 const LONG_URL: Record<ShadowSink, ReadonlySet<string>> = {
@@ -836,7 +836,7 @@ const CONFIG_ENV_NAMES: ReadonlySet<string> = new Set([
   'CURL_HOME', 'XDG_CONFIG_HOME', 'HOME', 'WGETRC', 'SYSTEM_WGETRC', 'PATH',
   // Dynamic-loader variables replace code inside whatever the `curl`/`wget`
   // word runs, exactly as `PATH=./x curl` replaces the binary.
-  'LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH',
+  'LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT', 'GCONV_PATH', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH',
 ]);
 
 const isStatementBreak = (t: Token): boolean =>
@@ -957,6 +957,32 @@ function scanFillOption(kind: 'read' | 'mapfile', a: string, out: Assignments): 
   return 0;
 }
 
+/** Builtins whose operands are `NAME=value` words. */
+const DECLARING_BUILTINS: ReadonlySet<string> = new Set(['export', 'declare', 'typeset', 'local', 'readonly', 'let']);
+
+/**
+ * True when an argv word of a variable-writing builtin (`printf`, and the
+ * `ASSIGNING_BUILTINS`) holds an expansion placeholder before the first
+ * literal non-option operand. Such an expansion can become an option at
+ * runtime (`-v`, `-a`, `-n`) or the destination, so what the statement
+ * writes is unknown. A declaring operand with a literal name
+ * (`export N="$V"`) is itself a literal operand: its name is fixed, and the
+ * value part is handled by the credential scan. Linear in the argument count.
+ */
+function leadingExpansionIsOpaque(base: string, args: string[]): boolean {
+  for (const a of args) {
+    if (a.includes(MARKER)) {
+      const eq = a.indexOf('=');
+      const literalName = DECLARING_BUILTINS.has(base) && eq > 0 && !a.slice(0, eq).includes(MARKER)
+        && NAME_ARG_RE.test(a);
+      return !literalName;
+    }
+    if (a.startsWith('-') || a.startsWith('+')) continue;
+    return false;
+  }
+  return false;
+}
+
 /**
  * Conservative, name-level scan of what the command assigns: prefix and bare
  * `VAR=...` words, `export`/`declare`/`typeset`/`local`/`readonly`/`let`
@@ -983,6 +1009,16 @@ function scanAssignments(statements: WordToken[][], names: string[]): Assignment
     if (!cmd) continue;
     const base = baseName(wordText(cmd));
     const args = words.filter(w => w.role === 'argument' && w.span.start > cmd.span.start).map(wordText);
+    // `set` replaces the positional parameters from its arguments; an
+    // expansion there is a value the scan cannot follow.
+    if (base === 'set' && args.some(a => a.includes(MARKER))) { out.opaqueTarget = true; continue; }
+    // An expansion before the first literal operand can supply an option
+    // (`printf "$O" T ...` with `O=-v`, `read "$OPT" T`) or the destination
+    // itself: the statement writes a variable the scan cannot name.
+    if ((base === 'printf' || ASSIGNING_BUILTINS.has(base)) && leadingExpansionIsOpaque(base, args)) {
+      out.opaqueTarget = true;
+      continue;
+    }
     if (base === 'printf') {
       // One pass: each `-v` destination is recorded, and the statement's
       // credential flag is computed once, not once per destination.
