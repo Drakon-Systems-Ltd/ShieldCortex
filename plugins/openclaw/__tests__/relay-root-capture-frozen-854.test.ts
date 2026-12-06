@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -20,7 +20,10 @@ let dir: string;
 let driver: string;
 
 beforeAll(() => {
-  dir = mkdtempSync(join(tmpdir(), 'sc-oc-frozen-'));
+  // V8 reports the main module's real path (Node realpaths it), so the
+  // fixture root is canonical from the start: on macOS os.tmpdir() is under
+  // /var, a symlink to /private/var.
+  dir = realpathSync(mkdtempSync(join(tmpdir(), 'sc-oc-frozen-')));
   mkdirSync(join(dir, 'home'));
   driver = join(dir, 'driver.mjs');
   writeFileSync(driver, `
