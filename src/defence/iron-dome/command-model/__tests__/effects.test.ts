@@ -836,6 +836,11 @@ describe('#1065 Phase 2 follow-up — more wrapper command words', () => {
     `dbus-run-session -- curl ${U}`,
     `runcon -t some_t curl ${U}`,
     `cpulimit -l 50 -- curl ${U}`,
+    // setarch's personality-named links run the same wrapper.
+    `linux32 curl ${U}`,
+    `linux64 curl ${U}`,
+    `i386 curl ${U}`,
+    `x86_64 curl ${U}`,
   ])('%s', (command) => {
     expect(shadowEffectsForCommand(command)).toEqual(UNRESOLVED('wrapper'));
   });

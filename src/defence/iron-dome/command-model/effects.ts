@@ -41,7 +41,8 @@
  *     `kubectl exec|run|debug`, `ip netns exec`, `mapfile -C`, `npx`,
  *     `uv`/`poetry`/`pipenv run`, `npm exec`, `pnpm`/`yarn exec|dlx`,
  *     `bundle exec`, `direnv exec`, `nix-shell`, `nix run`, `xvfb-run`,
- *     `valgrind`, `entr`, `setarch`, `gosu`, `su-exec`, `trickle`, `chronic`,
+ *     `valgrind`, `entr`, `setarch` (and its `linux32`/`linux64`/`i386`/
+ *     `x86_64` links), `gosu`, `su-exec`, `trickle`, `chronic`,
  *     `dbus-run-session`, `runcon`, `cpulimit`,
  *     `alias`, `shopt`, `enable`, `hash` (they redefine
  *     what a later `curl` word runs), an interpreter with a code option in its own
@@ -449,7 +450,7 @@ const WRAPPERS: ReadonlySet<string> = new Set([
   'pkexec', 'caffeinate', 'dbus-launch', 'source', '.', 'trap',
   'sshpass', 'setpriv', 'prlimit', 'chpst', 'numactl', 'faketime', 'at', 'batch', 'screen', 'tmux', 'wget2',
   'npx', 'pnpx', 'bunx', 'nix-shell', 'xvfb-run', 'valgrind', 'entr',
-  'setarch', 'gosu', 'su-exec', 'trickle', 'chronic', 'dbus-run-session', 'runcon', 'cpulimit',
+  'setarch', 'linux32', 'linux64', 'i386', 'x86_64', 'gosu', 'su-exec', 'trickle', 'chronic', 'dbus-run-session', 'runcon', 'cpulimit',
   // They redefine what a later `curl`/`wget` word runs (an alias, a hashed
   // path, a disabled builtin, alias expansion in scripts): never described.
   'alias', 'shopt', 'enable', 'hash',
