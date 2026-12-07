@@ -7,6 +7,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.25.0] - 2026-12-07
+
+No action is needed to upgrade. This release adds an internal, observation-only record to the Action Guard's command model, and a status document for that work. No ShieldCortex hook, plugin, CLI command or API route turns the record on, so what the guard allows, asks about or blocks is the same as in 5.24.0. Watch only and enforcement are unchanged. Action Guard is still off by default.
+
+### Things to know before you upgrade
+- **Guard decisions are unchanged.** The new record is computed only when a caller of the `evaluateToolCall` library function passes `shadowEffects: true`. Nothing shipped in this release passes it, so nothing is recorded, stored or shown.
+- **This is not the "enforce when ready" shadow.** That setting, Watch only and enforcement work as before. Here "shadow" means a record attached beside a finished verdict that nothing reads back.
+- **No new protection is claimed.** The record does not detect, hold or block anything. This release adds no configuration setting, CLI flag or Doctor row, and changes no exit code.
+
+### Added
+- **Internal observation-only effect record for the command model (#1227, follow-up #1230; refs #1065).** `evaluateToolCall` accepts an optional `shadowEffects: true`. When a caller passes it for a tool call that runs a command, a `shadowEffects` record is attached to the verdict after the decision is final; every other verdict field is left as it was, and a fault while computing the record leaves it absent. The record covers one narrow shape: an environment variable with a credential-style name used in the URL argument of `curl` or `wget`. It holds fixed labels only, with no command text, variable names, URLs or hosts. A command the mapper cannot describe is reported as `unresolved` with a reason, and a command longer than 50,000 characters as `skipped`. A `resolved` record with no effects means only that this one shape was not found; it does not say the command is safe. #1230 folds review follow-ups from #1227: a few more command forms are recognised, more of them are reported as `unresolved`, and two name trims use a plain linear scan. It is observation-only as well.
+
+### Documentation
+- **ADR-002 Phase 1 status record (#1220).** `docs/architecture/ADR-002-phase1-status.md` records which command-model slices are merged, the measurement counts and their sources, and the two open gaps, as read on 5 Dec 2026. It is a repository document only: no code, test, workflow or runtime change, and it is not part of the npm package.
+
 ## [5.24.0] - 2026-12-06
 
 Run `shieldcortex update` before using `shieldcortex openclaw repair`. This release fixes the OpenClaw plugin pins issue from 5.23.0. It is a minor release rather than a patch because Doctor and repair can now exit 1 on hosts where they previously exited 0. Action Guard is still off by default.
