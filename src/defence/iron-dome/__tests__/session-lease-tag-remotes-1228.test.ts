@@ -1,14 +1,17 @@
 import { describe, expect, it, jest, afterEach } from '@jest/globals';
 import { execFileSync } from 'child_process';
+import { createHmac, randomBytes } from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import {
   loadNonPublishingTagRemotes,
   scopeForToolCall,
   scopeForToolCallWithTagRemotes,
 } from '../session-lease.js';
 import { evaluateToolCallLease, listLeases, releaseToolCallLease } from '../session-lease-store.js';
+import { applyStrictFailClosedPosture } from '../policy-lock.js';
 
 /**
  * #1228 bug 1: a git tag push took the npm-publish lease in EVERY repo, so a
@@ -30,6 +33,28 @@ const TAG = 'refs/tags/v1.2.3';
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 const EXACT = `git push ${LISTED} ${TAG}`;
 const LIST = ['acme/fly-app'];
+
+/**
+ * #1235 r3: the list is honoured only when config.json's HMAC verifies. Sign a
+ * fixture exactly as src's writeRawConfig does and as the #878 integrity suite
+ * re-signs (config-integrity-followups-878.test.ts signedBytes): a fresh
+ * `.integrity-key», and an embedded `_sig» over `JSON.stringify(rest, null, 2)».
+ */
+function signedConfigBytes(key: string, obj: Record<string, unknown>): string {
+  const rest = { ...obj };
+  delete rest._sig;
+  const sig = createHmac('sha256', key).update(JSON.stringify(rest, null, 2), 'utf-8').digest('hex');
+  return JSON.stringify({ ...rest, _sig: sig }, null, 2) + '\n';
+}
+/** Write a signed config.json (and its key) into dir; returns the config path. */
+function writeSignedConfig(dir: string, obj: Record<string, unknown>, file = 'config.json'): string {
+  const key = randomBytes(32).toString('hex');
+  fs.writeFileSync(path.join(dir, '.integrity-key'), key, { mode: 0o600 });
+  const p = path.join(dir, file);
+  fs.writeFileSync(p, signedConfigBytes(key, obj));
+  return p;
+}
+const listConfig = (value: unknown = LIST): Record<string, unknown> => ({ actionGuard: { leases: { nonPublishingTagRemotes: value } } });
 
 type Args = Record<string, unknown>;
 const withList = (command: string, extra: Args = {}, list: readonly string[] = LIST) =>
@@ -262,13 +287,15 @@ describe('#1228 — loadNonPublishingTagRemotes fails closed', () => {
   };
   const cfg = (value: unknown) => JSON.stringify({ actionGuard: { leases: { nonPublishingTagRemotes: value } } });
 
+  const signedDir = (): string => fs.mkdtempSync(path.join(os.tmpdir(), 'sc1235r3-sig-'));
+
   it('reads and normalises a valid list', () => {
-    const p = write('ok.json', cfg(['acme/fly-app', ' Acme/Docs.git ', 'Drakon-Systems/ShieldCortex']));
+    const p = writeSignedConfig(signedDir(), listConfig(['acme/fly-app', ' Acme/Docs.git ', 'Drakon-Systems/ShieldCortex']));
     expect(loadNonPublishingTagRemotes(p)).toEqual(['acme/fly-app', 'acme/docs', 'drakon-systems/shieldcortex']);
   });
 
   it('drops malformed entries', () => {
-    const p = write('junk.json', cfg([42, null, '', 'acme', 'acme/', '/repo', 'a/b/c', 'acme/..', 'acme/.', 'https://github.com/acme/x', 'acme/fly app', 'acme/ok']));
+    const p = writeSignedConfig(signedDir(), listConfig([42, null, '', 'acme', 'acme/', '/repo', 'a/b/c', 'acme/..', 'acme/.', 'https://github.com/acme/x', 'acme/fly app', 'acme/ok']));
     expect(loadNonPublishingTagRemotes(p)).toEqual(['acme/ok']);
   });
 
@@ -316,8 +343,8 @@ describe('#1228 — public scopeForToolCall reads the config file', () => {
     return d;
   };
 
-  it('a listed remote is exempt', () => {
-    configDir(JSON.stringify({ actionGuard: { leases: { nonPublishingTagRemotes: LIST } } }));
+  it('a listed remote is exempt (signed config)', () => {
+    writeSignedConfig(configDir(null), listConfig());
     expect(scopeForToolCall('exec', { command: EXACT })).toBeNull();
     expect(scopeForToolCall('exec', { command: `${EXACT} --tags` })).toBe('npm-publish');
   });
@@ -345,7 +372,6 @@ describe('#1235 r3 — the config reader opens once, no-follow, non-blocking, bo
     if (saved === undefined) delete process.env.SHIELDCORTEX_CONFIG_DIR;
     else process.env.SHIELDCORTEX_CONFIG_DIR = saved;
   });
-  const body = JSON.stringify({ actionGuard: { leases: { nonPublishingTagRemotes: LIST } } });
   const freshDir = (): string => {
     const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sc1235r3-rd-'));
     process.env.SHIELDCORTEX_CONFIG_DIR = d;
@@ -363,8 +389,8 @@ describe('#1235 r3 — the config reader opens once, no-follow, non-blocking, bo
 
   it('a symlinked config.json -> npm-publish', () => {
     const d = freshDir();
-    const target = path.join(d, 'real.json');
-    fs.writeFileSync(target, body);
+    const target = writeSignedConfig(d, listConfig(), 'real.json');
+    expect(loadNonPublishingTagRemotes(target)).toEqual(LIST);
     fs.symlinkSync(target, path.join(d, 'config.json'));
     expect(scopeForToolCall('exec', { command: EXACT })).toBe('npm-publish');
     expect(loadNonPublishingTagRemotes(path.join(d, 'config.json'))).toEqual([]);
@@ -372,6 +398,7 @@ describe('#1235 r3 — the config reader opens once, no-follow, non-blocking, bo
 
   (hasMkfifo ? it : it.skip)('a FIFO config.json -> npm-publish, without blocking (skipped where mkfifo is unavailable)', () => {
     const d = freshDir();
+    fs.writeFileSync(path.join(d, '.integrity-key'), randomBytes(32).toString('hex'), { mode: 0o600 });
     const fifo = path.join(d, 'config.json');
     execFileSync('mkfifo', [fifo], { stdio: 'ignore' });
     const t0 = Date.now();
@@ -382,10 +409,118 @@ describe('#1235 r3 — the config reader opens once, no-follow, non-blocking, bo
 
   it('a config.json over 64 KiB -> npm-publish', () => {
     const d = freshDir();
-    const big = JSON.stringify({ pad: 'x'.repeat(70 * 1024), actionGuard: { leases: { nonPublishingTagRemotes: LIST } } });
-    fs.writeFileSync(path.join(d, 'config.json'), big);
+    writeSignedConfig(d, { pad: 'x'.repeat(70 * 1024), ...listConfig() });
     expect(loadNonPublishingTagRemotes(path.join(d, 'config.json'))).toEqual([]);
     expect(scopeForToolCall('exec', { command: EXACT })).toBe('npm-publish');
+  });
+});
+
+/**
+ * #1235 r3 (Sol F2 / Opus F1): the list is honoured only when config integrity
+ * is valid. A hand-edited (tampered), unsigned or keyless config.json exempts
+ * nothing, and the strict fail-closed posture empties the list as it empties
+ * autoApprove, on both planes (dist's applyStrictFailClosedPosture and the
+ * hook's inlineStrictPosture).
+ */
+describe('#1235 r3 — the list needs a verified config signature', () => {
+  const saved = process.env.SHIELDCORTEX_CONFIG_DIR;
+  afterEach(() => {
+    if (saved === undefined) delete process.env.SHIELDCORTEX_CONFIG_DIR;
+    else process.env.SHIELDCORTEX_CONFIG_DIR = saved;
+  });
+  const freshDir = (): string => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sc1235r3-hmac-'));
+    process.env.SHIELDCORTEX_CONFIG_DIR = d;
+    return d;
+  };
+  const cfgPath = (d: string) => path.join(d, 'config.json');
+
+  const fixtures: Array<[string, (d: string) => void, boolean]> = [
+    ['a properly signed config (embedded _sig)', (d) => { writeSignedConfig(d, listConfig()); }, true],
+    ['a legacy .config-sig over the exact bytes', (d) => {
+      const key = randomBytes(32).toString('hex');
+      fs.writeFileSync(path.join(d, '.integrity-key'), key, { mode: 0o600 });
+      const raw = JSON.stringify(listConfig(), null, 2);
+      fs.writeFileSync(cfgPath(d), raw);
+      fs.writeFileSync(path.join(d, '.config-sig'), createHmac('sha256', key).update(raw, 'utf-8').digest('hex'));
+    }, true],
+    ['a tampered config (list added by a raw edit after signing)', (d) => {
+      const p = writeSignedConfig(d, { actionGuard: { enabled: true } });
+      const obj = JSON.parse(fs.readFileSync(p, 'utf8'));
+      obj.actionGuard.leases = { nonPublishingTagRemotes: LIST };
+      fs.writeFileSync(p, JSON.stringify(obj, null, 2) + '\n');
+    }, false],
+    ['a tampered list (one entry swapped after signing)', (d) => {
+      const p = writeSignedConfig(d, listConfig(['acme/other']));
+      fs.writeFileSync(p, fs.readFileSync(p, 'utf8').replace('acme/other', 'acme/fly-app'));
+    }, false],
+    ['an unsigned config', (d) => { fs.writeFileSync(cfgPath(d), JSON.stringify(listConfig())); }, false],
+    ['a signed config whose key is missing', (d) => {
+      fs.writeFileSync(cfgPath(d), signedConfigBytes(randomBytes(32).toString('hex'), listConfig()));
+    }, false],
+    ['a signed config whose key file is empty', (d) => {
+      fs.writeFileSync(cfgPath(d), signedConfigBytes('', listConfig()));
+      fs.writeFileSync(path.join(d, '.integrity-key'), '');
+    }, false],
+    ['a signed config whose key is the wrong key', (d) => {
+      fs.writeFileSync(cfgPath(d), signedConfigBytes(randomBytes(32).toString('hex'), listConfig()));
+      fs.writeFileSync(path.join(d, '.integrity-key'), randomBytes(32).toString('hex'));
+    }, false],
+    ['a forged _sig string', (d) => {
+      fs.writeFileSync(path.join(d, '.integrity-key'), randomBytes(32).toString('hex'));
+      fs.writeFileSync(cfgPath(d), JSON.stringify({ ...listConfig(), _sig: 'f'.repeat(64) }, null, 2));
+    }, false],
+  ];
+
+  it.each(fixtures)('%s', (_label, make, exempt) => {
+    const d = freshDir();
+    make(d);
+    expect(scopeForToolCall('exec', { command: EXACT })).toBe(exempt ? null : 'npm-publish');
+    expect(loadNonPublishingTagRemotes(cfgPath(d))).toEqual(exempt ? LIST : []);
+  });
+
+  it('agrees with scripts/lib/config-authenticity.mjs on every fixture', async () => {
+    const { configSignatureVerdictAt, verdictAuthenticates } = await import('../../../../scripts/lib/config-authenticity.mjs');
+    for (const [label, make, exempt] of fixtures) {
+      const d = freshDir();
+      make(d);
+      const raw = fs.readFileSync(cfgPath(d), 'utf8');
+      const shared = verdictAuthenticates(configSignatureVerdictAt(cfgPath(d), JSON.parse(raw), raw));
+      expect([label, shared]).toEqual([label, exempt]);
+    }
+  });
+
+  it('dist: applyStrictFailClosedPosture empties the list (and the alias copy)', () => {
+    const out = applyStrictFailClosedPosture({
+      actionGuard: { autoApprove: ['x'], leases: { nonPublishingTagRemotes: LIST, other: 1 } },
+      interceptor: { actionGuard: { leases: { nonPublishingTagRemotes: LIST } } },
+    });
+    const guard = out.actionGuard as Record<string, any>;
+    expect(guard.autoApprove).toEqual([]);
+    expect(guard.leases).toEqual({ nonPublishingTagRemotes: [], other: 1 });
+    expect((out.interceptor as any).actionGuard.leases).toBeUndefined();
+    expect((applyStrictFailClosedPosture({}).actionGuard as any).leases).toEqual({ nonPublishingTagRemotes: [] });
+  });
+
+  it("hook: inlineStrictPosture empties the list (and the alias copy)", () => {
+    const src = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../scripts/pre-tool-hook.mjs'), 'utf8');
+    const start = src.indexOf('function inlineStrictPosture(config) {');
+    expect(start).toBeGreaterThan(-1);
+    const end = src.indexOf('\n}\n', start);
+    const cStart = src.indexOf('const INLINE_STRICT_POSTURE = {');
+    expect(cStart).toBeGreaterThan(-1);
+    const cEnd = src.indexOf('\n};\n', cStart);
+    // The hook's real constant and function, evaluated without loading the hook.
+    const fn = new Function(src.slice(cStart, cEnd + 4) + src.slice(start, end + 2) + '\nreturn inlineStrictPosture;')() as
+      (c: Record<string, unknown>) => Record<string, any>;
+    const out = fn({
+      actionGuard: { autoApprove: ['x'], leases: { nonPublishingTagRemotes: LIST, other: 1 } },
+      interceptor: { actionGuard: { leases: { nonPublishingTagRemotes: LIST } } },
+    });
+    expect(out.actionGuard.autoApprove).toEqual([]);
+    expect(out.actionGuard.leases).toEqual({ nonPublishingTagRemotes: [], other: 1 });
+    expect(out.interceptor.actionGuard.leases).toBeUndefined();
+    expect(fn({}).actionGuard.leases).toEqual({ nonPublishingTagRemotes: [] });
   });
 });
 
@@ -419,12 +554,14 @@ describe('#1235 F8 — release uses the scope acquire recorded', () => {
   it('a list change between acquire and release does not leak the hold', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc1228r2-lease-'));
     process.env.SHIELDCORTEX_CONFIG_DIR = dir;
+    const key = randomBytes(32).toString('hex');
+    fs.writeFileSync(path.join(dir, '.integrity-key'), key, { mode: 0o600 });
     const NOW = Date.parse('2026-12-07T12:00:00Z');
     const gate = evaluateToolCallLease('exec', { command: EXACT }, { self: 'session-a', dir, nowMs: NOW });
     expect(gate?.scope).toBe('npm-publish');
     expect(gate?.acquired).toBe(true);
     // The operator lists the remote after the acquire: recomputing now says null.
-    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ actionGuard: { leases: { nonPublishingTagRemotes: LIST } } }));
+    fs.writeFileSync(path.join(dir, 'config.json'), signedConfigBytes(key, listConfig()));
     expect(scopeForToolCall('exec', { command: EXACT })).toBeNull();
 
     releaseToolCallLease('exec', { command: EXACT }, { self: 'session-a', dir });

@@ -2117,6 +2117,8 @@ const INLINE_STRICT_GUARD_POSTURE = {
   autoApprove: [] as string[],
   broker: { enabled: false },
   reviewedScripts: [] as unknown[],
+  // #1235 r3: the owner's tag-push lease exemptions are emptied too.
+  leases: { nonPublishingTagRemotes: [] as string[] },
 };
 
 /**

@@ -142,7 +142,8 @@ const INLINE_POLICY_LOCK_FILENAME = 'policy.json';
  * module that applies it is the one that is broken. No lying module needed.
  */
 const INLINE_STRICT_POSTURE = {
-  actionGuard: { enabled: true, enforce: true, autoApprove: [], broker: { enabled: false }, reviewedScripts: [] },
+  // #1235 r3: leases.nonPublishingTagRemotes emptied, as in dist's STRICT_FAILCLOSED_POSTURE.
+  actionGuard: { enabled: true, enforce: true, autoApprove: [], broker: { enabled: false }, reviewedScripts: [], leases: { nonPublishingTagRemotes: [] } },
   defenceMode: 'strict',
 };
 
@@ -296,6 +297,11 @@ function inlineStrictPosture(config) {
     actionGuard: { ...(config.actionGuard ?? {}), ...INLINE_STRICT_POSTURE.actionGuard },
     defenceMode: INLINE_STRICT_POSTURE.defenceMode,
   };
+  const isBlock = (v) => v && typeof v === 'object' && !Array.isArray(v);
+  // #1235 r3: the owner's lease exemptions are an allowlist too; emptied
+  // exactly as `applyStrictFailClosedPosture` empties them in dist.
+  // (Merged over the config's own leases block so its other keys survive.)
+  out.actionGuard.leases = { ...(isBlock(config.actionGuard?.leases) ? config.actionGuard.leases : {}), nonPublishingTagRemotes: [] };
   // #509 enforce-when-ready runs in shadow until proven — not strict. Dropped
   // here exactly as `applyStrictFailClosedPosture` drops it in dist (#878: a
   // kept `readinessGate: true` let the "strict" posture run in shadow).
@@ -314,7 +320,6 @@ function inlineStrictPosture(config) {
   // but strip its copies anyway, exactly as `applyStrictFailClosedPosture`
   // does in dist, so the two implementations cannot drift into disagreeing
   // about which spelling the merge consults.
-  const isBlock = (v) => v && typeof v === 'object' && !Array.isArray(v);
   if (isBlock(out.interceptor) && isBlock(out.interceptor.actionGuard)) {
     const alias = { ...out.interceptor.actionGuard };
     for (const key of Object.keys(INLINE_STRICT_POSTURE.actionGuard)) delete alias[key];

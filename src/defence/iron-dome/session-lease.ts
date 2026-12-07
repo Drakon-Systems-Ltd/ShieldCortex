@@ -42,6 +42,7 @@
  * is precisely how a guard becomes decoration.
  */
 
+import { createHmac, timingSafeEqual } from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -320,7 +321,11 @@ export function leasePermits(decision: LeaseDecision): boolean {
  * is an empty list, which exempts nothing: behaviour is then identical to
  * before #1228. A missing, unreadable, malformed or symlinked file, a FIFO,
  * device or other non-regular file, a file over 64 KiB, a missing key or a
- * non-array value is an empty list (fail closed).
+ * non-array value is an empty list (fail closed). So is a config.json whose
+ * integrity signature does not verify against the local `.integrity-key»
+ * (tampered, unsigned, or no key): the list is honoured only when config
+ * integrity is valid, and the strict fail-closed posture empties it as it
+ * empties autoApprove (policy-lock.ts and the hook's inlineStrictPosture).
  *
  * A tag push is exempt ONLY when the whole command is exactly one simple
  * stage of the form
@@ -416,6 +421,62 @@ function readRegularFileBounded(filePath: string): string | null {
   }
 }
 
+/**
+ * A sidecar beside config.json, read as checkConfigIntegrity reads it but
+ * through the same bounded no-follow reader: absent -> undefined, present but
+ * not a readable regular file (a link, a directory, a FIFO) -> null, else its
+ * trimmed text. Never throws.
+ */
+function readConfigSidecar(filePath: string): string | null | undefined {
+  try {
+    fs.lstatSync(filePath);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | null)?.code === 'ENOENT' ? undefined : null;
+  }
+  const text = readRegularFileBounded(filePath);
+  return text == null ? null : text.trim();
+}
+
+/**
+ * #1235 r3 (review F2 / Opus F1): is config.json authenticated by its HMAC?
+ * A minimal, Node-builtins-only copy of configSignatureVerdict in
+ * scripts/lib/config-authenticity.mjs (itself the verdict of src's
+ * checkConfigIntegrity): the trimmed `.integrity-key» text is the HMAC-SHA256
+ * key; an embedded string `_sig» signs `JSON.stringify(rest, null, 2)» (the
+ * object minus `_sig»); a `.config-sig» sidecar signs the exact file bytes
+ * (used when `_sig» is not a string, or as the legacy self-heal match); the
+ * compare is constant-time. True only for the two verdicts that authenticate
+ * the bytes (`valid», `self-heal»). A missing or empty key, no signature at
+ * all, an unreadable sidecar or any mismatch is false. This file cannot import
+ * the .mjs (the degraded hook path loads only session-lease.js and
+ * session-lease-store.js), so the rule is restated here; a test drives the
+ * same fixtures through both and requires the same answer.
+ */
+function configBytesAuthenticated(configPath: string, parsed: Record<string, unknown>, raw: string): boolean {
+  try {
+    const dir = path.dirname(configPath);
+    const key = readConfigSidecar(path.join(dir, '.integrity-key'));
+    if (typeof key !== 'string' || key.length === 0) return false;
+    const legacySig = readConfigSidecar(path.join(dir, '.config-sig'));
+    const sign = (body: string): string => createHmac('sha256', key).update(body, 'utf-8').digest('hex');
+    const equalHex = (stored: string, computed: string): boolean => {
+      const a = Buffer.from(stored, 'utf-8');
+      const b = Buffer.from(computed, 'utf-8');
+      return a.length === b.length && timingSafeEqual(a, b);
+    };
+    if (typeof parsed._sig === 'string') {
+      const rest: Record<string, unknown> = { ...parsed };
+      delete rest._sig;
+      if (equalHex(parsed._sig, sign(JSON.stringify(rest, null, 2)))) return true;
+      return typeof legacySig === 'string' && equalHex(legacySig, sign(raw));
+    }
+    if (typeof legacySig !== 'string') return false;
+    return equalHex(legacySig, sign(raw));
+  } catch {
+    return false;
+  }
+}
+
 /** Normalise the list out of an already-parsed config object. */
 function normaliseTagRemoteList(parsed: unknown): string[] {
   const list = objectField(objectField(objectField(parsed, 'actionGuard'), 'leases'), 'nonPublishingTagRemotes');
@@ -439,14 +500,21 @@ function normaliseTagRemoteList(parsed: unknown): string[] {
  * touch disk here. Exported for tests (a path to a fixture file).
  *
  * #878: a symlinked config.json exempts nothing (the O_NOFOLLOW open fails),
- * nor does a FIFO, device, directory or a file over 64 KiB.
+ * nor does a FIFO, device, directory or a file over 64 KiB. #1235 r3: nor
+ * does a config.json whose HMAC does not verify (see configBytesAuthenticated).
  */
 export function loadNonPublishingTagRemotes(configPath: string | null = shieldcortexConfigPath()): string[] {
   try {
     if (!configPath) return [];
     const raw = readRegularFileBounded(configPath);
     if (raw == null) return [];
-    return normaliseTagRemoteList(JSON.parse(raw));
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+    // #1235 r3: honoured only when the config HMAC verifies. A tampered,
+    // unsigned or keyless config.json is the strict fail-closed posture, which
+    // empties this list exactly as it empties autoApprove.
+    if (!configBytesAuthenticated(configPath, parsed as Record<string, unknown>, raw)) return [];
+    return normaliseTagRemoteList(parsed);
   } catch {
     return [];
   }
