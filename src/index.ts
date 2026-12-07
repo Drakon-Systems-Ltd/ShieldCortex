@@ -784,7 +784,8 @@ ${bold}COMMANDS${reset}
   ${cyan}repair${reset}                Heal a broken install in place (native binding, OpenClaw
                         plugin metadata, state permissions)
   ${cyan}migrate${reset}               Move a Claude Cortex / Claude Memory install to ShieldCortex
-  ${cyan}uninstall${reset}             Remove ShieldCortex from your project
+  ${cyan}uninstall${reset}             Remove ShieldCortex from this host: background service, hooks,
+                        MCP entries and host integrations (asks first; uninstall --help)
   ${cyan}openclaw${reset} <action>     Manage OpenClaw hook integration
   ${cyan}copilot${reset} <action>      Set up VS Code / Cursor MCP integration
   ${cyan}codex${reset} <action>        Set up Codex CLI / VS Code MCP integration (memory only)
