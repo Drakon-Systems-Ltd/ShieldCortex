@@ -725,6 +725,10 @@ function urlOperands(sink: ShadowSink, words: WordToken[], names: string[]): str
   let expectValue = false;
   let expectUrl = false;
   let positional = false;
+  // GNU Wget stops option parsing at its first operand when POSIXLY_CORRECT
+  // is set (inherited or prefixed), and permutes otherwise: an option-shaped
+  // word after an operand has a different role in the two modes.
+  let sawOperand = false;
   for (const w of words) {
     const a = wordText(w);
     const lead = leadingExpansion(w);
@@ -754,6 +758,7 @@ function urlOperands(sink: ShadowSink, words: WordToken[], names: string[]): str
       // described.
       if (!credentialWord) return 'indirection';
       urls.push(a);
+      sawOperand = true;
       continue;
     }
     if (positional || a === '-' || !a.startsWith('-')) {
@@ -761,8 +766,13 @@ function urlOperands(sink: ShadowSink, words: WordToken[], names: string[]): str
       // (`https://h/$X`, X='x -K cfg') unless it names a credential.
       if (splits && !credential) return 'indirection';
       urls.push(a);
+      sawOperand = true;
       continue;
     }
+    // An option word (including `--`) after a Wget operand is an option in
+    // default mode and an operand in POSIX mode; which applies is not visible
+    // in the statement, so the argv is not described.
+    if (sink === 'wget' && sawOperand) return 'sink-indirect-url';
     if (a === '--') { positional = true; continue; }
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
