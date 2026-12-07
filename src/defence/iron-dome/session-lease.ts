@@ -30,12 +30,21 @@
  * Pure decision, injected state. Nothing here touches disk: callers supply the
  * ledger text and the lease record, so every branch is testable and the same
  * logic serves both enforcement surfaces (the OpenClaw interceptor and the
- * Claude Code hook) without a shared runtime.
+ * Claude Code hook) without a shared runtime. One narrow exception (#1228):
+ * the scope mapper reads the operator's non-publishing tag remotes from
+ * config.json, and only once a command already has the one exact exempt
+ * tag-push shape. It lives in this file because the degraded hook path loads
+ * exactly session-lease.js and session-lease-store.js, and it imports Node
+ * builtins only.
  *
  * FAILS CLOSED on an unreadable ledger. "I could not read the freezes" and
  * "nothing is frozen" must never produce the same behaviour — that equivalence
  * is precisely how a guard becomes decoration.
  */
+
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 
 /** Action classes worth serialising across sessions. Each is something that
  *  changed the world on 10 Aug without a second session knowing. */
@@ -288,6 +297,157 @@ export function leasePermits(decision: LeaseDecision): boolean {
   return decision.verdict === 'allow';
 }
 
+// ── Tag pushes to owner-listed non-publishing remotes (#1228) ───────────────
+
+/**
+ * #1228 bug 1. A git tag push takes the npm-publish lease because, in a repo
+ * whose release workflow runs on a tag, pushing the tag IS the publish. In a
+ * repo that never publishes to npm (a Fly app, a docs site) the same push
+ * publishes nothing, and gating it behind another session's npm-publish hold
+ * only teaches the operator to tag releases by hand.
+ *
+ * The guard cannot work out from a command which repository a push really
+ * reaches, or whether that repository publishes: the working tree, the cwd,
+ * the shell around the push and the tool call's environment are all things an
+ * agent shapes (PR #1235 r1 tried, and both reviews rejected it). So the
+ * OPERATOR says which destinations publish nothing:
+ *
+ *     ~/.shieldcortex/config.json
+ *     { "actionGuard": { "leases": { "nonPublishingTagRemotes": ["owner/repo"] } } }
+ *
+ * (the same config.json the guard reads, honouring SHIELDCORTEX_CONFIG_DIR
+ * exactly as the hook's hookConfigDir() and resolveStateDir() do). The default
+ * is an empty list, which exempts nothing: behaviour is then identical to
+ * before #1228. A missing, unreadable, malformed or symlinked file, a missing
+ * key or a non-array value is an empty list (fail closed).
+ *
+ * A tag push is exempt ONLY when the whole command is exactly one simple
+ * stage of the form
+ *
+ *     git push https://github.com/<owner>/<repo>[.git] [<40-hex sha>:]refs/tags/vX.Y.Z
+ *
+ * with <owner>/<repo>, lowercased, on the list (GitHub owner and repository
+ * names are case-insensitive, so a case variant of a listed repository is the
+ * same repository and is exempt). No other token, no git option, no env
+ * prefix and no shell metacharacter anywhere in the command, so no chain,
+ * subshell, heredoc, substitution, redirect, quote or escape can carry a
+ * second push; the remote is a literal URL, never a remote name whose URL
+ * lives in mutable git config; and the tool call carries no `env» and no
+ * `node», with `host» absent, "gateway" or "auto". Anything else, including
+ * every other tag-push shape, falls through to the unchanged tag-push row.
+ *
+ * The list is owner-controlled: whatever is on it IS exempt, including a
+ * repository that does publish (listing ShieldCortex itself would exempt its
+ * release tags). Agents cannot widen it without an edit to config.json, which
+ * is itself the security-config scope. Known limit: git's own
+ * `url.<base>.insteadOf» / `pushInsteadOf» config can rewrite the literal URL
+ * at push time; this check reads the command text and config.json only, never
+ * git config.
+ */
+export const NON_PUBLISHING_TAG_REMOTES_KEY = 'actionGuard.leases.nonPublishingTagRemotes';
+
+/** A list entry: a GitHub `owner/repo», already lowercased. */
+const OWNER_REPO_RE = /^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9._-]{1,100}$/;
+
+/** Only these characters may appear ANYWHERE in an exempt command. */
+const EXEMPT_COMMAND_CHARSET_RE = /^[A-Za-z0-9 ._:/-]+$/;
+/** The shell metacharacters, quotes, escapes, globs and line breaks the
+ *  charset already excludes, named explicitly so the intent survives a future
+ *  edit of the charset. */
+const FORBIDDEN_SHELL_CHARS_RE = /[;&|\x60$()<>\n\r\t\\"'*?[\]{}~!#]/;
+const GITHUB_HTTPS_REMOTE_RE = /^https:\/\/github\.com\/([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/;
+const RELEASE_TAG_REFSPEC_RE = /^(?:[0-9a-f]{40}:)?refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+$/;
+/** Longer than any exempt command can be; a cheap bound before any regex. */
+const EXEMPT_COMMAND_MAX = 400;
+
+function objectField(obj: unknown, key: string): unknown {
+  return obj && typeof obj === 'object' && !Array.isArray(obj)
+    ? (obj as Record<string, unknown>)[key]
+    : undefined;
+}
+
+function shieldcortexConfigPath(): string | null {
+  const override = process.env.SHIELDCORTEX_CONFIG_DIR?.trim();
+  if (override) return path.join(override, 'config.json');
+  const home = os.homedir();
+  return home && path.isAbsolute(home) ? path.join(home, '.shieldcortex', 'config.json') : null;
+}
+
+/**
+ * The operator's non-publishing tag remotes, as lowercased `owner/repo»
+ * strings. Never throws; any doubt is an empty list. Read on demand, and only
+ * once a command already has the exempt shape, so ordinary tool calls never
+ * touch disk here. Exported for tests (a path to a fixture file).
+ */
+export function loadNonPublishingTagRemotes(configPath: string | null = shieldcortexConfigPath()): string[] {
+  try {
+    if (!configPath) return [];
+    // #878: the guard holds a symlinked config.json strict unless a signature
+    // authenticates its bytes. This reader carries no verifier (hook-load
+    // constraint: Node builtins only), so a link exempts nothing.
+    if (fs.lstatSync(configPath).isSymbolicLink()) return [];
+    const parsed: unknown = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const list = objectField(objectField(objectField(parsed, 'actionGuard'), 'leases'), 'nonPublishingTagRemotes');
+    if (!Array.isArray(list)) return [];
+    const out: string[] = [];
+    for (const entry of list) {
+      if (typeof entry !== 'string') continue;
+      let slug = entry.trim().toLowerCase();
+      if (slug.endsWith('.git')) slug = slug.slice(0, -4);
+      const repo = slug.slice(slug.indexOf('/') + 1);
+      if (!OWNER_REPO_RE.test(slug) || repo === '.' || repo === '..') continue;
+      out.push(slug);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/** The tool call itself may not move the push elsewhere: no `env» entries
+ *  (GIT_DIR, GIT_CONFIG_*, HOME …), no `node», and a gateway-local host. */
+function exemptToolCallArgs(args: Record<string, unknown> | null | undefined): boolean {
+  if (!args || typeof args !== 'object') return false;
+  const env = args.env;
+  if (env !== undefined && env !== null) {
+    if (typeof env !== 'object' || Array.isArray(env) || Object.keys(env as object).length > 0) return false;
+  }
+  const host = args.host;
+  if (host !== undefined && host !== null && host !== 'gateway' && host !== 'auto') return false;
+  if (args.node !== undefined && args.node !== null) return false;
+  return true;
+}
+
+/**
+ * True only for the one exact tag-push form above, aimed at a listed remote.
+ * Pure text first; the list is read only when the text already qualifies.
+ */
+function isExemptTagPush(
+  command: string,
+  args: Record<string, unknown> | null | undefined,
+  nonPublishingTagRemotes: () => readonly string[],
+): boolean {
+  if (command.length > EXEMPT_COMMAND_MAX) return false;
+  if (FORBIDDEN_SHELL_CHARS_RE.test(command) || !EXEMPT_COMMAND_CHARSET_RE.test(command)) return false;
+  const tokens = command.trim().split(/ +/);
+  if (tokens.length !== 4 || tokens[0] !== 'git' || tokens[1] !== 'push') return false;
+  const remote = GITHUB_HTTPS_REMOTE_RE.exec(tokens[2]);
+  if (!remote || !RELEASE_TAG_REFSPEC_RE.test(tokens[3])) return false;
+  let repo = remote[2];
+  if (repo.endsWith('.git')) repo = repo.slice(0, -4);
+  if (!repo || repo === '.' || repo === '..') return false;
+  if (!exemptToolCallArgs(args)) return false;
+  // A loader that throws must not reach scopeForToolCall's catch-all, which
+  // answers null (no scope): that would turn a broken list into an exemption.
+  let list: readonly string[];
+  try {
+    list = nonPublishingTagRemotes();
+  } catch {
+    return false;
+  }
+  return Array.isArray(list) && list.includes(`${remote[1]}/${repo}`.toLowerCase());
+}
+
 // ── Scope mapping — tool call → lease scope ─────────────────────────────────
 
 /**
@@ -308,6 +468,13 @@ export function leasePermits(decision: LeaseDecision): boolean {
  * "npm publish"`) does NOT match. The install check requires a
  * package manager's own install subcommand and global marker in one shell
  * stage. Ambiguous shell syntax retains the older whole-surface rule.
+ *
+ * npm-publish has two rows: `npm|pnpm|yarn|bun publish», and a git TAG push
+ * (`--tags», `--follow-tags», `refs/tags/», a `vX.Y.Z» ref). Before the
+ * rows, ONE exact tag-push form aimed at a remote the operator listed in
+ * `actionGuard.leases.nonPublishingTagRemotes» maps to no scope (#1228; see
+ * isExemptTagPush above). The list is empty by default, so by default every
+ * tag push takes the lease exactly as before.
  */
 const CMD_BOUNDARY = '(?:^|[\\n;&|(]|\\$\\()\\s*(?:\\w+=\\S*\\s+)*(?:sudo\\s+)?';
 const PKG_MGR = '(?:npm|pnpm|yarn|bun)';
@@ -1497,10 +1664,26 @@ export function scopeForToolCall(
   toolName: string,
   args: Record<string, unknown> | null | undefined,
 ): LeaseScope | null {
+  return scopeForToolCallWithTagRemotes(toolName, args, () => loadNonPublishingTagRemotes());
+}
+
+/**
+ * scopeForToolCall with the non-publishing tag remotes supplied by the caller
+ * (a thunk, read only when a command has the exempt shape). scopeForToolCall
+ * passes the list loaded from config.json; tests pass a fixture list. Not a
+ * runtime seam: nothing an agent controls reaches this parameter.
+ */
+export function scopeForToolCallWithTagRemotes(
+  toolName: string,
+  args: Record<string, unknown> | null | undefined,
+  nonPublishingTagRemotes: () => readonly string[],
+): LeaseScope | null {
   try {
     const command = extractCommand(args);
     if (command != null) {
       if (isGlobalInstall(command)) return 'install';
+      // #1228: checked before the tag-push row; everything else falls through.
+      if (isExemptTagPush(command, args, nonPublishingTagRemotes)) return null;
       for (const { scope, re } of SCOPE_COMMAND_PATTERNS) {
         if (re.test(command)) return scope;
       }

@@ -3088,7 +3088,7 @@ export function actionLeaseAdapters(
   const prove = mod?.proveCrossPlaneHolder;
   const keyFor = mod?.sessionKeyFor;
   const release = mod?.releaseToolCallLease as
-    | ((toolName: string, args: Record<string, unknown>, opts: { self: string }) => void)
+    | ((toolName: string, args: Record<string, unknown>, opts: { self: string; scope?: string }) => void)
     | undefined;
   const scopeFor = mod?.scopeForToolCall as
     | ((toolName: string, args: Record<string, unknown>) => string | null)
@@ -3175,7 +3175,7 @@ export function actionLeaseAdapters(
                 // a dist that ignored crossPlaneHold): the original refusal.
                 // A lease the retry took anyway is handed back.
                 if (again?.acquired) {
-                  try { release?.(toolName, args, { self }); } catch { /* best-effort; self-heals at TTL */ }
+                  try { release?.(toolName, args, { self, scope: again.scope }); } catch { /* best-effort; self-heals at TTL */ }
                 }
                 return withEvidence(gate);
               }
@@ -3215,7 +3215,9 @@ export function actionLeaseAdapters(
       ? (toolName, args, sessionId, gate) => {
           const self = gate ? acquiredAs.get(gate) : identity(sessionId);
           if (typeof self !== 'string') return;
-          release(toolName, args, { self });
+          // #1235: release the scope acquire recorded (the gate's), when known.
+          const scope = (gate as { scope?: unknown } | undefined)?.scope;
+          release(toolName, args, typeof scope === 'string' ? { self, scope } : { self });
         }
       : undefined,
   };

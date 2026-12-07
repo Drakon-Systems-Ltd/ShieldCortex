@@ -3913,7 +3913,8 @@ process.stdin.on('end', async () => {
       // early — a blocked action must not leave a hold on that scope. (A
       // frozen scope was already refused above and acquired nothing.)
       if (leaseGate?.acquired) {
-        try { (await loadLease())?.releaseToolCallLease(toolName, toolInput, { self: leaseSelf }); } catch { /* self-heals at TTL */ }
+        // #1235: release the scope acquire recorded, not a recomputed one.
+        try { (await loadLease())?.releaseToolCallLease(toolName, toolInput, { self: leaseSelf, scope: leaseGate.scope }); } catch { /* self-heals at TTL */ }
       }
       const actionId = writeTerminalOutcomeAudit(toolName, verdict, toolInput, 'auto_deny', 'auto_denied', 'action_guard_denial', baseExtra);
       const notified = await alertGuardOutcome(getNotify(), {
