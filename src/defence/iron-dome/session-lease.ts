@@ -28,14 +28,23 @@
  * DESIGN
  * ------
  * Pure decision, injected state. Nothing here touches disk: callers supply the
- * ledger text and the lease record, so every branch is testable and the same
- * logic serves both enforcement surfaces (the OpenClaw interceptor and the
- * Claude Code hook) without a shared runtime.
+ * ledger text and the lease record (one narrow exception: the scope mapper's
+ * tag-push row asks whether the target repo publishes to npm — see "Tag-push
+ * target repo" below, #1228. It lives in this file, not a sibling module,
+ * because the degraded hook path loads exactly session-lease.js and
+ * session-lease-store.js; a new import would be a new way to lose the gate),
+ * so every branch is testable and the same logic serves both enforcement
+ * surfaces (the OpenClaw interceptor and the Claude Code hook) without a
+ * shared runtime.
  *
  * FAILS CLOSED on an unreadable ledger. "I could not read the freezes" and
  * "nothing is frozen" must never produce the same behaviour — that equivalence
  * is precisely how a guard becomes decoration.
  */
+
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 
 /** Action classes worth serialising across sessions. Each is something that
  *  changed the world on 10 Aug without a second session knowing. */
@@ -288,6 +297,338 @@ export function leasePermits(decision: LeaseDecision): boolean {
   return decision.verdict === 'allow';
 }
 
+// ── Tag-push target repo — does it publish to npm? (#1228) ─────────────────
+
+/**
+ * The session lease maps a git tag push onto the `npm-publish` scope because,
+ * in a repo whose release workflow runs on a tag, pushing the tag IS the
+ * publish. In a repo that never publishes to npm (a Fly app, a docs site) the
+ * same push publishes nothing, and gating it behind another session's
+ * npm-publish hold only teaches the operator to tag releases by hand.
+ *
+ * So the tag-push row asks one more question, and ONLY on that row: which repo
+ * is this push aimed at, and does that repo publish to npm? Every other row of
+ * the scope mapper stays regex-only and never touches disk.
+ *
+ * FAILS CLOSED. Whenever the target directory or its git root cannot be
+ * established with certainty, the answer is "publishes" — the push keeps the
+ * npm-publish lease, exactly as before #1228. The ONLY way out of the gate is a
+ * positively resolved, existing directory inside a git repo whose root
+ * package.json (or, for a workspaces root, packages/<name>/package.json) is not
+ * a publishable package.
+ *
+ * Resolution order for the push's working directory:
+ *   1. `git -C <dir>` on the push itself (a single, absolute, literal dir);
+ *   2. the last `cd <dir>` before the push, in a simple `&&` / `;` chain;
+ *   3. the tool call's own `workdir` / `cwd` argument.
+ * Relative paths, variables, command substitution, subshells, pipes,
+ * background jobs, comments, pushd/popd/source/eval, GIT_DIR / GIT_WORK_TREE /
+ * --git-dir / --work-tree, or a `cd` this parser does not fully understand —
+ * all resolve to "unknown", which is "publishes".
+ */
+
+/** git global options that may sit between `git` and `push`. Captured as a
+ *  group so -C can be read back out. Dir-moving long options come first so the
+ *  generic `--flag` alternative cannot swallow them. */
+const GIT_GLOBAL_OPTS =
+  '((?:\\s+(?:' +
+  '-C\\s*(?:"[^"\\n]*"|\'[^\'\\n]*\'|[^\\s|;&]+)' +
+  '|-c\\s*[^\\s|;&]+' +
+  '|--(?:git-dir|work-tree|namespace|exec-path)(?:=|\\s+)[^\\s|;&]+' +
+  '|--[a-z][a-z-]*(?:=[^\\s|;&]+)?' +
+  '))*)';
+
+/** The tag-push surface: `git [global opts] push … <tag marker>` on a command
+ *  boundary. `boundary` is the scope mapper's CMD_BOUNDARY (no capture
+ *  groups), so group 1 is the global-options run. */
+export function tagPushPattern(boundary: string, flags = 'i'): RegExp {
+  return new RegExp(
+    boundary + 'git' + GIT_GLOBAL_OPTS +
+      '\\s+push\\b[^|;&\\n]*(?:--(?:tags|follow-tags)\\b|\\srefs\\/tags\\/|\\sv\\d+\\.\\d+\\.\\d+)',
+    flags,
+  );
+}
+
+/** Words that move (or may move) the shell's cwd. A chain segment naming one
+ *  that is not exactly the simple `cd <dir>` form makes the cwd unknown. */
+const CWD_MOVER_RE = /(?:^|[\s=!])(?:cd|pushd|popd|source|eval|exec|builtin|command)(?=\s|$)|^\.\s/;
+const SIMPLE_CD_RE = /^cd\s+([\s\S]+)$/;
+const GIT_ENV_RE = /\bGIT_(?:DIR|WORK_TREE)\b/;
+const DIR_MOVING_GIT_OPT_RE = /--(?:git-dir|work-tree)\b/i;
+/** `-C <dir>` inside the captured global-options run. Case-SENSITIVE: `-c`
+ *  is a config override, not a directory. */
+const DASH_C_RE = /(?:^|\s)-C\s*("[^"\n]*"|'[^'\n]*'|[^\s|;&]+)/g;
+
+const UNKNOWN = Symbol('unknown-cwd');
+type Cwd = string | typeof UNKNOWN;
+
+function expandHome(s: string): string | null {
+  if (s !== '~' && !s.startsWith('~/')) return s;
+  const home = os.homedir();
+  if (!home || !path.isAbsolute(home)) return null;
+  return s === '~' ? home : path.join(home, s.slice(2));
+}
+
+/** A literal shell word naming an absolute directory, or null. One layer of
+ *  matching quotes is removed; `~` / `~/…` expand only when unquoted. Any
+ *  shell metacharacter, variable, glob or unquoted whitespace is null — the
+ *  shell may not mean what the text says. Exported for tests. */
+export function literalAbsoluteDir(raw: string): string | null {
+  let s = raw.trim();
+  if (!s) return null;
+  let quoted = false;
+  const q = s[0];
+  if (q === '"' || q === "'") {
+    if (s.length < 2 || s[s.length - 1] !== q) return null;
+    s = s.slice(1, -1);
+    quoted = true;
+  }
+  if (!s) return null;
+  if (/["'\x60$\\*?[\]{}()<>|;&!#\n\r\t]/.test(s)) return null;
+  if (!quoted) {
+    if (/\s/.test(s)) return null;
+    const expanded = expandHome(s);
+    if (expanded == null) return null;
+    s = expanded;
+  }
+  if (!path.isAbsolute(s)) return null;
+  return path.resolve(s);
+}
+
+/** The tool call's own working directory (OpenClaw exec passes `workdir`).
+ *  Not shell text, so spaces are legitimate; it must still be absolute. */
+function argWorkdir(args: Record<string, unknown> | null | undefined): Cwd {
+  if (!args || typeof args !== 'object') return UNKNOWN;
+  for (const key of ['workdir', 'cwd']) {
+    const v = (args as Record<string, unknown>)[key];
+    if (typeof v !== 'string' || !v.trim()) continue;
+    const s = expandHome(v.trim());
+    return s != null && path.isAbsolute(s) ? path.resolve(s) : UNKNOWN;
+  }
+  return UNKNOWN;
+}
+
+/**
+ * Split a command into segments on unquoted `&&`, `;` and newlines. Returns
+ * null for any structure in which the cwd of a later segment is not simply
+ * "the last cd before it": unbalanced quotes, pipes, `||`, subshells, braces,
+ * command substitution, background `&`, comments, backslash escapes.
+ * Exported for tests.
+ */
+export function splitSimpleChain(text: string): string[] | null {
+  const out: string[] = [];
+  let cur = '';
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "'") {
+      const end = text.indexOf("'", i + 1);
+      if (end < 0) return null;
+      cur += text.slice(i, end + 1);
+      i = end + 1;
+      continue;
+    }
+    if (ch === '"') {
+      let j = i + 1;
+      for (; j < text.length; j++) {
+        const c = text[j];
+        if (c === '\\') { j++; continue; }
+        if (c === '\x60' || (c === '$' && text[j + 1] === '(')) return null;
+        if (c === '"') break;
+      }
+      if (j >= text.length) return null;
+      cur += text.slice(i, j + 1);
+      i = j + 1;
+      continue;
+    }
+    if (ch === '\\' || ch === '\x60' || ch === '|' || ch === '(' || ch === ')' || ch === '{' || ch === '}') {
+      return null;
+    }
+    if (ch === '$' && text[i + 1] === '(') return null;
+    if (ch === '#' && (cur === '' || /\s$/.test(cur))) return null;
+    if (ch === ';' || ch === '\n') {
+      out.push(cur);
+      cur = '';
+      i++;
+      continue;
+    }
+    if (ch === '&') {
+      if (text[i + 1] === '&') {
+        out.push(cur);
+        cur = '';
+        i += 2;
+        continue;
+      }
+      // A redirect (`2>&1`, `&>file`, `<&3`) stays in the segment; a lone
+      // `&` backgrounds a job whose cd never reaches the next segment.
+      const prev = cur[cur.length - 1];
+      if (prev === '>' || prev === '<' || text[i + 1] === '>') {
+        cur += ch;
+        i++;
+        continue;
+      }
+      return null;
+    }
+    cur += ch;
+    i++;
+  }
+  out.push(cur);
+  return out.map((s) => s.trim());
+}
+
+/** The directory a tag push names with its own -C: a dir, UNKNOWN, or 'none'
+ *  when it carries no -C at all. A relative -C (git would resolve it against
+ *  the cwd) is refused rather than resolved. */
+function dirFromDashC(globalOpts: string): Cwd | 'none' {
+  if (DIR_MOVING_GIT_OPT_RE.test(globalOpts)) return UNKNOWN;
+  const values = [...globalOpts.matchAll(DASH_C_RE)].map((m) => m[1]);
+  if (values.length === 0) return 'none';
+  if (values.length > 1) return UNKNOWN;
+  return literalAbsoluteDir(values[0]) ?? UNKNOWN;
+}
+
+/**
+ * Every directory a tag push in this command runs git in, or null when any
+ * one of them cannot be established. Exported for tests.
+ */
+export function tagPushTargetDirs(
+  command: string,
+  args: Record<string, unknown> | null | undefined,
+  boundary: string,
+): string[] | null {
+  if (GIT_ENV_RE.test(command)) return null;
+  const whole = [...command.matchAll(tagPushPattern(boundary, 'gi'))];
+  if (whole.length === 0) return null;
+
+  const segments = splitSimpleChain(command);
+  if (segments == null) {
+    // Complex shell structure: only a push carrying its own absolute -C is
+    // independent of everything around it.
+    const dirs: string[] = [];
+    for (const m of whole) {
+      const d = dirFromDashC(m[1] ?? '');
+      if (d === 'none' || d === UNKNOWN) return null;
+      dirs.push(d);
+    }
+    return dirs;
+  }
+
+  const one = tagPushPattern(boundary, 'i');
+  let cwd: Cwd = argWorkdir(args);
+  const dirs: string[] = [];
+  for (const seg of segments) {
+    if (!seg) continue;
+    const m = one.exec(seg);
+    if (m) {
+      const d = dirFromDashC(m[1] ?? '');
+      const target = d === 'none' ? cwd : d;
+      if (target === UNKNOWN) return null;
+      dirs.push(target);
+    }
+    if (CWD_MOVER_RE.test(seg)) {
+      const cd = SIMPLE_CD_RE.exec(seg);
+      cwd = (cd && literalAbsoluteDir(cd[1])) || UNKNOWN;
+    }
+  }
+  // Every tag push the whole-command row saw must be accounted for here.
+  if (dirs.length !== whole.length) return null;
+  return dirs;
+}
+
+/** True when the directory exists, is a directory and can be entered — a
+ *  `cd` that fails before `;` leaves the shell where it was. */
+function isEnterableDir(dir: string): boolean {
+  try {
+    if (!fs.statSync(dir).isDirectory()) return false;
+    fs.accessSync(dir, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readPackageJson(file: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A package npm would publish: a non-empty name and no truthy "private". */
+function isPublishable(pkg: Record<string, unknown> | null): boolean {
+  if (!pkg) return false;
+  return typeof pkg.name === 'string' && pkg.name.trim() !== '' && !pkg.private;
+}
+
+export type RepoNpmPublishState = 'publishes' | 'does-not-publish' | 'unknown';
+
+/**
+ * Whether the git repo containing `dir` publishes to npm. Walks up to the
+ * first ancestor holding `.git` (a directory, or a worktree/submodule file).
+ * A directory that does not exist, or no git root, is 'unknown'. A confirmed
+ * root whose package.json is missing, unreadable or invalid does not publish.
+ * Exported for tests.
+ */
+export function repoNpmPublishState(dir: string): RepoNpmPublishState {
+  try {
+    if (!path.isAbsolute(dir) || !isEnterableDir(dir)) return 'unknown';
+    let cur = path.resolve(dir);
+    let root: string | null = null;
+    for (let depth = 0; depth < 256; depth++) {
+      if (fs.existsSync(path.join(cur, '.git'))) {
+        root = cur;
+        break;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    if (root == null) return 'unknown';
+
+    const rootPkg = readPackageJson(path.join(root, 'package.json'));
+    if (isPublishable(rootPkg)) return 'publishes';
+    if (rootPkg && rootPkg.workspaces != null) {
+      let entries: string[] = [];
+      try {
+        entries = fs.readdirSync(path.join(root, 'packages'));
+      } catch {
+        entries = [];
+      }
+      for (const name of entries) {
+        if (isPublishable(readPackageJson(path.join(root, 'packages', name, 'package.json')))) {
+          return 'publishes';
+        }
+      }
+    }
+    return 'does-not-publish';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
+ * Whether a command's tag push(es) take the npm-publish lease: true unless
+ * EVERY tag push in it resolves to a repo that positively does not publish to
+ * npm. Never throws; any failure is true (fail closed).
+ */
+export function tagPushTakesNpmPublish(
+  command: string,
+  args: Record<string, unknown> | null | undefined,
+  boundary: string,
+): boolean {
+  try {
+    const dirs = tagPushTargetDirs(command, args, boundary);
+    if (dirs == null || dirs.length === 0) return true;
+    return dirs.some((d) => repoNpmPublishState(d) !== 'does-not-publish');
+  } catch {
+    return true;
+  }
+}
+
 // ── Scope mapping — tool call → lease scope ─────────────────────────────────
 
 /**
@@ -308,13 +649,38 @@ export function leasePermits(decision: LeaseDecision): boolean {
  * "npm publish"`) does NOT match. The install check requires a
  * package manager's own install subcommand and global marker in one shell
  * stage. Ambiguous shell syntax retains the older whole-surface rule.
+ *
+ * npm-publish has two rows. `npm|pnpm|yarn|bun publish` takes the lease
+ * unconditionally. A git TAG push (`--tags`, `--follow-tags`, `refs/tags/`,
+ * a `vX.Y.Z` ref; git global options such as `-C <dir>` may precede
+ * `push`) takes it only when the repo being pushed publishes to npm (#1228):
+ * a tag in a Fly app or docs repo publishes nothing, and gating it behind
+ * another session's npm-publish hold forced the operator to tag releases by
+ * hand. The target repo is resolved from `git -C <dir>`, else the last simple
+ * `cd <dir>` before the push, else the call's `workdir`/`cwd`; it publishes
+ * when its git root package.json (or a packages/* package of a workspaces
+ * root) has a name and is not private. ANY doubt — relative or variable dir,
+ * subshell, pipe, no git root — FAILS CLOSED to npm-publish. This row's
+ * `when` predicate is the only place the mapper touches disk, and it runs
+ * only after the regex has already matched a tag push.
  */
 const CMD_BOUNDARY = '(?:^|[\\n;&|(]|\\$\\()\\s*(?:\\w+=\\S*\\s+)*(?:sudo\\s+)?';
 const PKG_MGR = '(?:npm|pnpm|yarn|bun)';
 
-const SCOPE_COMMAND_PATTERNS: ReadonlyArray<{ scope: LeaseScope; re: RegExp }> = [
+type ScopeArgs = Record<string, unknown> | null | undefined;
+
+const SCOPE_COMMAND_PATTERNS: ReadonlyArray<{
+  scope: LeaseScope;
+  re: RegExp;
+  /** Extra condition checked only after `re` matched. Must never throw. */
+  when?: (command: string, args: ScopeArgs) => boolean;
+}> = [
   { scope: 'npm-publish', re: new RegExp(`${CMD_BOUNDARY}${PKG_MGR}\\s+publish\\b`, 'i') },
-  { scope: 'npm-publish', re: new RegExp(`${CMD_BOUNDARY}git\\s+push\\b[^|;&\\n]*(?:--(?:tags|follow-tags)\\b|\\srefs\\/tags\\/|\\sv\\d+\\.\\d+\\.\\d+)`, 'i') },
+  {
+    scope: 'npm-publish',
+    re: tagPushPattern(CMD_BOUNDARY),
+    when: (command, args) => tagPushTakesNpmPublish(command, args, CMD_BOUNDARY),
+  },
   { scope: 'gateway-restart', re: new RegExp(`${CMD_BOUNDARY}(?:openclaw\\s+)?gateway\\s+(?:restart|stop|kickstart)\\b`, 'i') },
   { scope: 'gateway-restart', re: /\blaunchctl\s+(?:kickstart|bootout|bootstrap)\b[^|;&\n]*(?:openclaw|gateway)/i },
   { scope: 'gateway-restart', re: /\bsystemctl\s+(?:restart|stop|start)\b[^|;&\n]*gateway/i },
@@ -1501,8 +1867,8 @@ export function scopeForToolCall(
     const command = extractCommand(args);
     if (command != null) {
       if (isGlobalInstall(command)) return 'install';
-      for (const { scope, re } of SCOPE_COMMAND_PATTERNS) {
-        if (re.test(command)) return scope;
+      for (const { scope, re, when } of SCOPE_COMMAND_PATTERNS) {
+        if (re.test(command) && (when == null || when(command, args))) return scope;
       }
       if (securityConfigWriteShape(command)) return 'security-config';
       return null;

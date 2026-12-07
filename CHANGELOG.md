@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Session lease: tag pushes only take the `npm-publish` lease in repos that publish to npm (#1228).** Before this change, any `git push` carrying a tag (`--tags`, `--follow-tags`, `refs/tags/` or a `vX.Y.Z` ref) took the `npm-publish` lease in every repo, so a repo with no npm package, such as a Fly app, could not push a release tag while another session held that lease. A tag push now takes the lease only when the repo being pushed publishes to npm: its git root `package.json` has a `name` and is not `"private": true`, or the root declares `workspaces` and a `packages/*` member is publishable. The repo is found from `git -C <dir>`, then the last `cd <dir>` before the push, then the tool call's working directory. If the repo cannot be determined (no directory given, a relative or variable path, a subshell or pipe, or no git root), the push still takes the lease. `npm`, `pnpm`, `yarn` and `bun publish` are unchanged. A tag push written with git options before `push` (for example `git -C <dir> push --tags`) is now recognised too; before, it took no lease at all.
+
 ## [5.24.0] - 2026-12-06
 
 Run `shieldcortex update` before using `shieldcortex openclaw repair`. This release fixes the OpenClaw plugin pins issue from 5.23.0. It is a minor release rather than a patch because Doctor and repair can now exit 1 on hosts where they previously exited 0. Action Guard is still off by default.
