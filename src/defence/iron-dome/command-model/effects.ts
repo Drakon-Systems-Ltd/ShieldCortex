@@ -41,7 +41,9 @@
  *     `kubectl exec|run|debug`, `ip netns exec`, `mapfile -C`, `npx`,
  *     `uv`/`poetry`/`pipenv run`, `npm exec`, `pnpm`/`yarn exec|dlx`,
  *     `bundle exec`, `direnv exec`, `nix-shell`, `nix run`, `xvfb-run`,
- *     `valgrind`, `entr`, `alias`, `shopt`, `enable`, `hash` (they redefine
+ *     `valgrind`, `entr`, `setarch`, `gosu`, `su-exec`, `trickle`, `chronic`,
+ *     `dbus-run-session`, `runcon`, `cpulimit`,
+ *     `alias`, `shopt`, `enable`, `hash` (they redefine
  *     what a later `curl` word runs), an interpreter with a code option in its own
  *     option region (`python -c`, `node -e`, `php -R`, ...), or an
  *     interpreter reading its program from stdin (`python3 -`, a bare `node`
@@ -96,7 +98,8 @@
  *     binary or library code the `curl`/`wget` word runs)
  *                                                 -> `sink-indirect-url`
  *   - a variable assigned in the same command (`VAR=...`, `export`,
- *     `declare`, `typeset`, `local`, `readonly`, `read`, `printf -v`) and
+ *     `declare`, `typeset`, `local`, `readonly`, `read`, `printf -v`,
+ *     `wait -p`) and
  *     referenced in a sink URL, or an assignment whose value references a
  *     credential-named variable while any sink is present
  *                                                 -> `indirection`
@@ -409,7 +412,7 @@ const LONG_FLAGS: Record<ShadowSink, ReadonlySet<string>> = {
     '--no-clobber', '--no-keepalive', '--no-progress-meter', '--no-sessionid', '--ntlm', '--parallel',
     '--parallel-immediate', '--path-as-is', '--post301', '--post302', '--post303', '--progress-bar',
     '--proxy-insecure', '--proxytunnel', '--raw', '--remote-header-name', '--remote-name', '--remote-name-all',
-    '--remove-on-error', '--retry-all-errors', '--retry-connrefused', '--show-error', '--show-headers',
+    '--remote-time', '--remove-on-error', '--retry-all-errors', '--retry-connrefused', '--show-error', '--show-headers',
     '--silent', '--skip-existing', '--ssl', '--ssl-allow-beast', '--ssl-no-revoke', '--ssl-reqd',
     '--styled-output', '--tcp-fastopen', '--tcp-nodelay', '--tlsv1', '--tlsv1.0', '--tlsv1.1', '--tlsv1.2',
     '--tlsv1.3', '--tr-encoding', '--trace-time', '--use-ascii', '--verbose', '--version', '--xattr',
@@ -446,6 +449,7 @@ const WRAPPERS: ReadonlySet<string> = new Set([
   'pkexec', 'caffeinate', 'dbus-launch', 'source', '.', 'trap',
   'sshpass', 'setpriv', 'prlimit', 'chpst', 'numactl', 'faketime', 'at', 'batch', 'screen', 'tmux', 'wget2',
   'npx', 'pnpx', 'bunx', 'nix-shell', 'xvfb-run', 'valgrind', 'entr',
+  'setarch', 'gosu', 'su-exec', 'trickle', 'chronic', 'dbus-run-session', 'runcon', 'cpulimit',
   // They redefine what a later `curl`/`wget` word runs (an alias, a hashed
   // path, a disabled builtin, alias expansion in scripts): never described.
   'alias', 'shopt', 'enable', 'hash',
@@ -1008,10 +1012,39 @@ function leadingExpansionIsOpaque(base: string, args: string[]): boolean {
   return false;
 }
 
+/** `NAME[subscript]` -> `NAME`. `indexOf`, not a regex: linear on any input. */
+function stripSubscript(name: string): string {
+  const open = name.indexOf('[');
+  return open < 0 ? name : name.slice(0, open);
+}
+
+/**
+ * `wait [-fn] [-p NAME] [id ...]` (bash 5.1+): `-p` assigns NAME. Only the
+ * option region is read. An expansion there (it can become `-p`) or an
+ * unknown option letter makes the destination unreadable.
+ */
+function scanWait(args: string[], addName: (raw: string) => void, out: Assignments): void {
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k]!;
+    if (a.includes(MARKER)) { out.opaqueTarget = true; return; }
+    if (a === '--' || !a.startsWith('-')) return;
+    for (let j = 1; j < a.length; j++) {
+      const c = a[j]!;
+      if (c === 'f' || c === 'n') continue;
+      if (c !== 'p') { out.opaqueTarget = true; return; }
+      // The name is the rest of the cluster, or the next word.
+      if (j < a.length - 1) addName(a.slice(j + 1));
+      else if (args[k + 1] !== undefined) addName(args[++k]!);
+      break;
+    }
+  }
+}
+
 /**
  * Conservative, name-level scan of what the command assigns: prefix and bare
  * `VAR=...` words, `export`/`declare`/`typeset`/`local`/`readonly`/`let`
- * arguments, `read`/`mapfile`/`readarray`/`getopts` names, and `printf -v`.
+ * arguments, `read`/`mapfile`/`readarray`/`getopts` names, `printf -v` and
+ * `wait -p`.
  * No value is evaluated and nothing is tracked through a value: this only
  * decides whether a sink URL might carry something the mapper did not see.
  * Linear in the number of words.
@@ -1021,12 +1054,15 @@ function scanAssignments(statements: WordToken[][], names: string[]): Assignment
   const valueHasCredential = (text: string): boolean => namesIn(text, names).some(isCredentialName);
   const addName = (raw: string): void => {
     if (raw.includes(MARKER)) out.opaqueTarget = true;
-    else out.names.add(raw.replace(/\[.*$/, ''));
+    else out.names.add(stripSubscript(raw));
   };
   for (const words of statements) {
     for (const w of words) {
       if (w.role !== 'assignment') continue;
-      if (w.assignmentName !== undefined) out.names.add(w.assignmentName.replace(/\[.*$/, '').replace(/\+$/, ''));
+      if (w.assignmentName !== undefined) {
+        const name = stripSubscript(w.assignmentName);
+        out.names.add(name.endsWith('+') ? name.slice(0, -1) : name);
+      }
       const text = wordText(w);
       if (valueHasCredential(text.slice(text.indexOf('=') + 1))) out.credentialValue = true;
     }
@@ -1037,6 +1073,7 @@ function scanAssignments(statements: WordToken[][], names: string[]): Assignment
     // `set` replaces the positional parameters from its arguments; an
     // expansion there is a value the scan cannot follow.
     if (base === 'set' && args.some(a => a.includes(MARKER))) { out.opaqueTarget = true; continue; }
+    if (base === 'wait') { scanWait(args, addName, out); continue; }
     // An expansion before the first literal operand can supply an option
     // (`printf "$O" T ...` with `O=-v`, `read "$OPT" T`) or the destination
     // itself: the statement writes a variable the scan cannot name.
