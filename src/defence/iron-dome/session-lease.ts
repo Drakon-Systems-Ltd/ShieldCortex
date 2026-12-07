@@ -318,8 +318,9 @@ export function leasePermits(decision: LeaseDecision): boolean {
  * (the same config.json the guard reads, honouring SHIELDCORTEX_CONFIG_DIR
  * exactly as the hook's hookConfigDir() and resolveStateDir() do). The default
  * is an empty list, which exempts nothing: behaviour is then identical to
- * before #1228. A missing, unreadable, malformed or symlinked file, a missing
- * key or a non-array value is an empty list (fail closed).
+ * before #1228. A missing, unreadable, malformed or symlinked file, a FIFO,
+ * device or other non-regular file, a file over 64 KiB, a missing key or a
+ * non-array value is an empty list (fail closed).
  *
  * A tag push is exempt ONLY when the whole command is exactly one simple
  * stage of the form
@@ -379,26 +380,73 @@ function shieldcortexConfigPath(): string | null {
  * once a command already has the exempt shape, so ordinary tool calls never
  * touch disk here. Exported for tests (a path to a fixture file).
  */
+/** Upper bound on the bytes read from config.json for the list (#1235 r3). */
+const CONFIG_READ_MAX_BYTES = 64 * 1024;
+
+/**
+ * Read a small config file the safe way (#1235 r3, review F3): ONE open with
+ * O_NOFOLLOW (a symlinked leaf fails the open, so the file checked is the file
+ * read) and O_NONBLOCK (a FIFO or device cannot stall the per-call read), an
+ * fstat of that descriptor requiring a regular file, and at most
+ * CONFIG_READ_MAX_BYTES read. Anything else, including a platform without
+ * O_NOFOLLOW, is null. Never throws; always closes what it opened.
+ */
+function readRegularFileBounded(filePath: string): string | null {
+  const c = fs.constants;
+  if (typeof c.O_NOFOLLOW !== 'number' || typeof c.O_NONBLOCK !== 'number') return null;
+  let fd = -1;
+  try {
+    fd = fs.openSync(filePath, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK);
+    if (!fs.fstatSync(fd).isFile()) return null;
+    const buf = Buffer.alloc(CONFIG_READ_MAX_BYTES + 1);
+    let n = 0;
+    while (n < buf.length) {
+      const got = fs.readSync(fd, buf, n, buf.length - n, null);
+      if (got <= 0) break;
+      n += got;
+    }
+    if (n > CONFIG_READ_MAX_BYTES) return null;
+    return buf.subarray(0, n).toString('utf8');
+  } catch {
+    return null;
+  } finally {
+    if (fd >= 0) {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+    }
+  }
+}
+
+/** Normalise the list out of an already-parsed config object. */
+function normaliseTagRemoteList(parsed: unknown): string[] {
+  const list = objectField(objectField(objectField(parsed, 'actionGuard'), 'leases'), 'nonPublishingTagRemotes');
+  if (!Array.isArray(list)) return [];
+  const out: string[] = [];
+  for (const entry of list) {
+    if (typeof entry !== 'string') continue;
+    let slug = entry.trim().toLowerCase();
+    if (slug.endsWith('.git')) slug = slug.slice(0, -4);
+    const repo = slug.slice(slug.indexOf('/') + 1);
+    if (!OWNER_REPO_RE.test(slug) || repo === '.' || repo === '..') continue;
+    out.push(slug);
+  }
+  return out;
+}
+
+/**
+ * The operator's non-publishing tag remotes, as lowercased `owner/repo»
+ * strings. Never throws; any doubt is an empty list. Read on demand, and only
+ * once a command already has the exempt shape, so ordinary tool calls never
+ * touch disk here. Exported for tests (a path to a fixture file).
+ *
+ * #878: a symlinked config.json exempts nothing (the O_NOFOLLOW open fails),
+ * nor does a FIFO, device, directory or a file over 64 KiB.
+ */
 export function loadNonPublishingTagRemotes(configPath: string | null = shieldcortexConfigPath()): string[] {
   try {
     if (!configPath) return [];
-    // #878: the guard holds a symlinked config.json strict unless a signature
-    // authenticates its bytes. This reader carries no verifier (hook-load
-    // constraint: Node builtins only), so a link exempts nothing.
-    if (fs.lstatSync(configPath).isSymbolicLink()) return [];
-    const parsed: unknown = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    const list = objectField(objectField(objectField(parsed, 'actionGuard'), 'leases'), 'nonPublishingTagRemotes');
-    if (!Array.isArray(list)) return [];
-    const out: string[] = [];
-    for (const entry of list) {
-      if (typeof entry !== 'string') continue;
-      let slug = entry.trim().toLowerCase();
-      if (slug.endsWith('.git')) slug = slug.slice(0, -4);
-      const repo = slug.slice(slug.indexOf('/') + 1);
-      if (!OWNER_REPO_RE.test(slug) || repo === '.' || repo === '..') continue;
-      out.push(slug);
-    }
-    return out;
+    const raw = readRegularFileBounded(configPath);
+    if (raw == null) return [];
+    return normaliseTagRemoteList(JSON.parse(raw));
   } catch {
     return [];
   }

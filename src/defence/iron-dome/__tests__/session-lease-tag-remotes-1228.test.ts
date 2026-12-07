@@ -1,4 +1,5 @@
 import { describe, expect, it, jest, afterEach } from '@jest/globals';
+import { execFileSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -328,6 +329,62 @@ describe('#1228 — public scopeForToolCall reads the config file', () => {
     ['key absent', JSON.stringify({ actionGuard: { enabled: true } })],
   ])('%s -> npm-publish', (_label, body) => {
     configDir(body);
+    expect(scopeForToolCall('exec', { command: EXACT })).toBe('npm-publish');
+  });
+});
+
+/**
+ * #1235 r3 (review F3): config.json is opened ONCE with O_NOFOLLOW|O_NONBLOCK,
+ * the descriptor is fstat'd and must be a regular file, and at most 64 KiB is
+ * read. A symlink, a FIFO (which must not block the read) or an oversized file
+ * is an empty list, so the push keeps the npm-publish lease.
+ */
+describe('#1235 r3 — the config reader opens once, no-follow, non-blocking, bounded', () => {
+  const saved = process.env.SHIELDCORTEX_CONFIG_DIR;
+  afterEach(() => {
+    if (saved === undefined) delete process.env.SHIELDCORTEX_CONFIG_DIR;
+    else process.env.SHIELDCORTEX_CONFIG_DIR = saved;
+  });
+  const body = JSON.stringify({ actionGuard: { leases: { nonPublishingTagRemotes: LIST } } });
+  const freshDir = (): string => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sc1235r3-rd-'));
+    process.env.SHIELDCORTEX_CONFIG_DIR = d;
+    return d;
+  };
+  const hasMkfifo = (() => {
+    if (process.platform === 'win32') return false;
+    try {
+      execFileSync('sh', ['-c', 'command -v mkfifo'], { stdio: 'ignore' });
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+
+  it('a symlinked config.json -> npm-publish', () => {
+    const d = freshDir();
+    const target = path.join(d, 'real.json');
+    fs.writeFileSync(target, body);
+    fs.symlinkSync(target, path.join(d, 'config.json'));
+    expect(scopeForToolCall('exec', { command: EXACT })).toBe('npm-publish');
+    expect(loadNonPublishingTagRemotes(path.join(d, 'config.json'))).toEqual([]);
+  });
+
+  (hasMkfifo ? it : it.skip)('a FIFO config.json -> npm-publish, without blocking (skipped where mkfifo is unavailable)', () => {
+    const d = freshDir();
+    const fifo = path.join(d, 'config.json');
+    execFileSync('mkfifo', [fifo], { stdio: 'ignore' });
+    const t0 = Date.now();
+    expect(scopeForToolCall('exec', { command: EXACT })).toBe('npm-publish');
+    expect(loadNonPublishingTagRemotes(fifo)).toEqual([]);
+    expect(Date.now() - t0).toBeLessThan(2000);
+  });
+
+  it('a config.json over 64 KiB -> npm-publish', () => {
+    const d = freshDir();
+    const big = JSON.stringify({ pad: 'x'.repeat(70 * 1024), actionGuard: { leases: { nonPublishingTagRemotes: LIST } } });
+    fs.writeFileSync(path.join(d, 'config.json'), big);
+    expect(loadNonPublishingTagRemotes(path.join(d, 'config.json'))).toEqual([]);
     expect(scopeForToolCall('exec', { command: EXACT })).toBe('npm-publish');
   });
 });
