@@ -42,6 +42,7 @@
  * is precisely how a guard becomes decoration.
  */
 
+import { execFileSync } from 'child_process';
 import { createHmac, timingSafeEqual } from 'crypto';
 import fs from 'fs';
 import os from 'os';
@@ -337,18 +338,37 @@ export function leasePermits(decision: LeaseDecision): boolean {
  * same repository and is exempt). No other token, no git option, no env
  * prefix and no shell metacharacter anywhere in the command, so no chain,
  * subshell, heredoc, substitution, redirect, quote or escape can carry a
- * second push; the remote is a literal URL, never a remote name whose URL
- * lives in mutable git config; and the tool call carries no `env» and no
+ * second push; the remote is a literal URL (and, below, no git config may
+ * rewrite or shadow it); and the tool call carries no `env» and no
  * `node», with `host» absent, "gateway" or "auto". Anything else, including
  * every other tag-push shape, falls through to the unchanged tag-push row.
  *
  * The list is owner-controlled: whatever is on it IS exempt, including a
  * repository that does publish (listing ShieldCortex itself would exempt its
  * release tags). Agents cannot widen it without an edit to config.json, which
- * is itself the security-config scope. Known limit: git's own
- * `url.<base>.insteadOf» / `pushInsteadOf» config can rewrite the literal URL
- * at push time; this check reads the command text and config.json only, never
- * git config.
+ * is itself the security-config scope.
+ *
+ * Destination binding (#1235 r3): the tool call must carry an absolute
+ * `workdir» naming an existing directory, and git, asked from that directory
+ * with the guard's own PATH and HOME only, must report no
+ * `url.<base>.insteadOf» / `pushInsteadOf» key and no remote whose name
+ * contains ':' or '/' (a remote named with the literal URL shadows it). Any
+ * doubt keeps the lease (see gitDestinationUnrewritten).
+ *
+ * Known limits, all owner- or config-level rather than command-level:
+ *   - pre-push hooks (core.hooksPath or .git/hooks/pre-push) run at push time
+ *     but cannot change the destination; they can only refuse the push or act
+ *     on their own.
+ *   - GitHub redirects git operations for a renamed or transferred
+ *     repository, so a listed `owner/repo» that is later renamed or moved can
+ *     land a tag in a different repository; the owner must keep the list
+ *     accurate.
+ *   - the check and the push are separate moments: a git-config write by a
+ *     concurrent tool call between them is not seen (it is itself a write the
+ *     guard judges on its own).
+ *   - the gateway process's own environment (GIT_CONFIG_*, GIT_DIR) is the
+ *     owner's; the check deliberately ignores it and sees the real global
+ *     config.
  */
 export const NON_PUBLISHING_TAG_REMOTES_KEY = 'actionGuard.leases.nonPublishingTagRemotes';
 
@@ -535,6 +555,76 @@ function exemptToolCallArgs(args: Record<string, unknown> | null | undefined): b
 }
 
 /**
+ * #1235 r3 (Sol F1 / Opus F2): the exemption needs the push to run in a known
+ * directory: `args.workdir» must be an absolute path to an existing
+ * directory. A missing, relative or non-directory workdir keeps the lease.
+ */
+function exemptWorkdir(args: Record<string, unknown>): string | null {
+  const workdir = args.workdir;
+  if (typeof workdir !== 'string' || workdir.length === 0 || !path.isAbsolute(workdir)) return null;
+  try {
+    return fs.statSync(workdir).isDirectory() ? workdir : null;
+  } catch {
+    return null;
+  }
+}
+
+/** git's config keys that can move a literal push URL somewhere else. */
+const GIT_DESTINATION_KEYS_PATTERN = '^(url\\..*\\.(push)?insteadof|remote\\..*)$';
+/** A `url.<base>.insteadof» / `pushinsteadof» key (git lowercases the variable). */
+const GIT_URL_REWRITE_KEY_RE = /^url\..*\.(?:push)?insteadof$/;
+/** A `remote.<name>.<variable>» key; the name is everything up to the last dot. */
+const GIT_REMOTE_KEY_RE = /^remote\.(.+)\.[a-z0-9-]+$/;
+const GIT_DESTINATION_TIMEOUT_MS = 2000;
+
+/**
+ * #1235 r3 destination binding. The exempt command names a literal URL, but
+ * git resolves the repository argument through config first: a remote NAMED
+ * with that literal URL (`remote.<url>.url» / `pushurl»), or a
+ * `url.<base>.insteadOf» / `pushInsteadOf» rewrite in system, global, repo
+ * or included config, sends the same command elsewhere. So, on the exempt path
+ * only, ask git itself for every such key as it would resolve them from the
+ * workdir: `git -C <workdir> config --get-regexp» over `url.*.(push)insteadof»
+ * and `remote.*», with a 2 s timeout and an environment of PATH and HOME
+ * only (the guard's own, never the tool call's).
+ *
+ *   - exit status 1 (no key matched): the URL is pushed as written. OK.
+ *   - any `url.*.insteadof» or `url.*.pushinsteadof» key: no exemption.
+ *   - any `remote.<name>.*» key whose name contains ':' or '/' (only such a
+ *     name can equal a URL): no exemption. Plain names (origin …) are fine.
+ *   - any output line that is neither (a multi-line value, a subsection with a
+ *     space): no exemption.
+ *   - any other exit status, a timeout, a signal or a spawn error: no exemption.
+ */
+function gitDestinationUnrewritten(workdir: string): boolean {
+  let out: string;
+  try {
+    const env: Record<string, string> = {};
+    if (process.env.PATH) env.PATH = process.env.PATH;
+    if (process.env.HOME) env.HOME = process.env.HOME;
+    out = execFileSync('git', ['-C', workdir, 'config', '--get-regexp', GIT_DESTINATION_KEYS_PATTERN], {
+      timeout: GIT_DESTINATION_TIMEOUT_MS,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env,
+    });
+  } catch (err) {
+    const e = err as { status?: number | null; signal?: string | null; error?: unknown; code?: unknown } | null;
+    return !!e && e.status === 1 && e.signal == null && e.error == null && e.code == null;
+  }
+  if (typeof out !== 'string') return false;
+  for (const line of out.split('\n')) {
+    if (line === '') continue;
+    const key = line.split(' ', 1)[0];
+    if (GIT_URL_REWRITE_KEY_RE.test(key)) return false;
+    const remote = GIT_REMOTE_KEY_RE.exec(key);
+    if (!remote) return false;
+    if (/[:/]/.test(remote[1])) return false;
+  }
+  return true;
+}
+
+/**
  * True only for the one exact tag-push form above, aimed at a listed remote.
  * Pure text first; the list is read only when the text already qualifies.
  */
@@ -561,7 +651,11 @@ function isExemptTagPush(
   } catch {
     return false;
   }
-  return Array.isArray(list) && list.includes(`${remote[1]}/${repo}`.toLowerCase());
+  if (!Array.isArray(list) || !list.includes(`${remote[1]}/${repo}`.toLowerCase())) return false;
+  // #1235 r3: bind the destination. Only a listed, exactly-shaped push gets
+  // this far, so no other command ever spawns git here.
+  const workdir = exemptWorkdir(args as Record<string, unknown>);
+  return workdir != null && gitDestinationUnrewritten(workdir);
 }
 
 // ── Scope mapping — tool call → lease scope ─────────────────────────────────

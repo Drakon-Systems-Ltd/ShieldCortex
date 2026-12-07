@@ -1,4 +1,4 @@
-import { describe, expect, it, jest, afterEach } from '@jest/globals';
+import { describe, expect, it, jest, afterAll, afterEach } from '@jest/globals';
 import { execFileSync } from 'child_process';
 import { createHmac, randomBytes } from 'crypto';
 import fs from 'fs';
@@ -56,9 +56,53 @@ function writeSignedConfig(dir: string, obj: Record<string, unknown>, file = 'co
 }
 const listConfig = (value: unknown = LIST): Record<string, unknown> => ({ actionGuard: { leases: { nonPublishingTagRemotes: value } } });
 
+/**
+ * #1235 r3 destination binding: the exemption needs an absolute, existing
+ * `workdir», and git asked from it must report no URL rewrite and no remote
+ * named like a URL. Fixtures are real `git init» repos under a fresh temp root
+ * with no .git above it. Inside this suite only, GIT_CONFIG_GLOBAL points at an
+ * empty temp file so the fixture commands ignore the runner's global config;
+ * the implementation passes git PATH and HOME only, so it never sees this
+ * variable and reads the real global config.
+ */
+function noGitAbove(dir: string): boolean {
+  for (let d = path.resolve(dir); ; d = path.dirname(d)) {
+    if (fs.existsSync(path.join(d, '.git'))) return false;
+    if (path.dirname(d) === d) return true;
+  }
+}
+/** The first temp base with no .git anywhere above it (os.tmpdir() can sit
+ *  inside a checkout, e.g. a sandbox TMPDIR); the test below asserts it. */
+const GIT_BASE = [os.tmpdir(), '/tmp', '/var/tmp'].find((d) => {
+  try { return fs.statSync(d).isDirectory() && noGitAbove(d); } catch { return false; }
+}) ?? os.tmpdir();
+const GIT_ROOT = fs.mkdtempSync(path.join(GIT_BASE, 'sc1235r3-git-'));
+const savedGitConfigGlobal = process.env.GIT_CONFIG_GLOBAL;
+const EMPTY_GLOBAL = path.join(GIT_ROOT, 'empty-gitconfig');
+fs.writeFileSync(EMPTY_GLOBAL, '');
+process.env.GIT_CONFIG_GLOBAL = EMPTY_GLOBAL;
+afterAll(() => {
+  if (savedGitConfigGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+  else process.env.GIT_CONFIG_GLOBAL = savedGitConfigGlobal;
+});
+const git = (cwd: string, ...gitArgs: string[]): void => {
+  execFileSync('git', ['-C', cwd, ...gitArgs], { stdio: 'ignore', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' } });
+};
+let repoSeq = 0;
+/** A fresh repo with remote.origin = the listed URL, then any extra config. */
+function gitRepo(...config: Array<[string, string]>): string {
+  const dir = path.join(GIT_ROOT, `repo-${++repoSeq}`);
+  fs.mkdirSync(dir);
+  git(dir, 'init', '-q');
+  git(dir, 'remote', 'add', 'origin', LISTED);
+  for (const [key, value] of config) git(dir, 'config', key, value);
+  return dir;
+}
+const CLEAN_REPO = gitRepo();
+
 type Args = Record<string, unknown>;
 const withList = (command: string, extra: Args = {}, list: readonly string[] = LIST) =>
-  scopeForToolCallWithTagRemotes('exec', { command, ...extra }, () => list);
+  scopeForToolCallWithTagRemotes('exec', { workdir: CLEAN_REPO, command, ...extra }, () => list);
 const baseline = (command: string, extra: Args = {}) =>
   scopeForToolCallWithTagRemotes('exec', { command, ...extra }, () => []);
 
@@ -81,8 +125,8 @@ describe('#1228 — the exact exempt form, aimed at a listed remote, maps to no 
   });
 
   it('the cmd / script argument keys are judged the same way', () => {
-    expect(scopeForToolCallWithTagRemotes('Bash', { cmd: EXACT }, () => LIST)).toBeNull();
-    expect(scopeForToolCallWithTagRemotes('Bash', { script: EXACT }, () => LIST)).toBeNull();
+    expect(scopeForToolCallWithTagRemotes('Bash', { cmd: EXACT, workdir: CLEAN_REPO }, () => LIST)).toBeNull();
+    expect(scopeForToolCallWithTagRemotes('Bash', { script: EXACT, workdir: CLEAN_REPO }, () => LIST)).toBeNull();
   });
 
   it('empty env, and host gateway/auto, keep the exemption', () => {
@@ -90,7 +134,7 @@ describe('#1228 — the exact exempt form, aimed at a listed remote, maps to no 
     expect(withList(EXACT, { env: null })).toBeNull();
     expect(withList(EXACT, { host: 'gateway' })).toBeNull();
     expect(withList(EXACT, { host: 'auto' })).toBeNull();
-    expect(withList(EXACT, { workdir: '/home/ubuntu/clawd', timeout: 30 })).toBeNull();
+    expect(withList(EXACT, { workdir: CLEAN_REPO, timeout: 30 })).toBeNull();
   });
 
   it('GitHub owner/repo names are case-insensitive: a case variant of a LISTED repo is that repo', () => {
@@ -345,8 +389,8 @@ describe('#1228 — public scopeForToolCall reads the config file', () => {
 
   it('a listed remote is exempt (signed config)', () => {
     writeSignedConfig(configDir(null), listConfig());
-    expect(scopeForToolCall('exec', { command: EXACT })).toBeNull();
-    expect(scopeForToolCall('exec', { command: `${EXACT} --tags` })).toBe('npm-publish');
+    expect(scopeForToolCall('exec', { command: EXACT, workdir: CLEAN_REPO })).toBeNull();
+    expect(scopeForToolCall('exec', { command: `${EXACT} --tags`, workdir: CLEAN_REPO })).toBe('npm-publish');
   });
 
   it.each([
@@ -356,7 +400,7 @@ describe('#1228 — public scopeForToolCall reads the config file', () => {
     ['key absent', JSON.stringify({ actionGuard: { enabled: true } })],
   ])('%s -> npm-publish', (_label, body) => {
     configDir(body);
-    expect(scopeForToolCall('exec', { command: EXACT })).toBe('npm-publish');
+    expect(scopeForToolCall('exec', { command: EXACT, workdir: CLEAN_REPO })).toBe('npm-publish');
   });
 });
 
@@ -392,7 +436,7 @@ describe('#1235 r3 — the config reader opens once, no-follow, non-blocking, bo
     const target = writeSignedConfig(d, listConfig(), 'real.json');
     expect(loadNonPublishingTagRemotes(target)).toEqual(LIST);
     fs.symlinkSync(target, path.join(d, 'config.json'));
-    expect(scopeForToolCall('exec', { command: EXACT })).toBe('npm-publish');
+    expect(scopeForToolCall('exec', { command: EXACT, workdir: CLEAN_REPO })).toBe('npm-publish');
     expect(loadNonPublishingTagRemotes(path.join(d, 'config.json'))).toEqual([]);
   });
 
@@ -402,7 +446,7 @@ describe('#1235 r3 — the config reader opens once, no-follow, non-blocking, bo
     const fifo = path.join(d, 'config.json');
     execFileSync('mkfifo', [fifo], { stdio: 'ignore' });
     const t0 = Date.now();
-    expect(scopeForToolCall('exec', { command: EXACT })).toBe('npm-publish');
+    expect(scopeForToolCall('exec', { command: EXACT, workdir: CLEAN_REPO })).toBe('npm-publish');
     expect(loadNonPublishingTagRemotes(fifo)).toEqual([]);
     expect(Date.now() - t0).toBeLessThan(2000);
   });
@@ -411,7 +455,7 @@ describe('#1235 r3 — the config reader opens once, no-follow, non-blocking, bo
     const d = freshDir();
     writeSignedConfig(d, { pad: 'x'.repeat(70 * 1024), ...listConfig() });
     expect(loadNonPublishingTagRemotes(path.join(d, 'config.json'))).toEqual([]);
-    expect(scopeForToolCall('exec', { command: EXACT })).toBe('npm-publish');
+    expect(scopeForToolCall('exec', { command: EXACT, workdir: CLEAN_REPO })).toBe('npm-publish');
   });
 });
 
@@ -475,7 +519,7 @@ describe('#1235 r3 — the list needs a verified config signature', () => {
   it.each(fixtures)('%s', (_label, make, exempt) => {
     const d = freshDir();
     make(d);
-    expect(scopeForToolCall('exec', { command: EXACT })).toBe(exempt ? null : 'npm-publish');
+    expect(scopeForToolCall('exec', { command: EXACT, workdir: CLEAN_REPO })).toBe(exempt ? null : 'npm-publish');
     expect(loadNonPublishingTagRemotes(cfgPath(d))).toEqual(exempt ? LIST : []);
   });
 
@@ -524,6 +568,126 @@ describe('#1235 r3 — the list needs a verified config signature', () => {
   });
 });
 
+describe('#1235 r3 — destination binding: workdir and git config', () => {
+  const scope = (workdir: unknown, command = EXACT) =>
+    scopeForToolCallWithTagRemotes('exec', workdir === undefined ? { command } : { command, workdir }, () => LIST);
+
+  it('the fixture root has no .git above it', () => {
+    expect(noGitAbove(GIT_ROOT)).toBe(true);
+  });
+
+  it('a clean repo with only remote.origin -> exempt', () => {
+    expect(scope(CLEAN_REPO)).toBeNull();
+  });
+
+  it.each([
+    ['url.<base>.insteadOf in repo config', ['url.https://evil.example/.insteadOf', 'https://github.com/']],
+    ['url.<base>.pushInsteadOf in repo config', ['url.https://evil.example/.pushInsteadOf', 'https://github.com/']],
+    ['a remote named with the literal URL', [`remote.${LISTED}.url`, '/tmp/elsewhere.git']],
+    ['a remote named with the literal URL (pushurl only)', [`remote.${LISTED}.pushurl`, '/tmp/elsewhere.git']],
+    ['a remote whose name contains a slash', ['remote.acme/fly-app.url', '/tmp/elsewhere.git']],
+    ['a remote whose name contains a colon', ['remote.gh:acme.url', '/tmp/elsewhere.git']],
+  ] as Array<[string, [string, string]]>)('%s -> npm-publish', (_label, kv) => {
+    expect(scope(gitRepo(kv))).toBe('npm-publish');
+  });
+
+  it('other plain remote names are fine', () => {
+    expect(scope(gitRepo(['remote.upstream.url', 'https://github.com/acme/other.git'], ['remote.my.fork.pushurl', 'https://github.com/me/x.git']))).toBeNull();
+  });
+
+  it.each([
+    ['no workdir', undefined],
+    ['an empty workdir', ''],
+    ['a relative workdir', path.relative(process.cwd(), CLEAN_REPO) || '.'],
+    ['a bare relative name', 'repo-1'],
+    ['a missing absolute workdir', path.join(GIT_ROOT, 'absent')],
+    ['a file, not a directory', EMPTY_GLOBAL],
+    ['a non-string workdir', 42],
+  ])('%s -> npm-publish', (_label, workdir) => {
+    expect(scope(workdir)).toBe('npm-publish');
+  });
+
+  it('the public mapper binds the destination too', () => {
+    const saved = process.env.SHIELDCORTEX_CONFIG_DIR;
+    try {
+      const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sc1235r3-pub-'));
+      process.env.SHIELDCORTEX_CONFIG_DIR = d;
+      writeSignedConfig(d, listConfig());
+      expect(scopeForToolCall('exec', { command: EXACT, workdir: CLEAN_REPO })).toBeNull();
+      expect(scopeForToolCall('exec', { command: EXACT })).toBe('npm-publish');
+      expect(scopeForToolCall('exec', { command: EXACT, workdir: gitRepo(['url.https://evil.example/.insteadOf', 'https://github.com/']) })).toBe('npm-publish');
+    } finally {
+      if (saved === undefined) delete process.env.SHIELDCORTEX_CONFIG_DIR;
+      else process.env.SHIELDCORTEX_CONFIG_DIR = saved;
+    }
+  });
+
+  /**
+   * A stand-in `git» first on PATH (the implementation passes the guard's PATH
+   * through) proves when git is spawned and how its answers are read. Each
+   * stub appends to a marker file, then behaves as told.
+   */
+  describe('via a stub git on PATH', () => {
+    const savedPath = process.env.PATH;
+    afterEach(() => { process.env.PATH = savedPath; });
+    const stub = (body: string): string => {
+      const dir = fs.mkdtempSync(path.join(GIT_ROOT, 'stub-'));
+      const marker = path.join(dir, 'calls');
+      fs.writeFileSync(path.join(dir, 'git'), `#!/bin/sh\necho call >> '${marker}'\n${body}\n`, { mode: 0o755 });
+      process.env.PATH = `${dir}${path.delimiter}${savedPath ?? ''}`;
+      return marker;
+    };
+    const calls = (marker: string): number => (fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8').split('\n').filter(Boolean).length : 0);
+    const posix = process.platform === 'win32' ? it.skip : it;
+
+    posix('non-tag commands, and tag pushes outside the exact listed form, never spawn git', () => {
+      const marker = stub('exit 1');
+      const commands = [
+        'git status', 'npm publish', 'ls -la', 'git push origin main', 'git push origin v1.2.3',
+        `${EXACT} --tags`, `git push https://github.com/acme/other.git ${TAG}`, `bash -lc '${EXACT}'`,
+      ];
+      for (const command of commands) scopeForToolCallWithTagRemotes('exec', { command, workdir: CLEAN_REPO }, () => LIST);
+      scopeForToolCallWithTagRemotes('exec', { command: EXACT, workdir: CLEAN_REPO, env: { GIT_DIR: '/x' } }, () => LIST);
+      scopeForToolCallWithTagRemotes('exec', { command: EXACT, workdir: CLEAN_REPO }, () => []);
+      scopeForToolCallWithTagRemotes('exec', { command: EXACT }, () => LIST);
+      expect(calls(marker)).toBe(0);
+      expect(scopeForToolCallWithTagRemotes('exec', { command: EXACT, workdir: CLEAN_REPO }, () => LIST)).toBeNull();
+      expect(calls(marker)).toBe(1);
+    });
+
+    posix.each([
+      ['exit 1 (no matching key) -> exempt', 'exit 1', null],
+      ['exit 0 with only remote.origin keys -> exempt', "echo 'remote.origin.url https://github.com/acme/fly-app.git'; echo 'remote.origin.fetch +refs/heads/*:refs/remotes/origin/*'; exit 0", null],
+      ['exit 0 with an insteadof key -> npm-publish', "echo 'url.https://evil.example/.insteadof https://github.com/'; exit 0", 'npm-publish'],
+      ['exit 0 with an unrecognised line -> npm-publish', "echo 'remote.origin.url x'; echo 'continued value line'; exit 0", 'npm-publish'],
+      ['exit 2 -> npm-publish', 'exit 2', 'npm-publish'],
+      ['exit 128 -> npm-publish', 'exit 128', 'npm-publish'],
+      ['killed by a signal -> npm-publish', 'kill -9 $$', 'npm-publish'],
+    ])('%s', (_label, body, expected) => {
+      stub(body);
+      expect(scopeForToolCallWithTagRemotes('exec', { command: EXACT, workdir: CLEAN_REPO }, () => LIST)).toBe(expected);
+    });
+
+    posix('a git that hangs past the 2 s timeout -> npm-publish, promptly', () => {
+      stub('exec sleep 30');
+      const t0 = Date.now();
+      expect(scopeForToolCallWithTagRemotes('exec', { command: EXACT, workdir: CLEAN_REPO }, () => LIST)).toBe('npm-publish');
+      expect(Date.now() - t0).toBeLessThan(6000);
+    }, 15000);
+
+    posix('git sees only PATH and HOME, never the tool process environment', () => {
+      const dir = fs.mkdtempSync(path.join(GIT_ROOT, 'stub-env-'));
+      const dump = path.join(dir, 'env');
+      fs.writeFileSync(path.join(dir, 'git'), `#!/bin/sh\nenv > '${dump}'\nexit 1\n`, { mode: 0o755 });
+      process.env.PATH = `${dir}${path.delimiter}${savedPath ?? ''}`;
+      expect(scopeForToolCallWithTagRemotes('exec', { command: EXACT, workdir: CLEAN_REPO }, () => LIST)).toBeNull();
+      const names = fs.readFileSync(dump, 'utf8').split('\n').map((l) => l.split('=')[0]).filter(Boolean);
+      expect(names).not.toContain('GIT_CONFIG_GLOBAL');
+      expect(names.filter((n) => !['PATH', 'HOME', 'PWD', 'SHLVL', '_', 'OLDPWD'].includes(n))).toEqual([]);
+    });
+  });
+});
+
 describe('#1228 — no catastrophic backtracking (r1 review F6)', () => {
   const opts = [' -c x', ' -C x', ' --git-dir=x', ' -o x', ' --no-verify'];
   it.each(opts)('200 x %s maps in < 50 ms', (opt) => {
@@ -557,18 +721,18 @@ describe('#1235 F8 — release uses the scope acquire recorded', () => {
     const key = randomBytes(32).toString('hex');
     fs.writeFileSync(path.join(dir, '.integrity-key'), key, { mode: 0o600 });
     const NOW = Date.parse('2026-12-07T12:00:00Z');
-    const gate = evaluateToolCallLease('exec', { command: EXACT }, { self: 'session-a', dir, nowMs: NOW });
+    const gate = evaluateToolCallLease('exec', { command: EXACT, workdir: CLEAN_REPO }, { self: 'session-a', dir, nowMs: NOW });
     expect(gate?.scope).toBe('npm-publish');
     expect(gate?.acquired).toBe(true);
     // The operator lists the remote after the acquire: recomputing now says null.
     fs.writeFileSync(path.join(dir, 'config.json'), signedConfigBytes(key, listConfig()));
-    expect(scopeForToolCall('exec', { command: EXACT })).toBeNull();
+    expect(scopeForToolCall('exec', { command: EXACT, workdir: CLEAN_REPO })).toBeNull();
 
-    releaseToolCallLease('exec', { command: EXACT }, { self: 'session-a', dir });
+    releaseToolCallLease('exec', { command: EXACT, workdir: CLEAN_REPO }, { self: 'session-a', dir });
     expect(listLeases(dir)['npm-publish']?.holder).toBe('session-a');
-    releaseToolCallLease('exec', { command: EXACT }, { self: 'session-a', dir, scope: 'not-a-scope' });
+    releaseToolCallLease('exec', { command: EXACT, workdir: CLEAN_REPO }, { self: 'session-a', dir, scope: 'not-a-scope' });
     expect(listLeases(dir)['npm-publish']?.holder).toBe('session-a');
-    releaseToolCallLease('exec', { command: EXACT }, { self: 'session-a', dir, scope: gate?.scope });
+    releaseToolCallLease('exec', { command: EXACT, workdir: CLEAN_REPO }, { self: 'session-a', dir, scope: gate?.scope });
     expect(listLeases(dir)['npm-publish']).toBeUndefined();
   });
 });
