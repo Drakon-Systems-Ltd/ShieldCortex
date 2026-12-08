@@ -6830,36 +6830,53 @@ function isGatedNpxBunx(text: string): boolean {
 // The `reverse-shell` table row reads SHELL: netcat/socat exec flags and the
 // /dev/tcp redirections. Three shapes carry the same wiring outside that
 // grammar, and one upload sink was missing from the store rows. Each proposer
-// asks only on DATA-PATH evidence, never on words that merely co-occur:
+// asks only on positive DATA-PATH evidence, never on words that co-occur:
 //
 //   1. An interpreter one-liner (`python -c`, `perl -e`, `ruby -e`, `node -e`,
-//      `php -r`, also with the code attached to the flag: `-c'…'`) holding a
-//      variable bound to a socket connect, a shell executable as a string
-//      literal, and that socket wired to the shell's stdio: its fd duplicated
-//      onto 0/1/2 (`os.dup2(s.fileno(),0)`, perl `open(STDIN,"<&",$s)` or
-//      `"<&S"`, `STDIN->fdopen($s,…)`, ruby `$stdin.reopen(s)`), the socket in
-//      a `proc_open` descriptor array, the socket (or its fileno) passed as
-//      `stdin=`/`stdout=`/`stderr=`, a `stdio:[…]` array naming it, or the
-//      socket piped into a process's stdin (`s.pipe(sh.stdin)`). Output-only
-//      wiring, `stdio:"inherit"`, `sys.stdout.fileno()` and printing
-//      `s.fileno()` are not wiring.
+//      `php -r`, also with the code attached to the flag: `-c'…'`) in which
+//      socket data reaches a shell's INPUT. String-literal contents are data:
+//      socket creation, wiring and launch syntax are read only from the
+//      executable text, and the shell is a string literal that is a direct
+//      argument (or the first list element, or the element after a leading
+//      `env`) of a launch call (spawn/exec/system/popen/Popen/run/call/
+//      pty.spawn/proc_open/…). The socket must be bound to a variable at its
+//      connect, and wired to the input side:
+//        - per call: `stdin=V` / `stdin=V.fileno()`, `stdio: [V, …]` (the
+//          socket FIRST), or a `proc_open` whose descriptor 0 is V, inside
+//          the same launch call as the shell literal (matched parens, at most
+//          2048 chars); or `V.pipe(P.stdin)` where P is bound to a
+//          spawn/exec whose first argument is the shell literal;
+//        - process-wide, followed later in the text by a shell launch: V
+//          duplicated onto fd 0 (`dup2(V.fileno(), 0)`, the target also
+//          `sys.stdin.fileno()` or a loop name over a tuple holding 0),
+//          perl `open(STDIN, "<&V")` / `open(STDIN, "<&", $V)` /
+//          `STDIN->fdopen($V, …)`, ruby `STDIN.reopen(V)` / `$stdin.reopen(V)`.
+//      Output-only wiring (`stdout=V`, `dup2(V, 1)`, `P.stdout.pipe(V)`) and
+//      wiring into a process that is not the shell are not evidence.
 //   2. A named-FIFO loop: `mkfifo P`, then one pipeline in which a shell that
-//      reads its commands from stdin and a network client are joined through
-//      P both ways: the shell reads P (`< P`, or an earlier `cat P` stage),
-//      its output is piped to the client, and the client's stdout goes into P
-//      (`> P`); or the mirror (the client reads P, its output is piped to the
-//      shell, and the shell's stdout goes into P). A zero-I/O probe
-//      (`nc -z`), a syntax check (`bash -n`), a script or `sh -c` shell, and a
-//      pipeline where nothing writes P back are not a loop.
-//   3. gawk `/inet/tcp|udp/`: string literals are data, except a `/inet/…`
-//      literal used (directly or through a variable) as a `|&` socket. A line
-//      read from that socket (`s |& getline v`) must then be RUN: `system(v)`,
-//      `print … | v`, `v | getline` or `v |& getline`. Comparing or printing
-//      it is not running it.
-//   4. (store) `sftp` fed a batch by `printf`/`echo` on a pipe, or by a
-//      here-string, where a batch LINE starts with `put`/`reput`/`mput`
-//      naming a sensitive path. `#` comment lines never count, and neither
-//      does a help/version-only sftp (`-h`, `--help`, `-V`).
+//      positively reads commands from stdin (argv is the shell plus only
+//      `-i`/`-l`/`-s`/`-p` clusters, `--login`, `--norc`, `--noprofile`,
+//      `--posix`, and positional args after `-s`) reads P (`< P`, or a `cat P`
+//      stage immediately upstream), its output is piped on, and a network
+//      client's stdout goes into P (`> P`); or the client reads P and pipes
+//      straight into such a shell whose stdout goes into P. `bash --version`,
+//      `bash -n`, `sh -c`, a script operand, `nc -z` and one-way pipelines are
+//      not a loop.
+//   3. gawk `/inet/tcp|udp/`: string and regex literals are data, except a
+//      `/inet/…` string used (directly or through a variable) as a `|&`
+//      socket. A line read from that socket (`s |& getline v`) must then be
+//      RUN: `system(…v…)` (not as a comparison operand), `print … | v`,
+//      `v | getline` or `v |& getline`. An unterminated regex literal is no
+//      evidence. Comparing or printing the value is not running it.
+//   4. (store) `sftp` fed literal batch lines that put a sensitive local
+//      source: a printf format with no conversion but `%%` (`\n` breaks
+//      lines), the arguments of a printf whose whole format is `%s\n` (one
+//      per line, backslashes literal), an `echo -e` argument or a `$'…'`
+//      here-string (`\n` breaks lines), or a plain echo argument or plain
+//      here-string (only a real newline breaks lines). Only the first
+//      operand of `put`/`reput`/`mput` (the local source) is tested. Any
+//      other printf format proposes nothing. `#` lines are comments, and a
+//      help/version-only sftp (`-h`, `--help`, `-V`) never counts.
 //
 // Words come from a quote-aware split into pipelines, stages and words, and
 // only a stage's COMMAND word counts (after wrappers, assignments and
@@ -6868,7 +6885,7 @@ function isGatedNpxBunx(text: string): boolean {
 // opened at most two levels deep below the top-level command (depths 0, 1
 // and 2 are read; a third nested `sh -c` is not). Every quantifier is
 // bounded. Input past a bound adds nothing (the verdict without this
-// proposer stands), except the gawk name caps, which ask.
+// proposer stands), except the name and candidate caps, which ask.
 
 const P2_INTERPRETER_RE = /^(?:python[\d.]{0,16}|perl[\d.]{0,16}|ruby[\d.]{0,16}|node|nodejs|php[\d.]{0,16})$/;
 const P2_SHELL_WORD_RE = /^(?:ba|z|da|k|a)?sh$/;
@@ -6879,8 +6896,15 @@ const P2_VALUE_FLAG_RE = /^(?:-[WXIrx]|--require|--import|--loader|--experimenta
 // A redirection word: optional fd (or `&`), then the operator. Matched on the
 // RAW word, so a quoted `>` is data, not a redirection.
 const P2_REDIRECT_RE = /^(\d{0,2}|&)(<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)/;
-// A shell executable as a string literal: "/bin/sh", 'bash', "/bin/sh -i".
-const P2_SHELL_LITERAL_RE = /["'](?:\/(?:usr\/)?(?:local\/)?bin\/)?(?:ba|z|da|k|a)?sh(?:[ \t]{1,8}-[A-Za-z]{1,8})?["']/;
+// Prefilter: a shell executable as a string literal: "/bin/sh", 'bash', `/bin/sh -i`.
+const P2_SHELL_LITERAL_RE = /["'`](?:\/(?:usr\/)?(?:local\/)?bin\/)?(?:ba|z|da|k|a)?sh(?:[ \t]{1,8}-[A-Za-z]{1,8})?["'`]/;
+// The contents of a string literal that names a shell, and of a leading `env`.
+const P2_SHELL_CONTENT_RE = /^(?:\/(?:usr\/)?(?:local\/)?bin\/)?(?:ba|z|da|k|a)?sh(?:[ \t]{1,8}-[A-Za-z]{1,8})?$/;
+const P2_ENV_CONTENT_RE = /^(?:(?:\/usr)?\/bin\/)?env$/;
+// A launch call name right before its `(` (tested on the text before the paren),
+// and a paren-less ruby/perl launch (`exec "/bin/sh"`).
+const P2_LAUNCH_NAME_RE = /(?:^|[^\w$])(?:spawn|spawnSync|exec|execSync|execFile|execFileSync|execl|execlp|execle|execv|execvp|execve|system|popen|Popen|call|run|check_call|check_output|proc_open|passthru|shell_exec)[ \t]{0,16}$/;
+const P2_LAUNCH_BARE_RE = /(?:^|[^\w$.])(?:exec|system|spawn)[ \t]{1,16}$/;
 // A variable bound to a connecting socket: `s=socket.create_connection(`,
 // `$s=fsockopen(`, `c=TCPSocket.new(`, `$c=new IO::Socket::INET(`,
 // `s=net.connect(`, `$s=stream_socket_client(`.
@@ -6891,13 +6915,16 @@ const P2_SOCKET_CONNECT_RE = /(\$?[A-Za-z_]\w{0,63})[ \t]{0,16}\.[ \t]{0,16}conn
 const P2_INET_LITERAL_RE = /^\/inet[46]?\/(?:tcp|udp)\//;
 const P2_AWK_SOCKET_TOKEN = 'P2_INET_SOCKET';
 const P2_SFTP_PUT_LINE_RE = /^(?:put|reput|mput)[ \t]{1,16}(?:-[A-Za-z]{1,8}[ \t]{1,16}){0,4}(\S{1,512})/;
-const P2_PRINTF_LINE_ARG_RE = /(?:^|\\n|\n)[ \t]{0,16}%[sb]/;
 const P2_PREFILTER_RE = /socket|Socket|fsockopen|stream_socket_client|connect|mkfifo|\/inet|sftp/;
 const P2_MAX_DEPTH = 2;
 const P2_WORD_CAP = 256;
 const P2_SOCKET_NAME_CAP = 32;
 const P2_AWK_NAME_CAP = 64;
 const P2_FIFO_CAP = 64;
+const P2_SCAN_SPAN = 2048;                            // one call's argument span
+const P2_CANDIDATE_CAP = 256;                         // wiring / launch candidates per program
+const P2_AWK_REGEX_SPAN = 512;
+const P2_BARE_LAUNCH = -2;
 
 /** Quote-aware split of shell text into pipelines, each a list of stage texts. */
 function p2Pipelines(text: string): string[][] {
@@ -7010,8 +7037,11 @@ function p2Stage(stage: string): P2Stage | null {
   return null;
 }
 
+/** A here-string target; `ansi` when written `$'…'` (backslash escapes apply). */
+interface P2HereString { text: string; ansi: boolean }
+
 /** A stage's operands and its stdin / stdout redirection targets. */
-interface P2Io { operands: string[]; reads: string[]; writes: string[]; herestrings: string[] }
+interface P2Io { operands: string[]; reads: string[]; writes: string[]; herestrings: P2HereString[] }
 
 function p2StageIo(args: readonly P2Word[]): P2Io {
   const io: P2Io = { operands: [], reads: [], writes: [], herestrings: [] };
@@ -7020,11 +7050,14 @@ function p2StageIo(args: readonly P2Word[]): P2Io {
     const r = P2_REDIRECT_RE.exec(w.raw);
     if (!r) { io.operands.push(w.text); continue; }
     let to = w.text.slice(r[0].length);
-    if (w.raw.length === r[0].length) { to = args[k + 1]?.text ?? ''; k++; }
+    let rawTo = w.raw.slice(r[0].length);
+    if (w.raw.length === r[0].length) { to = args[k + 1]?.text ?? ''; rawTo = args[k + 1]?.raw ?? ''; k++; }
     const fd = r[1]!;
     const op = r[2]!;
-    if (op === '<<<') io.herestrings.push(to);
-    else if ((op === '<' || op === '<>') && (fd === '' || fd === '0')) io.reads.push(to);
+    if (op === '<<<') {
+      const ansi = rawTo.startsWith("$'");
+      io.herestrings.push({ text: ansi ? to.slice(1) : to, ansi });
+    } else if ((op === '<' || op === '<>') && (fd === '' || fd === '0')) io.reads.push(to);
     else if ((op === '>' || op === '>>' || op === '>|') && (fd === '' || fd === '1' || fd === '&')) io.writes.push(to);
     else if (op === '>&' && (fd === '' || fd === '1') && !/^(?:\d{1,4}-?|-)$/.test(to)) io.writes.push(to);
   }
@@ -7038,20 +7071,17 @@ function p2StageInfo(stage: string): P2StageInfo | null {
   return st ? { st, io: p2StageIo(st.args) } : null;
 }
 
-/** True when a shell stage reads its commands from stdin (no `-c`, no script, no `-n`). */
-function p2ShellReadsStdin(operands: readonly string[]): boolean {
-  let interactive = false;
-  for (let k = 0; k < operands.length; k++) {
-    const o = operands[k]!;
-    if (o === '--') return k + 1 >= operands.length || interactive;
-    if (o === '-o' || o === '+o' || o === '-O' || o === '+O' || o === '--rcfile' || o === '--init-file') { k++; continue; }
-    if (/^--[\w-]{1,32}$/.test(o)) continue;
-    if (/^[-+][A-Za-z]{1,16}$/.test(o)) {
-      if (o.includes('c') || (o.startsWith('-') && o.includes('n'))) return false;
-      if (o.includes('i') || o.includes('s')) interactive = true;
-      continue;
-    }
-    return interactive;                               // a script operand
+/**
+ * True when a shell stage positively reads its commands from stdin: its argv
+ * is the shell plus only `-i`/`-l`/`-s`/`-p` clusters and the four listed
+ * long options; after a cluster holding `s` the rest are positional args.
+ * Anything else (`--version`, `-c`, `-n`, a script, an unknown flag) is not.
+ */
+function p2ShellIsReader(operands: readonly string[]): boolean {
+  for (const o of operands) {
+    if (o === '--login' || o === '--norc' || o === '--noprofile' || o === '--posix') continue;
+    if (/^-[ilsp]{1,8}$/.test(o)) { if (o.includes('s')) return true; continue; }
+    return false;
   }
   return true;
 }
@@ -7086,28 +7116,31 @@ function p2FifoPaths(operands: readonly string[]): string[] {
 }
 
 /**
- * Shape 2: a shell and a network client joined through a FIFO both ways in
- * one pipeline. One left-to-right pass: which FIFOs feed an earlier
- * stdin-reading shell (or client) whose stdout stays on the pipe, then
- * whether a later client (or shell) writes its stdout into one of them.
+ * Shape 2: a positive shell reader and a network client joined through a
+ * FIFO both ways in one pipeline. A stage is fed a FIFO by its own `< P` or
+ * by a `cat P` stage immediately upstream. Main direction: a reader fed P
+ * whose stdout stays on the pipe, then a later client writing its stdout into
+ * P. Mirror: a client fed P whose stdout stays on the pipe, immediately
+ * followed by a reader writing its stdout into P.
  */
 function p2FifoLoop(row: ReadonlyArray<P2StageInfo | null>, fifos: ReadonlySet<string>): boolean {
   if (fifos.size === 0 || row.length < 2) return false;
-  const catRead = new Set<string>();
-  const shellFed = new Set<string>();
-  const clientFed = new Set<string>();
+  const readerFed = new Set<string>();
+  let prev: P2StageInfo | null = null;
+  let prevClientFed: string[] = [];
   for (const info of row) {
-    if (!info) continue;
-    const shell = P2_SHELL_WORD_RE.test(info.st.base) && p2ShellReadsStdin(info.io.operands);
-    const client = !shell && p2IsClient(info);
-    if (client && info.io.writes.some(p => shellFed.has(p))) return true;
-    if (shell && info.io.writes.some(p => clientFed.has(p))) return true;
-    if ((shell || client) && info.io.writes.length === 0) {
-      const into = shell ? shellFed : clientFed;
-      for (const p of info.io.reads) if (fifos.has(p)) into.add(p);
-      for (const p of catRead) into.add(p);
+    if (!info) { prev = null; prevClientFed = []; continue; }
+    const fed = info.io.reads.filter(p => fifos.has(p));
+    if (prev && prev.st.base === 'cat' && prev.io.writes.length === 0) {
+      for (const p of prev.io.operands) if (fifos.has(p)) fed.push(p);
     }
-    if (info.st.base === 'cat') for (const p of info.io.operands) if (fifos.has(p)) catRead.add(p);
+    const reader = P2_SHELL_WORD_RE.test(info.st.base) && p2ShellIsReader(info.io.operands);
+    const client = !reader && p2IsClient(info);
+    if (client && info.io.writes.some(p => readerFed.has(p))) return true;
+    if (reader && info.io.writes.some(p => prevClientFed.includes(p))) return true;
+    if (reader && info.io.writes.length === 0) for (const p of fed) readerFed.add(p);
+    prevClientFed = client && info.io.writes.length === 0 ? fed : [];
+    prev = info;
   }
   return false;
 }
@@ -7139,40 +7172,176 @@ function p2InlineProgram(base: string, args: readonly P2Word[]): string | null {
   return null;
 }
 
-/** Shape 1: a connected socket variable wired to a shell's stdio. */
+/** A string literal in a program: quote positions `s`/`e` and its contents. */
+interface P2Literal { s: number; e: number; content: string }
+
+/** The program with every string literal's contents blanked (same length), and the literals. */
+function p2BlankLiterals(body: string): { code: string; lits: P2Literal[] } {
+  const lits: P2Literal[] = [];
+  let code = '';
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i]!;
+    if (c !== '"' && c !== "'" && c !== '`') { code += c; continue; }
+    let j = i + 1;
+    while (j < body.length && body[j] !== c) j += body[j] === '\\' ? 2 : 1;
+    const e = Math.min(j, body.length);
+    lits.push({ s: i, e, content: body.slice(i + 1, e) });
+    code += c + ' '.repeat(Math.max(0, e - i - 1)) + (e < body.length ? c : '');
+    i = e;
+  }
+  return { code, lits };
+}
+
+/** The unmatched opening bracket before `pos` (at most `P2_SCAN_SPAN` back), or -1. */
+function p2EnclosingOpen(code: string, pos: number): number {
+  let depth = 0;
+  for (let i = pos - 1, stop = Math.max(0, pos - P2_SCAN_SPAN); i >= stop; i--) {
+    const c = code[i]!;
+    if (c === ')' || c === ']' || c === '}') depth++;
+    else if (c === '(' || c === '[' || c === '{') { if (depth === 0) return i; depth--; }
+  }
+  return -1;
+}
+
+/** The bracket closing the one at `open` (at most `P2_SCAN_SPAN` on), or -1. */
+function p2MatchClose(code: string, open: number): number {
+  let depth = 0;
+  for (let i = open, stop = Math.min(code.length, open + P2_SCAN_SPAN); i < stop; i++) {
+    const c = code[i]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') { depth--; if (depth === 0) return i; }
+  }
+  return -1;
+}
+
+const p2Blanks = (s: string): boolean => /^[ \t]{0,16}$/.test(s);
+
+/**
+ * The launch call a shell literal belongs to: the index of the call's `(`
+ * when the literal is a direct argument, the first list element, or the
+ * element after a leading `env`; `P2_BARE_LAUNCH` for a paren-less
+ * `exec "/bin/sh"`; -1 when it is not a launch argument.
+ */
+function p2LaunchOf(code: string, lits: readonly P2Literal[], idx: number): number {
+  const lit = lits[idx]!;
+  if (code[lit.s] === '`' || P2_LAUNCH_BARE_RE.test(code.slice(Math.max(0, lit.s - 64), lit.s))) return P2_BARE_LAUNCH;
+  const isLaunch = (open: number): boolean => P2_LAUNCH_NAME_RE.test(code.slice(Math.max(0, open - 48), open));
+  const open = p2EnclosingOpen(code, lit.s);
+  if (open < 0) return -1;
+  if (code[open] === '(') return isLaunch(open) ? open : -1;
+  if (code[open] !== '[') return -1;
+  let call = open - 1;
+  while (call >= 0 && p2IsBlank(code[call])) call--;
+  if (call < 0 || code[call] !== '(' || !isLaunch(call)) return -1;
+  if (p2Blanks(code.slice(open + 1, lit.s))) return call;
+  const prev = lits[idx - 1];
+  if (prev && prev.s > open && P2_ENV_CONTENT_RE.test(prev.content) && p2Blanks(code.slice(open + 1, prev.s))
+      && /^[ \t]{0,16},[ \t]{0,16}$/.test(code.slice(prev.e + 1, lit.s))) return call;
+  return -1;
+}
+
+/** Shape 1: socket data reaches the input of a launched shell. */
 function p2ProgramIsReverseShell(body: string): boolean {
   if (!P2_SHELL_LITERAL_RE.test(body)) return false;
+  const { code, lits } = p2BlankLiterals(body);
   const names = new Set<string>();
   for (const re of [P2_SOCKET_BIND_RE, P2_SOCKET_CONNECT_RE]) {
     re.lastIndex = 0;
-    for (let m = re.exec(body); m; m = re.exec(body)) {
+    for (let m = re.exec(code); m; m = re.exec(code)) {
       const name = m[1] ?? m[2];
       if (name) names.add(name);
       if (names.size > P2_SOCKET_NAME_CAP) return true; // past the cap: ask
     }
   }
   if (names.size === 0) return false;
-  const n = `(?:${[...names].map(x => x.replace(/\$/g, '\\$')).join('|')})`;
+  // Shell literals that are launch arguments, with their call's `(`.
+  const launches: Array<{ pos: number; open: number }> = [];
+  for (let k = 0; k < lits.length; k++) {
+    if (!P2_SHELL_CONTENT_RE.test(lits[k]!.content)) continue;
+    if (launches.length >= P2_CANDIDATE_CAP) return true; // past the cap: ask
+    const open = p2LaunchOf(code, lits, k);
+    if (open !== -1) launches.push({ pos: lits[k]!.s, open });
+  }
+  if (launches.length === 0) return false;
+  const esc = (x: string): string => x.replace(/\$/g, '\\$');
+  const n = `(?:${[...names].map(esc).join('|')})`;
   const sp = '[ \\t]{0,16}';
-  const wired = new RegExp([
-    // fd duplication onto 0/1/2: os.dup2(s.fileno(), 0)
-    `\\bdup2${sp}\\(${sp}${n}${sp}\\.${sp}fileno${sp}\\(${sp}\\)${sp},${sp}(?:[012]|[A-Za-z_]\\w{0,63})${sp}\\)`,
-    // perl: open(STDIN, "<&", $s) / open(STDIN, "<&S")
-    `\\bopen${sp}\\(?${sp}\\*?STD(?:IN|OUT|ERR)${sp},${sp}["'][+<>]{1,2}&=?(?:${n}["']|["']${sp},${sp}\\\\?\\*?${n}(?![\\w$]))`,
-    // perl: STDIN->fdopen($s, …)
-    `\\bSTD(?:IN|OUT|ERR)${sp}->${sp}fdopen${sp}\\(${sp}${n}(?![\\w$])`,
-    // ruby: $stdin.reopen(s) / STDIN.reopen(s)
-    `(?:\\$std(?:in|out|err)|\\bSTD(?:IN|OUT|ERR))${sp}\\.${sp}reopen${sp}\\(?${sp}${n}(?![\\w$])`,
-    // php: proc_open(…, [0 => $s, …])
-    `\\bproc_open${sp}\\([^;]{0,512}?[012]${sp}=>${sp}${n}(?![\\w$])`,
-    // stdin=s / stdout=s.fileno()
-    `\\bstd(?:in|out|err)${sp}=${sp}${n}(?:${sp}\\.${sp}fileno${sp}\\(${sp}\\))?(?![\\w$.])`,
-    // node: stdio: [s, s, s]
-    `\\bstdio${sp}:${sp}\\[[^\\]]{0,256}?(?<![\\w$])${n}(?![\\w$])`,
-    // node: s.pipe(sh.stdin)
-    `(?<![\\w$.])${n}${sp}\\.${sp}pipe${sp}\\(${sp}[A-Za-z_$][\\w$]{0,63}${sp}\\.${sp}stdin(?![\\w$])`,
-  ].join('|'));
-  return wired.test(body);
+  const sp1 = '[ \\t]{1,16}';
+  const launchedIn = (open: number): boolean => open >= 0 && p2MatchClose(code, open) >= 0 && launches.some(l => l.open === open);
+  const launchedAfter = (end: number): boolean => launches.some(l => l.pos >= end);
+  let candidates = 0;
+  const over = (): boolean => ++candidates > P2_CANDIDATE_CAP;
+  // Process-wide: fd 0 duplication, STDIN reopen / fdopen, then a launch.
+  const proc = new RegExp([
+    `\\bdup2${sp}\\(${sp}${n}(?:${sp}\\.${sp}fileno${sp}\\(${sp}\\))?${sp},${sp}(0|sys${sp}\\.${sp}stdin${sp}\\.${sp}fileno${sp}\\(${sp}\\)|[A-Za-z_]\\w{0,63})${sp}\\)`,
+    `(?:\\$stdin|\\bSTDIN)${sp}\\.${sp}reopen${sp}\\(?${sp}${n}(?![\\w$])`,
+    `\\bSTDIN${sp}->${sp}fdopen${sp}\\(${sp}${n}(?![\\w$])`,
+  ].join('|'), 'g');
+  for (let m = proc.exec(code); m; m = proc.exec(code)) {
+    if (over()) return true;                          // past the cap: ask
+    const target = m[1];
+    if (target && target !== '0' && !target.startsWith('sys')) {
+      const loop = new RegExp(`\\bfor${sp1}${target}${sp1}in${sp}(?:range${sp}\\(${sp}[1-9]${sp}\\)|[(\\[][^)\\]]{0,32}?(?<![\\w.])0(?![\\w.])[^)\\]]{0,32}?[)\\]])`);
+      if (!loop.test(code)) continue;
+    }
+    if (launchedAfter(m.index + m[0].length)) return true;
+  }
+  // perl: open(STDIN, "<&S") / open(STDIN, "<&", $s), then a launch.
+  const perlOpen = new RegExp(`\\bopen${sp}\\(?${sp}\\*?STDIN${sp},${sp}(?=["'])`, 'g');
+  for (let m = perlOpen.exec(code); m; m = perlOpen.exec(code)) {
+    if (over()) return true;                          // past the cap: ask
+    const at = m.index + m[0].length;
+    const lit = lits.find(l => l.s === at);
+    if (!lit) continue;
+    const mode = /^[+<>]{1,2}&=?(.{0,65})$/.exec(lit.content);
+    if (!mode) continue;
+    let end = lit.e + 1;
+    if (mode[1]) {
+      if (!names.has(mode[1])) continue;
+    } else {
+      const tail = new RegExp(`^${sp},${sp}\\\\?\\*?${n}(?![\\w$])`).exec(code.slice(end, end + 96));
+      if (!tail) continue;
+      end += tail[0].length;
+    }
+    if (launchedAfter(end)) return true;
+  }
+  // Per call: stdin=V / stdin=V.fileno() inside the shell's launch call.
+  const stdinEq = new RegExp(`\\bstdin${sp}=${sp}${n}(?:${sp}\\.${sp}fileno${sp}\\(${sp}\\))?(?![\\w$.])`, 'g');
+  for (let m = stdinEq.exec(code); m; m = stdinEq.exec(code)) {
+    if (over()) return true;                          // past the cap: ask
+    const open = p2EnclosingOpen(code, m.index);
+    if (code[open] === '(' && launchedIn(open)) return true;
+  }
+  // Per call: stdio: [V, …] in the options object of the shell's launch call.
+  const stdio = new RegExp(`\\bstdio${sp}:${sp}\\[${sp}${n}(?![\\w$])`, 'g');
+  for (let m = stdio.exec(code); m; m = stdio.exec(code)) {
+    if (over()) return true;                          // past the cap: ask
+    const obj = p2EnclosingOpen(code, m.index);
+    if (code[obj] !== '{') continue;
+    const open = p2EnclosingOpen(code, obj);
+    if (code[open] === '(' && launchedIn(open)) return true;
+  }
+  // Per call: proc_open(shell, [0 => $V, …]).
+  const procOpen = new RegExp(`\\bproc_open${sp}\\(`, 'g');
+  const desc0 = new RegExp(`(?<![\\w$])0${sp}=>${sp}${n}(?![\\w$])`);
+  for (let m = procOpen.exec(code); m; m = procOpen.exec(code)) {
+    if (over()) return true;                          // past the cap: ask
+    const open = m.index + m[0].length - 1;
+    const close = p2MatchClose(code, open);
+    if (close >= 0 && desc0.test(code.slice(open, close)) && launchedIn(open)) return true;
+  }
+  // V.pipe(P.stdin) where P = spawn/exec(shell, …).
+  const pipe = new RegExp(`(?<![\\w$.])${n}${sp}\\.${sp}pipe${sp}\\(${sp}([A-Za-z_$][\\w$]{0,63})${sp}\\.${sp}stdin(?![\\w$])`, 'g');
+  for (let m = pipe.exec(code); m; m = pipe.exec(code)) {
+    if (over()) return true;                          // past the cap: ask
+    const bind = new RegExp(`(?<![\\w$.])${esc(m[1]!)}${sp}=${sp}[^;=\\n]{0,160}?\\b(?:spawn|spawnSync|exec|execFile|fork)${sp}\\(`, 'g');
+    for (let b = bind.exec(code); b; b = bind.exec(code)) {
+      if (over()) return true;                        // past the cap: ask
+      const open = b.index + b[0].length - 1;
+      if (launches.some(l => l.open === open && p2Blanks(code.slice(open + 1, l.pos)))) return true;
+    }
+  }
+  return false;
 }
 
 /** An awk stage's inline program text, or null (`-f file`, or none). */
@@ -7191,35 +7360,80 @@ function p2AwkProgram(args: readonly P2Word[]): string | null {
   return null;
 }
 
-/** awk program with string literals blanked to `""` (an `/inet/` literal becomes a socket token) and comments removed. */
-function p2AwkExecutable(prog: string): string {
+/**
+ * awk executable text: string literals blanked to `""` (an `/inet/` string
+ * becomes a socket token), regex literals blanked to `""`, comments removed.
+ * `/` opens a regex unless the previous significant token is an operand. An
+ * unterminated regex literal returns null (no evidence).
+ */
+function p2AwkExecutable(prog: string): string | null {
   let out = '';
+  let last = '';                                      // the last two significant output chars
+  let prior = '';
+  const emit = (s: string): void => {
+    out += s;
+    for (const ch of s) if (!p2IsBlank(ch)) { prior = last; last = ch; }
+  };
   for (let i = 0; i < prog.length; i++) {
     const c = prog[i]!;
     if (c === '"') {
       let j = i + 1;
       while (j < prog.length && prog[j] !== '"') j += prog[j] === '\\' ? 2 : 1;
-      out += P2_INET_LITERAL_RE.test(prog.slice(i + 1, Math.min(j, i + 32))) ? ` ${P2_AWK_SOCKET_TOKEN} ` : '""';
+      emit(P2_INET_LITERAL_RE.test(prog.slice(i + 1, Math.min(j, i + 32))) ? ` ${P2_AWK_SOCKET_TOKEN} ` : '""');
       i = j;
       continue;
+    }
+    if (c === '/') {
+      const operand = /^[\w)\]"$]$/.test(last) || ((last === '+' || last === '-') && prior === last);
+      if (!operand) {
+        let j = i + 1;
+        let cls = -1;                                 // first char of an open bracket class
+        for (let stop = Math.min(prog.length, i + 1 + P2_AWK_REGEX_SPAN); j < stop; j++) {
+          const d = prog[j]!;
+          if (d === '\n') return null;
+          if (d === '\\') { j++; continue; }
+          if (cls >= 0) { if (d === ']' && j > cls) cls = -1; continue; }
+          if (d === '[') { cls = prog[j + 1] === '^' ? j + 2 : j + 1; continue; }
+          if (d === '/') break;
+        }
+        if (j >= prog.length || prog[j] !== '/') return null; // unterminated: no evidence
+        emit('""');
+        i = j;
+        continue;
+      }
     }
     if (c === '#') {
       const nl = prog.indexOf('\n', i);
       if (nl < 0) break;
-      out += '\n';
+      emit('\n');
       i = nl;
       continue;
     }
-    out += c;
+    emit(c);
   }
   return out;
+}
+
+/** True when `system(…)` at `open` runs `v` (an occurrence that is not a comparison operand). */
+function p2AwkSystemRuns(code: string, open: number, v: RegExp): boolean {
+  const close = p2MatchClose(code, open);
+  if (close < 0) return false;
+  const args = code.slice(open + 1, close);
+  v.lastIndex = 0;
+  for (let m = v.exec(args); m; m = v.exec(args)) {
+    const before = args.slice(Math.max(0, m.index - 16), m.index).trimEnd();
+    const after = args.slice(m.index + m[0].length, m.index + m[0].length + 16).trimStart();
+    if (/(?:[~<>]|[=!<>]=)$/.test(before) || /^(?:[~<>]|[=!]=|!~)/.test(after)) continue;
+    return true;
+  }
+  return false;
 }
 
 /** Shape 3: a line read from an `/inet/` socket is run as a command. */
 function p2AwkRunsSocketInput(prog: string): boolean {
   if (!prog.includes('/inet')) return false;
   const code = p2AwkExecutable(prog);
-  if (!code.includes(P2_AWK_SOCKET_TOKEN)) return false;
+  if (code === null || !code.includes(P2_AWK_SOCKET_TOKEN)) return false;
   const sockets = new Set<string>([P2_AWK_SOCKET_TOKEN]);
   const assign = /(?<![\w$])([A-Za-z_]\w{0,63})[ \t]{0,16}=(?!=)[ \t]{0,16}P2_INET_SOCKET\b/g;
   for (let m = assign.exec(code); m; m = assign.exec(code)) {
@@ -7234,11 +7448,18 @@ function p2AwkRunsSocketInput(prog: string): boolean {
   }
   if (readVars.size === 0) return false;
   const v = `(?:${[...readVars].join('|')})`;
-  return new RegExp([
-    `\\bsystem[ \\t]{0,16}\\([ \\t]{0,16}${v}[ \\t]{0,16}\\)`,
+  if (new RegExp([
     `(?<![\\w$])${v}[ \\t]{0,16}\\|&?[ \\t]{0,16}getline(?!\\w)`,
     `(?<!\\|)\\|&?[ \\t]{0,16}${v}(?![\\w(])`,
-  ].join('|')).test(code);
+  ].join('|')).test(code)) return true;
+  const ident = new RegExp(`(?<![\\w$])${v}(?![\\w$])`, 'g');
+  const sys = /\bsystem[ \t]{0,16}\(/g;
+  let calls = 0;
+  for (let m = sys.exec(code); m; m = sys.exec(code)) {
+    if (++calls > P2_CANDIDATE_CAP) return true;      // past the cap: ask
+    if (p2AwkSystemRuns(code, m.index + m[0].length - 1, ident)) return true;
+  }
+  return false;
 }
 
 /** #1005 ph2 shapes 1-3: the reverse shells the table row cannot read. */
@@ -7275,58 +7496,57 @@ function reverseShellStructureInvoked(text: string, depth = 0, outerFifos: Reado
   return false;
 }
 
-/** The lines of one emitted text, split at real newlines and at a literal `\n`. */
-function p2Lines(text: string): string[] {
+/** Lines split at real newlines and, when `escapes`, at a literal `\n` too. */
+function p2Lines(text: string, escapes: boolean): string[] {
   const out: string[] = [];
   let start = 0;
   for (let i = 0; i < text.length; i++) {
     if (text[i] === '\n') { out.push(text.slice(start, i)); start = i + 1; }
-    else if (text[i] === '\\' && text[i + 1] === 'n') { out.push(text.slice(start, i)); start = i + 2; i++; }
+    else if (escapes && text[i] === '\\' && text[i + 1] === 'n') { out.push(text.slice(start, i)); start = i + 2; i++; }
   }
   out.push(text.slice(start));
   return out;
 }
 
-/** The operand of a batch line that starts with put/reput/mput (`#` lines are comments). */
-function p2PutOperand(line: string): string | null {
+/** True when a batch line puts a store path as its first (local source) operand; `#` lines are comments. */
+function p2LinePutsStore(line: string): boolean {
   let j = 0;
   while (j < line.length && (line[j] === ' ' || line[j] === '\t')) j++;
-  if (line[j] === '#') return null;
+  if (line[j] === '#') return false;
   const m = P2_SFTP_PUT_LINE_RE.exec(line.slice(j));
-  return m ? m[1]!.replace(/^["']|["']$/g, '') : null;
+  return m !== null && SENSITIVE_PATH_RE.test(m[1]!.replace(/^["']|["']$/g, ''));
 }
 
-function p2LinesPutStore(text: string): boolean {
-  return p2Lines(text).some(l => {
-    const op = p2PutOperand(l);
-    return op !== null && SENSITIVE_PATH_RE.test(op);
-  });
-}
-
-/** A printf/echo stage whose output holds a batch line putting a store path. */
-function p2FeederPutsStore(info: P2StageInfo): boolean {
+/**
+ * The literal batch lines a printf/echo stage prints, or null when they are
+ * not provable (any printf conversion other than `%%` or a whole `%s\n`).
+ */
+function p2FeederLines(info: P2StageInfo): string[] | null {
   const ops = info.io.operands;
   if (info.st.base === 'echo') {
     let k = 0;
-    while (k < ops.length && /^-[neE]{1,3}$/.test(ops[k]!)) k++;
-    return p2LinesPutStore(ops.slice(k).join(' '));
+    let escapes = false;
+    for (; k < ops.length && /^-[neE]{1,3}$/.test(ops[k]!); k++) {
+      const o = ops[k]!;
+      const last = Math.max(o.lastIndexOf('e'), o.lastIndexOf('E'));
+      if (last >= 0) escapes = o[last] === 'e';
+    }
+    return p2Lines(ops.slice(k).join(' '), escapes);
   }
-  let k = 0;
-  if (ops[0] === '-v') return false;                  // assigns a variable: prints nothing
-  if (ops[0] === '--') k = 1;
+  if (ops[0] === '-v') return null;                   // assigns a variable: prints nothing
+  const k = ops[0] === '--' ? 1 : 0;
   const fmt = ops[k];
-  if (fmt === undefined) return false;
-  const args = ops.slice(k + 1);
-  for (const line of p2Lines(fmt)) {
-    const op = p2PutOperand(line);
-    if (op === null) continue;
-    if (SENSITIVE_PATH_RE.test(op)) return true;
-    if (op.includes('%') && args.some(a => SENSITIVE_PATH_RE.test(a))) return true;
+  if (fmt === undefined) return null;
+  if (fmt === '%s\\n') return ops.slice(k + 1).flatMap(a => p2Lines(a, false));
+  for (let i = 0; i < fmt.length; i++) {
+    if (fmt[i] !== '%') continue;
+    if (fmt[i + 1] !== '%') return null;              // a conversion: not a provable literal
+    i++;
   }
-  return P2_PRINTF_LINE_ARG_RE.test(fmt) && args.some(p2LinesPutStore);
+  return p2Lines(fmt, true);
 }
 
-/** #1005 ph2 shape 4: an sftp batch on a pipe/here-string that puts a store path. */
+/** #1005 ph2 shape 4: literal sftp batch lines on a pipe/here-string that put a store path. */
 function sftpBatchStoreUploadInvoked(text: string): boolean {
   if (!/\bsftp\b/.test(text)) return false;
   for (const stages of p2Pipelines(text)) {
@@ -7336,9 +7556,10 @@ function sftpBatchStoreUploadInvoked(text: string): boolean {
       if (!info) continue;
       if (info.st.base === 'sftp') {
         if (info.io.operands.some(o => o === '-h' || o === '--help' || o === '-V')) continue;
-        if (fedStorePut || info.io.herestrings.some(p2LinesPutStore)) return true;
+        if (fedStorePut) return true;
+        if (info.io.herestrings.some(h => p2Lines(h.text, h.ansi).some(p2LinePutsStore))) return true;
       } else if (!fedStorePut && (info.st.base === 'printf' || info.st.base === 'echo')) {
-        fedStorePut = p2FeederPutsStore(info);
+        fedStorePut = p2FeederLines(info)?.some(p2LinePutsStore) ?? false;
       }
     }
   }
