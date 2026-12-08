@@ -350,7 +350,8 @@ export function leasePermits(decision: LeaseDecision): boolean {
  *
  * Destination binding (#1235 r3): the tool call must carry an absolute
  * `workdir» naming an existing directory, and git, asked from that directory
- * with the guard's own PATH and HOME only, must report no
+ * with the guard's own PATH, HOME, XDG_CONFIG_HOME and GIT_CONFIG* variables
+ * only (#1235 r4), must report no
  * `url.<base>.insteadOf» / `pushInsteadOf» key and no remote whose name
  * contains ':' or '/' (a remote named with the literal URL shadows it). Any
  * doubt keeps the lease (see gitDestinationUnrewritten).
@@ -576,6 +577,14 @@ const GIT_URL_REWRITE_KEY_RE = /^url\..*\.(?:push)?insteadof$/;
 /** A `remote.<name>.<variable>» key; the name is everything up to the last dot. */
 const GIT_REMOTE_KEY_RE = /^remote\.(.+)\.[a-z0-9-]+$/;
 const GIT_DESTINATION_TIMEOUT_MS = 2000;
+/** #1235 r4: guard-process variables the config check always passes to git. */
+const GIT_CHECK_ENV_NAMES = ['PATH', 'HOME', 'XDG_CONFIG_HOME'] as const;
+/**
+ * #1235 r4: plus every GIT_CONFIG* variable: GIT_CONFIG_GLOBAL,
+ * GIT_CONFIG_SYSTEM, GIT_CONFIG_NOSYSTEM, GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n>,
+ * GIT_CONFIG_VALUE_<n>, GIT_CONFIG_PARAMETERS (and a bare GIT_CONFIG).
+ */
+const GIT_CONFIG_ENV_RE = /^GIT_CONFIG(_|$)/;
 
 /**
  * #1235 r3 destination binding. The exempt command names a literal URL, but
@@ -585,8 +594,15 @@ const GIT_DESTINATION_TIMEOUT_MS = 2000;
  * or included config, sends the same command elsewhere. So, on the exempt path
  * only, ask git itself for every such key as it would resolve them from the
  * workdir: `git -C <workdir> config --get-regexp» over `url.*.(push)insteadof»
- * and `remote.*», with a 2 s timeout and an environment of PATH and HOME
- * only (the guard's own, never the tool call's).
+ * and `remote.*», with a 2 s timeout and an environment taken from the
+ * guard's own process environment, never the tool call's: PATH, HOME,
+ * XDG_CONFIG_HOME and every variable matching /^GIT_CONFIG(_|$)/
+ * (GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG_NOSYSTEM, GIT_CONFIG_COUNT,
+ * GIT_CONFIG_KEY_<n>, GIT_CONFIG_VALUE_<n>, GIT_CONFIG_PARAMETERS). Those are
+ * the variables that choose which config files git reads or inject config
+ * entries, so the check reads the same configuration the push will read
+ * (#1235 r4). Nothing else passes (no GIT_DIR, no GIT_WORK_TREE, no other
+ * GIT_* variable).
  *
  *   - exit status 1 (no key matched): the URL is pushed as written. OK.
  *   - any `url.*.insteadof» or `url.*.pushinsteadof» key: no exemption.
@@ -595,13 +611,23 @@ const GIT_DESTINATION_TIMEOUT_MS = 2000;
  *   - any output line that is neither (a multi-line value, a subsection with a
  *     space): no exemption.
  *   - any other exit status, a timeout, a signal or a spawn error: no exemption.
+ *
+ * Remaining limit: the check and the push are separate operations, so a
+ * config write that lands between them (a repository, global or included
+ * config file edited after the check and before the push) is not covered
+ * here. Making that edit needs a separate, prior write action.
  */
 function gitDestinationUnrewritten(workdir: string): boolean {
   let out: string;
   try {
     const env: Record<string, string> = {};
-    if (process.env.PATH) env.PATH = process.env.PATH;
-    if (process.env.HOME) env.HOME = process.env.HOME;
+    for (const name of GIT_CHECK_ENV_NAMES) {
+      const value = process.env[name];
+      if (value) env[name] = value;
+    }
+    for (const [name, value] of Object.entries(process.env)) {
+      if (value !== undefined && GIT_CONFIG_ENV_RE.test(name)) env[name] = value;
+    }
     out = execFileSync('git', ['-C', workdir, 'config', '--get-regexp', GIT_DESTINATION_KEYS_PATTERN], {
       timeout: GIT_DESTINATION_TIMEOUT_MS,
       encoding: 'utf8',

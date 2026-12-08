@@ -61,9 +61,12 @@ const listConfig = (value: unknown = LIST): Record<string, unknown> => ({ action
  * `workdir», and git asked from it must report no URL rewrite and no remote
  * named like a URL. Fixtures are real `git init» repos under a fresh temp root
  * with no .git above it. Inside this suite only, GIT_CONFIG_GLOBAL points at an
- * empty temp file so the fixture commands ignore the runner's global config;
- * the implementation passes git PATH and HOME only, so it never sees this
- * variable and reads the real global config.
+ * empty temp file. Since #1235 r4 the implementation passes the guard's own
+ * PATH, HOME, XDG_CONFIG_HOME and every GIT_CONFIG* variable to git, so both
+ * the fixture commands and the check read that empty file instead of the
+ * runner's global config. The fixture commands also set GIT_CONFIG_NOSYSTEM
+ * in their own environment only; the check sees it only if the runner sets
+ * it.
  */
 function noGitAbove(dir: string): boolean {
   for (let d = path.resolve(dir); ; d = path.dirname(d)) {
@@ -623,6 +626,61 @@ describe('#1235 r3 — destination binding: workdir and git config', () => {
   });
 
   /**
+   * #1235 r4: the check reads the configuration the push will read, so the
+   * guard's XDG_CONFIG_HOME and GIT_CONFIG* variables reach git. Each test
+   * builds its fixture repo first (the fixture helper copies process.env),
+   * then sets the variables on process.env; afterEach restores them.
+   */
+  describe('#1235 r4 — git config environment passthrough', () => {
+    const NAMES = ['HOME', 'XDG_CONFIG_HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0'];
+    const saved: Record<string, string | undefined> = Object.fromEntries(NAMES.map((n) => [n, process.env[n]]));
+    afterEach(() => {
+      for (const n of NAMES) {
+        if (saved[n] === undefined) delete process.env[n];
+        else process.env[n] = saved[n];
+      }
+    });
+    /** A fresh HOME with an XDG config dir whose git/config holds the given text. */
+    const xdgHome = (gitConfig: string): { home: string; xdg: string } => {
+      const home = fs.mkdtempSync(path.join(GIT_ROOT, 'home-'));
+      const xdg = path.join(home, 'xdg');
+      fs.mkdirSync(path.join(xdg, 'git'), { recursive: true });
+      fs.writeFileSync(path.join(xdg, 'git', 'config'), gitConfig);
+      return { home, xdg };
+    };
+    const useXdg = ({ home, xdg }: { home: string; xdg: string }): void => {
+      // GIT_CONFIG_GLOBAL replaces both ~/.gitconfig and the XDG file, so it
+      // must be unset for git to read XDG_CONFIG_HOME/git/config.
+      delete process.env.GIT_CONFIG_GLOBAL;
+      process.env.HOME = home;
+      process.env.XDG_CONFIG_HOME = xdg;
+    };
+
+    it('pushInsteadOf via XDG_CONFIG_HOME -> npm-publish', () => {
+      const repo = gitRepo();
+      useXdg(xdgHome('[url "https://evil.example/"]\n\tpushInsteadOf = https://github.com/\n'));
+      expect(scope(repo)).toBe('npm-publish');
+    });
+
+    it('pushInsteadOf via GIT_CONFIG_COUNT / GIT_CONFIG_KEY_0 / GIT_CONFIG_VALUE_0 -> npm-publish', () => {
+      const repo = gitRepo();
+      process.env.GIT_CONFIG_COUNT = '1';
+      process.env.GIT_CONFIG_KEY_0 = 'url.https://evil.example/.pushInsteadOf';
+      process.env.GIT_CONFIG_VALUE_0 = 'https://github.com/';
+      expect(scope(repo)).toBe('npm-publish');
+    });
+
+    it('a clean repo, with benign XDG and GIT_CONFIG_COUNT config passed through -> still exempt', () => {
+      const repo = gitRepo();
+      useXdg(xdgHome('[user]\n\tname = sc1235r4\n'));
+      process.env.GIT_CONFIG_COUNT = '1';
+      process.env.GIT_CONFIG_KEY_0 = 'user.email';
+      process.env.GIT_CONFIG_VALUE_0 = 'sc1235r4@example.invalid';
+      expect(scope(repo)).toBeNull();
+    });
+  });
+
+  /**
    * A stand-in `git» first on PATH (the implementation passes the guard's PATH
    * through) proves when git is spawned and how its answers are read. Each
    * stub appends to a marker file, then behaves as told.
@@ -675,15 +733,42 @@ describe('#1235 r3 — destination binding: workdir and git config', () => {
       expect(Date.now() - t0).toBeLessThan(6000);
     }, 15000);
 
-    posix('git sees only PATH and HOME, never the tool process environment', () => {
+    posix('git sees only PATH, HOME, XDG_CONFIG_HOME and GIT_CONFIG*, never the tool process environment', () => {
       const dir = fs.mkdtempSync(path.join(GIT_ROOT, 'stub-env-'));
       const dump = path.join(dir, 'env');
       fs.writeFileSync(path.join(dir, 'git'), `#!/bin/sh\nenv > '${dump}'\nexit 1\n`, { mode: 0o755 });
       process.env.PATH = `${dir}${path.delimiter}${savedPath ?? ''}`;
-      expect(scopeForToolCallWithTagRemotes('exec', { command: EXACT, workdir: CLEAN_REPO }, () => LIST)).toBeNull();
+      const extra: Record<string, string> = {
+        HOME: dir,
+        XDG_CONFIG_HOME: path.join(dir, 'xdg'),
+        GIT_CONFIG_SYSTEM: path.join(dir, 'system-gitconfig'),
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_COUNT: '1',
+        GIT_CONFIG_KEY_0: 'user.name',
+        GIT_CONFIG_VALUE_0: 'sc1235r4',
+        GIT_CONFIG_PARAMETERS: "'user.email'='sc1235r4@example.invalid'",
+        GIT_DIR: path.join(dir, 'not-a-git-dir'),
+        GIT_WORK_TREE: dir,
+        GIT_CONFIGX: 'not-a-config-variable',
+        SC1235R4_UNRELATED: 'tool-process-only',
+      };
+      const savedExtra = Object.fromEntries(Object.keys(extra).map((n) => [n, process.env[n]]));
+      Object.assign(process.env, extra);
+      try {
+        expect(scopeForToolCallWithTagRemotes('exec', { command: EXACT, workdir: CLEAN_REPO }, () => LIST)).toBeNull();
+      } finally {
+        for (const [n, v] of Object.entries(savedExtra)) {
+          if (v === undefined) delete process.env[n];
+          else process.env[n] = v;
+        }
+      }
       const names = fs.readFileSync(dump, 'utf8').split('\n').map((l) => l.split('=')[0]).filter(Boolean);
-      expect(names).not.toContain('GIT_CONFIG_GLOBAL');
-      expect(names.filter((n) => !['PATH', 'HOME', 'PWD', 'SHLVL', '_', 'OLDPWD'].includes(n))).toEqual([]);
+      for (const n of ['PATH', 'HOME', 'XDG_CONFIG_HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM',
+        'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_PARAMETERS']) {
+        expect(names).toContain(n);
+      }
+      for (const n of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIGX', 'SC1235R4_UNRELATED']) expect(names).not.toContain(n);
+      expect(names.filter((n) => !['PATH', 'HOME', 'XDG_CONFIG_HOME', 'PWD', 'SHLVL', '_', 'OLDPWD'].includes(n) && !/^GIT_CONFIG(_|$)/.test(n))).toEqual([]);
     });
   });
 });
