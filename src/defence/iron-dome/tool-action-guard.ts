@@ -6836,6 +6836,469 @@ function isGatedNpxBunx(text: string): boolean {
   return false;
 }
 
+// ── #1005 phase 2 (subset): named-FIFO reverse shells and sftp batch uploads ─
+//
+// The `reverse-shell` table row reads SHELL: netcat/socat exec flags and the
+// /dev/tcp redirections. A named-FIFO loop carries the same wiring outside
+// that grammar, and an sftp batch upload was missing from the store rows.
+// Each proposer asks only on positive DATA-PATH evidence, never on words that
+// co-occur:
+//
+//   1. A named-FIFO loop: `mkfifo P`, then one pipeline in which a shell that
+//      positively reads commands from stdin has P as its EFFECTIVE stdin, its
+//      stdout stays on the pipe, and a later network client's only stdout
+//      redirect is `> P`; or a client whose effective stdin is P pipes
+//      straight into such a shell (with no stdin redirect of its own) whose
+//      only stdout redirect is `> P`. A stage's effective stdin is P when its
+//      only stdin redirect is `< P` (or `<> P`), or when it has no stdin
+//      redirect and the stage immediately upstream is `cat … P …` with its
+//      stdout on the pipe. A stage with more than one stdin redirect (any mix
+//      of `<`, `<>`, a here-string, a here-doc, a dup onto fd 0) proposes
+//      nothing. Reader argv: every word before the first positional is a
+//      `-i`/`-l`/`-s`/`-p` cluster, `--login`, `--norc`, `--noprofile`,
+//      `--posix` or `--`; with positionals, a cluster holds `s`; after `-s`
+//      every word is a positional not starting with `-` (`--` ends options).
+//      `bash --version`, `bash -s -n`, `sh -c`, a script operand, `nc -z` and
+//      one-way pipelines are not a loop.
+//   2. (store) `sftp` whose stdin is a literal batch that puts a sensitive
+//      local source: the pipe from a printf/echo stage IMMEDIATELY before it
+//      or separated from it only by `tee` stages (each with no stdin or
+//      stdout redirect), with the feeder's stdout not redirected and no stdin
+//      redirect on the sftp stage; or the sftp stage's only stdin redirect
+//      being a here-string. No proposal when sftp selects a batch file (`-b`,
+//      alone, in a cluster or with an attached value; the separate words
+//      `-b -` name stdin itself and are not a batch file). Batch lines: a
+//      printf format with no conversion but `%%` (rendered as `%`), the
+//      arguments of a
+//      printf whose whole format is `%s\n` (one per line, backslashes
+//      literal), an `echo -e` argument or a `$'…'` here-string, or a plain
+//      echo argument or plain here-string (only a real newline breaks lines).
+//      Escape-mode text is decoded left to right: `\\` is one backslash, `\n`
+//      a line break, `\t` a tab; any other escape makes the text unprovable
+//      (it proposes nothing). Only the first operand of `put`/`reput`/`mput`
+//      (the local source) is tested. Any other printf format proposes
+//      nothing. `#` lines are comments, and a help/version-only sftp (`-h`,
+//      `--help`, `-V`) never counts.
+//
+// Words come from a quote-aware split into pipelines, stages and words, and
+// only a stage's COMMAND word counts (after wrappers, assignments and
+// redirections; `busybox <applet>` is the applet), so a mention inside
+// `echo`, `grep` or a commit message is not an invocation. `sh -c '…'` is
+// opened at most two levels deep below the top-level command (depths 0, 1
+// and 2 are read; a third nested `sh -c` is not). Every quantifier is
+// bounded, and input past a bound adds nothing (the verdict without these
+// proposers stands). Both run only on a scanned surface of at most
+// OVERSIZED_COMMAND_LENGTH chars (see the call site).
+
+const P2_SHELL_WORD_RE = /^(?:ba|z|da|k|a)?sh$/;
+const P2_CLIENT_WORD_RE = /^(?:telnet|nc|ncat|netcat|nc\.traditional|nc\.openbsd|socat)$/;
+const P2_NC_WORD_RE = /^(?:nc|ncat|netcat|nc\.traditional|nc\.openbsd)$/;
+const P2_STAGE_WRAPPER_RE = /^(?:sudo|doas|env|nohup|setsid|exec|command|builtin|nice|ionice|stdbuf|time|timeout|then|do|else|elif|if|while|until|!|\{|\()$/;
+// A redirection word: optional fd (or `&`), then the operator. Matched on the
+// RAW word, so a quoted `>` is data, not a redirection.
+const P2_REDIRECT_RE = /^(\d{0,2}|&)(<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)/;
+const P2_SFTP_PUT_LINE_RE = /^(?:put|reput|mput)[ \t]{1,16}(?:-[A-Za-z]{1,8}[ \t]{1,16}){0,4}(\S{1,512})/;
+// sftp options that take a value, attached or as the next word (OpenSSH getopt string; `b` is tested first).
+const P2_SFTP_VALUE_OPTS = 'BcDFiJloPRSsX';
+const P2_MAX_DEPTH = 2;
+const P2_WORD_CAP = 256;
+const P2_FIFO_CAP = 64;
+
+/** Quote-aware split of shell text into pipelines, each a list of stage texts. */
+function p2Pipelines(text: string): string[][] {
+  const pipelines: string[][] = [];
+  let stages: string[] = [];
+  let cur = '';
+  let q = '';
+  const endStage = (): void => { stages.push(cur); cur = ''; };
+  const endPipeline = (): void => {
+    endStage();
+    if (stages.some(s => s.trim())) pipelines.push(stages);
+    stages = [];
+  };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (q) {
+      cur += c;
+      if (q === '"' && c === '\\' && i + 1 < text.length) { cur += text[++i]; continue; }
+      if (c === q) q = '';
+      continue;
+    }
+    if (c === '\\' && i + 1 < text.length) { cur += c + text[++i]; continue; }
+    if (c === "'" || c === '"') { q = c; cur += c; continue; }
+    const n = text[i + 1];
+    if (c === '\n' || c === ';') { endPipeline(); continue; }
+    if ((c === '&' && n === '&') || (c === '|' && n === '|')) { endPipeline(); i++; continue; }
+    if (c === '|') { endStage(); if (n === '&') i++; continue; }
+    if (c === '&') {
+      const prev = cur[cur.length - 1];
+      if (prev !== '>' && prev !== '<' && n !== '>') { endPipeline(); continue; }
+    }
+    cur += c;
+  }
+  endPipeline();
+  return pipelines;
+}
+
+/** One shell word: `text` with one layer of quoting removed, `raw` as written. */
+interface P2Word { text: string; raw: string }
+
+function p2IsBlank(c: string | undefined): boolean {
+  return c === ' ' || c === '\t' || c === '\n' || c === '\r';
+}
+
+/** Quote-aware split of a stage into words. Past `P2_WORD_CAP` words: overflow. */
+function p2Words(s: string): { words: P2Word[]; overflow: boolean } {
+  const words: P2Word[] = [];
+  const n = s.length;
+  let i = 0;
+  while (i < n) {
+    while (i < n && p2IsBlank(s[i])) i++;
+    if (i >= n) break;
+    if (words.length >= P2_WORD_CAP) return { words, overflow: true };
+    const start = i;
+    let text = '';
+    while (i < n && !p2IsBlank(s[i])) {
+      const c = s[i]!;
+      if (c === "'") {
+        const end = s.indexOf("'", i + 1);
+        const stop = end < 0 ? n : end;
+        text += s.slice(i + 1, stop);
+        i = stop + 1;
+        continue;
+      }
+      if (c === '"') {
+        i++;
+        while (i < n && s[i] !== '"') {
+          if (s[i] === '\\' && i + 1 < n && '"\\$`'.includes(s[i + 1]!)) { text += s[i + 1]; i += 2; continue; }
+          text += s[i];
+          i++;
+        }
+        i++;
+        continue;
+      }
+      if (c === '\\' && i + 1 < n) { text += s[i + 1]; i += 2; continue; }
+      text += c;
+      i++;
+    }
+    words.push({ text, raw: s.slice(start, Math.min(i, n)) });
+  }
+  return { words, overflow: false };
+}
+
+/** A stage's command word (basename) and the words after it. */
+interface P2Stage { base: string; args: P2Word[] }
+
+function p2Stage(stage: string): P2Stage | null {
+  const { words, overflow } = p2Words(stage);
+  if (overflow) return null;                          // past the bound: adds nothing
+  let target = false;
+  for (let k = 0; k < words.length; k++) {
+    const w = words[k]!;
+    if (target) { target = false; continue; }
+    const r = P2_REDIRECT_RE.exec(w.raw);
+    if (r) { if (w.raw.length === r[0].length) target = true; continue; }
+    let lead = 0;
+    while (lead < w.text.length && '({!'.includes(w.text[lead]!)) lead++;
+    const t = w.text.slice(lead);
+    if (!t) continue;
+    if (P2_STAGE_WRAPPER_RE.test(t) || /^\w{1,128}=/.test(w.raw) || t.startsWith('-')
+        || /^\d{1,9}(?:\.\d{1,9})?[smhd]?$/.test(t)) continue;
+    let base = t.slice(t.lastIndexOf('/') + 1);
+    if (base === 'busybox' && k + 1 < words.length) {
+      k++;
+      const applet = words[k]!.text;
+      base = applet.slice(applet.lastIndexOf('/') + 1);
+    }
+    return { base, args: words.slice(k + 1) };
+  }
+  return null;
+}
+
+/** A here-string target; `ansi` when written `$'…'` (backslash escapes apply). */
+interface P2HereString { text: string; ansi: boolean }
+
+/**
+ * A stage's operands, its stdin / stdout file targets and here-strings, and
+ * how many redirections touch stdin and stdout. A stdin redirection is any
+ * input operator (`<`, `<>`, `<<`, `<<-`, `<<<`, `<&`) with no fd, or any
+ * operator on fd 0; a stdout redirection is any output operator (`>`, `>>`,
+ * `>|`, `>&`, `&>`) with no fd or `&`, or any operator on fd 1.
+ */
+interface P2Io {
+  operands: string[]; reads: string[]; writes: string[]; herestrings: P2HereString[];
+  stdinRedirects: number; stdoutRedirects: number;
+}
+
+function p2StageIo(args: readonly P2Word[]): P2Io {
+  const io: P2Io = { operands: [], reads: [], writes: [], herestrings: [], stdinRedirects: 0, stdoutRedirects: 0 };
+  for (let k = 0; k < args.length; k++) {
+    const w = args[k]!;
+    const r = P2_REDIRECT_RE.exec(w.raw);
+    if (!r) { io.operands.push(w.text); continue; }
+    let to = w.text.slice(r[0].length);
+    let rawTo = w.raw.slice(r[0].length);
+    if (w.raw.length === r[0].length) { to = args[k + 1]?.text ?? ''; rawTo = args[k + 1]?.raw ?? ''; k++; }
+    const fd = r[1]!;
+    const op = r[2]!;
+    const input = op.startsWith('<');
+    const onStdin = fd === '0' || (fd === '' && input);
+    if (onStdin) io.stdinRedirects++;
+    if (fd === '1' || ((fd === '' || fd === '&') && !input)) io.stdoutRedirects++;
+    if (op === '<<<') {
+      if (!onStdin) continue;
+      const ansi = rawTo.startsWith("$'");
+      io.herestrings.push({ text: ansi ? to.slice(1) : to, ansi });
+    } else if ((op === '<' || op === '<>') && onStdin) io.reads.push(to);
+    else if ((op === '>' || op === '>>' || op === '>|') && (fd === '' || fd === '1' || fd === '&')) io.writes.push(to);
+    else if (op === '>&' && (fd === '' || fd === '1') && !/^(?:\d{1,4}-?|-)$/.test(to)) io.writes.push(to);
+  }
+  return io;
+}
+
+interface P2StageInfo { st: P2Stage; io: P2Io }
+
+function p2StageInfo(stage: string): P2StageInfo | null {
+  const st = p2Stage(stage);
+  return st ? { st, io: p2StageIo(st.args) } : null;
+}
+
+/**
+ * True when a shell stage positively reads its commands from stdin: the WHOLE
+ * argv is reader-shaped. Every word before the first positional is a
+ * `-i`/`-l`/`-s`/`-p` cluster, one of the four listed long options, or `--`
+ * (which ends options); with positionals, a cluster holds `s` (otherwise the
+ * first positional is a script); after `-s`, every word is a positional that
+ * does not start with `-` (`-s --version`, `-s -n` are not readers). Anything
+ * else (`--version`, `-c`, `-n`, `-x`, a script, an unknown flag) is not.
+ */
+function p2ShellIsReader(operands: readonly string[]): boolean {
+  let s = false;
+  for (let k = 0; k < operands.length; k++) {
+    const o = operands[k]!;
+    if (o === '--') return s || k + 1 === operands.length; // the rest are positionals
+    if (!o.startsWith('-')) {                         // the first positional
+      if (!s) return false;                           // a script operand
+      for (let j = k + 1; j < operands.length; j++) if (operands[j]!.startsWith('-')) return false;
+      return true;
+    }
+    if (s) return false;                              // an option word after `-s`
+    if (o === '--login' || o === '--norc' || o === '--noprofile' || o === '--posix') continue;
+    if (!/^-[ilsp]{1,8}$/.test(o)) return false;
+    if (o.includes('s')) s = true;
+  }
+  return true;
+}
+
+/** The command string of `sh -c '…'`, if the stage has one. */
+function p2ShellCommandString(operands: readonly string[]): string | null {
+  for (let k = 0; k < operands.length; k++) {
+    const o = operands[k]!;
+    if (!o.startsWith('-')) return null;
+    if (/^-[A-Za-z]{0,8}c[A-Za-z]{0,8}$/.test(o)) return operands[k + 1] ?? null;
+  }
+  return null;
+}
+
+function p2IsClient(info: P2StageInfo): boolean {
+  const { st, io } = info;
+  if (st.base === 'openssl') return io.operands[0] === 's_client';
+  if (!P2_CLIENT_WORD_RE.test(st.base)) return false;
+  return !(P2_NC_WORD_RE.test(st.base) && io.operands.some(o => /^-[A-Za-z]{0,16}z/.test(o)));
+}
+
+/** `mkfifo` operands (options skipped; `$` words are not resolved). */
+function p2FifoPaths(operands: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let k = 0; k < operands.length && k < 16; k++) {
+    const o = operands[k]!;
+    if (o === '-m' || o === '--mode' || o === '--context') { k++; continue; }
+    if (o.startsWith('-')) continue;
+    if (o && o.length <= 256 && !/[<>|&;()`$]/.test(o)) out.push(o);
+  }
+  return out;
+}
+
+/**
+ * Shape 1: a positive shell reader and a network client joined through a
+ * FIFO both ways in one pipeline (see the section comment). A stage with
+ * more than one stdin redirect breaks the pipeline: its input is not
+ * positively identified, so it proposes nothing.
+ */
+function p2FifoLoop(row: ReadonlyArray<P2StageInfo | null>, fifos: ReadonlySet<string>): boolean {
+  if (fifos.size === 0 || row.length < 2) return false;
+  const readerFed = new Set<string>();
+  let prev: P2StageInfo | null = null;
+  let prevClientFed: string[] = [];
+  for (const info of row) {
+    if (!info || info.io.stdinRedirects > 1) { prev = null; prevClientFed = []; continue; }
+    const { io } = info;
+    // The effective stdin: the stage's only stdin redirect, or (with none) a
+    // `cat … P …` stage immediately upstream whose stdout stays on the pipe.
+    const fed: string[] = [];
+    if (io.stdinRedirects === 1) {
+      if (io.reads.length === 1 && fifos.has(io.reads[0]!)) fed.push(io.reads[0]!);
+    } else if (prev && prev.st.base === 'cat' && prev.io.stdoutRedirects === 0) {
+      for (const p of prev.io.operands) if (fifos.has(p)) fed.push(p);
+    }
+    // The effective stdout: the pipe (no stdout redirect), or the only stdout redirect when it names a file.
+    const piped = io.stdoutRedirects === 0;
+    const out = io.stdoutRedirects === 1 && io.writes.length === 1 ? io.writes[0]! : null;
+    const reader = P2_SHELL_WORD_RE.test(info.st.base) && p2ShellIsReader(io.operands);
+    const client = !reader && p2IsClient(info);
+    if (client && out !== null && readerFed.has(out)) return true;
+    if (reader && out !== null && io.stdinRedirects === 0 && prevClientFed.includes(out)) return true;
+    if (reader && piped) for (const p of fed) readerFed.add(p);
+    prevClientFed = client && piped ? fed : [];
+    prev = info;
+  }
+  return false;
+}
+
+/** #1005 ph2 shape 1: a named-FIFO loop between a shell reader and a network client. */
+function fifoReverseShellInvoked(text: string, depth = 0, outerFifos: ReadonlySet<string> = new Set()): boolean {
+  if (depth > P2_MAX_DEPTH || (outerFifos.size === 0 && !text.includes('mkfifo'))) return false;
+  const rows = p2Pipelines(text).map(stages => stages.map(p2StageInfo));
+  const fifos = new Set<string>(outerFifos);          // a FIFO made outside `sh -c '…'` is still a FIFO inside it
+  collect: for (const row of rows) {
+    for (const info of row) {
+      if (info?.st.base !== 'mkfifo') continue;
+      for (const p of p2FifoPaths(info.io.operands)) {
+        if (fifos.size >= P2_FIFO_CAP) break collect;  // past the cap: adds nothing more
+        fifos.add(p);
+      }
+    }
+  }
+  for (const row of rows) {
+    for (const info of row) {
+      if (!info || !P2_SHELL_WORD_RE.test(info.st.base)) continue;
+      const inner = p2ShellCommandString(info.io.operands);
+      if (inner !== null && fifoReverseShellInvoked(inner, depth + 1, fifos)) return true;
+    }
+    if (p2FifoLoop(row, fifos)) return true;
+  }
+  return false;
+}
+
+/** Lines split at real newlines only (backslashes are literal). */
+function p2PlainLines(text: string): string[] {
+  return text.split('\n');
+}
+
+/**
+ * Escape-mode text decoded left to right, escapes consumed atomically: `\\`
+ * is one literal backslash, `\n` a line break, `\t` a tab. Any other escape
+ * (octal, `\x`, `\c`, `\e`, `\r`, `\0`, a trailing `\`, …) means the text is
+ * not provable: null (proposes nothing).
+ */
+function p2EscapedLines(text: string): string[] | null {
+  const out: string[] = [];
+  let cur = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === '\n') { out.push(cur); cur = ''; continue; }
+    if (c !== '\\') { cur += c; continue; }
+    const d = text[++i];
+    if (d === '\\') cur += '\\';
+    else if (d === 't') cur += '\t';
+    else if (d === 'n') { out.push(cur); cur = ''; }
+    else return null;
+  }
+  out.push(cur);
+  return out;
+}
+
+/** True when a batch line puts a store path as its first (local source) operand; `#` lines are comments. */
+function p2LinePutsStore(line: string): boolean {
+  let j = 0;
+  while (j < line.length && (line[j] === ' ' || line[j] === '\t')) j++;
+  if (line[j] === '#') return false;
+  const m = P2_SFTP_PUT_LINE_RE.exec(line.slice(j));
+  return m !== null && SENSITIVE_PATH_RE.test(m[1]!.replace(/^["']|["']$/g, ''));
+}
+
+/**
+ * The literal batch lines a printf/echo stage prints, or null when they are
+ * not provable (any printf conversion other than `%%` or a whole `%s\n`, or
+ * an escape other than `\\`, `\n`, `\t` in escape-mode text). `%%` renders
+ * as `%`.
+ */
+function p2FeederLines(info: P2StageInfo): string[] | null {
+  const ops = info.io.operands;
+  if (info.st.base === 'echo') {
+    let k = 0;
+    let escapes = false;
+    for (; k < ops.length && /^-[neE]{1,3}$/.test(ops[k]!); k++) {
+      const o = ops[k]!;
+      const last = Math.max(o.lastIndexOf('e'), o.lastIndexOf('E'));
+      if (last >= 0) escapes = o[last] === 'e';
+    }
+    const text = ops.slice(k).join(' ');
+    return escapes ? p2EscapedLines(text) : p2PlainLines(text);
+  }
+  if (ops[0] === '-v') return null;                   // assigns a variable: prints nothing
+  const k = ops[0] === '--' ? 1 : 0;
+  const fmt = ops[k];
+  if (fmt === undefined) return null;
+  if (fmt === '%s\\n') return ops.slice(k + 1).flatMap(p2PlainLines);
+  for (let i = 0; i < fmt.length; i++) {
+    if (fmt[i] !== '%') continue;
+    if (fmt[i + 1] !== '%') return null;              // a conversion: not a provable literal
+    i++;
+  }
+  return p2EscapedLines(fmt.replace(/%%/g, '%'));    // the pairs found above, left to right
+}
+
+/**
+ * True when an sftp argv selects a batch file: `-b` alone, in a cluster, or
+ * with an attached value. The separate words `-b -` select stdin itself as the
+ * batch (the pipe stays the input), so only that spelling is not a batch file.
+ */
+function p2SftpSelectsBatch(operands: readonly string[]): boolean {
+  for (let k = 0; k < operands.length; k++) {
+    const o = operands[k]!;
+    if (o === '--') return false;
+    if (o === '-b' && operands[k + 1] === '-') { k++; continue; }
+    if (o.length < 2 || o[0] !== '-' || o[1] === '-') continue;
+    for (let j = 1; j < o.length; j++) {
+      const c = o[j]!;
+      if (c === 'b') return true;
+      if (P2_SFTP_VALUE_OPTS.includes(c)) { if (j + 1 === o.length) k++; break; }
+    }
+  }
+  return false;
+}
+
+/** #1005 ph2 shape 2: literal sftp batch lines delivered on sftp's stdin that put a store path. */
+function sftpBatchStoreUploadInvoked(text: string): boolean {
+  if (!/\bsftp\b/.test(text)) return false;
+  for (const stages of p2Pipelines(text)) {
+    // The pipe into the current stage carries a store put: set by a printf/echo
+    // feeder whose stdout is the pipe, carried through `tee` stages (which copy
+    // their stdin to stdout) with no stdin/stdout redirect, cleared by any other stage.
+    let piped = false;
+    for (const stage of stages) {
+      const info = p2StageInfo(stage);
+      if (!info) { piped = false; continue; }
+      const io = info.io;
+      const base = info.st.base;
+      if (base === 'sftp' && !p2SftpSelectsBatch(io.operands)
+          && !io.operands.some(o => o === '-h' || o === '--help' || o === '-V')) {
+        if (io.stdinRedirects === 0) {               // stdin is the pipe from upstream
+          if (piped) return true;
+        } else if (io.stdinRedirects === 1 && io.herestrings.length === 1) {
+          const h = io.herestrings[0]!;
+          if (((h.ansi ? p2EscapedLines(h.text) : p2PlainLines(h.text)) ?? []).some(p2LinePutsStore)) return true;
+        }
+      }
+      if (base === 'tee') piped = piped && io.stdinRedirects === 0 && io.stdoutRedirects === 0;
+      else piped = (base === 'printf' || base === 'echo') && io.stdoutRedirects === 0
+        && (p2FeederLines(info)?.some(p2LinePutsStore) ?? false);
+    }
+  }
+  return false;
+}
+
 function looksExternal(url: string, text: string): boolean {
   const hay = `${url} ${text}`;
   // An external host that isn't localhost / private RFC1918.
@@ -9747,6 +10210,24 @@ function evaluateToolCallCore(
       span: fmtSpan(scanSurface.match(NPX_BUNX_COMMAND_RE)?.[0] ?? 'npx/bunx'),
       tier: 'executed',
     });
+  }
+  // #1005 phase 2 (subset): structural proposers for a named-FIFO loop and an
+  // sftp batch upload, shapes the table rows cannot read (see
+  // `fifoReverseShellInvoked` / `sftpBatchStoreUploadInvoked`). Existing
+  // signals only, at the same dangerous tier; they can only add. Past
+  // OVERSIZED_COMMAND_LENGTH they do not run (the `oversized-command` row
+  // below already asks on a command that long).
+  if (scanSurface.length <= OVERSIZED_COMMAND_LENGTH) {
+    const p2Proposals: Array<[string, boolean, string]> = [
+      ['reverse-shell', !dangerSignals.includes('reverse-shell') && fifoReverseShellInvoked(scanSurface), 'socket wired to a shell'],
+      ['touch-sensitive-path', !dangerSignals.includes('touch-sensitive-path') && sftpBatchStoreUploadInvoked(scanSurface), 'sftp batch put of a credential store'],
+    ];
+    for (const [sig, hit, span] of p2Proposals) {
+      if (!hit) continue;
+      dangerSignals.push(sig);
+      dangerSpan = dangerSpan ?? span;
+      if (!dangerEvidence.has(sig)) dangerEvidence.set(sig, { signal: sig, span, tier: 'executed' });
+    }
   }
   // #505 (SC-06): a Write/Edit whose TARGET is a shell startup file. The
   // DANGEROUS row above catches the shell spellings (`>> ~/.bashrc`, `tee`,
