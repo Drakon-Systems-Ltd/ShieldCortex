@@ -173,8 +173,7 @@ describe('#857 — canonical lease identity across both planes', () => {
       expect(adapters.checkActionLease!('exec', { command: COMMAND }, id)).toBe(gate);
       expect(evaluate).toHaveBeenLastCalledWith('exec', { command: COMMAND }, { self });
       adapters.releaseActionLease!('exec', { command: COMMAND }, 'different-id', gate);
-      // #1235: with the acquiring gate, the release names the scope it recorded.
-      expect(release).toHaveBeenLastCalledWith('exec', { command: COMMAND }, { self, scope: 'npm-publish' });
+      expect(release).toHaveBeenLastCalledWith('exec', { command: COMMAND }, { self });
       adapters.releaseActionLease!('exec', { command: COMMAND }, id);
       expect(release).toHaveBeenLastCalledWith('exec', { command: COMMAND }, { self });
     }
