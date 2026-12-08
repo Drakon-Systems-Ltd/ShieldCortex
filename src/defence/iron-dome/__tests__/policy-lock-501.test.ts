@@ -390,6 +390,7 @@ describe('#501 the strict fail-closed posture', () => {
           autoApprove: ['anything'],
           broker: { enabled: true },
           reviewedScripts: [{ path: '/tmp/whatever.sh', sha256: 'a'.repeat(64) }],
+          leases: { nonPublishingTagRemotes: ['acme/fly-app'] },
         },
         defenceMode: 'permissive',
       },
@@ -401,6 +402,8 @@ describe('#501 the strict fail-closed posture', () => {
       autoApprove: [],
       broker: { enabled: false },
       reviewedScripts: [],
+      // #1235 r3: the tag-push lease exemptions are emptied with the rest.
+      leases: { nonPublishingTagRemotes: [] },
     });
     expect(out.defenceMode).toBe('strict');
   });

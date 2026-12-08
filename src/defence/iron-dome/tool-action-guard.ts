@@ -41,6 +41,7 @@ import type { ContractDriftObservation } from './tool-input-schema.js';
 import type { NativeArtifactCapture, NativeArtifactProvenance } from './native-exec-provenance.js';
 import { forEachWindow } from '../scan-windows.js';
 import { bodyIsAllDataRead } from './heredoc-data-read.js';
+import { shadowEffectsForCommand, type ShadowEffectsObservation } from './command-model/effects.js';
 import {
   MEMORY_DIRECTIVE_SIGNAL,
   memoryDirectiveHoldReason,
@@ -133,6 +134,16 @@ export interface ToolGuardVerdict {
    * `nativeExecObservation`).
    */
   nativeExec?: NativeExecObservation;
+  /**
+   * #1065 Phase 2 PR 1 — SHADOW-ONLY effect record from the command model
+   * (`command-model/effects.ts`). Attached after the decision is final, only
+   * when the caller passed `shadowEffects: true`, and NEVER read by any
+   * decision, severity, taint, approval or posture code. Enums only.
+   *
+   * Absent means "not observed" (option off, or not an exec-family call with
+   * a command), never "resolved".
+   */
+  shadowEffects?: ShadowEffectsObservation;
 }
 
 /** #1025 — one observed use of an agent-produced native image. */
@@ -7366,6 +7377,14 @@ export interface ToolGuardOptions {
    * without `expired` keeps the earlier behaviour; one that throws is spent.
    */
   nativeArtifactProvenance?: ((token: string) => NativeArtifactProvenance | null) & { expired?: () => boolean };
+  /**
+   * #1065 Phase 2 PR 1 — compute the shadow effect record
+   * (`verdict.shadowEffects`) for an exec-family call. Honoured only when
+   * exactly `true`; anything else is off. It cannot change the verdict: the
+   * record is attached after the decision is final, a fault in the mapper is
+   * "not observed", and nothing reads the field back.
+   */
+  shadowEffects?: boolean;
 }
 
 interface ScriptFold {
@@ -8907,6 +8926,8 @@ export function evaluateToolCall(
 ): ToolGuardVerdict {
   // A rescan pass: no evidence pass (the outer call already ran it, and
   // re-running it here would recurse), no drift observation.
+  // The rescan path is intentionally unobserved: it skips `withShadowEffects`,
+  // so its verdict carries no shadow record (absent = not observed, #1065).
   if (skipSchema) return evaluateToolCallCore(toolName, args, config, options, true);
 
   const evidence = commandEvidencePass(toolName, args, config, options);
@@ -8942,9 +8963,46 @@ export function evaluateToolCall(
   // verdict, and nothing reads it back — decision, severity and signals are
   // exactly what they were without it. A catastrophic block is terminal and
   // doorless (above), so no store work runs on its path at all.
-  if (v.decision === 'block' && v.severity === 'catastrophic') return v;
+  if (v.decision === 'block' && v.severity === 'catastrophic') return withShadowEffects(v, toolName, args, options);
   const nativeExec = nativeExecObservation(toolName, args, options);
-  return nativeExec ? { ...v, nativeExec } : v;
+  return withShadowEffects(nativeExec ? { ...v, nativeExec } : v, toolName, args, options);
+}
+
+/**
+ * #1065 Phase 2 PR 1 — attach the shadow effect record to a FINAL verdict.
+ * With the option off (anything but exactly `true`) the verdict is returned
+ * as the very same object. With it on, the only difference is the
+ * `shadowEffects` field: every other field is copied unchanged, and a throw
+ * or a non-object from the observer leaves the field absent. Exported for
+ * the fault-containment test, which passes its own observer.
+ *
+ * @internal Test seam only; not part of the public API.
+ */
+export function withShadowEffects(
+  v: ToolGuardVerdict,
+  toolName: string,
+  args: Record<string, unknown>,
+  options?: ToolGuardOptions,
+  observe: (command: string) => ShadowEffectsObservation = shadowEffectsForCommand,
+): ToolGuardVerdict {
+  if (options?.shadowEffects !== true) return v;
+  // A nested evaluation may have attached its own record; the outer call's
+  // record (or none) is the only one that may ride on the outer verdict.
+  const { shadowEffects: _inner, ...rest } = v;
+  void _inner;
+  let record: ShadowEffectsObservation | undefined;
+  try {
+    if (classifyFamily(toolName) === 'exec') {
+      const command = extractCommand(args);
+      if (command) {
+        const r = observe(command);
+        if (r !== null && typeof r === 'object' && !Array.isArray(r)) record = r;
+      }
+    }
+  } catch {
+    record = undefined;
+  }
+  return record ? { ...rest, shadowEffects: record } : rest;
 }
 
 /**
