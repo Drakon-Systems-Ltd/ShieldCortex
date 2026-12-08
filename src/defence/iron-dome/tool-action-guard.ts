@@ -38,6 +38,7 @@ import {
   RECIPIENT_LIST_KEYS, RECIPIENT_LIST_MAX,
 } from './tool-input-schema.js';
 import type { ContractDriftObservation } from './tool-input-schema.js';
+import { credentialReadStore } from './read-secret-path.js';
 import type { NativeArtifactCapture, NativeArtifactProvenance } from './native-exec-provenance.js';
 import { forEachWindow } from '../scan-windows.js';
 import { bodyIsAllDataRead } from './heredoc-data-read.js';
@@ -202,6 +203,31 @@ export function classifyFamily(toolName: string): ToolFamily {
   if (NETWORK_TOOLS.test(n)) return 'network';
   if (WRITE_TOOLS.test(n)) return 'write';
   return 'unknown';
+}
+
+// read-secret-file (Option B, DECISIONS 2026-12-06 09:13Z): the tools that
+// open ONE file's contents, built-in and MCP alike. `grep`, `glob`, `search`,
+// `find`, `ls`, `list`, `list_files`, `stat`, `pwd`, `which`, `web_search` and
+// `get` are deliberately not here (known gap: a grep over a key file still
+// reads it). MCP spellings: `read_file`, `read_text_file`, `read_media_file`,
+// `read_multiple_files`, `readFile`.
+const FILE_CONTENT_READ_TOOLS = /^(?:read|read_file|view|open|cat|head|tail|less|more|read_?(?:[a-z0-9]+_)*files?)$/;
+
+/** True for a tool that opens a file's contents (see FILE_CONTENT_READ_TOOLS). */
+export function isFileContentReadTool(toolName: string): boolean {
+  return FILE_CONTENT_READ_TOOLS.test(normaliseToolName(toolName));
+}
+
+/** Every path a file-content read names: each path key, and each `paths[]` entry. */
+function fileContentReadPaths(args: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  for (const k of PATH_KEYS) {
+    const v = args?.[k];
+    if (typeof v === 'string' && v.length > 0) out.push(v);
+  }
+  const many = args?.paths;
+  if (Array.isArray(many)) for (const v of many) if (typeof v === 'string' && v.length > 0) out.push(v);
+  return out;
 }
 
 // ── Argument extraction ──────────────────────────────────────────────────────
@@ -9116,6 +9142,9 @@ function evaluateToolCallCore(
   skipSchema = false,
   surface?: ExpandedSurface,
 ): ToolGuardVerdict {
+  // read-secret-file: the bag as sent, before the annotate schema strips keys
+  // it does not model (`read_multiple_files.paths`).
+  const rawArgs: Record<string, unknown> = args ?? {};
   // #412 — close the tool-input bag before extractors run.
   // Exec/git: enforce (unknown keys fail closed — smuggled payloads cannot hide).
   // Other families: annotate (strip unknowns) so messaging/read tools with
@@ -9251,6 +9280,38 @@ function evaluateToolCallCore(
   // that path exists to catch.
   if (!skipSchema && exactSpecialContractName(toolName) === 'openclaw.process') {
     return openclawProcessVerdict(args);
+  }
+
+  // read-secret-file (Option B, DECISIONS 2026-12-06 09:13Z): a file-content
+  // read of a credential store is a HOLD card, never a block. One rule for
+  // the built-in tools and the MCP `read_*file*` tools, so the same path gets
+  // the same decision, severity and signal on both. The paths come from the
+  // bag as the caller sent it, so `read_multiple_files.paths[]` (stripped by
+  // the annotate schema) is judged entry by entry. Not a credential store: the
+  // built-in read keeps its exact allow below; an MCP read falls through to
+  // the generic path rules, minus `touch-sensitive-path` (see the filter at
+  // the DANGEROUS stage).
+  // The card is returned here only for a read-family tool (which never scanned
+  // anything else on its bag) or a bag of paths alone. An MCP read bag that
+  // also carries a command or url is scanned by the generic rules as before
+  // and the read hit joins their signals, so a sibling's own signal (a
+  // prompt-only `reverse-shell`, say) is never replaced by this card.
+  const fileReadPaths = isFileContentReadTool(toolName) && !(skipSchema && hasExactSpecialToolSchema(toolName))
+    ? fileContentReadPaths(rawArgs)
+    : null;
+  const fileReadPathsOnly = fileReadPaths !== null && !command.trim() && !url;
+  let fileReadStoreHit: string | null = null;
+  for (const p of fileReadPaths ?? []) {
+    const store = credentialReadStore(p);
+    if (store === null) continue;
+    if (family === 'read' || fileReadPathsOnly) {
+      const signals = ['touch-sensitive-path'];
+      return verdict('require_approval', 'dangerous', family, dangerActionFor(signals, family),
+        buildReason(`read of a credential store (${store}) requires approval`, signals, fmtSpan(p)),
+        signals, [{ signal: 'touch-sensitive-path', span: fmtSpan(p) }]);
+    }
+    fileReadStoreHit = p;
+    break;
   }
 
   if (family === 'read' && !(skipSchema && hasExactSpecialToolSchema(toolName))) {
@@ -9575,6 +9636,14 @@ function evaluateToolCallCore(
         // the line, the sweep's own (allowed) verdict covers it.
         || (findDeleteIsFiltered && !hasStandaloneRmStatement(scanSurface)))));
   let dangerSignals = dangerMatches.map(m => m.signal);
+  // read-secret-file: on a file-content read the path classifier above is the
+  // ONLY judge of a credential store, so the command-text row does not card
+  // an MCP read of a path it excluded (`.env.example`, `id_ed25519.pub`,
+  // `~/.ssh/config`). Only when the bag carries nothing but paths: a command
+  // or url on the same bag is judged exactly as before, plus the read hit.
+  if (fileReadPathsOnly) {
+    dangerSignals = dangerSignals.filter(sig => sig !== 'touch-sensitive-path');
+  }
   let dangerSpan = dangerMatches[0]?.span;
   // #192: evidence for the final verdict, keyed by signal so the filters below
   // (container-confined, force-push-invoked, firewall-read-only) drop a
@@ -9582,6 +9651,10 @@ function evaluateToolCallCore(
   // #184: keep full provenance (source/line/chain) alongside the span.
   const dangerEvidence = new Map<string, ClassifiedMatch>();
   for (const m of dangerMatches) if (!dangerEvidence.has(m.signal)) dangerEvidence.set(m.signal, m);
+  if (fileReadStoreHit !== null && !dangerSignals.includes('touch-sensitive-path')) {
+    dangerSignals.push('touch-sensitive-path');
+    dangerEvidence.set('touch-sensitive-path', { signal: 'touch-sensitive-path', span: fmtSpan(fileReadStoreHit), tier: 'executed' });
+  }
   // #702 B1 (review of #704): a nested script inside the sensitive-path set is
   // never read by the fold. The rule above gates it when the text that NAMED
   // it is on the scan surface; a reviewed parent's text is not (#189 exempts
