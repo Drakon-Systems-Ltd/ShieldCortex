@@ -734,9 +734,10 @@ export function __writeBlockAuditForTests(db, fields, chain) {
 
 /**
  * True when the chain has started on this database: it has a ledger_meta row,
- * or its meta row is gone but marker rows survive (ensureLedger() continues
- * that chain in a new epoch and keeps the original start, so a raw row would
- * still land after it).
+ * or its meta row is gone but a head survives, as a marker row or as a chained
+ * defence_audit row (ensureLedger() continues that chain in a new epoch from
+ * the surviving head, so a raw row would still land after its start). This is
+ * the same pair of places survivingHead() in src/defence/ledger/chain.ts reads.
  * THROWS when the state cannot be read: the caller must treat "unknown" as
  * "do not write a raw row", never as "not started".
  */
@@ -745,7 +746,11 @@ function hasChainStarted(db) {
     db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name) !== undefined;
   if (!hasTable('ledger_meta')) return false;
   if (db.prepare('SELECT 1 FROM ledger_meta WHERE id = 1').get() !== undefined) return true;
-  return hasTable('ledger_marker') && db.prepare('SELECT 1 FROM ledger_marker LIMIT 1').get() !== undefined;
+  if (hasTable('ledger_marker') && db.prepare('SELECT 1 FROM ledger_marker LIMIT 1').get() !== undefined) return true;
+  // A defence_audit table without the chain columns cannot hold a chained row.
+  const auditCols = new Set(db.prepare("SELECT name FROM pragma_table_info('defence_audit')").all().map((c) => c.name));
+  if (!auditCols.has('seq') || !auditCols.has('row_hash')) return false;
+  return db.prepare('SELECT 1 FROM defence_audit WHERE seq IS NOT NULL AND row_hash IS NOT NULL LIMIT 1').get() !== undefined;
 }
 
 /**

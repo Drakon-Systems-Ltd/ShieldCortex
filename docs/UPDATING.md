@@ -300,6 +300,7 @@ From the next release the hook writes those rows into the chain, and `ledger ver
 A hook never fails because its audit row could not be written, and it never writes a row outside a chain that has started. When the row is not written, the hook counts it in a small table in the same database, `ledger_pending_loss`: one row per reason (`chain-writer-unavailable`, `chain-state-unknown`, `fallback-insert-failed`, `chained-append-failed`, `fallback-transaction-failed`) with a count and the first and last time. It holds no memory content and no error text. The hook creates the table the first time it needs it.
 
 - `shieldcortex ledger verify` lists the counts under `Hook audit rows not written` (`unwrittenHookAuditRows` in `--json`). They do not change its status or exit code, the same as lost-coverage markers.
+- If the table exists but cannot be read, `ledger verify` lists one entry with reason `record-unreadable` and count `unknown`. The hook never writes that reason; it means the count itself is not known.
 - `shieldcortex doctor` warns on the `Chained ledger` row while a count is present.
 - The table is outside the chain, so the count is not tamper-evident, and nothing clears it yet.
 - If the database cannot be written at all (read-only, full, or locked past the timeout), the count cannot be recorded either. The hook's stderr line is then the only signal.
