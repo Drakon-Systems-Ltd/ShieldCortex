@@ -535,10 +535,45 @@ export function loadNonPublishingTagRemotes(configPath: string | null = shieldco
     // unsigned or keyless config.json is the strict fail-closed posture, which
     // empties this list exactly as it empties autoApprove.
     if (!configBytesAuthenticated(configPath, parsed as Record<string, unknown>, raw)) return [];
+    // #1235 r3 adjudication (Sol F2): a host where a policy lock might exist,
+    // verified or not, exempts nothing. The lock format has no ceiling for this
+    // list, and this reader cannot load policy-lock.js (hook-load constraint),
+    // so "a lock might be here" can only safely mean "no exemptions".
+    if (policyLockMayBePresent()) return [];
     return normaliseTagRemoteList(parsed);
   } catch {
     return [];
   }
+}
+
+/**
+ * #1235 r3 adjudication: true when a ShieldCortex policy lock might exist on
+ * this host: the canonical `/etc/shieldcortex/policy.json`, the root-owned
+ * pointer `/etc/shieldcortex.conf`, or a lock under the test-seam root. Any
+ * probe error other than "not there" counts as present (fail closed). Mirrors
+ * protected-root.ts without importing it (hook-load constraint).
+ */
+export function policyLockMayBePresent(
+  candidates: readonly string[] = policyLockCandidates(),
+): boolean {
+  for (const candidate of candidates) {
+    try {
+      fs.lstatSync(candidate);
+      return true;
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return true;
+    }
+  }
+  return false;
+}
+
+function policyLockCandidates(): string[] {
+  if (process.platform === 'win32') return [];
+  const out = ['/etc/shieldcortex/policy.json', '/etc/shieldcortex.conf'];
+  const seamRoot = process.env.SHIELDCORTEX_PROTECTED_ROOT;
+  if (typeof seamRoot === 'string' && seamRoot.length > 0) out.push(path.join(seamRoot, 'policy.json'));
+  return out;
 }
 
 /** The tool call itself may not move the push elsewhere: no `env» entries

@@ -7,6 +7,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import {
   loadNonPublishingTagRemotes,
+  policyLockMayBePresent,
   scopeForToolCall,
   scopeForToolCallWithTagRemotes,
 } from '../session-lease.js';
@@ -819,5 +820,77 @@ describe('#1235 F8 — release uses the scope acquire recorded', () => {
     expect(listLeases(dir)['npm-publish']?.holder).toBe('session-a');
     releaseToolCallLease('exec', { command: EXACT, workdir: CLEAN_REPO }, { self: 'session-a', dir, scope: gate?.scope });
     expect(listLeases(dir)['npm-publish']).toBeUndefined();
+  });
+});
+
+/**
+ * #1235 r3 adjudication (Sol F2): where a policy lock might exist, the list
+ * exempts nothing, even when config.json verifies. The probe is exercised with
+ * injected candidates; the loader is exercised through the test-seam root, so
+ * the suite never depends on what this host has under its system paths.
+ */
+describe('#1235 r4 — a possible policy lock empties the list', () => {
+  const base = (): string => fs.mkdtempSync(path.join(os.tmpdir(), 'sc1235r4-lock-'));
+
+  it('no candidates, or only missing ones, means no lock', () => {
+    const d = base();
+    expect(policyLockMayBePresent([])).toBe(false);
+    expect(policyLockMayBePresent([path.join(d, 'absent.json'), path.join(d, 'nope', 'x.json')])).toBe(false);
+  });
+
+  it('a candidate that exists, as a file, dir or dangling symlink, counts as present', () => {
+    const d = base();
+    const file = path.join(d, 'policy.json');
+    fs.writeFileSync(file, '{}');
+    const dir = path.join(d, 'dir');
+    fs.mkdirSync(dir);
+    const link = path.join(d, 'dangling');
+    fs.symlinkSync(path.join(d, 'missing-target'), link);
+    expect(policyLockMayBePresent([file])).toBe(true);
+    expect(policyLockMayBePresent([dir])).toBe(true);
+    expect(policyLockMayBePresent([link])).toBe(true);
+  });
+
+  it('a path through a regular file (ENOTDIR) is "not there"', () => {
+    const d = base();
+    const file = path.join(d, 'plain');
+    fs.writeFileSync(file, 'x');
+    expect(policyLockMayBePresent([path.join(file, 'policy.json')])).toBe(false);
+  });
+
+  it('a probe error other than ENOENT/ENOTDIR fails closed', () => {
+    const spy = jest.spyOn(fs, 'lstatSync').mockImplementation(() => {
+      throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    });
+    try {
+      expect(policyLockMayBePresent(['/any/candidate'])).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  describe('the loader honours the seam root', () => {
+    const saved = process.env.SHIELDCORTEX_PROTECTED_ROOT;
+    afterEach(() => {
+      if (saved === undefined) delete process.env.SHIELDCORTEX_PROTECTED_ROOT;
+      else process.env.SHIELDCORTEX_PROTECTED_ROOT = saved;
+    });
+
+    it('a verified list is honoured while the seam root has no lock, and emptied once it does', () => {
+      const cfg = writeSignedConfig(base(), listConfig());
+      const root = base();
+      process.env.SHIELDCORTEX_PROTECTED_ROOT = root;
+      expect(loadNonPublishingTagRemotes(cfg)).toEqual(LIST);
+      fs.writeFileSync(path.join(root, 'policy.json'), '{}');
+      expect(loadNonPublishingTagRemotes(cfg)).toEqual([]);
+    });
+
+    it('an unverified lock file (garbage bytes) still empties the list', () => {
+      const cfg = writeSignedConfig(base(), listConfig());
+      const root = base();
+      fs.writeFileSync(path.join(root, 'policy.json'), 'not json, not signed');
+      process.env.SHIELDCORTEX_PROTECTED_ROOT = root;
+      expect(loadNonPublishingTagRemotes(cfg)).toEqual([]);
+    });
   });
 });
