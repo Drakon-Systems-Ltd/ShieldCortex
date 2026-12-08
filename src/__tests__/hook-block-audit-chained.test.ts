@@ -25,10 +25,11 @@
  *     one with a NULL reason, stays an unexplained problem;
  *   - the REAL writer, unmodified, run in its own process from a throwaway
  *     package (the rows carried over from #1149, refs #1140): a pipeline that
- *     throws still leaves a chained fallback row; two overlapping first calls
- *     in one process both get a chained, linked row; with no chain writer to
- *     load, the same two calls write no raw row and each loss is counted
- *     once; a database with no ledger tables at all still gets its row.
+ *     throws, or is missing from a partial dist, still leaves a chained
+ *     fallback row; two overlapping first calls in one process both get a
+ *     chained, linked row; with no chain writer to load, the same two calls
+ *     write no raw row and each loss is counted once; a database with no
+ *     ledger tables at all still gets its row.
  *
  * Hermetic: isolated HOME + SHIELDCORTEX_CONFIG_DIR + SHIELDCORTEX_AUDIT_DIR,
  * temp DBs, netguard on fetch. Payloads are synthetic. Needs `npm run build:ts`
@@ -476,7 +477,8 @@ describe('hook block-audit rows go through the chained append', () => {
    * in a test-owned module only where it needs one:
    *   - `defence/firewall/provenance-policy.js` flags one inert marker word, so
    *     a refusal is produced without any instruction-shaped text in this file;
-   *   - `defence/pipeline.js` throws, for the pipeline-error case;
+   *   - `defence/pipeline.js` throws, for the pipeline-error case, or is
+   *     absent, for the partial-dist case;
    *   - `defence/ledger/chain.js` finishes loading only after a timer (then it
    *     is the real module), or is absent, for the overlapping-calls cases.
    * The chain writer, the database module and the verifier are the real ones.
@@ -484,7 +486,7 @@ describe('hook block-audit rows go through the chained append', () => {
    * directory and a fetch that fails.
    */
   describe('the real writer in its own process (rows carried over from #1149)', () => {
-    type Variant = 'pipeline-throws' | 'slow-chain-writer' | 'no-chain-writer' | 'no-dist';
+    type Variant = 'pipeline-throws' | 'no-pipeline' | 'slow-chain-writer' | 'no-chain-writer' | 'no-dist';
 
     /** Inert marker the test-owned screen flags. Not an instruction of any kind. */
     const MARKER = 'sc1140-refusal-marker';
@@ -529,12 +531,16 @@ describe('hook block-audit rows go through the chained append', () => {
         + '    : { detected: false, patterns: [] };\n'
         + '}\n',
       );
-      write(
-        'defence/pipeline.js',
-        variant === 'pipeline-throws'
-          ? "export function runDefencePipeline() { throw new Error('sc1140 fixture pipeline fault'); }\n"
-          : reexport('defence/pipeline.js'),
-      );
+      // `no-pipeline` is a partial dist: the chain writer is there, the
+      // pipeline is not.
+      if (variant !== 'no-pipeline') {
+        write(
+          'defence/pipeline.js',
+          variant === 'pipeline-throws'
+            ? "export function runDefencePipeline() { throw new Error('sc1140 fixture pipeline fault'); }\n"
+            : reexport('defence/pipeline.js'),
+        );
+      }
       if (variant === 'slow-chain-writer') {
         // The real chain module, but this copy of it finishes loading only
         // after a timer. A call that does not wait for the load sees "no
@@ -625,12 +631,27 @@ describe('hook block-audit rows go through the chained append', () => {
     }
 
     /** The values the hook row had before it was chained; they must not change. */
-    function expectUnchangedShape(row: Record<string, unknown>): void {
+    function expectUnchangedShape(row: Record<string, unknown>, project = 'sc1140'): void {
       expect(row.firewall_result).toBe('BLOCK');
       expect(row.source_identifier).toBe('session-end-hook');
+      expect(row.memory_id).toBeNull();
+      expect(row.project).toBe(project);
+      expect(row.trust_score).toBe(0);
+      expect(row.sensitivity_level).toBe('INTERNAL');
+      expect(row.anomaly_score).toBe(0);
+      expect(row.fragmentation_score).toBeNull();
+      expect(row.pipeline_duration_ms).toBe(0);
       expect(row.operation).toBeNull();
       expect(row.content_hash).toBeNull();
       expect(row.source_attested).toBeNull();
+      if (row.source_type === 'hook') {
+        // A fallback row names no indicator and no pattern.
+        expect(JSON.parse(String(row.threat_indicators))).toEqual([]);
+        expect(JSON.parse(String(row.blocked_patterns))).toEqual([]);
+      } else {
+        expect(JSON.parse(String(row.threat_indicators))).toEqual(['non_authoritative_instruction']);
+        expect(JSON.parse(String(row.blocked_patterns))).toEqual(['sc1140_fixture']);
+      }
     }
 
     it('chain started, pipeline threw: the fallback row is chained and verify stays consistent', () => {
@@ -657,6 +678,27 @@ describe('hook block-audit rows go through the chained append', () => {
       // Written, so nothing is counted as lost.
       expect(lossRecord()).toEqual([]);
       expect(unwrittenHookAuditRowCount(report)).toBeNull();
+    }, CASE_MS);
+
+    it('chain started, partial dist (chain writer present, pipeline absent): the fallback row is chained', () => {
+      startChain();
+
+      const { stderr: childStderr } = runWriter('no-pipeline', 'Session ids are minted by the writer.');
+      expect(childStderr).toContain('dropped (defence pipeline unavailable)');
+      expect(childStderr).not.toContain('audit row not written');
+
+      expect(memoryCount()).toBe(0);
+      const rows = auditRows();
+      expect(rows).toHaveLength(1);
+      expect(rows[0].source_type).toBe('hook');
+      expect(rows[0].reason).toBe('defence_pipeline_unavailable: dist build missing');
+      expectUnchangedShape(rows[0]);
+      expectChained(rows[0]);
+
+      const report = verifyLedger(db);
+      expect(report.problems).toEqual([]);
+      expect(report.status).toBe('consistent');
+      expect(lossRecord()).toEqual([]);
     }, CASE_MS);
 
     it('chain started, two overlapping first calls in one process: both rows are chained and linked', () => {
@@ -736,12 +778,12 @@ describe('hook block-audit rows go through the chained append', () => {
         expect(left).toEqual([]);
       }
 
-      function expectOneRawFallbackRow(): void {
+      function expectOneRawFallbackRow(project: string): void {
         const rows = auditRows();
         expect(rows).toHaveLength(1);
         expect(rows[0].source_type).toBe('hook');
         expect(rows[0].reason).toBe('defence_pipeline_unavailable: dist build missing');
-        expectUnchangedShape(rows[0]);
+        expectUnchangedShape(rows[0], project);
         for (const col of CHAIN_COLUMNS) expect(rows[0][col]).toBeNull();
         // Nothing was lost, and the writer did not create a ledger table.
         expect(lossRecord()).toEqual([]);
@@ -757,21 +799,21 @@ describe('hook block-audit rows go through the chained append', () => {
         expect(childStderr).toContain('dropped (defence pipeline unavailable)');
         expect(childStderr).not.toContain('audit row not written');
         expect(memoryCount()).toBe(0);
-        expectOneRawFallbackRow();
+        expectOneRawFallbackRow('sc1140');
       }, CASE_MS);
 
       it('with the chain writer loaded', () => {
         dropLedgerTables();
         expect(() => __writeBlockAuditForTests(db, FALLBACK_FIELDS, { insertChainedAuditRow, noteAuditWriteFailure })).not.toThrow();
         expect(stderr.join('')).not.toContain('audit row not written');
-        expectOneRawFallbackRow();
+        expectOneRawFallbackRow(FALLBACK_FIELDS.project);
       });
 
       it('with no chain writer', () => {
         dropLedgerTables();
         expect(() => __writeBlockAuditForTests(db, FALLBACK_FIELDS, null)).not.toThrow();
         expect(stderr.join('')).not.toContain('audit row not written');
-        expectOneRawFallbackRow();
+        expectOneRawFallbackRow(FALLBACK_FIELDS.project);
       });
     });
   });
