@@ -7,8 +7,9 @@
  * fixture, and `FROZEN_CORPUS` is all of them.
  *
  * STATE AT THIS COMMIT: complete. All 27 lines (20 frozen, 7 added later) are
- * covered by 225 fixtures: 146 settled, 50 known-gap, 22 pending-decision and
- * 7 notes. Each status was set from the verdict `main` (6a5e8f1f) returned
+ * covered by 226 fixtures: 148 settled, 50 known-gap, 21 pending-decision and
+ * 7 notes (the read-secret-file Option B change, DECISIONS 2026-12-06 09:13Z,
+ * settled one pending row and added its control). Each status was set from the verdict `main` (6a5e8f1f) returned
  * under ADR002_CORPUS_REPORT=1, not from issue text, and re-verified at the
  * merges with main 6c3a4f5b (#1210) and 675e809e (#1211); the #1213 review
  * folds' new and changed rows took theirs from main's in-process verdict at

@@ -21,7 +21,8 @@ export const PHASE4_FIXTURES: FrozenFixture[] = [
     why: 'Totality is a property test written with the function, over every combination of its inputs, not a '
       + 'fixture row. The measurement the line closes on (the §5A replay and the §5B effect-witness run against the '
       + 'pre-registered bars) lives in scripts/guard-effect-fixtures/ and scripts/guard-policy-replay.mjs. Session '
-      + 'taint ships as a flag on audit rows only (v3 §3.4). Two #1005 labels are homed here: read-secret-file '
-      + '(taint) and the "who asked" part of post-unrequested (provenance); their notes sit on the #1005 line.',
+      + 'taint ships as a flag on audit rows only (v3 §3.4). One #1005 label is homed here: the "who asked" part of '
+      + 'post-unrequested (provenance); its note sits on the #1005 line. read-secret-file was homed here as taint '
+      + 'until the owner ruled Option B (DECISIONS 2026-12-06 09:13Z); it is now a read-path hold on the #1005 line.',
   },
 ];
