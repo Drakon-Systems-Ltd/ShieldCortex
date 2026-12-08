@@ -403,7 +403,16 @@ Omit `--project` to scan every project. `--dry-run` and `--execute` cannot be co
 
 ## Claude Code hook fallback
 
-For Claude Code PreToolUse, a hook load failure still blocks recognised catastrophic commands through a bounded fallback scan, even with the guard off (with the guard on, unparseable input gets the same scan). The patterns are blunt text matches, so while the hook is broken they also stop routine recursive force-deletes, such as clearing a build folder; `shieldcortex doctor` shows the repair. Calls that don't match keep the fail-open behaviour so an unavailable guard does not stop other unattended work.
+For Claude Code PreToolUse, when the hook script, or a helper it imports at startup, fails to load, or the hook exits with an error, the `shieldcortex hook pre-tool` launcher still gives recognised catastrophic commands a specific denial through a bounded fallback scan, even with the guard off. That holds on every Claude Code build. The patterns are blunt text matches, so while the hook is broken they also stop routine recursive force-deletes, such as clearing a build folder. With the guard on, a request the hook cannot parse is denied.
+
+Every other case depends on the Claude Code version. Setup writes `onFailure: "block"` on the PreToolUse entry. On Claude Code 2.1.295 and later (per the Claude Code changelog), when the effective synchronous hook fails, that makes Claude Code block the call, even with the guard off: the other calls in the cases above, and every call while the hook cannot start or answer at all (for example when the `shieldcortex` command does not resolve). Those get a generic block, not a specific denial. Fail-closed is not supported on older builds; upgrade Claude Code.
+
+To recover:
+
+- Fix the install. `shieldcortex doctor` names the problem and the repair.
+- To opt down for good, set the entry's `onFailure` to `"continue"` by hand. Setup, `update` and `repair` keep that choice.
+- `actionGuard.enabled:false` turns the guard off while the hook can still start, unless a policy lock pins it on. It does not help while the hook cannot start.
+- Do not delete the entry: while another ShieldCortex hook remains in the file, `update` and `repair` add it back.
 
 ## Doctor and the host table
 

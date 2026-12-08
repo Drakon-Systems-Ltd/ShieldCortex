@@ -61,13 +61,23 @@
  * ShieldCortex exists to prevent. See plugins/openclaw/interceptor.ts for the
  * mirrored fallback on the OpenClaw runtime surface.
  *
+ * Fail closed when the guard cannot read the complete fallback surface
+ * (enabled guard only; the `enabled:false` path is unchanged): a degraded scan
+ * whose surface is longer than FALLBACK_SCAN_CAP, an input that does not parse
+ * as a PreToolUse request, and an unexpected error in this hook all deny in
+ * every posture, advisory included, rather than exiting with no verdict. The
+ * fail-open above is kept only for a well-formed request whose complete
+ * fallback surface was scanned and matched nothing. The fallback surface is
+ * the command, path and URL fields this file selects (fallbackExecSurface),
+ * not everything the full guard reads.
+ *
  * When this file runs, denial travels in hookSpecificOutput JSON with exit 0.
  * The launcher handles a file-load crash before this code can emit a verdict.
  */
 
 import { closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'fs';
 import { mkdirSecure } from './lib/state-perms.mjs';
-import { resolveHarnessPid } from './lib/harness-pid.mjs';
+import { resolveHarnessHolder } from './lib/harness-pid.mjs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'path';
 import { homedir, tmpdir } from 'os';
 import { spawn } from 'child_process';
@@ -82,6 +92,11 @@ const DEFAULT_ACTION_GUARD = { enabled: false, enforce: true, autoApprove: [], a
 
 /** #224 binding module, loaded once in main. Null when dist predates it. */
 let bindingMod = null;
+
+/** Set once the config says the guard is enabled; an error after it fails closed. */
+let guardEnabled = false;
+/** Set when a decision is on stdout, so an error after it adds no second one. */
+let decisionEmitted = false;
 
 /**
  * The config directory this hook reads (#501).
@@ -127,7 +142,8 @@ const INLINE_POLICY_LOCK_FILENAME = 'policy.json';
  * module that applies it is the one that is broken. No lying module needed.
  */
 const INLINE_STRICT_POSTURE = {
-  actionGuard: { enabled: true, enforce: true, autoApprove: [], broker: { enabled: false }, reviewedScripts: [] },
+  // #1235 r3: leases.nonPublishingTagRemotes emptied, as in dist's STRICT_FAILCLOSED_POSTURE.
+  actionGuard: { enabled: true, enforce: true, autoApprove: [], broker: { enabled: false }, reviewedScripts: [], leases: { nonPublishingTagRemotes: [] } },
   defenceMode: 'strict',
 };
 
@@ -281,6 +297,11 @@ function inlineStrictPosture(config) {
     actionGuard: { ...(config.actionGuard ?? {}), ...INLINE_STRICT_POSTURE.actionGuard },
     defenceMode: INLINE_STRICT_POSTURE.defenceMode,
   };
+  const isBlock = (v) => v && typeof v === 'object' && !Array.isArray(v);
+  // #1235 r3: the owner's lease exemptions are an allowlist too; emptied
+  // exactly as `applyStrictFailClosedPosture` empties them in dist.
+  // (Merged over the config's own leases block so its other keys survive.)
+  out.actionGuard.leases = { ...(isBlock(config.actionGuard?.leases) ? config.actionGuard.leases : {}), nonPublishingTagRemotes: [] };
   // #509 enforce-when-ready runs in shadow until proven — not strict. Dropped
   // here exactly as `applyStrictFailClosedPosture` drops it in dist (#878: a
   // kept `readinessGate: true` let the "strict" posture run in shadow).
@@ -299,7 +320,6 @@ function inlineStrictPosture(config) {
   // but strip its copies anyway, exactly as `applyStrictFailClosedPosture`
   // does in dist, so the two implementations cannot drift into disagreeing
   // about which spelling the merge consults.
-  const isBlock = (v) => v && typeof v === 'object' && !Array.isArray(v);
   if (isBlock(out.interceptor) && isBlock(out.interceptor.actionGuard)) {
     const alias = { ...out.interceptor.actionGuard };
     for (const key of Object.keys(INLINE_STRICT_POSTURE.actionGuard)) delete alias[key];
@@ -831,6 +851,31 @@ async function loadLease() {
     return typeof mod.evaluateToolCallLease === 'function' ? mod : null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * #854 r7/r8: the check a harness candidate at the init boundary of the
+ * harness walk must pass (resolveHarnessHolder's `isHarness`): the
+ * cross-plane module's isClaudeLaunchCmdline — the bridge's own lossless
+ * `/proc/<pid>/cmdline` decoding and Claude CLI argv-shape recogniser, not a
+ * copy — over the candidate's RAW cmdline bytes. A match is an argv shape,
+ * not proof of the executable: a same-user process with that shape can be
+ * taken for the harness (no weaker than the walk before #854). Undefined
+ * when the dist predates it or cannot be loaded: the walk then matches
+ * nothing at that boundary (fail closed — the hold is recorded unverified,
+ * binding until it expires). Linux only: elsewhere the walk does not consult
+ * it.
+ */
+async function loadHarnessRecogniser() {
+  if (process.platform !== 'linux') return undefined;
+  try {
+    const mod = await import(
+      pathToFileURL(resolve(hookDistRoot(), 'defence', 'iron-dome', 'session-lease-cross-plane.js')).href
+    );
+    return typeof mod.isClaudeLaunchCmdline === 'function' ? mod.isClaudeLaunchCmdline : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -2690,7 +2735,7 @@ const FALLBACK_SURFACE_KEYS = [
 // with plugins/openclaw/interceptor.ts (FALLBACK_SCAN_CAP).
 const FALLBACK_SCAN_CAP = 4096;
 
-function fallbackExecSurface(toolInput) {
+function fallbackExecSurfaceFull(toolInput) {
   const parts = [];
   for (const k of FALLBACK_SURFACE_KEYS) {
     const v = toolInput?.[k];
@@ -2703,13 +2748,37 @@ function fallbackExecSurface(toolInput) {
       if (joined.length > 0) parts.push(joined);
     }
   }
-  return parts.join('   ').slice(0, FALLBACK_SCAN_CAP);
+  return parts.join('   ');
+}
+
+function fallbackExecSurface(toolInput) {
+  return fallbackExecSurfaceFull(toolInput).slice(0, FALLBACK_SCAN_CAP);
+}
+
+/** Whether the degraded scan reads the complete fallback surface (it reads at most FALLBACK_SCAN_CAP). */
+function fallbackSurfaceComplete(toolInput) {
+  return fallbackExecSurfaceFull(toolInput).length <= FALLBACK_SCAN_CAP;
+}
+
+// The degraded scan's row checks (lib/fallback-row-scan.mjs), loaded behind
+// the enabled gate. If the module cannot load, every check throws, so a scan
+// that needs it ends in a denial instead of a silent allow.
+let fallbackRowTest = () => { throw new Error('fallback scanner not loaded'); };
+async function loadFallbackScanner() {
+  try {
+    ({ fallbackRowTest } = await import('./lib/fallback-row-scan.mjs'));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`[shieldcortex] fallback scanner could not load: ${msg}`);
+    fallbackRowTest = () => { throw new Error('fallback scanner unavailable'); };
+  }
 }
 
 function fallbackCatastrophicMatch(toolInput) {
   const text = fallbackExecSurface(toolInput);
   if (!text) return false;
-  return FALLBACK_CATASTROPHIC_PATTERNS.some((re) => re.test(text));
+  // Same answer as re.test(text); bounds evaluation cost (see lib/fallback-row-scan.mjs).
+  return FALLBACK_CATASTROPHIC_PATTERNS.some((re) => fallbackRowTest(re, text));
 }
 
 function rawFallbackSurface(text) {
@@ -2717,11 +2786,15 @@ function rawFallbackSurface(text) {
 }
 
 function handleUnknownInput() {
-  if (FALLBACK_CATASTROPHIC_PATTERNS.some((re) => re.test(rawFallbackSurface(input)))) {
+  const rawSurface = rawFallbackSurface(input);
+  if (FALLBACK_CATASTROPHIC_PATTERNS.some((re) => fallbackRowTest(re, rawSurface))) {
     console.error('[shieldcortex] unparseable PreToolUse input matched catastrophic fallback — DENYING');
     emitDecision('deny', 'ShieldCortex catastrophic fallback matched unparseable PreToolUse input');
   } else {
-    console.error('[shieldcortex] unparseable PreToolUse input; no catastrophic fallback match');
+    // An enabled guard that cannot parse the request has no fallback surface
+    // to scan: fail closed, in every posture.
+    console.error('[shieldcortex] PreToolUse input is not a well-formed request — DENYING');
+    emitDecision('deny', 'ShieldCortex could not parse this PreToolUse request; failing closed while the Action Guard is enabled');
   }
   process.exit(0);
 }
@@ -3345,6 +3418,7 @@ function writeAuditEntry(toolName, verdict, args, action, outcome, extra = {}) {
 // ==================== DECISION OUTPUT ====================
 
 function emitDecision(permissionDecision, reason) {
+  decisionEmitted = true;
   console.log(
     JSON.stringify({
       hookSpecificOutput: {
@@ -3472,6 +3546,30 @@ async function handleDegradedGuard(toolName, toolInput, cfg, failureNote, permis
     process.exit(0);
   }
 
+  // 1b. A fallback surface the scan cannot read completely — deny in every
+  // posture: what the scan did not read cannot be shown not to be catastrophic.
+  if (!fallbackSurfaceComplete(toolInput)) {
+    const incompleteVerdict = { severity: 'dangerous', decision: 'block', signals: ['fallback-scan', 'fallback-incomplete'], reason: `Guard unavailable: ${failureSummary}; the fallback scan cannot read the complete fallback surface` };
+    const actionId = writeTerminalOutcomeAudit(
+      toolName,
+      incompleteVerdict,
+      toolInput, 'auto_deny', 'auto_denied', 'action_guard_denial', baseExtra,
+    );
+    const notified = await alertGuardOutcome(notify, {
+      toolName,
+      toolInput,
+      verdict: incompleteVerdict,
+      outcome: 'auto_denied',
+      event: 'action_guard_denial',
+      sessionKey: baseExtra.sessionKey,
+      actionId,
+    });
+    recordNotifyAudit(toolName, incompleteVerdict, toolInput, { ...baseExtra, actionId }, notified);
+    console.error(`[shieldcortex] ⚠️ action-guard UNAVAILABLE (${failureSummary}) and the request is longer than the fallback scan reads — DENYING ${safeToolName(toolName)} (fail-closed)`);
+    emitDecision('deny', terminalDecisionReason(incompleteVerdict, 'auto_denied', 'action_guard_denial'));
+    process.exit(0);
+  }
+
   // 2. Dangerous — gate to the permission dialog; enforce:false opts to advisory.
   const selfProtectSignal = fallbackSelfProtectionMatch(toolInput, toolName);
   const dangerousSignal = selfProtectSignal ?? fallbackDangerousMatch(toolInput, toolName);
@@ -3512,7 +3610,8 @@ async function handleDegradedGuard(toolName, toolInput, cfg, failureNote, permis
     process.exit(0);
   }
 
-  // 3. No match — benign/unknown. Fail open, but never silently.
+  // 3. No match on a complete fallback surface — benign/unknown. Fail open (the
+  // degraded policy above), but never silently.
   const fallbackOpenVerdict = { severity: 'benign', decision: 'allow', signals: ['fallback-scan'], reason: `Guard unavailable: ${failureSummary}; fallback matched nothing` };
   const actionId = writeTerminalOutcomeAudit(
     toolName,
@@ -3544,7 +3643,6 @@ process.stdin.on('readable', () => {
 
 process.stdin.on('end', async () => {
   try {
-    bindingMod = await loadBinding();
     // #501: async now — the policy lock is read through the same dist module
     // the plugin uses, with an inline probe behind it so a missing dist cannot
     // fail OPEN on a host that has a lock file.
@@ -3561,6 +3659,11 @@ process.stdin.on('end', async () => {
       posture('writeReport');
       process.exit(0);
     }
+    // Only now: the binding module imports the guard, and the off switch above
+    // must return before any guard module loads.
+    guardEnabled = true;
+    await loadFallbackScanner();
+    bindingMod = await loadBinding();
 
     let hookData;
     try {
@@ -3596,7 +3699,15 @@ process.stdin.on('end', async () => {
     // missing module is treated as no-lease — a broken lease layer must never
     // become a new way to deny everything — while state UNreadability fails
     // closed to 'unknown' inside the store itself.
-    const harnessPid = resolveHarnessPid();
+    // #553: the persistent harness, past transient shells/launchers. #854
+    // (SF-1): on Linux it is EVIDENCE only when the walk ran through a procfs
+    // authenticated as this pid namespace's own and stopped at a persistent
+    // ancestor — one whose parent is init only when its raw cmdline, decoded
+    // losslessly, matches a recognised Claude CLI argv shape (r7/r8) —
+    // (resolveHarnessHolder). The identity
+    // fallback below keeps the walk's answer either way.
+    const harnessHolder = resolveHarnessHolder({ isHarness: await loadHarnessRecogniser() });
+    const harnessPid = harnessHolder.pid;
     // Blank/missing ids keep the process holder. A nonblank id whose key cannot
     // be derived must not fall through to that holder — OpenClaw refuses, and
     // sharing ppid would let two invalid named ids re-enter each other.
@@ -3623,7 +3734,14 @@ process.stdin.on('end', async () => {
             };
           }
         } else {
-          leaseGate = lease.evaluateToolCallLease(toolName, toolInput, { self: leaseSelf, holderPid: harnessPid });
+          // An unidentified harness is recorded with NO pid at all (the
+          // store's PID_UNVERIFIED marker: binds until TTL) — nothing a reader
+          // of any version could signal or reap. A dist that predates the
+          // marker gets today's call unchanged.
+          const holderOpts = harnessHolder.verified || typeof lease.PID_UNVERIFIED !== 'string'
+            ? { holderPid: harnessPid }
+            : { holderPidUnverified: true };
+          leaseGate = lease.evaluateToolCallLease(toolName, toolInput, { self: leaseSelf, ...holderOpts });
           if (leaseGate && leaseGate.ledgerChanged) {
             console.error(
               `[shieldcortex] DECISIONS.md changed since last read (${String(leaseGate.ledgerChanged.fromHash).slice(0, 12)} → ${String(leaseGate.ledgerChanged.toHash).slice(0, 12)}) — tamper evidence, review the ledger`,
@@ -3800,7 +3918,8 @@ process.stdin.on('end', async () => {
       // early — a blocked action must not leave a hold on that scope. (A
       // frozen scope was already refused above and acquired nothing.)
       if (leaseGate?.acquired) {
-        try { (await loadLease())?.releaseToolCallLease(toolName, toolInput, { self: leaseSelf }); } catch { /* self-heals at TTL */ }
+        // #1235: release the scope acquire recorded, not a recomputed one.
+        try { (await loadLease())?.releaseToolCallLease(toolName, toolInput, { self: leaseSelf, scope: leaseGate.scope }); } catch { /* self-heals at TTL */ }
       }
       const actionId = writeTerminalOutcomeAudit(toolName, verdict, toolInput, 'auto_deny', 'auto_denied', 'action_guard_denial', baseExtra);
       const notified = await alertGuardOutcome(getNotify(), {
@@ -3970,7 +4089,13 @@ process.stdin.on('end', async () => {
         const spentRetry = retryPlane.mod.consumeRetryGrant(
           {
             hash: retryPlane.mod.hashToolCall(toolName, toolInput),
-            origin: { cwd: retryOriginCwd, tool: toolName },
+            // #1214: the SAME projection the denial row was recorded with
+            // (and that `approve --denial` copied into the grant). Comparing
+            // the raw name here meant a grant for any tool outside
+            // SAFE_TOOL_NAMES, every mcp__* tool among them, was never spent.
+            // The raw name is still bound: `hash` above covers it, so a
+            // different tool never finds this row.
+            origin: { cwd: retryOriginCwd, tool: safeToolName(toolName) },
             // #815 B: a one-tap grant is spent only by this exact call, and
             // only while the guard's verdict on it is still one a tap may
             // answer. A verdict the guard reached no scanned conclusion about
@@ -4148,6 +4273,16 @@ process.stdin.on('end', async () => {
     process.exit(0);
   } catch (error) {
     console.error(`[shieldcortex] action-guard hook error: ${error?.message ?? error}`);
+    // Fail closed: an enabled guard that errored before deciding denies; a
+    // decision already on stdout stands. Before the config said enabled, the
+    // old answer (no verdict).
+    if (guardEnabled && !decisionEmitted) {
+      try {
+        emitDecision('deny', 'ShieldCortex Action Guard could not evaluate this request (internal error); failing closed');
+      } catch {
+        process.exit(2);
+      }
+    }
     process.exit(0);
   }
 });

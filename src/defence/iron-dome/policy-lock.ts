@@ -174,6 +174,8 @@ export const STRICT_FAILCLOSED_POSTURE = {
     autoApprove: [] as string[],
     broker: { enabled: false },
     reviewedScripts: [] as ReviewedScriptEntry[],
+    // #1235 r3: the owner's tag-push lease exemptions are emptied too.
+    leases: { nonPublishingTagRemotes: [] as string[] },
   },
   defenceMode: 'strict' as LockedDefenceMode,
 } as const;
@@ -537,6 +539,8 @@ export function applyStrictFailClosedPosture(raw: Record<string, unknown>): Reco
   guard.autoApprove = [];
   guard.broker = { ...(isBlock(guard.broker) ? guard.broker : {}), enabled: false };
   guard.reviewedScripts = [];
+  // #1235 r3: the owner's lease exemptions are an allowlist too; emptied.
+  guard.leases = { ...(isBlock(guard.leases) ? guard.leases : {}), nonPublishingTagRemotes: [] };
   // #509: enforce-when-ready runs in shadow until proven — not strict.
   delete guard.readinessGate;
   dropPackageVettingOptOut(guard);
@@ -556,6 +560,7 @@ export function applyStrictFailClosedPosture(raw: Record<string, unknown>): Reco
     delete alias.broker;
     delete alias.reviewedScripts;
     delete alias.readinessGate;
+    delete alias.leases;
     dropPackageVettingOptOut(alias);
     interceptor.actionGuard = alias;
     out.interceptor = interceptor;
