@@ -48,6 +48,7 @@ import path from 'path';
 import {
   checkSessionLease,
   scopeForToolCall,
+  SCOPE_KEYWORDS,
   SESSION_KEY_RE,
   DEFAULT_LEASE_TTL_MS,
   type LeaseDecision,
@@ -780,14 +781,25 @@ function reenterProvenHold(p: {
  * Release a lease this session acquired via evaluateToolCallLease, when a later
  * stage refuses the action anyway (the guard's own block verdict). Best-effort
  * and never throws — worst case the hold self-heals at its TTL.
+ *
+ * #1235 (review F8): callers pass the `scope` evaluateToolCallLease returned,
+ * and the release is by that recorded scope. Recomputing it from the call
+ * could disagree with the acquire when an input of the mapper (the operator's
+ * non-publishing tag remotes in config.json, #1228) changed in between: the
+ * hold acquire took would leak until its TTL. Recomputation remains only for
+ * a caller that passes no valid scope (an older hook or plugin).
  */
 export function releaseToolCallLease(
   toolName: string,
   args: Record<string, unknown> | null | undefined,
-  opts: LeaseGateOptions,
+  opts: LeaseGateOptions & { scope?: string | null },
 ): void {
   try {
-    const scope = scopeForToolCall(toolName, args ?? {});
+    const recorded = typeof opts.scope === 'string'
+      && Object.prototype.hasOwnProperty.call(SCOPE_KEYWORDS, opts.scope)
+      ? (opts.scope as LeaseScope)
+      : null;
+    const scope = recorded ?? scopeForToolCall(toolName, args ?? {});
     if (scope == null) return;
     const self = (opts.self ?? '').trim() || `anon-pid-${process.pid}`;
     releaseLease({ dir: opts.dir ?? resolveStateDir(), scope, self });
