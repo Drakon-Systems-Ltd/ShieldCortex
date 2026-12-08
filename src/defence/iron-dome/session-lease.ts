@@ -571,8 +571,11 @@ export function policyLockMayBePresent(
 function policyLockCandidates(): string[] {
   if (process.platform === 'win32') return [];
   const out = ['/etc/shieldcortex/policy.json', '/etc/shieldcortex.conf'];
-  const seamRoot = process.env.SHIELDCORTEX_PROTECTED_ROOT;
-  if (typeof seamRoot === 'string' && seamRoot.length > 0) out.push(path.join(seamRoot, 'policy.json'));
+  // Same normalisation as protected-root.ts's seam read (trim, absolute only,
+  // resolve), so a padded override that yields a lock there is seen here too
+  // (#1235 r4 review, Sol F2).
+  const seamRoot = process.env.SHIELDCORTEX_PROTECTED_ROOT?.trim();
+  if (seamRoot && path.isAbsolute(seamRoot)) out.push(path.join(path.resolve(seamRoot), 'policy.json'));
   return out;
 }
 
@@ -617,9 +620,12 @@ const GIT_CHECK_ENV_NAMES = ['PATH', 'HOME', 'XDG_CONFIG_HOME'] as const;
 /**
  * #1235 r4: plus every GIT_CONFIG* variable: GIT_CONFIG_GLOBAL,
  * GIT_CONFIG_SYSTEM, GIT_CONFIG_NOSYSTEM, GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n>,
- * GIT_CONFIG_VALUE_<n>, GIT_CONFIG_PARAMETERS (and a bare GIT_CONFIG).
+ * GIT_CONFIG_VALUE_<n>, GIT_CONFIG_PARAMETERS. NOT a bare GIT_CONFIG: it acts
+ * like `--file» for `git config» only and has no effect on `git push»
+ * (git-config(1)), so passing it would make the check read a different config
+ * from the push (#1235 r4 review, Sol F1).
  */
-const GIT_CONFIG_ENV_RE = /^GIT_CONFIG(_|$)/;
+const GIT_CONFIG_ENV_RE = /^GIT_CONFIG_/;
 
 /**
  * #1235 r3 destination binding. The exempt command names a literal URL, but
@@ -631,7 +637,7 @@ const GIT_CONFIG_ENV_RE = /^GIT_CONFIG(_|$)/;
  * workdir: `git -C <workdir> config --get-regexp» over `url.*.(push)insteadof»
  * and `remote.*», with a 2 s timeout and an environment taken from the
  * guard's own process environment, never the tool call's: PATH, HOME,
- * XDG_CONFIG_HOME and every variable matching /^GIT_CONFIG(_|$)/
+ * XDG_CONFIG_HOME and every variable matching /^GIT_CONFIG_/
  * (GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG_NOSYSTEM, GIT_CONFIG_COUNT,
  * GIT_CONFIG_KEY_<n>, GIT_CONFIG_VALUE_<n>, GIT_CONFIG_PARAMETERS). Those are
  * the variables that choose which config files git reads or inject config

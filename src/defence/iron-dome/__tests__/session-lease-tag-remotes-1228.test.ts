@@ -751,6 +751,8 @@ describe('#1235 r3 — destination binding: workdir and git config', () => {
         GIT_DIR: path.join(dir, 'not-a-git-dir'),
         GIT_WORK_TREE: dir,
         GIT_CONFIGX: 'not-a-config-variable',
+        // Bare GIT_CONFIG redirects `git config` only, not `git push`: never passed (r4 review Sol F1).
+        GIT_CONFIG: path.join(dir, 'config-only-file'),
         SC1235R4_UNRELATED: 'tool-process-only',
       };
       const savedExtra = Object.fromEntries(Object.keys(extra).map((n) => [n, process.env[n]]));
@@ -768,8 +770,8 @@ describe('#1235 r3 — destination binding: workdir and git config', () => {
         'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_PARAMETERS']) {
         expect(names).toContain(n);
       }
-      for (const n of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIGX', 'SC1235R4_UNRELATED']) expect(names).not.toContain(n);
-      expect(names.filter((n) => !['PATH', 'HOME', 'XDG_CONFIG_HOME', 'PWD', 'SHLVL', '_', 'OLDPWD'].includes(n) && !/^GIT_CONFIG(_|$)/.test(n))).toEqual([]);
+      for (const n of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIGX', 'GIT_CONFIG', 'SC1235R4_UNRELATED']) expect(names).not.toContain(n);
+      expect(names.filter((n) => !['PATH', 'HOME', 'XDG_CONFIG_HOME', 'PWD', 'SHLVL', '_', 'OLDPWD'].includes(n) && !/^GIT_CONFIG_/.test(n))).toEqual([]);
     });
   });
 });
@@ -826,8 +828,9 @@ describe('#1235 F8 — release uses the scope acquire recorded', () => {
 /**
  * #1235 r3 adjudication (Sol F2): where a policy lock might exist, the list
  * exempts nothing, even when config.json verifies. The probe is exercised with
- * injected candidates; the loader is exercised through the test-seam root, so
- * the suite never depends on what this host has under its system paths.
+ * injected candidates; the loader is exercised through the test-seam root.
+ * Loader tests that expect a non-empty list assume the host itself has no
+ * policy lock (true on CI); on a locked host they fail in the safe direction.
  */
 describe('#1235 r4 — a possible policy lock empties the list', () => {
   const base = (): string => fs.mkdtempSync(path.join(os.tmpdir(), 'sc1235r4-lock-'));
@@ -882,6 +885,14 @@ describe('#1235 r4 — a possible policy lock empties the list', () => {
       process.env.SHIELDCORTEX_PROTECTED_ROOT = root;
       expect(loadNonPublishingTagRemotes(cfg)).toEqual(LIST);
       fs.writeFileSync(path.join(root, 'policy.json'), '{}');
+      expect(loadNonPublishingTagRemotes(cfg)).toEqual([]);
+    });
+
+    it('a whitespace-padded seam root is normalised as the lock reader does (r4 review Sol F2)', () => {
+      const cfg = writeSignedConfig(base(), listConfig());
+      const root = base();
+      fs.writeFileSync(path.join(root, 'policy.json'), '{}');
+      process.env.SHIELDCORTEX_PROTECTED_ROOT = `  ${root}/ \n`;
       expect(loadNonPublishingTagRemotes(cfg)).toEqual([]);
     });
 
