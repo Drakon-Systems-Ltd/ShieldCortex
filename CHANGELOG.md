@@ -9,7 +9,7 @@ All notable changes to this project will be documented in this file.
 
 ## [5.25.0] - 2026-12-08
 
-No action is needed to upgrade. This release carries two separate changes. One is an opt-in setting for the session lease: the owner can list GitHub repositories whose release tags publish nothing. In the Claude Code hook the setting does not relieve the tag-push lease: a tag push to a listed repository still takes the `npm-publish` lease there, and the setting has not been verified on any other adapter. The list is empty by default, and an empty list changes nothing. The other is an internal, observation-only record in the Action Guard's command model, with a status document for that work. No ShieldCortex hook, plugin, CLI command or API route turns the record on. Until a repository is added to the list, what the guard allows, asks about or blocks is the same as in 5.24.0. Watch only and enforcement are unchanged. Action Guard is still off by default.
+No action is needed to upgrade. This release carries two separate changes, plus a dashboard dependency update described under Dependencies. One is an opt-in setting for the session lease: the owner can list GitHub repositories whose release tags publish nothing. In the Claude Code hook the setting does not relieve the tag-push lease: a tag push to a listed repository still takes the `npm-publish` lease there, and the setting has not been verified on any other adapter. The list is empty by default, and an empty list changes nothing. The other is an internal, observation-only record in the Action Guard's command model, with a status document for that work. No ShieldCortex hook, plugin, CLI command or API route turns the record on. Until a repository is added to the list, what the guard allows, asks about or blocks is the same as in 5.24.0. Watch only and enforcement are unchanged. Action Guard is still off by default.
 
 ### Things to know before you upgrade
 - **The tag-push list is opt-in and empty by default (#1228, PR #1235).** `actionGuard.leases.nonPublishingTagRemotes` exempts nothing until the owner adds an `owner/repo` entry. In the Claude Code hook it does not relieve the lease even then: a tag push to a listed repository still takes it. It has not been verified on any other adapter, and this release does not promise that it works on one. Where the setting takes effect, whatever is listed is exempt for that one exact push form, including a repository that does publish, so list only repositories whose tags publish nothing. The list is honoured only when config.json's integrity signature verifies, and it is ignored on any host where a policy lock may be present. Every other tag push, and `npm`, `pnpm`, `yarn` and `bun publish`, still take the lease.
@@ -26,6 +26,9 @@ No action is needed to upgrade. This release carries two separate changes. One i
 
 ### Documentation
 - **ADR-002 Phase 1 status record (#1220).** `docs/architecture/ADR-002-phase1-status.md` records which command-model slices are merged, the measurement counts and their sources, and the two open gaps, as read on 5 Dec 2026. It is a repository document only: no code, test, workflow or runtime change, and it is not part of the npm package.
+
+### Dependencies
+- **Dashboard lockfile: `source-map-js` 1.2.1 to 1.2.2 (PR #1234).** `source-map-js` is a transitive dependency of the dashboard's CSS build tooling (`postcss` and `@tailwindcss/node`, which both accept `^1.2.1`). Only `dashboard/package-lock.json` changes: no manifest, override or direct dependency is added or changed. This release does not claim that the earlier version was reachable at runtime in the shipped dashboard.
 
 ## [5.24.0] - 2026-12-06
 
