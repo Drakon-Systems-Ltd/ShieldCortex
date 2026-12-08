@@ -30,12 +30,23 @@
  * Pure decision, injected state. Nothing here touches disk: callers supply the
  * ledger text and the lease record, so every branch is testable and the same
  * logic serves both enforcement surfaces (the OpenClaw interceptor and the
- * Claude Code hook) without a shared runtime.
+ * Claude Code hook) without a shared runtime. One narrow exception (#1228):
+ * the scope mapper reads the operator's non-publishing tag remotes from
+ * config.json, and only once a command already has the one exact exempt
+ * tag-push shape. It lives in this file because the degraded hook path loads
+ * exactly session-lease.js and session-lease-store.js, and it imports Node
+ * builtins only.
  *
  * FAILS CLOSED on an unreadable ledger. "I could not read the freezes" and
  * "nothing is frozen" must never produce the same behaviour — that equivalence
  * is precisely how a guard becomes decoration.
  */
+
+import { execFileSync } from 'child_process';
+import { createHmac, timingSafeEqual } from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 
 /** Action classes worth serialising across sessions. Each is something that
  *  changed the world on 10 Aug without a second session knowing. */
@@ -288,6 +299,432 @@ export function leasePermits(decision: LeaseDecision): boolean {
   return decision.verdict === 'allow';
 }
 
+// ── Tag pushes to owner-listed non-publishing remotes (#1228) ───────────────
+
+/**
+ * #1228 bug 1. A git tag push takes the npm-publish lease because, in a repo
+ * whose release workflow runs on a tag, pushing the tag IS the publish. In a
+ * repo that never publishes to npm (a Fly app, a docs site) the same push
+ * publishes nothing, and gating it behind another session's npm-publish hold
+ * only teaches the operator to tag releases by hand.
+ *
+ * The guard cannot work out from a command which repository a push really
+ * reaches, or whether that repository publishes: the working tree, the cwd,
+ * the shell around the push and the tool call's environment are all things an
+ * agent shapes (PR #1235 r1 tried, and both reviews rejected it). So the
+ * OPERATOR says which destinations publish nothing:
+ *
+ *     ~/.shieldcortex/config.json
+ *     { "actionGuard": { "leases": { "nonPublishingTagRemotes": ["owner/repo"] } } }
+ *
+ * (the same config.json the guard reads, honouring SHIELDCORTEX_CONFIG_DIR
+ * exactly as the hook's hookConfigDir() and resolveStateDir() do). The default
+ * is an empty list, which exempts nothing: behaviour is then identical to
+ * before #1228. A missing, unreadable, malformed or symlinked file, a FIFO,
+ * device or other non-regular file, a file over 64 KiB, a missing key or a
+ * non-array value is an empty list (fail closed). So is a config.json whose
+ * integrity signature does not verify against the local `.integrity-key»
+ * (tampered, unsigned, or no key): the list is honoured only when config
+ * integrity is valid, and the strict fail-closed posture empties it as it
+ * empties autoApprove (policy-lock.ts and the hook's inlineStrictPosture).
+ *
+ * A tag push is exempt ONLY when the whole command is exactly one simple
+ * stage of the form
+ *
+ *     git push https://github.com/<owner>/<repo>[.git] [<40-hex sha>:]refs/tags/vX.Y.Z
+ *
+ * with <owner>/<repo>, lowercased, on the list (GitHub owner and repository
+ * names are case-insensitive, so a case variant of a listed repository is the
+ * same repository and is exempt). No other token, no git option, no env
+ * prefix and no shell metacharacter anywhere in the command, so no chain,
+ * subshell, heredoc, substitution, redirect, quote or escape can carry a
+ * second push; the remote is a literal URL (and, below, no git config may
+ * rewrite or shadow it); and the tool call carries no `env» and no
+ * `node», with `host» absent, "gateway" or "auto". Anything else, including
+ * every other tag-push shape, falls through to the unchanged tag-push row.
+ *
+ * The list is owner-controlled: whatever is on it IS exempt, including a
+ * repository that does publish (listing ShieldCortex itself would exempt its
+ * release tags). Agents cannot widen it without an edit to config.json, which
+ * is itself the security-config scope.
+ *
+ * Destination binding (#1235 r3): the tool call must carry an absolute
+ * `workdir» naming an existing directory, and git, asked from that directory
+ * with the guard's own PATH, HOME, XDG_CONFIG_HOME and GIT_CONFIG* variables
+ * only (#1235 r4), must report no
+ * `url.<base>.insteadOf» / `pushInsteadOf» key and no remote whose name
+ * contains ':' or '/' (a remote named with the literal URL shadows it). Any
+ * doubt keeps the lease (see gitDestinationUnrewritten).
+ *
+ * Known limits, all owner- or config-level rather than command-level:
+ *   - pre-push hooks (core.hooksPath or .git/hooks/pre-push) run at push time
+ *     but cannot change the destination; they can only refuse the push or act
+ *     on their own.
+ *   - GitHub redirects git operations for a renamed or transferred
+ *     repository, so a listed `owner/repo» that is later renamed or moved can
+ *     land a tag in a different repository; the owner must keep the list
+ *     accurate.
+ *   - the check and the push are separate moments: a git-config write by a
+ *     concurrent tool call between them is not seen (it is itself a write the
+ *     guard judges on its own).
+ *   - the gateway process's own environment (GIT_CONFIG_*, GIT_DIR) is the
+ *     owner's; the check deliberately ignores it and sees the real global
+ *     config.
+ */
+export const NON_PUBLISHING_TAG_REMOTES_KEY = 'actionGuard.leases.nonPublishingTagRemotes';
+
+/** A list entry: a GitHub `owner/repo», already lowercased. */
+const OWNER_REPO_RE = /^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9._-]{1,100}$/;
+
+/** Only these characters may appear ANYWHERE in an exempt command. */
+const EXEMPT_COMMAND_CHARSET_RE = /^[A-Za-z0-9 ._:/-]+$/;
+/** The shell metacharacters, quotes, escapes, globs and line breaks the
+ *  charset already excludes, named explicitly so the intent survives a future
+ *  edit of the charset. */
+const FORBIDDEN_SHELL_CHARS_RE = /[;&|\x60$()<>\n\r\t\\"'*?[\]{}~!#]/;
+const GITHUB_HTTPS_REMOTE_RE = /^https:\/\/github\.com\/([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/;
+const RELEASE_TAG_REFSPEC_RE = /^(?:[0-9a-f]{40}:)?refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+$/;
+/** Longer than any exempt command can be; a cheap bound before any regex. */
+const EXEMPT_COMMAND_MAX = 400;
+
+function objectField(obj: unknown, key: string): unknown {
+  return obj && typeof obj === 'object' && !Array.isArray(obj)
+    ? (obj as Record<string, unknown>)[key]
+    : undefined;
+}
+
+function shieldcortexConfigPath(): string | null {
+  const override = process.env.SHIELDCORTEX_CONFIG_DIR?.trim();
+  if (override) return path.join(override, 'config.json');
+  const home = os.homedir();
+  return home && path.isAbsolute(home) ? path.join(home, '.shieldcortex', 'config.json') : null;
+}
+
+/**
+ * The operator's non-publishing tag remotes, as lowercased `owner/repo»
+ * strings. Never throws; any doubt is an empty list. Read on demand, and only
+ * once a command already has the exempt shape, so ordinary tool calls never
+ * touch disk here. Exported for tests (a path to a fixture file).
+ */
+/** Upper bound on the bytes read from config.json for the list (#1235 r3). */
+const CONFIG_READ_MAX_BYTES = 64 * 1024;
+
+/**
+ * Read a small config file the safe way (#1235 r3, review F3): ONE open with
+ * O_NOFOLLOW (a symlinked leaf fails the open, so the file checked is the file
+ * read) and O_NONBLOCK (a FIFO or device cannot stall the per-call read), an
+ * fstat of that descriptor requiring a regular file, and at most
+ * CONFIG_READ_MAX_BYTES read. Anything else, including a platform without
+ * O_NOFOLLOW, is null. Never throws; always closes what it opened.
+ */
+function readRegularFileBounded(filePath: string): string | null {
+  const c = fs.constants;
+  if (typeof c.O_NOFOLLOW !== 'number' || typeof c.O_NONBLOCK !== 'number') return null;
+  let fd = -1;
+  try {
+    fd = fs.openSync(filePath, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK);
+    if (!fs.fstatSync(fd).isFile()) return null;
+    const buf = Buffer.alloc(CONFIG_READ_MAX_BYTES + 1);
+    let n = 0;
+    while (n < buf.length) {
+      const got = fs.readSync(fd, buf, n, buf.length - n, null);
+      if (got <= 0) break;
+      n += got;
+    }
+    if (n > CONFIG_READ_MAX_BYTES) return null;
+    return buf.subarray(0, n).toString('utf8');
+  } catch {
+    return null;
+  } finally {
+    if (fd >= 0) {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+    }
+  }
+}
+
+/**
+ * A sidecar beside config.json, read as checkConfigIntegrity reads it but
+ * through the same bounded no-follow reader: absent -> undefined, present but
+ * not a readable regular file (a link, a directory, a FIFO) -> null, else its
+ * trimmed text. Never throws.
+ */
+function readConfigSidecar(filePath: string): string | null | undefined {
+  try {
+    fs.lstatSync(filePath);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | null)?.code === 'ENOENT' ? undefined : null;
+  }
+  const text = readRegularFileBounded(filePath);
+  return text == null ? null : text.trim();
+}
+
+/**
+ * #1235 r3 (review F2 / Opus F1): is config.json authenticated by its HMAC?
+ * A minimal, Node-builtins-only copy of configSignatureVerdict in
+ * scripts/lib/config-authenticity.mjs (itself the verdict of src's
+ * checkConfigIntegrity): the trimmed `.integrity-key» text is the HMAC-SHA256
+ * key; an embedded string `_sig» signs `JSON.stringify(rest, null, 2)» (the
+ * object minus `_sig»); a `.config-sig» sidecar signs the exact file bytes
+ * (used when `_sig» is not a string, or as the legacy self-heal match); the
+ * compare is constant-time. True only for the two verdicts that authenticate
+ * the bytes (`valid», `self-heal»). A missing or empty key, no signature at
+ * all, an unreadable sidecar or any mismatch is false. This file cannot import
+ * the .mjs (the degraded hook path loads only session-lease.js and
+ * session-lease-store.js), so the rule is restated here; a test drives the
+ * same fixtures through both and requires the same answer.
+ */
+function configBytesAuthenticated(configPath: string, parsed: Record<string, unknown>, raw: string): boolean {
+  try {
+    const dir = path.dirname(configPath);
+    const key = readConfigSidecar(path.join(dir, '.integrity-key'));
+    if (typeof key !== 'string' || key.length === 0) return false;
+    const legacySig = readConfigSidecar(path.join(dir, '.config-sig'));
+    const sign = (body: string): string => createHmac('sha256', key).update(body, 'utf-8').digest('hex');
+    const equalHex = (stored: string, computed: string): boolean => {
+      const a = Buffer.from(stored, 'utf-8');
+      const b = Buffer.from(computed, 'utf-8');
+      return a.length === b.length && timingSafeEqual(a, b);
+    };
+    if (typeof parsed._sig === 'string') {
+      const rest: Record<string, unknown> = { ...parsed };
+      delete rest._sig;
+      if (equalHex(parsed._sig, sign(JSON.stringify(rest, null, 2)))) return true;
+      return typeof legacySig === 'string' && equalHex(legacySig, sign(raw));
+    }
+    if (typeof legacySig !== 'string') return false;
+    return equalHex(legacySig, sign(raw));
+  } catch {
+    return false;
+  }
+}
+
+/** Normalise the list out of an already-parsed config object. */
+function normaliseTagRemoteList(parsed: unknown): string[] {
+  const list = objectField(objectField(objectField(parsed, 'actionGuard'), 'leases'), 'nonPublishingTagRemotes');
+  if (!Array.isArray(list)) return [];
+  const out: string[] = [];
+  for (const entry of list) {
+    if (typeof entry !== 'string') continue;
+    let slug = entry.trim().toLowerCase();
+    if (slug.endsWith('.git')) slug = slug.slice(0, -4);
+    const repo = slug.slice(slug.indexOf('/') + 1);
+    if (!OWNER_REPO_RE.test(slug) || repo === '.' || repo === '..') continue;
+    out.push(slug);
+  }
+  return out;
+}
+
+/**
+ * The operator's non-publishing tag remotes, as lowercased `owner/repo»
+ * strings. Never throws; any doubt is an empty list. Read on demand, and only
+ * once a command already has the exempt shape, so ordinary tool calls never
+ * touch disk here. Exported for tests (a path to a fixture file).
+ *
+ * #878: a symlinked config.json exempts nothing (the O_NOFOLLOW open fails),
+ * nor does a FIFO, device, directory or a file over 64 KiB. #1235 r3: nor
+ * does a config.json whose HMAC does not verify (see configBytesAuthenticated).
+ */
+export function loadNonPublishingTagRemotes(configPath: string | null = shieldcortexConfigPath()): string[] {
+  try {
+    if (!configPath) return [];
+    const raw = readRegularFileBounded(configPath);
+    if (raw == null) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+    // #1235 r3: honoured only when the config HMAC verifies. A tampered,
+    // unsigned or keyless config.json is the strict fail-closed posture, which
+    // empties this list exactly as it empties autoApprove.
+    if (!configBytesAuthenticated(configPath, parsed as Record<string, unknown>, raw)) return [];
+    // #1235 r3 adjudication (Sol F2): a host where a policy lock might exist,
+    // verified or not, exempts nothing. The lock format has no ceiling for this
+    // list, and this reader cannot load policy-lock.js (hook-load constraint),
+    // so "a lock might be here" can only safely mean "no exemptions".
+    if (policyLockMayBePresent()) return [];
+    return normaliseTagRemoteList(parsed);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * #1235 r3 adjudication: true when a ShieldCortex policy lock might exist on
+ * this host: the canonical `/etc/shieldcortex/policy.json`, the root-owned
+ * pointer `/etc/shieldcortex.conf`, or a lock under the test-seam root. Any
+ * probe error other than "not there" counts as present (fail closed). Mirrors
+ * protected-root.ts without importing it (hook-load constraint).
+ */
+export function policyLockMayBePresent(
+  candidates: readonly string[] = policyLockCandidates(),
+): boolean {
+  for (const candidate of candidates) {
+    try {
+      fs.lstatSync(candidate);
+      return true;
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return true;
+    }
+  }
+  return false;
+}
+
+function policyLockCandidates(): string[] {
+  if (process.platform === 'win32') return [];
+  const out = ['/etc/shieldcortex/policy.json', '/etc/shieldcortex.conf'];
+  // Same normalisation as protected-root.ts's seam read (trim, absolute only,
+  // resolve), so a padded override that yields a lock there is seen here too
+  // (#1235 r4 review, Sol F2).
+  const seamRoot = process.env.SHIELDCORTEX_PROTECTED_ROOT?.trim();
+  if (seamRoot && path.isAbsolute(seamRoot)) out.push(path.join(path.resolve(seamRoot), 'policy.json'));
+  return out;
+}
+
+/** The tool call itself may not move the push elsewhere: no `env» entries
+ *  (GIT_DIR, GIT_CONFIG_*, HOME …), no `node», and a gateway-local host. */
+function exemptToolCallArgs(args: Record<string, unknown> | null | undefined): boolean {
+  if (!args || typeof args !== 'object') return false;
+  const env = args.env;
+  if (env !== undefined && env !== null) {
+    if (typeof env !== 'object' || Array.isArray(env) || Object.keys(env as object).length > 0) return false;
+  }
+  const host = args.host;
+  if (host !== undefined && host !== null && host !== 'gateway' && host !== 'auto') return false;
+  if (args.node !== undefined && args.node !== null) return false;
+  return true;
+}
+
+/**
+ * #1235 r3 (Sol F1 / Opus F2): the exemption needs the push to run in a known
+ * directory: `args.workdir» must be an absolute path to an existing
+ * directory. A missing, relative or non-directory workdir keeps the lease.
+ */
+function exemptWorkdir(args: Record<string, unknown>): string | null {
+  const workdir = args.workdir;
+  if (typeof workdir !== 'string' || workdir.length === 0 || !path.isAbsolute(workdir)) return null;
+  try {
+    return fs.statSync(workdir).isDirectory() ? workdir : null;
+  } catch {
+    return null;
+  }
+}
+
+/** git's config keys that can move a literal push URL somewhere else. */
+const GIT_DESTINATION_KEYS_PATTERN = '^(url\\..*\\.(push)?insteadof|remote\\..*)$';
+/** A `url.<base>.insteadof» / `pushinsteadof» key (git lowercases the variable). */
+const GIT_URL_REWRITE_KEY_RE = /^url\..*\.(?:push)?insteadof$/;
+/** A `remote.<name>.<variable>» key; the name is everything up to the last dot. */
+const GIT_REMOTE_KEY_RE = /^remote\.(.+)\.[a-z0-9-]+$/;
+const GIT_DESTINATION_TIMEOUT_MS = 2000;
+/** #1235 r4: guard-process variables the config check always passes to git. */
+const GIT_CHECK_ENV_NAMES = ['PATH', 'HOME', 'XDG_CONFIG_HOME'] as const;
+/**
+ * #1235 r4: plus every GIT_CONFIG* variable: GIT_CONFIG_GLOBAL,
+ * GIT_CONFIG_SYSTEM, GIT_CONFIG_NOSYSTEM, GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n>,
+ * GIT_CONFIG_VALUE_<n>, GIT_CONFIG_PARAMETERS. NOT a bare GIT_CONFIG: it acts
+ * like `--file» for `git config» only and has no effect on `git push»
+ * (git-config(1)), so passing it would make the check read a different config
+ * from the push (#1235 r4 review, Sol F1).
+ */
+const GIT_CONFIG_ENV_RE = /^GIT_CONFIG_/;
+
+/**
+ * #1235 r3 destination binding. The exempt command names a literal URL, but
+ * git resolves the repository argument through config first: a remote NAMED
+ * with that literal URL (`remote.<url>.url» / `pushurl»), or a
+ * `url.<base>.insteadOf» / `pushInsteadOf» rewrite in system, global, repo
+ * or included config, sends the same command elsewhere. So, on the exempt path
+ * only, ask git itself for every such key as it would resolve them from the
+ * workdir: `git -C <workdir> config --get-regexp» over `url.*.(push)insteadof»
+ * and `remote.*», with a 2 s timeout and an environment taken from the
+ * guard's own process environment, never the tool call's: PATH, HOME,
+ * XDG_CONFIG_HOME and every variable matching /^GIT_CONFIG_/
+ * (GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG_NOSYSTEM, GIT_CONFIG_COUNT,
+ * GIT_CONFIG_KEY_<n>, GIT_CONFIG_VALUE_<n>, GIT_CONFIG_PARAMETERS). Those are
+ * the variables that choose which config files git reads or inject config
+ * entries, so the check reads the same configuration the push will read
+ * (#1235 r4). Nothing else passes (no GIT_DIR, no GIT_WORK_TREE, no other
+ * GIT_* variable).
+ *
+ *   - exit status 1 (no key matched): the URL is pushed as written. OK.
+ *   - any `url.*.insteadof» or `url.*.pushinsteadof» key: no exemption.
+ *   - any `remote.<name>.*» key whose name contains ':' or '/' (only such a
+ *     name can equal a URL): no exemption. Plain names (origin …) are fine.
+ *   - any output line that is neither (a multi-line value, a subsection with a
+ *     space): no exemption.
+ *   - any other exit status, a timeout, a signal or a spawn error: no exemption.
+ *
+ * Remaining limit: the check and the push are separate operations, so a
+ * config write that lands between them (a repository, global or included
+ * config file edited after the check and before the push) is not covered
+ * here. Making that edit needs a separate, prior write action.
+ */
+function gitDestinationUnrewritten(workdir: string): boolean {
+  let out: string;
+  try {
+    const env: Record<string, string> = {};
+    for (const name of GIT_CHECK_ENV_NAMES) {
+      const value = process.env[name];
+      if (value) env[name] = value;
+    }
+    for (const [name, value] of Object.entries(process.env)) {
+      if (value !== undefined && GIT_CONFIG_ENV_RE.test(name)) env[name] = value;
+    }
+    out = execFileSync('git', ['-C', workdir, 'config', '--get-regexp', GIT_DESTINATION_KEYS_PATTERN], {
+      timeout: GIT_DESTINATION_TIMEOUT_MS,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env,
+    });
+  } catch (err) {
+    const e = err as { status?: number | null; signal?: string | null; error?: unknown; code?: unknown } | null;
+    return !!e && e.status === 1 && e.signal == null && e.error == null && e.code == null;
+  }
+  if (typeof out !== 'string') return false;
+  for (const line of out.split('\n')) {
+    if (line === '') continue;
+    const key = line.split(' ', 1)[0];
+    if (GIT_URL_REWRITE_KEY_RE.test(key)) return false;
+    const remote = GIT_REMOTE_KEY_RE.exec(key);
+    if (!remote) return false;
+    if (/[:/]/.test(remote[1])) return false;
+  }
+  return true;
+}
+
+/**
+ * True only for the one exact tag-push form above, aimed at a listed remote.
+ * Pure text first; the list is read only when the text already qualifies.
+ */
+function isExemptTagPush(
+  command: string,
+  args: Record<string, unknown> | null | undefined,
+  nonPublishingTagRemotes: () => readonly string[],
+): boolean {
+  if (command.length > EXEMPT_COMMAND_MAX) return false;
+  if (FORBIDDEN_SHELL_CHARS_RE.test(command) || !EXEMPT_COMMAND_CHARSET_RE.test(command)) return false;
+  const tokens = command.trim().split(/ +/);
+  if (tokens.length !== 4 || tokens[0] !== 'git' || tokens[1] !== 'push') return false;
+  const remote = GITHUB_HTTPS_REMOTE_RE.exec(tokens[2]);
+  if (!remote || !RELEASE_TAG_REFSPEC_RE.test(tokens[3])) return false;
+  let repo = remote[2];
+  if (repo.endsWith('.git')) repo = repo.slice(0, -4);
+  if (!repo || repo === '.' || repo === '..') return false;
+  if (!exemptToolCallArgs(args)) return false;
+  // A loader that throws must not reach scopeForToolCall's catch-all, which
+  // answers null (no scope): that would turn a broken list into an exemption.
+  let list: readonly string[];
+  try {
+    list = nonPublishingTagRemotes();
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(list) || !list.includes(`${remote[1]}/${repo}`.toLowerCase())) return false;
+  // #1235 r3: bind the destination. Only a listed, exactly-shaped push gets
+  // this far, so no other command ever spawns git here.
+  const workdir = exemptWorkdir(args as Record<string, unknown>);
+  return workdir != null && gitDestinationUnrewritten(workdir);
+}
+
 // ── Scope mapping — tool call → lease scope ─────────────────────────────────
 
 /**
@@ -308,6 +745,13 @@ export function leasePermits(decision: LeaseDecision): boolean {
  * "npm publish"`) does NOT match. The install check requires a
  * package manager's own install subcommand and global marker in one shell
  * stage. Ambiguous shell syntax retains the older whole-surface rule.
+ *
+ * npm-publish has two rows: `npm|pnpm|yarn|bun publish», and a git TAG push
+ * (`--tags», `--follow-tags», `refs/tags/», a `vX.Y.Z» ref). Before the
+ * rows, ONE exact tag-push form aimed at a remote the operator listed in
+ * `actionGuard.leases.nonPublishingTagRemotes» maps to no scope (#1228; see
+ * isExemptTagPush above). The list is empty by default, so by default every
+ * tag push takes the lease exactly as before.
  */
 const CMD_BOUNDARY = '(?:^|[\\n;&|(]|\\$\\()\\s*(?:\\w+=\\S*\\s+)*(?:sudo\\s+)?';
 const PKG_MGR = '(?:npm|pnpm|yarn|bun)';
@@ -1497,10 +1941,26 @@ export function scopeForToolCall(
   toolName: string,
   args: Record<string, unknown> | null | undefined,
 ): LeaseScope | null {
+  return scopeForToolCallWithTagRemotes(toolName, args, () => loadNonPublishingTagRemotes());
+}
+
+/**
+ * scopeForToolCall with the non-publishing tag remotes supplied by the caller
+ * (a thunk, read only when a command has the exempt shape). scopeForToolCall
+ * passes the list loaded from config.json; tests pass a fixture list. Not a
+ * runtime seam: nothing an agent controls reaches this parameter.
+ */
+export function scopeForToolCallWithTagRemotes(
+  toolName: string,
+  args: Record<string, unknown> | null | undefined,
+  nonPublishingTagRemotes: () => readonly string[],
+): LeaseScope | null {
   try {
     const command = extractCommand(args);
     if (command != null) {
       if (isGlobalInstall(command)) return 'install';
+      // #1228: checked before the tag-push row; everything else falls through.
+      if (isExemptTagPush(command, args, nonPublishingTagRemotes)) return null;
       for (const { scope, re } of SCOPE_COMMAND_PATTERNS) {
         if (re.test(command)) return scope;
       }
