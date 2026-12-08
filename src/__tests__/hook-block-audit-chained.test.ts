@@ -22,7 +22,13 @@
  *     `unchained-row-after-start` with cause `legacy-unchained-hook-row`
  *     (still INCONSISTENT, exit 1, doctor FAIL: shape cannot prove the fault
  *     is historical), never rewritten; a row of any other shape, including
- *     one with a NULL reason, stays an unexplained problem.
+ *     one with a NULL reason, stays an unexplained problem;
+ *   - the REAL writer, unmodified, run in its own process from a throwaway
+ *     package (the rows carried over from #1149, refs #1140): a pipeline that
+ *     throws still leaves a chained fallback row; two overlapping first calls
+ *     in one process both get a chained, linked row; with no chain writer to
+ *     load, the same two calls write no raw row and each loss is counted
+ *     once; a database with no ledger tables at all still gets its row.
  *
  * Hermetic: isolated HOME + SHIELDCORTEX_CONFIG_DIR + SHIELDCORTEX_AUDIT_DIR,
  * temp DBs, netguard on fetch. Payloads are synthetic. Needs `npm run build:ts`
@@ -31,7 +37,9 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { fileURLToPath } from 'url';
+import { spawnSync } from 'child_process';
+import { createRequire } from 'module';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { afterEach, beforeEach, describe, expect, it } from '@jest/globals';
 import Database from 'better-sqlite3';
 import { saveAutoExtractedMemory, __writeBlockAuditForTests } from '../../scripts/lib/save-memory.mjs';
@@ -456,6 +464,315 @@ describe('hook block-audit rows go through the chained append', () => {
       expect(report.problems).toHaveLength(1);
       expect(report.problems[0].cause).toBeUndefined();
       expect(report.problems[0].detail).toContain(`first id ${id}`);
+    });
+  });
+
+  /**
+   * The rows carried over from #1149 (refs #1140). The writer is the shipped
+   * `scripts/lib/save-memory.mjs`, copied unmodified into a throwaway package
+   * and run in a child process, so its module state (the loaded pipeline and
+   * the loaded chain writer) starts empty, as it does in a real hook. The
+   * package's `dist/` re-exports the real build module by module; a case swaps
+   * in a test-owned module only where it needs one:
+   *   - `defence/firewall/provenance-policy.js` flags one inert marker word, so
+   *     a refusal is produced without any instruction-shaped text in this file;
+   *   - `defence/pipeline.js` throws, for the pipeline-error case;
+   *   - `defence/ledger/chain.js` finishes loading only after a timer (then it
+   *     is the real module), or is absent, for the overlapping-calls cases.
+   * The chain writer, the database module and the verifier are the real ones.
+   * The child gets its own HOME, config and audit directories under the temp
+   * directory and a fetch that fails.
+   */
+  describe('the real writer in its own process (rows carried over from #1149)', () => {
+    type Variant = 'pipeline-throws' | 'slow-chain-writer' | 'no-chain-writer' | 'no-dist';
+
+    /** Inert marker the test-owned screen flags. Not an instruction of any kind. */
+    const MARKER = 'sc1140-refusal-marker';
+    const REFUSAL_REASON = 'Refused auto-capture: non_authoritative_instruction (sc1140_fixture)';
+    /** How long the `slow-chain-writer` chain module takes to finish loading. */
+    const SLOW_CHAIN_LOAD_MS = 400;
+    const CHILD_MS = 30_000;
+    const CASE_MS = 2 * CHILD_MS;
+    const realDist = path.join(repoRoot, 'dist');
+    const sqliteEntry = createRequire(import.meta.url).resolve('better-sqlite3');
+    const CHAIN_COLUMNS = ['ledger_id', 'epoch', 'seq', 'prev_hash', 'content_digest', 'row_hash'];
+
+    const reexport = (rel: string): string =>
+      `export * from ${JSON.stringify(pathToFileURL(path.join(realDist, rel)).href)};\n`;
+
+    /** A package holding a copy of the shipped writer and a variant dist. */
+    function buildPackage(variant: Variant): string {
+      const pkg = path.join(tempDir, `pkg-${variant}`);
+      fs.mkdirSync(path.join(pkg, 'scripts'), { recursive: true });
+      fs.writeFileSync(path.join(pkg, 'package.json'), '{ "type": "module" }\n');
+      fs.cpSync(path.join(repoRoot, 'scripts', 'lib'), path.join(pkg, 'scripts', 'lib'), { recursive: true });
+      if (variant === 'no-dist') return pkg;
+
+      const write = (rel: string, body: string): void => {
+        const file = path.join(pkg, 'dist', rel);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, body);
+      };
+      write('database/init.js', reexport('database/init.js'));
+      write('defence/disposition.js', reexport('defence/disposition.js'));
+      write('defence/form-classifier.js', reexport('defence/form-classifier.js'));
+      write('defence/sensitivity/pii.js', reexport('defence/sensitivity/pii.js'));
+      write(
+        'defence/firewall/memory-directive-policy.js',
+        'export function detectMemoryDirective() { return { detected: false, patterns: [] }; }\n',
+      );
+      write(
+        'defence/firewall/provenance-policy.js',
+        'export function detectNonAuthoritativeInstruction(text) {\n'
+        + `  return String(text).includes(${JSON.stringify(MARKER)})\n`
+        + "    ? { detected: true, patterns: ['sc1140_fixture'] }\n"
+        + '    : { detected: false, patterns: [] };\n'
+        + '}\n',
+      );
+      write(
+        'defence/pipeline.js',
+        variant === 'pipeline-throws'
+          ? "export function runDefencePipeline() { throw new Error('sc1140 fixture pipeline fault'); }\n"
+          : reexport('defence/pipeline.js'),
+      );
+      if (variant === 'slow-chain-writer') {
+        // The real chain module, but this copy of it finishes loading only
+        // after a timer. A call that does not wait for the load sees "no
+        // writer" for the whole of that window.
+        write(
+          'defence/ledger/chain.js',
+          `await new Promise((done) => setTimeout(done, ${SLOW_CHAIN_LOAD_MS}));\n`
+          + reexport('defence/ledger/chain.js'),
+        );
+      } else if (variant !== 'no-chain-writer') {
+        write('defence/ledger/chain.js', reexport('defence/ledger/chain.js'));
+      }
+      return pkg;
+    }
+
+    /**
+     * Run the shipped writer in its own process against `dbPath`: once for one
+     * `content`, or, given several, as calls that all start before any of them
+     * has finished (one `Promise.all`, one process, one database handle).
+     */
+    function runWriter(variant: Variant, content: string | string[]): { stderr: string } {
+      const contents = Array.isArray(content) ? content : [content];
+      const pkg = buildPackage(variant);
+      const home = path.join(tempDir, `home-${variant}`);
+      const configDir = path.join(home, '.shieldcortex');
+      const auditDir = path.join(configDir, 'audit');
+      fs.mkdirSync(auditDir, { recursive: true, mode: 0o700 });
+
+      fs.writeFileSync(
+        path.join(pkg, 'netguard.mjs'),
+        "globalThis.fetch = async () => { throw new Error('netguard: no outbound fetch in this test'); };\n",
+      );
+      const probe = path.join(pkg, 'probe.mjs');
+      fs.writeFileSync(
+        probe,
+        "import './netguard.mjs';\n"
+        + "import { createRequire } from 'module';\n"
+        + "import { saveAutoExtractedMemory } from './scripts/lib/save-memory.mjs';\n"
+        + 'const [sqliteEntry, dbPath, ...contents] = process.argv.slice(2);\n'
+        + 'const Database = createRequire(import.meta.url)(sqliteEntry);\n'
+        + 'const db = new Database(dbPath);\n'
+        + 'await Promise.all(contents.map((content) => saveAutoExtractedMemory(db, {\n'
+        + "  title: 'Queue design note', content, category: 'note', salience: 0.6, tags: ['auto-extracted'],\n"
+        + "}, 'sc1140', { source: 'session-end-hook' })));\n"
+        + 'db.close();\n'
+        + 'process.exit(0);\n',
+      );
+
+      const env: Record<string, string | undefined> = { ...process.env };
+      for (const key of Object.keys(env)) {
+        if (/^(https?|all|no)_proxy$/i.test(key)) delete env[key];
+      }
+      env.HOME = home;
+      env.USERPROFILE = home;
+      env.SHIELDCORTEX_CONFIG_DIR = configDir;
+      env.SHIELDCORTEX_AUDIT_DIR = auditDir;
+
+      const res = spawnSync(process.execPath, [probe, sqliteEntry, dbPath, ...contents], {
+        cwd: pkg,
+        env,
+        encoding: 'utf-8',
+        timeout: CHILD_MS,
+      });
+      if (res.status !== 0) {
+        throw new Error(
+          `writer child failed (status ${res.status}, signal ${res.signal})\nstdout: ${res.stdout}\nstderr: ${res.stderr}`,
+        );
+      }
+      return { stderr: res.stderr };
+    }
+
+    function startChain(): void {
+      initDatabase(dbPath);
+      closeDatabase();
+    }
+
+    function memoryCount(): number {
+      return (db.prepare('SELECT COUNT(*) AS c FROM memories').get() as { c: number }).c;
+    }
+
+    function expectChained(row: Record<string, unknown>): void {
+      expect(row.ledger_id).not.toBeNull();
+      expect(row.epoch).not.toBeNull();
+      expect(row.seq).not.toBeNull();
+      for (const col of ['prev_hash', 'content_digest', 'row_hash']) {
+        expect(row[col]).toMatch(/^[0-9a-f]{64}$/);
+      }
+    }
+
+    /** The values the hook row had before it was chained; they must not change. */
+    function expectUnchangedShape(row: Record<string, unknown>): void {
+      expect(row.firewall_result).toBe('BLOCK');
+      expect(row.source_identifier).toBe('session-end-hook');
+      expect(row.operation).toBeNull();
+      expect(row.content_hash).toBeNull();
+      expect(row.source_attested).toBeNull();
+    }
+
+    it('chain started, pipeline threw: the fallback row is chained and verify stays consistent', () => {
+      startChain();
+      expect(verifyLedger(db).status).toBe('consistent');
+
+      const { stderr: childStderr } = runWriter('pipeline-throws', 'Compaction now runs before the index rebuild.');
+      expect(childStderr).toContain('dropped (pipeline error)');
+
+      expect(memoryCount()).toBe(0);
+      const rows = auditRows();
+      expect(rows).toHaveLength(1);
+      expect(rows[0].source_type).toBe('hook');
+      expect(rows[0].reason).toBe('pipeline_error: sc1140 fixture pipeline fault');
+      expectUnchangedShape(rows[0]);
+      expectChained(rows[0]);
+      const meta = db.prepare('SELECT head_seq, head_hash FROM ledger_meta WHERE id = 1').get() as Record<string, unknown>;
+      expect(meta.head_seq).toBe(rows[0].seq);
+      expect(meta.head_hash).toBe(rows[0].row_hash);
+
+      const report = verifyLedger(db);
+      expect(report.problems).toEqual([]);
+      expect(report.status).toBe('consistent');
+      // Written, so nothing is counted as lost.
+      expect(lossRecord()).toEqual([]);
+      expect(unwrittenHookAuditRowCount(report)).toBeNull();
+    }, CASE_MS);
+
+    it('chain started, two overlapping first calls in one process: both rows are chained and linked', () => {
+      startChain();
+      const before = verifyLedger(db);
+      expect(auditRows()).toHaveLength(0);
+
+      // Both calls start before either has loaded the chain writer, and the
+      // writer takes SLOW_CHAIN_LOAD_MS to load. Each call must wait for that
+      // load rather than conclude there is no writer.
+      const { stderr: childStderr } = runWriter('slow-chain-writer', [
+        `First overlapping note. ${MARKER}`,
+        `Second overlapping note. ${MARKER}`,
+      ]);
+      expect(childStderr.match(/refused \(non_authoritative_instruction/g)).toHaveLength(2);
+      expect(childStderr).not.toContain('audit row not written');
+
+      expect(memoryCount()).toBe(0);
+      const rows = auditRows();
+      expect(rows).toHaveLength(2);
+      for (const row of rows) {
+        expect(row.source_type).toBe('memory_candidate');
+        expect(row.reason).toBe(REFUSAL_REASON);
+        expectUnchangedShape(row);
+        expectChained(row);
+      }
+      expect(rows[1].seq).toBe(Number(rows[0].seq) + 1);
+      expect(rows[1].prev_hash).toBe(rows[0].row_hash);
+
+      const report = verifyLedger(db);
+      expect(report.problems).toEqual([]);
+      expect(report.status).toBe('consistent');
+      expect(report.chainedRows).toBe(before.chainedRows + 2);
+      // Neither call lost its row.
+      expect(lossRecord()).toEqual([]);
+      expect(unwrittenHookAuditRowCount(report)).toBeNull();
+    }, CASE_MS);
+
+    it('chain started, two overlapping first calls, chain writer not loadable: no raw row, and each loss is counted once', async () => {
+      startChain();
+      const before = verifyLedger(db);
+      const headBefore = db.prepare('SELECT head_seq, head_hash FROM ledger_meta WHERE id = 1').get();
+
+      const { stderr: childStderr } = runWriter('no-chain-writer', [
+        `First overlapping note. ${MARKER}`,
+        `Second overlapping note. ${MARKER}`,
+      ]);
+      expect(childStderr.match(/refused \(/g)).toHaveLength(2);
+      expect(childStderr.match(/audit row not written: the chained ledger has started/g)).toHaveLength(2);
+
+      // No row of any kind, chained or raw, and the chain did not move.
+      expect(memoryCount()).toBe(0);
+      expect(auditRows()).toHaveLength(0);
+      expect(db.prepare('SELECT head_seq, head_hash FROM ledger_meta WHERE id = 1').get()).toEqual(headBefore);
+
+      // One count per call: two calls, two losses, one reason.
+      expect(lossRecord()).toEqual([{ reason_class: 'chain-writer-unavailable', count: 2 }]);
+
+      const report = verifyLedger(db);
+      expect(report.problems).toEqual([]);
+      expect(report.status).toBe('consistent');
+      expect(report.chainedRows).toBe(before.chainedRows);
+      expect(unwrittenHookAuditRowCount(report)).toBe(2);
+
+      // The loss outlives the hook process and doctor shows it.
+      const doctor = await checkChainedLedger({ dbPath });
+      expect(doctor.status).toBe('warn');
+      expect(doctor.message).toContain('2 hook audit row(s) not written');
+    }, CASE_MS);
+
+    describe('no ledger tables at all (older schema): the row is still written', () => {
+      const LEDGER_TABLES = ['ledger_meta', 'ledger_marker', 'ledger_skeleton'];
+
+      function dropLedgerTables(): void {
+        for (const table of LEDGER_TABLES) db.exec(`DROP TABLE IF EXISTS ${table}`);
+        const left = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'ledger!_%' ESCAPE '!'").all();
+        expect(left).toEqual([]);
+      }
+
+      function expectOneRawFallbackRow(): void {
+        const rows = auditRows();
+        expect(rows).toHaveLength(1);
+        expect(rows[0].source_type).toBe('hook');
+        expect(rows[0].reason).toBe('defence_pipeline_unavailable: dist build missing');
+        expectUnchangedShape(rows[0]);
+        for (const col of CHAIN_COLUMNS) expect(rows[0][col]).toBeNull();
+        // Nothing was lost, and the writer did not create a ledger table.
+        expect(lossRecord()).toEqual([]);
+        expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'ledger!_%' ESCAPE '!'").all()).toEqual([]);
+        const report = verifyLedger(db);
+        expect(report.status).toBe('unchained');
+        expect(report.problems.map((p) => p.kind)).not.toContain('unchained-row-after-start');
+      }
+
+      it('the shipped hook with no dist build', () => {
+        dropLedgerTables();
+        const { stderr: childStderr } = runWriter('no-dist', 'Retry budgets moved into the scheduler.');
+        expect(childStderr).toContain('dropped (defence pipeline unavailable)');
+        expect(childStderr).not.toContain('audit row not written');
+        expect(memoryCount()).toBe(0);
+        expectOneRawFallbackRow();
+      }, CASE_MS);
+
+      it('with the chain writer loaded', () => {
+        dropLedgerTables();
+        expect(() => __writeBlockAuditForTests(db, FALLBACK_FIELDS, { insertChainedAuditRow, noteAuditWriteFailure })).not.toThrow();
+        expect(stderr.join('')).not.toContain('audit row not written');
+        expectOneRawFallbackRow();
+      });
+
+      it('with no chain writer', () => {
+        dropLedgerTables();
+        expect(() => __writeBlockAuditForTests(db, FALLBACK_FIELDS, null)).not.toThrow();
+        expect(stderr.join('')).not.toContain('audit row not written');
+        expectOneRawFallbackRow();
+      });
     });
   });
 });

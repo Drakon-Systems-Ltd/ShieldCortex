@@ -151,6 +151,68 @@ describe('hook plane attestation', () => {
     }
   });
 
+  it('the chained hook audit row keeps the same values, and no plain INSERT follows the chained write (#1140 source pin)', () => {
+    // writeBlockAudit builds the row's values ONCE and hands that one object to
+    // both writers: the chained writer, and the plain INSERT used only before a
+    // chain exists. So the no-source_attested rule has to hold for that object
+    // too. `operation` and `content_hash` stay absent as well: this row
+    // describes no stored content.
+    // Textual pin on the shipped .mjs.
+    const src = fs.readFileSync(path.join(repoRoot, 'scripts', 'lib', 'save-memory.mjs'), 'utf-8');
+    const fnStart = src.indexOf('function writeBlockAudit');
+    expect(fnStart).toBeGreaterThan(-1);
+    const fnBody = src.slice(fnStart, src.indexOf('\n}', fnStart));
+
+    const valuesStart = fnBody.indexOf('const values = {');
+    expect(valuesStart).toBeGreaterThan(-1);
+    const valuesEnd = fnBody.indexOf('};', valuesStart);
+    expect(valuesEnd).toBeGreaterThan(valuesStart);
+    const valuesObj = fnBody.slice(valuesStart, valuesEnd);
+    for (const column of ['source_attested', 'operation', 'content_hash']) {
+      expect(valuesObj).not.toContain(column);
+    }
+    // Nothing adds a key to the object after it is built.
+    expect(fnBody).not.toMatch(/\bvalues\.[A-Za-z_]+\s*=[^=]/);
+    expect(fnBody).not.toMatch(/\bvalues\[[^\]]+\]\s*=[^=]/);
+    expect(fnBody).not.toContain('Object.assign(values');
+
+    // The chained writer gets exactly that object.
+    const chainedCall = 'chain.insertChainedAuditRow(db, values);';
+    const chainedWrite = fnBody.indexOf(chainedCall);
+    expect(chainedWrite).toBeGreaterThan(valuesEnd);
+    expect(fnBody.split('insertChainedAuditRow(db,')).toHaveLength(2);
+
+    // The plain INSERT takes its columns from the same object, so it cannot
+    // carry a column the chained row does not.
+    const insertStart = fnBody.indexOf('INSERT INTO defence_audit');
+    expect(insertStart).toBeGreaterThan(chainedWrite);
+    const insertStmt = fnBody.slice(fnBody.lastIndexOf('const cols', insertStart), fnBody.indexOf(').run(', insertStart) + ').run(values)'.length);
+    expect(insertStmt).toContain('const cols = Object.keys(values);');
+    expect(insertStmt).toContain('${cols.join(\', \')}');
+    expect(insertStmt).toContain(').run(values)');
+
+    // No unchained fallback after a chained write: the branch that holds the
+    // chained write leaves the function, whether the append worked or threw,
+    // before the plain INSERT can be reached.
+    const afterChained = fnBody.slice(chainedWrite + chainedCall.length, insertStart);
+    const branchExit = afterChained.indexOf('\n    return;\n  }\n');
+    expect(branchExit).toBeGreaterThan(-1);
+    // Nothing between the chained write and that exit writes an audit row.
+    expect(afterChained.slice(0, branchExit)).not.toMatch(/INSERT\s+INTO/i);
+    expect(afterChained.slice(0, branchExit)).not.toContain('.run(');
+
+    // After that exit, the plain INSERT sits behind the started-chain check,
+    // in the same transaction: a started chain returns before the INSERT.
+    const guarded = afterChained.slice(branchExit);
+    const startedRead = guarded.indexOf('started = hasChainStarted(db);');
+    const startedExit = guarded.indexOf("return 'chain-writer-unavailable';");
+    expect(startedRead).toBeGreaterThan(-1);
+    expect(startedExit).toBeGreaterThan(startedRead);
+    expect(guarded.slice(startedRead, startedExit)).toContain('if (started) {');
+    expect(guarded).toContain('db.transaction(() => {');
+    expect(fnBody.indexOf('}).immediate();')).toBeGreaterThan(insertStart);
+  });
+
   it('emitRecallAudit stamps attested=1 (hook:recall-defence is a code literal)', () => {
     const captured: Array<Record<string, unknown>> = [];
     const fakeLogAudit = jest.fn((entry: Record<string, unknown>) => {
