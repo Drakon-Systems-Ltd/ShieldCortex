@@ -287,7 +287,7 @@ What this does not cover:
 
 ## Legacy unchained hook rows
 
-ShieldCortex 5.22.2 and earlier wrote the hook's audit row for a refused auto-capture (and for a hook whose defence pipeline could not run) without chain columns. On a database whose chain had started, `shieldcortex ledger verify` reports those rows as `unchained-row-after-start`.
+ShieldCortex 5.24.0 and earlier wrote the hook's audit row for a refused auto-capture (and for a hook whose defence pipeline could not run) without chain columns. On a database whose chain had started, `shieldcortex ledger verify` reports those rows as `unchained-row-after-start`.
 
 From the next release the hook writes those rows into the chain, and `ledger verify` recognises rows of the old writer's exact shape: every chain column empty, a `BLOCK` with the writer's fixed values, a hook source (`session-end-hook`, `pre-compact-hook`, `stop-hook` or `hook`), and a reason that starts `Refused auto-capture:`, `pipeline_error:` or is `defence_pipeline_unavailable: dist build missing`. The reason prefixes are matched case-exactly, and a row with no reason is not matched. It lists them with cause `legacy-unchained-hook-row` and their row ids.
 
