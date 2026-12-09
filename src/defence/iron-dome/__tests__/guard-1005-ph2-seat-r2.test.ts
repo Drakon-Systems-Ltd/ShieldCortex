@@ -77,7 +77,7 @@ describe('#1005 phase 2 r2 seat pins', () => {
     it.each<Row>([
       ["awk-grep-syntax", "gawk 'BEGIN { addr=\"/inet/tcp/example\"; print \"docs\" ~ /[addr |& getline status]/, \"example\" ~ /[pipe | status]/ }'", V('allow', 'benign', [])], // Sol rev2 gawk
       ["awk-status-pattern", "gawk 'BEGIN { addr=\"/inet/tcp/0/localhost/8087\"; print \"ping\" |& addr; addr |& getline status; close(addr); if (status ~ /[| status]/) print \"healthy\" }'", V('allow', 'benign', [])], // Sol rev2 gawk
-      ["gawk-unterminated-regex", "gawk 'BEGIN{s=\"/inet/tcp/0/192.0.2.1/1\"; s |& getline c; if (c ~ /abc) system(c)}'", V('allow', 'benign', [])], // G4: an unterminated regex literal is no evidence
+      ["gawk-unterminated-regex", "gawk 'BEGIN{s=\"/inet/tcp/0/192.0.2.1/1\"; s |& getline c; if (c ~ /abc) system(c)}'", V('allow', 'benign', [])], // G4: equals main (this subset has no gawk rule)
     ])('%s', (_id, command, expected) => {
       expect(verdictOf(command)).toEqual(expected);
     });
