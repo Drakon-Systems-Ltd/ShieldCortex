@@ -4,7 +4,7 @@
 
 export const EMBEDDED_OPENCLAW_PLUGIN_MANIFEST: Readonly<Record<string, unknown>> = {
   "id": "shieldcortex-realtime",
-  "version": "5.24.0",
+  "version": "5.25.0",
   "name": "ShieldCortex Real-time Scanner",
   "description": "Real-time defence scanning on LLM input, memory extraction on LLM output, and active tool call interception with approval gating.",
   "kind": null,
@@ -594,7 +594,7 @@ export const EMBEDDED_OPENCLAW_PLUGIN_MANIFEST: Readonly<Record<string, unknown>
 /** From the plugin package.json, exactly the compared keys: `name`, `version`, `openclaw`. */
 export const EMBEDDED_OPENCLAW_PLUGIN_PACKAGE: Readonly<{ name: string; version: string; openclaw: Record<string, unknown> }> = {
   "name": "@drakon-systems/shieldcortex-realtime",
-  "version": "5.24.0",
+  "version": "5.25.0",
   "openclaw": {
     "extensions": [
       "./dist/index.js"
