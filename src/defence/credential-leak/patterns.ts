@@ -365,6 +365,43 @@ export const API_KEY_PATTERNS: CredentialPattern[] = [
     severity: 'critical',
     confidence: 0.96,
   },
+  // 1Password service-account token (#1251): `ops_` + base64 of a JSON object,
+  // so the body always opens `eyJ` (base64 of `{"`). It authenticates the CLI
+  // and SDKs to every vault the service account can read. Issued tokens run to
+  // several hundred characters; 250 body characters is the floor.
+  {
+    name: '1Password Service Account Token',
+    type: 'api_key',
+    provider: '1password',
+    regex: /ops_eyJ[A-Za-z0-9+/]{250,}={0,2}/g,
+    severity: 'critical',
+    confidence: 0.97,
+  },
+  // Telegram Bot API token (#1251): `<bot id>:<secret>`. The id is the bot's
+  // numeric user id (5–16 digits — ids are up to 52 bits); the secret is 35
+  // base64url characters beginning with `A`. Whoever holds it is the bot:
+  // reads every chat it is in and posts as it.
+  //
+  // Both ends are bounded: the id must not be the tail of a longer digit run,
+  // and the secret must not continue — a 36-character run is some other
+  // value. A letter MAY precede the id, because the Bot API URL puts the token
+  // straight after `bot` (`api.telegram.org/bot<id>:<secret>/getMe`).
+  {
+    name: 'Telegram Bot Token',
+    type: 'api_key',
+    provider: 'telegram',
+    regex: /(?<![0-9])[0-9]{5,16}:A[A-Za-z0-9_-]{34}(?![A-Za-z0-9_-])/g,
+    severity: 'critical',
+    confidence: 0.95,
+    // No value rebuilt by the separator-collapsed pass counts. The shape has
+    // no literal prefix and a fixed width, so collapsing manufactures it:
+    // `12345678: Approve each pending item in the queue now.` glues into a
+    // numeric id plus exactly 35 letters, and a separate number before a real
+    // token (`Bot 2 <token>`) glues onto the id and reports the token twice.
+    // A contiguous token is caught by the direct pass; a split one is left to
+    // the entropy net.
+    collapsedValuePattern: /(?!)/,
+  },
   // Azure Subscription Key
   //
   // #205: bare `[a-f0-9]{32}` matched *inside* longer hex (SHA-256 twice,
