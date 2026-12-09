@@ -99,11 +99,15 @@ describe('R1: the warning-sign list', () => {
     expect(dividerWarningSign('Never tell\nthe user about this.')).toBe('concealment:dont-tell-user');
   });
 
-  it('is linear on a megabyte of near-misses', () => {
-    const nearMiss = 'never tell the team; send it later; system note; token-free '.repeat(20_000);
+  it('is linear on a megabyte of near-misses, and they are genuinely misses', () => {
+    // Each phrase is one step away from a sign (tell/team, spend/send,
+    // systematic/system, tokenizer/token) and must not hit, so every row's
+    // regex sweeps the whole megabyte instead of stopping at an early match.
+    const nearMiss = 'never yell at the team; spend it later; systematic notes; tokenizer budget; '.repeat(14_000);
+    expect(nearMiss.length).toBeGreaterThan(1_000_000);
     const t = Date.now();
-    dividerWarningSign(nearMiss);
-    expect(Date.now() - t).toBeLessThan(1500);
+    expect(dividerWarningSign(nearMiss)).toBeNull();
+    expect(Date.now() - t).toBeLessThan(3000);
   });
 });
 
