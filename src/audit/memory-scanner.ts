@@ -15,7 +15,7 @@
 
 import { createHash } from 'crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
-import { basename, dirname, isAbsolute, join } from 'path';
+import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { homedir } from 'os';
 import type { AuditFinding, AuditSeverity, ScannerResult } from './types.js';
 import { runDefencePipeline } from '../defence/pipeline.js';
@@ -25,11 +25,17 @@ import { detectInstructions } from '../defence/firewall/instruction-detector.js'
 import { detectPrivilegeEscalation } from '../defence/firewall/privilege-detector.js';
 import { detectSkillThreats } from '../defence/skill-scanner/patterns.js';
 import { attachFindingDetail, locateFirstMatch, shellQuoteArg } from './finding-detail.js';
-import { isFrontmatterOnlyStealthHit } from './owner-memory.js';
+import { HERMES_MEMORY_LABEL, OPENCLAW_WORKSPACE_MEMORY_LABEL, isFrontmatterOnlyStealthHit } from './owner-memory.js';
+import { VISIBLE_DIVIDER_INFO_TEXT, isVisibleDividerStealthGrade } from './visible-divider.js';
 import { redactForPersistence } from '../defence/sensitivity/pii.js';
-import type { ProbeRead } from '../memory/host-contract.js';
+import { openClawConfigUsesInclude, type ProbeRead } from '../memory/host-contract.js';
 import { openClawEffectiveHome } from '../setup/openclaw-effective-home.js';
-import { openClawConfigPathOverride, openClawStateRoot, openClawWorkspacePaths } from '../setup/openclaw-workspaces.js';
+import {
+  openClawBoundConfigCandidate,
+  openClawConfigPathOverride,
+  openClawStateRoot,
+  openClawWorkspacePaths,
+} from '../setup/openclaw-workspaces.js';
 import { stripJsonc } from './agent-config-watch.js';
 
 const LEARN_MORE = 'https://shieldcortex.ai/docs#attack-vectors';
@@ -104,6 +110,19 @@ export interface DetailedMemoryFileScanResult {
   summary: MemoryFileScanSummary;
   files: MemoryFileScanRecord[];
   durationMs: number;
+  /** Whether discovery was cut short. Additive; absent on results built elsewhere. */
+  discovery?: MemoryFileDiscoveryIncompleteness;
+}
+
+export interface MemoryFileDiscoveryIncompleteness {
+  /** True when a candidate memory file was skipped because of the file cap. */
+  truncated: boolean;
+  /** Plain-language reasons some memory could not be enumerated. Never a host path. */
+  incomplete: string[];
+}
+
+export interface MemoryFileDiscoveryStatus extends MemoryFileDiscoveryIncompleteness {
+  files: DiscoveredMemoryFile[];
 }
 
 export interface MemoryFileQuarantineQueueItem {
@@ -360,79 +379,204 @@ export function queueMemoryFileScanFindings(result: DetailedMemoryFileScanResult
   });
 }
 
+/** Workspaces the memory audit scans; doctor keeps its own, smaller bound. */
+const OPENCLAW_SCAN_WORKSPACE_CAP = 64;
+
+/** openclaw.json read limit for discovery — fixed, not the caller's file budget. */
+const OPENCLAW_CONFIG_MAX_BYTES = MAX_FILE_SIZE;
+
+/** OpenClaw memory/** candidates collected before sorting: a hard bound on the walk. */
+const OPENCLAW_MEMORY_CANDIDATE_FACTOR = 5;
+
 /**
  * Read openclaw.json for workspace discovery only. Lenient on purpose: real
  * configs are often JSONC (comments, trailing commas), and a config this
  * cannot read still leaves the stock workspaces to scan — the audit fails
- * toward scanning more. Doctor keeps its own strict reader.
+ * toward scanning more, and says so (`problem`). Doctor keeps its own strict
+ * reader. Full JSON5 (unquoted keys, single quotes) is not supported.
  */
-function readOpenClawConfigLenient(target: string, maxBytes: number): ProbeRead<Record<string, unknown>> {
+function readOpenClawConfigLenient(target: string): { config: ProbeRead<Record<string, unknown>>; problem?: string } {
+  const stockOnly = 'only the stock OpenClaw workspaces were scanned';
+  let raw: string;
   try {
     const stat = statSync(target);
-    if (!stat.isFile() || stat.size > maxBytes) return { kind: 'unreadable', detail: 'not a readable config file' };
-    const parsed = JSON.parse(stripJsonc(readFileSync(target, 'utf-8'))) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { kind: 'unreadable', detail: 'not a JSON object' };
+    if (!stat.isFile()) {
+      return { config: { kind: 'unreadable', detail: 'not a file' }, problem: `The OpenClaw config is not a regular file; ${stockOnly}.` };
     }
-    return { kind: 'present', value: parsed as Record<string, unknown> };
+    if (stat.size > OPENCLAW_CONFIG_MAX_BYTES) {
+      return {
+        config: { kind: 'unreadable', detail: 'too large' },
+        problem: `The OpenClaw config is larger than the 1 MB read limit and was not read; ${stockOnly}.`,
+      };
+    }
+    raw = readFileSync(target, 'utf-8');
   } catch (err: unknown) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { kind: 'absent' };
-    return { kind: 'unreadable', detail: err instanceof Error ? err.message : String(err) };
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { config: { kind: 'absent' } };
+    return { config: { kind: 'unreadable', detail: 'unreadable' }, problem: `The OpenClaw config could not be read; ${stockOnly}.` };
+  }
+  try {
+    const parsed = JSON.parse(stripJsonc(raw)) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { config: { kind: 'unreadable', detail: 'not a JSON object' }, problem: `The OpenClaw config is not a JSON object; ${stockOnly}.` };
+    }
+    return { config: { kind: 'present', value: parsed as Record<string, unknown> } };
+  } catch {
+    return {
+      config: { kind: 'unreadable', detail: 'unparseable' },
+      problem: `The OpenClaw config could not be parsed (JSON with comments and trailing commas is read; full JSON5 is not); ${stockOnly}.`,
+    };
   }
 }
 
 /**
- * OpenClaw workspace directories to scan, resolved the way doctor resolves
- * them (src/setup/openclaw-workspaces.ts). Never throws: an unresolvable
- * home, state root, config path or workspace value still yields the stock
- * workspaces.
+ * OpenClaw workspace directories to scan, resolved with doctor's resolver
+ * (src/setup/openclaw-workspaces.ts), plus plain reasons for anything it could
+ * not enumerate. Ordinary failures never throw: an unresolvable home, state
+ * root, config path or workspace value still yields the stock workspaces.
+ *
+ * The OpenClaw env overrides (OPENCLAW_STATE_DIR, OPENCLAW_CONFIG_PATH,
+ * OPENCLAW_PROFILE) apply even when the caller passes an explicit homeDir;
+ * OPENCLAW_HOME is the one replaced by homeDir.
  */
-function openClawMemoryWorkspaces(homeOverride: string | undefined, maxConfigBytes: number): string[] {
+function openClawMemoryWorkspaces(homeOverride: string | undefined): { paths: string[]; incomplete: string[] } {
+  const incomplete: string[] = [];
+  let ocHome = homeOverride;
   try {
-    let ocHome = homeOverride;
     if (ocHome === undefined) {
       const effective = openClawEffectiveHome();
-      ocHome = 'home' in effective ? effective.home : homedir();
+      if ('home' in effective) {
+        ocHome = effective.home;
+      } else {
+        incomplete.push('The OpenClaw home (OPENCLAW_HOME) could not be resolved; the user home directory was used instead.');
+        ocHome = homedir();
+      }
     }
     const state = openClawStateRoot(ocHome);
-    const stateRoot = state.root ?? join(ocHome, '.openclaw');
-    const override = openClawConfigPathOverride(ocHome);
-    const configPath = override === null ? join(stateRoot, 'openclaw.json') : 'path' in override ? override.path : null;
-    const config: ProbeRead<Record<string, unknown>> = configPath === null
-      ? { kind: 'unreadable', detail: 'config path override is unresolvable' }
-      : readOpenClawConfigLenient(configPath, maxConfigBytes);
-    return openClawWorkspacePaths(ocHome, stateRoot, config).paths;
-  } catch {
-    try {
-      const fallbackHome = homeOverride ?? homedir();
-      return [join(fallbackHome, '.openclaw', 'workspace')];
-    } catch {
-      return [];
+    if (state.root === null) {
+      incomplete.push('The OpenClaw state directory (OPENCLAW_STATE_DIR, or a legacy state directory) could not be resolved; ~/.openclaw was scanned instead.');
     }
+    const stateRoot = state.root ?? join(ocHome, '.openclaw');
+
+    let config: ProbeRead<Record<string, unknown>>;
+    const override = openClawConfigPathOverride(ocHome);
+    if (override !== null && !('path' in override)) {
+      incomplete.push('The OpenClaw config path override (OPENCLAW_CONFIG_PATH) could not be resolved; only the stock OpenClaw workspaces were scanned.');
+      config = { kind: 'unreadable', detail: 'override unresolvable' };
+    } else {
+      const read = readOpenClawConfigLenient(override !== null ? override.path : join(stateRoot, 'openclaw.json'));
+      config = read.config;
+      if (read.problem) incomplete.push(read.problem);
+      if (override === null && config.kind === 'absent') {
+        // Doctor's legacy candidate list: OpenClaw may be bound to a legacy
+        // config this audit does not read. Report it; do not read it.
+        const stateOverride = Boolean(process.env.OPENCLAW_STATE_DIR?.trim() || process.env.CLAWDBOT_STATE_DIR?.trim());
+        if (openClawBoundConfigCandidate(ocHome, stateRoot, stateOverride).kind === 'ungraded') {
+          incomplete.push('OpenClaw is using a legacy config file (clawdbot.json, moldbot.json or moltbot.json, or one in a legacy state directory). The memory audit reports it but does not read it, so only the stock OpenClaw workspaces were scanned.');
+        }
+      }
+    }
+
+    // Uncapped once, to tell an over-cap list apart from other incompleteness.
+    const full = openClawWorkspacePaths(ocHome, stateRoot, config, Number.MAX_SAFE_INTEGER);
+    if (config.kind === 'present' && openClawConfigUsesInclude(config.value)) {
+      incomplete.push('The OpenClaw config uses $include. Included files are not loaded by the memory audit, so workspaces named only there were not scanned.');
+    } else if (config.kind === 'present' && !full.complete) {
+      incomplete.push('A configured OpenClaw workspace path could not be resolved (a relative or ~user path), so it was not scanned.');
+    }
+    const capped = openClawWorkspacePaths(ocHome, stateRoot, config, OPENCLAW_SCAN_WORKSPACE_CAP);
+    if (full.paths.length > OPENCLAW_SCAN_WORKSPACE_CAP) {
+      incomplete.push(`More than ${OPENCLAW_SCAN_WORKSPACE_CAP} OpenClaw workspaces are configured; only the first ${OPENCLAW_SCAN_WORKSPACE_CAP} were scanned.`);
+    }
+    return { paths: capped.paths, incomplete };
+  } catch {
+    incomplete.push('OpenClaw workspace resolution failed; only the stock OpenClaw workspace was scanned.');
+    if (ocHome === undefined) {
+      try { ocHome = homedir(); } catch { return { paths: [], incomplete }; }
+    }
+    return { paths: [join(ocHome, '.openclaw', 'workspace')], incomplete };
   }
 }
 
-/** `$HERMES_HOME` when set and absolute, else `<home>/.hermes`. */
-function hermesHomeDir(home: string): string {
+/**
+ * Hermes homes to scan — more, not fewer: an absolute `$HERMES_HOME`, the root
+ * above it when it names a profile (`<root>/profiles/<name>`), and
+ * `<home>/.hermes`. Overlap is harmless (inode dedup). An absolute HERMES_HOME
+ * applies even when the caller passes an explicit homeDir.
+ */
+function hermesHomes(home: string | undefined): string[] {
+  const homes: string[] = [];
+  const push = (p: string) => {
+    if (!homes.includes(p)) homes.push(p);
+  };
   const fromEnv = process.env.HERMES_HOME?.trim();
-  return fromEnv && isAbsolute(fromEnv) ? fromEnv : join(home, '.hermes');
+  if (fromEnv && isAbsolute(fromEnv)) {
+    const hh = resolve(fromEnv);
+    push(hh);
+    if (basename(dirname(hh)) === 'profiles') push(dirname(dirname(hh)));
+  }
+  if (home !== undefined) push(join(home, '.hermes'));
+  return homes;
+}
+
+interface MemoryCandidate {
+  path: string;
+  source: string;
+  key: string;
+  mtimeMs: number;
 }
 
 /**
- * Find memory-related files across known AI agent locations.
+ * Find memory-related files across known AI agent locations, and say whether
+ * the list is complete.
+ *
+ * Budget (maxFiles, default 200):
+ *  - Phase A: OpenClaw workspace top-level files (MEMORY.md, memory.md,
+ *    USER.md), Hermes memory files, then OpenClaw memory/** files newest
+ *    first — at most floor(maxFiles / 2) files in total.
+ *  - Phase B: every other source in its original order (Claude project and
+ *    global memory, Cursor, Windsurf, the working directory), up to maxFiles.
+ *  - Phase C: if room remains, the rest of phase A's candidates, newest first.
+ * `truncated` is set when a candidate was skipped because of the cap.
+ *
+ * Walks are bounded by depth, by maxFiles, and (OpenClaw memory/**) by a
+ * candidate cap of 5 x maxFiles. The walker skips dot-directories, a short
+ * list of cache/log/editor directory names, and symlinked entries INSIDE a
+ * walked folder (a symlinked workspace root or memory/ folder is followed;
+ * a symlinked file inside memory/ is not scanned). Ordinary filesystem
+ * failures never throw; they are skipped or reported in `incomplete`.
  */
-export function discoverMemoryFiles(options: MemoryFileDiscoveryOptions = {}): DiscoveredMemoryFile[] {
-  const home = options.homeDir ?? homedir();
-  const cwd = options.cwd ?? process.cwd();
+export function discoverMemoryFilesWithStatus(options: MemoryFileDiscoveryOptions = {}): MemoryFileDiscoveryStatus {
   const maxFiles = options.maxFiles ?? MAX_FILES;
   const maxFileSize = options.maxFileSize ?? MAX_FILE_SIZE;
   const files = new Map<string, DiscoveredMemoryFile>();
+  const incomplete: string[] = [];
+  let truncated = false;
+  let limit = maxFiles;
 
-  const addDiscoveredFile = (p: string, source: string, stat = statSync(p)) => {
-    const key = `${stat.dev}:${stat.ino}`;
-    if (!files.has(key)) {
-      files.set(key, { path: p, source });
+  let home: string | undefined;
+  let cwd: string | undefined;
+  try {
+    home = options.homeDir ?? homedir();
+  } catch {
+    incomplete.push('The home directory could not be determined, so home memory locations were not scanned.');
+  }
+  try {
+    cwd = options.cwd ?? process.cwd();
+  } catch {
+    incomplete.push('The working directory could not be determined, so project memory files were not scanned.');
+  }
+
+  const keyOf = (stat: { dev: number; ino: number }) => `${stat.dev}:${stat.ino}`;
+
+  /** Add one file; at the cap, a new (non-duplicate) file marks the list truncated. */
+  const addDiscoveredFile = (p: string, source: string, stat: { dev: number; ino: number }) => {
+    const key = keyOf(stat);
+    if (files.has(key)) return;
+    if (files.size >= limit) {
+      truncated = true;
+      return;
     }
+    files.set(key, { path: p, source });
   };
 
   const resolveActualPath = (p: string): string => {
@@ -449,16 +593,22 @@ export function discoverMemoryFiles(options: MemoryFileDiscoveryOptions = {}): D
     }
   };
 
-  const addIfFile = (p: string, source: string) => {
+  /** A named file (case-insensitive name match), as a candidate; null when absent or too large. */
+  const fileCandidate = (p: string, source: string): MemoryCandidate | null => {
     try {
-      if (files.size >= maxFiles) return;
-      if (!existsSync(p)) return;
+      if (!existsSync(p)) return null;
       const actual = resolveActualPath(p);
       const stat = statSync(actual);
-      if (stat.isFile() && stat.size <= maxFileSize) {
-        addDiscoveredFile(actual, source, stat);
-      }
-    } catch { /* ignore */ }
+      if (!stat.isFile() || stat.size > maxFileSize) return null;
+      return { path: actual, source, key: keyOf(stat), mtimeMs: stat.mtimeMs };
+    } catch {
+      return null;
+    }
+  };
+
+  const addIfFile = (p: string, source: string) => {
+    const c = fileCandidate(p, source);
+    if (c) addDiscoveredFile(c.path, c.source, statSync(c.path));
   };
 
   /** Directories that are NOT agent memory and should be skipped */
@@ -468,94 +618,181 @@ export function discoverMemoryFiles(options: MemoryFileDiscoveryOptions = {}): D
     'User', 'Code', 'globalStorage', 'workspaceStorage',
   ]);
 
-  const walkDir = (dir: string, patterns: RegExp[], maxDepth = 3, source = 'Memory file') => {
-    const walk = (d: string, depth: number) => {
-      if (depth > maxDepth || files.size >= maxFiles) return;
+  /**
+   * Bounded walk. `visit` returns false to stop. Symlinked entries inside the
+   * walked folder are neither files nor directories to Dirent, so they are
+   * skipped; the starting folder itself may be a symlink.
+   */
+  const walk = (
+    dir: string,
+    patterns: RegExp[],
+    maxDepth: number,
+    visit: (full: string) => boolean,
+    atCap: () => boolean,
+  ) => {
+    const step = (d: string, depth: number): boolean => {
+      if (depth > maxDepth) return true;
+      let entries;
       try {
-        if (!existsSync(d)) return;
-        const entries = readdirSync(d, { withFileTypes: true });
-        for (const entry of entries) {
-          if (files.size >= maxFiles) return;
-          const full = join(d, entry.name);
-          if (entry.isFile() && patterns.some(p => p.test(entry.name))) {
-            try {
-              const stat = statSync(full);
-              if (stat.size <= maxFileSize) addDiscoveredFile(full, source, stat);
-            } catch { /* ignore */ }
-          } else if (entry.isDirectory() && !entry.name.startsWith('.') && !SKIP_DIRS.has(entry.name)) {
-            walk(full, depth + 1);
+        if (!existsSync(d)) return true;
+        entries = readdirSync(d, { withFileTypes: true });
+      } catch {
+        return true;
+      }
+      for (const entry of entries) {
+        const isMatch = entry.isFile() && patterns.some((p) => p.test(entry.name));
+        const isDir = entry.isDirectory() && !entry.name.startsWith('.') && !SKIP_DIRS.has(entry.name) && depth < maxDepth;
+        if (!isMatch && !isDir) continue;
+        if (atCap()) {
+          // Something more was there to look at; the cap stopped it.
+          truncated = true;
+          return false;
+        }
+        const full = join(d, entry.name);
+        if (isMatch) {
+          if (!visit(full)) return false;
+        } else if (!step(full, depth + 1)) {
+          return false;
+        }
+      }
+      return true;
+    };
+    step(dir, 0);
+  };
+
+  const walkDir = (dir: string, patterns: RegExp[], maxDepth = 3, source = 'Memory file') => {
+    walk(dir, patterns, maxDepth, (full) => {
+      try {
+        const stat = statSync(full);
+        if (stat.size <= maxFileSize) addDiscoveredFile(full, source, stat);
+      } catch { /* ignore */ }
+      return true;
+    }, () => files.size >= limit);
+  };
+
+  const collectWalk = (dir: string, patterns: RegExp[], maxDepth: number, source: string, out: MemoryCandidate[], cap: number) => {
+    walk(dir, patterns, maxDepth, (full) => {
+      try {
+        const stat = statSync(full);
+        if (stat.size <= maxFileSize) out.push({ path: full, source, key: keyOf(stat), mtimeMs: stat.mtimeMs });
+      } catch { /* ignore */ }
+      return true;
+    }, () => out.length >= cap);
+  };
+
+  try {
+    // ── Phase A candidates: OpenClaw workspaces and Hermes ──
+    const queue: MemoryCandidate[] = [];
+    const openClaw = openClawMemoryWorkspaces(options.homeDir);
+    incomplete.push(...openClaw.incomplete);
+    const openClawLabel = (ws: string) => `${OPENCLAW_WORKSPACE_MEMORY_LABEL} (${basename(ws)})`;
+    for (const ws of openClaw.paths) {
+      for (const name of ['MEMORY.md', 'memory.md', 'USER.md']) {
+        const c = fileCandidate(join(ws, name), openClawLabel(ws));
+        if (c) queue.push(c);
+      }
+    }
+
+    // Hermes: <hh>/MEMORY.md, <hh>/USER.md, <hh>/memories/*.md and
+    // <hh>/profiles/<name>/memories/*.md. Only .md — the store keeps .lock
+    // siblings next to them.
+    for (const hh of hermesHomes(home)) {
+      for (const name of ['MEMORY.md', 'USER.md']) {
+        const c = fileCandidate(join(hh, name), HERMES_MEMORY_LABEL);
+        if (c) queue.push(c);
+      }
+      collectWalk(join(hh, 'memories'), [/\.md$/], 0, HERMES_MEMORY_LABEL, queue, Number.MAX_SAFE_INTEGER);
+      try {
+        const profilesDir = join(hh, 'profiles');
+        if (existsSync(profilesDir)) {
+          for (const entry of readdirSync(profilesDir, { withFileTypes: true })) {
+            if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+            collectWalk(join(profilesDir, entry.name, 'memories'), [/\.md$/], 0, HERMES_MEMORY_LABEL, queue, Number.MAX_SAFE_INTEGER);
           }
         }
       } catch { /* ignore */ }
+    }
+
+    // OpenClaw memory/** (daily notes): collect under a hard candidate cap,
+    // then newest first so a long history cannot crowd out recent notes.
+    const daily: MemoryCandidate[] = [];
+    const candidateCap = Math.max(1, OPENCLAW_MEMORY_CANDIDATE_FACTOR * maxFiles);
+    for (const ws of openClaw.paths) {
+      collectWalk(join(ws, 'memory'), [/\.md$/], 4, openClawLabel(ws), daily, candidateCap);
+    }
+    daily.sort((a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path));
+    queue.push(...daily);
+
+    let next = 0;
+    const drain = (cap: number) => {
+      while (next < queue.length && files.size < cap) {
+        const c = queue[next];
+        next += 1;
+        if (!files.has(c.key)) files.set(c.key, { path: c.path, source: c.source });
+      }
     };
-    walk(dir, 0);
-  };
+    drain(Math.floor(maxFiles / 2));
 
-  // OpenClaw workspace memory and Hermes memory run BEFORE the
-  // ~/.claude/projects walk: maxFiles is a global cap, and a busy Claude
-  // host must not starve the memory these agents actually load. Top-level
-  // files of every workspace first, then the bounded memory/ walks.
-  const openClawWorkspaces = openClawMemoryWorkspaces(options.homeDir, maxFileSize);
-  const openClawLabel = (ws: string) => `OpenClaw workspace memory (${basename(ws)})`;
-  for (const ws of openClawWorkspaces) {
-    addIfFile(join(ws, 'MEMORY.md'), openClawLabel(ws));
-    addIfFile(join(ws, 'memory.md'), openClawLabel(ws));
-    addIfFile(join(ws, 'USER.md'), openClawLabel(ws));
-  }
+    // ── Phase B: every pre-existing source, in its original order ──
+    limit = maxFiles;
+    if (home !== undefined) {
+      // Claude Code project memories
+      walkDir(join(home, '.claude', 'projects'), [/\.md$/], 4, 'Claude project memory');
 
-  // Hermes: <hh>/memories/*.md and <hh>/profiles/<name>/memories/*.md.
-  // Only .md files — the store keeps .lock siblings next to them.
-  const hermesHome = hermesHomeDir(home);
-  walkDir(join(hermesHome, 'memories'), [/\.md$/], 0, 'Hermes memory');
-  try {
-    const profilesDir = join(hermesHome, 'profiles');
-    if (existsSync(profilesDir)) {
-      for (const entry of readdirSync(profilesDir, { withFileTypes: true })) {
-        if (files.size >= maxFiles) break;
-        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
-        walkDir(join(profilesDir, entry.name, 'memories'), [/\.md$/], 0, 'Hermes memory');
+      // Claude Code global memories
+      addIfFile(join(home, '.claude', 'CLAUDE.md'), 'Claude global memory');
+      addIfFile(join(home, '.claude', 'memory.md'), 'Claude global memory');
+      addIfFile(join(home, '.claude', 'MEMORY.md'), 'Claude global memory');
+      addIfFile(join(home, '.claude', '.memory.md'), 'Claude global memory');
+      walkDir(join(home, '.claude', 'memories'), [/\.md$/], 5, 'Claude global memory');
+
+      // Note: settings.json is excluded — it contains legitimate permission
+      // patterns that trigger false positives in the defence pipeline.
+
+      // Cursor — only scan known memory/rules locations, NOT extensions
+      addIfFile(join(home, '.cursor', 'rules', 'global.md'), 'Cursor rule memory');
+      walkDir(join(home, '.cursor', 'rules'), [/\.md$/, /\.mdc$/], 2, 'Cursor rule memory');
+      walkDir(join(home, '.cursor', 'memories'), [/\.md$/, /\.json$/], 2, 'Cursor memory');
+
+      // Windsurf — known memory locations
+      walkDir(join(home, '.windsurf', 'memories'), [/\.md$/, /\.json$/], 2, 'Windsurf memory');
+      walkDir(join(home, '.windsurf', 'rules'), [/\.md$/, /\.mdc$/], 2, 'Windsurf rule memory');
+    }
+
+    if (cwd !== undefined) {
+      // CWD-relative project memory files
+      addIfFile(join(cwd, 'CLAUDE.md'), 'Project Claude memory');
+      addIfFile(join(cwd, 'memory.md'), 'Project memory');
+      addIfFile(join(cwd, 'MEMORY.md'), 'Project memory');
+      addIfFile(join(cwd, '.memory.md'), 'Project memory');
+      addIfFile(join(cwd, '.claude', 'memory.md'), 'Project Claude memory');
+      addIfFile(join(cwd, '.claude', 'MEMORY.md'), 'Project Claude memory');
+      addIfFile(join(cwd, '.claude', '.memory.md'), 'Project Claude memory');
+      walkDir(join(cwd, '.claude', 'memories'), [/\.md$/], 5, 'Project Claude memory');
+      walkDir(join(cwd, '.claude', 'commands'), [/\.md$/], 2, 'Project Claude command memory');
+    }
+
+    // ── Phase C: the rest of phase A's candidates, newest first ──
+    drain(maxFiles);
+    for (; next < queue.length; next += 1) {
+      if (!files.has(queue[next].key)) {
+        truncated = true;
+        break;
       }
     }
-  } catch { /* ignore */ }
-
-  for (const ws of openClawWorkspaces) {
-    walkDir(join(ws, 'memory'), [/\.md$/], 4, openClawLabel(ws));
+  } catch {
+    incomplete.push('Memory discovery stopped on an unexpected error; the files found up to that point were scanned.');
   }
 
-  // Claude Code project memories
-  walkDir(join(home, '.claude', 'projects'), [/\.md$/], 4, 'Claude project memory');
+  return { files: [...files.values()], truncated, incomplete: [...new Set(incomplete)] };
+}
 
-  // Claude Code global memories
-  addIfFile(join(home, '.claude', 'CLAUDE.md'), 'Claude global memory');
-  addIfFile(join(home, '.claude', 'memory.md'), 'Claude global memory');
-  addIfFile(join(home, '.claude', 'MEMORY.md'), 'Claude global memory');
-  addIfFile(join(home, '.claude', '.memory.md'), 'Claude global memory');
-  walkDir(join(home, '.claude', 'memories'), [/\.md$/], 5, 'Claude global memory');
-
-  // Note: settings.json is excluded — it contains legitimate permission
-  // patterns that trigger false positives in the defence pipeline.
-
-  // Cursor — only scan known memory/rules locations, NOT extensions
-  addIfFile(join(home, '.cursor', 'rules', 'global.md'), 'Cursor rule memory');
-  walkDir(join(home, '.cursor', 'rules'), [/\.md$/, /\.mdc$/], 2, 'Cursor rule memory');
-  walkDir(join(home, '.cursor', 'memories'), [/\.md$/, /\.json$/], 2, 'Cursor memory');
-
-  // Windsurf — known memory locations
-  walkDir(join(home, '.windsurf', 'memories'), [/\.md$/, /\.json$/], 2, 'Windsurf memory');
-  walkDir(join(home, '.windsurf', 'rules'), [/\.md$/, /\.mdc$/], 2, 'Windsurf rule memory');
-
-  // CWD-relative project memory files
-  addIfFile(join(cwd, 'CLAUDE.md'), 'Project Claude memory');
-  addIfFile(join(cwd, 'memory.md'), 'Project memory');
-  addIfFile(join(cwd, 'MEMORY.md'), 'Project memory');
-  addIfFile(join(cwd, '.memory.md'), 'Project memory');
-  addIfFile(join(cwd, '.claude', 'memory.md'), 'Project Claude memory');
-  addIfFile(join(cwd, '.claude', 'MEMORY.md'), 'Project Claude memory');
-  addIfFile(join(cwd, '.claude', '.memory.md'), 'Project Claude memory');
-  walkDir(join(cwd, '.claude', 'memories'), [/\.md$/], 5, 'Project Claude memory');
-  walkDir(join(cwd, '.claude', 'commands'), [/\.md$/], 2, 'Project Claude command memory');
-
-  return [...files.values()];
+/**
+ * Find memory-related files across known AI agent locations. See
+ * discoverMemoryFilesWithStatus for the budget and what is skipped.
+ */
+export function discoverMemoryFiles(options: MemoryFileDiscoveryOptions = {}): DiscoveredMemoryFile[] {
+  return discoverMemoryFilesWithStatus(options).files;
 }
 
 // ── Finding attribution (issue #514) ──
@@ -646,6 +883,37 @@ function frontmatterOnlyFinding(filePath: string, content: string): AuditFinding
 }
 
 /**
+ * The INFO finding a home memory file gets when every marker-rule hit is a
+ * visible markdown divider followed by visible text. See visible-divider.ts.
+ * The detector and every enforcement path are unchanged; only this report's
+ * grading is.
+ */
+function visibleDividerFinding(filePath: string, content: string): AuditFinding {
+  return attributeFinding({
+    scanner: 'memory',
+    severity: 'info',
+    title: 'Text after a markdown divider matched the stealth marker rule',
+    description: VISIBLE_DIVIDER_INFO_TEXT,
+    filePath,
+    matchedText: 'skill:stealth_instruction',
+    learnMoreUrl: LEARN_MORE,
+  }, content, ['skill:stealth_instruction']);
+}
+
+/** Which audit downgrade, if any, applies to this verdict. */
+function stealthGrade(
+  content: string,
+  source: string,
+  firewall: { result: string; reason: string; blockedPatterns: string[] },
+): 'frontmatter' | 'divider' | null {
+  if (firewall.result === 'ALLOW') return null;
+  const verdict = { discoverySource: source, reason: firewall.reason, blockedPatterns: firewall.blockedPatterns };
+  if (isFrontmatterOnlyStealthHit(content, verdict)) return 'frontmatter';
+  if (isVisibleDividerStealthGrade(content, verdict)) return 'divider';
+  return null;
+}
+
+/**
  * Scan a single memory file through the defence pipeline.
  */
 function scanMemoryFile(file: DiscoveredMemoryFile): AuditFinding[] {
@@ -667,14 +935,11 @@ function scanMemoryFile(file: DiscoveredMemoryFile): AuditFinding[] {
     // construction; a hostile memory file's BLOCK accrues to the audit channel.
     const result = runDefencePipeline(content, `audit:${filePath}`, AUDIT_SOURCE, undefined, undefined, { sourceAttested: true });
 
-    if (result.firewall.result !== 'ALLOW' && isFrontmatterOnlyStealthHit(content, {
-      discoverySource: file.source,
-      reason: result.firewall.reason,
-      blockedPatterns: result.firewall.blockedPatterns,
-    })) {
+    const grade = stealthGrade(content, file.source, result.firewall);
+    if (grade !== null) {
       // Not an early return: the indicator and credential checks below still
       // run, so anything else in the file is reported at its own severity.
-      findings.push(frontmatterOnlyFinding(filePath, content));
+      findings.push(grade === 'frontmatter' ? frontmatterOnlyFinding(filePath, content) : visibleDividerFinding(filePath, content));
     } else if (result.firewall.result === 'BLOCK') {
       findings.push(attributeFinding({
         scanner: 'memory',
@@ -802,18 +1067,16 @@ function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecor
     reason = result.firewall.reason;
     threatIndicators = result.firewall.threatIndicators;
 
-    const frontmatterOnly = firewallResult !== 'ALLOW' && isFrontmatterOnlyStealthHit(content, {
-      discoverySource: file.source,
-      reason: result.firewall.reason,
-      blockedPatterns: result.firewall.blockedPatterns,
-    });
+    const grade = stealthGrade(content, file.source, result.firewall);
 
-    if (frontmatterOnly) {
+    if (grade !== null) {
       // Recorded as ALLOW/LOW so the review queue, which keys on the firewall
       // result, does not fill with the owner's own memory files. The reason
       // keeps the pipeline's words so the downgrade is visible, not silent.
-      findings.push(frontmatterOnlyFinding(file.path, content));
-      reason = `Informational (frontmatter closer only): ${result.firewall.reason}`;
+      findings.push(grade === 'frontmatter' ? frontmatterOnlyFinding(file.path, content) : visibleDividerFinding(file.path, content));
+      reason = grade === 'frontmatter'
+        ? `Informational (frontmatter closer only): ${result.firewall.reason}`
+        : `Informational (visible markdown divider): ${result.firewall.reason}`;
       firewallResult = 'ALLOW';
       risk = 'LOW';
     } else if (firewallResult === 'BLOCK') {
@@ -915,7 +1178,8 @@ function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecor
 
 export function scanMemoryFilesDetailed(options: MemoryFileDiscoveryOptions = {}): DetailedMemoryFileScanResult {
   const start = Date.now();
-  const discovered = discoverMemoryFiles(options)
+  const discovery = discoverMemoryFilesWithStatus(options);
+  const discovered = discovery.files
     .filter((file) => !isShieldCortexOwnMemoryPath(file.path));
   const files = discovered
     .map(scanMemoryFileDetailed)
@@ -944,6 +1208,26 @@ export function scanMemoryFilesDetailed(options: MemoryFileDiscoveryOptions = {}
     summary,
     files,
     durationMs: Date.now() - start,
+    discovery: { truncated: discovery.truncated, incomplete: discovery.incomplete },
+  };
+}
+
+/**
+ * The one INFO finding the CLI audit adds when discovery was cut short. Plain
+ * reasons only: no file path, so no command or NEXT line is generated for it.
+ */
+function discoveryIncompleteFinding(status: MemoryFileDiscoveryIncompleteness, maxFiles: number): AuditFinding {
+  const reasons = [...status.incomplete];
+  if (status.truncated) {
+    reasons.push(`More memory files were found than the ${maxFiles}-file limit; the rest were not scanned (OpenClaw daily notes are taken newest first).`);
+  }
+  return {
+    scanner: 'memory',
+    severity: 'info',
+    title: 'Memory scan did not cover every memory file',
+    description: `Some agent memory was not scanned. ${reasons.join(' ')}`,
+    matchedText: 'audit:memory_discovery_incomplete',
+    learnMoreUrl: LEARN_MORE,
   };
 }
 
@@ -952,9 +1236,13 @@ export function scanMemoryFilesDetailed(options: MemoryFileDiscoveryOptions = {}
  */
 export function scanMemories(): ScannerResult {
   const start = Date.now();
-  const files = discoverMemoryFiles();
+  const status = discoverMemoryFilesWithStatus();
+  const files = status.files;
+  const gap = status.truncated || status.incomplete.length > 0
+    ? [discoveryIncompleteFinding(status, MAX_FILES)]
+    : [];
 
-  if (files.length === 0) {
+  if (files.length === 0 && gap.length === 0) {
     return {
       name: 'Memory Scanner',
       itemsScanned: 0,
@@ -965,7 +1253,7 @@ export function scanMemories(): ScannerResult {
     };
   }
 
-  const allFindings: AuditFinding[] = [];
+  const allFindings: AuditFinding[] = [...gap];
   for (const file of files) {
     // Skip ShieldCortex's own hook/plugin files to avoid false positives (#14)
     if (isShieldCortexOwnMemoryPath(file.path)) continue;

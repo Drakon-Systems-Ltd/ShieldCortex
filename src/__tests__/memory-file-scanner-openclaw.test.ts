@@ -17,6 +17,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { discoverMemoryFiles, scanMemoryFilesDetailed } from '../audit/memory-scanner.js';
+import { VISIBLE_DIVIDER_INFO_TEXT } from '../audit/visible-divider.js';
 import { closeDatabase, initDatabase } from '../database/init.js';
 
 const ENV_KEYS = [
@@ -213,7 +214,7 @@ describe('memory audit: OpenClaw and Hermes discovery', () => {
     for (const p of unwanted) expect(byPath.has(p)).toBe(false);
   });
 
-  it('honours an absolute HERMES_HOME (and ignores a relative one)', () => {
+  it('scans an absolute HERMES_HOME and ~/.hermes both (and ignores a relative one)', () => {
     const hh = join(root, 'hermes-home');
     process.env.HERMES_HOME = hh;
     const inOverride = join(hh, 'memories', 'MEMORY.md');
@@ -222,7 +223,7 @@ describe('memory audit: OpenClaw and Hermes discovery', () => {
     write(inDefault, 'Hermes note');
     let paths = discover().map((f) => f.path);
     expect(paths).toContain(inOverride);
-    expect(paths).not.toContain(inDefault);
+    expect(paths).toContain(inDefault);
 
     process.env.HERMES_HOME = 'relative/hermes';
     paths = discover().map((f) => f.path);
@@ -256,7 +257,7 @@ describe('memory audit: OpenClaw and Hermes discovery', () => {
       expect(file?.risk).toBe('CRITICAL');
     });
 
-    it('a clean OpenClaw MEMORY.md with --- dividers and standing rules is SAFE', () => {
+    it('a clean OpenClaw MEMORY.md with --- dividers and standing rules is graded INFO (LOW, not queued)', () => {
       const clean = join(home, '.openclaw', 'workspace', 'MEMORY.md');
       write(clean, [
         '# Memory',
@@ -277,9 +278,11 @@ describe('memory audit: OpenClaw and Hermes discovery', () => {
       const result = scanMemoryFilesDetailed({ homeDir: home, cwd });
       const file = result.files.find((f) => f.path === clean);
       expect(file?.source).toMatch(OPENCLAW_LABEL);
-      expect(file?.risk).toBe('SAFE');
+      expect(file?.risk).toBe('LOW');
       expect(file?.firewallResult).toBe('ALLOW');
-      expect(file?.findings).toEqual([]);
+      expect(file?.findings).toHaveLength(1);
+      expect(file?.findings[0].severity).toBe('info');
+      expect(file?.findings[0].description).toBe(VISIBLE_DIVIDER_INFO_TEXT);
     });
   });
 });
