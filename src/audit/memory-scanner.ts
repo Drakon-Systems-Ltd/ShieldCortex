@@ -19,7 +19,8 @@ import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { homedir } from 'os';
 import type { AuditFinding, AuditSeverity, ScannerResult } from './types.js';
 import { MEMORY_DISCOVERY_GAP_ID } from './types.js';
-import { runDefencePipeline } from '../defence/pipeline.js';
+import { runDefencePipeline, runDefencePipelinePreviewInternal } from '../defence/pipeline.js';
+import type { DefencePipelineResult } from '../defence/types.js';
 import type { DefenceSource } from '../defence/types.js';
 import { getDatabase, withTransaction } from '../database/init.js';
 import { detectInstructions } from '../defence/firewall/instruction-detector.js';
@@ -78,6 +79,25 @@ export function isShieldCortexOwnMemoryPath(filePath: string): boolean {
     if (segments[i] === OWN_PLUGIN_DIR && OWN_PLUGIN_PARENTS.has(segments[i - 1])) return true;
   }
   return false;
+}
+
+/**
+ * Run one memory file through the defence pipeline (#1246).
+ *
+ * OpenClaw and Hermes memory, newly scanned in this release, runs with the
+ * pipeline's preview side effects: every decision layer runs and the verdict
+ * is the same as a recorded run on the same database, but nothing is written
+ * to the defence audit log or event store and nothing is synced to the cloud
+ * (neither the audit metadata nor, on a Team plan, the quarantined file
+ * content). Every other source keeps the recorded scan it always had.
+ */
+function runMemoryFilePipeline(
+  file: DiscoveredMemoryFile,
+  content: string,
+  source: DefenceSource,
+): DefencePipelineResult {
+  const run = isNativeAgentMemorySource(file.source) ? runDefencePipelinePreviewInternal : runDefencePipeline;
+  return run(content, `audit:${file.path}`, source, undefined, undefined, { sourceAttested: true });
 }
 
 /**
@@ -1020,7 +1040,7 @@ function scanMemoryFile(file: DiscoveredMemoryFile): MemoryFileScanOutcome {
   try {
     // Code-constant identity (cli:shieldcortex-audit) → attested by
     // construction; a hostile memory file's BLOCK accrues to the audit channel.
-    const result = runDefencePipeline(content, `audit:${filePath}`, AUDIT_SOURCE, undefined, undefined, { sourceAttested: true });
+    const result = runMemoryFilePipeline(file, content, AUDIT_SOURCE);
 
     if (result.firewall.result !== 'ALLOW' && isFrontmatterOnlyStealthHit(content, {
       discoverySource: file.source,
@@ -1155,8 +1175,9 @@ function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecor
     // System-composed identity (the scanner walks the filesystem itself; no
     // caller declares it) → attested. Accrual lands on cli:memory-file:<path>
     // — the hostile FILE's own key — and only ever tightens.
-    const result = runDefencePipeline(content, `audit:${file.path}`, auditSource, undefined, undefined, { sourceAttested: true });
-    auditId = result.auditId;
+    const result = runMemoryFilePipeline(file, content, auditSource);
+    // A preview run (native memory) logs no audit row and reports -1.
+    auditId = result.auditId > 0 ? result.auditId : null;
     anomalyScore = result.firewall.anomalyScore;
     firewallResult = result.firewall.result;
     reason = result.firewall.reason;
