@@ -61,6 +61,23 @@ mkdirSync(auditSandboxDir, { recursive: true });
 process.env.SHIELDCORTEX_CONFIG_DIR = sandboxDir;
 process.env.SHIELDCORTEX_AUDIT_DIR = auditSandboxDir;
 
+// Drop the runner's own agent-home locators. The memory audit honours
+// HERMES_HOME and the OpenClaw state/config/profile overrides, as the hosts
+// do, so a developer running the suite inside a Hermes or OpenClaw session
+// (where these are set) would otherwise have every memory-scanner suite read
+// that real tree and see extra files. CI never sets them; removing them makes
+// a local run match CI. Suites that need one set it in their own beforeEach.
+for (const key of [
+  'HERMES_HOME',
+  'OPENCLAW_STATE_DIR',
+  'CLAWDBOT_STATE_DIR',
+  'OPENCLAW_CONFIG_PATH',
+  'CLAWDBOT_CONFIG_PATH',
+  'OPENCLAW_PROFILE',
+]) {
+  delete process.env[key];
+}
+
 // Do NOT set OPENCLAW_HOME here. Installer suites spy os.homedir() and assert
 // openClawConfigPath() lands under that spy; a global OPENCLAW_HOME makes
 // those suites REFUSE / fail (#429/#226/#251). Suites that call
