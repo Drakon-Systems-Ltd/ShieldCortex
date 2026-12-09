@@ -10,6 +10,7 @@
  */
 
 import type { AuditReport, AuditFinding, AuditGrade, AuditSeverity, ScannerResult } from './types.js';
+import { isMemoryDiscoveryGapFinding } from './types.js';
 import { getFindingDetail } from './finding-detail.js';
 import { sanitiseDisplayField, stringifyJsonTerminalSafe } from '../cli/term-ui.js';
 
@@ -230,6 +231,21 @@ export function formatTerminalReport(report: AuditReport): string {
     }
   }
 
+  // Coverage: the memory scanner's path-free "did not cover everything" note.
+  // INFO, but never hidden with the other INFO findings: an incomplete scan
+  // must not read as a clean one. Title and plain reasons only — the finding
+  // carries no path, so there is no file, rule or Next line to print.
+  const gaps = report.findings.filter(isMemoryDiscoveryGapFinding);
+  if (gaps.length > 0) {
+    lines.push(`  ${c.bold}Coverage${c.reset}`);
+    lines.push(`  ${'─'.repeat(60)}`);
+    for (const gap of gaps) {
+      lines.push(`  ${c.yellow}[i] ${safe(gap.title)}${c.reset}`);
+      lines.push(`     ${safe(gap.description)}`);
+    }
+    lines.push('');
+  }
+
   // Footer
   lines.push(`  ${'─'.repeat(60)}`);
   lines.push(`  ${c.dim}Scan completed in ${report.durationMs}ms${c.reset}`);
@@ -302,6 +318,18 @@ export function formatMarkdownReport(report: AuditReport): string {
       lines.push(`- ${icon} **${safe(finding.title)}**`);
       lines.push(`  ${safe(finding.description)}`);
       if (finding.filePath) lines.push(`  📄 ${markdownCodeSpan(safe(finding.filePath))}`);
+      lines.push('');
+    }
+  }
+
+  // Coverage (see the terminal formatter): shown although it is INFO.
+  const gaps = report.findings.filter(isMemoryDiscoveryGapFinding);
+  if (gaps.length > 0) {
+    lines.push('### Coverage');
+    lines.push('');
+    for (const gap of gaps) {
+      lines.push(`- ⚪ **${safe(gap.title)}**`);
+      lines.push(`  ${safe(gap.description)}`);
       lines.push('');
     }
   }

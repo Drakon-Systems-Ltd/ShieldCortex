@@ -158,6 +158,7 @@ import { spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { expandUser, expandVars } from './hermes-home-expand.js';
 
 /** The manifest key our plugin declares — the thing that can collide. */
 export const HERMES_PLUGIN_NAME = 'shieldcortex';
@@ -448,20 +449,6 @@ function childEnvironment(env: HermesEnvironment): NodeJS.ProcessEnv {
 }
 
 /**
- * `os.path.expandvars` for the same strings Hermes sees: `$NAME` and
- * `${NAME}`, left verbatim when the variable is unset — which is what Python
- * does, and the reason an unset variable does not collapse a path to a
- * relative one.
- */
-function expandVars(value: string, env: NodeJS.ProcessEnv): string {
-  return value.replace(/\$(\w+|\{[^}]*\})/g, (whole, token: string) => {
-    const name = token.startsWith('{') ? token.slice(1, -1) : token;
-    const found = env[name];
-    return typeof found === 'string' ? found : whole;
-  });
-}
-
-/**
  * A best-effort Hermes home, used for THREE things and none of them a verdict:
  * finding an interpreter to ask, deciding whether there is a Hermes here at
  * all, and listing unverified hint directories when there is nothing to ask.
@@ -480,15 +467,6 @@ export function resolveHermesHome(env: HermesEnvironment): string {
     if (expanded !== '') return path.resolve(expanded);
   }
   return path.join(env.home, '.hermes');
-}
-
-/** `os.path.expanduser` for the only form Hermes homes take: a leading `~`. */
-function expandUser(value: string, home: string): string {
-  if (value === '~') return home;
-  if (value.startsWith(`~${path.sep}`) || value.startsWith('~/')) {
-    return path.join(home, value.slice(2));
-  }
-  return value;
 }
 
 /**
