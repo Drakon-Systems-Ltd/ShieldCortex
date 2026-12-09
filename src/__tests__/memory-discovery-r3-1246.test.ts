@@ -30,7 +30,8 @@ const ENV_KEYS = [
 ] as const;
 
 const UNREADABLE = /A memory folder could not be read/;
-const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+// Mode 000 denies reads only on POSIX, and not to root: skip there (Opus r3 N5).
+const chmodDenies = process.platform !== 'win32' && !(typeof process.getuid === 'function' && process.getuid() === 0);
 
 function write(path: string, content: string): void {
   mkdirSync(dirname(path), { recursive: true });
@@ -100,7 +101,7 @@ describe('#1246 r3 discovery: coverage, Hermes expansion, bounds', () => {
     expect(status().incomplete).toEqual([]);
   });
 
-  (isRoot ? it.skip : it)('an OpenClaw memory/ folder that cannot be read is reported, not treated as empty', () => {
+  (chmodDenies ? it : it.skip)('an OpenClaw memory/ folder that cannot be read is reported, not treated as empty', () => {
     const memoryDir = join(home, '.openclaw', 'workspace', 'memory');
     write(join(memoryDir, '2026-12-01.md'), 'Daily note.');
     expect(status().files.map((f) => f.path)).toContain(join(memoryDir, '2026-12-01.md'));
@@ -111,14 +112,14 @@ describe('#1246 r3 discovery: coverage, Hermes expansion, bounds', () => {
     for (const r of result.incomplete) expect(r).not.toContain(root);
   });
 
-  (isRoot ? it.skip : it)('an OpenClaw workspace folder that cannot be read is reported', () => {
+  (chmodDenies ? it : it.skip)('an OpenClaw workspace folder that cannot be read is reported', () => {
     const ws = join(home, '.openclaw', 'workspace');
     write(join(ws, 'MEMORY.md'), 'Workspace note.');
     lock(ws);
     expect(status().incomplete.some((r) => UNREADABLE.test(r))).toBe(true);
   });
 
-  (isRoot ? it.skip : it)('a Hermes profiles/ or memories/ folder that cannot be read is reported', () => {
+  (chmodDenies ? it : it.skip)('a Hermes profiles/ or memories/ folder that cannot be read is reported', () => {
     const hh = join(home, '.hermes');
     write(join(hh, 'profiles', 'work', 'memories', 'MEMORY.md'), 'Hermes note.');
     lock(join(hh, 'profiles'));

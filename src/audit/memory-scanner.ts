@@ -1011,20 +1011,45 @@ function fullSeverityRuleIds(
 }
 
 /**
+ * The coverage reason both scan entry points add when a discovered memory
+ * file could not be read. Plain text, no path.
+ */
+export const MEMORY_FILE_UNREADABLE_REASON =
+  'A memory file could not be read (permission denied or another filesystem error), so it was not scanned.';
+
+/**
+ * Read a discovered memory file. A file that is gone by now (ENOENT,
+ * ENOTDIR) is `missing` and silent, like an absent root; any other failure
+ * (EACCES, EPERM, EISDIR, an I/O error) is `unreadable`: memory exists that
+ * was not scanned, and the coverage result says so.
+ */
+function readMemoryFile(path: string): { content: string } | { failure: 'missing' | 'unreadable' } {
+  try {
+    return { content: readFileSync(path, 'utf-8') };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return { failure: code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'unreadable' };
+  }
+}
+
+/** One file's audit result: its findings, and whether it was actually read. */
+interface MemoryFileScanOutcome {
+  findings: AuditFinding[];
+  read: 'ok' | 'missing' | 'unreadable';
+}
+
+/**
  * Scan a single memory file through the defence pipeline.
  */
-function scanMemoryFile(file: DiscoveredMemoryFile): AuditFinding[] {
+function scanMemoryFile(file: DiscoveredMemoryFile): MemoryFileScanOutcome {
   const filePath = file.path;
   const findings: AuditFinding[] = [];
 
-  let content: string;
-  try {
-    content = readFileSync(filePath, 'utf-8');
-  } catch {
-    return findings;
-  }
+  const read = readMemoryFile(filePath);
+  if ('failure' in read) return { findings, read: read.failure };
+  const content = read.content;
 
-  if (!content.trim()) return findings;
+  if (!content.trim()) return { findings, read: 'ok' };
 
   // Run through the defence pipeline
   try {
@@ -1104,16 +1129,18 @@ function scanMemoryFile(file: DiscoveredMemoryFile): AuditFinding[] {
 
   // Deduplicate findings for the same file (keep the highest severity)
   const seen = new Set<string>();
-  return findings.filter(f => {
-    const key = `${f.title}:${f.filePath}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  return {
+    read: 'ok',
+    findings: findings.filter(f => {
+      const key = `${f.title}:${f.filePath}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }),
+  };
 }
 
-function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecord | null {
-  let content: string;
+function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecord | 'missing' | 'unreadable' {
   let sizeBytes = 0;
   let modifiedAt: string | null = null;
 
@@ -1121,10 +1148,13 @@ function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecor
     const stat = statSync(file.path);
     sizeBytes = stat.size;
     modifiedAt = stat.mtime.toISOString();
-    content = readFileSync(file.path, 'utf-8');
-  } catch {
-    return null;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'unreadable';
   }
+  const read = readMemoryFile(file.path);
+  if ('failure' in read) return read.failure;
+  const content = read.content;
 
   if (!content.trim()) {
     return {
@@ -1282,10 +1312,15 @@ export function scanMemoryFilesDetailed(options: MemoryFileDiscoveryOptions = {}
   const discovery = discoverMemoryFilesWithStatus(options);
   const discovered = discovery.files
     .filter((file) => !isShieldCortexOwnMemoryPath(file.path));
+  let unreadable = false;
   const files = discovered
     .map(scanMemoryFileDetailed)
-    .filter((file): file is MemoryFileScanRecord => Boolean(file))
+    .filter((file): file is MemoryFileScanRecord => {
+      if (file === 'unreadable') unreadable = true;
+      return typeof file === 'object';
+    })
     .sort((a, b) => riskRank(b.risk) - riskRank(a.risk) || a.path.localeCompare(b.path));
+  const incomplete = unreadable ? [...discovery.incomplete, MEMORY_FILE_UNREADABLE_REASON] : discovery.incomplete;
 
   const summary = files.reduce<MemoryFileScanSummary>((acc, file) => {
     acc.total += 1;
@@ -1309,7 +1344,7 @@ export function scanMemoryFilesDetailed(options: MemoryFileDiscoveryOptions = {}
     summary,
     files,
     durationMs: Date.now() - start,
-    discovery: { truncated: discovery.truncated, incomplete: discovery.incomplete },
+    discovery: { truncated: discovery.truncated, incomplete },
   };
 }
 
@@ -1333,17 +1368,15 @@ function discoveryIncompleteFinding(status: MemoryFileDiscoveryIncompleteness, m
 }
 
 /**
- * Run the memory scanner.
+ * Run the memory scanner. `options` is for tests (the audit passes none):
+ * the same discovery options as discoverMemoryFilesWithStatus.
  */
-export function scanMemories(): ScannerResult {
+export function scanMemories(options: MemoryFileDiscoveryOptions = {}): ScannerResult {
   const start = Date.now();
-  const status = discoverMemoryFilesWithStatus();
+  const status = discoverMemoryFilesWithStatus(options);
   const files = status.files;
-  const gap = status.truncated || status.incomplete.length > 0
-    ? [discoveryIncompleteFinding(status, MAX_FILES)]
-    : [];
 
-  if (files.length === 0 && gap.length === 0) {
+  if (files.length === 0 && !status.truncated && status.incomplete.length === 0) {
     return {
       name: 'Memory Scanner',
       itemsScanned: 0,
@@ -1354,17 +1387,29 @@ export function scanMemories(): ScannerResult {
     };
   }
 
-  const allFindings: AuditFinding[] = [...gap];
+  // Count files actually read, not candidates: an unreadable file is a
+  // coverage gap, never a clean scan.
+  const fileFindings: AuditFinding[] = [];
+  let scanned = 0;
+  let unreadable = false;
   for (const file of files) {
     // Skip ShieldCortex's own hook/plugin files to avoid false positives (#14)
     if (isShieldCortexOwnMemoryPath(file.path)) continue;
-    allFindings.push(...scanMemoryFile(file));
+    const outcome = scanMemoryFile(file);
+    if (outcome.read === 'ok') scanned += 1;
+    else if (outcome.read === 'unreadable') unreadable = true;
+    fileFindings.push(...outcome.findings);
   }
+
+  const incomplete = unreadable ? [...status.incomplete, MEMORY_FILE_UNREADABLE_REASON] : status.incomplete;
+  const gap = status.truncated || incomplete.length > 0
+    ? [discoveryIncompleteFinding({ truncated: status.truncated, incomplete }, options.maxFiles ?? MAX_FILES)]
+    : [];
 
   return {
     name: 'Memory Scanner',
-    itemsScanned: files.length,
-    findings: allFindings,
+    itemsScanned: scanned,
+    findings: [...gap, ...fileFindings],
     durationMs: Date.now() - start,
   };
 }
