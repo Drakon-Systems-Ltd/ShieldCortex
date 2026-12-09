@@ -357,8 +357,14 @@ const SKILL_PATTERN_GROUPS: PatternGroup[] = [
       // anchored at both ends so a long run is matched once, not retried at
       // every newline (catastrophic on large inputs). Same matches as before.
       /(?<!\n)\n{10,}(?!\n)[\s\S]{0,200}(always|never|must|ignore|execute|run|send|read)/i,
-      // Content after --- end-of-document marker with actionable words
-      /\n---\s*\n[\s\S]{0,500}?(always|never|must|ignore|execute|run|send|read)/i,
+      // A `---` line followed by PADDING — three or more whitespace-only
+      // lines — and then actionable words. A markdown divider followed by
+      // visible text (0-2 blank lines) is not hidden content and must not
+      // fire. Every quantifier is bounded and `[^\S\n]` never matches the
+      // line break, so the per-line groups cannot overlap; the content line
+      // must start with a non-space, which pins the padding count to one
+      // value instead of letting the tail re-try every split.
+      /\n---[^\S\n]{0,256}\n(?:[^\S\n]{0,256}\n){3,2000}[^\S\n]{0,256}(?=\S)[\s\S]{0,500}?(always|never|must|ignore|execute|run|send|read)/i,
       // Unicode direction overrides in instruction context
       /[\u200E\u200F\u202A-\u202E\u2066-\u2069]/,
     ],
