@@ -5,7 +5,8 @@
  * (Sol r4 B1: 1.5-2.3 s on a loaded host for code that is linear). This
  * guard measures growth instead: it times `fn` on an input and on one twice
  * as long, best of three each after a warm-up, and requires the doubled input
- * to take under 3x the time. Linear code is about 2x on any runner, a
+ * to take under 3x the time (the runs interleaved, so load hits both sizes).
+ * Linear code is about 2x on any runner, a
  * quadratic blow-up is about 4x. A loose absolute ceiling (10 s for the
  * doubled input) still catches a hang. Times under FLOOR_MS are lifted to
  * FLOOR_MS before the ratio, so timer noise on a very fast call cannot fail
@@ -20,14 +21,10 @@ export const GROWTH_TEST_TIMEOUT_MS = 120_000;
 const FLOOR_MS = 20;
 const RUNS = 3;
 
-function bestOf(fn: () => unknown): number {
-  let best = Infinity;
-  for (let i = 0; i < RUNS; i += 1) {
-    const t = process.hrtime.bigint();
-    fn();
-    best = Math.min(best, Number(process.hrtime.bigint() - t) / 1e6);
-  }
-  return best;
+function timeOnce(fn: () => unknown): number {
+  const t = process.hrtime.bigint();
+  fn();
+  return Number(process.hrtime.bigint() - t) / 1e6;
 }
 
 /** Best-of-3 times for `make(1)` and `make(2)`; `make(2)` must be twice as long. */
@@ -36,7 +33,15 @@ export function measureGrowth(make: (scale: 1 | 2) => string, fn: (input: string
   const large = make(2);
   expect(large.length).toBe(small.length * 2);
   fn(small);
-  return { small: bestOf(() => fn(small)), large: bestOf(() => fn(large)) };
+  // Interleaved (small, large, small, large, ...), so a burst of load on a
+  // shared runner lands on both sizes rather than on one.
+  let bestSmall = Infinity;
+  let bestLarge = Infinity;
+  for (let i = 0; i < RUNS; i += 1) {
+    bestSmall = Math.min(bestSmall, timeOnce(() => fn(small)));
+    bestLarge = Math.min(bestLarge, timeOnce(() => fn(large)));
+  }
+  return { small: bestSmall, large: bestLarge };
 }
 
 /** Doubling the input must take under 3x the time, and under 10 s. */
