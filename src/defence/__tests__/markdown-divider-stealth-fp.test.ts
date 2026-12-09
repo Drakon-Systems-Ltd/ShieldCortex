@@ -125,15 +125,18 @@ describe('divider alternative stays linear on hostile input', () => {
     ['newline-led divider then 100k whitespace-only lines', () => '\n---\n' + ' \n'.repeat(BIG)],
     ['newline-led divider then 100k whitespace-only lines, then text', () => '\n---\n' + ' \n'.repeat(BIG) + 'x'.repeat(600)],
     ['100k repeats of divider + three blank lines', () => '\n---\n\n\n\n'.repeat(BIG / 5)],
-  ])('%s: detectSkillThreats and scanSkillContent finish well under 1 s', (_name, make) => {
+  ])('%s: detectSkillThreats and the scanSkillContent entry finish fast', (_name, make) => {
     const text = make();
-    // The skill detector alone (this pattern) on its own budget; the full
-    // scan entry also runs the firewall's instruction detector, whose
-    // pre-existing cost on 100k `---` lines dominates the second figure.
+    // The skill detector alone — where this pattern runs — on a tight budget
+    // (about 50 ms on the authoring host; the old divider alternative took
+    // about 230 ms on the first input). The full scan entry also runs the
+    // firewall's instruction detector, whose pre-existing cost on 100k `---`
+    // lines is about 550 ms on its own and crossed 1 s under parallel Jest
+    // load, so the entry uses the 2 s budget of newline-run-redos-541.
     const direct = timed(() => detectSkillThreats(text));
     expect(direct.ms).toBeLessThan(500);
     expect(direct.value.threats).not.toContain(STEALTH);
     const full = timed(() => scanSkillContent(text));
-    expect(full.ms).toBeLessThan(1000);
+    expect(full.ms).toBeLessThan(2000);
   });
 });
