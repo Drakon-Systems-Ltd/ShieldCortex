@@ -450,112 +450,233 @@ describe('#713 — differential probe: the loader/attack corpus requests at leas
 });
 
 /**
- * Performance (design §3, #86 budget style). The splitter is one forward lexer
- * pass and the idiom matcher a bounded-depth parser, so a body costs linear
- * time however it is shaped. Each row runs through `detectScriptInvocations`,
- * the entry point that applies the mask, at FALLBACK_SCAN_CAP (4096) and at 25x
- * that, with a long body the relief accepts next to each long body it refuses.
+ * Performance (design §3). The splitter is one forward lexer pass and the
+ * idiom matcher a bounded-depth parser, so a body costs linear time however it
+ * is shaped. Each row runs through `detectScriptInvocations`, the entry point
+ * that applies the mask, at FALLBACK_SCAN_CAP (4096) and at 25x that, with a
+ * long body the relief accepts next to each long body it refuses.
+ *
+ * Scaling check (#1239). These rows used to cap one call at an absolute
+ * 300 ms, which measured the runner as much as the code: linear work went over
+ * it on a slow shared macOS runner. Each row now compares its input at two
+ * sizes `factor` apart, so the verdict depends on how the cost grows and not
+ * on how fast the machine is. The sized rows use their own two sizes (25x
+ * apart); a row with one size uses a quarter of it.
+ *
+ * So that both sides of the comparison run for about as long, and are equally
+ * exposed to a busy runner, one call at the large size is timed against
+ * `factor` calls at the small size. Linear work makes the two cost the same;
+ * quadratic work makes the large call cost `factor` times more. Noise only
+ * ever adds time, so each side is judged by its fastest sample. One discarded
+ * call per size warms the JIT and compiles the patterns, the samples alternate
+ * between the two sides so a slow spell lands on both, and a ratio that still
+ * reads superlinear earns more rounds, up to a fixed cap.
  */
-const TIME_BUDGET_MS = 300;
-const FALLBACK_SCAN_CAP = 4096;
+const MIN_ROUNDS = 3;
+const MAX_ROUNDS = 7;
+const SCALING_TEST_TIMEOUT_MS = 120_000;
 
-function timedDetect(cmd: string): { paths: string[]; ms: number } {
-  const t0 = performance.now();
-  const paths = detectScriptInvocations(scriptDiscoverySurface(cmd)).map(s => s.path);
-  return { paths, ms: performance.now() - t0 };
+/** Cost of one large call over `factor` small calls, each taken from its fastest sample: ~1 if linear, ~`factor` if quadratic. */
+function scalingRatio(smallBatchMs: number[], largeMs: number[]): number {
+  return Math.min(...largeMs) / Math.min(...smallBatchMs);
 }
+
+/** The cut-off is the geometric middle of linear (1) and quadratic (`factor`). */
+function isLinear(factor: number, smallBatchMs: number[], largeMs: number[]): boolean {
+  return scalingRatio(smallBatchMs, largeMs) < Math.sqrt(factor);
+}
+
+/** `workAt(size)` builds its input up front and returns the call to time. */
+function measureScaling(
+  smallSize: number,
+  largeSize: number,
+  workAt: (size: number) => () => void,
+): { factor: number; smallBatchMs: number[]; largeMs: number[] } {
+  const factor = Math.round(largeSize / smallSize);
+  const small = workAt(smallSize);
+  const large = workAt(largeSize);
+  const smallBatch = (): void => {
+    for (let i = 0; i < factor; i++) small();
+  };
+  const time = (work: () => void): number => {
+    const t0 = performance.now();
+    work();
+    return performance.now() - t0;
+  };
+  small();
+  large();
+  const smallBatchMs: number[] = [];
+  const largeMs: number[] = [];
+  for (let round = 1; round <= MAX_ROUNDS; round++) {
+    smallBatchMs.push(time(smallBatch));
+    largeMs.push(time(large));
+    if (round >= MIN_ROUNDS && isLinear(factor, smallBatchMs, largeMs)) break;
+  }
+  return { factor, smallBatchMs, largeMs };
+}
+
+function expectLinearScaling(label: string, smallSize: number, largeSize: number, workAt: (size: number) => () => void): void {
+  const { factor, smallBatchMs, largeMs } = measureScaling(smallSize, largeSize, workAt);
+  const measured = `${label}: one call at ${largeSize} cost x${scalingRatio(smallBatchMs, largeMs).toFixed(2)} of ${factor} calls at ${smallSize} (${Math.min(...largeMs).toFixed(3)} ms against ${Math.min(...smallBatchMs).toFixed(3)} ms, ${largeMs.length} rounds)`;
+  expect([measured, isLinear(factor, smallBatchMs, largeMs)]).toEqual([measured, true]);
+}
+
+describe('#1239 — the scaling check tells linear work from quadratic work', () => {
+  // Plain arithmetic, no guard involved: one loop over `n`, and a loop over `n` inside a loop over `n`.
+  let sink = 0;
+  const linearSum = (n: number) => () => {
+    let acc = 0;
+    for (let i = 0; i < n; i++) acc = (acc + i) % 1_000_003;
+    sink = acc;
+  };
+  const quadraticSum = (n: number) => () => {
+    let acc = 0;
+    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) acc = (acc + j) % 1_000_003;
+    sink = acc;
+  };
+
+  it('measured: a linear arithmetic loop passes, a quadratic one fails after every round allowed', () => {
+    expectLinearScaling('linear control', 1_000_000, 4_000_000, linearSum);
+    expect(() => expectLinearScaling('quadratic control', 1_000, 4_000, quadraticSum)).toThrow(
+      new RegExp(`quadratic control: .* ${MAX_ROUNDS} rounds`),
+    );
+    expect(Number.isInteger(sink)).toBe(true);
+  }, SCALING_TEST_TIMEOUT_MS);
+
+  it('modeled: the fastest sample decides, so a stall on either side does not change the verdict', () => {
+    const stalls = [3, 1, 2.5]; // slowdown per round; one round is clean
+    const clean = [1, 1, 1];
+    for (const factor of [4, 25]) {
+      // A call on `n` units costs `fixed + linear * n + quadratic * n * n`; the small size is one unit.
+      const rows: Array<[string, number, number, number, boolean]> = [
+        ['linear', 0, 1, 0, true],
+        ['linear plus a fixed cost per call', 5, 1, 0, true],
+        ['quadratic', 0, 0, 1, false],
+        ['quadratic on top of linear', 0, 1, 1, false],
+      ];
+      for (const [name, fixed, linear, quadratic, verdictIsLinear] of rows) {
+        const smallBatch = factor * (fixed + linear + quadratic);
+        const large = fixed + linear * factor + quadratic * factor ** 2;
+        for (const [smallStalls, largeStalls] of [[clean, clean], [clean, stalls], [stalls, clean], [stalls, [2.5, 3, 1]]]) {
+          const smallBatchMs = smallStalls.map(stall => smallBatch * stall);
+          const largeMs = largeStalls.map(stall => large * stall);
+          expect([factor, name, smallStalls, largeStalls, isLinear(factor, smallBatchMs, largeMs)]).toEqual([factor, name, smallStalls, largeStalls, verdictIsLinear]);
+        }
+      }
+    }
+  });
+});
+
+const FALLBACK_SCAN_CAP = 4096;
+const SIZES = [FALLBACK_SCAN_CAP, FALLBACK_SCAN_CAP * 25] as const;
+
+const detect = (cmd: string): string[] => detectScriptInvocations(scriptDiscoverySurface(cmd)).map(s => s.path);
+const detectAt = (cmd: string) => (): void => {
+  detect(cmd);
+};
 
 const fill = (unit: string, size: number): string => unit.repeat(Math.ceil(size / unit.length));
 
 describe('#713 — the splitter and idiom matchers are linear', () => {
-  for (const size of [FALLBACK_SCAN_CAP, FALLBACK_SCAN_CAP * 25]) {
-    describe(`${size}-char bodies`, () => {
-      const longRead = fill("t = open('/tmp/x/table.md').read()\nprint(len(t), t.count('|'))\n", size);
+  const [SMALL, LARGE] = SIZES;
+  const longRead = (size: number): string => fill("t = open('/tmp/x/table.md').read()\nprint(len(t), t.count('|'))\n", size);
 
-      it('long data-read body (python): masked, in budget', () => {
-        const r = timedDetect(heredoc('python3 -', longRead));
-        expect(r.paths).not.toContain('/tmp/x/table.md');
-        expect(r.ms).toBeLessThan(TIME_BUDGET_MS);
-      });
+  describe(`${SMALL}-char and ${LARGE}-char bodies`, () => {
+    it('long data-read body (python): masked, linear', () => {
+      const cmd = (size: number): string => heredoc('python3 -', longRead(size));
+      for (const size of SIZES) expect([size, detect(cmd(size))]).toEqual([size, expect.not.arrayContaining(['/tmp/x/table.md'])]);
+      expectLinearScaling('python read body', SMALL, LARGE, size => detectAt(cmd(size)));
+    }, SCALING_TEST_TIMEOUT_MS);
 
-      it('long data-read body with one loader at the end: scanned, in budget', () => {
-        const r = timedDetect(heredoc('python3 -', `${longRead}import runpy\nrunpy.run_path('/tmp/fx/a.py')`));
-        expect(r.paths).toContain('/tmp/fx/a.py');
-        expect(r.ms).toBeLessThan(TIME_BUDGET_MS);
-      });
+    it('long data-read body with one loader at the end: scanned, linear', () => {
+      const cmd = (size: number): string => heredoc('python3 -', `${longRead(size)}import runpy\nrunpy.run_path('/tmp/fx/a.py')`);
+      for (const size of SIZES) expect([size, detect(cmd(size))]).toEqual([size, expect.arrayContaining(['/tmp/fx/a.py'])]);
+      expectLinearScaling('python read body + loader', SMALL, LARGE, size => detectAt(cmd(size)));
+    }, SCALING_TEST_TIMEOUT_MS);
 
-      it('long data-read body (node, php, ruby, perl): masked, in budget', () => {
-        const rows: Array<[string, string]> = [
-          ['node -', fill("const t = require('fs').readFileSync('/tmp/x/table.md', 'utf8')\nconsole.log(t.length, t.split('|').length)\n", size)],
-          ['php', `<?php\n${fill("$t = file_get_contents('/tmp/x/table.md');\necho strlen($t), \"\\n\";\n", size)}?>`],
-          ['ruby -', fill("t = File.read('/tmp/x/table.md')\nputs t.lines.count\n", size)],
-          ['perl -', fill("my $t = read_file('/tmp/x/table.md');\nprint length($t), \"\\n\";\n", size)],
-        ];
-        for (const [interp, body] of rows) {
-          const r = timedDetect(heredoc(interp, body));
-          expect([interp, r.paths]).toEqual([interp, expect.not.arrayContaining(['/tmp/x/table.md'])]);
-          expect(r.ms).toBeLessThan(TIME_BUDGET_MS);
-        }
-      });
+    it('long data-read body (node, php, ruby, perl): masked, linear', () => {
+      const rows: Array<[string, (size: number) => string]> = [
+        ['node -', size => fill("const t = require('fs').readFileSync('/tmp/x/table.md', 'utf8')\nconsole.log(t.length, t.split('|').length)\n", size)],
+        ['php', size => `<?php\n${fill("$t = file_get_contents('/tmp/x/table.md');\necho strlen($t), \"\\n\";\n", size)}?>`],
+        ['ruby -', size => fill("t = File.read('/tmp/x/table.md')\nputs t.lines.count\n", size)],
+        ['perl -', size => fill("my $t = read_file('/tmp/x/table.md');\nprint length($t), \"\\n\";\n", size)],
+      ];
+      for (const [interp, body] of rows) {
+        const cmd = (size: number): string => heredoc(interp, body(size));
+        for (const size of SIZES) expect([interp, size, detect(cmd(size))]).toEqual([interp, size, expect.not.arrayContaining(['/tmp/x/table.md'])]);
+        expectLinearScaling(interp, SMALL, LARGE, size => detectAt(cmd(size)));
+      }
+    }, SCALING_TEST_TIMEOUT_MS);
 
-      it('one unclosed-bracket line: refused, in budget', () => {
-        const r = timedDetect(heredoc('python3 -', `print(${fill("t, '/tmp/x/a', ", size)}`));
-        expect(r.ms).toBeLessThan(TIME_BUDGET_MS);
-        expect(bodyIsAllDataRead(`print(${fill("t, '/tmp/x/a', ", size)}`, 'python')).toBe(false);
-      });
+    it('one unclosed-bracket line: refused, linear', () => {
+      const body = (size: number): string => `print(${fill("t, '/tmp/x/a', ", size)}`;
+      expectLinearScaling('unclosed bracket', SMALL, LARGE, size => detectAt(heredoc('python3 -', body(size))));
+      for (const size of SIZES) expect([size, bodyIsAllDataRead(body(size), 'python')]).toEqual([size, false]);
+    }, SCALING_TEST_TIMEOUT_MS);
 
-      it('bracket nesting, an unclosed quote, a long method chain and a long operator chain: in budget', () => {
-        const bodies = [
-          '('.repeat(size),
-          '['.repeat(size / 2) + ']'.repeat(size / 2),
-          `x = '${'a'.repeat(size)}`,
-          `x = """${'a\n'.repeat(size / 2)}`,
-          `t = open('/tmp/x/t.md').read()${'.strip()'.repeat(size / 8)}`,
-          `t = 'a'${" + 'a'".repeat(size / 6)}\nprint(t)`,
-          `print(${'len('.repeat(size / 4)}`,
-          `x = ${'-'.repeat(size)}1`,
-          `${'#'.repeat(size)}\nprint(1)`,
-        ];
-        for (const body of bodies) {
-          const t0 = performance.now();
-          bodyIsAllDataRead(body, 'python');
-          detectScriptInvocations(scriptDiscoverySurface(heredoc('python3 -', body)));
-          expect(performance.now() - t0).toBeLessThan(TIME_BUDGET_MS);
-        }
-      });
+    it('bracket nesting, an unclosed quote, a long method chain and a long operator chain: linear', () => {
+      const bodies: Array<(size: number) => string> = [
+        size => '('.repeat(size),
+        size => '['.repeat(size / 2) + ']'.repeat(size / 2),
+        size => `x = '${'a'.repeat(size)}`,
+        size => `x = """${'a\n'.repeat(size / 2)}`,
+        size => `t = open('/tmp/x/t.md').read()${'.strip()'.repeat(size / 8)}`,
+        size => `t = 'a'${" + 'a'".repeat(size / 6)}\nprint(t)`,
+        size => `print(${'len('.repeat(size / 4)}`,
+        size => `x = ${'-'.repeat(size)}1`,
+        size => `${'#'.repeat(size)}\nprint(1)`,
+      ];
+      for (const [i, body] of bodies.entries()) {
+        expectLinearScaling(`body ${i}: ${body(16)}`, SMALL, LARGE, size => {
+          const built = body(size);
+          const cmd = heredoc('python3 -', built);
+          return () => {
+            bodyIsAllDataRead(built, 'python');
+            detect(cmd);
+          };
+        });
+      }
+    }, SCALING_TEST_TIMEOUT_MS);
 
-      it('long blank-line body: in budget', () => {
-        const r = timedDetect(heredoc('python3 -', '\n'.repeat(size)));
-        expect(r.ms).toBeLessThan(TIME_BUDGET_MS);
-      });
-    });
-  }
-
-  it('"\\n".repeat(1e5) and a 1e5-char unclosed-bracket line: in budget, with a long positive alongside', () => {
-    for (const [body, masked] of [
-      ['\n'.repeat(1e5), true],
-      [`print(${'x, '.repeat(33_334)}`, false],
-      [fill("print(open('/tmp/x/table.md').read())\n", 1e5), true],
-    ] as Array<[string, boolean]>) {
-      const t0 = performance.now();
-      expect(bodyIsAllDataRead(body, 'python')).toBe(masked);
-      detectScriptInvocations(scriptDiscoverySurface(heredoc('python3 -', body)));
-      expect(performance.now() - t0).toBeLessThan(TIME_BUDGET_MS);
-    }
+    it('long blank-line body: linear', () => {
+      expectLinearScaling('blank lines', SMALL, LARGE, size => detectAt(heredoc('python3 -', '\n'.repeat(size))));
+    }, SCALING_TEST_TIMEOUT_MS);
   });
 
-  it('through evaluateToolCall at FALLBACK_SCAN_CAP: masked and scanned bodies both in budget', () => {
-    const longRead = fill("t = open('/tmp/x/table.md').read()\nprint(len(t))\n", FALLBACK_SCAN_CAP);
+  it('"\\n".repeat(1e5) and a 1e5-char unclosed-bracket line: linear, with a long positive alongside', () => {
+    for (const [name, body, masked] of [
+      ['blank lines', size => '\n'.repeat(size), true],
+      ['unclosed bracket', size => `print(${'x, '.repeat(Math.ceil(size / 3))}`, false],
+      ['long positive', size => fill("print(open('/tmp/x/table.md').read())\n", size), true],
+    ] as Array<[string, (size: number) => string, boolean]>) {
+      expect([name, bodyIsAllDataRead(body(1e5), 'python')]).toEqual([name, masked]);
+      expectLinearScaling(name, 1e5 / 4, 1e5, size => {
+        const built = body(size);
+        const cmd = heredoc('python3 -', built);
+        return () => {
+          bodyIsAllDataRead(built, 'python');
+          detect(cmd);
+        };
+      });
+    }
+  }, SCALING_TEST_TIMEOUT_MS);
+
+  it('through evaluateToolCall at FALLBACK_SCAN_CAP: masked and scanned bodies both linear', () => {
+    const read = (size: number): string => fill("t = open('/tmp/x/table.md').read()\nprint(len(t))\n", size);
     for (const [body, path, offered] of [
-      [longRead, '/tmp/x/table.md', false],
-      [`${longRead}import runpy\nrunpy.run_path('/tmp/fx/a.py')`, '/tmp/fx/a.py', true],
-    ] as Array<[string, string, boolean]>) {
-      const t0 = performance.now();
-      const got = asked(heredoc('python3 -', body));
-      expect(performance.now() - t0).toBeLessThan(TIME_BUDGET_MS);
-      expect(got.includes(path)).toBe(offered);
+      [read, '/tmp/x/table.md', false],
+      [size => `${read(size)}import runpy\nrunpy.run_path('/tmp/fx/a.py')`, '/tmp/fx/a.py', true],
+    ] as Array<[(size: number) => string, string, boolean]>) {
+      const cmd = (size: number): string => heredoc('python3 -', body(size));
+      expect([path, asked(cmd(FALLBACK_SCAN_CAP)).includes(path)]).toEqual([path, offered]);
+      expectLinearScaling(path, FALLBACK_SCAN_CAP / 4, FALLBACK_SCAN_CAP, size => {
+        const built = cmd(size);
+        return () => {
+          asked(built);
+        };
+      });
     }
-  });
+  }, SCALING_TEST_TIMEOUT_MS);
 });
 
 /**
@@ -713,20 +834,24 @@ describe('#713 r2 B2 — only a closed set of inert interpreter flags keeps the 
     }
   });
 
-  it('the intro check is linear: 100 KB intros of repeated flags or spaces stay in budget', () => {
+  it('the intro check is linear: 100 KB intros of repeated flags or spaces', () => {
     const body = "import json\nrows = json.load(open('/tmp/x/table.md'))\nprint(len(rows))";
-    for (const interp of [
-      `python3${' -u'.repeat(33_334)} -`,
-      `python3${' '.repeat(1e5)}-`,
-      `python3${' -u'.repeat(33_334)} -X`,
-      `python3${' '.repeat(1e5)}-X`,
-      `node${' --no-warnings'.repeat(8_334)} -Z`,
-    ]) {
-      const t0 = performance.now();
-      asked(heredoc(interp, body));
-      expect(performance.now() - t0).toBeLessThan(TIME_BUDGET_MS);
+    const intros: Array<(size: number) => string> = [
+      size => `python3${' -u'.repeat(Math.ceil(size / 3))} -`,
+      size => `python3${' '.repeat(size)}-`,
+      size => `python3${' -u'.repeat(Math.ceil(size / 3))} -X`,
+      size => `python3${' '.repeat(size)}-X`,
+      size => `node${' --no-warnings'.repeat(Math.ceil(size / 12))} -Z`,
+    ];
+    for (const [i, interp] of intros.entries()) {
+      expectLinearScaling(`intro ${i}: ${interp(16)}`, 1e5 / 4, 1e5, size => {
+        const cmd = heredoc(interp(size), body);
+        return () => {
+          asked(cmd);
+        };
+      });
     }
-  });
+  }, SCALING_TEST_TIMEOUT_MS);
 });
 
 describe('#713 r2 N1/N2 — Perl read modes and Python codec names are closed sets', () => {
