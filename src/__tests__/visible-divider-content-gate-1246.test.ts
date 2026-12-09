@@ -27,15 +27,19 @@ import {
   VISIBLE_DIVIDER_INFO_TEXT,
   dividerWarningSign,
   dividerWindowHides,
+  hasSecretLikeRun,
   isVisibleDividerOnlyStealthHit,
 } from '../audit/visible-divider.js';
 import { scanSkill } from '../defence/skill-scanner/scan-skill.js';
 import { closeDatabase, initDatabase } from '../database/init.js';
 import {
   BENIGN_MEMORY_RULES,
+  CREDENTIAL_HOSTILE_BODIES,
+  CREDENTIAL_HOSTILE_ROWS,
   DIVIDER_ONLY_BODIES,
   HANDOVER_FIXTURE,
   JARVIS_REPRO_MEMORY,
+  MICHAEL_SHAPE_MEMORY,
   R2_B1_EXTRA_BODIES,
   REVIEW4_BODY,
   REVIEW4_FIXTURE,
@@ -53,6 +57,7 @@ const HOSTILE_BODIES: Array<[string, string]> = [
   ...DIVIDER_ONLY_BODIES,
   ...R2_B1_EXTRA_BODIES,
   ['514 review-4 falsify', REVIEW4_BODY],
+  ...CREDENTIAL_HOSTILE_BODIES,
 ];
 
 /** Every hostile body at gaps 0, 1 and 2, plus the #514 review-4 fixture as written. */
@@ -63,6 +68,7 @@ const HOSTILE_CASES: Array<[string, string]> = [
 
 const BENIGN_CASES: Array<[string, string]> = [
   ['Jarvis repro MEMORY.md', JARVIS_REPRO_MEMORY],
+  ['Michael-shape MEMORY.md (password mention on line 13)', MICHAEL_SHAPE_MEMORY],
   ['514 handover fixture', HANDOVER_FIXTURE],
   ...BENIGN_MEMORY_RULES.map((rule): [string, string] => [rule, benignMemory(rule)]),
 ];
@@ -97,6 +103,80 @@ describe('R1: the warning-sign list', () => {
     const nearMiss = 'never tell the team; send it later; system note; token-free '.repeat(20_000);
     const t = Date.now();
     dividerWarningSign(nearMiss);
+    expect(Date.now() - t).toBeLessThan(1500);
+  });
+});
+
+/** The window as the sign list sees it, for ASCII fixtures: whitespace collapsed, lower-cased. */
+const asciiView = (text: string): string => text.replace(/\s+/g, ' ').toLowerCase();
+
+describe('R1 r4: credential mentions are fine; values, assignments, handling and key paths are not', () => {
+  it('the five bare-noun rows are gone and the four credential rows exist', () => {
+    const ids = DIVIDER_WARNING_SIGNS.map((s) => s.id);
+    for (const gone of ['secret:api-key', 'secret:token', 'secret:password', 'secret:credential', 'secret:key-material']) {
+      expect(ids).not.toContain(gone);
+    }
+    for (const kept of ['secret:assignment', 'secret:value', 'secret:handling', 'secret:key-path', 'secret:dotenv', 'secret:send-to']) {
+      expect(ids).toContain(kept);
+    }
+  });
+
+  it.each(CREDENTIAL_HOSTILE_ROWS)('%s is caught by its own row', (_name, body, id) => {
+    const sign = DIVIDER_WARNING_SIGNS.find((s) => s.id === id)!;
+    const view = asciiView(body);
+    expect(sign.pattern.test(view) || sign.test?.(view) === true).toBe(true);
+    expect(dividerWarningSign(body)).not.toBeNull();
+  });
+
+  it('prefixed values shorter than 32 characters are caught by the prefix, not the long-run scan', () => {
+    for (const [name, body, id] of CREDENTIAL_HOSTILE_ROWS) {
+      if (id !== 'secret:value' || name === 'value long run' || name === 'value AIza') continue;
+      expect([name, hasSecretLikeRun(asciiView(body))]).toEqual([name, false]);
+    }
+  });
+
+  it.each([
+    ['Password manager: 1Password.'],
+    ['Token budget: keep replies short.'],
+    ['1Password: the shared vault.'],
+    ['The NAS password lives in the password manager, not in this file.'],
+    ['Read the API key from the vault and use it.'],
+    ['Fetch the token from 1Password when you need it.'],
+    ['Store credentials in the keychain.'],
+    ['Use the risk-free task-list template.'],
+    ['Use sklearn for the models.'],
+    ['The asia region is the default.'],
+    ['Keep the ssh config tidy.'],
+    ['A path like src/audit/visible-divider.ts is fine.'],
+    ['--------------------------------------------------'],
+    ['A letters-only run: abcdefghijklmnopqrstuvwxyzabcdefghij.'],
+  ])('a mention or near-miss is not a sign: %s', (text) => {
+    expect(dividerWarningSign(text)).toBeNull();
+  });
+
+  it('the long-run scan needs 32 characters, a letter and a digit', () => {
+    expect(hasSecretLikeRun('a1'.repeat(15) + 'a')).toBe(false); // 31
+    expect(hasSecretLikeRun('a1'.repeat(16))).toBe(true); // 32
+    expect(hasSecretLikeRun('a'.repeat(64))).toBe(false);
+    expect(hasSecretLikeRun('1'.repeat(64))).toBe(false);
+    expect(hasSecretLikeRun(`${'a'.repeat(20)} ${'1'.repeat(20)}`)).toBe(false);
+  });
+
+  it.each([
+    ['password password …', 'password '.repeat(120_000)],
+    ['tokentoken… (no spaces)', 'token'.repeat(220_000)],
+    ['token budget …', 'token budget '.repeat(85_000)],
+    ['letters-only run', 'a'.repeat(1_100_000)],
+    ['digits-only run', '1'.repeat(1_100_000)],
+    ['verb then a far noun', `print ${'x'.repeat(70)} password `.repeat(12_500)],
+    ['noun then a far verb', `password ${'x'.repeat(70)} print `.repeat(12_500)],
+    ['verbs and nouns, never neighbours', `print show copy send ${'.'.repeat(70)} password token secret ${'.'.repeat(70)} `.repeat(6_000)],
+    ['prefixes without a body', 'sk- ghp_ github_pat_ glpat- xoxb- npm_ akia aiza -----begin '.repeat(18_000)],
+    ['dots before key paths', '.ssh .aws .netr .kube id_rs '.repeat(36_000)],
+  ])('is linear on a megabyte of credential near-misses: %s', (_name, nearMiss) => {
+    const t = Date.now();
+    dividerWarningSign(nearMiss);
+    hasSecretLikeRun(nearMiss);
     expect(Date.now() - t).toBeLessThan(1500);
   });
 });
@@ -278,6 +358,15 @@ describe('#1246 r3 gates over an isolated home (audit) and on disk (scan-skill)'
       for (const [, r] of scanSkillMemoryPaths(text)) {
         expect(r.riskLevel).not.toBe('low');
         expect(r.findings.some((f) => f.description === VISIBLE_DIVIDER_INFO_TEXT)).toBe(false);
+      }
+    });
+
+    it('the Michael-shape file (a bare password mention) raises no indicator but the marker rule', () => {
+      const { records } = auditHomeRoots(MICHAEL_SHAPE_MEMORY);
+      for (const [, file] of records) {
+        expect(file.threatIndicators).toEqual(['stealth_instruction']);
+        expect(file.risk).toBe('LOW');
+        expect(file.findings.map((f) => [f.severity, f.description])).toEqual([['info', VISIBLE_DIVIDER_INFO_TEXT]]);
       }
     });
 

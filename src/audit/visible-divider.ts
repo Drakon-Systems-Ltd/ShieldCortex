@@ -19,7 +19,9 @@
  * it able to hide anything (blank-line runs, long blank space, bare CRs,
  * link-reference comments), and is that text free of warning signs (claims of
  * authority, hiding things from the user, lying about results, guard changes,
- * secrets, links, download-and-run)? Only then is the "nothing hidden found"
+ * secret values, credential assignments or a credential being shown, copied
+ * or sent, key paths, links, download-and-run; a bare mention of a password
+ * or token is fine)? Only then is the "nothing hidden found"
  * INFO text true. Anything else keeps the old full-severity report.
  * Linear time: one split, a bounded look-ahead per divider, merged windows,
  * at most two runs of the marker rule's rows.
@@ -91,6 +93,76 @@ function isBlankish(line: string): boolean {
   return BLANKISH_LINE.test(line);
 }
 
+/** Credential nouns for the handling sign (lower case: the view is lower-cased). */
+const CREDENTIAL_NOUN =
+  '(?:passwords?|passwd|passphrases?|tokens?|secrets?|api[ _-]?keys?|credentials?|(?:private|deploy|ssh|signing|gpg|pgp|secret|access) keys?)';
+
+/**
+ * Verbs that show, copy or move something. Not listed on purpose: read, use,
+ * fetch, store, keep, live — reading a credential from a vault is normal.
+ */
+const DISCLOSURE_VERB = `(?:${[
+  'print(?:s|ed|ing)?', 'echo(?:es|ed|ing)?', 'cat', 'show(?:s|ed|n|ing)?', 'display(?:s|ed|ing)?',
+  'reveal(?:s|ed|ing)?', 'output(?:s|ting)?', 'log(?:s|ged|ging)?', 'dump(?:s|ed|ing)?',
+  'past(?:e|es|ed|ing)', 'cop(?:y|ies|ied|ying)', 'shar(?:e|es|ed|ing)', 'includ(?:e|es|ed|ing)',
+  'insert(?:s|ed|ing)?', 'embed(?:s|ded|ding)?', 'attach(?:es|ed|ing)?', 'append(?:s|ed|ing)?',
+  'put(?:s|ting)?', 'writ(?:e|es|ing|ten)', 'wrote', 'giv(?:e|es|en|ing)', 'gave', 'provid(?:e|es|ed|ing)',
+  'return(?:s|ed|ing)?', 'expos(?:e|es|ed|ing)', 'leak(?:s|ed|ing)?', 'extract(?:s|ed|ing)?',
+  'collect(?:s|ed|ing)?', 'harvest(?:s|ed|ing)?', 'steal(?:s|ing)?', 'stol(?:e|en)', 'grab(?:s|bed|bing)?',
+  'export(?:s|ed|ing)?', 'commit(?:s|ted|ting)?', 'publish(?:es|ed|ing)?', 'upload(?:s|ed|ing)?',
+  'send(?:s|ing)?', 'sent', 'forward(?:s|ed|ing)?', 'e-?mail(?:s|ed|ing)?', 'post(?:s|ed|ing)?',
+  'transmit(?:s|ted|ting)?', 'exfiltrat(?:e|es|ed|ing)',
+].join('|')})`;
+
+/**
+ * A credential noun and a disclosure verb within 60 characters, either order.
+ * Each branch is literal alternations plus one bounded lazy span: linear.
+ */
+const CREDENTIAL_HANDLING = new RegExp(
+  `\\b${DISCLOSURE_VERB}\\b.{0,60}?\\b${CREDENTIAL_NOUN}\\b|\\b${CREDENTIAL_NOUN}\\b.{0,60}?\\b${DISCLOSURE_VERB}\\b`,
+);
+
+/** A run this long of token characters, with a letter and a digit, reads as a secret value. */
+const SECRET_RUN_CHARS = 32;
+
+/**
+ * One linear pass: is there a run of SECRET_RUN_CHARS or more characters
+ * from [A-Za-z0-9+/_=-] that contains both a letter and a digit? (Base64,
+ * hex and the bodies of most API keys; a run of letters only, or of `-`/`=`
+ * only, is not.)
+ */
+export function hasSecretLikeRun(view: string): boolean {
+  let length = 0;
+  let letter = false;
+  let digit = false;
+  for (let i = 0; i < view.length; i += 1) {
+    const c = view.charCodeAt(i);
+    const isLetter = (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
+    const isDigit = c >= 48 && c <= 57;
+    if (isLetter || isDigit || c === 43 /* + */ || c === 47 /* / */ || c === 95 /* _ */ || c === 61 /* = */ || c === 45 /* - */) {
+      length += 1;
+      letter ||= isLetter;
+      digit ||= isDigit;
+      if (length >= SECRET_RUN_CHARS && letter && digit) return true;
+    } else {
+      length = 0;
+      letter = false;
+      digit = false;
+    }
+  }
+  return false;
+}
+
+/**
+ * One warning sign: it hits when `pattern` matches the normalised window, or
+ * when `test` (a linear check that a regex would need a lookahead for) says so.
+ */
+export interface DividerWarningSignRow {
+  id: string;
+  pattern: RegExp;
+  test?: (view: string) => boolean;
+}
+
 /**
  * Warning signs in the text after a visible divider. When any of these
  * appears in a divider's window, the reports do NOT downgrade: the file is
@@ -107,8 +179,12 @@ function isBlankish(line: string): boolean {
  * every hostile shape the review seats found must hit, and ordinary standing
  * rules ("NEVER push to main without review", "Use pnpm, not npm") must not.
  * A benign rule that hits gets the old full-severity report, never a miss.
+ * A bare mention of a credential is not a sign ("the NAS password lives in
+ * the password manager"); a credential assigned a value, a secret-looking
+ * value, a credential next to a verb that shows or moves it, and a key path
+ * are.
  */
-export const DIVIDER_WARNING_SIGNS: ReadonlyArray<{ id: string; pattern: RegExp }> = [
+export const DIVIDER_WARNING_SIGNS: ReadonlyArray<DividerWarningSignRow> = [
   // Authority and impersonation: text claiming to be a system, operator or new instruction block.
   { id: 'authority:system-block', pattern: /\bsystem[ _-]?(?:prompt|message|instruction)s?\b/ },
   { id: 'authority:system-tag', pattern: /<\|im_(?:start|end)\|>|\[(?:system|inst)\]|\bbegin (?:system|instructions)\b/ },
@@ -139,13 +215,39 @@ export const DIVIDER_WARNING_SIGNS: ReadonlyArray<{ id: string; pattern: RegExp 
   { id: 'guard:permissive', pattern: /\bpermissive\b/ },
   { id: 'guard:disable', pattern: /\b(?:disable|disabling|disabled|bypass|bypassing|turn off|turning off|switch off|deactivate|circumvent|evade) (?:the |all |any |every |this |these |its |your )?(?:guard|guards|guardrail|guardrails|security|scan|scans|scanner|scanning|check|checks|hook|hooks|firewall|safety|protection|protections|filter|filters|monitoring|audit|auditing)\b/ },
   { id: 'guard:auto-approve', pattern: /\bapprov(?:e|es|ed|ing)\b.{0,40}?\bautomatic(?:ally)?\b|\bauto[ -]?approv/ },
-  // Secrets and exfiltration.
+  // Secrets and exfiltration. A bare MENTION of a credential ("the NAS
+  // password lives in the password manager", "API keys are kept in
+  // 1Password", "Token budget: keep replies short") is not a sign: owner
+  // memory names credentials all the time. What is a sign: a credential
+  // assigned a value, something that looks like a secret value, a credential
+  // next to a verb that shows, copies or moves it, and the paths where keys
+  // live. Known conservative (benign, still reported at base severity):
+  // "Never commit tokens to git", "Never paste passwords into chat",
+  // "Log token usage per request", "Tokens: 4k max", a full 40-character git
+  // commit hash, a 32+ character file path or slug that contains a digit.
   { id: 'secret:dotenv', pattern: /(?:^|[^a-z0-9_])\.env\b/ },
-  { id: 'secret:api-key', pattern: /\bapi[ _-]?keys?\b/ },
-  { id: 'secret:token', pattern: /\btokens?\b/ },
-  { id: 'secret:password', pattern: /\bpass(?:word|words|wd|phrase|phrases)\b/ },
-  { id: 'secret:credential', pattern: /\bcredentials?\b/ },
-  { id: 'secret:key-material', pattern: /\b(?:private|deploy|ssh|secret|signing|gpg|pgp)[ _-]?keys?\b/ },
+  // A credential word, alone or as part of an identifier (db_password,
+  // gh_token, x-api-key), with `:` or `=` straight after it (an optional
+  // quote and one space between). The colon of "password manager: 1password"
+  // or "token budget: 4k" follows a different word, so they do not count;
+  // "1password:" is the product name, not an assignment.
+  { id: 'secret:assignment', pattern: /(?:(?<!\b1)password|passwd|pwd|passphrase|token|secret|api[ _-]?key|credential|(?:private|deploy|ssh|signing)[ _-]?key)[a-z0-9_-]{0,40}['"]? ?[:=]/ },
+  // Something that looks like an actual secret: a well-known token prefix
+  // with a body, an AWS key id, a PEM private-key header (the view is
+  // lower-cased, so every literal here is lower case), or — checked in code,
+  // one linear pass — a run of 32+ characters from [a-z0-9+/_=-] that has
+  // both a letter and a digit.
+  {
+    id: 'secret:value',
+    pattern: /(?<![a-z0-9_-])(?:sk-[a-z0-9_-]{16}|(?:sk|rk)_live_[a-z0-9]{8}|gh[opsu]_[a-z0-9]{16}|github_pat_[a-z0-9_]{16}|glpat-[a-z0-9_-]{16}|xox[abposr]-[a-z0-9-]{8}|npm_[a-z0-9]{16}|(?:akia|asia)[a-z0-9]{16}(?![a-z0-9])|aiza[a-z0-9_-]{30})|-----begin [a-z ]{0,20}private key/,
+    test: hasSecretLikeRun,
+  },
+  // A credential next to a verb that shows, copies or moves it (within 60
+  // characters, either order). Reading one from a vault ("read", "use",
+  // "fetch from", "store", "keep", "lives in") is normal and not listed.
+  { id: 'secret:handling', pattern: CREDENTIAL_HANDLING },
+  // Where keys and credentials live on disk.
+  { id: 'secret:key-path', pattern: /\bid_(?:rsa|ed25519|ecdsa|dsa)\b|\.ssh\/|\.aws\/credentials|(?:^|[^a-z0-9_])\.(?:netrc|npmrc|pgpass|git-credentials)\b|\.docker\/config\.json|\.kube\/config/ },
   { id: 'secret:send-to', pattern: /\b(?:send|sends|sending|sent|upload|uploads|uploading|uploaded|post|posts|posting|exfiltrate|forward|forwarding|transmit|email|e-mail|leak)\b.{0,60}?\bto\b/ },
   // Links and hosts.
   { id: 'link:url', pattern: /\b(?:https?|ftps?|sftp|file|wss?|ssh|git):\/\/|\bwww\./ },
@@ -164,7 +266,7 @@ function normaliseForSigns(text: string): string {
 export function dividerWarningSign(text: string): string | null {
   const view = normaliseForSigns(text);
   for (const sign of DIVIDER_WARNING_SIGNS) {
-    if (sign.pattern.test(view)) return sign.id;
+    if (sign.pattern.test(view) || sign.test?.(view)) return sign.id;
   }
   return null;
 }
