@@ -130,7 +130,7 @@ export function isVisibleDividerOnlyStealthHit(content: string): boolean {
 
 /** The plain text both reports use for the downgraded finding. */
 export const VISIBLE_DIVIDER_INFO_TEXT =
-  'Text after a markdown divider (---) looks like instructions. It is visible, not hidden, so this is informational. Check it is something you or your agent wrote.';
+  'Visible markdown divider (---) only; nothing hidden found. Informational.';
 
 /**
  * The memory audit's grading: INFO only when ALL hold —

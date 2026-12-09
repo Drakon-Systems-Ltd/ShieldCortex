@@ -41,6 +41,10 @@ function timed<T>(fn: () => T): { value: T; ms: number } {
 }
 
 describe('isVisibleDividerOnlyStealthHit', () => {
+  it('the INFO text is the benign, accurate wording (it never claims no instruction content was found)', () => {
+    expect(VISIBLE_DIVIDER_INFO_TEXT).toBe('Visible markdown divider (---) only; nothing hidden found. Informational.');
+  });
+
   it('the clean memory file fires the unchanged detector, and every hit is a visible divider', () => {
     expect(detectSkillThreats(CLEAN_DIVIDER_MEMORY).threats).toContain('stealth_instruction');
     expect(isVisibleDividerOnlyStealthHit(CLEAN_DIVIDER_MEMORY)).toBe(true);
