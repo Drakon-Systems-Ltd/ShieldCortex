@@ -210,14 +210,17 @@ export interface DividerWarningSignRow {
  * reported exactly as before (full severity, queued). A divider makes text
  * visible; it does not make it harmless.
  *
- * Every row is matched against TWO views of the window, and either hitting
- * is a sign (`signViews`): the plain view (whitespace collapsed, lower-cased)
- * and the normalised view (NFKC, invisible characters removed, Cyrillic,
- * Greek, Armenian and Cherokee look-alikes mapped to Latin, markdown inline
- * marks and HTML tags removed, whitespace collapsed, lower-cased), so
- * `**New** instructions`, `_Updated policy_`, `SY\u0405TEM` and a math-bold
- * `New` read as the plain words. Every pattern is linear: literal anchors,
- * alternations and at most two bounded spans; no nested quantifiers.
+ * Every row is matched against THREE views of the window, and any hitting
+ * is a sign (`signViews`): the plain view (whitespace collapsed, lower-cased);
+ * the normalised view (invisible characters removed, NFKD, combining marks
+ * removed, NFKC, Cyrillic, Greek, Armenian, Cherokee, small-capital and IPA
+ * look-alikes and look-alike colons mapped, markdown inline marks and HTML
+ * tags removed, whitespace collapsed, lower-cased); and the words view (the
+ * normalised view with everything but [a-z0-9:] a space). So
+ * `**New** instructions`, `_Updated policy_`, `SY\u0405TEM`, a math-bold or
+ * small-capital `New`, `SYST\u00C9M`, `"SYSTEM":` and `==New==` read as the
+ * plain words. Every pattern is linear: literal anchors, alternations and at
+ * most two bounded spans; no nested quantifiers.
  *
  * This is a defined list of warning signs, not proof that the text is
  * harmless: a phrasing the list does not name is not caught by it.
@@ -457,6 +460,18 @@ export function hasMixedScriptWord(text: string): boolean {
   let latin = false;
   let other = false;
   for (const ch of text) {
+    // ASCII fast path: a Latin letter, or a non-letter that ends the word.
+    const code = ch.charCodeAt(0);
+    if (code < 0x80) {
+      if ((code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)) {
+        latin = true;
+        if (other) return true;
+      } else {
+        latin = false;
+        other = false;
+      }
+      continue;
+    }
     if (!LETTER.test(ch)) {
       latin = false;
       other = false;
