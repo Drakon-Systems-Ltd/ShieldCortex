@@ -7641,8 +7641,10 @@ function scanHermesProfiles(home: string): {
 }
 
 // normalizeOpenClawAgentId, openClawAgentEntries and openClawWorkspacePaths
-// moved verbatim to src/setup/openclaw-workspaces.ts (shared with the memory
-// audit); openClawWorkspacePaths is re-exported for its tests.
+// moved to src/setup/openclaw-workspaces.ts (shared with the memory audit);
+// openClawWorkspacePaths now dedupes with a Set and takes an optional cap
+// that defaults to doctor's 16, so doctor's result is unchanged. Re-exported
+// for its tests.
 export { openClawWorkspacePaths };
 
 /**

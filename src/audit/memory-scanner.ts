@@ -1355,7 +1355,7 @@ export function scanMemoryFilesDetailed(options: MemoryFileDiscoveryOptions = {}
 function discoveryIncompleteFinding(status: MemoryFileDiscoveryIncompleteness, maxFiles: number): AuditFinding {
   const reasons = [...status.incomplete];
   if (status.truncated) {
-    reasons.push(`More memory files were found than the ${maxFiles}-file limit; the rest were not scanned (OpenClaw daily notes are taken newest first).`);
+    reasons.push(`More memory files were found than the ${maxFiles}-file limit, or than the audit collects from one source; the rest were not scanned (OpenClaw daily notes are taken newest first among the notes collected).`);
   }
   return {
     scanner: 'memory',

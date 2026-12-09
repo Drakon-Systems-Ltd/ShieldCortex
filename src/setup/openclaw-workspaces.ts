@@ -2,12 +2,13 @@
  * OpenClaw workspace resolution, shared by doctor (host-contract proof) and
  * the memory audit's file discovery (src/audit/memory-scanner.ts), so both
  * read the same workspaces. Everything below the imports, except
- * openClawConfigPathOverride, is moved verbatim from src/cli/doctor.ts
- * (precedent: openclaw-effective-home.ts); doctor imports it back and
- * re-exports openClawWorkspacePaths and openClawBoundConfigCandidate for its
- * tests. One additive change: openClawWorkspacePaths takes an optional `cap`
- * defaulting to OPENCLAW_WORKSPACE_CAP, so doctor's bound is unchanged and the
- * memory audit can pass a larger one.
+ * openClawConfigPathOverride, moved here from src/cli/doctor.ts (precedent:
+ * openclaw-effective-home.ts); doctor imports it back and re-exports
+ * openClawWorkspacePaths and openClawBoundConfigCandidate for its tests. Two
+ * changes on the way, neither changing doctor's result: openClawWorkspacePaths
+ * takes an optional `cap` (default OPENCLAW_WORKSPACE_CAP, doctor's 16, so
+ * doctor's bound is unchanged and the memory audit can pass a larger one), and
+ * it dedupes with a Set instead of `includes` (same paths, same order, linear).
  */
 import path from 'path';
 import { openClawConfigUsesInclude, type ProbeRead } from '../memory/host-contract.js';
