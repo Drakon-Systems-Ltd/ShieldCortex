@@ -30,6 +30,7 @@ import { isFrontmatterOnlyStealthHit } from './owner-memory.js';
 import { HERMES_MEMORY_LABEL, OPENCLAW_WORKSPACE_MEMORY_LABEL } from './memory-source-labels.js';
 import {
   NATIVE_EXCERPT_WITHHELD_NOTE,
+  isNativeAgentMemorySource,
   projectMemoryFileRecordForBrowser,
   scrubForBrowser,
   type BrowserMemoryFileScanRecord,
@@ -53,19 +54,38 @@ const LEARN_MORE = 'https://shieldcortex.ai/docs#attack-vectors';
 // ── ShieldCortex Own-Hook Whitelist ──
 
 /**
- * Paths belonging to ShieldCortex itself (hooks, plugin manifests, etc.).
- * These should never produce false audit findings (#14).
+ * Files ShieldCortex itself installs, which should never produce false audit
+ * findings (#14):
+ *   - the OpenClaw `cortex-memory` hook: HOOK.md, handler.ts or handler.js
+ *     directly inside a folder named exactly `cortex-memory`;
+ *   - the OpenClaw plugin, installed as a folder named exactly
+ *     `shieldcortex-realtime` directly under `extensions/`, `hooks/` or the
+ *     `@drakon-systems/` npm scope.
+ * Matched by exact path segments, never as a substring of the path (#1246):
+ * a note merely NAMED like ShieldCortex (`memory/shieldcortex-realtime.md`)
+ * is scanned like any other.
  */
-const SHIELDCORTEX_OWN_PATHS: string[] = [
-  'cortex-memory/HOOK.md',
-  'cortex-memory/handler.ts',
-  'cortex-memory/handler.js',
-  'shieldcortex-realtime',
-];
+const OWN_HOOK_DIR = 'cortex-memory';
+const OWN_HOOK_FILES: ReadonlySet<string> = new Set(['HOOK.md', 'handler.ts', 'handler.js']);
+const OWN_PLUGIN_DIR = 'shieldcortex-realtime';
+const OWN_PLUGIN_PARENTS: ReadonlySet<string> = new Set(['extensions', 'hooks', '@drakon-systems']);
 
 export function isShieldCortexOwnMemoryPath(filePath: string): boolean {
-  const normalised = filePath.replace(/\\/g, '/');
-  return SHIELDCORTEX_OWN_PATHS.some(p => normalised.includes(p));
+  const segments = filePath.replace(/\\/g, '/').split('/').filter(Boolean);
+  const last = segments.length - 1;
+  if (last >= 1 && segments[last - 1] === OWN_HOOK_DIR && OWN_HOOK_FILES.has(segments[last])) return true;
+  for (let i = 1; i < last; i += 1) {
+    if (segments[i] === OWN_PLUGIN_DIR && OWN_PLUGIN_PARENTS.has(segments[i - 1])) return true;
+  }
+  return false;
+}
+
+/**
+ * Coverage reason when files in OpenClaw or Hermes memory were skipped as
+ * ShieldCortex's own (#1246): a count, never a path.
+ */
+function ownFilesSkippedReason(count: number): string {
+  return `${count} memory file${count === 1 ? ' was' : 's were'} skipped as ShieldCortex's own notes (its OpenClaw hook or plugin files), so ${count === 1 ? 'it was' : 'they were'} not scanned.`;
 }
 
 /** Maximum file size to scan (1 MB) */
@@ -1258,6 +1278,8 @@ export function scanMemoryFilesDetailed(options: MemoryFileDiscoveryOptions = {}
   const discovery = discoverMemoryFilesWithStatus(options);
   const discovered = discovery.files
     .filter((file) => !isShieldCortexOwnMemoryPath(file.path));
+  const ownNativeSkipped = discovery.files
+    .filter((file) => isShieldCortexOwnMemoryPath(file.path) && isNativeAgentMemorySource(file.source)).length;
   let unreadable = false;
   const files = discovered
     .map(scanMemoryFileDetailed)
@@ -1266,7 +1288,11 @@ export function scanMemoryFilesDetailed(options: MemoryFileDiscoveryOptions = {}
       return typeof file === 'object';
     })
     .sort((a, b) => riskRank(b.risk) - riskRank(a.risk) || a.path.localeCompare(b.path));
-  const incomplete = unreadable ? [...discovery.incomplete, MEMORY_FILE_UNREADABLE_REASON] : discovery.incomplete;
+  const incomplete = [
+    ...discovery.incomplete,
+    ...(unreadable ? [MEMORY_FILE_UNREADABLE_REASON] : []),
+    ...(ownNativeSkipped > 0 ? [ownFilesSkippedReason(ownNativeSkipped)] : []),
+  ];
 
   const summary = files.reduce<MemoryFileScanSummary>((acc, file) => {
     acc.total += 1;
@@ -1338,16 +1364,25 @@ export function scanMemories(options: MemoryFileDiscoveryOptions = {}): ScannerR
   const fileFindings: AuditFinding[] = [];
   let scanned = 0;
   let unreadable = false;
+  let ownNativeSkipped = 0;
   for (const file of files) {
-    // Skip ShieldCortex's own hook/plugin files to avoid false positives (#14)
-    if (isShieldCortexOwnMemoryPath(file.path)) continue;
+    // Skip ShieldCortex's own hook/plugin files to avoid false positives (#14).
+    // In OpenClaw or Hermes memory that skip is reported (#1246).
+    if (isShieldCortexOwnMemoryPath(file.path)) {
+      if (isNativeAgentMemorySource(file.source)) ownNativeSkipped += 1;
+      continue;
+    }
     const outcome = scanMemoryFile(file);
     if (outcome.read === 'ok') scanned += 1;
     else if (outcome.read === 'unreadable') unreadable = true;
     fileFindings.push(...outcome.findings);
   }
 
-  const incomplete = unreadable ? [...status.incomplete, MEMORY_FILE_UNREADABLE_REASON] : status.incomplete;
+  const incomplete = [
+    ...status.incomplete,
+    ...(unreadable ? [MEMORY_FILE_UNREADABLE_REASON] : []),
+    ...(ownNativeSkipped > 0 ? [ownFilesSkippedReason(ownNativeSkipped)] : []),
+  ];
   const gap = status.truncated || incomplete.length > 0
     ? [discoveryIncompleteFinding({ truncated: status.truncated, incomplete }, options.maxFiles ?? MAX_FILES)]
     : [];
