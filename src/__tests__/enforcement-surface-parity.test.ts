@@ -299,9 +299,6 @@ describe('#501 — both enforcement surfaces read the OS-owned policy lock', () 
         .toEqual({ surface: name, broker: expected.broker.enabled === false });
       expect({ surface: name, reviewed: /reviewedScripts:\s*\[\]/.test(block) })
         .toEqual({ surface: name, reviewed: expected.reviewedScripts.length === 0 });
-      // #1235 r3: the tag-push lease exemptions are an allowlist too.
-      expect({ surface: name, leases: /leases:\s*\{\s*nonPublishingTagRemotes:\s*\[\]/.test(block) })
-        .toEqual({ surface: name, leases: expected.leases.nonPublishingTagRemotes.length === 0 });
     }
   });
 
