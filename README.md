@@ -117,6 +117,10 @@ Webhook notifications for a headless denial or a held approval end with a `card`
 - **Claude SDK toolsets.** `shieldcortex/toolsets` (5.8+) sits in front of a Claude SDK browser-use or computer-use driver and by default records what each call would trigger without changing what runs; `mode: 'enforce'` refuses the riskiest calls and holds risky ones for your approval. [Quickstart](docs/quickstarts/claude-sdk-toolsets.md).
 - **Approval cards** (5.6+) say what a held action does, why it was held and who asked, in plain English, without the raw command. [What's new in 5.6](docs/UPDATING.md#whats-new-in-56).
 
+### Browsing the local Library
+
+Since 5.22.2, you can browse past the first 1,000 filtered memories in pages of 50. Search still returns at most 1,000 results, and sorting applies only to the current page. For supported recent-memory queries, the app receives only the requested page. Tied sort values keep a consistent order on unchanged data; if memories change while you browse, a row can appear twice or be skipped.
+
 ## Free and Cloud
 
 Two different apps.
