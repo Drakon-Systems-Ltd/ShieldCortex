@@ -17,7 +17,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MANIFEST_NAME, checkDocsContracts } from '../check-docs-contracts.mjs';
+// The guard's library; its entry, `checker` below, runs the guard whenever it
+// is loaded and is only ever launched, never imported (#1205).
+import { MANIFEST_NAME, checkDocsContracts } from '../tooling-lib/docs-contract-manifest.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const checker = path.join(here, '..', 'check-docs-contracts.mjs');
