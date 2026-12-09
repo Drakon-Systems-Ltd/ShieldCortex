@@ -441,6 +441,8 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
         summary: result.summary,
         quarantine,
         files: result.files,
+        // #1246: whether discovery covered every memory location (additive).
+        discovery: result.discovery,
       });
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });

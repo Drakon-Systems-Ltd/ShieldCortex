@@ -161,4 +161,37 @@ describe('memory files API route', () => {
       files: [],
     });
   });
+
+  it('carries the discovery status additively (#1246)', async () => {
+    const discovery = {
+      truncated: true,
+      incomplete: ['The OpenClaw config uses $include. Included files are not loaded by the memory audit, so workspaces named only there were not scanned.'],
+    };
+    jest.unstable_mockModule('../../audit/memory-scanner.js', () => ({
+      scanMemoryFilesDetailed: jest.fn(() => ({
+        scannedAt: '2026-12-09T10:00:00.000Z',
+        summary: { total: 0, safe: 0, flagged: 0, critical: 0, high: 0, medium: 0 },
+        files: [],
+        durationMs: 2,
+        discovery,
+      })),
+      queueMemoryFileScanFindings: jest.fn(() => ({
+        created: 0, updated: 0, skippedSafe: 0, skippedReviewed: 0, items: [],
+      })),
+    }));
+
+    const { registerAdminRoutes } = await import('../routes/admin.js');
+    const { app, routes } = createFakeApp();
+    registerAdminRoutes(app as never, {
+      brainWorker: {} as never,
+      requireNotLocked: (_req, _res, next) => next(),
+      requireProFeature: () => (_req, _res, next) => next(),
+      requireIronDomeAction: () => (_req, _res, next) => next(),
+    });
+
+    const res = await invokeHandlers(routes.post.get('/api/v1/memory-files/scan')!);
+    expect(res.statusCode).toBe(200);
+    expect((res.body as { discovery?: unknown }).discovery).toEqual(discovery);
+    expect(res.body).toEqual(expect.objectContaining({ success: true, files: [] }));
+  });
 });

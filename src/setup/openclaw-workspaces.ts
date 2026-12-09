@@ -84,9 +84,14 @@ export function openClawWorkspacePaths(
   cap: number = OPENCLAW_WORKSPACE_CAP,
 ): { paths: string[]; complete: boolean } {
   const paths: string[] = [];
+  // A Set, not paths.includes: one pass stays linear however many agents
+  // a (size-capped) config lists.
+  const seenPaths = new Set<string>();
   let complete = true;
   const push = (p: string): void => {
-    if (!paths.includes(p)) paths.push(p);
+    if (seenPaths.has(p)) return;
+    seenPaths.add(p);
+    paths.push(p);
   };
   push(path.join(stateRoot, 'workspace'));
   const profile = process.env.OPENCLAW_PROFILE?.trim();

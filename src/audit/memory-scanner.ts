@@ -14,10 +14,11 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
+import { readdirSync, readFileSync, statSync } from 'fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { homedir } from 'os';
 import type { AuditFinding, AuditSeverity, ScannerResult } from './types.js';
+import { MEMORY_DISCOVERY_GAP_ID } from './types.js';
 import { runDefencePipeline } from '../defence/pipeline.js';
 import type { DefenceSource } from '../defence/types.js';
 import { getDatabase, withTransaction } from '../database/init.js';
@@ -37,6 +38,7 @@ import {
   openClawWorkspacePaths,
 } from '../setup/openclaw-workspaces.js';
 import { stripJsonc } from './agent-config-watch.js';
+import { expandHermesHomeValue } from '../setup/hermes-home-expand.js';
 
 const LEARN_MORE = 'https://shieldcortex.ai/docs#attack-vectors';
 
@@ -385,8 +387,8 @@ const OPENCLAW_SCAN_WORKSPACE_CAP = 64;
 /** openclaw.json read limit for discovery — fixed, not the caller's file budget. */
 const OPENCLAW_CONFIG_MAX_BYTES = MAX_FILE_SIZE;
 
-/** OpenClaw memory/** candidates collected before sorting: a hard bound on the walk. */
-const OPENCLAW_MEMORY_CANDIDATE_FACTOR = 5;
+/** OpenClaw memory/** and Hermes candidates collected (x maxFiles, per source): a hard bound on the walk. */
+const MEMORY_CANDIDATE_FACTOR = 5;
 
 /**
  * Read openclaw.json for workspace discovery only. Lenient on purpose: real
@@ -476,18 +478,18 @@ function openClawMemoryWorkspaces(homeOverride: string | undefined): { paths: st
       }
     }
 
-    // Uncapped once, to tell an over-cap list apart from other incompleteness.
+    // One uncapped pass: tells an over-cap list apart from other
+    // incompleteness, and the scan takes the first 64 of it.
     const full = openClawWorkspacePaths(ocHome, stateRoot, config, Number.MAX_SAFE_INTEGER);
     if (config.kind === 'present' && openClawConfigUsesInclude(config.value)) {
       incomplete.push('The OpenClaw config uses $include. Included files are not loaded by the memory audit, so workspaces named only there were not scanned.');
     } else if (config.kind === 'present' && !full.complete) {
       incomplete.push('A configured OpenClaw workspace path could not be resolved (a relative or ~user path), so it was not scanned.');
     }
-    const capped = openClawWorkspacePaths(ocHome, stateRoot, config, OPENCLAW_SCAN_WORKSPACE_CAP);
     if (full.paths.length > OPENCLAW_SCAN_WORKSPACE_CAP) {
       incomplete.push(`More than ${OPENCLAW_SCAN_WORKSPACE_CAP} OpenClaw workspaces are configured; only the first ${OPENCLAW_SCAN_WORKSPACE_CAP} were scanned.`);
     }
-    return { paths: capped.paths, incomplete };
+    return { paths: full.paths.slice(0, OPENCLAW_SCAN_WORKSPACE_CAP), incomplete };
   } catch {
     incomplete.push('OpenClaw workspace resolution failed; only the stock OpenClaw workspace was scanned.');
     if (ocHome === undefined) {
@@ -498,21 +500,30 @@ function openClawMemoryWorkspaces(homeOverride: string | undefined): { paths: st
 }
 
 /**
- * Hermes homes to scan — more, not fewer: an absolute `$HERMES_HOME`, the root
- * above it when it names a profile (`<root>/profiles/<name>`), and
- * `<home>/.hermes`. Overlap is harmless (inode dedup). An absolute HERMES_HOME
- * applies even when the caller passes an explicit homeDir.
+ * Hermes homes to scan — more, not fewer: `$HERMES_HOME` expanded the way
+ * Hermes expands it (`expanduser(expandvars(...))`, shared with the Hermes
+ * plugin probe in setup/hermes-home-expand.ts), the root above it when it
+ * names a profile (`<root>/profiles/<name>`), and `<home>/.hermes`. Overlap
+ * is harmless (inode dedup). A HERMES_HOME that is still not absolute after
+ * expansion is not guessed at: it is reported in `incomplete`. HERMES_HOME
+ * applies even when the caller passes an explicit homeDir; `$HOME` and `~`
+ * in it expand to that homeDir.
  */
-function hermesHomes(home: string | undefined): string[] {
+function hermesHomes(home: string | undefined, incomplete: string[]): string[] {
   const homes: string[] = [];
   const push = (p: string) => {
     if (!homes.includes(p)) homes.push(p);
   };
   const fromEnv = process.env.HERMES_HOME?.trim();
-  if (fromEnv && isAbsolute(fromEnv)) {
-    const hh = resolve(fromEnv);
-    push(hh);
-    if (basename(dirname(hh)) === 'profiles') push(dirname(dirname(hh)));
+  if (fromEnv) {
+    const expanded = home !== undefined ? expandHermesHomeValue(fromEnv, home) : fromEnv;
+    if (isAbsolute(expanded)) {
+      const hh = resolve(expanded);
+      push(hh);
+      if (basename(dirname(hh)) === 'profiles') push(dirname(dirname(hh)));
+    } else {
+      incomplete.push('HERMES_HOME is not an absolute path after expanding ~ and $VARIABLES, so the Hermes home it names was not scanned (~/.hermes was).');
+    }
   }
   if (home !== undefined) push(join(home, '.hermes'));
   return homes;
@@ -531,19 +542,23 @@ interface MemoryCandidate {
  *
  * Budget (maxFiles, default 200):
  *  - Phase A: OpenClaw workspace top-level files (MEMORY.md, memory.md,
- *    USER.md), Hermes memory files, then OpenClaw memory/** files newest
- *    first — at most floor(maxFiles / 2) files in total.
+ *    USER.md), Hermes memory files, then OpenClaw memory/** files, newest
+ *    first among the files collected — at most floor(maxFiles / 2) files.
  *  - Phase B: every other source in its original order (Claude project and
  *    global memory, Cursor, Windsurf, the working directory), up to maxFiles.
- *  - Phase C: if room remains, the rest of phase A's candidates, newest first.
- * `truncated` is set when a candidate was skipped because of the cap.
+ *  - Phase C: if room remains, the rest of phase A's candidates.
+ * `truncated` is set when a candidate was skipped because of a cap.
  *
- * Walks are bounded by depth, by maxFiles, and (OpenClaw memory/**) by a
- * candidate cap of 5 x maxFiles. The walker skips dot-directories, a short
+ * Walks are bounded by depth, by maxFiles, and (OpenClaw memory/**, Hermes)
+ * by a candidate cap of 5 x maxFiles each; the directory entries a walk looks
+ * at are not separately bounded. The walker skips dot-directories, a short
  * list of cache/log/editor directory names, and symlinked entries INSIDE a
- * walked folder (a symlinked workspace root or memory/ folder is followed;
- * a symlinked file inside memory/ is not scanned). Ordinary filesystem
- * failures never throw; they are skipped or reported in `incomplete`.
+ * walked folder (a symlinked workspace root or memory/ folder is followed and
+ * its target read; a symlinked file inside memory/ is not scanned). Files over
+ * the size limit and folders below the depth limit are skipped without a
+ * report. For the OpenClaw and Hermes roots, a folder or file that exists but
+ * cannot be read is reported in `incomplete`; elsewhere unreadable entries are
+ * skipped as before. Ordinary filesystem failures never throw.
  */
 export function discoverMemoryFilesWithStatus(options: MemoryFileDiscoveryOptions = {}): MemoryFileDiscoveryStatus {
   const maxFiles = options.maxFiles ?? MAX_FILES;
@@ -593,17 +608,34 @@ export function discoverMemoryFilesWithStatus(options: MemoryFileDiscoveryOption
     }
   };
 
-  /** A named file (case-insensitive name match), as a candidate; null when absent or too large. */
-  const fileCandidate = (p: string, source: string): MemoryCandidate | null => {
+  /**
+   * A named file (case-insensitive name match), as a candidate; null when
+   * absent, unreadable or too large. `onError` sees every failure, absence
+   * included (see `reportUnreadable`).
+   */
+  const fileCandidate = (p: string, source: string, onError?: (err: unknown) => void): MemoryCandidate | null => {
     try {
-      if (!existsSync(p)) return null;
       const actual = resolveActualPath(p);
       const stat = statSync(actual);
       if (!stat.isFile() || stat.size > maxFileSize) return null;
       return { path: actual, source, key: keyOf(stat), mtimeMs: stat.mtimeMs };
-    } catch {
+    } catch (err) {
+      onError?.(err);
       return null;
     }
+  };
+
+  /**
+   * For the roots this audit newly covers (OpenClaw workspaces and their
+   * memory/ folders, Hermes homes, memories/ and profiles/): a path that is
+   * not there (ENOENT, ENOTDIR) is simply absent; anything else — permission
+   * denied, a symlink loop, an I/O error — means memory may exist that was not
+   * read, and the scan says so instead of reporting a clean result.
+   */
+  const reportUnreadable = (err: unknown) => {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return;
+    incomplete.push('A memory folder could not be read (permission denied or another filesystem error), so memory files in it were not scanned.');
   };
 
   const addIfFile = (p: string, source: string) => {
@@ -629,14 +661,15 @@ export function discoverMemoryFilesWithStatus(options: MemoryFileDiscoveryOption
     maxDepth: number,
     visit: (full: string) => boolean,
     atCap: () => boolean,
+    onError?: (err: unknown) => void,
   ) => {
     const step = (d: string, depth: number): boolean => {
       if (depth > maxDepth) return true;
       let entries;
       try {
-        if (!existsSync(d)) return true;
         entries = readdirSync(d, { withFileTypes: true });
-      } catch {
+      } catch (err) {
+        onError?.(err);
         return true;
       }
       for (const entry of entries) {
@@ -670,14 +703,17 @@ export function discoverMemoryFilesWithStatus(options: MemoryFileDiscoveryOption
     }, () => files.size >= limit);
   };
 
+  /** Collect candidates from a NEW root (see reportUnreadable), up to `cap`. */
   const collectWalk = (dir: string, patterns: RegExp[], maxDepth: number, source: string, out: MemoryCandidate[], cap: number) => {
     walk(dir, patterns, maxDepth, (full) => {
       try {
         const stat = statSync(full);
         if (stat.size <= maxFileSize) out.push({ path: full, source, key: keyOf(stat), mtimeMs: stat.mtimeMs });
-      } catch { /* ignore */ }
+      } catch (err) {
+        reportUnreadable(err);
+      }
       return true;
-    }, () => out.length >= cap);
+    }, () => out.length >= cap, reportUnreadable);
   };
 
   try {
@@ -688,35 +724,50 @@ export function discoverMemoryFilesWithStatus(options: MemoryFileDiscoveryOption
     const openClawLabel = (ws: string) => `${OPENCLAW_WORKSPACE_MEMORY_LABEL} (${basename(ws)})`;
     for (const ws of openClaw.paths) {
       for (const name of ['MEMORY.md', 'memory.md', 'USER.md']) {
-        const c = fileCandidate(join(ws, name), openClawLabel(ws));
+        const c = fileCandidate(join(ws, name), openClawLabel(ws), reportUnreadable);
         if (c) queue.push(c);
       }
     }
 
     // Hermes: <hh>/MEMORY.md, <hh>/USER.md, <hh>/memories/*.md and
     // <hh>/profiles/<name>/memories/*.md. Only .md — the store keeps .lock
-    // siblings next to them.
-    for (const hh of hermesHomes(home)) {
+    // siblings next to them. Bounded like the OpenClaw notes: at most
+    // MEMORY_CANDIDATE_FACTOR x maxFiles candidates, then `truncated`.
+    const candidateCap = Math.max(1, MEMORY_CANDIDATE_FACTOR * maxFiles);
+    const hermes: MemoryCandidate[] = [];
+    const hermesFull = () => {
+      if (hermes.length < candidateCap) return false;
+      truncated = true;
+      return true;
+    };
+    hermesLoop: for (const hh of hermesHomes(home, incomplete)) {
       for (const name of ['MEMORY.md', 'USER.md']) {
-        const c = fileCandidate(join(hh, name), HERMES_MEMORY_LABEL);
-        if (c) queue.push(c);
+        const c = fileCandidate(join(hh, name), HERMES_MEMORY_LABEL, reportUnreadable);
+        if (!c) continue;
+        if (hermesFull()) break hermesLoop;
+        hermes.push(c);
       }
-      collectWalk(join(hh, 'memories'), [/\.md$/], 0, HERMES_MEMORY_LABEL, queue, Number.MAX_SAFE_INTEGER);
+      collectWalk(join(hh, 'memories'), [/\.md$/], 0, HERMES_MEMORY_LABEL, hermes, candidateCap);
+      let profiles;
       try {
-        const profilesDir = join(hh, 'profiles');
-        if (existsSync(profilesDir)) {
-          for (const entry of readdirSync(profilesDir, { withFileTypes: true })) {
-            if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
-            collectWalk(join(profilesDir, entry.name, 'memories'), [/\.md$/], 0, HERMES_MEMORY_LABEL, queue, Number.MAX_SAFE_INTEGER);
-          }
-        }
-      } catch { /* ignore */ }
+        profiles = readdirSync(join(hh, 'profiles'), { withFileTypes: true });
+      } catch (err) {
+        reportUnreadable(err);
+        continue;
+      }
+      for (const entry of profiles) {
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+        if (hermesFull()) break hermesLoop;
+        collectWalk(join(hh, 'profiles', entry.name, 'memories'), [/\.md$/], 0, HERMES_MEMORY_LABEL, hermes, candidateCap);
+      }
     }
+    queue.push(...hermes);
 
     // OpenClaw memory/** (daily notes): collect under a hard candidate cap,
-    // then newest first so a long history cannot crowd out recent notes.
+    // then newest first AMONG THE FILES COLLECTED, so a long history cannot
+    // crowd out recent notes. Past the cap the walk stops (in directory
+    // order) and `truncated` is set.
     const daily: MemoryCandidate[] = [];
-    const candidateCap = Math.max(1, OPENCLAW_MEMORY_CANDIDATE_FACTOR * maxFiles);
     for (const ws of openClaw.paths) {
       collectWalk(join(ws, 'memory'), [/\.md$/], 4, openClawLabel(ws), daily, candidateCap);
     }
@@ -1248,7 +1299,7 @@ function discoveryIncompleteFinding(status: MemoryFileDiscoveryIncompleteness, m
     severity: 'info',
     title: 'Memory scan did not cover every memory file',
     description: `Some agent memory was not scanned. ${reasons.join(' ')}`,
-    matchedText: 'audit:memory_discovery_incomplete',
+    matchedText: MEMORY_DISCOVERY_GAP_ID,
     learnMoreUrl: LEARN_MORE,
   };
 }
