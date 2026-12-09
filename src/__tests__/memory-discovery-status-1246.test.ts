@@ -3,7 +3,7 @@
  * and filesystem edges.
  *
  * Every test runs in a temp home, passes homeDir explicitly (or points HOME
- * at the temp home for scanMemories), and clears the OpenClaw/Hermes env
+ * and USERPROFILE at the temp home for scanMemories), and clears the OpenClaw/Hermes env
  * overrides so the real ~/.openclaw and ~/.hermes are never resolved.
  */
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
@@ -20,6 +20,7 @@ import { closeDatabase, initDatabase } from '../database/init.js';
 
 const ENV_KEYS = [
   'HOME',
+  'USERPROFILE',
   'OPENCLAW_HOME',
   'OPENCLAW_STATE_DIR',
   'OPENCLAW_CONFIG_PATH',
@@ -57,7 +58,7 @@ describe('#1246 memory discovery: budget, status, Hermes roots, filesystem edges
   beforeEach(() => {
     for (const key of ENV_KEYS) {
       savedEnv[key] = process.env[key];
-      if (key !== 'HOME') delete process.env[key];
+      if (key !== 'HOME' && key !== 'USERPROFILE') delete process.env[key];
     }
     root = mkdtempSync(join(tmpdir(), 'shieldcortex-discovery-1246-'));
     home = join(root, 'home');
@@ -214,6 +215,7 @@ describe('#1246 memory discovery: budget, status, Hermes roots, filesystem edges
 
   it('scanMemories adds one path-free info finding when discovery is incomplete', () => {
     process.env.HOME = home;
+    process.env.USERPROFILE = home;
     write(oc('openclaw.json'), '{ agents: not json');
     const consoleError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     initDatabase(':memory:');
@@ -229,6 +231,7 @@ describe('#1246 memory discovery: budget, status, Hermes roots, filesystem edges
 
   it('scanMemories adds no gap finding when discovery is complete', () => {
     process.env.HOME = home;
+    process.env.USERPROFILE = home;
     write(oc('workspace', 'MEMORY.md'), 'Workspace note.');
     const consoleError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     initDatabase(':memory:');
