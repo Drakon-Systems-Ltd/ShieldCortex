@@ -22,16 +22,38 @@
  *   3. the file opens with frontmatter in which every line is YAML (a `key:`,
  *      an indented child or list item, or a comment) -- free prose is not;
  *   4. with that one closer blanked, the rule no longer fires. A later `---`,
- *      an HTML comment or a bidi override is still a hit, and still HIGH.
+ *      an HTML comment or a bidi override is still a hit for THIS downgrade.
+ *
+ * A later VISIBLE `---` has its own, separate grading since #1246:
+ * src/audit/visible-divider.ts grades it INFO in the audit (and LOW in
+ * `scan-skill` on a memory file) only when nothing after it could hide text
+ * and the text after it carries no warning sign; otherwise it stays HIGH.
+ * That grading refuses outright when the text after the divider holds an
+ * HTML comment, any HTML tag, a bidi or zero-width character, or another
+ * hidden layout (see dividerWindowHides).
  */
 
 import { detectSkillThreats } from '../defence/skill-scanner/patterns.js';
+import { HERMES_MEMORY_LABEL, OPENCLAW_WORKSPACE_MEMORY_LABEL } from './memory-source-labels.js';
 
 /** Discovery labels for memory under the owner's home. See discoverMemoryFiles. */
 const OWNER_HOME_MEMORY_SOURCES: ReadonlySet<string> = new Set([
   'Claude project memory',
   'Claude global memory',
 ]);
+
+/**
+ * Home memory roots for the visible-divider grading (visible-divider.ts): the
+ * owner Claude labels above plus OpenClaw workspace memory and Hermes memory.
+ * Never the working-directory sources — a repository someone else wrote. The
+ * frontmatter-only downgrade below keeps its original, Claude-only set.
+ */
+export function isHomeMemorySource(discoverySource: string): boolean {
+  return OWNER_HOME_MEMORY_SOURCES.has(discoverySource)
+    || discoverySource === HERMES_MEMORY_LABEL
+    || discoverySource === OPENCLAW_WORKSPACE_MEMORY_LABEL
+    || discoverySource.startsWith(`${OPENCLAW_WORKSPACE_MEMORY_LABEL} (`);
+}
 
 const MAX_FRONTMATTER_LINES = 64;
 
@@ -118,13 +140,26 @@ const STEALTH_ONLY_REASON =
   /^(?:(?:Quarantined|Blocked): )?(?:Skill-level threat detected: stealth_instruction \(confidence: [0-9]+(?:\.[0-9]+)?\)|Strict mode: detected stealth_instruction)$/;
 
 /**
+ * The firewall verdict's ONLY reason is the marker rule: the exact-reason
+ * guard (#547) and a single `skill:stealth_instruction` blocked pattern.
+ * Shared by both AUDIT downgrades (this file's frontmatter path and the
+ * visible-divider path in visible-divider.ts, which also requires the full
+ * indicator list to be the marker rule alone). `scan-skill` does not use this
+ * guard: it has its own predicate over the firewall's indicators and blocked
+ * patterns (scan-skill.ts `isVisibleDividerMemoryFinding`).
+ */
+export function isStealthOnlyVerdict(verdict: { reason: string; blockedPatterns: string[] }): boolean {
+  if (!STEALTH_ONLY_REASON.test(verdict.reason)) return false;
+  return verdict.blockedPatterns.length === 1 && verdict.blockedPatterns[0] === 'skill:stealth_instruction';
+}
+
+/**
  * True when the ONLY thing wrong with an owner memory file is that its
  * frontmatter closer tripped the marker rule.
  */
 export function isFrontmatterOnlyStealthHit(content: string, verdict: StealthVerdictInput): boolean {
   if (!OWNER_HOME_MEMORY_SOURCES.has(verdict.discoverySource)) return false;
-  if (!STEALTH_ONLY_REASON.test(verdict.reason)) return false;
-  if (verdict.blockedPatterns.length !== 1 || verdict.blockedPatterns[0] !== 'skill:stealth_instruction') return false;
+  if (!isStealthOnlyVerdict(verdict)) return false;
 
   const closer = strictFrontmatterCloserOffset(content);
   if (closer === -1) return false;

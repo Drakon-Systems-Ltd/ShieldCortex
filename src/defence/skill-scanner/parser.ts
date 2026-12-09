@@ -247,10 +247,14 @@ function nameFromFilename(filename: string): string {
 // ── Content-Based Format Detection ──
 
 /**
- * Auto-detect the skill format based on the content itself (no file path).
- * Used when pasting content in the cloud dashboard with "Auto-detect" selected.
+ * The content-based formats detected from STRONG evidence only: Continue
+ * config JSON, skill/hook frontmatter, a JavaScript hook module, Aider YAML.
+ * Null when none applies. The weaker heading and rules-text heuristics that
+ * detectFormatFromContent falls back to are deliberately not here. Shared
+ * with scan-skill's memory-file grading (#1246), which must not treat a file
+ * carrying skill or hook metadata as a memory file.
  */
-export function detectFormatFromContent(content: string): SkillFormat {
+export function detectStrongFormatFromContent(content: string): SkillFormat | null {
   const trimmed = content.trim();
 
   // JSON-like content → continue-json
@@ -287,6 +291,40 @@ export function detectFormatFromContent(content: string): SkillFormat {
   if (/^(model|edit-format|auto-commits|lint-cmd)\s*:/m.test(trimmed)) {
     return 'aider-yml';
   }
+
+  return null;
+}
+
+/**
+ * Positive skill or hook metadata in `content`, for scan-skill's memory-file
+ * grading (#1246): a Continue config, a JavaScript hook module or Aider YAML
+ * (as detectStrongFormatFromContent), or leading frontmatter whose keys say
+ * skill or hook — `name:`, `description:`, `trigger:` or a key naming a hook.
+ * Frontmatter with only other keys (`title: Inventory`) is ordinary note
+ * metadata and gives null. detectStrongFormatFromContent and inline
+ * auto-detection are unchanged.
+ */
+export function detectSkillMetadataFromContent(content: string): SkillFormat | null {
+  const strong = detectStrongFormatFromContent(content);
+  if (strong !== 'skill-md' && strong !== 'hook-md') return strong;
+  const trimmed = content.trim();
+  const closingIdx = trimmed.indexOf('\n---', 3);
+  const keys = trimmed.slice(3, closingIdx).split(/\r?\n/)
+    .map((line) => /^\s*([A-Za-z0-9_-]{1,64})\s*:/.exec(line)?.[1]?.toLowerCase())
+    .filter((key): key is string => key !== undefined);
+  if (keys.some((key) => key === 'trigger' || key.includes('hook'))) return 'hook-md';
+  if (keys.some((key) => key === 'name' || key === 'description')) return 'skill-md';
+  return null;
+}
+
+/**
+ * Auto-detect the skill format based on the content itself (no file path).
+ * Used when pasting content in the cloud dashboard with "Auto-detect" selected.
+ */
+export function detectFormatFromContent(content: string): SkillFormat {
+  const strong = detectStrongFormatFromContent(content);
+  if (strong !== null) return strong;
+  const trimmed = content.trim();
 
   // Markdown with cursor/windsurf/cline rule patterns
   const lowerContent = trimmed.toLowerCase();
