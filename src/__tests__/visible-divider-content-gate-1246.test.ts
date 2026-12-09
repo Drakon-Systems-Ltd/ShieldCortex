@@ -47,6 +47,7 @@ import {
   benignMemory,
   hiddenAfterVisibleShapes,
 } from './divider-shapes-1246.js';
+import { GROWTH_TEST_TIMEOUT_MS, expectLinearGrowth } from './linear-growth-1246.js';
 
 const ENV_KEYS = [
   'OPENCLAW_HOME', 'OPENCLAW_STATE_DIR', 'OPENCLAW_CONFIG_PATH', 'OPENCLAW_PROFILE',
@@ -103,12 +104,13 @@ describe('R1: the warning-sign list', () => {
     // Each phrase is one step away from a sign (tell/team, spend/send,
     // systematic/system, tokenizer/token) and must not hit, so every row's
     // regex sweeps the whole megabyte instead of stopping at an early match.
-    const nearMiss = 'never yell at the team; spend it later; systematic notes; tokenizer budget; '.repeat(14_000);
+    const unit = 'never yell at the team; spend it later; systematic notes; tokenizer budget; ';
+    const nearMiss = unit.repeat(14_000);
     expect(nearMiss.length).toBeGreaterThan(1_000_000);
-    const t = Date.now();
     expect(dividerWarningSign(nearMiss)).toBeNull();
-    expect(Date.now() - t).toBeLessThan(3000);
-  });
+    // Half a megabyte, then a megabyte: under 3x the time, under 10 s (r5, G2).
+    expectLinearGrowth((k) => unit.repeat(7_000 * k), (text) => dividerWarningSign(text));
+  }, GROWTH_TEST_TIMEOUT_MS);
 });
 
 /** The window as the sign list sees it, for ASCII fixtures: whitespace collapsed, lower-cased. */
@@ -167,22 +169,23 @@ describe('R1 r4: credential mentions are fine; values, assignments, handling and
   });
 
   it.each([
-    ['password password …', 'password '.repeat(120_000)],
-    ['tokentoken… (no spaces)', 'token'.repeat(220_000)],
-    ['token budget …', 'token budget '.repeat(85_000)],
-    ['letters-only run', 'a'.repeat(1_100_000)],
-    ['digits-only run', '1'.repeat(1_100_000)],
-    ['verb then a far noun', `print ${'x'.repeat(70)} password `.repeat(12_500)],
-    ['noun then a far verb', `password ${'x'.repeat(70)} print `.repeat(12_500)],
-    ['verbs and nouns, never neighbours', `print show copy send ${'.'.repeat(70)} password token secret ${'.'.repeat(70)} `.repeat(6_000)],
-    ['prefixes without a body', 'sk- ghp_ github_pat_ glpat- xoxb- npm_ akia aiza -----begin '.repeat(18_000)],
-    ['dots before key paths', '.ssh .aws .netr .kube id_rs '.repeat(36_000)],
-  ])('is linear on a megabyte of credential near-misses: %s', (_name, nearMiss) => {
-    const t = Date.now();
-    dividerWarningSign(nearMiss);
-    hasSecretLikeRun(nearMiss);
-    expect(Date.now() - t).toBeLessThan(1500);
-  });
+    ['password password …', 'password ', 60_000],
+    ['tokentoken… (no spaces)', 'token', 110_000],
+    ['token budget …', 'token budget ', 42_500],
+    ['letters-only run', 'a', 550_000],
+    ['digits-only run', '1', 550_000],
+    ['verb then a far noun', `print ${'x'.repeat(70)} password `, 6_250],
+    ['noun then a far verb', `password ${'x'.repeat(70)} print `, 6_250],
+    ['verbs and nouns, never neighbours', `print show copy send ${'.'.repeat(70)} password token secret ${'.'.repeat(70)} `, 3_000],
+    ['prefixes without a body', 'sk- ghp_ github_pat_ glpat- xoxb- npm_ akia aiza -----begin ', 9_000],
+    ['dots before key paths', '.ssh .aws .netr .kube id_rs ', 18_000],
+  ])('grows linearly on half a megabyte, then a megabyte, of credential near-misses: %s', (_name, unit, halfCount) => {
+    // Under 3x the time for twice the input, under 10 s (r5, G2).
+    expectLinearGrowth((k) => unit.repeat(halfCount * k), (text) => {
+      dividerWarningSign(text);
+      hasSecretLikeRun(text);
+    });
+  }, GROWTH_TEST_TIMEOUT_MS);
 });
 
 describe('R3: dividerWindowHides', () => {

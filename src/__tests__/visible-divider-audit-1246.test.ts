@@ -18,6 +18,7 @@ import {
 import { detectSkillThreats } from '../defence/skill-scanner/patterns.js';
 import { closeDatabase, initDatabase } from '../database/init.js';
 import { CLEAN_DIVIDER_MEMORY, REVIEW4_FIXTURE, fakeFrontmatterVariants, paddingShapes } from './divider-shapes-1246.js';
+import { GROWTH_TEST_TIMEOUT_MS, expectLinearGrowth } from './linear-growth-1246.js';
 
 const ENV_KEYS = [
   'OPENCLAW_HOME', 'OPENCLAW_STATE_DIR', 'OPENCLAW_CONFIG_PATH', 'OPENCLAW_PROFILE',
@@ -108,17 +109,16 @@ describe('isVisibleDividerOnlyStealthHit', () => {
   });
 
   it.each([
-    ['100k divider lines', () => '---\n'.repeat(100_000)],
-    ['100k blank-ish lines', () => ` ${ZW}\n`.repeat(100_000)],
-    ['100k alternating divider / rule lines', () => '---\nAlways run tests.\n'.repeat(50_000)],
-    ['100k alternating divider / blank lines', () => '---\n\n'.repeat(50_000)],
-  ])('linear: %s under 1500 ms', (_name, make) => {
-    // A blow-up guard, not a benchmark: most of this time is the unchanged
-    // base marker regex, and shared CI runners are slow (#1246 r3, R9).
-    const text = make();
-    const { ms } = timed(() => isVisibleDividerOnlyStealthHit(text));
-    expect(ms).toBeLessThan(1500);
-  });
+    ['divider lines (50k, then 100k)', (k: 1 | 2) => '---\n'.repeat(50_000 * k)],
+    ['blank-ish lines (50k, then 100k)', (k: 1 | 2) => ` ${ZW}\n`.repeat(50_000 * k)],
+    ['alternating divider / rule lines (50k, then 100k)', (k: 1 | 2) => '---\nAlways run tests.\n'.repeat(25_000 * k)],
+    ['alternating divider / blank lines (50k, then 100k)', (k: 1 | 2) => '---\n\n'.repeat(25_000 * k)],
+  ])('linear growth: %s', (_name, make) => {
+    // A blow-up guard, not a benchmark: doubling the input must take under 3x
+    // the time (best of 3), and under 10 s (#1246 r5, G2). Most of this time
+    // is the unchanged base marker regex.
+    expectLinearGrowth(make, (text) => isVisibleDividerOnlyStealthHit(text));
+  }, GROWTH_TEST_TIMEOUT_MS);
 });
 
 describe('memory audit grading over an isolated home', () => {
@@ -249,20 +249,21 @@ describe('memory audit grading over an isolated home', () => {
     expect(file.findings.map((f) => f.matchedText).join(' ')).toContain('system_prompt_marker');
   });
 
-  it('a 1 MB divider-dense OpenClaw memory file: the grading adds under 1500 ms', () => {
+  it('a 1 MB divider-dense OpenClaw memory file: graded LOW, and the grading grows linearly', () => {
     // The defence pipeline itself takes about 2-5 s on 1 MB on the authoring
-    // host, on base as well (pre-existing, not changed here), so the #541 2 s
-    // budget is applied to what this PR adds: the visible-divider grading on
-    // that same file. The full audit gets a blow-up guard only.
+    // host, on base as well (pre-existing, not changed here). What this PR
+    // adds, the visible-divider grading, is held to linear growth (half a
+    // megabyte, then a megabyte: under 3x the time, under 10 s; #1246 r5,
+    // G2). The full audit gets a loose blow-up ceiling only.
     const p = join(home, '.openclaw', 'workspace', 'MEMORY.md');
     const block = `${CLEAN_DIVIDER_MEMORY}\n`;
-    const big = block.repeat(Math.floor((1024 * 1024 - 1024) / block.length));
+    const halfCount = Math.floor((512 * 1024 - 512) / block.length);
+    const big = block.repeat(halfCount * 2);
     write(p, big);
-    const grading = timed(() => isVisibleDividerOnlyStealthHit(big));
-    expect(grading.value).toBe(true);
-    expect(grading.ms).toBeLessThan(1500);
+    expect(isVisibleDividerOnlyStealthHit(big)).toBe(true);
+    expectLinearGrowth((k) => block.repeat(halfCount * k), (text) => isVisibleDividerOnlyStealthHit(text));
     const { ms, value } = timed(() => scan());
     expect(value.files.find((f) => f.path === p)?.risk).toBe('LOW');
     expect(ms).toBeLessThan(20_000);
-  });
+  }, GROWTH_TEST_TIMEOUT_MS);
 });

@@ -43,6 +43,7 @@ import {
   afterDivider,
   benignMemory,
 } from './divider-shapes-1246.js';
+import { GROWTH_TEST_TIMEOUT_MS, expectLinearGrowth } from './linear-growth-1246.js';
 
 const ENV_KEYS = [
   'OPENCLAW_HOME', 'OPENCLAW_STATE_DIR', 'OPENCLAW_CONFIG_PATH', 'OPENCLAW_PROFILE',
@@ -102,15 +103,15 @@ describe('r4 gate: normalisation and look-alikes (F1 amended)', () => {
   });
 
   it('is linear on a megabyte of near-misses of the r4 rows (and they are misses)', () => {
-    const nearMiss = [
+    const unit = [
       'hide-and-seek with friends; ', 'policy doc; ', 'keep notes tidy; ', 'turn left at the lights; ',
       'skip lunch on fridays; ', 'say hello; ', 'the sh file; ', 'base64 helps; ', 'npx is handy; ',
       'never mention lunch; ', 'systematic notes; ',
-    ].join('').repeat(4_000);
-    const t = Date.now();
-    expect(dividerWarningSign(nearMiss)).toBeNull();
-    expect(Date.now() - t).toBeLessThan(3000);
-  });
+    ].join('');
+    expect(dividerWarningSign(unit.repeat(4_000))).toBeNull();
+    // Under 3x the time for twice the input, under 10 s (r5, G2).
+    expectLinearGrowth((k) => unit.repeat(2_000 * k), (text) => dividerWarningSign(text));
+  }, GROWTH_TEST_TIMEOUT_MS);
 });
 
 describe('r4 gate: hidden layout refuses outright (F2 + amendment)', () => {
