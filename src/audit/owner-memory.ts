@@ -28,7 +28,9 @@
  * src/audit/visible-divider.ts grades it INFO in the audit (and LOW in
  * `scan-skill` on a memory file) only when nothing after it could hide text
  * and the text after it carries no warning sign; otherwise it stays HIGH.
- * HTML comments and bidi overrides are never downgraded by either path.
+ * That grading refuses outright when the text after the divider holds an
+ * HTML comment, any HTML tag, a bidi or zero-width character, or another
+ * hidden layout (see dividerWindowHides).
  */
 
 import { detectSkillThreats } from '../defence/skill-scanner/patterns.js';
