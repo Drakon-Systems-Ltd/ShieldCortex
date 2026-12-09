@@ -58,7 +58,7 @@ export interface LedgerProblem {
  *   - legacy-project-backfill: an older copy (5.2.1 or earlier) filled in
  *     `project` on chained rows (#795).
  *   - legacy-unchained-hook-row: the hook block-audit writer in
- *     scripts/lib/save-memory.mjs (5.24.0 and earlier) did a raw INSERT that
+ *     scripts/lib/save-memory.mjs (5.25.0 and earlier) did a raw INSERT that
  *     skipped the chain, for an auto-capture refusal or a pipeline fallback.
  *     Those rows are refusal records with no memory content; they are outside
  *     the chain, so they are not tamper-evident and nothing here vouches for
@@ -98,7 +98,7 @@ export const LEGACY_UNCHAINED_HOOK_ROW_SQL = `(
 const LEGACY_IDS_SHOWN = 20;
 
 const LEGACY_HOOK_ROW_EXPLANATION =
-  'likely cause: the hook block-audit writer in ShieldCortex 5.24.0 or earlier wrote auto-capture refusal / fallback rows with a raw INSERT that skipped the chain; '
+  'likely cause: the hook block-audit writer in ShieldCortex 5.25.0 or earlier wrote auto-capture refusal / fallback rows with a raw INSERT that skipped the chain; '
   + 'the rows match that writer\'s exact shape, carry no memory content, and are not tamper-evident (outside the chain). '
   + 'Shape does not identify the writer or the time: an old copy still on this host writes the same rows today. Upgrade every copy on this host; do not delete or edit the rows.';
 
