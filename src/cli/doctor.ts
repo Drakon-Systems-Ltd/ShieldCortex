@@ -205,9 +205,9 @@ import { collectPostureRecords, type CollectOptions } from '../posture/collect.j
 import { openClawEffectiveHome } from '../setup/openclaw-effective-home.js';
 import { probePath, type PathProbe } from '../setup/path-probe.js';
 import {
-  OPENCLAW_LEGACY_STATE_DIRNAMES,
   normalizeOpenClawAgentId,
   openClawAgentEntries,
+  openClawBoundConfigCandidate,
   openClawConfigPathOverride,
   openClawStateRoot,
   openClawWorkspacePaths,
@@ -7892,42 +7892,9 @@ export function probeOpenClawHooksDirClaim(
 // resolveOpenClawUserPath, openClawStateRoot and OPENCLAW_LEGACY_STATE_DIRNAMES
 // moved verbatim to src/setup/openclaw-workspaces.ts.
 
-/**
- * Legacy config binding (#393 SOL r6 B1). OpenClaw selects its config from a
- * candidate LIST, not one path (openclaw/src/config/paths.ts
- * resolveDefaultConfigCandidates → resolveConfigPathCandidate): with no
- * explicit config-path override, every candidate dir — the state-dir override
- * when set, then <home>/.openclaw and the historical
- * .clawdbot/.moldbot/.moltbot dirs — is probed for openclaw.json AND the
- * legacy filenames clawdbot.json/moldbot.json/moltbot.json, dir-major, first
- * existing file wins. Doctor fully grades only <stateRoot>/openclaw.json
- * (always candidate #1): when any OTHER candidate is what OpenClaw binds, the
- * runtime is LIVE here with a config doctor does not grade — it must stay
- * bound with config-derived evidence capped at unknown, never vanish from the
- * verdict. A candidate doctor cannot stat counts as existing (fail-closed);
- * OpenClaw's own existsSync would skip it, but doctor cannot prove that from
- * a stat error in its own process. Bounded: ≤20 stats. Exported for direct
- * unit testing.
- */
-const OPENCLAW_LEGACY_CONFIG_FILENAMES = ['clawdbot.json', 'moldbot.json', 'moltbot.json'] as const;
-export function openClawBoundConfigCandidate(
-  ocHome: string,
-  stateRoot: string,
-  stateRootIsOverride: boolean,
-): { kind: 'graded' } | { kind: 'none' } | { kind: 'ungraded'; path: string } {
-  const graded = path.resolve(path.join(stateRoot, 'openclaw.json'));
-  const names = ['openclaw.json', ...OPENCLAW_LEGACY_CONFIG_FILENAMES];
-  const dirs = stateRootIsOverride ? [stateRoot] : [];
-  dirs.push(path.join(ocHome, '.openclaw'), ...OPENCLAW_LEGACY_STATE_DIRNAMES.map((d) => path.join(ocHome, d)));
-  for (const dir of dirs) {
-    for (const name of names) {
-      const candidate = path.join(dir, name);
-      if (probePath(candidate).kind === 'absent') continue;
-      return path.resolve(candidate) === graded ? { kind: 'graded' } : { kind: 'ungraded', path: candidate };
-    }
-  }
-  return { kind: 'none' };
-}
+// openClawBoundConfigCandidate moved verbatim to src/setup/openclaw-workspaces.ts
+// (shared with the memory audit); re-exported for its tests.
+export { openClawBoundConfigCandidate };
 
 /**
  * Binaries the packaged HOOK.md requires (metadata.openclaw.requires.bins) —

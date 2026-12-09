@@ -334,8 +334,9 @@ export interface CronSources {
   openclawCronUnverifiable: boolean;
 }
 
-// Keep in lockstep with doctor's OPENCLAW_LEGACY_CONFIG_FILENAMES. Importing
-// doctor here would drag the full diagnostic/database graph into allowlist scan.
+// Keep in lockstep with OPENCLAW_LEGACY_CONFIG_FILENAMES (src/setup/openclaw-workspaces.ts,
+// used by doctor). Importing doctor here would drag the full diagnostic/database
+// graph into allowlist scan.
 const OPENCLAW_CONFIG_FILENAMES = ['openclaw.json', 'clawdbot.json', 'moldbot.json', 'moltbot.json'] as const;
 
 /** Installed-ness, not cron-ness: an explicit OPENCLAW_CONFIG_PATH or a real
