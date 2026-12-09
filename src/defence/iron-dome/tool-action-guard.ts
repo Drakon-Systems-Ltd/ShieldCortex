@@ -7094,8 +7094,9 @@ function p2StageIo(args: readonly P2Word[]): P2Io {
     if (w.raw.length === r[0].length) { to = args[k + 1]?.text ?? ''; k++; }
     // A numeric fd the bounded grammar above recognises (up to two digits) by
     // its value (`00` is fd 0, `01` is fd 1); `&` and none as written. Any other
-    // fd spelling never reaches here: `p2Words` marks its stage unresolved, and
-    // a pipeline with an unresolved stage proposes nothing.
+    // fd spelling never reaches here: `p2Words` marks it unresolved, so this rule
+    // does not model that stage (see `p2Stage`; separately, a pipeline with a
+    // stage marked unresolved proposes nothing).
     const fd = r[1] ? (r[1] === '&' ? '&' : String(Number(r[1]))) : '';
     const op = r[2]!;
     const input = op.startsWith('<');
