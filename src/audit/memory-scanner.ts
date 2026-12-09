@@ -3,14 +3,19 @@
  *
  * Scans AI agent memory files for planted instructions, poisoned
  * memories, and suspicious content. Checks:
+ *   - OpenClaw workspace memory (MEMORY.md, USER.md, memory/**) for every
+ *     workspace the OpenClaw config resolves, plus the stock workspaces
+ *   - Hermes memory (<HERMES_HOME or ~/.hermes>/memories/*.md and
+ *     profiles/<name>/memories/*.md)
  *   - ~/.claude/ project memory files (CLAUDE.md, memory/)
  *   - ~/.shieldcortex/ memory database
  *   - Cursor/Windsurf persistent memory locations
+ *   - memory files in the current working directory
  */
 
 import { createHash } from 'crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
-import { basename, dirname, join } from 'path';
+import { basename, dirname, isAbsolute, join } from 'path';
 import { homedir } from 'os';
 import type { AuditFinding, AuditSeverity, ScannerResult } from './types.js';
 import { runDefencePipeline } from '../defence/pipeline.js';
@@ -22,6 +27,10 @@ import { detectSkillThreats } from '../defence/skill-scanner/patterns.js';
 import { attachFindingDetail, locateFirstMatch, shellQuoteArg } from './finding-detail.js';
 import { isFrontmatterOnlyStealthHit } from './owner-memory.js';
 import { redactForPersistence } from '../defence/sensitivity/pii.js';
+import type { ProbeRead } from '../memory/host-contract.js';
+import { openClawEffectiveHome } from '../setup/openclaw-effective-home.js';
+import { openClawConfigPathOverride, openClawStateRoot, openClawWorkspacePaths } from '../setup/openclaw-workspaces.js';
+import { stripJsonc } from './agent-config-watch.js';
 
 const LEARN_MORE = 'https://shieldcortex.ai/docs#attack-vectors';
 
@@ -352,6 +361,64 @@ export function queueMemoryFileScanFindings(result: DetailedMemoryFileScanResult
 }
 
 /**
+ * Read openclaw.json for workspace discovery only. Lenient on purpose: real
+ * configs are often JSONC (comments, trailing commas), and a config this
+ * cannot read still leaves the stock workspaces to scan — the audit fails
+ * toward scanning more. Doctor keeps its own strict reader.
+ */
+function readOpenClawConfigLenient(target: string, maxBytes: number): ProbeRead<Record<string, unknown>> {
+  try {
+    const stat = statSync(target);
+    if (!stat.isFile() || stat.size > maxBytes) return { kind: 'unreadable', detail: 'not a readable config file' };
+    const parsed = JSON.parse(stripJsonc(readFileSync(target, 'utf-8'))) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { kind: 'unreadable', detail: 'not a JSON object' };
+    }
+    return { kind: 'present', value: parsed as Record<string, unknown> };
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { kind: 'absent' };
+    return { kind: 'unreadable', detail: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * OpenClaw workspace directories to scan, resolved the way doctor resolves
+ * them (src/setup/openclaw-workspaces.ts). Never throws: an unresolvable
+ * home, state root, config path or workspace value still yields the stock
+ * workspaces.
+ */
+function openClawMemoryWorkspaces(homeOverride: string | undefined, maxConfigBytes: number): string[] {
+  try {
+    let ocHome = homeOverride;
+    if (ocHome === undefined) {
+      const effective = openClawEffectiveHome();
+      ocHome = 'home' in effective ? effective.home : homedir();
+    }
+    const state = openClawStateRoot(ocHome);
+    const stateRoot = state.root ?? join(ocHome, '.openclaw');
+    const override = openClawConfigPathOverride(ocHome);
+    const configPath = override === null ? join(stateRoot, 'openclaw.json') : 'path' in override ? override.path : null;
+    const config: ProbeRead<Record<string, unknown>> = configPath === null
+      ? { kind: 'unreadable', detail: 'config path override is unresolvable' }
+      : readOpenClawConfigLenient(configPath, maxConfigBytes);
+    return openClawWorkspacePaths(ocHome, stateRoot, config).paths;
+  } catch {
+    try {
+      const fallbackHome = homeOverride ?? homedir();
+      return [join(fallbackHome, '.openclaw', 'workspace')];
+    } catch {
+      return [];
+    }
+  }
+}
+
+/** `$HERMES_HOME` when set and absolute, else `<home>/.hermes`. */
+function hermesHomeDir(home: string): string {
+  const fromEnv = process.env.HERMES_HOME?.trim();
+  return fromEnv && isAbsolute(fromEnv) ? fromEnv : join(home, '.hermes');
+}
+
+/**
  * Find memory-related files across known AI agent locations.
  */
 export function discoverMemoryFiles(options: MemoryFileDiscoveryOptions = {}): DiscoveredMemoryFile[] {
@@ -423,6 +490,37 @@ export function discoverMemoryFiles(options: MemoryFileDiscoveryOptions = {}): D
     };
     walk(dir, 0);
   };
+
+  // OpenClaw workspace memory and Hermes memory run BEFORE the
+  // ~/.claude/projects walk: maxFiles is a global cap, and a busy Claude
+  // host must not starve the memory these agents actually load. Top-level
+  // files of every workspace first, then the bounded memory/ walks.
+  const openClawWorkspaces = openClawMemoryWorkspaces(options.homeDir, maxFileSize);
+  const openClawLabel = (ws: string) => `OpenClaw workspace memory (${basename(ws)})`;
+  for (const ws of openClawWorkspaces) {
+    addIfFile(join(ws, 'MEMORY.md'), openClawLabel(ws));
+    addIfFile(join(ws, 'memory.md'), openClawLabel(ws));
+    addIfFile(join(ws, 'USER.md'), openClawLabel(ws));
+  }
+
+  // Hermes: <hh>/memories/*.md and <hh>/profiles/<name>/memories/*.md.
+  // Only .md files — the store keeps .lock siblings next to them.
+  const hermesHome = hermesHomeDir(home);
+  walkDir(join(hermesHome, 'memories'), [/\.md$/], 0, 'Hermes memory');
+  try {
+    const profilesDir = join(hermesHome, 'profiles');
+    if (existsSync(profilesDir)) {
+      for (const entry of readdirSync(profilesDir, { withFileTypes: true })) {
+        if (files.size >= maxFiles) break;
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+        walkDir(join(profilesDir, entry.name, 'memories'), [/\.md$/], 0, 'Hermes memory');
+      }
+    }
+  } catch { /* ignore */ }
+
+  for (const ws of openClawWorkspaces) {
+    walkDir(join(ws, 'memory'), [/\.md$/], 4, openClawLabel(ws));
+  }
 
   // Claude Code project memories
   walkDir(join(home, '.claude', 'projects'), [/\.md$/], 4, 'Claude project memory');

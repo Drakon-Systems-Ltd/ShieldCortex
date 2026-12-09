@@ -46,7 +46,8 @@ permissions:
   paths_read:
     - ~/.shieldcortex/ (own config and memory database)
     - ~/.claude/ (project memory files, MCP config)
-    - ~/.openclaw/ (MCP config, extensions)
+    - ~/.openclaw/ (MCP config, extensions, workspace memory files read by the memory audit)
+    - ~/.hermes/ (memories and profile memories read by the memory audit)
     - ~/.cursor/ (rules, memories, MCP config)
     - ~/.windsurf/ (memories, rules)
     - ~/.codex/ (MCP config)
@@ -293,7 +294,7 @@ shieldcortex maintain --dry-run  # Preview storage/memory hygiene (plain `mainta
 - Searches: ~/.claude/skills/, ~/.openclaw/skills/, ~/.openclaw/hooks/, project directories
 
 ### `audit` checks:
-- **Memory files** — ~/.claude/projects/, ~/.cursor/memories/, ~/.windsurf/memories/
+- **Memory files** — OpenClaw workspace memory (MEMORY.md, USER.md and memory/ in each workspace openclaw.json names, plus the stock workspace), Hermes memory (~/.hermes/memories/ or $HERMES_HOME/memories/, and profiles/*/memories/), ~/.claude/projects/, ~/.cursor/memories/, ~/.windsurf/memories/
 - **Environment** — .env files for leaked credentials (read-only check, never writes)
 - **MCP configs** — ~/.claude/mcp.json, ~/.openclaw/mcp.json, ~/.cursor/mcp.json, project-level equivalents
 - **Rules files** — CLAUDE.md, .cursorrules, copilot-instructions.md for injection patterns
