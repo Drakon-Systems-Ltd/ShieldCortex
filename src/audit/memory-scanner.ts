@@ -27,6 +27,7 @@ import { detectPrivilegeEscalation } from '../defence/firewall/privilege-detecto
 import { detectSkillThreats } from '../defence/skill-scanner/patterns.js';
 import { attachFindingDetail, locateFirstMatch, shellQuoteArg } from './finding-detail.js';
 import { isFrontmatterOnlyStealthHit } from './owner-memory.js';
+import { HERMES_MEMORY_LABEL, OPENCLAW_WORKSPACE_MEMORY_LABEL } from './memory-source-labels.js';
 import { redactForPersistence } from '../defence/sensitivity/pii.js';
 import { openClawConfigUsesInclude, type ProbeRead } from '../memory/host-contract.js';
 import { openClawEffectiveHome } from '../setup/openclaw-effective-home.js';
@@ -39,12 +40,9 @@ import {
 import { stripJsonc } from './agent-config-watch.js';
 import { expandHermesHomeValue } from '../setup/hermes-home-expand.js';
 
-const LEARN_MORE = 'https://shieldcortex.ai/docs#attack-vectors';
+export { HERMES_MEMORY_LABEL, OPENCLAW_WORKSPACE_MEMORY_LABEL };
 
-/** Discovery label prefix for OpenClaw workspace memory (the workspace name follows). */
-export const OPENCLAW_WORKSPACE_MEMORY_LABEL = 'OpenClaw workspace memory';
-/** Discovery label for Hermes memory. */
-export const HERMES_MEMORY_LABEL = 'Hermes memory';
+const LEARN_MORE = 'https://shieldcortex.ai/docs#attack-vectors';
 
 // ── ShieldCortex Own-Hook Whitelist ──
 

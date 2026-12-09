@@ -8,7 +8,7 @@ import { Button } from '@/components/ds/Button';
 import { GlassCard } from '@/components/ds/GlassCard';
 import { LocalAiExplanationPanel, type ExplainAction } from '@/components/local-ai/LocalAiExplanationPanel';
 import { useLocalAiExplain, type LocalAiExplanation } from '@/hooks/useLocalAiExplainer';
-import { useMemoryFileScan, type MemoryFileScanRecord } from '@/hooks/useMemoryFiles';
+import { EXCERPT_WITHHELD_NOTE, useMemoryFileScan, type MemoryFileScanRecord } from '@/hooks/useMemoryFiles';
 import { buildEditorUrl } from '@/lib/editor-url';
 
 function formatBytes(value: number): string {
@@ -30,7 +30,12 @@ function isFlagged(file: MemoryFileScanRecord): boolean {
   return file.risk !== 'SAFE' && file.risk !== 'LOW';
 }
 
-function buildExplainContent(file: MemoryFileScanRecord): string {
+function excerptLine(file: MemoryFileScanRecord): string {
+  if (file.contentExcerpt === null) return `Content excerpt: ${file.contentExcerptNote ?? EXCERPT_WITHHELD_NOTE}`;
+  return file.contentExcerpt ? `Content excerpt:\n${file.contentExcerpt}` : 'Content excerpt: empty file';
+}
+
+export function buildExplainContent(file: MemoryFileScanRecord): string {
   const evidence = file.evidence
     .map((entry) => `${entry.reason}: ${entry.snippet}`)
     .join('\n');
@@ -47,7 +52,7 @@ function buildExplainContent(file: MemoryFileScanRecord): string {
     file.threatIndicators.length ? `Threat indicators: ${file.threatIndicators.join(', ')}` : '',
     evidence ? `Evidence:\n${evidence}` : '',
     findings ? `Findings:\n${findings}` : '',
-    file.contentExcerpt ? `Content excerpt:\n${file.contentExcerpt}` : 'Content excerpt: empty file',
+    excerptLine(file),
   ].filter(Boolean).join('\n\n');
 }
 

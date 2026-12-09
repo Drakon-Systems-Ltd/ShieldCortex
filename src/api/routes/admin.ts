@@ -433,6 +433,7 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
   app.post('/api/v1/memory-files/scan', requireNotLocked, requireProFeature('memory_file_scan'), async (_req: Request, res: Response) => {
     try {
       const { queueMemoryFileScanFindings, scanMemoryFilesDetailed } = await import('../../audit/memory-scanner.js');
+      const { projectMemoryFileRecordForBrowser } = await import('../memory-files-projection.js');
       const result = scanMemoryFilesDetailed();
       const quarantine = queueMemoryFileScanFindings(result);
       res.json({
@@ -440,7 +441,10 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
         scannedAt: result.scannedAt,
         summary: result.summary,
         quarantine,
-        files: result.files,
+        // #1246: a browser-safe projection, never the raw records: native
+        // agent memory (OpenClaw, Hermes) sends no excerpt, and every excerpt
+        // and derived string is scrubbed (see memory-files-projection.ts).
+        files: result.files.map(projectMemoryFileRecordForBrowser),
         // #1246: whether discovery covered every memory location (additive).
         discovery: result.discovery,
       });

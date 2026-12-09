@@ -29,7 +29,13 @@ export interface MemoryFileScanRecord {
   source: string;
   sizeBytes: number;
   modifiedAt: string | null;
-  contentExcerpt: string;
+  /**
+   * Null when the server withheld it: native agent memory (OpenClaw, Hermes)
+   * never sends an excerpt to the browser (#1246). See contentExcerptNote.
+   */
+  contentExcerpt: string | null;
+  /** Present only when contentExcerpt is withheld. */
+  contentExcerptNote?: string;
   auditId: number | null;
   anomalyScore: number;
   firewallResult: MemoryFileFirewallResult;
@@ -39,6 +45,10 @@ export interface MemoryFileScanRecord {
   evidence: MemoryFileEvidence[];
   findings: MemoryFileAuditFinding[];
 }
+
+/** Shown when an excerpt was withheld and the server sent no note of its own. */
+export const EXCERPT_WITHHELD_NOTE =
+  'Excerpt withheld for native agent memory; run `shieldcortex audit` locally to see it.';
 
 export interface MemoryFileScanSummary {
   total: number;
