@@ -142,8 +142,7 @@ const INLINE_POLICY_LOCK_FILENAME = 'policy.json';
  * module that applies it is the one that is broken. No lying module needed.
  */
 const INLINE_STRICT_POSTURE = {
-  // #1235 r3: leases.nonPublishingTagRemotes emptied, as in dist's STRICT_FAILCLOSED_POSTURE.
-  actionGuard: { enabled: true, enforce: true, autoApprove: [], broker: { enabled: false }, reviewedScripts: [], leases: { nonPublishingTagRemotes: [] } },
+  actionGuard: { enabled: true, enforce: true, autoApprove: [], broker: { enabled: false }, reviewedScripts: [] },
   defenceMode: 'strict',
 };
 
@@ -297,11 +296,6 @@ function inlineStrictPosture(config) {
     actionGuard: { ...(config.actionGuard ?? {}), ...INLINE_STRICT_POSTURE.actionGuard },
     defenceMode: INLINE_STRICT_POSTURE.defenceMode,
   };
-  const isBlock = (v) => v && typeof v === 'object' && !Array.isArray(v);
-  // #1235 r3: the owner's lease exemptions are an allowlist too; emptied
-  // exactly as `applyStrictFailClosedPosture` empties them in dist.
-  // (Merged over the config's own leases block so its other keys survive.)
-  out.actionGuard.leases = { ...(isBlock(config.actionGuard?.leases) ? config.actionGuard.leases : {}), nonPublishingTagRemotes: [] };
   // #509 enforce-when-ready runs in shadow until proven — not strict. Dropped
   // here exactly as `applyStrictFailClosedPosture` drops it in dist (#878: a
   // kept `readinessGate: true` let the "strict" posture run in shadow).
@@ -320,6 +314,7 @@ function inlineStrictPosture(config) {
   // but strip its copies anyway, exactly as `applyStrictFailClosedPosture`
   // does in dist, so the two implementations cannot drift into disagreeing
   // about which spelling the merge consults.
+  const isBlock = (v) => v && typeof v === 'object' && !Array.isArray(v);
   if (isBlock(out.interceptor) && isBlock(out.interceptor.actionGuard)) {
     const alias = { ...out.interceptor.actionGuard };
     for (const key of Object.keys(INLINE_STRICT_POSTURE.actionGuard)) delete alias[key];
@@ -3918,8 +3913,7 @@ process.stdin.on('end', async () => {
       // early — a blocked action must not leave a hold on that scope. (A
       // frozen scope was already refused above and acquired nothing.)
       if (leaseGate?.acquired) {
-        // #1235: release the scope acquire recorded, not a recomputed one.
-        try { (await loadLease())?.releaseToolCallLease(toolName, toolInput, { self: leaseSelf, scope: leaseGate.scope }); } catch { /* self-heals at TTL */ }
+        try { (await loadLease())?.releaseToolCallLease(toolName, toolInput, { self: leaseSelf }); } catch { /* self-heals at TTL */ }
       }
       const actionId = writeTerminalOutcomeAudit(toolName, verdict, toolInput, 'auto_deny', 'auto_denied', 'action_guard_denial', baseExtra);
       const notified = await alertGuardOutcome(getNotify(), {
