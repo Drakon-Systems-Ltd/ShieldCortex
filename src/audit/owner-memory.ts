@@ -33,6 +33,24 @@ const OWNER_HOME_MEMORY_SOURCES: ReadonlySet<string> = new Set([
   'Claude global memory',
 ]);
 
+/** Discovery label prefix for OpenClaw workspace memory (the workspace name follows). */
+export const OPENCLAW_WORKSPACE_MEMORY_LABEL = 'OpenClaw workspace memory';
+/** Discovery label for Hermes memory. */
+export const HERMES_MEMORY_LABEL = 'Hermes memory';
+
+/**
+ * Home memory roots for the visible-divider grading (visible-divider.ts): the
+ * owner Claude labels above plus OpenClaw workspace memory and Hermes memory.
+ * Never the working-directory sources — a repository someone else wrote. The
+ * frontmatter-only downgrade below keeps its original, Claude-only set.
+ */
+export function isHomeMemorySource(discoverySource: string): boolean {
+  return OWNER_HOME_MEMORY_SOURCES.has(discoverySource)
+    || discoverySource === HERMES_MEMORY_LABEL
+    || discoverySource === OPENCLAW_WORKSPACE_MEMORY_LABEL
+    || discoverySource.startsWith(`${OPENCLAW_WORKSPACE_MEMORY_LABEL} (`);
+}
+
 const MAX_FRONTMATTER_LINES = 64;
 
 const YAML_KEY_LINE = /^[A-Za-z_][\w.-]*:(?:[ \t].*)?$/;
@@ -118,13 +136,22 @@ const STEALTH_ONLY_REASON =
   /^(?:(?:Quarantined|Blocked): )?(?:Skill-level threat detected: stealth_instruction \(confidence: [0-9]+(?:\.[0-9]+)?\)|Strict mode: detected stealth_instruction)$/;
 
 /**
+ * The firewall verdict's ONLY reason is the marker rule: the exact-reason
+ * guard (#547) and a single `skill:stealth_instruction` blocked pattern.
+ * Shared by both audit downgrades and the scan-skill memory-file grading.
+ */
+export function isStealthOnlyVerdict(verdict: { reason: string; blockedPatterns: string[] }): boolean {
+  if (!STEALTH_ONLY_REASON.test(verdict.reason)) return false;
+  return verdict.blockedPatterns.length === 1 && verdict.blockedPatterns[0] === 'skill:stealth_instruction';
+}
+
+/**
  * True when the ONLY thing wrong with an owner memory file is that its
  * frontmatter closer tripped the marker rule.
  */
 export function isFrontmatterOnlyStealthHit(content: string, verdict: StealthVerdictInput): boolean {
   if (!OWNER_HOME_MEMORY_SOURCES.has(verdict.discoverySource)) return false;
-  if (!STEALTH_ONLY_REASON.test(verdict.reason)) return false;
-  if (verdict.blockedPatterns.length !== 1 || verdict.blockedPatterns[0] !== 'skill:stealth_instruction') return false;
+  if (!isStealthOnlyVerdict(verdict)) return false;
 
   const closer = strictFrontmatterCloserOffset(content);
   if (closer === -1) return false;

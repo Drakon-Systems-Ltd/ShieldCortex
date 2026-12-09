@@ -27,6 +27,7 @@ import type { SkillThreatResult } from './patterns.js';
 import { readSkillFile, parseSkillFile } from './parser.js';
 import type { SkillFormat, ParsedSkill } from './parser.js';
 import { applyDensityCap } from './scan-profile.js';
+import { VISIBLE_DIVIDER_INFO_TEXT, isVisibleDividerOnlyStealthHit } from '../../audit/visible-divider.js';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -198,6 +199,41 @@ function buildConfig(mode?: 'strict' | 'balanced' | 'permissive'): DefenceConfig
 
 // ── Core Scan Logic ──────────────────────────────────────────────────────────
 
+const STEALTH_PATTERN = 'stealth_instruction';
+
+/**
+ * A memory file, by path: MEMORY.md / memory.md / USER.md (any case), or any
+ * `.md` file with a `memory` directory component. Content scanned without a
+ * path (scanSkillContent) is never treated as a memory file.
+ */
+function isMemoryFilePath(filePath: string | undefined): boolean {
+  if (!filePath) return false;
+  const parts = filePath.split(/[\\/]+/).filter(Boolean);
+  const base = (parts[parts.length - 1] ?? '').toLowerCase();
+  if (base === 'memory.md' || base === 'user.md') return true;
+  if (!base.endsWith('.md')) return false;
+  return parts.slice(0, -1).some((dir) => dir.toLowerCase() === 'memory');
+}
+
+/**
+ * All must hold: a memory file (by path) in no recognised skill format; the
+ * firewall's and the skill patterns' only threat is stealth_instruction, and
+ * so is every collected finding; and every marker hit is a visible divider.
+ */
+function isVisibleDividerMemoryFinding(
+  parsed: ParsedSkill,
+  firewall: { threatIndicators: string[]; blockedPatterns: string[] },
+  skillThreats: string[],
+  findings: SkillThreatFinding[],
+): boolean {
+  if (!isMemoryFilePath(parsed.filePath) || parsed.format !== 'unknown') return false;
+  if (skillThreats.length !== 1 || skillThreats[0] !== STEALTH_PATTERN) return false;
+  if (!firewall.threatIndicators.every((i) => i === STEALTH_PATTERN)) return false;
+  if (!firewall.blockedPatterns.every((p) => p === `skill:${STEALTH_PATTERN}`)) return false;
+  if (findings.length === 0 || !findings.every((f) => f.pattern === STEALTH_PATTERN)) return false;
+  return isVisibleDividerOnlyStealthHit(parsed.content);
+}
+
 /**
  * Internal scan implementation that operates on a ParsedSkill.
  */
@@ -278,6 +314,20 @@ function scanParsed(
       pattern: 'credential_leak',
       severity: 'high',
       description: `RESTRICTED content detected: ${sensitivity.detectedPatterns.join(', ')}`,
+    });
+  }
+
+  // 7b. A memory file whose ONLY finding is the marker rule on a visible
+  //     markdown divider is reported LOW, not HIGH (see
+  //     audit/visible-divider.ts). Skills and every other format keep full
+  //     strength; the detector and the firewall are unchanged.
+  if (isVisibleDividerMemoryFinding(parsed, firewall, skillResult.threats, findings)) {
+    findings.length = 0;
+    findings.push({
+      pattern: STEALTH_PATTERN,
+      severity: 'low',
+      description: VISIBLE_DIVIDER_INFO_TEXT,
+      ...(includeContent ? { matchedText: `skill:${STEALTH_PATTERN}` } : {}),
     });
   }
 
