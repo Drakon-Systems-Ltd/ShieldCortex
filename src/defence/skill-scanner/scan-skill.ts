@@ -12,7 +12,6 @@
  * Never throws — returns safe defaults on errors.
  */
 
-import path from 'path';
 import { analyzeFirewall } from '../firewall/index.js';
 import { classifySensitivity } from '../sensitivity/index.js';
 import type {
@@ -25,10 +24,9 @@ import type {
 import { DEFAULT_DEFENCE_CONFIG } from '../types.js';
 import { detectSkillThreats, detectCodeThreats } from './patterns.js';
 import type { SkillThreatResult } from './patterns.js';
-import { readSkillFile, parseSkillFile, detectSkillMetadataFromContent } from './parser.js';
+import { readSkillFile, parseSkillFile } from './parser.js';
 import type { SkillFormat, ParsedSkill } from './parser.js';
 import { applyDensityCap } from './scan-profile.js';
-import { VISIBLE_DIVIDER_INFO_TEXT, visibleDividerRefusal } from '../../audit/visible-divider.js';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -50,12 +48,6 @@ export interface SkillThreatFinding {
   matchedText?: string;
   /** Line number in the source file, if determinable. */
   line?: number;
-  /**
-   * On the marker-rule finding of a memory file that was NOT graded LOW: why,
-   * as a reason id (`hides:html-comment`, `secret:handling`,
-   * `indicator:external_url`, ...). An id only, never text or a path (#1246).
-   */
-  downgradeRefused?: string;
 }
 
 export interface SkillScanResult {
@@ -206,79 +198,6 @@ function buildConfig(mode?: 'strict' | 'balanced' | 'permissive'): DefenceConfig
 
 // ── Core Scan Logic ──────────────────────────────────────────────────────────
 
-const STEALTH_PATTERN = 'stealth_instruction';
-
-/** Path components that mark agent instructions, not memory, wherever they sit. */
-const INSTRUCTION_DIRS: ReadonlySet<string> = new Set([
-  'skills', 'hooks', 'commands', 'rules', 'agents', 'workflows', 'plugins', 'output-styles',
-  '.github', '.cursor', '.clinerules', '.windsurf',
-]);
-
-/** Agent-instruction file names that are never memory files. */
-const INSTRUCTION_FILES: ReadonlySet<string> = new Set([
-  'skill.md', 'hook.md', 'claude.md', 'agents.md',
-]);
-
-/**
- * A memory file, by path (native path semantics, case-insensitive names):
- *  - the file is MEMORY.md, memory.md or USER.md, or its immediate parent
- *    folder is `memory` or `memories`; AND
- *  - no path component is skills, hooks, commands, rules, agents, workflows,
- *    plugins, output-styles, .github, .cursor, .clinerules or .windsurf (a
- *    skill's own support file is still a skill file); AND
- *  - the name is not SKILL.md, HOOK.md, CLAUDE.md, AGENTS.md or *.instructions.md.
- * Content scanned without a path (scanSkillContent) is never a memory file.
- */
-export function isMemoryFilePath(filePath: string | undefined): boolean {
-  if (!filePath) return false;
-  const resolved = path.resolve(filePath);
-  const parsed = path.parse(resolved);
-  const base = parsed.base.toLowerCase();
-  if (INSTRUCTION_FILES.has(base) || base.endsWith('.instructions.md')) return false;
-  const dirs = parsed.dir.slice(parsed.root.length).split(path.sep).filter(Boolean).map((d) => d.toLowerCase());
-  if (dirs.some((d) => INSTRUCTION_DIRS.has(d))) return false;
-  if (base === 'memory.md' || base === 'user.md') return true;
-  const parent = dirs[dirs.length - 1];
-  return base.endsWith('.md') && (parent === 'memory' || parent === 'memories');
-}
-
-/**
- * The LOW grade for a memory file (#1246). In question only for a memory
- * file (by path) where the marker rule fired. Then all must hold, and the
- * first that fails is the reason id: in no recognised skill format, by path
- * or by positive skill/hook metadata (`detectSkillMetadataFromContent`, not
- * the generic heading/rules heuristics) -> `format:<format>`; the skill
- * patterns' threats are the marker rule alone -> `threat:<group>`; so are the
- * firewall's indicators -> `indicator:<name>` and blocked patterns ->
- * `pattern:other`; so is every collected finding -> `finding:<pattern>`; and
- * visibleDividerRefusal gives no reason (visible dividers only, nothing that
- * could hide text, no warning sign). See src/audit/visible-divider.ts.
- * Returns `{ inQuestion: false }` when the grade was never in question.
- */
-function visibleDividerMemoryGrade(
-  parsed: ParsedSkill,
-  firewall: { threatIndicators: string[]; blockedPatterns: string[] },
-  skillThreats: string[],
-  findings: SkillThreatFinding[],
-): { inQuestion: false } | { inQuestion: true; refused: string | null } {
-  if (!isMemoryFilePath(parsed.filePath) || !skillThreats.includes(STEALTH_PATTERN)) return { inQuestion: false };
-  const refused = (): string | null => {
-    if (parsed.format !== 'unknown') return `format:${parsed.format}`;
-    const metadata = detectSkillMetadataFromContent(parsed.raw);
-    if (metadata !== null) return `format:${metadata}`;
-    const threat = skillThreats.find((t) => t !== STEALTH_PATTERN);
-    if (threat !== undefined) return `threat:${threat}`;
-    const indicator = firewall.threatIndicators.find((i) => i !== STEALTH_PATTERN);
-    if (indicator !== undefined) return `indicator:${indicator}`;
-    if (!firewall.blockedPatterns.every((p) => p === `skill:${STEALTH_PATTERN}`)) return 'pattern:other';
-    if (findings.length === 0) return 'finding:none';
-    const other = findings.find((f) => f.pattern !== STEALTH_PATTERN);
-    if (other !== undefined) return `finding:${other.pattern}`;
-    return visibleDividerRefusal(parsed.content);
-  };
-  return { inQuestion: true, refused: refused() };
-}
-
 /**
  * Internal scan implementation that operates on a ParsedSkill.
  */
@@ -360,27 +279,6 @@ function scanParsed(
       severity: 'high',
       description: `RESTRICTED content detected: ${sensitivity.detectedPatterns.join(', ')}`,
     });
-  }
-
-  // 7b. A memory file whose ONLY finding is the marker rule on a visible
-  //     markdown divider is reported LOW, not HIGH (see
-  //     audit/visible-divider.ts). Skills and every other format keep full
-  //     strength; the detector and the firewall are unchanged.
-  //     A memory file where that grade was in question but refused carries
-  //     the reason id on its marker-rule finding.
-  const memoryGrade = visibleDividerMemoryGrade(parsed, firewall, skillResult.threats, findings);
-  if (memoryGrade.inQuestion && memoryGrade.refused === null) {
-    findings.length = 0;
-    findings.push({
-      pattern: STEALTH_PATTERN,
-      severity: 'low',
-      description: VISIBLE_DIVIDER_INFO_TEXT,
-      ...(includeContent ? { matchedText: `skill:${STEALTH_PATTERN}` } : {}),
-    });
-  } else if (memoryGrade.inQuestion && memoryGrade.refused !== null) {
-    for (const finding of findings) {
-      if (finding.pattern === STEALTH_PATTERN) finding.downgradeRefused = memoryGrade.refused;
-    }
   }
 
   // 8. Deduplicate findings by pattern name (keep highest severity)

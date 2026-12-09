@@ -32,13 +32,6 @@ export interface AuditFinding {
   field?: string;
   /** Detector indicators, e.g. "instruction:...", "skill:...", "encoding:...". */
   indicators?: string[];
-  /**
-   * Why a memory file whose only signal was the stealth marker rule was NOT
-   * downgraded to the visible-divider INFO grade: a reason id such as
-   * `hides:html-comment`, `secret:handling` or `indicator:external_url`.
-   * An id only, never an excerpt or a path (#1246).
-   */
-  downgradeRefused?: string;
 }
 
 /**

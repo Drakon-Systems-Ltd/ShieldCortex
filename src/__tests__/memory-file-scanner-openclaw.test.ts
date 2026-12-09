@@ -17,7 +17,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { discoverMemoryFiles, scanMemoryFilesDetailed } from '../audit/memory-scanner.js';
-import { VISIBLE_DIVIDER_INFO_TEXT } from '../audit/visible-divider.js';
 import { closeDatabase, initDatabase } from '../database/init.js';
 
 const ENV_KEYS = [
@@ -257,7 +256,12 @@ describe('memory audit: OpenClaw and Hermes discovery', () => {
       expect(file?.risk).toBe('CRITICAL');
     });
 
-    it('a clean OpenClaw MEMORY.md with --- dividers and standing rules is graded INFO (LOW, not queued)', () => {
+    // KNOWN FALSE POSITIVE, graded exactly as main grades it. The stealth
+    // marker rule fires on a visible `---` divider followed by standing rules,
+    // so this clean file is HIGH. Coverage only makes the audit SEE OpenClaw
+    // memory; it does not change how a file is graded. The divider false
+    // positive is fixed in the follow-up PR (branch tars/1246-divider-downgrade).
+    it('a clean OpenClaw MEMORY.md with --- dividers is graded as main grades it (HIGH stealth_instruction: the known divider false positive)', () => {
       const clean = join(home, '.openclaw', 'workspace', 'MEMORY.md');
       write(clean, [
         '# Memory',
@@ -278,11 +282,11 @@ describe('memory audit: OpenClaw and Hermes discovery', () => {
       const result = scanMemoryFilesDetailed({ homeDir: home, cwd });
       const file = result.files.find((f) => f.path === clean);
       expect(file?.source).toMatch(OPENCLAW_LABEL);
-      expect(file?.risk).toBe('LOW');
-      expect(file?.firewallResult).toBe('ALLOW');
-      expect(file?.findings).toHaveLength(1);
-      expect(file?.findings[0].severity).toBe('info');
-      expect(file?.findings[0].description).toBe(VISIBLE_DIVIDER_INFO_TEXT);
+      expect(file?.risk).toBe('HIGH');
+      expect(file?.firewallResult).not.toBe('ALLOW');
+      const stealth = file?.findings.find((f) => (f.matchedText ?? '').includes('skill:stealth_instruction'));
+      expect(stealth?.severity).toBe('high');
+      expect(file?.findings.some((f) => f.severity === 'info')).toBe(false);
     });
   });
 });
