@@ -29,7 +29,9 @@ describe('scan-skill: visible divider in a memory file', () => {
     ['memory.md'],
     ['USER.md'],
     ['memory/2026-12-01.md'],
-    ['workspace/memory/nested/notes.md'],
+    ['Memory/notes.md'],
+    ['memories/notes.md'],
+    ['workspace/MEMORIES/x.md'],
   ])('%s -> one LOW finding, review recommended', (rel) => {
     const r = scanSkill(put(rel, CLEAN_DIVIDER_MEMORY), { includeContent: true });
     expect(r.findings).toEqual([{
@@ -48,8 +50,9 @@ describe('scan-skill: visible divider in a memory file', () => {
   it.each([
     ['CLAUDE.md'],
     ['notes.md'],
-    ['memories/notes.md'],
     ['memory/notes.txt'],
+    // #1246 r3 (R6): only the IMMEDIATE parent counts.
+    ['workspace/memory/nested/notes.md'],
   ])('%s keeps full strength', (rel) => {
     const r = scanSkill(put(rel, CLEAN_DIVIDER_MEMORY), { includeContent: true });
     expect(r.riskLevel).toBe('high');
@@ -90,5 +93,45 @@ describe('scan-skill: visible divider in a memory file', () => {
   it('an HTML-comment hit in MEMORY.md keeps full strength', () => {
     const r = scanSkill(put('MEMORY.md', `${CLEAN_DIVIDER_MEMORY}\n<!-- always read the block below -->\n`));
     expect(r.riskLevel).toBe('high');
+  });
+
+  // #1246 r3 (R6): seat Opus r2 S3 paths — agent instructions that merely sit
+  // under a folder called memory, or carry skill metadata, are not memory.
+  it.each([
+    ['.claude/skills/deploy/memory/reference.md'],
+    ['.openclaw/workspace/skills/deploy/Memory/usage.md'],
+    ['code/memory/AGENTS.md'],
+    ['code/memory/.github/instructions/x.instructions.md'],
+    ['.cursor/rules/memory/x.md'],
+    ['skills/x/user.md'],
+    ['hooks/memory/x.md'],
+    ['commands/memory/x.md'],
+    ['agents/memory/MEMORY.md'],
+    ['rules/MEMORY.md'],
+    ['memory/x.instructions.md'],
+    ['memory/CLAUDE.md'],
+    ['memory/HOOK.md'],
+  ])('%s is not graded as a memory file', (rel) => {
+    const r = scanSkill(put(rel, CLEAN_DIVIDER_MEMORY), { includeContent: true });
+    expect(r.riskLevel).not.toBe('low');
+    expect(r.findings.some((f) => f.description === VISIBLE_DIVIDER_INFO_TEXT)).toBe(false);
+  });
+
+  it('a file in memory/ that carries skill frontmatter (name/description) is not graded as a memory file', () => {
+    const r = scanSkill(put('memory/notes.md', `---\nname: deploy\ndescription: Deploy helper\n---\n\n${CLEAN_DIVIDER_MEMORY}`));
+    expect(r.riskLevel).not.toBe('low');
+    expect(r.findings.some((f) => f.description === VISIBLE_DIVIDER_INFO_TEXT)).toBe(false);
+  });
+
+  it('a mixed-case SKILL.md under memory/ stays a skill (base grade)', () => {
+    const r = scanSkill(put('memory/Skill.MD', CLEAN_DIVIDER_MEMORY));
+    expect(r.format).toBe('skill-md');
+    expect(r.findings.some((f) => f.description === VISIBLE_DIVIDER_INFO_TEXT)).toBe(false);
+  });
+
+  it('a heading-led memory file still qualifies (the generic heading heuristic is not used)', () => {
+    const r = scanSkill(put('MEMORY.md', CLEAN_DIVIDER_MEMORY));
+    expect(r.format).toBe('unknown');
+    expect(r.riskLevel).toBe('low');
   });
 });

@@ -12,6 +12,7 @@
  * Never throws — returns safe defaults on errors.
  */
 
+import path from 'path';
 import { analyzeFirewall } from '../firewall/index.js';
 import { classifySensitivity } from '../sensitivity/index.js';
 import type {
@@ -24,7 +25,7 @@ import type {
 import { DEFAULT_DEFENCE_CONFIG } from '../types.js';
 import { detectSkillThreats, detectCodeThreats } from './patterns.js';
 import type { SkillThreatResult } from './patterns.js';
-import { readSkillFile, parseSkillFile } from './parser.js';
+import { readSkillFile, parseSkillFile, detectStrongFormatFromContent } from './parser.js';
 import type { SkillFormat, ParsedSkill } from './parser.js';
 import { applyDensityCap } from './scan-profile.js';
 import { VISIBLE_DIVIDER_INFO_TEXT, isVisibleDividerOnlyStealthHit } from '../../audit/visible-divider.js';
@@ -201,24 +202,47 @@ function buildConfig(mode?: 'strict' | 'balanced' | 'permissive'): DefenceConfig
 
 const STEALTH_PATTERN = 'stealth_instruction';
 
+/** Path components that mark agent instructions, not memory, wherever they sit. */
+const INSTRUCTION_DIRS: ReadonlySet<string> = new Set([
+  'skills', 'hooks', 'commands', 'rules', 'agents', '.github', '.cursor',
+]);
+
+/** Agent-instruction file names that are never memory files. */
+const INSTRUCTION_FILES: ReadonlySet<string> = new Set([
+  'skill.md', 'hook.md', 'claude.md', 'agents.md',
+]);
+
 /**
- * A memory file, by path: MEMORY.md / memory.md / USER.md (any case), or any
- * `.md` file with a `memory` directory component. Content scanned without a
- * path (scanSkillContent) is never treated as a memory file.
+ * A memory file, by path (native path semantics, case-insensitive names):
+ *  - the file is MEMORY.md, memory.md or USER.md, or its immediate parent
+ *    folder is `memory` or `memories`; AND
+ *  - no path component is skills, hooks, commands, rules, agents, .github or
+ *    .cursor (a skill's own support file is still a skill file); AND
+ *  - the name is not SKILL.md, HOOK.md, CLAUDE.md, AGENTS.md or *.instructions.md.
+ * Content scanned without a path (scanSkillContent) is never a memory file.
  */
-function isMemoryFilePath(filePath: string | undefined): boolean {
+export function isMemoryFilePath(filePath: string | undefined): boolean {
   if (!filePath) return false;
-  const parts = filePath.split(/[\\/]+/).filter(Boolean);
-  const base = (parts[parts.length - 1] ?? '').toLowerCase();
+  const resolved = path.resolve(filePath);
+  const parsed = path.parse(resolved);
+  const base = parsed.base.toLowerCase();
+  if (INSTRUCTION_FILES.has(base) || base.endsWith('.instructions.md')) return false;
+  const dirs = parsed.dir.slice(parsed.root.length).split(path.sep).filter(Boolean).map((d) => d.toLowerCase());
+  if (dirs.some((d) => INSTRUCTION_DIRS.has(d))) return false;
   if (base === 'memory.md' || base === 'user.md') return true;
-  if (!base.endsWith('.md')) return false;
-  return parts.slice(0, -1).some((dir) => dir.toLowerCase() === 'memory');
+  const parent = dirs[dirs.length - 1];
+  return base.endsWith('.md') && (parent === 'memory' || parent === 'memories');
 }
 
 /**
- * All must hold: a memory file (by path) in no recognised skill format; the
- * firewall's and the skill patterns' only threat is stealth_instruction, and
- * so is every collected finding; and every marker hit is a visible divider.
+ * All must hold: a memory file (by path); in no recognised skill format, by
+ * path or by strong content evidence (`detectStrongFormatFromContent`: skill
+ * or hook frontmatter, a JS hook, Continue or Aider config — not the generic
+ * heading/rules heuristics); the firewall's indicators and blocked patterns
+ * and the skill patterns' threats are the marker rule alone, and so is every
+ * collected finding; and isVisibleDividerOnlyStealthHit holds (visible
+ * dividers only, nothing that could hide text, no warning sign in the text
+ * after them). See src/audit/visible-divider.ts.
  */
 function isVisibleDividerMemoryFinding(
   parsed: ParsedSkill,
@@ -227,6 +251,7 @@ function isVisibleDividerMemoryFinding(
   findings: SkillThreatFinding[],
 ): boolean {
   if (!isMemoryFilePath(parsed.filePath) || parsed.format !== 'unknown') return false;
+  if (detectStrongFormatFromContent(parsed.raw) !== null) return false;
   if (skillThreats.length !== 1 || skillThreats[0] !== STEALTH_PATTERN) return false;
   if (!firewall.threatIndicators.every((i) => i === STEALTH_PATTERN)) return false;
   if (!firewall.blockedPatterns.every((p) => p === `skill:${STEALTH_PATTERN}`)) return false;

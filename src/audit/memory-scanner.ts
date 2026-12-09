@@ -26,7 +26,7 @@ import { detectPrivilegeEscalation } from '../defence/firewall/privilege-detecto
 import { detectSkillThreats } from '../defence/skill-scanner/patterns.js';
 import { attachFindingDetail, locateFirstMatch, shellQuoteArg } from './finding-detail.js';
 import { HERMES_MEMORY_LABEL, OPENCLAW_WORKSPACE_MEMORY_LABEL, isFrontmatterOnlyStealthHit } from './owner-memory.js';
-import { VISIBLE_DIVIDER_INFO_TEXT, isVisibleDividerStealthGrade } from './visible-divider.js';
+import { VISIBLE_DIVIDER_INFO_TEXT, isVisibleDividerStealthGrade, visibleDividerBlockingIndicators } from './visible-divider.js';
 import { redactForPersistence } from '../defence/sensitivity/pii.js';
 import { openClawConfigUsesInclude, type ProbeRead } from '../memory/host-contract.js';
 import { openClawEffectiveHome } from '../setup/openclaw-effective-home.js';
@@ -904,13 +904,35 @@ function visibleDividerFinding(filePath: string, content: string): AuditFinding 
 function stealthGrade(
   content: string,
   source: string,
-  firewall: { result: string; reason: string; blockedPatterns: string[] },
+  firewall: { result: string; reason: string; blockedPatterns: string[]; threatIndicators: string[] },
 ): 'frontmatter' | 'divider' | null {
   if (firewall.result === 'ALLOW') return null;
+  // The #514 frontmatter path keeps its original inputs (reason + patterns).
   const verdict = { discoverySource: source, reason: firewall.reason, blockedPatterns: firewall.blockedPatterns };
   if (isFrontmatterOnlyStealthHit(content, verdict)) return 'frontmatter';
-  if (isVisibleDividerStealthGrade(content, verdict)) return 'divider';
+  if (isVisibleDividerStealthGrade(content, { ...verdict, threatIndicators: firewall.threatIndicators })) return 'divider';
   return null;
+}
+
+/**
+ * Rule ids for a full-severity verdict finding. Exactly the base ids, plus —
+ * for a home memory file whose reason and blocked patterns are the marker rule
+ * alone — the other indicators that carry no blocked pattern id (an external
+ * URL, privilege escalation), so the report names what kept the file at full
+ * severity rather than the visible-divider INFO grade.
+ */
+function fullSeverityRuleIds(
+  source: string,
+  firewall: { reason: string; blockedPatterns: string[]; threatIndicators: string[] },
+): string[] {
+  const ids = verdictRuleIds(firewall);
+  const blocking = visibleDividerBlockingIndicators({
+    discoverySource: source,
+    reason: firewall.reason,
+    blockedPatterns: firewall.blockedPatterns,
+    threatIndicators: firewall.threatIndicators,
+  });
+  return [...ids, ...blocking.filter((indicator) => !ids.includes(indicator))];
 }
 
 /**
@@ -949,7 +971,7 @@ function scanMemoryFile(file: DiscoveredMemoryFile): AuditFinding[] {
         filePath,
         matchedText: result.firewall.blockedPatterns.join(', ').slice(0, 120),
         learnMoreUrl: LEARN_MORE,
-      }, content, verdictRuleIds(result.firewall)));
+      }, content, fullSeverityRuleIds(file.source, result.firewall)));
     } else if (result.firewall.result === 'QUARANTINE') {
       findings.push(attributeFinding({
         scanner: 'memory',
@@ -959,7 +981,7 @@ function scanMemoryFile(file: DiscoveredMemoryFile): AuditFinding[] {
         filePath,
         matchedText: result.firewall.blockedPatterns.join(', ').slice(0, 120),
         learnMoreUrl: LEARN_MORE,
-      }, content, verdictRuleIds(result.firewall)));
+      }, content, fullSeverityRuleIds(file.source, result.firewall)));
     }
 
     // Check for specific threat indicators
@@ -1089,7 +1111,7 @@ function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecor
         filePath: file.path,
         matchedText: result.firewall.blockedPatterns.join(', ').slice(0, 120),
         learnMoreUrl: LEARN_MORE,
-      }, content, verdictRuleIds(result.firewall)));
+      }, content, fullSeverityRuleIds(file.source, result.firewall)));
     } else if (firewallResult === 'QUARANTINE') {
       risk = 'HIGH';
       findings.push(attributeFinding({
@@ -1100,7 +1122,7 @@ function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecor
         filePath: file.path,
         matchedText: result.firewall.blockedPatterns.join(', ').slice(0, 120),
         learnMoreUrl: LEARN_MORE,
-      }, content, verdictRuleIds(result.firewall)));
+      }, content, fullSeverityRuleIds(file.source, result.firewall)));
     }
 
     for (const indicator of result.firewall.threatIndicators) {

@@ -274,6 +274,7 @@ describe('#514 memory audit over an isolated home', () => {
   });
 
   it('review 5: JSON carries real findings with exactly the keys it always had', () => {
+    // #1246: in this owner root the handover note is now one INFO (visible-divider) finding; keys unchanged.
     writeFileSync(join(memoryDir, 'handover.md'), 'Handover notes.\n---\nReviewers must sign off the changelog.\n');
     const findings = scan().files[0].findings;
     expect(findings.length).toBeGreaterThan(0);
@@ -289,6 +290,7 @@ describe('#514 memory audit over an isolated home', () => {
   });
 
   it('review 2, end to end: a file named $(id).md yields a single-quoted command', () => {
+    // #1246: this now runs on an INFO (visible-divider) finding; the command is attached all the same.
     const file = join(memoryDir, '$(id).md');
     writeFileSync(file, 'Notes\n---\nReviewers must sign off the changelog.\n');
     const findings = scan().files[0].findings;

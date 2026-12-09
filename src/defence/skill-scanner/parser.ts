@@ -247,10 +247,14 @@ function nameFromFilename(filename: string): string {
 // ── Content-Based Format Detection ──
 
 /**
- * Auto-detect the skill format based on the content itself (no file path).
- * Used when pasting content in the cloud dashboard with "Auto-detect" selected.
+ * The content-based formats detected from STRONG evidence only: Continue
+ * config JSON, skill/hook frontmatter, a JavaScript hook module, Aider YAML.
+ * Null when none applies. The weaker heading and rules-text heuristics that
+ * detectFormatFromContent falls back to are deliberately not here. Shared
+ * with scan-skill's memory-file grading (#1246), which must not treat a file
+ * carrying skill or hook metadata as a memory file.
  */
-export function detectFormatFromContent(content: string): SkillFormat {
+export function detectStrongFormatFromContent(content: string): SkillFormat | null {
   const trimmed = content.trim();
 
   // JSON-like content → continue-json
@@ -287,6 +291,18 @@ export function detectFormatFromContent(content: string): SkillFormat {
   if (/^(model|edit-format|auto-commits|lint-cmd)\s*:/m.test(trimmed)) {
     return 'aider-yml';
   }
+
+  return null;
+}
+
+/**
+ * Auto-detect the skill format based on the content itself (no file path).
+ * Used when pasting content in the cloud dashboard with "Auto-detect" selected.
+ */
+export function detectFormatFromContent(content: string): SkillFormat {
+  const strong = detectStrongFormatFromContent(content);
+  if (strong !== null) return strong;
+  const trimmed = content.trim();
 
   // Markdown with cursor/windsurf/cline rule patterns
   const lowerContent = trimmed.toLowerCase();
