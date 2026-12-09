@@ -913,7 +913,8 @@ export function startVisualizationServer(dbPath?: string): void {
       const trusted = getTrustedSkills();
 
       const results = files.map((fp) => {
-        const r = scanSkill(fp);
+        // Installed skills and hooks: no memory-file grade (#1246).
+        const r = scanSkill(fp, { memoryFileGrade: false });
         return {
           path: fp,
           safe: r.safe,

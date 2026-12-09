@@ -37,6 +37,14 @@ export interface SkillScanOptions {
   mode?: 'strict' | 'balanced' | 'permissive';
   /** When true, include the matched text snippet in each finding. */
   includeContent?: boolean;
+  /**
+   * The visible-divider LOW grade for a memory file (#1246). Default true:
+   * `scan-skill` and the dashboard's single-file scan. Callers that scan
+   * installed skills and hooks in bulk (`scan-skills`, including `--dir`, the
+   * dashboard's scan-all, the audit's rules-file scanner) pass false, so
+   * every file there is graded exactly as before #1246.
+   */
+  memoryFileGrade?: boolean;
 }
 
 export interface SkillThreatFinding {
@@ -210,13 +218,13 @@ const STEALTH_PATTERN = 'stealth_instruction';
 
 /** Path components that mark agent instructions, not memory, wherever they sit. */
 const INSTRUCTION_DIRS: ReadonlySet<string> = new Set([
-  'skills', 'hooks', 'commands', 'rules', 'agents', 'workflows', 'plugins', 'output-styles',
-  '.github', '.cursor', '.clinerules', '.windsurf',
+  'skills', 'hooks', 'commands', 'rules', 'agents', 'workflows', 'plugins', 'output-styles', 'prompts',
+  '.github', '.cursor', '.clinerules', '.windsurf', '.kiro', '.roo', '.continue',
 ]);
 
 /** Agent-instruction file names that are never memory files. */
 const INSTRUCTION_FILES: ReadonlySet<string> = new Set([
-  'skill.md', 'hook.md', 'claude.md', 'agents.md',
+  'skill.md', 'hook.md', 'claude.md', 'agents.md', 'gemini.md',
 ]);
 
 /**
@@ -224,9 +232,11 @@ const INSTRUCTION_FILES: ReadonlySet<string> = new Set([
  *  - the file is MEMORY.md, memory.md or USER.md, or its immediate parent
  *    folder is `memory` or `memories`; AND
  *  - no path component is skills, hooks, commands, rules, agents, workflows,
- *    plugins, output-styles, .github, .cursor, .clinerules or .windsurf (a
- *    skill's own support file is still a skill file); AND
- *  - the name is not SKILL.md, HOOK.md, CLAUDE.md, AGENTS.md or *.instructions.md.
+ *    plugins, output-styles, prompts, .github, .cursor, .clinerules,
+ *    .windsurf, .kiro, .roo or .continue (a skill's own support file is still
+ *    a skill file); AND
+ *  - the name is not SKILL.md, HOOK.md, CLAUDE.md, AGENTS.md, GEMINI.md or
+ *    *.instructions.md.
  * Content scanned without a path (scanSkillContent) is never a memory file.
  */
 export function isMemoryFilePath(filePath: string | undefined): boolean {
@@ -368,7 +378,9 @@ function scanParsed(
   //     strength; the detector and the firewall are unchanged.
   //     A memory file where that grade was in question but refused carries
   //     the reason id on its marker-rule finding.
-  const memoryGrade = visibleDividerMemoryGrade(parsed, firewall, skillResult.threats, findings);
+  const memoryGrade = options?.memoryFileGrade === false
+    ? { inQuestion: false as const }
+    : visibleDividerMemoryGrade(parsed, firewall, skillResult.threats, findings);
   if (memoryGrade.inQuestion && memoryGrade.refused === null) {
     findings.length = 0;
     findings.push({

@@ -1297,7 +1297,8 @@ ${bold}DOCS${reset}
 
   // Handle "scan-skill" subcommand — scan a single skill/instruction file
   if (process.argv[2] === 'scan-skill') {
-    const filePath = process.argv[3];
+    const wantJson = process.argv.includes('--json');
+    const filePath = process.argv.slice(3).find((arg) => arg !== '--json');
     if (!filePath) {
       console.error(SCAN_SKILL_HELP);
       process.exit(1);
@@ -1349,6 +1350,15 @@ ${bold}DOCS${reset}
     try {
       accepted = !!getVerdict(contentHash(readFileSync(filePath, 'utf-8')));
     } catch { /* unreadable — handled by scan result */ }
+
+    // --json: the result object as scanSkill returns it (every finding,
+    // including `downgradeRefused`), nothing else on stdout. Same exit code.
+    if (wantJson) {
+      console.log(JSON.stringify(result, null, 2));
+      const { flushPendingCloudSync } = await import('./cloud/sync.js');
+      await flushPendingCloudSync(8000);
+      process.exit(result.safe || accepted ? 0 : 1);
+    }
 
     // Coloured output
     const severityColor: Record<string, string> = {
@@ -1463,7 +1473,8 @@ ${bold}DOCS${reset}
     const flagged: FlaggedSkill[] = [];
 
     for (const fp of filesToScan) {
-      const result = scanSkill(fp);
+      // Installed skills and hooks (and --dir): no memory-file grade (#1246).
+      const result = scanSkill(fp, { memoryFileGrade: false });
 
       // Operator acceptance (issue #121): a reviewed file with unchanged content
       // is suppressed — it is not counted as a live threat.

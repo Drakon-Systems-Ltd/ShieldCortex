@@ -161,7 +161,8 @@ function scanRulesFile(filePath: string): AuditFinding[] {
 
   // 2. Run through the skill scanner for threat pattern detection
   try {
-    const result = scanSkill(filePath);
+    // Rules and instruction files: no memory-file grade (#1246).
+    const result = scanSkill(filePath, { memoryFileGrade: false });
 
     if (!result.safe) {
       for (const finding of result.findings) {

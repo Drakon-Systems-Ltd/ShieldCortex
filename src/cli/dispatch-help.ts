@@ -340,11 +340,13 @@ ${bold}Trusted local channels:${reset}
 
 export const SCAN_HELP = SCAN_USAGE_LINES.join('\n');
 
-export const SCAN_SKILL_HELP = `Usage: shieldcortex scan-skill <path> [--accept | --clear | --forget]
+export const SCAN_SKILL_HELP = `Usage: shieldcortex scan-skill <path> [--json | --accept | --clear | --forget]
   Scans an agent instruction file for threats.
   Supports: SKILL.md, HOOK.md, handler.js, .cursorrules,
   .windsurfrules, .clinerules, CLAUDE.md, copilot-instructions.md,
   .aider.conf.yml, .continue/config.json
+
+  --json               Print the scan result as JSON (same exit code).
 
   --accept / --clear   Mark this file (by content hash) as reviewed &
                        acceptable — suppresses re-flagging until it changes.
