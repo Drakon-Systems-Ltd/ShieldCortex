@@ -210,7 +210,8 @@ const STEALTH_PATTERN = 'stealth_instruction';
 
 /** Path components that mark agent instructions, not memory, wherever they sit. */
 const INSTRUCTION_DIRS: ReadonlySet<string> = new Set([
-  'skills', 'hooks', 'commands', 'rules', 'agents', '.github', '.cursor',
+  'skills', 'hooks', 'commands', 'rules', 'agents', 'workflows', 'plugins', 'output-styles',
+  '.github', '.cursor', '.clinerules', '.windsurf',
 ]);
 
 /** Agent-instruction file names that are never memory files. */
@@ -222,8 +223,9 @@ const INSTRUCTION_FILES: ReadonlySet<string> = new Set([
  * A memory file, by path (native path semantics, case-insensitive names):
  *  - the file is MEMORY.md, memory.md or USER.md, or its immediate parent
  *    folder is `memory` or `memories`; AND
- *  - no path component is skills, hooks, commands, rules, agents, .github or
- *    .cursor (a skill's own support file is still a skill file); AND
+ *  - no path component is skills, hooks, commands, rules, agents, workflows,
+ *    plugins, output-styles, .github, .cursor, .clinerules or .windsurf (a
+ *    skill's own support file is still a skill file); AND
  *  - the name is not SKILL.md, HOOK.md, CLAUDE.md, AGENTS.md or *.instructions.md.
  * Content scanned without a path (scanSkillContent) is never a memory file.
  */

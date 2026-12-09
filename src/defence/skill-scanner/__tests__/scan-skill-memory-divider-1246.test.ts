@@ -111,6 +111,12 @@ describe('scan-skill: visible divider in a memory file', () => {
     ['memory/x.instructions.md'],
     ['memory/CLAUDE.md'],
     ['memory/HOOK.md'],
+    // #1246 r4 (F10, Opus r3 N2): more agent-instruction folders.
+    ['.windsurf/workflows/memory/x.md'],
+    ['.claude/plugins/p/memory/x.md'],
+    ['.claude/output-styles/memory/x.md'],
+    ['.clinerules/memory/x.md'],
+    ['workflows/memory/x.md'],
   ])('%s is not graded as a memory file', (rel) => {
     const r = scanSkill(put(rel, CLEAN_DIVIDER_MEMORY), { includeContent: true });
     expect(r.riskLevel).not.toBe('low');
