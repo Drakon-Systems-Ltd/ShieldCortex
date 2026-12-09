@@ -470,6 +470,11 @@ function openClawMemoryWorkspaces(homeOverride: string | undefined): { paths: st
       const read = readOpenClawConfigLenient(override !== null ? override.path : join(stateRoot, 'openclaw.json'));
       config = read.config;
       if (read.problem) incomplete.push(read.problem);
+      if (override !== null && config.kind === 'absent') {
+        // The operator chose this file; it not being there is not the same as
+        // an absent default. Say so, without the path.
+        incomplete.push('The configured OpenClaw config file (OPENCLAW_CONFIG_PATH or CLAWDBOT_CONFIG_PATH) was not found; only the stock OpenClaw workspaces were scanned.');
+      }
       if (override === null && config.kind === 'absent') {
         // Doctor's legacy candidate list: OpenClaw may be bound to a legacy
         // config this audit does not read. Report it; do not read it.

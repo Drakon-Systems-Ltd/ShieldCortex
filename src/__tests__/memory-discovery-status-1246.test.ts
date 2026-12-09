@@ -192,6 +192,37 @@ describe('#1246 memory discovery: budget, status, Hermes roots, filesystem edges
     expect(result.incomplete.some((r) => reason.test(r))).toBe(true);
   });
 
+  // #1246 (Sol r4): an explicit override that names a missing file is not the
+  // same as an absent default config, and is reported (without its path).
+  it.each(['OPENCLAW_CONFIG_PATH', 'CLAWDBOT_CONFIG_PATH'])('reports an explicit %s that names a missing file, without the path', (key) => {
+    write(oc('workspace', 'MEMORY.md'), 'Stock workspace note.');
+    const missing = join(root, 'elsewhere', 'chosen-openclaw.json');
+    process.env[key] = missing;
+    const result = status();
+    const reason = result.incomplete.find((r) => /configured OpenClaw config file .* was not found/.test(r));
+    expect(reason).toBeDefined();
+    expect(reason).not.toContain(missing);
+    expect(reason).not.toContain(root);
+    expect(result.files.map((f) => f.path)).toContain(oc('workspace', 'MEMORY.md'));
+  });
+
+  it('control: an absent DEFAULT config is silent', () => {
+    write(oc('workspace', 'MEMORY.md'), 'Stock workspace note.');
+    const result = status();
+    expect(result.incomplete).toEqual([]);
+    expect(result.files.map((f) => f.path)).toContain(oc('workspace', 'MEMORY.md'));
+  });
+
+  it('control: an explicit override that exists is read whatever its filename', () => {
+    const chosen = join(root, 'elsewhere', 'any-name.conf');
+    write(chosen, JSON.stringify({ agents: { list: [{ id: 'x', workspace: join(root, 'chosen-ws') }] } }));
+    write(join(root, 'chosen-ws', 'MEMORY.md'), 'Chosen workspace note.');
+    process.env.OPENCLAW_CONFIG_PATH = chosen;
+    const result = status();
+    expect(result.incomplete).toEqual([]);
+    expect(result.files.map((f) => f.path)).toContain(join(root, 'chosen-ws', 'MEMORY.md'));
+  });
+
   it('incomplete reasons never name a host path', () => {
     write(oc('openclaw.json'), '{ agents: not json');
     process.env.OPENCLAW_STATE_DIR = 'relative/state';

@@ -74,12 +74,38 @@ export interface MemoryFileQuarantineQueueResult {
   items: MemoryFileQuarantineQueueItem[];
 }
 
+/**
+ * Whether the scan covered every memory location (#1246). Plain reasons, no
+ * host paths. Absent from older servers.
+ */
+export interface MemoryFileDiscoveryStatus {
+  /** A limit was reached and some memory files were not scanned. */
+  truncated: boolean;
+  /** Why some memory could not be scanned (unreadable config, folder or file, ...). */
+  incomplete: string[];
+}
+
 export interface MemoryFileScanResponse {
   success: boolean;
   scannedAt: string;
   summary: MemoryFileScanSummary;
   quarantine: MemoryFileQuarantineQueueResult;
   files: MemoryFileScanRecord[];
+  discovery?: MemoryFileDiscoveryStatus;
+}
+
+/** True when the scan did not cover every memory file, whatever it flagged. */
+export function isIncompleteMemoryFileScan(result: Pick<MemoryFileScanResponse, 'discovery'>): boolean {
+  return Boolean(result.discovery && (result.discovery.truncated || result.discovery.incomplete.length > 0));
+}
+
+/** The reasons to show for an incomplete scan, the limit first. */
+export function memoryFileCoverageReasons(discovery: MemoryFileDiscoveryStatus | undefined): string[] {
+  if (!discovery) return [];
+  return [
+    ...(discovery.truncated ? ['More memory files were found than the scan collects; the rest were not scanned.'] : []),
+    ...discovery.incomplete,
+  ];
 }
 
 async function scanMemoryFiles(): Promise<MemoryFileScanResponse> {

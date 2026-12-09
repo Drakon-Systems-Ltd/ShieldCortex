@@ -8,7 +8,13 @@ import { Button } from '@/components/ds/Button';
 import { GlassCard } from '@/components/ds/GlassCard';
 import { LocalAiExplanationPanel, type ExplainAction } from '@/components/local-ai/LocalAiExplanationPanel';
 import { useLocalAiExplain, type LocalAiExplanation } from '@/hooks/useLocalAiExplainer';
-import { EXCERPT_WITHHELD_NOTE, useMemoryFileScan, type MemoryFileScanRecord } from '@/hooks/useMemoryFiles';
+import {
+  EXCERPT_WITHHELD_NOTE,
+  isIncompleteMemoryFileScan,
+  memoryFileCoverageReasons,
+  useMemoryFileScan,
+  type MemoryFileScanRecord,
+} from '@/hooks/useMemoryFiles';
 import { buildEditorUrl } from '@/lib/editor-url';
 
 function formatBytes(value: number): string {
@@ -176,16 +182,23 @@ export function MemoryFilesView() {
 
   const data = scanMutation.data;
   const files = data?.files ?? [];
+  const incomplete = data ? isIncompleteMemoryFileScan(data) : false;
+  const coverageReasons = memoryFileCoverageReasons(data?.discovery);
 
   const handleScan = () => {
     scanMutation.mutate(undefined, {
       onSuccess: (result) => {
+        // #1246: an incomplete scan never reads as a pass, flagged or not.
+        const incomplete = isIncompleteMemoryFileScan(result);
         if (result.summary.flagged > 0) {
           const queued = result.quarantine.created + result.quarantine.updated;
           toast.warning(
             `${result.summary.flagged} memory file${result.summary.flagged === 1 ? '' : 's'} flagged` +
-            (queued > 0 ? `, ${queued} queued for review` : '')
+            (queued > 0 ? `, ${queued} queued for review` : '') +
+            (incomplete ? '; some memory was not scanned' : '')
           );
+        } else if (incomplete) {
+          toast.warning('Memory file scan incomplete: some memory was not scanned');
         } else {
           toast.success('Memory file scan passed');
         }
@@ -282,6 +295,21 @@ export function MemoryFilesView() {
           </div>
         )}
 
+        {incomplete && (
+          <div
+            role="status"
+            className="mt-4 rounded-lg border border-[var(--sc-amber)]/25 bg-[var(--sc-amber)]/10 px-3 py-2 text-xs text-[var(--sc-amber)]"
+          >
+            <div className="flex items-center gap-1.5 font-semibold">
+              <AlertTriangle size={13} />
+              Memory scan did not cover every memory file
+            </div>
+            <ul className="mt-1 list-disc space-y-0.5 pl-5">
+              {coverageReasons.map((text) => <li key={text}>{text}</li>)}
+            </ul>
+          </div>
+        )}
+
         {data && data.quarantine.created + data.quarantine.updated > 0 && (
           <div className="mt-4 rounded-lg border border-[var(--sc-amber)]/25 bg-[var(--sc-amber)]/10 px-3 py-2 text-xs text-[var(--sc-amber)]">
             {data.quarantine.created + data.quarantine.updated} flagged file{data.quarantine.created + data.quarantine.updated === 1 ? '' : 's'} queued in Quarantine for manual review.
@@ -299,8 +327,17 @@ export function MemoryFilesView() {
 
       {data && files.length === 0 && (
         <GlassCard className="p-8 text-center">
-          <CheckCircle2 size={24} className="mx-auto text-[var(--sc-ok)]" />
-          <p className="mt-3 text-sm text-[var(--sc-text-dim)]">No memory files found.</p>
+          {incomplete ? (
+            <>
+              <AlertTriangle size={24} className="mx-auto text-[var(--sc-amber)]" />
+              <p className="mt-3 text-sm text-[var(--sc-text-dim)]">No memory files were scanned. See the coverage note above.</p>
+            </>
+          ) : (
+            <>
+              <CheckCircle2 size={24} className="mx-auto text-[var(--sc-ok)]" />
+              <p className="mt-3 text-sm text-[var(--sc-text-dim)]">No memory files found.</p>
+            </>
+          )}
         </GlassCard>
       )}
 
