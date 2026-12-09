@@ -7,6 +7,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **The memory audit now checks OpenClaw and Hermes memory.** `shieldcortex audit` and the dashboard memory-file scan used to look only at Claude, Cursor, Windsurf and working-directory memory files, so on an OpenClaw or Hermes host they checked none of the memory those agents load. They now also scan `MEMORY.md`, `memory.md`, `USER.md` and the `memory/` folder of every OpenClaw workspace, found the same way `shieldcortex doctor` finds them (the stock workspace, workspaces named in `openclaw.json`, per-agent workspaces, and the `OPENCLAW_STATE_DIR`, `OPENCLAW_CONFIG_PATH` and `OPENCLAW_PROFILE` overrides), plus the Hermes memory files under `~/.hermes/memories/` (or `$HERMES_HOME/memories/`) and each profile's `memories/` folder. An `openclaw.json` with comments or trailing commas is read; one that cannot be read still leaves the stock workspace scanned. These locations are checked before the Claude project folders, so the 200-file limit cannot crowd them out.
+
+### Fixed
+- **A markdown divider is no longer reported as a hidden instruction.** `shieldcortex scan-skill`, the memory audit and the other scans that use the skill rules reported a HIGH `stealth_instruction` finding for a clean file in which a `---` line was followed by ordinary visible text such as a list of "never" or "always" rules. The rule now fires only when the `---` line is followed by three or more blank or whitespace-only lines before such text. The HTML-comment, long-blank-run and text-direction checks are unchanged.
+
 ## [5.25.0] - 2026-12-08
 
 No action is needed to upgrade. This release adds an internal, observation-only record to the Action Guard's command model, with a status document for that work, plus a dashboard dependency update described under Dependencies. No ShieldCortex hook, plugin, CLI command or API route turns the record on. What the guard allows, asks about or blocks is the same as in 5.24.0. Watch only and enforcement are unchanged. Action Guard is still off by default.
