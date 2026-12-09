@@ -3202,6 +3202,21 @@ function promptOnlySignals(guard) {
   return Array.isArray(list) && list.length > 0 ? list : FALLBACK_PROMPT_ONLY_SIGNALS;
 }
 
+// read-secret-file (Option B): a verdict carrying the core's read-origin
+// marker (a file-content read of a recognised credential store) is released
+// only by a human answer. DUPLICATED from tool-action-guard.ts
+// `isReadOriginCredentialVerdict` for a dist that predates the export; an
+// older dist never sets the field, so it reads as absent there (main).
+function fallbackIsReadOriginCredentialVerdict(verdict) {
+  return !!verdict && typeof verdict === 'object' && verdict.readOrigin === true;
+}
+
+/** The live guard's read-origin predicate, else the duplicate. */
+function isReadOriginVerdict(guard, verdict) {
+  const fn = guard?.isReadOriginCredentialVerdict;
+  return typeof fn === 'function' ? fn(verdict) === true : fallbackIsReadOriginCredentialVerdict(verdict);
+}
+
 /** A self-protection signal the WS2 fallback scan matches, or null. Checked
  *  over EVERY row, not just the first match, so a command that also trips an
  *  earlier row (`rm …/approvals/x`) still lands on the floor. */
@@ -3969,6 +3984,11 @@ process.stdin.on('end', async () => {
     // their documented meaning, unlike the self-protection floor above.
     const onlySignals = promptOnlySignals(guard);
     const promptOnly = Array.isArray(verdict.signals) && verdict.signals.some((s) => onlySignals.includes(s));
+    // read-secret-file (Option B): a read-origin credential card is likewise
+    // released only by a human answer: no `autoApprove` entry (any substring,
+    // any case, '') and no broker pre-clear. Shell, Write and Edit
+    // `touch-sensitive-path` verdicts carry no marker and are unchanged.
+    const readOrigin = isReadOriginVerdict(guard, verdict);
 
     // require_approval — the dangerous tier.
     // Per-operator autoApprove allowlist (family / action / signal match, same
@@ -3977,7 +3997,7 @@ process.stdin.on('end', async () => {
     // allowlist entry may approve a write to the guard's own state; nor
     // (#1005) to a prompt-only verdict.
     const autoApprove = cfg.autoApprove ?? [];
-    if (autoApprove.length > 0 && !unscannedBlock && !selfProtected && !promptOnly) {
+    if (autoApprove.length > 0 && !unscannedBlock && !selfProtected && !promptOnly && !readOrigin) {
       const hay = [verdict.family, verdict.action, ...verdict.signals].map((s) => String(s).toLowerCase());
       const matched = autoApprove.some((a) => {
         const n = a.toLowerCase();
@@ -4048,9 +4068,17 @@ process.stdin.on('end', async () => {
     // exactly this call; the approval is spent here. Everything else falls
     // through to the normal refusal, which now carries the hash to approve.
     const approvals = await loadApprovals();
+    // read-secret-file (Option B): a read-origin card is approved for the
+    // EXACT call (no whitespace collapse) and, for a relative path, this
+    // session's cwd. Every other verdict keeps the tolerant #118 hash.
+    const readApprovalHash = readOrigin && approvals && typeof approvals.readApprovalHash === 'function'
+      ? (() => {
+        try { return approvals.readApprovalHash(toolName, toolInput, typeof hookData.cwd === 'string' ? hookData.cwd : ''); } catch { return undefined; }
+      })()
+      : undefined;
     if (approvals) {
       try {
-        const spent = approvals.consumeApproval(toolName, toolInput);
+        const spent = approvals.consumeApproval(toolName, toolInput, readApprovalHash ? { hash: readApprovalHash } : {});
         if (spent) {
           writeAuditEntry(safeToolName(toolName), safeAllowAuditVerdict(verdict, 'approved'), redactedAuditArgs(toolName, toolInput), 'require_approval', 'approved', baseExtra);
           console.error(
@@ -4150,7 +4178,7 @@ process.stdin.on('end', async () => {
     // #509 r5: the broker cannot pre-clear the self-protection floor either;
     // only a human answer releases a write to the guard's own state. Nor
     // (#1005) a prompt-only verdict: it falls through to the prompt as a hold.
-    if (brokered?.outcome === 'pre_clear' && !unscannedBlock && !selfProtected && !promptOnly) {
+    if (brokered?.outcome === 'pre_clear' && !unscannedBlock && !selfProtected && !promptOnly && !readOrigin) {
       const brokerAudit = safeBrokerAudit(brokered.audit);
       writeAuditEntry(safeToolName(toolName), safeAllowAuditVerdict(verdict, 'approved'), redactedAuditArgs(toolName, toolInput), 'require_approval', 'approved', { ...baseExtra, ...(brokerAudit ? { broker: brokerAudit } : {}) });
       console.error(`[shieldcortex] approval broker PRE-CLEARED ${safeToolName(toolName)}: ${safeDiagnosticReason(brokered.reason)} [${safeSignalList(verdict.signals).join(', ')}]`);
@@ -4175,6 +4203,7 @@ process.stdin.on('end', async () => {
           input: toolInput,
           summary: describeToolCall(toolName, toolInput),
           signals: verdict.signals,
+          ...(readApprovalHash ? { hash: readApprovalHash } : {}),
         });
         reachAttemptId = typeof pending?.reachAttemptId === 'string' ? pending.reachAttemptId : undefined;
       } catch {
@@ -4187,7 +4216,7 @@ process.stdin.on('end', async () => {
     if (approvals && !noPromptSurfaceForHold) {
       let fullHash;
       try {
-        fullHash = approvals.hashToolCall(toolName, toolInput);
+        fullHash = readApprovalHash ?? approvals.hashToolCall(toolName, toolInput);
         message += ` — to allow this exact command once, run in YOUR terminal: shieldcortex approve ${fullHash.slice(0, 12)}`;
       } catch {
         // Hash is a nicety; never let it break the refusal path.

@@ -298,6 +298,37 @@ export function exactCallDigest(tool: string, input: unknown): string {
   return createHash('sha256').update(`${EXACT_CALL_DIGEST_DOMAIN}\n${canonical}`, 'utf8').digest('hex');
 }
 
+// read-secret-file (Option B): the path keys a file-content read is judged
+// on (tool-action-guard.ts PATH_KEYS, the extra read keys and `paths[]`).
+const READ_BINDING_PATH_KEYS = [
+  'path', 'file_path', 'filePath', 'file', 'target', 'destination', 'dir', 'directory',
+  'relative_path', 'filepath', 'filename', 'file_name', 'absolute_path', 'target_file',
+];
+const ABSOLUTE_READ_PATH_RE = /^(?:[/\\~]|[A-Za-z]:|\$|%|file:)/;
+
+/** True when a read bag names any path that resolves against the cwd. */
+function readBagHasRelativePath(input: unknown): boolean {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
+  const rec = input as Record<string, unknown>;
+  const vals: unknown[] = READ_BINDING_PATH_KEYS.map(k => rec[k]);
+  if (Array.isArray(rec.paths)) vals.push(...rec.paths);
+  return vals.some(v => typeof v === 'string' && v.trim().length > 0 && !ABSOLUTE_READ_PATH_RE.test(v.trim()));
+}
+
+/**
+ * One-shot approval hash for a READ-ORIGIN credential card (Option B). Unlike
+ * `hashToolCall`, which collapses whitespace so one approval survives a
+ * cosmetic re-spelling, this binds the exact call digest (`exactCallDigest`,
+ * the same digest a projected-name retry grant is pinned to) and, when the
+ * bag names a relative path, the session cwd. Same store, same record shape:
+ * only the hash a read-origin record is filed and spent under differs.
+ */
+export function readApprovalHash(tool: string, input: unknown, cwd?: string): string {
+  const bound = readBagHasRelativePath(input) ? (typeof cwd === 'string' ? cwd : '') : null;
+  const canonical = JSON.stringify(['shieldcortex-read-approval/v1', exactCallDigest(tool, input), bound]);
+  return createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
 function canonicalise(value: unknown): unknown {
   if (typeof value === 'string') return value.replace(/\s+/g, ' ').trim();
   if (Array.isArray(value)) return value.map(canonicalise);
@@ -359,11 +390,14 @@ function prune(records: ApprovalRecord[], now: number): ApprovalRecord[] {
  * rather than piling up duplicates, and NEVER resurrects an approval.
  */
 export function recordPending(
-  entry: { tool: string; input: unknown; summary: string; signals: string[] },
+  entry: { tool: string; input: unknown; summary: string; signals: string[]; hash?: string },
   opts: { home?: string; now?: number } = {},
 ): ApprovalRecord {
   const now = opts.now ?? Date.now();
-  const hash = hashToolCall(entry.tool, entry.input);
+  // A caller-bound hash (`readApprovalHash`) files the record under that hash.
+  const hash = typeof entry.hash === 'string' && /^[0-9a-f]{64}$/.test(entry.hash)
+    ? entry.hash
+    : hashToolCall(entry.tool, entry.input);
   const file = readFile(opts.home);
   const records = prune(file.records, now);
   const existing = records.find((r) => r.hash === hash);
@@ -513,10 +547,12 @@ export function denyRequest(
 export function consumeApproval(
   tool: string,
   input: unknown,
-  opts: { home?: string; now?: number } = {},
+  opts: { home?: string; now?: number; hash?: string } = {},
 ): ApprovalRecord | null {
   const now = opts.now ?? Date.now();
-  const hash = hashToolCall(tool, input);
+  const hash = typeof opts.hash === 'string' && /^[0-9a-f]{64}$/.test(opts.hash)
+    ? opts.hash
+    : hashToolCall(tool, input);
   const file = readFile(opts.home);
   const records = prune(file.records, now);
   const record = records.find((r) => r.hash === hash && r.approvedAt);
