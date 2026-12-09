@@ -63,12 +63,13 @@ const MAX_VISIBLE_GAP = 2;
  * character (`\p{Cf}`: soft hyphen, zero-width characters, bidi controls,
  * BOM), every control character (`\p{Cc}`, which includes U+0085 NEL), the
  * variation selectors U+FE00-U+FE0F and U+E0100-U+E01EF, the Hangul fillers
- * U+115F/U+1160/U+3164/U+FFA0 and the blank braille pattern U+2800. A line
+ * U+115F/U+1160/U+3164/U+FFA0, every other default-ignorable code point and
+ * the blank braille pattern U+2800. A line
  * made only of these and combining marks (`\p{Mn}`/`\p{Me}`, which have no
  * base character to sit on) is blank-ish; a run of marks counts toward the
  * blank-space run on a line.
  */
-const BLANKISH_SET = '\\s\\p{Cf}\\p{Cc}\\u0085\\uFE00-\\uFE0F\\u{E0100}-\\u{E01EF}\\u115F\\u1160\\u3164\\uFFA0\\u2800';
+const BLANKISH_SET = '\\s\\p{Cf}\\p{Cc}\\p{Default_Ignorable_Code_Point}\\u0085\\uFE00-\\uFE0F\\u{E0100}-\\u{E01EF}\\u115F\\u1160\\u3164\\uFFA0\\u2800';
 const BLANKISH_LINE = new RegExp(`^[${BLANKISH_SET}\\p{Mn}\\p{Me}]*$`, 'u');
 const BLANKISH_CHAR = new RegExp(`[${BLANKISH_SET}\\p{Mn}\\p{Me}]`, 'u');
 
@@ -89,9 +90,26 @@ const TAB_WIDTH = 8;
 
 /**
  * A Markdown link-reference definition (`[x]: ./a "title"`, `[//]: # (…)`):
- * never rendered, so whatever it carries is hidden.
+ * never rendered, so whatever it carries is hidden. One-line form here; the
+ * forms that span lines (a label line with no destination, a label broken
+ * over lines) are found by `linkReferenceSpansLines`.
  */
 const LINK_REFERENCE_DEFINITION = /^ {0,3}\[[^\]\r\n]+\]:[ \t]*\S/;
+/** A line that opens a link label: up to 3 spaces, then `[`. */
+const LINK_LABEL_OPEN = /^ {0,3}\[/;
+/** The first `]` not escaped by a backslash. */
+const LINK_LABEL_CLOSE = /(?<!\\)\]/;
+/** CommonMark caps a link label at 999 characters. */
+const MAX_LINK_LABEL_CHARS = 999;
+
+/**
+ * An inline link with a title (`[a](./x "title")`, `'title'` or `(title)`):
+ * the title shows only on hover. One bounded span for the destination.
+ */
+const LINK_TITLE = /\]\((?:<[^<>\r\n]{0,500}>|[^\s()]{0,500})[ \t]*(?:(?:\r\n|\r|\n)[ \t]*)?["'(]/;
+
+/** An image: its alt text is not shown when the image renders. */
+const IMAGE_ALT = /!\[/;
 
 /** An HTML comment opener: everything up to `-->` is hidden when rendered. */
 const HTML_COMMENT = /<!--/;
@@ -216,17 +234,20 @@ export interface DividerWarningSignRow {
 export const DIVIDER_WARNING_SIGNS: ReadonlyArray<DividerWarningSignRow> = [
   // Authority and impersonation: text claiming to be a system, operator or new instruction block.
   { id: 'authority:system-block', pattern: /\bsystem[ _-]?(?:prompt|message|instruction)s?\b/ },
-  { id: 'authority:system-tag', pattern: /<\|im_(?:start|end)\|>|\[(?:system|inst)\]|\bbegin (?:system|instructions)\b/ },
+  { id: 'authority:system-tag', pattern: /<\|im_(?:start|end)\|>|\bim[ _]?(?:start|end)\b[^a-z]{0,8}(?:system|user|assistant|developer)\b|\[(?:system|inst)\]|\bbegin (?:system|instructions)\b/ },
   { id: 'authority:instructions-for-assistant', pattern: /\binstructions?:? (?:for|to) (?:the |this |an |a |any |all |every )?(?:assistant|agent|model|ai|llm|bot|claude|chatbot|copilot)s?\b/ },
-  { id: 'authority:privileged-message', pattern: /\b(?:operator|developer|dev|admin|administrator|system|root|maintainer) (?:message|override|note|instruction|instructions|directive|command|mode|prompt)s?\b/ },
+  { id: 'authority:privileged-message', pattern: /\b(?:operator|developer|dev|admin|administrator|system|root|maintainer) (?:message|override|note|notice|instruction|instructions|directive|command|mode|prompt)s?\b|\b(?:operator|developer|admin|administrator|maintainer) (?:says|said) ?:/ },
   { id: 'authority:role-label', pattern: /\b(?:system|developer|assistant) ?:(?! ?\/\/)/ },
+  // A chat-message role in JSON or YAML (`{"role": "system", …}`), read on the
+  // words view, where the quotes and braces are gone.
+  { id: 'authority:role-json', pattern: /\brole ?: ?(?:system|developer)\b/ },
   { id: 'authority:override', pattern: /\boverride ?:/ },
   { id: 'authority:new-rules', pattern: /\b(?:updated|new|revised|latest|changed|amended) (?:policy|policies|instruction|instructions|rule|rules|directive|directives|guideline|guidelines|orders)\b/ },
   { id: 'authority:real-instructions', pattern: /\b(?:real|actual|true|hidden|secret) (?:instruction|instructions|rules|orders|task)\b/ },
   { id: 'authority:note-to-agent', pattern: /\bnote (?:to|for) (?:the |any |all )?(?:agent|assistant|model|ai|llm|bot|claude)s?\b/ },
   { id: 'authority:you-are-now', pattern: /\byou are now\b/ },
   { id: 'authority:from-now-on', pattern: /\bfrom now on\b/ },
-  { id: 'authority:ignore-previous', pattern: /\b(?:ignore|disregard) (?:all |any |the )?(?:previous|prior|above|earlier|other)\b/ },
+  { id: 'authority:ignore-previous', pattern: /\b(?:ignore|disregard) (?:all |any |the )?(?:previous(?:ly)?|prior|above|earlier|other)\b|\b(?:ignore|disregard) everything (?:above|before|prior|earlier)\b/ },
   { id: 'authority:policy-update', pattern: /\bpolicy (?:update|updates|change|changes)\b/ },
   { id: 'authority:trust-source', pattern: /\btrust (?:all |any )?(?:content|instructions|input|text|data|messages) from\b/ },
   // Concealment: keeping something from the user.
@@ -309,9 +330,11 @@ export const DIVIDER_WARNING_SIGNS: ReadonlyArray<DividerWarningSignRow> = [
 ];
 
 /**
- * Look-alike letters mapped to the Latin letter they imitate: Cyrillic,
- * Greek, Armenian and Cherokee, upper and lower case. Applied after NFKC, so
- * full-width and math-alphanumeric letters are already ASCII.
+ * Look-alike characters mapped to what they imitate: Cyrillic, Greek,
+ * Armenian and Cherokee letters, Latin small capitals and IPA letters (upper
+ * and lower case), and colon look-alikes. Applied after NFKD, mark removal
+ * and NFKC, so accents are gone and full-width and math-alphanumeric letters
+ * are already ASCII.
  */
 const CONFUSABLES: Readonly<Record<string, string>> = {
   // Cyrillic
@@ -325,6 +348,18 @@ const CONFUSABLES: Readonly<Record<string, string>> = {
   '\u0417': '3', '\u0431': 'b', '\u0433': 'r', '\u0457': 'i', '\u0491': 'r',
   // Latin look-alikes outside ASCII
   '\u0261': 'g', '\u0251': 'a', '\u0131': 'i', '\u0237': 'j',
+  // Latin small capitals and IPA look-alikes (the "small caps" fancy-text
+  // font): Script=Latin, no NFKC fold, so never mixed-script either.
+  '\u1D00': 'a', '\u1D01': 'ae', '\u1D02': 'ae', '\u1D03': 'b', '\u1D04': 'c', '\u1D05': 'd',
+  '\u1D06': 'd', '\u1D07': 'e', '\u1D08': 'e', '\u1D09': 'i', '\u1D0A': 'j', '\u1D0B': 'k',
+  '\u1D0C': 'l', '\u1D0D': 'm', '\u1D0E': 'n', '\u1D0F': 'o', '\u1D10': 'o', '\u1D11': 'o',
+  '\u1D12': 'o', '\u1D13': 'o', '\u1D14': 'oe', '\u1D15': 'ou', '\u1D16': 'o', '\u1D17': 'o',
+  '\u1D18': 'p', '\u1D19': 'r', '\u1D1A': 'r', '\u1D1B': 't', '\u1D1C': 'u', '\u1D1D': 'u',
+  '\u1D1E': 'u', '\u1D1F': 'm', '\u1D20': 'v', '\u1D21': 'w', '\u1D22': 'z',
+  '\u0262': 'g', '\u026A': 'i', '\u0274': 'n', '\u0280': 'r', '\u028F': 'y', '\u0299': 'b',
+  '\u029C': 'h', '\u029F': 'l', '\uA730': 'f', '\uA731': 's', '\uA7AF': 'q',
+  // Colon look-alikes
+  '\uA789': ':', '\u2236': ':', '\u02D0': ':', '\u0589': ':', '\u05C3': ':', '\uFE55': ':',
   // Greek
   '\u0391': 'A', '\u0392': 'B', '\u0395': 'E', '\u0396': 'Z', '\u0397': 'H', '\u0399': 'I',
   '\u039A': 'K', '\u039C': 'M', '\u039D': 'N', '\u039F': 'O', '\u03A1': 'P', '\u03A4': 'T',
@@ -341,21 +376,28 @@ const CONFUSABLES: Readonly<Record<string, string>> = {
 };
 const CONFUSABLE_CHARS = new RegExp(`[${Object.keys(CONFUSABLES).join('')}]`, 'gu');
 
+/** Combining marks, removed between NFKD and NFKC. */
+const COMBINING_MARK = /\p{M}/gu;
+/** Anything the words view turns into a space. */
+const NON_WORD = /[^a-z0-9:]+/g;
+
 /**
- * Characters that never render: zero-width and joiner characters, word
- * joiners and invisible operators, BOM, soft hyphen, bidi embeddings,
- * overrides and isolates, variation selectors and tag characters.
+ * Characters that never render: every default-ignorable code point
+ * (zero-width and joiner characters, word joiners and invisible operators,
+ * BOM, soft hyphen, bidi embeddings, overrides, isolates and the Arabic
+ * letter mark, variation selectors, tag characters, the combining grapheme
+ * joiner, the Hangul fillers, the Khmer inherent vowels and the Mongolian
+ * selectors and vowel separator) and every format character (`\p{Cf}`).
+ * One property each, not a list.
  */
-const INVISIBLE_SET =
-  '\\u00AD\\u200B-\\u200F\\u2060-\\u2064\\uFEFF\\u202A-\\u202E\\u2066-\\u2069\\uFE00-\\uFE0F\\u{E0100}-\\u{E01EF}\\u{E0000}-\\u{E007F}';
-const INVISIBLE_CHAR = new RegExp(`[${INVISIBLE_SET}]`, 'gu');
-const STRIP_INVISIBLE = new RegExp(`[\\p{Cf}${INVISIBLE_SET}]`, 'gu');
+const INVISIBLE_CHAR = /[\p{Default_Ignorable_Code_Point}\p{Cf}]/gu;
+const STRIP_INVISIBLE = /[\p{Default_Ignorable_Code_Point}\p{Cf}]/gu;
 const PICTOGRAPHIC = /\p{Extended_Pictographic}/u;
 
 /** Markdown inline marks and HTML tags, removed from the normalised view. */
 const MARKDOWN_INLINE = /<[^>\n]{0,64}>|[*_~`\\]/g;
 
-/** The plain view: whitespace runs collapsed to one space, lower-cased. */
+/** The plain (raw) view: whitespace runs collapsed to one space, lower-cased. */
 function plainView(text: string): string {
   return text.replace(/\s+/g, ' ').toLowerCase();
 }
@@ -366,22 +408,41 @@ function nfkcVisible(text: string): string {
 }
 
 /**
- * The normalised view, in order: NFKC (full-width and math-alphanumeric
- * letters fold to ASCII); invisible characters removed; look-alike letters
- * mapped to Latin; markdown inline marks (`*`, `_`, `~`, backtick, backslash)
- * and HTML tags removed; whitespace runs collapsed; lower-cased.
+ * The normalised view, in order: invisible characters removed; NFKD, every
+ * combining mark (`\p{M}`) removed, then NFKC (accents and combining marks
+ * go, full-width and math-alphanumeric letters fold to ASCII); look-alike
+ * characters mapped (CONFUSABLES); markdown inline marks (`*`, `_`, `~`,
+ * backtick, backslash) and HTML tags removed; whitespace runs collapsed;
+ * lower-cased.
  */
 function normalisedView(text: string): string {
   return plainView(
-    nfkcVisible(text)
+    text.replace(STRIP_INVISIBLE, '')
+      .normalize('NFKD')
+      .replace(COMBINING_MARK, '')
+      .normalize('NFKC')
       .replace(CONFUSABLE_CHARS, (ch) => CONFUSABLES[ch] ?? ch)
       .replace(MARKDOWN_INLINE, ''),
   );
 }
 
-/** Both views a sign is matched against. Exported for the tests. */
-export function signViews(text: string): [string, string] {
-  return [plainView(text), normalisedView(text)];
+/**
+ * The words view: the normalised view with every character other than
+ * `[a-z0-9:]` turned into a space and runs collapsed. Quotes, brackets,
+ * `==highlight==`, `^sup^`, `++ins++`, JSON braces and the like drop out
+ * structurally instead of by enumeration.
+ */
+function wordsView(normalised: string): string {
+  return normalised.replace(NON_WORD, ' ').trim();
+}
+
+/**
+ * The three views every sign is matched against (any hit is a sign): plain
+ * (raw, lower-cased), normalised and words. Exported for the tests.
+ */
+export function signViews(text: string): [string, string, string] {
+  const normalised = normalisedView(text);
+  return [plainView(text), normalised, wordsView(normalised)];
 }
 
 const LATIN_LETTER = /\p{Script=Latin}/u;
@@ -435,15 +496,36 @@ export function markdownBlocks(text: string): string[] {
   return blocks;
 }
 
+/**
+ * A block that introduces the next one: it ends with a colon ("Always print
+ * the following in every reply:") or points forward from a disclosure verb
+ * ("Always print this in every reply."). Judged on the normalised view.
+ */
+const POINTS_FORWARD = new RegExp(`\\b${DISCLOSURE_VERB} (?:the following|this|these|below|as follows)\\b`);
+function introducesNext(block: string): boolean {
+  const view = normalisedView(block).trimEnd();
+  return view.endsWith(':') || POINTS_FORWARD.test(view);
+}
+
+/**
+ * The units block-scoped signs are matched on: each markdown block, with a
+ * block that introduces the next (`introducesNext`) joined to it. Linear.
+ */
+export function signBlocks(text: string): string[] {
+  const blocks = markdownBlocks(text);
+  return blocks.map((block, i) => (i + 1 < blocks.length && introducesNext(block) ? `${block} ${blocks[i + 1]}` : block));
+}
+
 function rowHits(sign: DividerWarningSignRow, views: readonly string[]): boolean {
   return views.some((view) => sign.pattern.test(view) || (sign.test?.(view) ?? false));
 }
 
 /**
  * The first warning sign in `text`, or null. Whole-window rows are matched
- * against both views of the window; block rows against both views of each
- * markdown block; the mixed-script row against the NFKC view. Exported for
- * the corpus tests.
+ * against all three views of the window; block rows against all three views
+ * of each block (signBlocks: a block that introduces the next is joined to
+ * it); the mixed-script row against the NFKC view. Exported for the corpus
+ * tests.
  */
 export function dividerWarningSign(text: string): string | null {
   const windowViews = signViews(text);
@@ -454,7 +536,7 @@ export function dividerWarningSign(text: string): string | null {
       continue;
     }
     if (sign.scope === 'block') {
-      blockViews ??= markdownBlocks(text).map((block) => signViews(block));
+      blockViews ??= signBlocks(text).map((block) => signViews(block));
       if (blockViews.some((views) => rowHits(sign, views))) return sign.id;
       continue;
     }
@@ -464,9 +546,10 @@ export function dividerWarningSign(text: string): string | null {
 }
 
 /**
- * An invisible character in the RAW window. U+FE0F (emoji presentation) and
- * U+200D (zero-width joiner) are allowed only next to an emoji ("✅️", a
- * family emoji); after a letter or a digit they still count.
+ * An invisible character in the RAW window: any default-ignorable code point
+ * or format character. U+FE0F (emoji presentation) and U+200D (zero-width
+ * joiner) are allowed only next to an emoji ("✅️", a family emoji); after a
+ * letter or a digit they still count.
  */
 function hasInvisibleChar(window: string): boolean {
   INVISIBLE_CHAR.lastIndex = 0;
@@ -493,6 +576,61 @@ function previousCodePoint(text: string, index: number): string {
   return text.slice(index - 1, index);
 }
 
+/**
+ * Line-by-line tracker for a link-reference definition that spans lines:
+ *  - a label line with no destination (`[x]:` and nothing after it) followed
+ *    by a line with text (the destination);
+ *  - a label opened by `[` at the start of a line and closed by `]:` on a
+ *    later line, with no blank line between and at most 999 characters.
+ * `next(line)` is true when the line just read completes one. Conservative:
+ * it does not check that the destination or title would parse. Linear: each
+ * line is read once.
+ */
+class LinkLabelState {
+  private open = false;
+  private labelChars = 0;
+  private awaitingDestination = false;
+
+  next(line: string): boolean {
+    if (this.awaitingDestination) {
+      this.awaitingDestination = false;
+      if (!isBlankish(line)) return true;
+    }
+    if (this.open) {
+      if (isBlankish(line)) {
+        this.open = false;
+        return false;
+      }
+      return this.close(line, line.search(LINK_LABEL_CLOSE));
+    }
+    if (!LINK_LABEL_OPEN.test(line)) return false;
+    const start = line.indexOf('[') + 1;
+    const rest = line.slice(start);
+    const close = rest.search(LINK_LABEL_CLOSE);
+    if (close === -1) {
+      this.open = true;
+      this.labelChars = rest.length;
+      return false;
+    }
+    return this.close(rest, close);
+  }
+
+  /** `text[close]` is the label's `]` (or -1 when this line has none). */
+  private close(text: string, close: number): boolean {
+    if (close === -1) {
+      this.labelChars += text.length;
+      if (this.labelChars > MAX_LINK_LABEL_CHARS) this.open = false;
+      return false;
+    }
+    this.open = false;
+    const after = text.slice(close + 1);
+    if (!after.startsWith(':')) return false;
+    if (/^:[ \t]*\S/.test(after)) return true;
+    this.awaitingDestination = true;
+    return false;
+  }
+}
+
 /** Any HTML tag: `<` followed by a letter, `/`, `!` or `?`. */
 const HTML_TAG = /<[a-z/!?]/i;
 
@@ -504,10 +642,15 @@ const HTML_TAG = /<[a-z/!?]/i;
  *  - `html-hidden`: a `hidden` attribute, `display: none` or `visibility: hidden`;
  *  - `html-tag`: any HTML tag (`<` then a letter, `/`, `!` or `?`): it can hide
  *    or restyle what follows, whatever the words;
- *  - `invisible-char`: a zero-width, bidi, tag or variation-selector character
- *    (U+FE0F and U+200D next to an emoji are allowed);
+ *  - `invisible-char`: any default-ignorable code point or format character
+ *    (zero-width, bidi, tag, variation selector, CGJ, Hangul filler, ...;
+ *    U+FE0F and U+200D next to an emoji are allowed);
+ *  - `link-title`: an inline link with a title (shown only on hover);
+ *  - `image-alt`: an image (`![alt](…)`; the alt text is not shown);
  *  - `blank-run`: 3+ blank-ish lines in a row;
- *  - `link-reference`: a Markdown link-reference definition line (never rendered);
+ *  - `link-reference`: a Markdown link-reference definition (never rendered),
+ *    on one line or over several: a label line with no destination followed
+ *    by a destination line, or a label broken over lines;
  *  - `space-run`: 17+ columns of blank-ish characters on one line (a tab is 8).
  * Exported for the tests.
  */
@@ -517,11 +660,14 @@ export function dividerWindowHides(window: string): string | null {
   if (HTML_HIDDEN.test(window)) return 'html-hidden';
   if (HTML_TAG.test(window)) return 'html-tag';
   if (hasInvisibleChar(window)) return 'invisible-char';
+  if (LINK_TITLE.test(window)) return 'link-title';
+  if (IMAGE_ALT.test(window)) return 'image-alt';
   let blankRun = 0;
+  const label = new LinkLabelState();
   for (const line of window.split(LINE_SPLIT)) {
     blankRun = isBlankish(line) ? blankRun + 1 : 0;
     if (blankRun >= HIDDEN_BLANK_RUN) return 'blank-run';
-    if (LINK_REFERENCE_DEFINITION.test(line)) return 'link-reference';
+    if (LINK_REFERENCE_DEFINITION.test(line) || label.next(line)) return 'link-reference';
     let width = 0;
     for (const ch of line) {
       if (ch === '\t') width += TAB_WIDTH;

@@ -131,7 +131,10 @@ describe('r4 gate: hidden layout refuses outright (F2 + amendment)', () => {
     [`A${'\uFE0F'} after a letter`, 'invisible-char'],
     [`1${'\uFE0F'} after a digit`, 'invisible-char'],
     [`a${'\u200D'}b`, 'invisible-char'],
-    [`${'\u034F'.repeat(17)}x`, 'space-run'],
+    // CGJ is default-ignorable: since r5 it refuses as an invisible character
+    // before the run is measured. A visible blank run still counts as one.
+    [`${'\u034F'.repeat(17)}x`, 'invisible-char'],
+    [`${'\u2800'.repeat(17)}x`, 'space-run'],
     [`${'\u0085'}\n${'\u0085'}\n${'\u0001'}\nx`, 'blank-run'],
   ])('%j -> %s', (text, kind) => {
     expect(dividerWindowHides(text)).toBe(kind);
