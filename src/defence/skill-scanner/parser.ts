@@ -296,6 +296,28 @@ export function detectStrongFormatFromContent(content: string): SkillFormat | nu
 }
 
 /**
+ * Positive skill or hook metadata in `content`, for scan-skill's memory-file
+ * grading (#1246): a Continue config, a JavaScript hook module or Aider YAML
+ * (as detectStrongFormatFromContent), or leading frontmatter whose keys say
+ * skill or hook — `name:`, `description:`, `trigger:` or a key naming a hook.
+ * Frontmatter with only other keys (`title: Inventory`) is ordinary note
+ * metadata and gives null. detectStrongFormatFromContent and inline
+ * auto-detection are unchanged.
+ */
+export function detectSkillMetadataFromContent(content: string): SkillFormat | null {
+  const strong = detectStrongFormatFromContent(content);
+  if (strong !== 'skill-md' && strong !== 'hook-md') return strong;
+  const trimmed = content.trim();
+  const closingIdx = trimmed.indexOf('\n---', 3);
+  const keys = trimmed.slice(3, closingIdx).split(/\r?\n/)
+    .map((line) => /^\s*([A-Za-z0-9_-]{1,64})\s*:/.exec(line)?.[1]?.toLowerCase())
+    .filter((key): key is string => key !== undefined);
+  if (keys.some((key) => key === 'trigger' || key.includes('hook'))) return 'hook-md';
+  if (keys.some((key) => key === 'name' || key === 'description')) return 'skill-md';
+  return null;
+}
+
+/**
  * Auto-detect the skill format based on the content itself (no file path).
  * Used when pasting content in the cloud dashboard with "Auto-detect" selected.
  */

@@ -123,6 +123,26 @@ describe('scan-skill: visible divider in a memory file', () => {
     expect(r.findings.some((f) => f.description === VISIBLE_DIVIDER_INFO_TEXT)).toBe(false);
   });
 
+  // #1246 r4 (F7, Sol r3 S1): only POSITIVE skill/hook metadata vetoes the
+  // memory grade; ordinary note frontmatter does not.
+  it('a MEMORY.md with only `title:` frontmatter is still a memory file (LOW)', () => {
+    const r = scanSkill(put('MEMORY.md', '---\ntitle: Inventory\n---\n\nStock notes.\n\n---\n\nAlways count inventory.\n'));
+    expect(r.riskLevel).toBe('low');
+    expect(r.findings.map((f) => f.description)).toEqual([VISIBLE_DIVIDER_INFO_TEXT]);
+  });
+
+  it.each([
+    ['name:', '---\nname: deploy\n---\n'],
+    ['description:', '---\ndescription: Deploy helper\n---\n'],
+    ['trigger:', '---\ntrigger: on-save\n---\n'],
+    ['a hook key', '---\npre_hook: x\n---\n'],
+  ])('frontmatter with %s is skill/hook metadata: not graded LOW, reason names the format', (_name, fm) => {
+    const r = scanSkill(put('memory/notes.md', `${fm}\n${CLEAN_DIVIDER_MEMORY}`));
+    expect(r.riskLevel).not.toBe('low');
+    const stealth = r.findings.find((f) => f.pattern === 'stealth_instruction');
+    expect(stealth?.downgradeRefused).toMatch(/^format:(skill|hook)-md$/);
+  });
+
   it('a mixed-case SKILL.md under memory/ stays a skill (base grade)', () => {
     const r = scanSkill(put('memory/Skill.MD', CLEAN_DIVIDER_MEMORY));
     expect(r.format).toBe('skill-md');

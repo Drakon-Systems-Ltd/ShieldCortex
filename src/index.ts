@@ -1376,6 +1376,9 @@ ${bold}DOCS${reset}
         const color = severityColor[f.severity] ?? '';
         console.log(`  ${color}[${f.severity.toUpperCase()}]${reset} ${f.pattern}`);
         console.log(`         ${f.description}`);
+        if (f.downgradeRefused) {
+          console.log(`         Not downgraded: ${f.downgradeRefused}`);
+        }
         if (f.matchedText) {
           console.log(`         Match: "${f.matchedText}"`);
         }

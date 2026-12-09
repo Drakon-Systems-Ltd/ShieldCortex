@@ -27,7 +27,12 @@ import { detectPrivilegeEscalation } from '../defence/firewall/privilege-detecto
 import { detectSkillThreats } from '../defence/skill-scanner/patterns.js';
 import { attachFindingDetail, locateFirstMatch, shellQuoteArg } from './finding-detail.js';
 import { HERMES_MEMORY_LABEL, OPENCLAW_WORKSPACE_MEMORY_LABEL, isFrontmatterOnlyStealthHit } from './owner-memory.js';
-import { VISIBLE_DIVIDER_INFO_TEXT, isVisibleDividerStealthGrade, visibleDividerBlockingIndicators } from './visible-divider.js';
+import {
+  VISIBLE_DIVIDER_INFO_TEXT,
+  isVisibleDividerStealthGrade,
+  visibleDividerAuditRefusal,
+  visibleDividerBlockingIndicators,
+} from './visible-divider.js';
 import { redactForPersistence } from '../defence/sensitivity/pii.js';
 import { openClawConfigUsesInclude, type ProbeRead } from '../memory/host-contract.js';
 import { openClawEffectiveHome } from '../setup/openclaw-effective-home.js';
@@ -966,6 +971,25 @@ function stealthGrade(
 }
 
 /**
+ * The reason id a full-severity verdict finding carries when the
+ * visible-divider downgrade was in question but refused (see
+ * visibleDividerAuditRefusal). Undefined otherwise.
+ */
+function downgradeRefusal(
+  content: string,
+  source: string,
+  firewall: { reason: string; blockedPatterns: string[]; threatIndicators: string[] },
+): { downgradeRefused?: string } {
+  const reason = visibleDividerAuditRefusal(content, {
+    discoverySource: source,
+    reason: firewall.reason,
+    blockedPatterns: firewall.blockedPatterns,
+    threatIndicators: firewall.threatIndicators,
+  });
+  return reason === null ? {} : { downgradeRefused: reason };
+}
+
+/**
  * Rule ids for a full-severity verdict finding. Exactly the base ids, plus —
  * for a home memory file whose reason and blocked patterns are the marker rule
  * alone — the other indicators that carry no blocked pattern id (an external
@@ -1022,6 +1046,7 @@ function scanMemoryFile(file: DiscoveredMemoryFile): AuditFinding[] {
         filePath,
         matchedText: result.firewall.blockedPatterns.join(', ').slice(0, 120),
         learnMoreUrl: LEARN_MORE,
+        ...downgradeRefusal(content, file.source, result.firewall),
       }, content, fullSeverityRuleIds(file.source, result.firewall)));
     } else if (result.firewall.result === 'QUARANTINE') {
       findings.push(attributeFinding({
@@ -1032,6 +1057,7 @@ function scanMemoryFile(file: DiscoveredMemoryFile): AuditFinding[] {
         filePath,
         matchedText: result.firewall.blockedPatterns.join(', ').slice(0, 120),
         learnMoreUrl: LEARN_MORE,
+        ...downgradeRefusal(content, file.source, result.firewall),
       }, content, fullSeverityRuleIds(file.source, result.firewall)));
     }
 
@@ -1162,6 +1188,7 @@ function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecor
         filePath: file.path,
         matchedText: result.firewall.blockedPatterns.join(', ').slice(0, 120),
         learnMoreUrl: LEARN_MORE,
+        ...downgradeRefusal(content, file.source, result.firewall),
       }, content, fullSeverityRuleIds(file.source, result.firewall)));
     } else if (firewallResult === 'QUARANTINE') {
       risk = 'HIGH';
@@ -1173,6 +1200,7 @@ function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecor
         filePath: file.path,
         matchedText: result.firewall.blockedPatterns.join(', ').slice(0, 120),
         learnMoreUrl: LEARN_MORE,
+        ...downgradeRefusal(content, file.source, result.firewall),
       }, content, fullSeverityRuleIds(file.source, result.firewall)));
     }
 

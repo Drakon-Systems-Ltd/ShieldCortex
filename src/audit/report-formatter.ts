@@ -184,6 +184,9 @@ export function formatTerminalReport(report: AuditReport): string {
       const detail = getFindingDetail(finding);
       lines.push(`${indent}${sc}[${icon}] ${finding.severity.toUpperCase().padEnd(8)}${c.reset} ${safe(finding.title)}`);
       lines.push(`${indent}   ${c.dim}${safe(finding.description)}${c.reset}`);
+      if (finding.downgradeRefused) {
+        lines.push(`${indent}   ${c.dim}Not downgraded: ${safe(finding.downgradeRefused)}${c.reset}`);
+      }
       if (detail) {
         lines.push(`${indent}   ${c.dim}Rule: ${safe(detail.ruleIds.join(', '))}${c.reset}`);
         if (detail.line !== undefined && detail.excerpt) {
@@ -317,6 +320,7 @@ export function formatMarkdownReport(report: AuditReport): string {
                    finding.severity === 'medium' ? '🟡' : '🔵';
       lines.push(`- ${icon} **${safe(finding.title)}**`);
       lines.push(`  ${safe(finding.description)}`);
+      if (finding.downgradeRefused) lines.push(`  Not downgraded: ${markdownCodeSpan(safe(finding.downgradeRefused))}`);
       if (finding.filePath) lines.push(`  📄 ${markdownCodeSpan(safe(finding.filePath))}`);
       lines.push('');
     }
