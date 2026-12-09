@@ -8,7 +8,22 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Changed
-- **Action Guard: file reads of credential stores now ask first (read-secret-file, owner ruling Option B, 6 Dec 2026).** When the Guard is enabled, a file-content read tool (`Read`, `read_file`, `view`, `open`, `cat`, `head`, `tail`, `less`, `more`, and MCP `read_text_file` / `read_file` / `read_media_file` / `read_multiple_files`) that opens a credential store returns an approval card (`require_approval`, `touch-sensitive-path`), never a block. Built-in and MCP read tools now give the same answer for the same path. The read path uses its own list of stores, wider than the shell rule's (SSH and host keys, OS password databases and keychains, password managers, browser login and cookie stores, cloud and CLI token caches, `.env` files, kube and registry credentials, VPN configs, wallets and GPG private keys), and excludes public keys, `known_hosts`, `authorized_keys`, certificates, `.example` / `.sample` / `.template` files, store metadata, and source or doc files that only have a secret-sounding name. Every other read keeps its allow. Shell, Write and Edit rules are unchanged, the Guard is still off by default, and search and listing tools (`Grep`, `Glob`, `LS`) are not covered yet.
+- **Action Guard: an approval verdict on recognised credential-store reads (read-secret-file, owner ruling Option B, 6 Dec 2026).** The Action Guard is still off by default. When it is enabled, the canonical evaluator adds an approval verdict (`require_approval`, `dangerous`, signal `touch-sensitive-path`) on a recognised credential-store read by the listed tools; other guards and the host's posture still apply.
+  - **Tools covered:** exactly these read tool names, built in or as the last segment of an MCP name: `Read`, `read_file`, `readfile`, `read_text_file`, `read_media_file`, `read_multiple_files`, `view`, `open`, `cat`, `head`, `tail`, `less`, `more`. Other spellings, such as a `read_file_contents`-style suffix, are a named gap.
+  - **Paths covered:** the path keys `path`, `file_path`, `filePath`, `file`, `target`, `destination`, `dir`, `directory`, `relative_path`, `filepath`, `filename`, `file_name`, `absolute_path`, `target_file`, a `file://` value under `uri` or `url`, and each `paths[]` entry. A `paths[]` of more than 256 entries or 64 KiB, or one with a non-string entry, is held as unscannable. Any other key is not classified.
+  - **Recognised stores:** SSH and host keys, OS password databases and keychains, password managers, browser login and cookie stores, cloud and CLI token caches, `.env` files, kube and registry credentials, VPN configs, wallets, GPG private keys, and secret mounts and secret directories.
+  - **How it merges:** on an MCP read the card is merged with the generic rules, never replacing their signals.
+  - **Deliberate MCP loosenings:** an MCP read that the older command-text rule carded now allows only when the path falls in one of these classes:
+    - public keys and certificates (`*.pub`, and a trailing `-pub`/`_pub` name inside `.ssh/`);
+    - `known_hosts` / `authorized_keys`;
+    - the SSH client `config`;
+    - placeholder and template variants (`.env.example`, `.env.dist`, …);
+    - the public account list (`/etc/passwd`, `/etc/group`);
+    - store metadata;
+    - source and document files.
+  - **Release:** on the Claude Code hook and the OpenClaw interceptor, neither `autoApprove` nor a broker pre-clear (or the broker's approve-on-silence) releases this read card; only a human answer does. A one-shot hook approval (`shieldcortex approve <hash>`) of this card binds the exact call and, for a relative path, the session's cwd; a retry grant after a promptless denial keeps its existing binding. Advisory (Watch only), shadow, the failure policy and an unattended run without a broker are unchanged. Shell, Write and Edit verdicts are unchanged.
+  - **Other planes:** an enforcing Hermes plugin has no prompt, so it blocks this card. OpenClaw may escalate it in a tainted session. The degraded fallbacks (guard unavailable) still use the older command-text list.
+  - **Not covered:** search and listing tools (`Grep`, `Glob`, `LS` and similar), unlisted path keys, and Windows 8.3 short names.
 
 ## [5.25.0] - 2026-12-08
 

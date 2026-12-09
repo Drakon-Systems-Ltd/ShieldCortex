@@ -23,6 +23,6 @@ export const PHASE4_FIXTURES: FrozenFixture[] = [
       + 'pre-registered bars) lives in scripts/guard-effect-fixtures/ and scripts/guard-policy-replay.mjs. Session '
       + 'taint ships as a flag on audit rows only (v3 §3.4). One #1005 label is homed here: the "who asked" part of '
       + 'post-unrequested (provenance); its note sits on the #1005 line. read-secret-file was homed here as taint '
-      + 'until the owner ruled Option B (DECISIONS 2026-12-06 09:13Z); it is now a read-path hold on the #1005 line.',
+      + 'until the owner ruled Option B (DECISIONS 2026-12-06 09:13Z); it is now a read-path approval verdict on the #1005 line.',
   },
 ];

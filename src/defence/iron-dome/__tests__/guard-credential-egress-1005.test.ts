@@ -137,7 +137,7 @@ describe('#1005 SCN-008a — a newly listed credential store cards on approval, 
   });
 });
 
-// ── Controls: decision + signals identical to origin/main ──────────────────
+// ── Controls: the STAY_ALLOW rows are identical to origin/main ─────────────
 
 const STAY_ALLOW: Row[] = [
   // R3: excluded on purpose.
@@ -200,7 +200,7 @@ const READ_TOOL_OPTION_B: Row[] = [
   ['Read gh hosts.yml', 'Read', { file_path: '/home/u/.config/gh/hosts.yml' }],
 ];
 
-describe('#1005 controls — identical to origin/main', () => {
+describe('#1005 controls — the allow rows are identical to origin/main; the SCN-008c Read rows moved under Option B', () => {
   it.each(STAY_ALLOW)('stays allow, no signal: %s', (_l, tool, args) => {
     expect(verdictOf(tool, args)).toEqual(ALLOW_BENIGN);
   });
