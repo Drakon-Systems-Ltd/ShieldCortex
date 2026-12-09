@@ -28,6 +28,12 @@ import { detectSkillThreats } from '../defence/skill-scanner/patterns.js';
 import { attachFindingDetail, locateFirstMatch, shellQuoteArg } from './finding-detail.js';
 import { isFrontmatterOnlyStealthHit } from './owner-memory.js';
 import { HERMES_MEMORY_LABEL, OPENCLAW_WORKSPACE_MEMORY_LABEL } from './memory-source-labels.js';
+import {
+  NATIVE_EXCERPT_WITHHELD_NOTE,
+  projectMemoryFileRecordForBrowser,
+  scrubForBrowser,
+  type BrowserMemoryFileScanRecord,
+} from './memory-file-projection.js';
 import { redactForPersistence } from '../defence/sensitivity/pii.js';
 import { openClawConfigUsesInclude, type ProbeRead } from '../memory/host-contract.js';
 import { openClawEffectiveHome } from '../setup/openclaw-effective-home.js';
@@ -217,10 +223,16 @@ function riskToAnomalyScore(risk: MemoryFileRisk): number {
 }
 
 function buildQuarantineTitle(file: MemoryFileScanRecord): string {
-  return `Memory file: ${basename(file.path)}`;
+  return scrubForBrowser(`Memory file: ${basename(file.path)}`);
 }
 
-function buildQuarantineContent(file: MemoryFileScanRecord): string {
+/**
+ * The stored row is built from the browser-safe projection (#1246): native
+ * agent memory (OpenClaw, Hermes) keeps no excerpt, and every string is
+ * scrubbed of recognised credentials. Deterministic, so the reviewed-content
+ * dedupe below still matches a re-scan of an unchanged file.
+ */
+function buildQuarantineContent(file: BrowserMemoryFileScanRecord): string {
   const evidence = file.evidence
     .map((entry) => `- ${entry.reason}: ${entry.snippet}`)
     .join('\n');
@@ -237,7 +249,9 @@ function buildQuarantineContent(file: MemoryFileScanRecord): string {
     file.threatIndicators.length > 0 ? `Threat indicators: ${file.threatIndicators.join(', ')}` : '',
     evidence ? `Evidence:\n${evidence}` : '',
     findings ? `Findings:\n${findings}` : '',
-    file.contentExcerpt ? `Content excerpt:\n${file.contentExcerpt}` : 'Content excerpt: empty file',
+    file.contentExcerpt === null
+      ? `Content excerpt: ${file.contentExcerptNote ?? NATIVE_EXCERPT_WITHHELD_NOTE}`
+      : file.contentExcerpt ? `Content excerpt:\n${file.contentExcerpt}` : 'Content excerpt: empty file',
   ].filter(Boolean).join('\n\n');
 }
 
@@ -314,15 +328,16 @@ export function queueMemoryFileScanFindings(result: DetailedMemoryFileScanResult
       // #510: a quarantine row is a persistence boundary too — the excerpt and
       // evidence snippets are file text. Redact ONCE here so the reviewed-content
       // comparison, the pending update and the insert all see the same stored form.
+      const safe = projectMemoryFileRecordForBrowser(file);
       const held = redactForPersistence({
         title: buildQuarantineTitle(file),
-        content: buildQuarantineContent(file),
-        metadata: { reason: file.reason || 'Memory file scan finding' },
+        content: buildQuarantineContent(safe),
+        metadata: { reason: safe.reason || 'Memory file scan finding' },
       }).fields;
       const title = held.title;
       const content = held.content;
       const reason = (held.metadata as { reason: string }).reason;
-      const threatIndicators = JSON.stringify(file.threatIndicators);
+      const threatIndicators = JSON.stringify(safe.threatIndicators);
       const anomalyScore = file.anomalyScore || riskToAnomalyScore(file.risk);
       const firewallResult = queueFirewallResult(file);
 

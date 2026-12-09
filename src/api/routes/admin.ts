@@ -44,6 +44,19 @@ interface InterceptAuditEntry {
   ts: string;
 }
 
+/**
+ * #1246: an annotation of a `memory_file` quarantine row quotes that row, so
+ * it gets the same credential scrub as the row on the way to the browser.
+ * Annotations of other source types are returned unchanged.
+ */
+async function scrubAnnotationForItem<T>(id: number, annotation: T): Promise<T> {
+  if (annotation === null || annotation === undefined) return annotation;
+  const row = getDatabase().prepare('SELECT source_type FROM quarantine WHERE id = ?').get(id) as { source_type: string } | undefined;
+  if (row?.source_type !== 'memory_file') return annotation;
+  const { scrubMemoryFileAnnotation } = await import('../../audit/memory-file-projection.js');
+  return scrubMemoryFileAnnotation(annotation) as T;
+}
+
 function parseAnnotationJson(value: unknown): unknown | null {
   if (typeof value !== 'string' || !value.trim()) return null;
   try {
@@ -282,7 +295,7 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
     }
   });
 
-  app.get('/api/v1/quarantine', (req: Request, res: Response) => {
+  app.get('/api/v1/quarantine', async (req: Request, res: Response) => {
     try {
       const db = getDatabase();
       const status = typeof req.query.status === 'string' && req.query.status.trim()
@@ -306,8 +319,12 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
         params.push(sourceType);
       }
       const whereSql = clauses.join(' AND ');
-      const rows = db.prepare(`SELECT * FROM quarantine WHERE ${whereSql} ORDER BY created_at DESC LIMIT ?`)
-        .all(...params, limit) as Record<string, unknown>[];
+      // #1246: a memory_file row is scrubbed of recognised credentials on the
+      // way out too, covering rows stored before the scan projected them.
+      // Other source types are unchanged.
+      const { scrubMemoryFileQuarantineRow, scrubMemoryFileAnnotation } = await import('../../audit/memory-file-projection.js');
+      const rows = (db.prepare(`SELECT * FROM quarantine WHERE ${whereSql} ORDER BY created_at DESC LIMIT ?`)
+        .all(...params, limit) as Record<string, unknown>[]).map(scrubMemoryFileQuarantineRow);
       const countSql = `SELECT COUNT(*) as count FROM quarantine WHERE ${whereSql}`;
       const countParams = params;
       const countRow = db.prepare(countSql).get(...countParams) as { count: number } | undefined;
@@ -331,8 +348,13 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
            AND latest.generated_at = qa.generated_at
         `).all(...ids) as Array<{ item_id: number; annotation_json: string }>;
 
+        const memoryFileIds = new Set(rows.filter((row) => row.source_type === 'memory_file').map((row) => Number(row.id)));
         for (const annotationRow of annotationRows) {
-          annotationByItem.set(annotationRow.item_id, parseAnnotationJson(annotationRow.annotation_json));
+          const annotation = parseAnnotationJson(annotationRow.annotation_json);
+          annotationByItem.set(
+            annotationRow.item_id,
+            memoryFileIds.has(annotationRow.item_id) ? scrubMemoryFileAnnotation(annotation) : annotation,
+          );
         }
       }
 
@@ -433,7 +455,7 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
   app.post('/api/v1/memory-files/scan', requireNotLocked, requireProFeature('memory_file_scan'), async (_req: Request, res: Response) => {
     try {
       const { queueMemoryFileScanFindings, scanMemoryFilesDetailed } = await import('../../audit/memory-scanner.js');
-      const { projectMemoryFileRecordForBrowser } = await import('../memory-files-projection.js');
+      const { projectMemoryFileRecordForBrowser } = await import('../../audit/memory-file-projection.js');
       const result = scanMemoryFilesDetailed();
       const quarantine = queueMemoryFileScanFindings(result);
       res.json({
@@ -453,7 +475,7 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
     }
   });
 
-  app.get('/api/v1/quarantine/:id/annotation', (req: Request, res: Response) => {
+  app.get('/api/v1/quarantine/:id/annotation', async (req: Request, res: Response) => {
     try {
       const id = parseInt(req.params.id as string, 10);
       if (!Number.isInteger(id) || id <= 0) {
@@ -467,7 +489,8 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
         ORDER BY generated_at DESC
         LIMIT 1
       `).get(id) as { annotation_json: string } | undefined;
-      res.json({ annotation: row ? parseAnnotationJson(row.annotation_json) : null });
+      const annotation = row ? parseAnnotationJson(row.annotation_json) : null;
+      res.json({ annotation: await scrubAnnotationForItem(id, annotation) });
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });
     }
@@ -489,7 +512,7 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
       }
       const { annotateQuarantineItem } = await import('../../defence/judge/annotate.js');
       const annotation = await annotateQuarantineItem(id);
-      res.json({ success: Boolean(annotation), annotation });
+      res.json({ success: Boolean(annotation), annotation: await scrubAnnotationForItem(id, annotation) });
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });
     }

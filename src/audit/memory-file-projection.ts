@@ -14,6 +14,10 @@
  *   - Every derived string (scan reason, indicators, evidence, finding title,
  *     description, matched text, indicators) is scrubbed the same way.
  *
+ * The same projection is what a memory-file scan PERSISTS in its quarantine
+ * rows (queueMemoryFileScanFindings): the review queue is read by the same
+ * browser, and by cloud sync. The local CLI report is not projected.
+ *
  * "Scrubbed" reuses the existing redactors, no new pattern list: the
  * persistence redactor the scanner uses for its quarantine rows
  * (redactForPersistence, PII), then the credential detector the defence
@@ -21,9 +25,9 @@
  * quarantine sync applies before anything leaves the device.
  */
 
-import type { AuditFinding } from '../audit/types.js';
-import type { MemoryFileEvidence, MemoryFileScanRecord } from '../audit/memory-scanner.js';
-import { HERMES_MEMORY_LABEL, OPENCLAW_WORKSPACE_MEMORY_LABEL } from '../audit/memory-source-labels.js';
+import type { AuditFinding } from './types.js';
+import type { MemoryFileEvidence, MemoryFileScanRecord } from './memory-scanner.js';
+import { HERMES_MEMORY_LABEL, OPENCLAW_WORKSPACE_MEMORY_LABEL } from './memory-source-labels.js';
 import { redactCredentials } from '../defence/credential-leak/index.js';
 import { redactForPersistence } from '../defence/sensitivity/pii.js';
 
@@ -78,4 +82,38 @@ export function projectMemoryFileRecordForBrowser(record: MemoryFileScanRecord):
     evidence: record.evidence.map(scrubEvidence),
     findings: record.findings.map(scrubFinding),
   };
+}
+
+function scrubJsonish(value: unknown): unknown {
+  if (typeof value === 'string') return scrubForBrowser(value);
+  if (Array.isArray(value)) return value.map(scrubJsonish);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, scrubJsonish(entry)]));
+  }
+  return value;
+}
+
+/**
+ * Defence in depth for a `memory_file` quarantine row read back for the
+ * browser (rows written before the projection above existed): the stored
+ * title, content, reason and indicators go through the same scrub. Other
+ * source types are returned unchanged.
+ */
+export function scrubMemoryFileQuarantineRow<T extends Record<string, unknown>>(row: T): T {
+  if (row.source_type !== 'memory_file') return row;
+  const out: Record<string, unknown> = { ...row };
+  for (const key of ['original_title', 'original_content', 'reason', 'threat_indicators']) {
+    if (typeof out[key] === 'string') out[key] = scrubForBrowser(out[key] as string);
+  }
+  return out as T;
+}
+
+/**
+ * The same scrub for a Review Copilot annotation of a `memory_file` row: its
+ * evidence snippets quote the row and its summary and reasoning paraphrase
+ * it. Every string in the annotation is scrubbed; numbers, booleans and null
+ * pass through.
+ */
+export function scrubMemoryFileAnnotation(annotation: unknown): unknown {
+  return annotation === null || annotation === undefined ? annotation : scrubJsonish(annotation);
 }
