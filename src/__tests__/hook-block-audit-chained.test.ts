@@ -439,6 +439,31 @@ describe('hook block-audit rows go through the chained append', () => {
       expect(db.prepare('SELECT * FROM defence_audit ORDER BY id').all()).toEqual(before);
     });
 
+    it('a partially migrated ledger missing a nullable provenance column still reports INCONSISTENT, not an exception', async () => {
+      initDatabase(dbPath);
+      closeDatabase();
+      const id = insertPreFixHookRow(db);
+      db.exec('ALTER TABLE defence_audit DROP COLUMN risk_modifier');
+
+      const report = verifyLedger(db);
+      expect(report.status).toBe('inconsistent');
+      expect(report.problems).toHaveLength(1);
+      expect(report.problems[0]).toMatchObject({ kind: 'unchained-row-after-start' });
+      expect(report.problems[0].detail).toContain(`first id ${id}`);
+      const doctor = await checkChainedLedger({ dbPath });
+      expect(doctor.status).toBe('fail');
+    });
+
+    it('a pipeline-unavailable row with non-empty blocked_patterns is not the legacy shape', () => {
+      initDatabase(dbPath);
+      closeDatabase();
+      const id = insertPreFixHookRow(db, { sourceType: 'hook', reason: 'pipeline_error: boom' });
+      db.prepare('UPDATE defence_audit SET blocked_patterns = ? WHERE id = ?').run('["x"]', id);
+      const report = verifyLedger(db);
+      expect(report.problems[0].cause).toBeUndefined();
+      expect(report.problems[0].detail).toContain(`first id ${id}`);
+    });
+
     it('a new chained refusal after them does not change the classification', async () => {
       initDatabase(dbPath);
       closeDatabase();
