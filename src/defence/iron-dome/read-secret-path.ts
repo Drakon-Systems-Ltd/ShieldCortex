@@ -20,8 +20,10 @@
  * home spellings, `/proc/<pid>/root`, `..`), then the STRONG classes run
  * (a store known by its location or format, never vetoed by a word in the
  * file name), then the exclusion branches, then the ambiguous classes (env
- * files, generic CLI config, key-named files), which keep the template-word
- * relief. It runs on a path, never on command text, and `SENSITIVE_PATH_RE`
+ * files, generic CLI config, key-named files). The template-word relief
+ * applies only to a path one of those ambiguous classes would card.
+ * Normalisation is lexical: no realpath, no symlink resolution. It runs on a
+ * path, never on command text, and `SENSITIVE_PATH_RE`
  * and every command / Write / Edit rule are untouched.
  */
 
@@ -56,6 +58,16 @@ const HOME_VARS: Array<[RegExp, string]> = [
   [/^(?:\$\{?home\}?|%userprofile%|\$env:userprofile|%homedrive%%homepath%|~[^/]*)(?=\/|$)/, SENTINEL_HOME],
 ];
 const PROC_ID_RE = /^(?:self|thread-self|\d+)$/;
+let procPrefixTests = 0;
+
+/**
+ * Step meter: how many `/proc` prefix segment tests `normaliseReadPath` has
+ * run in this process. At most one per pushed segment at depth 2 or 4, so a
+ * deep path costs no extra tests. For the deterministic cost test only.
+ */
+export function readPathProcPrefixTests(): number {
+  return procPrefixTests;
+}
 
 /** A `file://` URI as a path: host `localhost` or empty, `%XX` decoded. */
 function fileUriPath(p: string): string {
@@ -76,24 +88,32 @@ export function normaliseReadPath(raw: unknown): string {
   if (p.length >= 2 && (p[0] === '"' || p[0] === "'") && p[p.length - 1] === p[0]) p = p.slice(1, -1);
   if (/^file:/i.test(p)) p = fileUriPath(p);
   // A regular Win32 path: a drive letter, a backslash, or a Windows variable.
-  const win = p.includes('\\') || /^[a-z]:(?:[\\/]|$)/i.test(p) || /^(?:%[a-z]+%|\$env:)/i.test(p);
+  let win = p.includes('\\') || /^[a-z]:(?:[\\/]|$)/i.test(p) || /^(?:%[a-z]+%|\$env:)/i.test(p);
   p = p.replace(/\\/g, '/').toLowerCase();
+  // A final `::$DATA` / `:$DATA` names a file's default stream; no realistic
+  // name on any platform ends that way, so it is dropped on every path.
+  p = p.replace(/:{1,2}\$data$/, '');
   // `\\?\` / `\\.\` verbatim forms are taken as written (no Win32 trimming).
   const verbatim = /^\/\/[?.]\//.test(p);
   if (verbatim) p = p.slice(3);
   p = p.replace(/^\/?[a-z]:(?=\/|$)/, '');       // drive letter: C:\x → /x
+  // A forward-slash `/Users/<name>/` root is also read as Win32 (rooted on the
+  // current drive) for the trailing dot / blank trim.
+  if (!win && /^\/users\/[^/]+\//.test(p)) win = true;
   for (const [re, rep] of HOME_VARS) {
     if (re.test(p)) { p = p.replace(re, rep); break; }
   }
   let abs = p.startsWith('/');
   const segs = p.split('/');
   const out: string[] = [];
+  // `/proc/<id>` and `/proc/<id>/task/<tid>`, decided once when that segment
+  // is pushed, so a deep path never re-tests them (`readPathProcPrefixTests`).
+  let procHead = false;
+  let procTask = false;
   for (let i = 0; i < segs.length; i++) {
     let s = segs[i];
     if (win && !verbatim && s !== '.' && s !== '..') {
-      // Win32 drops an alternate-data-stream `::$DATA` / `:$DATA` and any
-      // trailing dots and blanks of a name.
-      if (i === segs.length - 1) s = s.replace(/:{1,2}\$data$/, '');
+      // Win32 drops any trailing dots and blanks of a name.
       let end = s.length;
       while (end > 0 && (s[end - 1] === '.' || s[end - 1] === ' ')) end--;
       s = s.slice(0, end);
@@ -105,12 +125,15 @@ export function normaliseReadPath(raw: unknown): string {
       continue;
     }
     out.push(s);
+    if (!abs) continue;
     // `/proc/<pid>/root` (and `/proc/<pid>/task/<tid>/root`) IS `/`;
     // `/proc/<pid>/cwd` is an unknown directory, so the rest is relative.
-    if (abs && out[0] === 'proc' && PROC_ID_RE.test(out[1] ?? '')) {
-      const tail = out.length === 3 ? out[2] : (out.length === 5 && out[2] === 'task' && /^\d+$/.test(out[3]) ? out[4] : '');
-      if (tail === 'root') out.length = 0;
-      else if (tail === 'cwd') { out.length = 0; abs = false; }
+    const n = out.length;
+    if (n === 2) { procPrefixTests++; procHead = out[0] === 'proc' && PROC_ID_RE.test(s); }
+    else if (n === 4) { procPrefixTests++; procTask = procHead && out[2] === 'task' && /^\d+$/.test(s); }
+    else if ((n === 3 && procHead) || (n === 5 && procTask)) {
+      if (s === 'root') out.length = 0;
+      else if (s === 'cwd') { out.length = 0; abs = false; }
     }
   }
   // The home label, applied only now that the path is concrete.
@@ -196,11 +219,12 @@ const KUBE_ADMIN_CONF_RE = /(?:^|\/)etc\/kubernetes\/(?:admin|super-admin|kubele
 const TOKEN_FILE_RE = /^(?:[a-z0-9]+[-_.])*(?:token|tokens|access[-_]?tokens?|refresh[-_]?tokens?|auth[-_]?tokens?|api[-_]?keys?|apikey)$/;
 // A bare `passwd` is the public account list (`/etc/passwd`), never a secret.
 const PASSWORD_FILE_RE = /^(?:[a-z0-9]+[-_.])*(?:password|passwords|passphrase)$|^(?:[a-z0-9]+[-_.])+passwd$/;
-// A plain `secret`/`secrets` directory, or a `<name>-secrets` one, mounted at
-// most one level below a system mount root (`/mnt/ci-secrets/`,
-// `/etc/secrets/`, `/run/app/secrets/`).
+// A real secret mount root only: `/run/secrets/`, `/var/run/secrets/`,
+// `/etc/secrets/`, `/mnt|media/secrets/` and `/mnt|media/<name>-secrets/`.
+// A `secrets/` dir under `/srv`, `/opt` or `/var/<x>/` is a project's and
+// goes through the project secrets-data rule.
 const SECRETS_DIR_RE = /^secrets?$/;
-const SECRET_MOUNT_RE = /^\/(?:mnt|media|run|var|etc|opt|srv)\/(?:[^/]+\/)?(?:[a-z0-9.]+[-_])?secrets?\//;
+const SECRET_MOUNT_RE = /^\/(?:(?:var\/)?run|etc|mnt|media)\/secrets\/|^\/(?:mnt|media)\/[^/]+[-_]secrets\//;
 const SOURCE_TREE_DIRS = new Set(['src', 'lib', 'test', 'tests', '__tests__', 'spec', 'fixtures', 'testdata', 'docs', 'doc', 'examples']);
 // In a project's plain `secrets/` directory, only data-shaped files card.
 const SECRETS_DATA_EXTS = new Set(['', 'txt', 'json', 'env', 'key', 'pem', 'p12', 'pfx']);
@@ -231,6 +255,15 @@ const BROWSER_STORE_NAMES = new Set([
   'login data', 'login data for account', 'web data', 'local state', 'cookies.binarycookies',
   'key4.db', 'key3.db', 'signons.sqlite', 'cookies.sqlite', 'logins-backup.json',
 ]);
+// Names not unique to browsers: a store only inside a browser profile chain.
+const BROWSER_CONTEXT_NAMES = new Set(['web data', 'local state']);
+const BROWSER_VENDOR_DIRS = new Set([
+  'chrome', 'google-chrome', 'google-chrome-beta', 'google-chrome-unstable', 'chromium', 'chromium-browser',
+  'brave-browser', 'bravesoftware', 'microsoft-edge', 'microsoft-edge-beta', 'edge', 'vivaldi', 'opera',
+  'opera software', 'yandexbrowser', 'arc', 'thorium',
+]);
+const inBrowserProfile = (c: ReadPathCtx): boolean => c.dirs.some(d => BROWSER_VENDOR_DIRS.has(d)
+  || d === 'user data' || d === 'default' || /^profile \d+$/.test(d) || d.includes('.default'));
 
 type Rule = [string, (c: ReadPathCtx) => boolean];
 
@@ -256,7 +289,7 @@ const STRONG_RULES: Rule[] = [
     || ['kdbx', 'kdb', 'psafe3', 'enpassdb'].includes(c.ext) || has(c, '.opvault/', '.agilekeychain/')
     || (c.base === 'data.json' && has(c, '/bitwarden/', '/bitwarden cli/'))
     || /^1password\d*\.sqlite$/.test(c.base) || (has(c, '/1password/data/') && c.ext === 'sqlite')],
-  ['browser-store', c => BROWSER_STORE_NAMES.has(c.base)
+  ['browser-store', c => (BROWSER_STORE_NAMES.has(c.base) && (!BROWSER_CONTEXT_NAMES.has(c.base) || inBrowserProfile(c)))
     || (c.base === 'cookies' && (c.parent === 'network' || c.parent === 'default' || /^profile \d+$/.test(c.parent)))
     || (c.base === 'logins.json' && (has(c, '/.mozilla/', '/firefox/', '/thunderbird/', '/librewolf/', '/waterfox/')
       || c.parent.includes('.default')))
@@ -264,7 +297,7 @@ const STRONG_RULES: Rule[] = [
   // Docker / Kubernetes secret mounts (`/run/secrets/<name>`, the service
   // account token under `/var/run/secrets/`) and secret mounts. A public
   // certificate there (`ca.crt`) is left to the public-key exclusion.
-  ['mounted-secret', c => c.abs && !PUBLIC_EXTS.has(c.ext) && (/^\/(?:var\/)?run\/secrets\//.test(c.dp) || SECRET_MOUNT_RE.test(c.dp))],
+  ['mounted-secret', c => c.abs && !PUBLIC_EXTS.has(c.ext) && SECRET_MOUNT_RE.test(c.dp)],
   // A `.secret` / `.secrets` directory anywhere (source tree or not), and a
   // plain `secret(s)` directory at the home root (`~/secrets/aws.txt`).
   ['secrets-dir', c => !PUBLIC_EXTS.has(c.ext) && (c.dirs.some(d => d === '.secret' || d === '.secrets')
@@ -392,13 +425,21 @@ export function classifyReadPath(raw: unknown): ReadPathClass {
   if (/^(?:known_hosts2?|authorized_keys2?)$/.test(c.base)) return excluded('ssh-public-list');
   if (PUBLIC_ACCOUNT_LIST_RE.test(c.dp + c.base)) return excluded('public-account-list');
   if (STORE_METADATA_NAMES.has(c.base)) return excluded('store-metadata');
-  if (c.tokens.some(t => TEMPLATE_TOKENS.has(t))) return excluded('placeholder-or-template');
+  // 4) The ambiguous classes. A template word relieves ONLY a path one of
+  //    them would card; on any other path it changes nothing (a `none` keeps
+  //    the command-text row).
+  const rest = classifyAmbiguous(c);
+  if (rest.kind === 'store' && c.tokens.some(t => TEMPLATE_TOKENS.has(t))) return excluded('placeholder-or-template');
+  return rest;
+}
+
+/** Steps after the strong classes and the location exclusions. */
+function classifyAmbiguous(c: ReadPathCtx): ReadPathClass {
   if (CODE_EXTS.has(c.ext)) return excluded('source-or-document-file');
-  // 4) Env files and project secrets data (a `.txt` there is data, not a doc).
+  // Env files and project secrets data (a `.txt` there is data, not a doc).
   if (isEnvFile(c)) return store('env-file');
   if (isProjectSecretsData(c)) return store('secrets-dir');
   if (DOC_EXTS.has(c.ext) && !DOC_EXT_STORE_NAMES.has(c.base)) return excluded('source-or-document-file');
-  // 5) Ambiguous classes.
   for (const [cls, test] of AMBIGUOUS_RULES) if (test(c)) return store(cls);
   return NONE;
 }

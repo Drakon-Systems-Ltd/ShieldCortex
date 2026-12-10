@@ -234,6 +234,8 @@ export function isFileContentReadTool(toolName: string): boolean {
 // such a tool), beside PATH_KEYS and `paths[]`. `uri` / `url` count only as a
 // `file://` URI.
 const FILE_READ_EXTRA_PATH_KEYS = ['relative_path', 'filepath', 'filename', 'file_name', 'absolute_path', 'target_file'] as const;
+/** Every scalar path key a file-content read is classified on. */
+export const FILE_READ_PATH_KEYS: readonly string[] = [...PATH_KEYS, ...FILE_READ_EXTRA_PATH_KEYS];
 // `paths[]` is bounded: past either budget, or with any entry that is not a
 // string, the bag is not classified at all and is held as unscannable.
 export const FILE_READ_PATHS_MAX_ENTRIES = 256;
@@ -241,22 +243,29 @@ export const FILE_READ_PATHS_MAX_BYTES = 64 * 1024;
 
 interface FileReadPaths {
   paths: string[];
-  /** `paths[]` broke the entry or byte budget, or held a non-string entry. */
+  /**
+   * `paths[]` broke the entry or byte budget or held a non-string entry, or a
+   * listed path key (or `paths`) carried a value of the wrong type.
+   */
   unscannable: boolean;
 }
 
 /** Every path a file-content read names, as the caller sent the bag. */
 function fileContentReadPaths(args: Record<string, unknown>): FileReadPaths {
   const out: string[] = [];
-  for (const k of [...PATH_KEYS, ...FILE_READ_EXTRA_PATH_KEYS]) {
+  for (const k of FILE_READ_PATH_KEYS) {
     const v = args?.[k];
-    if (typeof v === 'string' && v.length > 0) out.push(v);
+    if (typeof v === 'string') { if (v.length > 0) out.push(v); }
+    else if (v !== undefined && v !== null) return { paths: out, unscannable: true };
   }
   for (const k of ['uri', 'url']) {
     const v = args?.[k];
     if (typeof v === 'string' && /^file:/i.test(v.trim())) out.push(v.trim());
   }
   const many = args?.paths;
+  // A string `paths` is one path; any other non-array value is unscannable.
+  if (typeof many === 'string') { if (many.length > 0) out.push(many); }
+  else if (many !== undefined && many !== null && !Array.isArray(many)) return { paths: out, unscannable: true };
   if (Array.isArray(many)) {
     if (many.length > FILE_READ_PATHS_MAX_ENTRIES) return { paths: out, unscannable: true };
     let bytes = 0;
@@ -342,16 +351,19 @@ function mergeReadPathCard(v: ToolGuardVerdict, card: ToolGuardVerdict): ToolGua
 }
 
 /**
- * `paths[]` over budget: held as unscannable (`require_approval` /
- * `dangerous`, non-widenable on every plane). A block already on the call is
- * kept as it is; any other signal rides along.
+ * `paths[]` over budget, or a wrong-typed path input: held as unscannable
+ * (`require_approval` / `dangerous`, non-widenable on every plane). A block
+ * already on the call is kept as it is; an already schema-invalid or
+ * unscanned verdict keeps its reason and fields and gains the reason codes;
+ * any other signal rides along.
  */
 function withUnscannableReadPaths(toolName: string, v: ToolGuardVerdict): ToolGuardVerdict {
   if (v.decision === 'block' || v.severity === 'catastrophic') return v;
+  if (isTerminalVerdict(v)) return withUnscannableSignals(v);
   const signals = [...new Set([...v.signals, 'invalid-tool-input', 'command-evidence-unscannable'])];
   return {
     ...verdict('require_approval', 'dangerous', classifyFamily(toolName), 'invalid_tool_input',
-      `tool input rejected: read paths[] exceeds the scan budget (${FILE_READ_PATHS_MAX_ENTRIES} entries / ${FILE_READ_PATHS_MAX_BYTES} bytes) or holds a non-string entry`,
+      `tool input rejected: read paths[] exceeds the scan budget (${FILE_READ_PATHS_MAX_ENTRIES} entries / ${FILE_READ_PATHS_MAX_BYTES} bytes) or holds a non-string entry, or a read path input has the wrong type`,
       signals),
     ...(v.matches ? { matches: v.matches } : {}),
   };
@@ -9527,13 +9539,13 @@ export function evaluateToolCall(
   // (a schema rejection, a `sudo` the walk did reach) would otherwise carry the
   // call through `autoApprove` or advisory mode as if the guard had read it.
   if (evidence?.signals.includes('command-evidence-unscannable')) v = withUnscannableSignals(v);
-  // read-secret-file (Option B): merge the read-path finding of a non-read
-  // family file-content read tool into the finished verdict (a read-family
-  // tool already returned its card from the core). An over-budget `paths[]`
-  // is held as unscannable on every family.
+  // read-secret-file (Option B): the read-path finding is applied ONCE, for
+  // every family, after the baseline core/evidence selection above, so the
+  // card only ever adds to main's verdict. An over-budget or wrong-typed path
+  // input is held as unscannable on every family.
   const readFinding = readPathFinding(toolName, args);
   if (readFinding?.unscannable) v = withUnscannableReadPaths(toolName, v);
-  else if (readFinding?.card && v !== readFinding.card && !isReadOriginCredentialVerdict(v)) v = mergeReadPathCard(v, readFinding.card);
+  else if (readFinding?.card) v = mergeReadPathCard(v, readFinding.card);
   // SCN-010 PR B (G1 + G2): a memory write the guard would ALLOW is screened
   // for a standing directive. Only an allow is ever touched: a block or an
   // existing card on the same call (catastrophic write content, a dangerous
@@ -9849,14 +9861,13 @@ function evaluateToolCallCore(
 
   // read-secret-file (Option B, DECISIONS 2026-12-06 09:13Z): the read-path
   // finding is computed on the bag as the caller sent it (the annotate schema
-  // strips `paths[]`). A read-family tool never scanned anything else, so its
-  // card is the answer. Every other family runs the generic rules below and
-  // `evaluateToolCall` MERGES the card in afterwards (never an early return
-  // that could drop a sibling key's evidence).
-  const readFinding = !surface && !(skipSchema && hasExactSpecialToolSchema(toolName))
+  // strips `paths[]`). The core returns main's baseline verdict for every
+  // family; `evaluateToolCall` applies the card once, after the baseline
+  // core/evidence selection, so no sibling key's evidence is ever dropped.
+  // Here it only decides whether the command-text row may be dropped below.
+  const readFinding = family !== 'read' && !surface && !(skipSchema && hasExactSpecialToolSchema(toolName))
     ? readPathFinding(toolName, rawArgs)
     : null;
-  if (family === 'read' && readFinding?.card) return readFinding.card;
 
   if (family === 'read' && !(skipSchema && hasExactSpecialToolSchema(toolName))) {
     return verdict('allow', 'benign', family, 'read_file', 'read-only operation', []);
