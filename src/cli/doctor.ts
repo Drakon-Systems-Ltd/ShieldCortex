@@ -1308,7 +1308,7 @@ function missingTriggerFix(state: Exclude<ProjectImmutabilityTriggerState, 'ship
 export async function checkChainedLedger(opts: { dbPath?: string } = {}): Promise<CheckResult> {
   const label = 'Chained ledger';
   const {
-    verifyLedger, summariseLedgerReport, allProblemsAreLegacyProjectBackfill, hasLegacyUnchainedHookRows, LEGACY_HOOK_ROW_EXPLANATION,
+    verifyLedger, summariseLedgerReport, allProblemsAreLegacyProjectBackfill, hasLegacyUnchainedHookRows, allProblemsHaveLegacyCause, LEGACY_HOOK_ROW_EXPLANATION,
     unwrittenHookAuditRowCount, UNWRITTEN_HOOK_AUDIT_ROWS_EXPLANATION,
   } = await import('../defence/ledger/verify.js');
   const { resolveLedgerConfig } = await import('../defence/ledger/config.js');
@@ -1348,8 +1348,11 @@ export async function checkChainedLedger(opts: { dbPath?: string } = {}): Promis
       // row written today by an old copy has the same shape. It explains the
       // failure; it never downgrades it.
       const fullReport = 'Run `shieldcortex ledger verify` for the full report; the audit history in this database was edited or rows were removed';
+      // Only unchained inserts with the legacy cause: nothing here says a row was edited or removed.
+      const onlyLegacyInserts = allProblemsHaveLegacyCause(report) && report.problems.every((p) => p.kind === 'unchained-row-after-start');
+      const verifyHint = 'Run `shieldcortex ledger verify` for the full report';
       return { label, status: 'fail', message, fix: hasLegacyUnchainedHookRows(report)
-        ? `${fullReport}. Rows with the old hook writer's shape: ${LEGACY_HOOK_ROW_EXPLANATION} \`shieldcortex ledger verify\` shows the row ids.`
+        ? `${onlyLegacyInserts ? verifyHint : fullReport}. Rows with the old hook writer's shape: ${LEGACY_HOOK_ROW_EXPLANATION} \`shieldcortex ledger verify\` shows the row ids.`
         : fullReport };
     }
     // Lost hook audit coverage never reads as a clean pass.

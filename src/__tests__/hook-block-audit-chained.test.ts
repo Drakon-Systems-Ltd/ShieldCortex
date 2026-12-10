@@ -79,8 +79,9 @@ function insertPreFixHookRow(db: Database.Database, overrides: { sourceType?: st
     null, 'shieldcortex', new Date().toISOString(),
     overrides.sourceType ?? 'memory_candidate', 'session-end-hook',
     0, 'INTERNAL', 0,
-    JSON.stringify(['memory_directive']),
-    JSON.stringify(['memory_directive:control_relaxation']),
+    // The old fallback path (sourceType 'hook') always wrote empty arrays.
+    JSON.stringify(overrides.sourceType === 'hook' ? [] : ['memory_directive']),
+    JSON.stringify(overrides.sourceType === 'hook' ? [] : ['memory_directive:control_relaxation']),
     overrides.reason ?? 'Refused auto-capture: memory_directive (memory_directive:control_relaxation)',
     null, 0,
   );
@@ -434,6 +435,7 @@ describe('hook block-audit rows go through the chained append', () => {
       expect(doctor.status).toBe('fail');
       expect(doctor.fix).toContain('do not delete or edit the rows');
       expect(doctor.fix).toContain('Shape does not identify the writer');
+      expect(doctor.fix).not.toContain('edited or rows were removed');
 
       // Verify and doctor are read-only: the rows are exactly as they were.
       expect(db.prepare('SELECT * FROM defence_audit ORDER BY id').all()).toEqual(before);

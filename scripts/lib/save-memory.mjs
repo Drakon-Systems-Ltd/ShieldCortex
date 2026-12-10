@@ -653,19 +653,8 @@ function writeBlockAudit(db, { project, sourceType, sourceIdentifier, reason, in
   // On a database with no ledger tables the helper does a plain INSERT itself.
   if (chain && typeof chain.insertChainedAuditRow === 'function') {
     try {
-      // With the ledger_meta TABLE gone, ensureLedger() returns null and the
-      // helper plain-INSERTs. If chained rows or markers survive, that row
-      // would land after the chain's start: refuse it and count the loss.
-      const orphaned = db.transaction(() => {
-        if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_meta'").get() !== undefined) return false;
-        if (!hasChainStarted(db)) return false;
-        upsertAuditLoss(db, 'chain-writer-unavailable');
-        return true;
-      }).immediate();
-      if (orphaned) {
-        process.stderr.write('[shieldcortex save-memory] audit row not written: the ledger_meta table is missing but chained history survives\n');
-        return;
-      }
+      // With the ledger_meta TABLE gone the helper would plain-INSERT.
+      if (refuseOrphanedChainWrite(db)) return;
       chain.insertChainedAuditRow(db, values);
     } catch (err) {
       // Never raise into the hook. The append rolled back as a whole, so the
@@ -743,6 +732,25 @@ function writeBlockAudit(db, { project, sourceType, sourceIdentifier, reason, in
  */
 export function __writeBlockAuditForTests(db, fields, chain) {
   writeBlockAudit(db, fields, chain);
+}
+
+/**
+ * With the ledger_meta TABLE dropped, ensureLedger() returns null and the chain
+ * helper falls back to a plain INSERT. If chained rows or markers survive, that
+ * row would land after the chain's start: refuse it and count the loss.
+ * Returns true when the write was refused. Throws only if the state is unreadable.
+ */
+function refuseOrphanedChainWrite(db) {
+  const refused = db.transaction(() => {
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_meta'").get() !== undefined) return false;
+    if (!hasChainStarted(db)) return false;
+    upsertAuditLoss(db, 'chain-writer-unavailable');
+    return true;
+  }).immediate();
+  if (refused) {
+    process.stderr.write('[shieldcortex save-memory] audit row not written: the ledger_meta table is missing but chained history survives\n');
+  }
+  return refused;
 }
 
 /**

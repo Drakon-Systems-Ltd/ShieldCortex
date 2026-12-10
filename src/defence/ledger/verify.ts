@@ -91,7 +91,7 @@ export const LEGACY_UNCHAINED_HOOK_ROW_SQL = `(
   AND source_identifier IN ('session-end-hook', 'pre-compact-hook', 'stop-hook', 'hook')
   AND (
     (source_type = 'memory_candidate' AND reason GLOB 'Refused auto-capture: *')
-    OR (source_type = 'hook' AND (reason = 'defence_pipeline_unavailable: dist build missing' OR reason GLOB 'pipeline_error: *'))
+    OR (source_type = 'hook' AND (reason = 'defence_pipeline_unavailable: dist build missing' OR reason GLOB 'pipeline_error: *') AND blocked_patterns = '[]')
   )
 )`;
 
@@ -330,7 +330,8 @@ export function verifyLedger(
     // never runs the signature, so one whose defence_audit predates a column
     // the signature names verifies as before.
     const anyAfter = db.prepare(`SELECT 1 FROM defence_audit WHERE ${scope} LIMIT 1`).get({ maxId: meta.unchained_max_id }) !== undefined;
-    const after = !anyAfter ? { c: 0, legacy: 0, firstOther: null, legacyIds: null } : db.prepare(`
+    type AfterStats = { c: number; legacy: number; firstOther: number | null; legacyIds: string | null };
+    const classify = (): AfterStats => db.prepare(`
       SELECT COUNT(*) AS c,
         COALESCE(SUM(CASE WHEN ${LEGACY_UNCHAINED_HOOK_ROW_SQL} IS TRUE THEN 1 ELSE 0 END), 0) AS legacy,
         MIN(CASE WHEN ${LEGACY_UNCHAINED_HOOK_ROW_SQL} IS NOT TRUE THEN id END) AS firstOther,
@@ -338,7 +339,19 @@ export function verifyLedger(
           SELECT id FROM defence_audit WHERE ${scope} AND ${LEGACY_UNCHAINED_HOOK_ROW_SQL} IS TRUE ORDER BY id LIMIT ${LEGACY_IDS_SHOWN}
         )) AS legacyIds
       FROM defence_audit WHERE ${scope}
-    `).get({ maxId: meta.unchained_max_id }) as { c: number; legacy: number; firstOther: number | null; legacyIds: string | null };
+    `).get({ maxId: meta.unchained_max_id }) as AfterStats;
+    let after: AfterStats = { c: 0, legacy: 0, firstOther: null, legacyIds: null };
+    if (anyAfter) {
+      try {
+        after = classify();
+      } catch {
+        // A partially migrated defence_audit lacks a column the signature
+        // names. The shape cannot be checked, so no row is explained: report
+        // the original count and first id rather than aborting verification.
+        after = db.prepare(`SELECT COUNT(*) AS c, 0 AS legacy, MIN(id) AS firstOther, NULL AS legacyIds FROM defence_audit WHERE ${scope}`)
+          .get({ maxId: meta.unchained_max_id }) as AfterStats;
+      }
+    }
     if (after.c > 0) {
       const other = after.c - after.legacy;
       if (other > 0) {
