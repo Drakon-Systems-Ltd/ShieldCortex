@@ -653,6 +653,19 @@ function writeBlockAudit(db, { project, sourceType, sourceIdentifier, reason, in
   // On a database with no ledger tables the helper does a plain INSERT itself.
   if (chain && typeof chain.insertChainedAuditRow === 'function') {
     try {
+      // With the ledger_meta TABLE gone, ensureLedger() returns null and the
+      // helper plain-INSERTs. If chained rows or markers survive, that row
+      // would land after the chain's start: refuse it and count the loss.
+      const orphaned = db.transaction(() => {
+        if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_meta'").get() !== undefined) return false;
+        if (!hasChainStarted(db)) return false;
+        upsertAuditLoss(db, 'chain-writer-unavailable');
+        return true;
+      }).immediate();
+      if (orphaned) {
+        process.stderr.write('[shieldcortex save-memory] audit row not written: the ledger_meta table is missing but chained history survives\n');
+        return;
+      }
       chain.insertChainedAuditRow(db, values);
     } catch (err) {
       // Never raise into the hook. The append rolled back as a whole, so the
@@ -744,8 +757,9 @@ export function __writeBlockAuditForTests(db, fields, chain) {
 function hasChainStarted(db) {
   const hasTable = (name) =>
     db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name) !== undefined;
-  if (!hasTable('ledger_meta')) return false;
-  if (db.prepare('SELECT 1 FROM ledger_meta WHERE id = 1').get() !== undefined) return true;
+  // A DROPPED ledger_meta table does not end a chain whose markers or chained
+  // rows survive, so the survivor checks below run either way.
+  if (hasTable('ledger_meta') && db.prepare('SELECT 1 FROM ledger_meta WHERE id = 1').get() !== undefined) return true;
   if (hasTable('ledger_marker') && db.prepare('SELECT 1 FROM ledger_marker LIMIT 1').get() !== undefined) return true;
   // A defence_audit table without the chain columns cannot hold a chained row.
   const auditCols = new Set(db.prepare("SELECT name FROM pragma_table_info('defence_audit')").all().map((c) => c.name));
