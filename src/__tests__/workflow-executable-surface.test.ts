@@ -463,6 +463,14 @@ describe('the goalpost-guard.yml contract, on synthetic documents', () => {
     ['a command after the run', inspect, `${inspect}\n          echo after`],
     ['a reassigned copy path', inspect, `trusted_guard="$path"\n          ${inspect}`],
     ['a run before the copy', `${copy}\n          ${inspect}`, `${inspect}\n          ${copy}`],
+    ['a PATH exported before the copy', copy, `export PATH="$PWD/x:$PATH"\n          ${copy}`],
+    ['a function shadowing python3', copy, `python3() { :; }\n          ${copy}`],
+    ['a PATH in the inspection step env', '        env:', '        env:\n          PATH: ./x'],
+    ['a job-level env', '    steps:', '    env:\n      PATH: ./x\n    steps:'],
+    ['a workflow-level env', 'jobs:', 'env:\n  PATH: ./x\njobs:'],
+    ['a custom shell on the inspection step', '        run: |', '        shell: bash --rcfile x {0}\n        run: |'],
+    ['a working directory on the inspection step', '        run: |', '        working-directory: x\n        run: |'],
+    ['a pull_request_target trigger', 'jobs:', 'on: pull_request_target\njobs:'],
   ])('refuses %s', (_label, from, to) => {
     const changed = valid.replace(from, to);
     expect(changed).not.toBe(valid);
