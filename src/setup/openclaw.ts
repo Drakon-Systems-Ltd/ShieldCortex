@@ -10,19 +10,23 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { execSync, spawnSync, type SpawnSyncReturns } from 'child_process';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import semver from 'semver';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { gatewayRestartAdvice, gatewayBootLogAdvice } from './gateway-restart-command.js';
 import { nextCausalSeq } from './causal-seq.js';
 import {
   resolveRealtimePluginInstallPath,
-  resolveRealtimeProjectDir,
-  readRealtimeProjectManifest,
+  readManagedPinConfig,
+  realtimePluginPolicyFrom,
+  resolveManagedPinScope,
+  MANAGED_PIN_CONFIG_LABEL,
+  MANAGED_PIN_ROUTING_KEYS,
+  POLICY_EXCLUSION_TEXT,
+  type RealtimePluginPolicy,
   findEoverrideRiskPins,
   findLatentEoverridePins,
-  stripManagedPinsFromManifest,
-  isRealtimePluginDisabledInConfig,
+  prepareManagedReplacement,
 } from '../integrations/openclaw-plugin-state.js';
 import { summariseCommandOutput } from '../integrations/child-output.js';
 import { invokingUserHome, OPENCLAW_HOME_MARKERS } from './user-home.js';
@@ -57,12 +61,28 @@ import {
   readRealtimeReplacementEvidence,
   readSelectedRealtimeInstall,
   readSelectedRealtimePluginVersion,
-  managedManifestTarget,
-  managedManifestTargetStillHolds,
+  selectedRealtimePluginVersion,
   noRecordPinDoor,
-  readBoundManifest,
-  boundManifestUnchanged,
-  type BoundManifestRead,
+  homeRelativePath,
+  describeUnmeasuredPins,
+  readManagedPinEvidence,
+  readManagedPinReplacementEvidence,
+  readSelectedManagedManifest,
+  MANAGED_PIN_INSPECT_HINT,
+  type ManifestBinding,
+  managedManifestTargetBound,
+  managedTargetFileRecheck,
+  managedSelectionContradictionKind,
+  managedSelectionCertification,
+  managedPinProjectDir,
+  managedPinProjectBinding,
+  managedPinTextConflict,
+  admitManagedFile,
+  MANAGED_FILE_MAX_BYTES,
+  managedSelectedCopyPackageId,
+  MANAGED_ADMISSION_OPEN_FLAGS,
+  type ManagedAdmissionRefusal,
+  MANIFEST_NOT_PLAIN_TEXT,
 } from '../integrations/openclaw-realtime-install.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -2684,16 +2704,168 @@ function readSelfVersion(): string | null {
 }
 
 /**
+ * PR A r22 (Sol r20 B2): a file identity exact above 2^53 — device and inode
+ * from `BigIntStats` (`{ bigint: true }`). Numeric `fs.Stats` ids are
+ * doubles: two different 64-bit inodes can convert to the same Number.
+ */
+export interface ExactFileId { dev: bigint; ino: bigint }
+
+/** r22 (Sol r20 B2): the one identity comparator of the managed step — exact (bigint) equality, never Number. */
+export function sameFileId(a: ExactFileId, b: ExactFileId): boolean {
+  return typeof a.dev === 'bigint' && typeof a.ino === 'bigint' && typeof b.dev === 'bigint' && typeof b.ino === 'bigint'
+    && a.dev === b.dev && a.ino === b.ino;
+}
+
+/** r22: the exact identity of a descriptor. */
+const fdId = (fd: number): ExactFileId & { isFile: boolean } => {
+  const st = fs.fstatSync(fd, { bigint: true });
+  return { dev: st.dev, ino: st.ino, isFile: st.isFile() };
+};
+/** r22: the exact (no-follow) stat of a name. */
+const nameStat = (file: string): fs.BigIntStats => fs.lstatSync(file, { bigint: true });
+
+/**
+ * r22 (Sol r20 B2): the shared `readBoundManifest`, for the managed step
+ * only, with the descriptor's identity as `BigIntStats` (the shared reader
+ * keeps its numeric contract): one no-follow descriptor, its exact dev and
+ * inode, and the sha256 of exactly the bytes read. Throws on a link, a
+ * non-regular file, or any read error.
+ */
+function readBoundExact(file: string, notFile: ExactFileId | null = null): ExactFileId & { sha256: string } {
+  const noFollow = fs.constants.O_NOFOLLOW;
+  if (typeof noFollow !== 'number') {
+    const st = nameStat(file);
+    if (st.isSymbolicLink() || !st.isFile()) throw new ManagedAdmissionRefused('not-file');
+  }
+  const fd = fs.openSync(file, MANAGED_ADMISSION_OPEN_FLAGS);
+  try {
+    // r27 (Sol r25 BLOCKER 1): the SAME admission predicate as the first read
+    // (admitManagedFile: regular, not `notFile`, one link, capped) on this one
+    // descriptor, then the caller's byte / identity binding — one bounded read.
+    const a = admitManagedFile(fd, notFile);
+    if (!a.ok) throw new ManagedAdmissionRefused(a.refusal);
+    return { dev: a.stat.dev, ino: a.stat.ino, sha256: createHash('sha256').update(a.bytes).digest('hex') };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * r27 (Sol r25 BLOCKER 1): {@link readBoundExact}'s admission refused the
+ * file — an OBSERVED property of it (a second hard link, the copy's own
+ * package.json, not a regular file, unlinked, over the cap), never a read
+ * error.
+ */
+class ManagedAdmissionRefused extends Error {
+  constructor(readonly refusal: ManagedAdmissionRefusal) {
+    super(`not admitted (${refusal})`);
+  }
+}
+/** r27: what an admission refusal at a gate observed about the managed project's package.json. */
+const GATE_ADMISSION_TEXT: Record<ManagedAdmissionRefusal, string> = {
+  'not-file': 'it is no longer a regular file',
+  'same-as-copy': 'it is now the plugin copy\'s own package.json (the same file), not a separate managed project manifest',
+  hardlinked: 'it now has a second hard link, so it is not this project\'s own file',
+  unlinked: 'it was unlinked from its folder while it was read',
+  oversized: 'it is now larger than 256 KiB, so it was not read',
+};
+
+/**
+ * PR A r21 (TARS A, Sol r19 B1): a file this step created, with its creating
+ * descriptor STILL OPEN. While `fd` is held the inode cannot be released and
+ * reused, so `fstat(fd)` names exactly the file this run created. Every
+ * destructive or attesting decision about the file is made while it is held.
+ * r22 (Sol r20 B2): `dev` / `ino` are exact (bigint).
+ */
+interface HeldFile extends ExactFileId { fd: number; closed: boolean }
+
+/** r21 (TARS B): what an identity-checked removal did — never "left in place". */
+type CleanupOutcome = 'removed' | 'not-removed-unverified';
+
+/** r21 (TARS B): a re-check's outcome — an observed mismatch is `differs`; any read/stat error, a vanished path or other doubt is `unverifiable`. */
+type Recheck = 'same' | 'differs' | 'unverifiable';
+
+/**
+ * r21 (TARS A): unlink `file` only while `held` is open, and only when the
+ * name's `lstat` is a regular file (not a link) with the same dev + inode as
+ * `fstat` of the held descriptor. A closed or doubtful descriptor, a name
+ * that cannot be inspected, any other file at the name, or a failed unlink:
+ * nothing is known to be removed — `not-removed-unverified`. The caller
+ * closes the descriptor after this decision. r22: both sides exact (bigint).
+ */
+function removeHeld(file: string, held: HeldFile): CleanupOutcome {
+  if (held.closed) return 'not-removed-unverified';
+  let mine: ExactFileId;
+  try {
+    mine = fdId(held.fd);
+  } catch {
+    return 'not-removed-unverified';
+  }
+  if (!sameFileId(mine, held)) return 'not-removed-unverified';
+  let named: fs.BigIntStats;
+  try {
+    named = nameStat(file);
+  } catch {
+    return 'not-removed-unverified';
+  }
+  if (named.isSymbolicLink() || !named.isFile() || !sameFileId(named, mine)) return 'not-removed-unverified';
+  try {
+    fs.unlinkSync(file);
+    return 'removed';
+  } catch {
+    return 'not-removed-unverified';
+  }
+}
+
+/**
+ * r21: close a held descriptor once. No removal is ever decided after it.
+ * r22 (Sol r20 SF2): returns whether the close succeeded, so a caller can
+ * report a failed close.
+ */
+function closeHeld(held: HeldFile): boolean {
+  if (held.closed) return true;
+  held.closed = true;
+  try {
+    fs.closeSync(held.fd);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * r20 → r21: `createHeld` created the file and then failed while writing it.
+ * `cleanup` is what the held-descriptor removal did before the descriptor was
+ * closed.
+ */
+class ExclusiveCreateFailure extends Error {
+  constructor(message: string, readonly cleanup: CleanupOutcome) {
+    super(message);
+  }
+}
+
+/**
  * #260 r12: create `file` exclusively (fails on any existing name, a link
- * included) and write `text` to it; if writing fails, remove what this created.
+ * included) and write `text` to it.
  * r15 (Jarvis 2): it gets `owner` on its descriptor first — a rename must not
  * hand the manifest to whoever ran the repair (under sudo: root, 0600). An
  * fchown that fails fails the create; there is no write that drops ownership.
+ * r20 (Sol r18 B1): the identity is read from the `wx` descriptor right after
+ * the open, before chown / chmod / write / fsync.
+ * r21 (TARS A, Sol r19 B1): the descriptor is returned OPEN — the caller holds
+ * it for the file's whole life in this step and closes it with
+ * {@link closeHeld} after its last decision. A failure while writing removes
+ * the file only through {@link removeHeld}, with the descriptor still held,
+ * then closes it and throws {@link ExclusiveCreateFailure}; a failed open
+ * throws the open's own error (nothing was created). Only the managed-pin
+ * step calls it. r22 (Sol r20 B2): the identity is exact (bigint).
  */
-function createExclusive(file: string, text: string, mode: number, owner: { uid: number; gid: number }): void {
+function createHeld(file: string, text: string | Uint8Array, mode: number, owner: { uid: number; gid: number }): HeldFile {
   const fd = fs.openSync(file, 'wx', mode);
-  let ok = false;
+  let held: HeldFile | null = null;
   try {
+    const id = fdId(fd);
+    held = { fd, dev: id.dev, ino: id.ino, closed: false };
     try {
       fs.fchownSync(fd, owner.uid, owner.gid);
     } catch (err) {
@@ -2702,13 +2874,66 @@ function createExclusive(file: string, text: string, mode: number, owner: { uid:
     fs.fchmodSync(fd, mode);
     fs.writeFileSync(fd, text);
     fs.fsyncSync(fd);
-    ok = true;
-  } finally {
-    fs.closeSync(fd);
-    if (!ok) {
-      try { fs.unlinkSync(file); } catch { /* already gone */ }
-    }
+    return held;
+  } catch (err) {
+    // Still holding the descriptor: decide, then close. Without an identity
+    // (the fstat failed) nothing is removed.
+    const cleanup = held ? removeHeld(file, held) : 'not-removed-unverified';
+    if (held) closeHeld(held);
+    else { try { fs.closeSync(fd); } catch { /* nothing was decided on it */ } }
+    throw new ExclusiveCreateFailure(err instanceof Error ? err.message : String(err), cleanup);
   }
+}
+
+/**
+ * r21 (TARS B): the shared `managedManifestTargetStillHolds`, three-state, for the
+ * managed step only (the shared reader keeps its contract). `differs`: the
+ * folder now resolves elsewhere, or its package.json is a link or not a
+ * regular file. Any error (EACCES, EIO, a vanished path): `unverifiable`.
+ */
+function managedTargetRecheck(target: { projectDir: string; manifestPath: string }): { outcome: Recheck; what: string } {
+  let real: string;
+  try {
+    real = fs.realpathSync(target.projectDir);
+  } catch {
+    return { outcome: 'unverifiable', what: 'its folder could not be resolved again' };
+  }
+  if (real !== target.projectDir) return { outcome: 'differs', what: 'its folder moved' };
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(target.manifestPath);
+  } catch {
+    return { outcome: 'unverifiable', what: 'its package.json could not be inspected again' };
+  }
+  if (st.isSymbolicLink() || !st.isFile()) return { outcome: 'differs', what: 'its package.json was replaced (it is now a link or not a regular file)' };
+  return { outcome: 'same', what: '' };
+}
+
+/**
+ * r21 (TARS B): the shared `boundManifestUnchanged`, three-state, for the managed
+ * step only (the shared reader keeps its contract). `differs`: a link, not a
+ * regular file, another dev / inode / size / mtime, or other bytes. A failed
+ * stat or read: `unverifiable`. r22 (Sol r20 B2): dev / inode / size / mtime
+ * compared exactly (`BigIntStats`, ns mtime) against the first read's.
+ */
+function managedBytesRecheck(file: string, read: ManifestBinding, notFile: ExactFileId | null): { outcome: Recheck; what?: string } {
+  let st: fs.BigIntStats;
+  try {
+    st = nameStat(file);
+  } catch {
+    return { outcome: 'unverifiable' };
+  }
+  if (st.isSymbolicLink() || !st.isFile()) return { outcome: 'differs' };
+  if (!sameFileId(st, read.exact) || st.size !== read.exact.size || st.mtimeNs !== read.exact.mtimeNs) return { outcome: 'differs' };
+  let again: ExactFileId & { sha256: string };
+  try {
+    // r27 (Sol r25 BLOCKER 1): the first read's admission, again.
+    again = readBoundExact(file, notFile);
+  } catch (err) {
+    if (err instanceof ManagedAdmissionRefused) return { outcome: 'differs', what: GATE_ADMISSION_TEXT[err.refusal] };
+    return { outcome: 'unverifiable' };
+  }
+  return { outcome: sameFileId(again, read.exact) && again.sha256 === read.sha256 ? 'same' : 'differs' };
 }
 
 /**
@@ -2737,7 +2962,12 @@ function defaultRunOpenClaw(bin: string, args: string[], options: { env: NodeJS.
   return spawnSync(bin, args, { encoding: 'utf-8', env: options.env, timeout: options.timeout });
 }
 
-export type ManagedPinRepairStatus = 'not-installed' | 'clean' | 'healed' | 'failed';
+/**
+ * `no-managed-pins` (PR A r3): a copy is installed, but it is in no managed
+ * npm project, or that project has no package.json — there are no managed
+ * pins, which is not "not installed".
+ */
+export type ManagedPinRepairStatus = 'not-installed' | 'no-managed-pins' | 'clean' | 'healed' | 'failed';
 export interface ManagedPinRepairResult {
   status: ManagedPinRepairStatus;
   message: string;
@@ -2771,10 +3001,135 @@ export async function repairOpenClawManagedPins(
   const home = homeArg ?? resolveUserHome();
   const pluginId = 'shieldcortex-realtime';
 
-  const projectDir = resolveRealtimeProjectDir(home);
-  const manifest = readRealtimeProjectManifest(home);
-  if (!projectDir || !manifest) {
-    return { status: 'not-installed', message: 'Realtime plugin not installed; no managed pins to reconcile.' };
+  // PR A r2: judge the same evidence doctor's pin row judges, through the
+  // same helper — the managed manifest of the copy OpenClaw SELECTED, read
+  // tri-state. r25/r26: no other copy's manifest stands in for an unknown
+  // selection, and `projectDir` is the managed project bound from the
+  // selected copy in OpenClaw's exact managed layout (managedPinProjectDir),
+  // never the disk resolver.
+  //
+  // PR A r6 (envelope a): the scope is judged FIRST, from the environment
+  // this command runs in, by the same resolver doctor's row uses — a moved
+  // home (OPENCLAW_HOME, sudo), state folder, profile or config refuses here,
+  // before anything is read for a verdict, written or launched.
+  const scope = resolveManagedPinScope(home);
+  if (scope.state === 'unknown') {
+    return { status: 'failed', message: `The managed pins could not be checked, so nothing was changed: ${scope.text}. ${MANAGED_PIN_INSPECT_HINT}` };
+  }
+  // PR A r7: the homes this command and OpenClaw could use disagree and none
+  // of them has OpenClaw — main's "not detected" (doctor says the same).
+  if (scope.state === 'absent') {
+    return { status: 'not-installed', message: 'OpenClaw not detected; no managed pins to reconcile.' };
+  }
+  // PR A r5 (Sol B2): the env every OpenClaw child of this phase gets is fixed
+  // HERE, before any check: this environment with HOME and OPENCLAW_HOME set
+  // to `home`, which the scope check just proved is OpenClaw's default home
+  // (and its state-folder / profile / config keys, passed through unchanged,
+  // the default ones). The `enable` and install children below are launched
+  // with this same object, so they use the config the pre-checks judged.
+  // PR A r8 (Sol B1): and the four scope selectors are SET to the values the
+  // scope check certified, not passed through or left unset: OpenClaw's CLI
+  // fills only ABSENT keys from its dotenv files at startup
+  // (dotenv-global-CMTOIwtJ.mjs `loadParsedDotEnvFiles`: a key already in the
+  // process env is skipped unless it is an override key, and `loadCliDotEnv`
+  // passes none), so no `.env` can move the child's state, config or
+  // profile. `default` is no profile everywhere OpenClaw reads it
+  // (`normalizeProfileName` :27461–27467, `isNamedProfile` :29070–29073).
+  const spawnEnv = openClawChildEnv({
+    OPENCLAW_STATE_DIR: path.join(home, '.openclaw'),
+    OPENCLAW_CONFIG_PATH: path.join(home, '.openclaw', 'openclaw.json'),
+    OPENCLAW_PROFILE: 'default',
+  }, home);
+  // PR A r9 (Sol B2): and no key that would run the child somewhere other
+  // than this host (`OPENCLAW_CONTAINER`, see MANAGED_PIN_ROUTING_KEYS). The
+  // scope check above already refused when one is set; this keeps it out of
+  // the children whatever happens in between.
+  for (const key of MANAGED_PIN_ROUTING_KEYS) delete spawnEnv[key];
+  const configLabel = MANAGED_PIN_CONFIG_LABEL;
+  // PR A r4/r5: ONE snapshot of that config for every pre-check below — the
+  // policy and the managed-pin selection's strict rules (which other commands
+  // do not use) both judge it; the verdicts and their wording come from it.
+  const pinConfig = readManagedPinConfig(home, scope);
+  const policy = realtimePluginPolicyFrom(pinConfig);
+  const evidence = readManagedPinReplacementEvidence(home, pinConfig);
+  // PR A r13 (Sol r11 SF2): when files appeared beside OpenClaw's state
+  // database during its live read, the database may have gained them, so the
+  // refusals below say what this step did not touch instead of "nothing was
+  // changed".
+  const unchanged = evidence.stateTouched
+    ? 'the managed manifest and the installer were not touched (OpenClaw\'s state database may have gained side files while it was read)'
+    : 'nothing was changed';
+  const pinEvidence = readManagedPinEvidence(home, evidence);
+  // r25 (Sol r23 B2): the project comes from the admitted evidence (no file
+  // read), never from main's disk resolver, whose scan plain-reads the
+  // selected copy's package.json.
+  const projectDir = managedPinProjectDir(home, evidence);
+  const manifest = pinEvidence.manifest;
+  // PR A r10 (Sol SHOULD-FIX): the operator's policy excludes the plugin AND
+  // some evidence could not be checked (which copy is selected, its project,
+  // or its manifest — read or not). Both facts are kept, with the read-only
+  // inspection; nothing is changed and no config change is suggested. Judged
+  // before the "could not be checked" return below, which would drop the
+  // known exclusion.
+  if (policy.state === 'excluded' && pinEvidence.read.state === 'unknown') {
+    return { status: 'failed', message: `OpenClaw's plugin policy excludes the plugin (${POLICY_EXCLUSION_TEXT[policy.by]}); repair does not override that, so ${unchanged}. Also, ${describeUnmeasuredPins(pinEvidence.read)}. ${MANAGED_PIN_INSPECT_HINT}` };
+  }
+  // PR A r11 (Opus r9 NIT-1), r12 (Sol r10 SF2): a disabled entry the config
+  // states is kept beside every "could not be checked" refusal before the
+  // backup, as the exclusion is above — also when a manifest is present only
+  // as drift evidence (which copy is selected is unknown).
+  const disabledFact = policy.state === 'entry-disabled' ? ' OpenClaw config also disables the plugin.' : '';
+  if (!manifest) {
+    const read = pinEvidence.read;
+    if (read.state === 'absent') {
+      // PR A r3/r4 (Sol S3, BLOCKER 3): a config that could not be read is
+      // never hidden behind "not installed" (it may name the copy) or "no
+      // managed pins".
+      const why = describeUnmeasuredPins(read);
+      const said = `${why.charAt(0).toUpperCase()}${why.slice(1)}`;
+      if (policy.state === 'unknown') {
+        return {
+          status: 'failed',
+          message: read.why === 'not-installed'
+            ? `The managed pins could not be checked, so ${unchanged}: no install record or copy was found, but the plugin config, which can name one, was not read (${policy.text}). Check it: \`shieldcortex openclaw status\`. ${MANAGED_PIN_INSPECT_HINT}`
+            : `${said}, but could not tell whether the plugin is enabled, so ${unchanged}: ${policy.text}. Check it: \`shieldcortex openclaw status\`. ${MANAGED_PIN_INSPECT_HINT}`,
+        };
+      }
+      if (read.why === 'not-installed') {
+        return { status: 'not-installed', message: 'Realtime plugin not installed; no managed pins to reconcile.' };
+      }
+      return { status: 'no-managed-pins', message: `${said}; nothing to reconcile.` };
+    }
+    // r12 wording for a manifest that is not the selected project's own
+    // regular file (PR A r3, Sol B3: now judged before any verdict).
+    // PR A r8 (Sol SF): a refusal for something it could not check advertises
+    // no install; it ends with the read-only inspection.
+    if (read.state === 'unknown' && read.kind === 'not-plain') {
+      // r26 (Sol r24 BLOCKER 1): a second hard link, or the plugin copy's own
+      // package.json, is said as such (fixed text), not as "a link".
+      const what = read.reason === MANIFEST_NOT_PLAIN_TEXT ? MANIFEST_NOT_PLAIN_REFUSAL : `The managed project's package.json ${read.reason}`;
+      return { status: 'failed', message: `${what}, so ${unchanged}.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
+    }
+    // Unknown is never "not installed": nothing is changed, and doctor says
+    // the same ("managed pins could not be checked").
+    const configNote = read.state === 'unknown' && read.why === 'selection' && policy.state === 'unknown' ? ` (${policy.text})` : '';
+    // r8 (Sol SF): every "could not be checked" ends with the read-only hint.
+    return { status: 'failed', message: `The managed pins could not be checked: ${describeUnmeasuredPins(read)}${configNote}, so ${unchanged}.${disabledFact} Check it: \`shieldcortex openclaw status\`, then \`shieldcortex doctor\`. ${MANAGED_PIN_INSPECT_HINT}` };
+  }
+  // A config that cannot be read says nothing about whether the plugin is
+  // enabled: never "clean … the plugin is enabled", never a rewrite.
+  if (policy.state === 'unknown') {
+    return { status: 'failed', message: `Could not tell whether the plugin is enabled, so ${unchanged}: ${policy.text}. Check it: \`shieldcortex openclaw status\`. ${MANAGED_PIN_INSPECT_HINT}` };
+  }
+  // PR A r3/r4: the operator's policy keeps the plugin out (global disable,
+  // deny, or an allow list without it). OpenClaw's install would add it to the
+  // allow list and remove it from deny, so the repair would override that
+  // policy. It refuses here — before any backup, manifest write or installer.
+  // (r10: an exclusion with any unknown evidence was answered above. r25,
+  // Sol r23 B2: a manifest here is always the selected or dangling-record
+  // project's own — no stand-in is read for an unknown selection.)
+  if (policy.state === 'excluded') {
+    return { status: 'failed', message: `OpenClaw's plugin policy excludes the plugin (${POLICY_EXCLUSION_TEXT[policy.by]}); repair does not override that, so ${unchanged}. Change ${configLabel} if the plugin should load, then run \`shieldcortex doctor\`.` };
   }
 
   const risks = findEoverrideRiskPins(manifest);
@@ -2785,7 +3140,7 @@ export async function repairOpenClawManagedPins(
   // (edith, 2026-06-14). Stripping the co-present dep pin lets the reinstall
   // re-derive it at the current override version.
   const latentPins = findLatentEoverridePins(manifest);
-  const disabled = isRealtimePluginDisabledInConfig(home);
+  const disabled = policy.state === 'entry-disabled';
   const selfVersion = readSelfVersion();
   const pin = exactPluginPin(selfVersion);
   const installCommand = realtimePluginInstallCommand(pin);
@@ -2796,154 +3151,654 @@ export async function repairOpenClawManagedPins(
     typeof deps.shieldcortex === 'string' && !!selfVersion && deps.shieldcortex !== selfVersion;
 
   if (risks.length === 0 && !disabled && !staleShieldcortex) {
-    return { status: 'clean', message: 'Realtime plugin pins are consistent and the plugin is enabled. Nothing to reconcile.' };
+    // PR A r24 (TARS design, Sol r22 B1/B2): `clean` certifies the selected
+    // copy — only one whose metadata equals this CLI's own plugin exactly.
+    const certification = managedSelectionCertification(evidence.selected);
+    if (!certification.exact) {
+      return { status: 'failed', message: `The managed pins could not be checked: ${certification.why}, so ${unchanged}. ${MANAGED_PIN_INSPECT_HINT}` };
+    }
+    // "enabled" only on positive registration (PR A r3, Sol B1), from the
+    // same snapshot as every check above (r4).
+    const enabledText = policy.state === 'enabled'
+      ? 'the plugin is enabled in OpenClaw config'
+      : 'OpenClaw config does not disable the plugin';
+    return { status: 'clean', message: `Realtime plugin pins are consistent and ${enabledText}. Nothing to reconcile.` };
   }
 
   // #1109 review: the heal ends in a forced reinstall. Without an exact pin
   // there is nothing safe to install, and a linked or newer plugin is not
   // ours to replace — refuse before the manifest is touched.
+  // PR A r8 (Sol SF): checked in this order, but never an (unpinned) install
+  // suggestion: what could not be checked, then the read-only inspection.
   if (!pin) {
-    return { status: 'failed', message: `Could not read this CLI's exact version, so nothing was changed. Run \`${installCommand}\` then \`openclaw gateway restart\`.` };
+    return { status: 'failed', message: `Could not read this CLI's exact version, so which build to install is unknown and ${unchanged}.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
   }
-  const evidence = readRealtimeReplacementEvidence(home);
   const keep = assessRealtimeReplacement(evidence, pin);
   if (!keep.replace) {
-    return { status: 'failed', message: `Realtime plugin ${keep.summary}; nothing was changed. To replace it with v${pin}: \`${installCommand}\`.` };
+    // PR A r7 (Sol SF2): with which copy OpenClaw selected unknown, the
+    // refusal's advice is the read-only inspection alone — never the forced
+    // replacement it could not verify. r8: nor for any other unknown.
+    if (evidence.selected.state === 'unknown' || keep.why === 'unknown') {
+      return { status: 'failed', message: `Realtime plugin ${keep.summary}; ${unchanged}.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
+    }
+    return { status: 'failed', message: `Realtime plugin ${keep.summary}; ${unchanged}. To replace it with v${pin}: \`${installCommand}\`.` };
+  }
+  // r25 (Sol r23 B1): the pin is compared with the selected copy's version
+  // TEXT; the same semver value written differently (`+local.1`) is an
+  // observed contradiction, not "the same version" — nothing is replaced.
+  const pinConflict = managedPinTextConflict(evidence.selected, pin);
+  if (pinConflict) {
+    return { status: 'failed', message: `Realtime plugin left alone — ${pinConflict}; ${unchanged}.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
   }
   // #260 r11 (Sol): the manifest rewritten below must be the one of the copy
-  // the preflight just verified. `projectDir` comes from the disk resolver,
-  // which can choose a different copy (an empty installs.json path, a newer
-  // leftover project) — so compare real paths, and refuse on any doubt.
+  // the preflight just verified — so compare real paths, and refuse on any
+  // doubt. r25 (Sol r23 B2): `projectDir` now comes from that same evidence
+  // (managedPinProjectDir), not main's disk resolver.
   // r12 (Sol): the FILE is bound too (a package.json link into another
   // project passed the folder check), by the same check doctor's advice uses.
-  const target = managedManifestTarget(home, evidence, projectDir);
+  // r22 (Sol r20 SF1): the first bind is three-state — "not a plain file"
+  // only when observed; a file that could not be inspected is a doubt.
+  const target = managedManifestTargetBound(home, evidence, projectDir);
   // r15: refusing to write a project no install record names is an OWNER
   // DECISION (writing one would be the r11 fail-open); the door it prints
   // names the pins to remove by hand, because the reinstall keeps them.
-  if (!target.ok && target.why === 'no-record') {
+  if (!target.ok && target.why === 'no-record' && projectDir) {
     return { status: 'failed', message: noRecordPinDoor(home, projectDir, manifest, selfVersion) };
   }
   if (!target.ok) {
     const why = target.why === 'folders-disagree'
       ? 'The plugin folders disagree: the managed project this repair would rewrite is not the one holding the copy OpenClaw selected'
-      : 'The managed project\'s package.json is not a plain file in the folder holding the copy OpenClaw selected (it is a link, or not a regular file)';
-    return { status: 'failed', message: `${why}, so nothing was changed. To reinstall it cleanly: \`${installCommand}\`, then \`openclaw gateway restart\`.` };
+      : target.why === 'folders-unverifiable'
+        ? 'This repair could not verify the plugin folder: whether the managed project it would rewrite is the one holding the copy OpenClaw selected could not be confirmed (a folder could not be resolved)'
+      : target.why === 'manifest-unverifiable'
+        ? MANIFEST_UNVERIFIABLE_REFUSAL
+        : MANIFEST_NOT_PLAIN_REFUSAL;
+    // r8 (Sol SF): the target could not be bound — no install suggestion.
+    return { status: 'failed', message: `${why}, so ${unchanged}.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
   }
 
+  // PR A r18 (TARS design; Sol r16 B1/SHOULD-FIX, extending r17's launch
+  // gate): ONE gate for EVERY side effect of this step — the backup write,
+  // the manifest rewrite (before the rename commits it), `plugins enable`,
+  // the forced install and the shared launcher's bare-spec retry (through
+  // this step's own launch callback; the shared launcher is unchanged). It
+  // judges again, from fresh reads and in this order: (1) the scope; (2) the
+  // config; (3) the policy and exclusion; (4) which copy the index selects
+  // and whether it is linked, against the originals; (5) the replacement
+  // decision; (6) the target — the same project folder and file, still a
+  // regular file — and the byte chain for the phase:
+  //  - before the backup and before the rename: exactly the bytes AND the
+  //    file identity of the preflight's first no-follow read (`original`,
+  //    never re-derived by reserialising);
+  //  - after the rename: exactly the bytes this repair wrote.
+  // Null when all still hold, else what failed: `evidence` (1–5), `target`
+  // or `bytes`, with a fixed, path-free reason. A disabled entry is expected
+  // to change (the enable), so only an unknown or an exclusion refuses on
+  // policy.
+  const original = pinEvidence.binding;
+  if (!original) {
+    // Unreachable (r25, Sol r23 B2: every manifest here is the selected or
+    // dangling-record project's own, read with its binding); kept fail-closed.
+    return { status: 'failed', message: `The managed pins could not be checked: the manifest analysed is not the one this repair would rewrite, so ${unchanged}.${disabledFact} ${MANAGED_PIN_INSPECT_HINT}` };
+  }
+  type GatePhase = 'before-backup' | 'before-stage' | 'before-rename' | 'after-rename';
+  // r21 (TARS B): `target`, `rebind` and `bytes` carry the re-check's
+  // outcome — `differs` (observed) or `unverifiable` (could not re-verify) —
+  // and the message says exactly that.
+  // r22 (Sol r20 SF1): so does `evidence` — the refusal's lead says "no
+  // longer holds" only for an observed difference, "could not re-verify"
+  // for doubt.
+  type GateDoubt = { kind: 'evidence' | 'target' | 'rebind' | 'bytes'; outcome: 'differs' | 'unverifiable'; why: string; what?: string };
+  let writtenSha256: string | null = null;
+  // r19 (Sol r17 SF1 / Opus r17 SHOULD-FIX): whether any read of OpenClaw's
+  // state database by this step (the preflight's, or a gate's) saw side files
+  // appear beside it. Sticky: every later refusal says so.
+  let stateTouched = !!evidence.stateTouched;
+  // r20 (Sol r18 SF2): the policy the latest gate sampled (null when that
+  // gate stopped before reading it), so a refusal states the disabled entry
+  // from current evidence, not the preflight's.
+  let gatePolicy: RealtimePluginPolicy | null = null;
+  const sideEffectGate = (phase: GatePhase): GateDoubt | null => {
+    const doubt = (why: string): GateDoubt => ({ kind: 'evidence', outcome: 'unverifiable', why });
+    const observed = (why: string): GateDoubt => ({ kind: 'evidence', outcome: 'differs', why });
+    gatePolicy = null;
+    const scopeNow = resolveManagedPinScope(home);
+    if (scopeNow.state !== 'ok') return scopeNow.state === 'unknown' ? doubt(scopeNow.text) : observed('OpenClaw is no longer detected for this home');
+    const configNow = readManagedPinConfig(home, scopeNow);
+    const policyNow = realtimePluginPolicyFrom(configNow);
+    gatePolicy = policyNow;
+    if (policyNow.state === 'unknown') return doubt(`OpenClaw config could not be checked (${policyNow.text})`);
+    if (policyNow.state === 'excluded') return observed(`OpenClaw's plugin policy now excludes the plugin (${POLICY_EXCLUSION_TEXT[policyNow.by]}); repair does not override that`);
+    const evidenceNow = readManagedPinReplacementEvidence(home, configNow);
+    if (evidenceNow.stateTouched) stateTouched = true;
+    // r23 (Opus r21 NIT-2): a selected copy now observed to be a different
+    // plugin, or not the single-entry layout, is an observed change, not doubt.
+    if (evidenceNow.selected.state === 'unknown') {
+      // r25 (Sol r23 B1): a record whose version text now differs from the
+      // copy is observed too, with its own lead.
+      const kind = managedSelectionContradictionKind(evidenceNow.selected);
+      return kind === 'copy'
+        ? observed(`the copy OpenClaw selects is no longer this plugin as it ships (${evidenceNow.selected.why})`)
+        : kind === 'record'
+          ? observed(`OpenClaw's install record now contradicts the copy it selects (${evidenceNow.selected.why})`)
+          : doubt(`could not tell which copy OpenClaw selects (${evidenceNow.selected.why})`);
+    }
+    if (JSON.stringify(evidenceNow.selected) !== JSON.stringify(evidence.selected)) return observed('OpenClaw\'s install index no longer selects the copy checked before');
+    if (JSON.stringify(evidenceNow.linked) !== JSON.stringify(evidence.linked)) return observed('whether the selected copy is a linked install is no longer what was checked before');
+    if (!assessRealtimeReplacement(evidenceNow, pin).replace) return observed('the selected copy is no longer one this repair may replace');
+    // r25 (Sol r23 B1): the pin against the version TEXT, at every gate.
+    const pinConflictNow = managedPinTextConflict(evidenceNow.selected, pin);
+    if (pinConflictNow) return observed(pinConflictNow);
+    // r20 (Sol r18 SF2): the target refusal names what was observed. "Moved,
+    // removed or replaced" only when the bound folder or its package.json was
+    // seen to change; otherwise the project could not be bound again, and the
+    // refusal says why: the selected copy now confirms no managed project
+    // (observed), a different one, or one that could not be re-verified. r25 (Sol r23 B2):
+    // that project comes from the fresh admitted evidence, not the resolver.
+    // r21 (TARS B): each target and byte re-check is three-state; a read
+    // error is "could not be re-verified", never an observed move or edit.
+    const rewrote = phase === 'after-rename' ? 'rewrote' : 'would rewrite';
+    const held = managedTargetRecheck(target);
+    if (held.outcome !== 'same') {
+      return { kind: 'target', outcome: held.outcome, what: held.what, why: `the managed project this repair ${rewrote} ${held.outcome === 'differs' ? `changed (${held.what})` : `could not be re-verified (${held.what})`}` };
+    }
+    // r26 (Sol r24 SHOULD-FIX 1): three answers — found, observed none, or
+    // could not be re-verified (a realpath error is never "confirms none").
+    const bindingNow = managedPinProjectBinding(home, evidenceNow);
+    if (bindingNow.state === 'unknown') return { kind: 'rebind', outcome: 'unverifiable', why: `it could not re-verify the managed project of the copy OpenClaw selects: ${bindingNow.reason}` };
+    const projectNow = bindingNow.state === 'project' ? bindingNow.dir : null;
+    const targetNow = managedManifestTargetBound(home, evidenceNow, projectNow);
+    if (!targetNow.ok && (targetNow.why === 'manifest-not-plain-file' || targetNow.why === 'manifest-unverifiable') && projectNow) {
+      const file = managedTargetFileRecheck(projectNow, target.manifestPath);
+      const outcome = file.outcome === 'differs' ? 'differs' : 'unverifiable';
+      return { kind: 'target', outcome, what: file.what, why: `the managed project this repair ${rewrote} ${outcome === 'differs' ? `changed (${file.what})` : `could not be re-verified (${file.what})`}` };
+    }
+    if (!targetNow.ok || targetNow.projectDir !== target.projectDir || targetNow.manifestPath !== target.manifestPath) {
+      let named: string | null = null;
+      let resolved = true;
+      try { named = projectNow ? fs.realpathSync(projectNow) : null; } catch { resolved = false; }
+      // r26 (Sol r24 SHOULD-FIX 1): a binding that could not be re-verified
+      // returned above, so no project here was OBSERVED (the copy's real path
+      // is now outside the managed projects folder): an observed change.
+      if (!projectNow) return { kind: 'rebind', outcome: 'differs', why: 'the copy OpenClaw selects now confirms no managed project' };
+      if (resolved && named !== null && named !== target.projectDir) return { kind: 'rebind', outcome: 'differs', why: 'the copy OpenClaw selects is now in a different managed project' };
+      return { kind: 'rebind', outcome: 'unverifiable', why: 'the project it names could not be re-verified as the one holding the copy OpenClaw selects' };
+    }
+    // r27 (Sol r25 BLOCKER 1): the project manifest is admitted at every gate
+    // by the preflight's own predicate, against the copy package.json THIS
+    // gate's fresh selection admitted (a selected copy the managed reader did
+    // not admit is doubt; a dangling record has no copy file).
+    const copyIdNow = managedSelectedCopyPackageId(evidenceNow.selected);
+    if (evidenceNow.selected.state === 'selected' && !copyIdNow) return doubt('the copy OpenClaw selects was not admitted again, so its package.json could not be told apart from the managed project\'s');
+    if (phase !== 'after-rename') {
+      const bytes = managedBytesRecheck(target.manifestPath, original, copyIdNow);
+      if (bytes.outcome === 'differs') return { kind: 'bytes', outcome: 'differs', what: bytes.what, why: bytes.what ? `the managed project's package.json was not admitted again (${bytes.what})` : 'the managed project\'s package.json is no longer exactly what this repair read' };
+      if (bytes.outcome === 'unverifiable') return { kind: 'bytes', outcome: 'unverifiable', why: 'the managed project\'s package.json could not be re-verified (it could not be read again)' };
+      return null;
+    }
+    let shaNow: string;
+    try {
+      shaNow = readBoundExact(target.manifestPath, copyIdNow).sha256;
+    } catch (err) {
+      if (err instanceof ManagedAdmissionRefused) {
+        const what = GATE_ADMISSION_TEXT[err.refusal];
+        return { kind: 'bytes', outcome: 'differs', what, why: `the managed project's package.json was not admitted again (${what})` };
+      }
+      return { kind: 'bytes', outcome: 'unverifiable', why: 'the managed project\'s package.json could not be re-verified (it could not be read again)' };
+    }
+    if (writtenSha256 === null || shaNow !== writtenSha256) return { kind: 'bytes', outcome: 'differs', why: 'the managed project\'s package.json is no longer exactly what this repair wrote' };
+    return null;
+  };
+
+  // Pre-gate progress is command-free (r18, Sol r16 SHOULD-FIX): the install
+  // command is printed only after the gate for that launch passed.
   console.log('Reconciling OpenClaw managed plugin pins (EOVERRIDE guard):');
   if (risks.length) console.log(`  - version-drifted now: ${risks.map((r) => `${r.name} (${r.dependencyVersion}→${r.overrideVersion})`).join(', ')}`);
   if (latentPins.length) console.log(`  - stripping override-shadowed peer pin(s): ${latentPins.join(', ')} (re-derived at the current override on reinstall)`);
   if (staleShieldcortex) console.log(`  - stale shieldcortex lib pin: ${String(deps.shieldcortex)} → ${selfVersion}`);
-  if (disabled) console.log('  - plugin is disabled in config (auto-disabled after a failed update)');
+  // r21 (Sol r19 N2): what was observed, not a cause it cannot prove.
+  if (disabled) console.log('  - the plugin\'s entry is disabled in config (`enabled: false`)');
 
   // 1. Backup the project manifest before touching it. r12: every write here
   //    creates a NEW file inside the verified folder (exclusive create, so
-  //    never through an existing name or link) after re-checking the target,
-  //    and the manifest is replaced by rename — which replaces the directory
-  //    entry and never follows a link at it. Any doubt or error refuses; there
-  //    is no fallback to a direct write.
+  //    never through an existing name or link), and the manifest is replaced
+  //    by rename — which replaces the directory entry and never follows a link
+  //    at it. Any doubt or error refuses; there is no fallback to a direct
+  //    write. r18: the gate runs before each write.
   const manifestPath = target.manifestPath;
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
-  const changed = (): ManagedPinRepairResult => ({ status: 'failed', message: 'The managed project changed while this repair was running (its folder moved, or its package.json was removed or replaced), so the manifest was not rewritten. Check it again: `shieldcortex doctor`.' });
-  // r13 (Sol): bind the read to the verified FILE. The type re-check alone let
-  // a different regular file (or the same inode rewritten) be replaced with
-  // bytes derived from the original — a lost update. Read once through a
-  // no-follow descriptor, parse from exactly those bytes, and before the
-  // backup and before the rename require the same file with the same bytes.
-  const fileChanged = (): ManagedPinRepairResult => ({ status: 'failed', message: 'The managed project\'s package.json changed while this repair was running; nothing was changed. Check it again: `shieldcortex doctor`.' });
-  let bound: BoundManifestRead;
-  let work: Record<string, unknown>;
-  try {
-    bound = readBoundManifest(manifestPath);
-    work = JSON.parse(bound.text) as Record<string, unknown>;
-  } catch {
-    return fileChanged();
-  }
-  // What was analysed above must be what is rewritten below.
-  if (JSON.stringify(work) !== JSON.stringify(manifest)) return fileChanged();
-  const workDeps = (typeof work.dependencies === 'object' && work.dependencies
-    ? work.dependencies
-    : {}) as Record<string, unknown>;
-  // Mode and owner from the bound read's own descriptor (r15, Jarvis 2).
-  const mode = bound.mode & 0o777;
-  const owner = { uid: bound.uid, gid: bound.gid };
-  try {
-    if (!managedManifestTargetStillHolds(target)) return changed();
-    if (!boundManifestUnchanged(manifestPath, bound)) return fileChanged();
-    createExclusive(`${manifestPath}.repair-backup-${ts}`, JSON.stringify(work, null, 2), mode, owner);
-    console.log(`  - safety backup: ${`${manifestPath}.repair-backup-${ts}`.replace(home, '~')}`);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return { status: 'failed', message: `Could not write a safety backup of the project manifest (${msg}), so nothing was changed.` };
-  }
-
-  // 2. Strip co-present (latent) pins from deps AND managedPeerDependencies so
-  //    the reinstall re-derives them at the CURRENT override version, then
-  //    advance the stale shieldcortex lib pin. `workDeps` is the same object the
-  //    strip mutates in place; shieldcortex is never override-shadowed so it
-  //    survives the strip.
-  stripManagedPinsFromManifest(work, latentPins);
-  if (staleShieldcortex && selfVersion) workDeps.shieldcortex = selfVersion;
-  work.dependencies = workDeps;
-  const tmp = path.join(target.projectDir, `.package.json.repair-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
-  let created = false;
-  try {
-    createExclusive(tmp, JSON.stringify(work, null, 2) + '\n', mode, owner);
-    created = true;
-    if (!managedManifestTargetStillHolds(target)) {
-      fs.unlinkSync(tmp);
-      return { ...changed(), message: `${changed().message} Backup left at ${manifestPath}.repair-backup-${ts}.` };
+  const backupPath = `${manifestPath}.repair-backup-${ts}`;
+  // PR A r13 (Sol r11 NIT): the late refusals keep the disabled fact and the
+  // read-only native hint the earlier refusals carry.
+  // r20 (Sol r18 SF2): the disabled entry as the latest gate saw it — "is
+  // disabled" only when that fresh sample still says so; otherwise it is
+  // reported as how this repair started.
+  // r21 (Sol r19 N2): the same fact on the missing-binary return and the
+  // after-rename gate refusal.
+  // r22 (Sol r20 SF3): the latest gate sample first — an entry disabled
+  // after this repair started is reported too.
+  // r23 (Sol r21 SF3): "it was enabled when this repair started" only when
+  // the preflight positively observed it enabled; from `not-registered` (or
+  // any other start) only the fresh disable is reported.
+  const disabledNow = (): string => (gatePolicy?.state === 'entry-disabled'
+    ? disabled
+      ? ' OpenClaw config also disables the plugin.'
+      : policy.state === 'enabled'
+        ? ' OpenClaw config now disables the plugin (it was enabled when this repair started).'
+        : ' OpenClaw config now disables the plugin.'
+    : disabled
+      ? ' OpenClaw config disabled the plugin when this repair started.'
+      : '');
+  const lateFacts = (): string => `${disabledNow()} ${MANAGED_PIN_INSPECT_HINT}`;
+  // r21 (TARS B, Sol r19 SF1): after the read-back the backup is reported as
+  // where it was written and that this step did not remove it — never as a
+  // file that is there now.
+  const backupWritten = (): string => `written to ${backupPath} (this step did not remove it)`;
+  // r19 (Sol r17 SF1): the preflight's wording for "nothing was changed"
+  // once a state read saw side files appear (:2844), and the sentence later
+  // phases add to their own facts.
+  const nothingChanged = (): string => (stateTouched
+    ? 'the managed manifest and the installer were not touched (OpenClaw\'s state database may have gained side files while it was read)'
+    : 'nothing was changed');
+  const sideFilesNote = (): string => (stateTouched ? ' OpenClaw\'s state database may have gained side files while it was read.' : '');
+  // r18: a pre-write gate refusal, by phase. Before the backup nothing was
+  // changed; after it (before staging, or before the rename) the backup is
+  // kept and named and the manifest was not rewritten (r14, Sol r12 NIT).
+  // Inspection only. r19: `staged` — the staged replacement is not the file
+  // this run wrote.
+  // r21 (TARS B): what the held-descriptor cleanup of the staged file did.
+  const stagedCleanupNote = (c: CleanupOutcome | null): string => (c === null
+    ? ''
+    : c === 'removed'
+      ? ' The staged file this repair created was removed.'
+      : ` The staged file this repair created at ${tmp} could not be verified or removed; it may remain.`);
+  const refuseBeforeWrite = (
+    phase: 'before-backup' | 'before-stage' | 'before-rename',
+    d: GateDoubt | { kind: 'staged-differs' | 'staged-unverified'; why: string },
+    stagedCleanup: CleanupOutcome | null = null,
+  ): ManagedPinRepairResult => {
+    const backedUp = phase !== 'before-backup';
+    const facts = `${stagedCleanupNote(stagedCleanup)}${sideFilesNote()}${lateFacts()}`;
+    const kept = `the manifest was not rewritten. A safety backup of the contents read earlier was ${backupWritten()}.`;
+    const tail = (): string => `${backedUp ? kept : `${nothingChanged()}.`} Check it again: \`shieldcortex doctor\`.${backedUp ? facts : lateFacts()}`;
+    if (d.kind === 'staged-differs') {
+      return { status: 'failed', message: `The staged replacement of the managed project's package.json is not the file this repair wrote (it was replaced or changed), so ${tail()}` };
     }
-    if (!boundManifestUnchanged(manifestPath, bound)) {
-      fs.unlinkSync(tmp);
-      return { ...fileChanged(), message: `${fileChanged().message} A safety backup of the contents read earlier is at ${manifestPath}.repair-backup-${ts}.` };
+    if (d.kind === 'staged-unverified') {
+      return { status: 'failed', message: `The staged replacement of the managed project's package.json could not be verified as the file this repair wrote, so ${tail()}` };
+    }
+    if (d.kind === 'rebind') {
+      return { status: 'failed', message: `This repair could not rebind the managed project (${d.why}), so ${tail()}` };
+    }
+    if (d.kind === 'target') {
+      return { status: 'failed', message: d.outcome === 'differs'
+        ? `The managed project changed while this repair was running (${d.what ?? ''}), so ${tail()}`
+        : `The managed project could not be re-verified while this repair was running (${d.what ?? ''}), so ${tail()}` };
+    }
+    if (d.kind === 'bytes') {
+      return { status: 'failed', message: d.outcome === 'differs'
+        ? `The managed project's package.json changed while this repair was running${d.what ? ` (${d.what})` : ''}; ${tail()}`
+        : `The managed project's package.json could not be re-verified while this repair was running (it could not be read again); ${tail()}` };
+    }
+    const lead = 'outcome' in d && d.outcome === 'differs' ? 'What this repair checked before it no longer holds' : 'This repair could not re-verify what it checked before';
+    return { status: 'failed', message: `${lead}, so ${backedUp ? 'the manifest was not rewritten' : nothingChanged()}: ${d.why}.${backedUp ? ` A safety backup of the contents read earlier was ${backupWritten()}.${stagedCleanupNote(stagedCleanup)}${sideFilesNote()}` : ''}${lateFacts()}` };
+  };
+  // r13 (Sol) → r18 (Sol r16 B1): what is rewritten derives from exactly the
+  // bytes the preflight judged (its first no-follow read); the backup IS
+  // those bytes. r29 (Sol r27 SF1): the replacement is prepared by the one
+  // decision Doctor's offer also makes (prepareManagedReplacement: strip,
+  // advance the stale lib pin, serialize, cap; any throw or an over-cap
+  // result is a fixed-text refusal), before the before-backup gate, which
+  // then runs immediately before the backup is written.
+  const prepared = prepareManagedReplacement(original.text, selfVersion, MANAGED_FILE_MAX_BYTES);
+  if (!prepared.ok) {
+    return { status: 'failed', message: `${prepared.reason[0].toUpperCase()}${prepared.reason.slice(1)}, so ${nothingChanged()}.${lateFacts()}` };
+  }
+  // r17: the exact bytes written, kept in memory; after the rename the gate
+  // requires the manifest to still hold them before every child.
+  const writtenText = prepared.text;
+  const beforeBackup = sideEffectGate('before-backup');
+  if (beforeBackup) return refuseBeforeWrite('before-backup', beforeBackup);
+  writtenSha256 = createHash('sha256').update(writtenText, 'utf-8').digest('hex');
+  // Mode and owner from the bound read's own descriptor (r15, Jarvis 2).
+  const mode = original.mode & 0o777;
+  const owner = { uid: original.uid, gid: original.gid };
+  // r21 (TARS A): the backup's creating descriptor is held through the
+  // read-back. Only a create that failed while writing, with that descriptor
+  // still held, may remove it; once it is written and read back (or the
+  // read-back fails) this step never removes it.
+  let backupHeld: HeldFile;
+  try {
+    backupHeld = createHeld(backupPath, original.bytes, mode, owner);
+  } catch (err) {
+    // r20 → r21 (TARS B): only what is guaranteed, and the cleanup as it was.
+    const msg = err instanceof Error ? err.message : String(err);
+    const note = !(err instanceof ExclusiveCreateFailure)
+      ? ''
+      : err.cleanup === 'removed'
+        ? ' The partial backup file this repair created was removed.'
+        : ` The backup file this repair created at ${backupPath} could not be verified or removed; it may remain (it may be a partial backup).`;
+    return { status: 'failed', message: `Could not write a safety backup of the project manifest (${msg}); no managed rewrite and no child ran.${note}${sideFilesNote()}${lateFacts()}` };
+  }
+  // r18: the backup must read back as exactly the original bytes. r21: and
+  // as the file this run created (the held descriptor's dev + inode).
+  // r22 (Sol r20 SF2/B2): the outcome says which was observed — another
+  // file (exact identity), other bytes, or no read at all.
+  let readBack: 'same' | 'identity-differs' | 'bytes-differ' | 'unverifiable';
+  try {
+    // r27: the same admission predicate; a refusal is "could not be read back".
+    const again = readBoundExact(backupPath, managedSelectedCopyPackageId(evidence.selected));
+    readBack = !sameFileId(again, backupHeld) ? 'identity-differs' : again.sha256 !== original.sha256 ? 'bytes-differ' : 'same';
+  } catch {
+    readBack = 'unverifiable';
+  }
+  // Closed after the read-back; nothing removes the backup from here on.
+  let backupCloseFailed = false;
+  backupHeld.closed = true;
+  try { fs.closeSync(backupHeld.fd); } catch { backupCloseFailed = true; }
+  if (readBack !== 'same') {
+    const seen = readBack === 'identity-differs'
+      ? 'it read back as a different file from the one this repair created'
+      : readBack === 'bytes-differ'
+        ? 'it did not read back as the bytes read earlier'
+        : 'it could not be read back';
+    return { status: 'failed', message: `The safety backup written to ${backupPath} could not be verified (${seen}), so the manifest was not rewritten and no child ran; this step did not remove it.${sideFilesNote()}${lateFacts()}` };
+  }
+  if (backupCloseFailed) {
+    return { status: 'failed', message: `The safety backup could not be finished (closing it failed), so the manifest was not rewritten and no child ran. It was ${backupWritten()}.${sideFilesNote()}${lateFacts()}` };
+  }
+  // r19 (Opus r17 NIT-2): the shared home-relative display (symlink-safe).
+  console.log(`  - safety backup: ${homeRelativePath(home, backupPath)}`);
+
+  // (Step 2, the strip and the replacement bytes, ran before the backup: r28.)
+  const tmp = path.join(target.projectDir, `.package.json.repair-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+  // r19 (Sol r17 B1): staging is a side effect in the live project too —
+  // the full gate runs before the staged file is created.
+  const beforeStage = sideEffectGate('before-stage');
+  if (beforeStage) return refuseBeforeWrite('before-stage', beforeStage);
+  // r21 (TARS A, Sol r19 B1): the staged file's creating descriptor is held
+  // for its whole life here — the gate, the staged-file check, the rename
+  // decision and any cleanup — and closed only after the last of them.
+  // Cleanup removes the name only through `removeHeld` (the name's lstat
+  // equals fstat of the held descriptor, a regular file); never after a close.
+  let stagedHeld: HeldFile | null = null;
+  const cleanupStage = (): CleanupOutcome => {
+    if (!stagedHeld) return 'not-removed-unverified';
+    const outcome = removeHeld(tmp, stagedHeld);
+    closeHeld(stagedHeld);
+    return outcome;
+  };
+  try {
+    stagedHeld = createHeld(tmp, writtenText, mode, owner);
+    const beforeRename = sideEffectGate('before-rename');
+    if (beforeRename) return refuseBeforeWrite('before-rename', beforeRename, cleanupStage());
+    // The file about to be committed is the one this run staged: the name's
+    // lstat is the held descriptor's file (dev + inode, regular), and a bound
+    // read of it is that same file holding exactly the bytes written.
+    // r21 (TARS B): `differs` only for an observed mismatch; any error, or a
+    // doubt about the held descriptor itself, is `unverifiable`.
+    // r22 (Sol r20 B2): every identity here is exact (`BigIntStats`).
+    let stagedVerdict: Recheck;
+    try {
+      const mine = fdId(stagedHeld.fd);
+      const named = nameStat(tmp);
+      if (!sameFileId(mine, stagedHeld)) {
+        stagedVerdict = 'unverifiable';
+      } else if (named.isSymbolicLink() || !named.isFile() || !sameFileId(named, mine)) {
+        stagedVerdict = 'differs';
+      } else {
+        // r27: the same admission predicate (one link, capped, not the copy's file).
+        const read = readBoundExact(tmp, managedSelectedCopyPackageId(evidence.selected));
+        stagedVerdict = sameFileId(read, mine) && read.sha256 === writtenSha256 ? 'same' : 'differs';
+      }
+    } catch (err) {
+      stagedVerdict = err instanceof ManagedAdmissionRefused ? 'differs' : 'unverifiable';
+    }
+    if (stagedVerdict !== 'same') {
+      return refuseBeforeWrite('before-rename', { kind: stagedVerdict === 'differs' ? 'staged-differs' : 'staged-unverified', why: '' }, cleanupStage());
     }
     fs.renameSync(tmp, manifestPath);
+    // Renamed: no decision about the staged name remains. r22 (Sol r20 SF2):
+    // a failed close is reported, and no removal is attempted.
+    if (!closeHeld(stagedHeld)) console.log('  - the rename completed; closing the staged file failed (no removal attempted)');
   } catch (err) {
-    if (created) {
-      try { fs.unlinkSync(tmp); } catch { /* already gone */ }
-    }
+    // A create that failed while writing did its own held cleanup; any later
+    // error (the rename) is cleaned up here with the descriptor still held.
+    // A failed open created nothing.
+    const cleanup: CleanupOutcome | null = err instanceof ExclusiveCreateFailure
+      ? err.cleanup
+      : stagedHeld && !stagedHeld.closed
+        ? cleanupStage()
+        : stagedHeld
+          ? 'not-removed-unverified'
+          : null;
     const msg = err instanceof Error ? err.message : String(err);
-    return { status: 'failed', message: `Could not write the project manifest (${msg}). Backup left at ${manifestPath}.repair-backup-${ts}.` };
+    return { status: 'failed', message: `Could not write the project manifest (${msg}); the manifest was not rewritten and no child ran. A safety backup of the contents read earlier was ${backupWritten()}.${stagedCleanupNote(cleanup)}${sideFilesNote()}${lateFacts()}` };
   }
 
   // 3. Resolve the openclaw binary.
   const openclawBin = resolveBin();
   if (!openclawBin) {
-    return { status: 'failed', message: 'Manifest reconciled, but `openclaw` is not on PATH to reinstall. Run `' + installCommand + '` then `openclaw gateway restart`.' };
+    // r19 (Sol r17 SF2 / Opus r17 NIT-1): no gate can run without the
+    // binary, so no install or restart is prescribed — inspection only.
+    return { status: 'failed', message: `Manifest reconciled, but \`openclaw\` is not on PATH to reinstall, so the reinstall did not run and nothing was checked again. Files were changed by this run (the managed manifest was rewritten); the manifest backup was ${backupWritten()}.${sideFilesNote()}${disabledNow()} Once \`openclaw\` is on PATH: ${MANAGED_PIN_INSPECT_HINT}` };
   }
-  const spawnEnv = openClawChildEnv({}, home);
+  // `spawnEnv` was fixed before the pre-checks (r5); every child below uses it.
 
-  // 4. Re-enable if it was auto-disabled.
+  // 4. Re-enable if it was auto-disabled. PR A (F5): its result is kept — a
+  //    failed enable is never reported as "re-enabled" (checked at the end,
+  //    after the reinstall, together with a fresh read of the config).
+  // r17: what this run has already changed, for an after-rename gate refusal
+  // (the backup is kept; inspection only; no further child runs).
+  let enableRan = false;
+  let firstInstallRan = false;
+  let enableFailed: string | null = null;
+  // r21 (Sol r19 N2): a child that could not start was attempted, not run.
+  // r22 (Sol r20 SF3): one that started and timed out may have made changes.
+  let enableNotStarted = false;
+  let enableTimedOut = false;
+  // r23 (Sol r21 SF2 / Opus r21 SF-2): launch evidence is a positive pid. A
+  // child that started and was then stopped for another error (ENOBUFS: its
+  // output passed the buffer limit) may have made changes too.
+  let enableStopped: string | null = null;
+  const enableStartedText = (): string => (enableTimedOut
+    ? 'started and timed out (it may have made changes)'
+    : `started and was stopped (${enableStopped}); it may have made changes`);
+  const refuseAfterRename = (blocked: string, d: GateDoubt): ManagedPinRepairResult => {
+    // r22 (Sol r20 SF1): "no longer holds" only for an observed difference.
+    const checked = d.outcome === 'differs' ? 'what this repair checked before it no longer holds' : 'this repair could not re-verify what it checked before';
+    const done = ['the managed manifest was rewritten'];
+    // r18 (Opus r16 NIT-2): a failed enable keeps its outcome.
+    if (enableRan) {
+      done.push(enableNotStarted
+        ? 'the enable was attempted (it could not start)'
+        : enableTimedOut || enableStopped !== null
+          ? `the enable ${enableStartedText()}`
+          : enableFailed !== null ? `the enable ran and failed (${enableFailed})` : 'the enable ran');
+    }
+    if (firstInstallRan) done.push('the first install attempt ran');
+    const doneText = done.length === 1 ? done[0] : `${done.slice(0, -1).join(', ')} and ${done[done.length - 1]}`;
+    const lead = firstInstallRan
+      ? `The first install attempt ran (OpenClaw refused its \`npm:\` source), but ${checked}, so ${blocked} did not run`
+      : enableRan
+        ? `\`openclaw plugins enable ${pluginId}\` ${enableNotStarted ? 'was attempted (it could not start)' : enableTimedOut || enableStopped !== null ? enableStartedText() : 'ran'}, but ${checked}, so ${blocked} did not run`
+        : `${checked[0].toUpperCase()}${checked.slice(1)}, so ${blocked} did not run`;
+    const why = d.kind === 'rebind' ? `this repair could not rebind the managed project (${d.why})` : d.why;
+    return { status: 'failed', message: `${lead}: ${why}. Files were changed by this run (${doneText}); the manifest backup was ${backupWritten()}.${sideFilesNote()}${disabledNow()} ${MANAGED_PIN_INSPECT_HINT}` };
+  };
   if (disabled) {
-    runOpenClaw(openclawBin, ['plugins', 'enable', pluginId], { env: spawnEnv, timeout: 30000 });
+    const d = sideEffectGate('after-rename');
+    if (d) return refuseAfterRename(`\`openclaw plugins enable ${pluginId}\` and the reinstall`, d);
+    enableRan = true;
+    const enabled = runOpenClaw(openclawBin, ['plugins', 'enable', pluginId], { env: spawnEnv, timeout: 30000 });
+    if (enabled.status !== 0) {
+      // Fixed text only: the child's output can carry host text.
+      // r22 (Sol r20 SF3): the shared classifier — a timeout is a child that
+      // started; only a spawn error without a timeout could not start.
+      // r23 (Sol r21 SF2): "could not start" only without a pid (spawn
+      // ENOENT / EACCES); a pid with another error started and was stopped.
+      const outcome = spawnOutcome(enabled);
+      const started = typeof enabled.pid === 'number' && enabled.pid > 0;
+      enableTimedOut = outcome.timedOut === true;
+      enableNotStarted = !!enabled.error && !enableTimedOut && !started;
+      if (enabled.error && !enableTimedOut && started) {
+        enableStopped = (enabled.error as NodeJS.ErrnoException).code === 'ENOBUFS' ? 'output limit' : 'an error';
+      }
+      enableFailed = enableNotStarted
+        ? 'it could not be run'
+        : enableTimedOut
+          ? 'it started and timed out; it may have made changes'
+          : enableStopped !== null
+            ? `it started and was stopped (${enableStopped}); it may have made changes`
+            : outcome.signal ? `stopped by ${outcome.signal}` : `exit ${String(outcome.exitCode)}`;
+    }
+    // r16 (Sol r14 SF1) → r17: the enable child reads fresh metadata and can
+    // write the config (an operator can edit it meanwhile too); the gate
+    // below judges everything again before the forced install.
   }
 
   // 5. Reinstall so OpenClaw recomputes a consistent manifest (re-derives the
   //    stripped pins at the override version — no more drift).
-  console.log(`  - reinstalling: ${installCommand}`);
+  //    r17: every install child — the first one and the shared launcher's one
+  //    bare-spec retry — goes through the gate first. A refusal returns a
+  //    marker in place of a child result: on the first launch it counts as
+  //    success to the shared launcher (so no retry is considered), on the
+  //    retry it is the result. Either way no child runs after it.
+  //    r18: the install command is printed only once its gate passed.
+  const gate: { doubt: GateDoubt | null } = { doubt: null };
+  const gatedResult = { status: 0, stdout: '', stderr: '', signal: null } as unknown as SpawnSyncReturns<string>;
   const { result: reinstall, args: ranArgs } = runWithNpmSourceFallbackSync(
     realtimePluginInstallArgs(pin),
-    (args) => runOpenClaw(openclawBin, args, { env: spawnEnv, timeout: 180000 }),
-    (r) => (r.status === 0 ? null : spawnOutcome(r)),
+    (args) => {
+      const d = sideEffectGate('after-rename');
+      if (d) {
+        gate.doubt = d;
+        return gatedResult;
+      }
+      if (!firstInstallRan) console.log(`  - reinstalling: ${installCommand}`);
+      const r = runOpenClaw(openclawBin, args, { env: spawnEnv, timeout: 180000 });
+      firstInstallRan = true;
+      return r;
+    },
+    (r) => (r === gatedResult || r.status === 0 ? null : spawnOutcome(r)),
     bareRetryBudget,
   );
+  if (gate.doubt !== null) {
+    return refuseAfterRename(firstInstallRan ? 'the retry with the bare package name' : 'the reinstall', gate.doubt);
+  }
   if (reinstall.status !== 0) {
     const out = `${reinstall.stderr ?? ''}${reinstall.stdout ?? ''}`.trim().split('\n').slice(-4).join('\n');
-    return { status: 'failed', message: `Reinstall failed after reconciling the manifest:\n${out}\nManifest backup: ${manifestPath}.repair-backup-${ts}` };
+    return { status: 'failed', message: `Reinstall failed after reconciling the manifest:\n${out}\nThe manifest backup was ${backupWritten()}.` };
   }
   // Exit 0 is not the pinned build: the copy OpenClaw SELECTED must be the
   // pin (#1109 round 2 — not the highest version anywhere on disk).
-  const landed = landedVersionVerdict(readSelectedRealtimePluginVersion(home), pin);
+  // PR A r3 (Sol B3): ONE sample of which copy OpenClaw selects backs both
+  // the version check and the pin check — no second read of the selection
+  // between them.
+  // PR A r10 (Sol BLOCKER 3): the scope is judged AGAIN after the children
+  // exit — the whole decision (homes, the four selectors, the startup files,
+  // the container key), not the object from before the install. The pinned
+  // children say where they ran; they are not evidence that the host still
+  // meets the envelope. Files have changed by now, so this is a failure with
+  // the backup kept, never "nothing was changed".
+  const scopeAfter = resolveManagedPinScope(home);
+  if (scopeAfter.state !== 'ok') {
+    const why = scopeAfter.state === 'unknown' ? scopeAfter.text : 'OpenClaw is no longer detected for this home';
+    return { status: 'failed', message: `Reinstall exited 0, but the managed pins could not be checked afterwards: ${why}. Files were changed by this run; the manifest backup was ${backupWritten()}. ${MANAGED_PIN_INSPECT_HINT}` };
+  }
+  // r5: one snapshot of the same effective config backs the post-install
+  // selection AND the post-install policy below.
+  const pinConfigAfter = readManagedPinConfig(home, scopeAfter);
+  const sample = readManagedPinReplacementEvidence(home, pinConfigAfter);
+  const policyAfter = realtimePluginPolicyFrom(pinConfigAfter);
+  // PR A r11 (Sol r9 SHOULD-FIX 1): when the envelope re-check after the
+  // install is not `ok` (which copy OpenClaw selects is unknown: config, load
+  // paths, state backend, index), the run reports what it changed, keeps the
+  // backup, keeps any policy fact the fresh config states (an exclusion or a
+  // disabled entry), and gives only the read-only inspection hint — never a
+  // forced reinstall or a policy change. The version advice below is given
+  // only once the selection AND the policy are positively known.
+  const policyFact = policyAfter.state === 'excluded' || policyAfter.state === 'entry-disabled'
+    ? ` Also, ${notEnabledText(policyAfter, configLabel)}.`
+    : '';
+  const changedNote = `Files were changed by this run (the managed manifest was rewritten and the reinstall ran); the manifest backup was ${backupWritten()}.`;
+  const inspectAfter = `${changedNote} ${MANAGED_PIN_INSPECT_HINT}`;
+  if (sample.selected.state === 'unknown') {
+    return { status: 'failed', message: `Reinstall exited 0, but could not tell which copy OpenClaw selected — ${sample.selected.why}.${policyFact} ${inspectAfter}` };
+  }
+  // PR A r12 (Sol r10 SF1): a policy that cannot be read after the install is
+  // the same doubt — no enable or config advice for a config it cannot read.
+  if (policyAfter.state === 'unknown') {
+    return { status: 'failed', message: `Reinstall exited 0, but the plugin's policy could not be checked afterwards: OpenClaw config could not be checked (${policyAfter.text}). ${inspectAfter}` };
+  }
+  const landed = landedVersionVerdict(selectedRealtimePluginVersion(sample.selected), pin);
+
+  // 6. Verify no residual drift. PR A (F6): in the managed manifest of the
+  //    copy OpenClaw now selects, read tri-state — a manifest that is missing,
+  //    cannot be read, or is not that project's own regular file is "not
+  //    verified", never "no residual drift"; nor is any other project's.
+  //    r12 (Sol r10 SF1): judged BEFORE any version advice, and on the doubt
+  //    path (what changed, the backup, the known policy fact, inspection only).
+  const after = readSelectedManagedManifest(home, sample);
+  if (after.state !== 'present' || after.source !== 'selected') {
+    const why = after.state === 'unknown' && after.why === 'manifest'
+      ? `the package.json of the managed project holding the copy OpenClaw selected ${after.reason}`
+      : after.state === 'absent' && after.why === 'no-manifest'
+        ? 'the managed project holding the copy OpenClaw selected has no package.json'
+        : after.state === 'absent' && after.why === 'not-managed'
+          ? 'the copy OpenClaw selected is not in a managed npm project'
+          // r27 (Sol r25 SHOULD-FIX): a KNOWN selection whose managed project
+          // could not be verified (a position outside OpenClaw's layout, a
+          // real path that could not be read) says so — not "which copy".
+          : after.state === 'unknown' && after.why === 'project' && after.source === 'selected'
+            ? `OpenClaw's selected copy is known, but its managed project could not be verified: ${after.reason}`
+            : 'could not tell which copy OpenClaw selected, so which managed project to check is unknown';
+    const lead = landed.ok ? `Reinstall landed v${landed.version}` : 'Reinstall exited 0';
+    // Path-free (as before r12): "beside it", not the backup's path.
+    return { status: 'failed', message: `${lead}, but the managed pins could not be verified afterwards: ${why}.${policyFact} Files were changed by this run (the managed manifest was rewritten and the reinstall ran); the manifest backup from this run was written beside it (this step did not remove it). ${MANAGED_PIN_INSPECT_HINT}` };
+  }
+  // r11/r12: the reinstall advice for a wrong version only for a known
+  // selection (above), a verified project (above) and an enabling policy.
   if (!landed.ok) {
-    return { status: 'failed', message: `Reinstall exited 0, but ${landed.summary}. Run \`openclaw ${ranArgs.join(' ')}\` then \`openclaw gateway restart\`. Manifest backup: ${manifestPath}.repair-backup-${ts}` };
+    if (policyAfter.state !== 'enabled') {
+      const policyWhy = policyFact !== '' ? policyFact : ` Also, ${notEnabledText(policyAfter, configLabel)}.`;
+      return { status: 'failed', message: `Reinstall exited 0, but ${landed.summary}.${policyWhy} ${inspectAfter}` };
+    }
+    return { status: 'failed', message: `Reinstall exited 0, but ${landed.summary}. Run \`openclaw ${ranArgs.join(' ')}\` then \`openclaw gateway restart\`. The manifest backup was ${backupWritten()}.` };
+  }
+  // PR A r24 (TARS design): `healed` certifies the copy OpenClaw now selects
+  // — only one whose metadata equals this CLI's own plugin exactly.
+  const certification = managedSelectionCertification(sample.selected);
+  if (!certification.exact) {
+    return { status: 'failed', message: `Reinstall landed v${landed.version}, but the copy OpenClaw selects could not be certified: ${certification.why}.${policyFact} ${inspectAfter}` };
+  }
+  const residual = findEoverrideRiskPins(after.manifest);
+  if (residual.length > 0) {
+    // PR A r13 (Sol r11 NIT): a known exclusion is reported here too.
+    const excludedNow = policyAfter.state === 'excluded' ? ` Also, ${notEnabledText(policyAfter, configLabel)}.` : '';
+    return { status: 'failed', message: `Reinstall succeeded but pins still drift: ${residual.map((r) => r.name).join(', ')}.${excludedNow} The manifest backup was ${backupWritten()}.` };
   }
 
-  // 6. Verify no residual drift.
-  const after = readRealtimeProjectManifest(home);
-  const residual = after ? findEoverrideRiskPins(after) : [];
-  if (residual.length > 0) {
-    return { status: 'failed', message: `Reinstall succeeded but pins still drift: ${residual.map((r) => r.name).join(', ')}. Backup: ${manifestPath}.repair-backup-${ts}` };
+  // 7. PR A (F5): the plugin must be enabled now. PR A r3/r4 (Sol B1/B2):
+  //    on POSITIVE registration, read after the reinstall with the same
+  //    snapshot semantics as the pre-check — a failed enable, a config that is
+  //    gone, empty, has no entry for the plugin, still disables it, excludes
+  //    it by policy, or cannot be read is not a heal. (The pre-check already
+  //    refused a policy exclusion, so this never certifies an install that
+  //    overrode one.)
+  if (enableFailed !== null || policyAfter.state !== 'enabled') {
+    // r12 (Sol r10 SF1): a known exclusion in the fresh config is reported
+    // as such even when the enable also failed — never enable advice then.
+    const policyBlock = policyAfter.state === 'excluded';
+    const why = policyBlock
+      ? `${notEnabledText(policyAfter, configLabel)}${enableFailed !== null ? `; \`openclaw plugins enable ${pluginId}\` also failed (${enableFailed})` : ''}`
+      : enableFailed !== null
+        ? `\`openclaw plugins enable ${pluginId}\` failed (${enableFailed})`
+        : notEnabledText(policyAfter, configLabel);
+    const next = policyBlock
+      ? `Change ${configLabel} if the plugin should load, then \`openclaw gateway restart\`, then \`shieldcortex doctor\` to confirm.`
+      : `Run \`openclaw plugins enable ${pluginId}\`, then \`openclaw gateway restart\`, then \`shieldcortex doctor\` to confirm.`;
+    return { status: 'failed', message: `Reconciled the pins and the plugin is at v${landed.version}, but it is not confirmed enabled: ${why}. ${next}` };
   }
 
   const parts = [`Reconciled ${latentPins.length} override-shadowed pin(s)`];
@@ -2953,6 +3808,28 @@ export async function repairOpenClawManagedPins(
   return { status: 'healed', message: `${parts.join(', ')}. Restart to load it: openclaw gateway restart` };
 }
 
+/** r22 (Sol r20 SF1): the first bind could not inspect the manifest (an lstat / realpath error) — a doubt, not an observed file type. */
+const MANIFEST_UNVERIFIABLE_REFUSAL = 'The managed project\'s package.json in the folder holding the copy OpenClaw selected could not be verified as a plain file (it could not be inspected)';
+
+/** r12 refusal text for a manifest that is not the selected project's own regular file. */
+const MANIFEST_NOT_PLAIN_REFUSAL = 'The managed project\'s package.json is not a plain file in the folder holding the copy OpenClaw selected (it is a link, or not a regular file)';
+
+/** PR A r3/r4 (Sol B1): why a post-install policy snapshot is not positive registration. */
+function notEnabledText(p: RealtimePluginPolicy, configLabel: string): string {
+  switch (p.state) {
+    case 'unknown': return `OpenClaw config could not be checked (${p.text})`;
+    case 'entry-disabled': return 'OpenClaw config still disables the plugin';
+    case 'excluded': return `OpenClaw's plugin policy excludes it (${POLICY_EXCLUSION_TEXT[p.by]}), which repair does not override`;
+    case 'not-registered':
+      return p.why === 'no-config'
+        ? `${configLabel} is missing, so nothing registers the plugin`
+        : p.why === 'no-entry'
+          ? 'OpenClaw config has no entry for the plugin'
+          : 'OpenClaw config neither enables nor allow-lists the plugin';
+    default: return 'OpenClaw config does not enable the plugin';
+  }
+}
+
 export async function repairOpenClawPlugin(): Promise<void> {
   const home = resolveUserHome();
   const openclawDir = path.join(home, '.openclaw');
@@ -2960,6 +3837,19 @@ export async function repairOpenClawPlugin(): Promise<void> {
   const pluginId = 'shieldcortex-realtime';
 
   if (!fs.existsSync(openclawDir)) {
+    // PR A r6 (envelope a): with a moved OpenClaw scope, a missing default
+    // ~/.openclaw is not proof there is nothing to repair — the managed-pin
+    // step (only) reports "could not be checked" and the command exits 1. The
+    // rest of this early exit is unchanged. PR A r7 (Opus SHOULD-FIX-1): only
+    // an explicit non-default OPENCLAW_* override does this; homes that merely
+    // disagree (sudo, a root shell) keep main's early exit and exit code.
+    const scope = resolveManagedPinScope(home);
+    if (scope.state === 'unknown' && scope.cause === 'override') {
+      const pinResult = await repairOpenClawManagedPins(home);
+      console.log(`  ✗ ${pinResult.message}`);
+      console.log('');
+      process.exitCode = 1;
+    }
     console.log('OpenClaw not detected (~/.openclaw missing). Nothing to repair.');
     return;
   }
