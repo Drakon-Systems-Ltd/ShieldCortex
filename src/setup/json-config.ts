@@ -16,6 +16,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import { randomBytes } from 'crypto';
 import { execSync } from 'child_process';
 import { withOwnConfigWrite } from '../audit/agent-config-watch-own-write.js';
 
@@ -109,6 +110,116 @@ function writeJsonConfigWithBackupRaw(filePath: string, data: unknown): string {
       /* best-effort cleanup */
     }
     throw err;
+  }
+}
+
+/** Where a contained JSON write lands; see writeJsonFileContained. */
+export interface ContainedJsonWrite {
+  /** The file to replace: a regular file or an absent name, never a link. */
+  readonly file: string;
+  /** The single-generation backup name, in a directory the caller has validated. */
+  readonly backup: string;
+  /**
+   * Test seam only: the staging name to create. Production leaves it unset and
+   * gets a random name; either way it is created exclusively.
+   */
+  readonly stagingName?: string;
+}
+
+/**
+ * Write JSON over `spec.file` without opening any pre-existing path for
+ * writing.
+ *
+ * - The new content goes to a staging file created exclusively (O_CREAT |
+ *   O_EXCL, so an existing name, link or not, is refused, never followed) with
+ *   a random name in the directory of `spec.file`, and is renamed over it.
+ * - The backup is written the same way, to its own exclusive staging file, and
+ *   renamed over `spec.backup`. A rename replaces whatever directory entry was
+ *   at the backup name (a link included) and never writes through it.
+ * - The caller resolves and validates the directories first; this function
+ *   does not follow `spec.file` if it is a link (it refuses).
+ *
+ * Returns the exact text written. Not atomic against a same-user process that
+ * swaps a directory between the caller's check and the rename: Node has no
+ * directory-handle-relative calls to rule that out.
+ */
+export function writeJsonFileContained(spec: ContainedJsonWrite, data: unknown): string {
+  refuseUnsafeBackupName(spec);
+  let existing: Buffer | null = null;
+  let mode = 0o666;
+  try {
+    const st = fs.lstatSync(spec.file);
+    if (!st.isFile()) {
+      throw new Error(`ShieldCortex: refusing to write ${spec.file} — it is not a regular file`);
+    }
+    existing = fs.readFileSync(spec.file);
+    mode = st.mode & 0o777;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  if (existing !== null) {
+    renameFromExclusiveStaging(spec.backup, existing, mode, undefined);
+  }
+  const out = JSON.stringify(data, null, 2) + '\n';
+  renameFromExclusiveStaging(spec.file, out, mode, spec.stagingName);
+  return out;
+}
+
+/**
+ * Checked before either file is touched. The backup must be a different
+ * destination from the file (same path, or the same directory entry on a
+ * case-insensitive filesystem or through a hard link): otherwise the final
+ * rename would replace the backup just made and leave no pre-write copy. A
+ * directory at the backup name is refused with a plain message rather than a
+ * raw rename error. Both apply only when a backup will be written, that is
+ * when the file exists; a fresh install writes no backup and is not refused.
+ */
+function refuseUnsafeBackupName(spec: ContainedJsonWrite): void {
+  if (path.resolve(spec.file) === path.resolve(spec.backup)) {
+    throw new Error(`ShieldCortex: refusing to write ${spec.file} — its backup name ${spec.backup} is the same file, so no backup could be kept; nothing was written`);
+  }
+  let file: fs.Stats;
+  try {
+    file = fs.lstatSync(spec.file);
+  } catch {
+    return; // no file yet, so no backup is written
+  }
+  let backup: fs.Stats;
+  try {
+    backup = fs.lstatSync(spec.backup);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw err;
+  }
+  if (backup.isDirectory()) {
+    throw new Error(`ShieldCortex: refusing to write ${spec.file} — ${spec.backup} is a directory, so no backup can be kept there; move it aside and run this again. Nothing was written`);
+  }
+  if (file.dev === backup.dev && file.ino === backup.ino) {
+    throw new Error(`ShieldCortex: refusing to write ${spec.file} — its backup name ${spec.backup} is the same file, so no backup could be kept; nothing was written`);
+  }
+}
+
+function renameFromExclusiveStaging(dest: string, content: string | Buffer, mode: number, name: string | undefined): void {
+  const staging = path.join(
+    path.dirname(dest),
+    name ?? `.${path.basename(dest)}.${randomBytes(12).toString('hex')}.shieldcortex-staging`,
+  );
+  // 'wx' = O_CREAT | O_EXCL: fails on any existing name, and does not follow a link there.
+  const fd = fs.openSync(staging, 'wx', mode);
+  let created = true;
+  try {
+    try {
+      fs.writeFileSync(fd, content); // with an fd: writes it all, at the start of our new file
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(staging, dest);
+    created = false;
+  } finally {
+    if (created) {
+      try { fs.unlinkSync(staging); } catch { /* best-effort cleanup of our own staging file */ }
+    }
   }
 }
 

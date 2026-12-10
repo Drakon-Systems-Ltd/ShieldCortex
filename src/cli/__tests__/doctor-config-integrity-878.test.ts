@@ -193,8 +193,9 @@ const EXEMPT: Record<string, string> = {
   checkSchema: 'SQLite only',
   checkWritePath: 'SQLite round-trip only (migrations module reaches no config reader)',
   checkSemanticCoverage: 'embedding model cache + SQLite only',
-  checkHooks: 'Claude settings.json and hook-name constants only',
+  checkHooks: 'Claude settings.json, hook-name constants and the claude binary version only',
   checkHookTimeouts: 'hook-timeout constants only',
+  checkHookFailurePolicy: 'Claude settings.json, hook onFailure constants, the claude binary version and the policy lock file only',
   checkRecallLanePin: 'process.env only',
   checkRecallRepetition: 'recall history only',
   checkMemoryCaptureDist: 'checks dist exports exist; calls nothing that reads config',
@@ -225,7 +226,7 @@ const EXEMPT: Record<string, string> = {
   checkAttestationCoverage: 'SQLite only',
   checkStaleShieldCortexCopies: 'install-copy scan only',
   checkClaudeCodeVersion: 'claude binary version only',
-  checkOptionalMlStack: 'package resolve and resolved module file stat only, no config.json read',
+  checkOptionalMlStack: 'package resolve, resolved module file stat, onnxruntime-node resolve + binding stat only, no config.json read',
   checkModelCache: 'model cache directory only',
 };
 

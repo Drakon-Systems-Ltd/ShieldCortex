@@ -348,8 +348,33 @@ export interface ToolCallContext {
   /** The gateway session this call belongs to (#233). Used to look up a
    *  conversation-level taint; absent means no escalation, never a default. */
   sessionId?: string;
+  /** #854: the host's session KEY (ctx.sessionKey), distinct from the
+   *  ephemeral sessionId. The lease plane reads the host's own session store
+   *  by it to prove a cross-plane pairing; absent means unproven, never a
+   *  default. */
+  sessionKey?: string;
   /** #648: the OpenClaw agent making the call, for the card's WHO line. */
   agentId?: string;
+}
+
+/** #227: what the session-lease gate returns for a scoped call. */
+export interface ActionLeaseGateResult {
+  scope: string;
+  decision: { verdict: string; reason: string };
+  acquired?: boolean;
+  /** Tamper evidence: the ledger hash changed. When two changes were seen
+   *  (#854: both gates of a cross-plane re-entry): `viaHash`, the hash in
+   *  between, when the second change started exactly where the first ended;
+   *  otherwise `later`, the second observation as seen (not joined). */
+  ledgerChanged?: { fromHash: string; viaHash?: string; toHash: string; later?: { fromHash: string; toHash: string } };
+  /** #854: on a `held` verdict, the hold that refused the call — the
+   *  generation (pid instance, namespaces, write token) a cross-plane proof
+   *  must re-confirm before re-entering it. Never echoed in a message. */
+  held?: {
+    holder: string; pid: number | null; pidNs?: string; timeNs?: string; pidStart?: number; token?: string; acquiredAtMs?: number;
+  };
+  /** #854: set only by a strict cross-plane re-entry that confirmed the proven hold unchanged. */
+  crossPlaneReentered?: true;
 }
 
 /**
@@ -1847,12 +1872,9 @@ interface InterceptorOptions {
     toolName: string,
     args: Record<string, unknown>,
     sessionId: string | undefined,
-  ) => {
-    scope: string;
-    decision: { verdict: string; reason: string };
-    acquired?: boolean;
-    ledgerChanged?: { fromHash: string; toHash: string };
-  } | null;
+    /** #854: the host session the call arrived on (ctx.sessionKey / agentId). */
+    host?: { sessionKey?: string; agentId?: string },
+  ) => ActionLeaseGateResult | null | Promise<ActionLeaseGateResult | null>;
   /** #227: release a lease this call minted early, when the guard then blocks
    *  the action. Best-effort; a hold self-heals at its TTL if this is absent.
    *  #854: `gate` is the object checkActionLease returned for this call, so
@@ -2507,18 +2529,27 @@ export function createInterceptor(
     // be unwired or throw). A freeze is a HARD control and must bind regardless
     // of the guard's own state; running it only after a successful evaluation
     // would let a frozen action through the guard-unavailable path. Unscoped
-    // calls return null and cost nothing; a THROW is treated as no-lease (a
-    // broken lease layer must not deny everything); state unreadability fails
-    // closed to 'unknown' inside the store.
-    let leaseGate: {
-      scope: string; decision: { verdict: string; reason: string };
-      acquired?: boolean; ledgerChanged?: { fromHash: string; toHash: string };
-    } | null = null;
+    // calls return null and cost nothing; a THROW (or a rejected promise) is
+    // treated as no-lease (a broken lease layer must not deny everything);
+    // state unreadability fails closed to 'unknown' inside the store. #854:
+    // the cross-plane proof that may follow a `held` verdict catches its own
+    // failures and resolves to that original refusal, so a failed proof can
+    // never reach this no-lease path.
+    let leaseGate: ActionLeaseGateResult | null = null;
     try {
-      leaseGate = options?.checkActionLease?.(context.toolName, context.arguments || {}, context.sessionId) ?? null;
+      leaseGate = (await options?.checkActionLease?.(context.toolName, context.arguments || {}, context.sessionId, {
+        ...(context.sessionKey ? { sessionKey: context.sessionKey } : {}),
+        ...(context.agentId ? { agentId: context.agentId } : {}),
+      })) ?? null;
       if (leaseGate?.ledgerChanged) {
         log.warn(
-          `[shieldcortex] DECISIONS.md changed since last read (${leaseGate.ledgerChanged.fromHash.slice(0, 12)} → ${leaseGate.ledgerChanged.toHash.slice(0, 12)}) — tamper evidence, review the ledger`,
+          `[shieldcortex] DECISIONS.md changed since last read (${leaseGate.ledgerChanged.fromHash.slice(0, 12)} → ` +
+          (leaseGate.ledgerChanged.viaHash ? `${leaseGate.ledgerChanged.viaHash.slice(0, 12)} → ` : '') +
+          `${leaseGate.ledgerChanged.toHash.slice(0, 12)}` +
+          (leaseGate.ledgerChanged.later
+            ? `; then ${leaseGate.ledgerChanged.later.fromHash.slice(0, 12)} → ${leaseGate.ledgerChanged.later.toHash.slice(0, 12)}`
+            : '') +
+          `) — tamper evidence, review the ledger`,
         );
       }
       if (leaseGate && leaseGate.decision.verdict !== 'allow') {

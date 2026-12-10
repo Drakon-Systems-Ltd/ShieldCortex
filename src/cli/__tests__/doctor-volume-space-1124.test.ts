@@ -247,12 +247,16 @@ describe('readVolumeSpace', () => {
     expect(asked).toEqual(['/']);
   });
 
-  it('anchors a relative home at the working directory without folding its `..`', () => {
+  it('anchors a relative home at the working directory, folding its `..` only on Windows', () => {
     const asked: string[] = [];
     readVolumeSpace('link/../sc', {
       statfsSync: (target) => { asked.push(target); return sample(100 * GiB, 40 * GiB); },
     });
-    expect(asked).toEqual([`${process.cwd()}${path.sep}link${path.sep}..${path.sep}sc`]);
+    // Windows folds `..` in the string before it follows any link; elsewhere
+    // the spelling goes to the filesystem as configured.
+    expect(asked).toEqual([path.sep === '\\'
+      ? path.join(process.cwd(), 'sc')
+      : `${process.cwd()}/link/../sc`]);
   });
 
   it.each([

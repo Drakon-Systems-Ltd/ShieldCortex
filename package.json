@@ -1,6 +1,6 @@
 {
   "name": "shieldcortex",
-  "version": "5.22.1",
+  "version": "5.25.0",
   "description": "Trustworthy memory and security for AI agents. Memory firewall for any host that writes through it; runtime tool gates on Claude Code, OpenClaw, and Hermes.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -90,7 +90,7 @@
     "prepack": "node scripts/ensure-bin-executable.mjs",
     "release:clawhub": "node scripts/clawhub-sync.mjs",
     "release:clawhub:check": "node scripts/clawhub-sync.mjs --check",
-    "version": "node scripts/sync-plugin-version.mjs && git add plugins/openclaw/package.json plugins/openclaw/openclaw.plugin.json skills/shieldcortex/SKILL.md",
+    "version": "node scripts/sync-plugin-version.mjs && git add plugins/openclaw/package.json plugins/openclaw/openclaw.plugin.json skills/shieldcortex/SKILL.md src/integrations/openclaw-plugin-metadata.generated.ts",
     "prepublishOnly": "node scripts/sync-plugin-version.mjs --check && npm run build && npm run test:dist",
     "bench:fetch-s": "bash benchmark/longmemeval/scripts/fetch-longmemeval-s.sh",
     "bench:convert": "tsx benchmark/longmemeval/scripts/convert-upstream.ts",
@@ -154,7 +154,7 @@
     "zod": "^4.6.7"
   },
   "optionalDependencies": {
-    "@huggingface/transformers": "^3.7.2"
+    "@huggingface/transformers": "^4.3.2"
   },
   "devDependencies": {
     "@anthropic-ai/sdk": "0.132.1",
