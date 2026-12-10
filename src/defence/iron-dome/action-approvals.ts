@@ -299,32 +299,66 @@ export function exactCallDigest(tool: string, input: unknown): string {
 }
 
 // read-secret-file (Option B): the path keys a file-content read is judged
-// on (tool-action-guard.ts PATH_KEYS, the extra read keys and `paths[]`).
-const READ_BINDING_PATH_KEYS = [
+// on (tool-action-guard.ts FILE_READ_PATH_KEYS, `paths`, and a `file:` URI
+// under `uri` / `url`). A parity test pins the two lists together.
+export const READ_BINDING_PATH_KEYS: readonly string[] = [
   'path', 'file_path', 'filePath', 'file', 'target', 'destination', 'dir', 'directory',
   'relative_path', 'filepath', 'filename', 'file_name', 'absolute_path', 'target_file',
 ];
-const ABSOLUTE_READ_PATH_RE = /^(?:[/\\~]|[A-Za-z]:|\$|%|file:)/;
+const APPROVAL_HASH_RE = /^[0-9a-f]{64}$/;
 
-/** True when a read bag names any path that resolves against the cwd. */
-function readBagHasRelativePath(input: unknown): boolean {
+/**
+ * True only for a path PROVEN absolute: POSIX with a single leading `/`,
+ * Win32 drive-absolute `X:\` / `X:/`, UNC `\\host\share` or verbatim `\\?\`.
+ * Everything else (relative, drive-relative `C:foo`, `$VAR` / `%VAR%` / `~`,
+ * a leading blank) resolves against something the session supplies.
+ */
+function isProvenAbsolutePath(p: string): boolean {
+  return /^\/(?!\/)/.test(p) || /^[A-Za-z]:[\\/]/.test(p) || /^\\\\(?:\?\\|[^\\]+\\[^\\]+)/.test(p);
+}
+
+/** A `file:` URI is absolute only as `file:///<abs>` or `file://localhost/<abs>`. */
+function isProvenAbsoluteFileUri(u: string): boolean {
+  const m = u.match(/^file:\/\/(?:localhost)?(\/.*)$/i);
+  if (!m) return false;
+  let path: string;
+  try { path = decodeURIComponent(m[1]); } catch { return false; }
+  return /^\/(?!\/)/.test(path);
+}
+
+/** True unless EVERY path the read bag names is proven absolute. */
+function readBagNeedsCwd(input: unknown): boolean {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
   const rec = input as Record<string, unknown>;
-  const vals: unknown[] = READ_BINDING_PATH_KEYS.map(k => rec[k]);
-  if (Array.isArray(rec.paths)) vals.push(...rec.paths);
-  return vals.some(v => typeof v === 'string' && v.trim().length > 0 && !ABSOLUTE_READ_PATH_RE.test(v.trim()));
+  const absent = (v: unknown): boolean => v === undefined || v === null || v === '';
+  const pathOk = (v: unknown): boolean => absent(v) || (typeof v === 'string' && isProvenAbsolutePath(v));
+  if (!READ_BINDING_PATH_KEYS.every(k => pathOk(rec[k]))) return true;
+  const many = rec.paths;
+  if (Array.isArray(many) ? !many.every(pathOk) : !pathOk(many)) return true;
+  for (const k of ['uri', 'url']) {
+    const v = rec[k];
+    if (typeof v === 'string' && /^\s*file:/i.test(v) && !isProvenAbsoluteFileUri(v.trim())) return true;
+  }
+  return false;
 }
 
 /**
  * One-shot approval hash for a READ-ORIGIN credential card (Option B). Unlike
  * `hashToolCall`, which collapses whitespace so one approval survives a
  * cosmetic re-spelling, this binds the exact call digest (`exactCallDigest`,
- * the same digest a projected-name retry grant is pinned to) and, when the
- * bag names a relative path, the session cwd. Same store, same record shape:
- * only the hash a read-origin record is filed and spent under differs.
+ * the same digest a projected-name retry grant is pinned to) and the session
+ * cwd unless every path on the bag is proven absolute. Returns null when the
+ * bag needs the cwd and no non-empty cwd was given: such a card is never
+ * minted an approval (the human answers the prompt instead). Same store, same
+ * record shape: only the hash a read-origin record is filed and spent under
+ * differs.
  */
-export function readApprovalHash(tool: string, input: unknown, cwd?: string): string {
-  const bound = readBagHasRelativePath(input) ? (typeof cwd === 'string' ? cwd : '') : null;
+export function readApprovalHash(tool: string, input: unknown, cwd?: string): string | null {
+  let bound: string | null = null;
+  if (readBagNeedsCwd(input)) {
+    if (typeof cwd !== 'string' || cwd.trim() === '') return null;
+    bound = cwd;
+  }
   const canonical = JSON.stringify(['shieldcortex-read-approval/v1', exactCallDigest(tool, input), bound]);
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
@@ -395,9 +429,12 @@ export function recordPending(
 ): ApprovalRecord {
   const now = opts.now ?? Date.now();
   // A caller-bound hash (`readApprovalHash`) files the record under that hash.
-  const hash = typeof entry.hash === 'string' && /^[0-9a-f]{64}$/.test(entry.hash)
-    ? entry.hash
-    : hashToolCall(entry.tool, entry.input);
+  // An explicit hash that is not 64 lowercase hex files nothing: it is never
+  // read as a request for the tolerant hash. Only an absent one is.
+  if (entry.hash !== undefined && !(typeof entry.hash === 'string' && APPROVAL_HASH_RE.test(entry.hash))) {
+    throw new Error('recordPending: invalid approval hash');
+  }
+  const hash = entry.hash ?? hashToolCall(entry.tool, entry.input);
   const file = readFile(opts.home);
   const records = prune(file.records, now);
   const existing = records.find((r) => r.hash === hash);
@@ -550,9 +587,10 @@ export function consumeApproval(
   opts: { home?: string; now?: number; hash?: string } = {},
 ): ApprovalRecord | null {
   const now = opts.now ?? Date.now();
-  const hash = typeof opts.hash === 'string' && /^[0-9a-f]{64}$/.test(opts.hash)
-    ? opts.hash
-    : hashToolCall(tool, input);
+  // An explicit hash that is not 64 lowercase hex spends nothing (never the
+  // tolerant hash). Only an absent one keeps the tolerant #118 match.
+  if (opts.hash !== undefined && !(typeof opts.hash === 'string' && APPROVAL_HASH_RE.test(opts.hash))) return null;
+  const hash = opts.hash ?? hashToolCall(tool, input);
   const file = readFile(opts.home);
   const records = prune(file.records, now);
   const record = records.find((r) => r.hash === hash && r.approvedAt);

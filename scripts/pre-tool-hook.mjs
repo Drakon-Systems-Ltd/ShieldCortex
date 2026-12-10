@@ -4069,16 +4069,24 @@ process.stdin.on('end', async () => {
     // through to the normal refusal, which now carries the hash to approve.
     const approvals = await loadApprovals();
     // read-secret-file (Option B): a read-origin card is approved for the
-    // EXACT call (no whitespace collapse) and, for a relative path, this
-    // session's cwd. Every other verdict keeps the tolerant #118 hash.
-    const readApprovalHash = readOrigin && approvals && typeof approvals.readApprovalHash === 'function'
-      ? (() => {
-        try { return approvals.readApprovalHash(toolName, toolInput, typeof hookData.cwd === 'string' ? hookData.cwd : ''); } catch { return undefined; }
-      })()
-      : undefined;
-    if (approvals) {
+    // EXACT call (no whitespace collapse) and, unless every path is proven
+    // absolute, this session's cwd. Every other verdict keeps the tolerant
+    // #118 hash. A marked card that cannot be bound that way (no helper, a
+    // throw, a cwd-bound path with no cwd) is never given a one-shot at all:
+    // no spend, no pending record, no approve line. The prompt still asks.
+    let readApprovalHash;
+    if (readOrigin && approvals && typeof approvals.readApprovalHash === 'function') {
       try {
-        const spent = approvals.consumeApproval(toolName, toolInput, readApprovalHash ? { hash: readApprovalHash } : {});
+        const h = approvals.readApprovalHash(toolName, toolInput, typeof hookData.cwd === 'string' ? hookData.cwd : undefined);
+        if (typeof h === 'string' && /^[0-9a-f]{64}$/.test(h)) readApprovalHash = h;
+      } catch {
+        readApprovalHash = undefined;
+      }
+    }
+    const oneShotUsable = !readOrigin || readApprovalHash !== undefined;
+    if (approvals && oneShotUsable) {
+      try {
+        const spent = approvals.consumeApproval(toolName, toolInput, readOrigin ? { hash: readApprovalHash } : {});
         if (spent) {
           writeAuditEntry(safeToolName(toolName), safeAllowAuditVerdict(verdict, 'approved'), redactedAuditArgs(toolName, toolInput), 'require_approval', 'approved', baseExtra);
           console.error(
@@ -4196,14 +4204,14 @@ process.stdin.on('end', async () => {
     // #509: the pending record mints this attempt's reach correlation id; the
     // request row below carries it and the human's answer binds to it.
     let reachAttemptId;
-    if (approvals && !noPromptSurfaceForHold) {
+    if (approvals && !noPromptSurfaceForHold && oneShotUsable) {
       try {
         const pending = approvals.recordPending({
           tool: toolName,
           input: toolInput,
           summary: describeToolCall(toolName, toolInput),
           signals: verdict.signals,
-          ...(readApprovalHash ? { hash: readApprovalHash } : {}),
+          ...(readOrigin ? { hash: readApprovalHash } : {}),
         });
         reachAttemptId = typeof pending?.reachAttemptId === 'string' ? pending.reachAttemptId : undefined;
       } catch {
@@ -4216,8 +4224,9 @@ process.stdin.on('end', async () => {
     if (approvals && !noPromptSurfaceForHold) {
       let fullHash;
       try {
-        fullHash = readApprovalHash ?? approvals.hashToolCall(toolName, toolInput);
-        message += ` — to allow this exact command once, run in YOUR terminal: shieldcortex approve ${fullHash.slice(0, 12)}`;
+        // An unbindable read-origin card has no hash: no approve line, no ping.
+        fullHash = readOrigin ? readApprovalHash : approvals.hashToolCall(toolName, toolInput);
+        if (fullHash) message += ` — to allow this exact command once, run in YOUR terminal: shieldcortex approve ${fullHash.slice(0, 12)}`;
       } catch {
         // Hash is a nicety; never let it break the refusal path.
       }

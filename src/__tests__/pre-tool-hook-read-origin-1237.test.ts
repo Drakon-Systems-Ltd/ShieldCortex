@@ -10,8 +10,10 @@
  * exactly as on main (those verdicts carry no marker), and an older dist whose
  * verdicts carry no marker behaves as main.
  *
- * P2-a: a one-shot approval of a read-origin card binds the exact call (no
- * whitespace collapse) and, for a relative path, the session cwd.
+ * P2-a / R3-3: a one-shot approval of a read-origin card binds the exact call
+ * (no whitespace collapse) and the session cwd unless every path is proven
+ * absolute. A marked card that cannot be bound that way gets no one-shot at
+ * all (no spend, no pending record, no approve line); the prompt still asks.
  *
  * The broker is replaced through the SHIELDCORTEX_DIST_ROOT seam with one that
  * always pre-clears and never spawns a judge, so no model or network call is
@@ -204,6 +206,77 @@ describe('PR #1237 P1-f / P2-a — read-origin cards through the built hook', ()
     expect(spent.stderr).toMatch(/consumed operator approval/);
     expect(runHook(exact, { cwd: '/fixture/app' }).decision).toBe('ask');
   }, 90_000);
+
+  // r3, R3-3(a): a marked card that cannot be bound exactly is never given a
+  // one-shot: no spend (not even of an approved tolerant grant for the same
+  // call), no pending record, no approve line. The prompt still asks.
+  async function realApprovals() {
+    return import(pathToFileURL(join(REAL_IRON, 'action-approvals.js')).href);
+  }
+  function shimApprovals(lines: string[]): void {
+    const real = JSON.stringify(pathToFileURL(join(REAL_IRON, 'action-approvals.js')).href);
+    writeFileSync(join(distRoot, 'defence', 'iron-dome', 'action-approvals.js'), [`export * from ${real};`, ...lines].join('\n'));
+  }
+  async function approvedTolerantGrant(call: Call): Promise<string> {
+    const { recordPending, approveRequest } = await realApprovals();
+    const rec = recordPending({ tool: call.tool, input: call.input, summary: 's', signals: [] }, { home });
+    expect(approveRequest(rec.hash.slice(0, 12), { home }).ok).toBe(true);
+    return rec.hash;
+  }
+
+  it.each([
+    ['the helper is missing', ['export const readApprovalHash = undefined;']],
+    ['the helper throws', ['export function readApprovalHash() { throw new Error("test shim"); }']],
+    ['the helper returns a malformed hash', ['export function readApprovalHash() { return "not-a-hash"; }']],
+  ] as Array<[string, string[]]>)('R3-3a: %s: asks, mints nothing, spends no tolerant grant', async (_label, lines) => {
+    writeConfig({});
+    const tolerant = await approvedTolerantGrant(MCP_READ_CARD);
+    shimApprovals(lines);
+    const r = runHook(MCP_READ_CARD, { cwd: '/fixture/app' });
+    expect(r.decision).toBe('ask');
+    expect(r.reason).not.toMatch(/shieldcortex approve/);
+    expect(r.stderr).not.toMatch(/consumed operator approval/);
+    const { listApprovals } = await realApprovals();
+    const rows = listApprovals({ home }) as Array<{ hash: string; approvedAt?: number }>;
+    expect(rows.map(x => ({ hash: x.hash, approved: !!x.approvedAt }))).toEqual([{ hash: tolerant, approved: true }]);
+  }, 60_000);
+
+  it('R3-3a/c: a cwd-bound read with no cwd from the host asks and mints nothing', async () => {
+    writeConfig({});
+    const call: Call = { tool: 'mcp__fixturefs__read_text_file', input: { path: 'config/.env' } };
+    const r = runHook(call, { cwd: '' });
+    expect(r.decision).toBe('ask');
+    expect(r.reason).not.toMatch(/shieldcortex approve/);
+    const { listApprovals } = await realApprovals();
+    expect(listApprovals({ home })).toEqual([]);
+  }, 60_000);
+
+  it.each([
+    ['a home variable', { path: '$HOME/.netrc' }],
+    ['a drive-relative path', { path: 'C:fixture\\.env' }],
+    ['a file: URI with no absolute path', { uri: 'file:.env' }],
+  ] as Array<[string, Record<string, unknown>]>)('R3-3c: %s is bound to the session cwd', async (_label, input) => {
+    writeConfig({});
+    const call: Call = { tool: 'mcp__fixturefs__read_text_file', input };
+    const refused = runHook(call, { cwd: '/fixture/a' });
+    expect(refused.decision).toBe('ask');
+    const hash = refused.reason!.match(/shieldcortex approve ([0-9a-f]{12})/)![1];
+    const { approveRequest } = await realApprovals();
+    expect(approveRequest(hash, { home }).ok).toBe(true);
+    expect(runHook(call, { cwd: '/fixture/b' }).decision).toBe('ask');
+    const spent = runHook(call, { cwd: '/fixture/a' });
+    expect(spent.decision).toBeUndefined();
+    expect(spent.stderr).toMatch(/consumed operator approval/);
+  }, 90_000);
+
+  it('R3-3 control: a proven-absolute read path is bound to the call, not the cwd', async () => {
+    writeConfig({});
+    const refused = runHook(MCP_READ_CARD, { cwd: '/fixture/a' });
+    const hash = refused.reason!.match(/shieldcortex approve ([0-9a-f]{12})/)![1];
+    const { approveRequest } = await realApprovals();
+    expect(approveRequest(hash, { home }).ok).toBe(true);
+    expect(runHook(MCP_READ_CARD, { cwd: '/fixture/b' }).decision).toBeUndefined();
+  }, 60_000);
 
   it('P2-a control: a shell card keeps the tolerant one-shot binding (a whitespace variant spends it)', async () => {
     writeConfig({});
