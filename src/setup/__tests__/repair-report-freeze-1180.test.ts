@@ -39,6 +39,7 @@ const { evaluateSelfCheck } = await import('../openclaw-selfcheck.js');
 const { reconcilePluginState, planReconcileActions } = await import('../../integrations/openclaw-plugin-index.js');
 const { summariseRepair, renderRepairHeadline } = await import('../repair-verdict.js');
 const { buildUpdateSummary } = await import('../../cli/update-summary.js');
+const { gatewayRestartCommand } = await import('../gateway-restart-command.js');
 
 const PLUGIN = 'shieldcortex-realtime';
 const PKG = '@drakon-systems/shieldcortex-realtime';
@@ -47,7 +48,9 @@ const PROBE = /live enforcement probe did not confirm (?:the plugin|it)/;
 const NOT_KNOWN_BROKEN = /not known-broken/;
 const DOWNGRADE = /behind|older|downgrade/i;
 const INSTALL = /plugins install|npm i -g|--force/;
-const RESTART_CMD = 'systemctl --user restart openclaw-gateway';
+// The restart command is platform-specific (systemctl on linux, launchctl on
+// darwin); the report must carry the one this host's operator would run.
+const RESTART_CMD = gatewayRestartCommand().command ?? 'shieldcortex doctor';
 
 let home: string;
 let restoreEnv: () => void;
