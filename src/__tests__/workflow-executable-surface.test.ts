@@ -90,22 +90,29 @@ function expectGoalpostGuardContract(text: string): void {
   expect(checkout.value).toMatch(/^actions\/checkout@[0-9a-f]{40}$/);
   expect(inspection.value).not.toContain('npm ci');
 
+  // The environment and shell decide which `python3` runs: nothing may be set but the two SHAs.
+  const doc = parseWorkflow(text);
+  expect(at(doc, 'env')).toBeUndefined();
+  expect(at(jobs.entries[0][1], 'env')).toBeUndefined();
+  expect(JSON.stringify(at(doc, 'on') ?? null)).not.toContain('pull_request_target');
+  const inspectionStep = declared.items[1];
+  expect(at(inspectionStep, 'shell')).toBeUndefined();
+  expect(at(inspectionStep, 'working-directory')).toBeUndefined();
+  const stepEnv = at(inspectionStep, 'env');
+  if (stepEnv?.kind !== 'map') throw new Error('goalpost-guard.yml: inspection step has no env mapping');
+  expect(stepEnv.entries.map(([key]) => key)).toEqual(['BASE_SHA', 'HEAD_SHA']);
   for (const side of ['base', 'head']) {
-    expect(at(declared.items[1], 'env', `${side.toUpperCase()}_SHA`)).toEqual({
+    expect(at(stepEnv, `${side.toUpperCase()}_SHA`)).toEqual({
       kind: 'scalar',
       value: `\${{ github.event.pull_request.${side}.sha }}`,
     });
   }
-  const lines = inspection.value.split('\n').map((line) => line.trim());
-  // Every line that sets one of these names or mentions the Python command must be a pinned one.
-  expect(lines.filter((line) => /\b(BASE_SHA|HEAD_SHA|path|trusted_guard)=|\bpython/.test(line))).toEqual([
-    GOALPOST_BASE_COPY[0],
-    GOALPOST_BASE_COPY[1],
-    GOALPOST_BASE_COPY[3],
-  ]);
-  expect(lines.filter((line) => GOALPOST_BASE_COPY.includes(line))).toEqual(GOALPOST_BASE_COPY);
-  // Nothing between taking the copy and running it, and nothing after.
-  expect(lines.slice(-2)).toEqual(GOALPOST_BASE_COPY.slice(-2));
+  // The script is the base-copy lines exactly; only blank lines and `set -euo pipefail` may differ.
+  const lines = inspection.value
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '' && line !== 'set -euo pipefail');
+  expect(lines).toEqual(GOALPOST_BASE_COPY);
 }
 
 describe('#466 — comments are not code', () => {
