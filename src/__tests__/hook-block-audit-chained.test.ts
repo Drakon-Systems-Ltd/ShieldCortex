@@ -342,6 +342,25 @@ describe('hook block-audit rows go through the chained append', () => {
     expect(stderr.join('')).toContain('audit row not written: the chained ledger has started');
   });
 
+  it('a DROPPED ledger_meta table with chained audit rows surviving still counts as a started chain (writer or none)', () => {
+    initDatabase(dbPath);
+    closeDatabase();
+    __writeBlockAuditForTests(db, FALLBACK_FIELDS, { insertChainedAuditRow, noteAuditWriteFailure });
+    const chained = auditRows();
+    expect(chained).toHaveLength(1);
+    db.exec('DROP TABLE ledger_meta');
+    db.prepare('DELETE FROM ledger_marker').run();
+
+    // No chain writer: the raw-insert path.
+    expect(() => __writeBlockAuditForTests(db, FALLBACK_FIELDS, null)).not.toThrow();
+    expect(auditRows()).toEqual(chained);
+    // With the writer: ensureLedger() returns null here and the helper would
+    // plain-INSERT an unchained row. The hook must not.
+    expect(() => __writeBlockAuditForTests(db, FALLBACK_FIELDS, { insertChainedAuditRow, noteAuditWriteFailure })).not.toThrow();
+    expect(auditRows()).toEqual(chained);
+    expect(lossRecord()).toEqual([{ reason_class: 'chain-writer-unavailable', count: 2 }]);
+  });
+
   it('a failed fallback insert before the chain starts records the loss', () => {
     // No ledger tables and a defence_audit too old for the audit columns.
     const oldPath = path.join(tempDir, 'old.db');
