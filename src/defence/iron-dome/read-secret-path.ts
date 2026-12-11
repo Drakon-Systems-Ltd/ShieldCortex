@@ -74,6 +74,10 @@ function fileUriPath(p: string): string {
   let rest = p.slice(5);
   if (/^\/\/localhost(?=\/)/i.test(rest)) rest = rest.slice(11);
   else if (rest.startsWith('///')) rest = rest.slice(2);
+  // The query and fragment are not part of the path a URL-aware reader opens;
+  // cut them BEFORE decoding so an encoded %3F / %23 stays a file-name byte.
+  const cut = rest.search(/[?#]/);
+  if (cut >= 0) rest = rest.slice(0, cut);
   try { return decodeURIComponent(rest); } catch { return rest; }
 }
 
@@ -86,17 +90,26 @@ export function normaliseReadPath(raw: unknown): string {
   let p = raw.trim();
   // One wrapping quote pair (a path copied with its shell quotes).
   if (p.length >= 2 && (p[0] === '"' || p[0] === "'") && p[p.length - 1] === p[0]) p = p.slice(1, -1);
-  if (/^file:/i.test(p)) p = fileUriPath(p);
-  // A regular Win32 path: a drive letter, a backslash, or a Windows variable.
-  let win = p.includes('\\') || /^[a-z]:(?:[\\/]|$)/i.test(p) || /^(?:%[a-z]+%|\$env:)/i.test(p);
+  let fileDrive = false;
+  if (/^file:/i.test(p)) {
+    p = fileUriPath(p);
+    // A drive-qualified file URL (`file:///C:/x`) is a Win32 path.
+    fileDrive = /^\/[a-z]:(?=\/|$)/i.test(p);
+  }
+  // Only an exact `\\?\` (backslashes) is verbatim; `\\.\`, `//./` and `//?/` are normalised.
+  const verbatim = p.startsWith('\\\\?\\');
+  const device = /^(?:\\\\|\/\/)[?.][\\/]/.test(p);
+  // A regular Win32 path: a drive letter (also drive-relative `C:name`), a
+  // backslash, a device prefix, a drive-qualified file URL or a Windows variable.
+  let win = p.includes('\\') || /^[a-z]:/i.test(p) || device || fileDrive || /^(?:%[a-z]+%|\$env:)/i.test(p);
   p = p.replace(/\\/g, '/').toLowerCase();
   // A final `::$DATA` / `:$DATA` names a file's default stream; no realistic
   // name on any platform ends that way, so it is dropped on every path.
   p = p.replace(/:{1,2}\$data$/, '');
-  // `\\?\` / `\\.\` verbatim forms are taken as written (no Win32 trimming).
-  const verbatim = /^\/\/[?.]\//.test(p);
-  if (verbatim) p = p.slice(3);
+  // A device prefix is dropped; only the exact `\\?\` form skips Win32 trimming.
+  if (device) p = p.slice(3);
   p = p.replace(/^\/?[a-z]:(?=\/|$)/, '');       // drive letter: C:\x → /x
+  if (win) p = p.replace(/^[a-z]:/, '');           // drive-relative: C:x → x (relative)
   // A forward-slash `/Users/<name>/` root is also read as Win32 (rooted on the
   // current drive) for the trailing dot / blank trim. Decided on the collapsed
   // segment list, so separator-equivalent spellings get the same rule.
@@ -424,7 +437,12 @@ export function classifyReadPath(raw: unknown): ReadPathClass {
   //    other file there is key material.
   if (c.dirs.includes('.ssh')) {
     if (c.ext === 'pub' || TRAILING_PUB_RE.test(c.base)) return excluded('public-key-or-certificate');
-    if (/^(?:known_hosts|authorized_keys)/.test(c.base)) return excluded('ssh-public-list');
+    if (/^(?:known_hosts|authorized_keys)/.test(c.base)) {
+      // A password vault or key format that merely starts with such a name is
+      // still that store; the strong rules run before the exclusion.
+      for (const [cls, test] of STRONG_RULES) if (test(c)) return store(cls);
+      return excluded('ssh-public-list');
+    }
     if (c.base === 'config') return excluded('ssh-client-config');
     return store('ssh-key');
   }

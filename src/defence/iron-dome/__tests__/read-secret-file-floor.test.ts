@@ -730,7 +730,8 @@ describe('R4-4: the forward-slash /Users/ root is decided on the collapsed segme
     expect(normaliseReadPath('/home/u/notes.md.')).toBe('~/notes.md.');
     expect(normaliseReadPath('//home/u/notes.md.')).toBe('~/notes.md.');
     expect(normaliseReadPath('\\\\?\\C:\\Users\\bob\\notes.md.')).toBe('~/notes.md.');
-    expect(normaliseReadPath('//?/C:/Users/bob/notes.md.')).toBe('~/notes.md.');
+    // Only an exact backslash \\?\ is verbatim; the forward-slash spelling is normalised (R1237-O1/F2).
+    expect(normaliseReadPath('//?/C:/Users/bob/notes.md.')).toBe('~/notes.md');
   });
 });
 
