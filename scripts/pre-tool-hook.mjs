@@ -4069,10 +4069,10 @@ process.stdin.on('end', async () => {
     // through to the normal refusal, which now carries the hash to approve.
     const approvals = await loadApprovals();
     // read-secret-file (Option B): a read-origin card is approved for the
-    // EXACT call (no whitespace collapse) and, unless every path is proven
-    // absolute, this session's cwd. Every other verdict keeps the tolerant
-    // #118 hash. A marked card that cannot be bound that way (no helper, a
-    // throw, a cwd-bound path with no cwd) is never given a one-shot at all:
+    // EXACT call (no whitespace collapse) plus this session's cwd, for every
+    // path spelling. Every other verdict keeps the tolerant #118 hash. A
+    // marked card that cannot be bound that way (no helper, a throw, no
+    // non-empty cwd from the host) is never given a one-shot at all:
     // no spend, no pending record, no approve line. The prompt still asks.
     let readApprovalHash;
     if (readOrigin && approvals && typeof approvals.readApprovalHash === 'function') {
