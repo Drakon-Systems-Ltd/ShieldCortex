@@ -357,12 +357,19 @@ function mergeReadPathCard(v: ToolGuardVerdict, card: ToolGuardVerdict): ToolGua
  * `paths[]` over budget, or a wrong-typed path input: held as unscannable
  * (`require_approval` / `dangerous`, non-widenable on every plane). A block
  * already on the call is kept as it is; an already schema-invalid or
- * unscanned verdict keeps its reason and fields and gains the reason codes;
- * any other signal rides along.
+ * unscanned verdict, or any held verdict with a signal of its own, keeps its
+ * reason and fields and gains the reason codes; an allow is replaced by the
+ * unscannable hold (its signals ride along).
  */
 function withUnscannableReadPaths(toolName: string, v: ToolGuardVerdict): ToolGuardVerdict {
   if (v.decision === 'block' || v.severity === 'catastrophic') return v;
   if (isTerminalVerdict(v)) return withUnscannableSignals(v);
+  // A held baseline with a finding of its own keeps its decision, reason and
+  // action (the operator's diagnostic); the codes are only added, and the
+  // severity is at least the unscannable hold's.
+  if (v.decision !== 'allow' && v.signals.length > 0) {
+    return { ...withUnscannableSignals(v), severity: SEVERITY_RANK[v.severity] >= SEVERITY_RANK.dangerous ? v.severity : 'dangerous' };
+  }
   const signals = [...new Set([...v.signals, 'invalid-tool-input', 'command-evidence-unscannable'])];
   return {
     ...verdict('require_approval', 'dangerous', classifyFamily(toolName), 'invalid_tool_input',

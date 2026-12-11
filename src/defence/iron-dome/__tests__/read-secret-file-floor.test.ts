@@ -752,6 +752,83 @@ describe('R4-5: Default / Profile <n> / *.default* are browser context only unde
   });
 });
 
+// r5: main's command-text row on a `none` path, as main returns it (exact
+// tuple, action, reason, no read marker).
+const mainRow = (span: string) => ({ ...CARD, action: 'access_secret_path',
+  reason: `recognised dangerous operation requires approval [rule: touch-sensitive-path; matched: "${span}"]`, marker: false });
+const rowOf = (path: string) => {
+  const v = evaluateToolCall(MCP, { path });
+  return { decision: v.decision, severity: v.severity, signals: v.signals, action: v.action, reason: v.reason, marker: isReadOriginCredentialVerdict(v) };
+};
+
+describe('R5-1: class 7 judges the file\'s own extension, never a stripped backup suffix', () => {
+  it.each(['/fixture/etc/sudoers-guide.md.bak', '/fixture/etc/sudoers-guide.md.1', '/fixture/etc/sudoers-guide.ts.old'])(
+    '%s is not class 7: main\'s exact MCP row stays', path => {
+      expect(classifyReadPath(path)).toEqual({ kind: 'none' });
+      expect(rowOf(path)).toEqual(mainRow('/etc/sudoers'));
+    });
+
+  it('the plain listed extension is still class 7 and allows on MCP', () => {
+    expect(classifyReadPath('/fixture/etc/sudoers-guide.md')).toEqual({ kind: 'excluded', reason: 'source-or-document-file' });
+    expect(tuple(MCP, { path: '/fixture/etc/sudoers-guide.md' })).toEqual(ALLOW);
+  });
+
+  it('a backup copy of a store is still the store', () => {
+    for (const path of ['/fixture/app/.env.bak', '/fixture/app/.env.local~']) {
+      expect({ path, s: credentialReadStore(path) }).toEqual({ path, s: 'env-file' });
+      for (const [tool, args] of BOTH_SHAPES) expect({ path, tool, v: tuple(tool, args(path)) }).toEqual({ path, tool, v: CARD });
+    }
+  });
+});
+
+describe('R5-2: store-metadata relief only inside a recognised store directory', () => {
+  it.each(['/fixture/etc/sudoers-guide/.gitignore', '/fixture/etc/sudoers-guide/version', '/fixture/etc/sudoers-guide/Preferences'])(
+    'a generic metadata name outside any store keeps main\'s exact MCP row: %s', path => {
+      expect(classifyReadPath(path)).toEqual({ kind: 'none' });
+      expect(rowOf(path)).toEqual(mainRow('/etc/sudoers'));
+    });
+
+  it.each([
+    ['password store', '/home/u/.password-store/.gpg-id'], ['password store', '/home/u/.password-store/.gitignore'],
+    ['GnuPG home', '/home/u/.gnupg/trustdb.gpg'], ['browser vendor dir', '/home/u/.config/google-chrome/Default/Preferences'],
+    ['browser User Data dir', '%LOCALAPPDATA%\\Fixture\\User Data\\Last Version'],
+  ] as Array<[string, string]>)('in context (%s): %s allows on MCP', (_ctx, path) => {
+    expect(classifyReadPath(path)).toEqual({ kind: 'excluded', reason: 'store-metadata' });
+    expect(tuple(MCP, { path })).toEqual(ALLOW);
+  });
+});
+
+describe('R5-4: unscannable read paths never replace a held baseline\'s diagnostic', () => {
+  const big = Array.from({ length: 257 }, (_, i) => `/fixture/docs/p${i}.md`);
+  const EDITS = Array.from({ length: 10_001 }, () => ({}));
+  const U = ['invalid-tool-input', 'command-evidence-unscannable'];
+  const four = (v: ReturnType<typeof evaluateToolCall>) => ({ d: v.decision, s: v.severity, a: v.action, r: v.reason });
+
+  it('memory-directive hold plus an over-budget batch keeps persist_memory and the sink reason; terminal-only', () => {
+    const base = evaluateToolCall('mcp__fs__read_multiple_files', { paths: ['/fixture/docs/a.md'], edits: EDITS });
+    const v = evaluateToolCall('mcp__fs__read_multiple_files', { paths: big, edits: EDITS });
+    expect(base.signals).toEqual(['memory-directive']);
+    expect(four(v)).toEqual(four(base));
+    expect(v.action).toBe('persist_memory');
+    expect(v.signals).toEqual(['memory-directive', ...U]);
+    expect(tapTerminalOnlyReason(v.signals)).not.toBeNull();
+  });
+
+  it('a self-protection floor plus an over-budget batch keeps the floor action and reason', () => {
+    const command = 'echo x > /home/u/.shieldcortex/config.json';
+    const base = evaluateToolCall('mcp__x__read_file', { paths: ['/fixture/docs/a.md'], command });
+    const v = evaluateToolCall('mcp__x__read_file', { paths: big, command });
+    expect(four(v)).toEqual(four(base));
+    expect(v.signals).toEqual([...base.signals, ...U]);
+    expect(isGuardSelfProtectionVerdict(v.signals)).toBe(true);
+  });
+
+  it('an allow plus an over-budget batch is unchanged: the unscannable hold', () => {
+    const v = evaluateToolCall('mcp__fs__read_multiple_files', { paths: big });
+    expect({ ...tuple('mcp__fs__read_multiple_files', { paths: big }), a: v.action }).toEqual({ ...card(...U), a: 'invalid_tool_input' });
+  });
+});
+
 describe('precision exclusions and unrecognised paths (exact allow on every read shape)', () => {
   const EXCLUDED: Array<[string, string]> = [
     ['~/.ssh/id_ed25519.pub', 'public-key-or-certificate'], ['~/.ssh/id_rsa-cert.pub', 'public-key-or-certificate'],

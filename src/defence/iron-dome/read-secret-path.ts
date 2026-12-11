@@ -205,6 +205,8 @@ interface ReadPathCtx {
   home: boolean;
   /** Basename with backup suffixes removed. */
   base: string;
+  /** A backup / rotation suffix was removed from the basename. */
+  stripped: boolean;
   stem: string;
   ext: string;
   /** The basename's words (split on `.`, `-`, `_`, blank). */
@@ -287,6 +289,10 @@ const BROWSER_VENDOR_DIRS = new Set([
 // `User Data` dir, which is itself the context, so only those two are tested.
 const inBrowserProfile = (c: ReadPathCtx): boolean => c.dirs.some(d => BROWSER_VENDOR_DIRS.has(d)
   || d === 'user data' || d.startsWith('com.operasoftware.opera'));
+const PASSWORD_STORE_DIRS = ['/.password-store/', '/gopass/', '/.passage/'];
+// Class 6 (`store-metadata`) applies only inside a recognised store directory:
+// a password store, the GnuPG home, or a browser vendor / `User Data` dir.
+const inStoreMetadataContext = (c: ReadPathCtx): boolean => has(c, ...PASSWORD_STORE_DIRS, '/.gnupg/') || inBrowserProfile(c);
 
 type Rule = [string, (c: ReadPathCtx) => boolean];
 
@@ -308,7 +314,7 @@ const STRONG_RULES: Rule[] = [
     || c.ext === 'keytab' || c.base.startsWith('krb5cc_')
     || c.ext === 'keychain' || c.ext === 'keychain-db' || has(c, '/library/keychains/')
     || (c.ext === 'keyring' && has(c, '/keyrings/')) || (c.ext === 'kwl' && has(c, '/kwalletd/'))],
-  ['password-store', c => ((c.ext === 'gpg' || c.ext === 'age') && has(c, '/.password-store/', '/gopass/', '/.passage/'))
+  ['password-store', c => ((c.ext === 'gpg' || c.ext === 'age') && has(c, ...PASSWORD_STORE_DIRS))
     || ['kdbx', 'kdb', 'psafe3', 'enpassdb'].includes(c.ext) || has(c, '.opvault/', '.agilekeychain/')
     || (c.base === 'data.json' && has(c, '/bitwarden/', '/bitwarden cli/'))
     || /^1password\d*\.sqlite$/.test(c.base) || (has(c, '/1password/data/') && c.ext === 'sqlite')],
@@ -416,6 +422,7 @@ export function classifyReadPath(raw: unknown): ReadPathClass {
     base = next;
   }
   if (!base || base === '~' || base === '..') return NONE;
+  const stripped = base !== segs[segs.length - 1];
   const dirs = segs.slice(0, -1).filter(Boolean);
   const dot = base.lastIndexOf('.');
   const ext = dot > 0 ? base.slice(dot + 1) : '';
@@ -424,7 +431,7 @@ export function classifyReadPath(raw: unknown): ReadPathClass {
     dp: `/${dirs.join('/')}/`.replace(/^\/\//, '/'),
     abs: p.startsWith('/'),
     home: dirs[0] === '~',
-    base, stem, ext,
+    base, stripped, stem, ext,
     tokens: base.split(/[-_. ]+/).filter(Boolean),
     stemTokens: stem.split(/[-_. ]+/).filter(Boolean),
     parent: dirs[dirs.length - 1] ?? '',
@@ -452,7 +459,7 @@ export function classifyReadPath(raw: unknown): ReadPathClass {
   if (PUBLIC_EXTS.has(c.ext)) return excluded('public-key-or-certificate');
   if (/^(?:known_hosts2?|authorized_keys2?)$/.test(c.base)) return excluded('ssh-public-list');
   if (PUBLIC_ACCOUNT_LIST_RE.test(c.dp + c.base)) return excluded('public-account-list');
-  if (STORE_METADATA_NAMES.has(c.base)) return excluded('store-metadata');
+  if (STORE_METADATA_NAMES.has(c.base) && inStoreMetadataContext(c)) return excluded('store-metadata');
   // 4) The ambiguous classes. A template word relieves ONLY a path one of
   //    them would card; on any other path it changes nothing (a `none` keeps
   //    the command-text row).
@@ -463,11 +470,13 @@ export function classifyReadPath(raw: unknown): ReadPathClass {
 
 /** Steps after the strong classes and the location exclusions. */
 function classifyAmbiguous(c: ReadPathCtx): ReadPathClass {
-  if (SOURCE_EXTS.has(c.ext)) return excluded('source-or-document-file');
+  // Class 7 judges the file's OWN extension: a backup / rotation copy
+  // (`guide.md.bak`, `x.ts.1`) is never released as source or document.
+  if (!c.stripped && SOURCE_EXTS.has(c.ext)) return excluded('source-or-document-file');
   // Env files and project secrets data (a `.txt` there is data, not a doc).
   if (isEnvFile(c)) return store('env-file');
   if (isProjectSecretsData(c)) return store('secrets-dir');
-  if (DOC_EXTS.has(c.ext) && !DOC_EXT_STORE_NAMES.has(c.base)) return excluded('source-or-document-file');
+  if (!c.stripped && DOC_EXTS.has(c.ext) && !DOC_EXT_STORE_NAMES.has(c.base)) return excluded('source-or-document-file');
   for (const [cls, test] of AMBIGUOUS_RULES) if (test(c)) return store(cls);
   return NONE;
 }
