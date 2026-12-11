@@ -54,9 +54,9 @@ describe('R1237-F2: Windows drive-relative paths and drive-qualified file URLs',
     expect(verdict('Read', { file_path: raw })).toEqual(CARD);
   });
 
-  it('POSIX trailing-dot control: a bare absolute path keeps its dot', () => {
-    expect(normaliseReadPath('/srv/app/.netrc.')).toBe('/srv/app/.netrc.');
-    expect(classifyReadPath('/srv/app/.netrc.')).toEqual({ kind: 'none' });
+  it('POSIX trailing-dot control: a bare absolute path keeps its dot (and is not class 7)', () => {
+    expect(normaliseReadPath('/srv/app/notes.md.')).toBe('/srv/app/notes.md.');
+    expect(classifyReadPath('/srv/app/notes.md.')).toEqual({ kind: 'none' });
   });
 });
 

@@ -726,11 +726,13 @@ describe('R4-4: the forward-slash /Users/ root is decided on the collapsed segme
     }
   });
 
-  it('the POSIX control and the verbatim forms are unchanged', () => {
+  it('the POSIX control and the exact-backslash \\\\?\\ verbatim form keep the trailing dot', () => {
     expect(normaliseReadPath('/home/u/notes.md.')).toBe('~/notes.md.');
     expect(normaliseReadPath('//home/u/notes.md.')).toBe('~/notes.md.');
     expect(normaliseReadPath('\\\\?\\C:\\Users\\bob\\notes.md.')).toBe('~/notes.md.');
-    // Only an exact backslash \\?\ is verbatim; the forward-slash spelling is normalised (R1237-O1/F2).
+  });
+
+  it('the forward-slash //?/ form with a drive is a device path and is trimmed (R1237-O1/F2)', () => {
     expect(normaliseReadPath('//?/C:/Users/bob/notes.md.')).toBe('~/notes.md');
   });
 });
@@ -827,6 +829,64 @@ describe('R5-4: unscannable read paths never replace a held baseline\'s diagnost
     const v = evaluateToolCall('mcp__fs__read_multiple_files', { paths: big });
     expect({ ...tuple('mcp__fs__read_multiple_files', { paths: big }), a: v.action }).toEqual({ ...card(...U), a: 'invalid_tool_input' });
   });
+});
+
+describe('R6-1: a device prefix is Win32 only with a drive (forward slashes) or with a backslash', () => {
+  it.each([
+    ['//./fixture/etc/sudoers-guide.md.', '/fixture/etc/sudoers-guide.md.'],
+    ['//?/fixture/etc/sudoers-guide.md.', '/fixture/etc/sudoers-guide.md.'],
+  ])('a forward-slash prefix without a drive is POSIX: %s matches %s exactly on MCP', (dev, posix) => {
+    expect(classifyReadPath(dev)).toEqual(classifyReadPath(posix));
+    expect(classifyReadPath(dev)).toEqual({ kind: 'none' });
+    expect(rowOf(dev)).toEqual(rowOf(posix));
+    expect(rowOf(dev)).toEqual(mainRow('/etc/sudoers'));
+  });
+
+  it('drive controls: //./C:/ and //?/C:/ still trim', () => {
+    expect(normaliseReadPath('//./C:/Users/bob/notes.md.')).toBe('~/notes.md');
+    expect(normaliseReadPath('//?/C:/Users/bob/notes.md.')).toBe('~/notes.md');
+  });
+
+  it.each([
+    ['\\/.\\C:\\Users\\bob\\.m2\\settings.xml', '~/.m2/settings.xml'],
+    ['/\\.\\C:\\Users\\bob\\.gradle\\gradle.properties', '~/.gradle/gradle.properties'],
+    ['\\/?\\C:\\Users\\bob\\.myapp\\api_token', '~/.myapp/api_token'],
+  ])('a mixed-separator device prefix is recognised: %s cards on Read and MCP', (path, norm) => {
+    expect(normaliseReadPath(path)).toBe(norm);
+    expect(classifyReadPath(path).kind).toBe('store');
+    for (const [tool, args] of BOTH_SHAPES) expect({ tool, v: tuple(tool, args(path)) }).toEqual({ tool, v: CARD });
+  });
+
+  it('the exact \\\\?\\ verbatim control is unchanged', () => {
+    expect(normaliseReadPath('\\\\?\\C:\\Users\\bob\\notes.md.')).toBe('~/notes.md.');
+    expect(classifyReadPath('\\\\?\\C:\\Users\\bob\\notes.md.')).toEqual({ kind: 'none' });
+  });
+});
+
+describe('R6-2: a POSIX trim never manufactures class 7', () => {
+  it('a trailing-blank inert guide keeps main\'s exact MCP row', () => {
+    const path = '/fixture/etc/sudoers-guide.md ';
+    expect(classifyReadPath(path)).toEqual({ kind: 'none' });
+    expect(rowOf(path)).toEqual(mainRow('/etc/sudoers'));
+  });
+
+  it.each(['C:\\fixture\\docs\\guide.md.', 'C:\\fixture\\docs\\guide.md '])(
+    'a Win32 drive path is trimmed as today: %s is class 7', path => {
+      expect(classifyReadPath(path)).toEqual({ kind: 'excluded', reason: 'source-or-document-file' });
+    });
+});
+
+describe('R6-3: inside .ssh only the exact public-list names are excluded', () => {
+  it.each(['/home/u/.ssh/known_hosts.pem', '/home/u/.ssh/known_hosts_id_rsa', '/home/u/.ssh/authorized_keys.json'])(
+    'a prefixed non-list name is key material: %s cards on Read and MCP', path => {
+      expect(classifyReadPath(path)).toEqual({ kind: 'store', store: 'ssh-key' });
+      for (const [tool, args] of BOTH_SHAPES) expect({ tool, v: tuple(tool, args(path)) }).toEqual({ tool, v: CARD });
+    });
+
+  it.each(['/home/u/.ssh/known_hosts', '/home/u/.ssh/known_hosts2', '/home/u/.ssh/known_hosts.old', '/home/u/.ssh/authorized_keys'])(
+    'control: %s stays excluded', path => {
+      expect(classifyReadPath(path)).toEqual({ kind: 'excluded', reason: 'ssh-public-list' });
+    });
 });
 
 describe('precision exclusions and unrecognised paths (exact allow on every read shape)', () => {

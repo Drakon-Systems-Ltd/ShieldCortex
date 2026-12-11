@@ -86,19 +86,32 @@ function fileUriPath(p: string): string {
  * Relative paths stay relative (a leading `..` is kept).
  */
 export function normaliseReadPath(raw: unknown): string {
-  if (typeof raw !== 'string') return '';
+  return normaliseReadPathWin(raw).path;
+}
+
+/**
+ * `normaliseReadPath`, plus whether the input was proven a Win32 path and
+ * whether the outer whitespace trim shortened the name itself.
+ */
+function normaliseReadPathWin(raw: unknown): { path: string; win: boolean; blankTrim: boolean } {
+  if (typeof raw !== 'string') return { path: '', win: false, blankTrim: false };
   let p = raw.trim();
+  let blankTrim = p !== raw.trimStart();
   // One wrapping quote pair (a path copied with its shell quotes).
-  if (p.length >= 2 && (p[0] === '"' || p[0] === "'") && p[p.length - 1] === p[0]) p = p.slice(1, -1);
+  if (p.length >= 2 && (p[0] === '"' || p[0] === "'") && p[p.length - 1] === p[0]) { p = p.slice(1, -1); blankTrim = false; }
   let fileDrive = false;
   if (/^file:/i.test(p)) {
     p = fileUriPath(p);
     // A drive-qualified file URL (`file:///C:/x`) is a Win32 path.
     fileDrive = /^\/[a-z]:(?=\/|$)/i.test(p);
   }
-  // Only an exact `\\?\` (backslashes) is verbatim; `\\.\`, `//./` and `//?/` are normalised.
+  // Only an exact `\\?\` (backslashes) is verbatim, judged on the raw string.
   const verbatim = p.startsWith('\\\\?\\');
-  const device = /^(?:\\\\|\/\/)[?.][\\/]/.test(p);
+  // A device prefix (`\\.\`, `\\?\`, `//./`, `//?/`, mixed separators) is
+  // judged on the separator-folded string. A forward-slash-only prefix is
+  // Win32 only when a drive follows; without one it is a POSIX path.
+  const folded = p.replace(/\\/g, '/');
+  const device = /^\/\/[?.]\//.test(folded) && (p.slice(0, 4).includes('\\') || /^\/\/[?.]\/[a-z]:(?=\/|$)/i.test(folded));
   // A regular Win32 path: a drive letter (also drive-relative `C:name`), a
   // backslash, a device prefix, a drive-qualified file URL or a Windows variable.
   let win = p.includes('\\') || /^[a-z]:/i.test(p) || device || fileDrive || /^(?:%[a-z]+%|\$env:)/i.test(p);
@@ -163,7 +176,7 @@ export function normaliseReadPath(raw: unknown): string {
     else if (out[0] === 'var' && out[1] === 'root') drop = 2;
     if (drop > 0) { out.splice(0, drop, '~'); home = true; }
   }
-  return (abs && !home ? '/' : '') + out.join('/');
+  return { path: (abs && !home ? '/' : '') + out.join('/'), win, blankTrim };
 }
 
 // A copy of a secret file is the secret file: editor and rotation suffixes are
@@ -205,7 +218,7 @@ interface ReadPathCtx {
   home: boolean;
   /** Basename with backup suffixes removed. */
   base: string;
-  /** A backup / rotation suffix was removed from the basename. */
+  /** A backup / rotation suffix was removed from the basename, or a POSIX trim shortened it. */
   stripped: boolean;
   stem: string;
   ext: string;
@@ -412,7 +425,7 @@ const NONE: ReadPathClass = { kind: 'none' };
  * `tool-action-guard.ts` is the only production caller.
  */
 export function classifyReadPath(raw: unknown): ReadPathClass {
-  const p = normaliseReadPath(raw);
+  const { path: p, win, blankTrim } = normaliseReadPathWin(raw);
   if (!p) return NONE;
   const segs = p.split('/');
   let base = segs[segs.length - 1];
@@ -422,7 +435,10 @@ export function classifyReadPath(raw: unknown): ReadPathClass {
     base = next;
   }
   if (!base || base === '~' || base === '..') return NONE;
-  const stripped = base !== segs[segs.length - 1];
+  // A name shortened by a trim on a path not proven Win32 (POSIX keeps a
+  // trailing blank) is judged like a stripped one: no class 7 or 6 release.
+  const trimmed = blankTrim && !win;
+  const stripped = base !== segs[segs.length - 1] || trimmed;
   const dirs = segs.slice(0, -1).filter(Boolean);
   const dot = base.lastIndexOf('.');
   const ext = dot > 0 ? base.slice(dot + 1) : '';
@@ -448,7 +464,8 @@ export function classifyReadPath(raw: unknown): ReadPathClass {
       // A password vault or key format that merely starts with such a name is
       // still that store; the strong rules run before the exclusion.
       for (const [cls, test] of STRONG_RULES) if (test(c)) return store(cls);
-      return excluded('ssh-public-list');
+      // Only the exact list names (and their backup copies) are the lists.
+      if (/^(?:known_hosts2?|authorized_keys2?)$/.test(c.base)) return excluded('ssh-public-list');
     }
     if (c.base === 'config') return excluded('ssh-client-config');
     return store('ssh-key');
@@ -459,7 +476,7 @@ export function classifyReadPath(raw: unknown): ReadPathClass {
   if (PUBLIC_EXTS.has(c.ext)) return excluded('public-key-or-certificate');
   if (/^(?:known_hosts2?|authorized_keys2?)$/.test(c.base)) return excluded('ssh-public-list');
   if (PUBLIC_ACCOUNT_LIST_RE.test(c.dp + c.base)) return excluded('public-account-list');
-  if (STORE_METADATA_NAMES.has(c.base) && inStoreMetadataContext(c)) return excluded('store-metadata');
+  if (!trimmed && STORE_METADATA_NAMES.has(c.base) && inStoreMetadataContext(c)) return excluded('store-metadata');
   // 4) The ambiguous classes. A template word relieves ONLY a path one of
   //    them would card; on any other path it changes nothing (a `none` keeps
   //    the command-text row).
