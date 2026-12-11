@@ -36,6 +36,7 @@ import {
 import {
   classifyReadPath, credentialReadStore, isCredentialReadPath, normaliseReadPath, readPathProcPrefixTests,
 } from '../read-secret-path.js';
+import { tapTerminalOnlyReason } from '../tap-eligibility.js';
 
 type Tuple = { decision: string; severity: string; signals: string[] };
 const tuple = (tool: string, args: Record<string, unknown>): Tuple => {
@@ -648,6 +649,108 @@ describe('R3-10: an over-budget paths[] on a schema-invalid verdict keeps that v
   });
 });
 
+describe('R4-1: the card is applied after the memory-directive sink', () => {
+  // An edits batch past the sink's discovery bound is held by the sink on a
+  // listed MCP read name (an unknown-family bag), whatever the path.
+  const EDITS = Array.from({ length: 10_001 }, () => ({}));
+  const STORE = '/fixture/vault/demo.kdbx';
+  const NEUTRAL = '/fixture/notes/agenda.md';
+  const full = (args: Record<string, unknown>) => {
+    const v = evaluateToolCall(MCP, args);
+    return { decision: v.decision, severity: v.severity, signals: v.signals, action: v.action,
+      marker: isReadOriginCredentialVerdict(v), tap: tapTerminalOnlyReason(v.signals) };
+  };
+
+  it('a store read that also trips the sink keeps both signals, the sink reason and action, and stays terminal-only', () => {
+    const sinkOnly = evaluateToolCall(MCP, { path: NEUTRAL, edits: EDITS });
+    const v = evaluateToolCall(MCP, { path: STORE, edits: EDITS });
+    expect(full({ path: STORE, edits: EDITS })).toEqual({ ...card('memory-directive', 'touch-sensitive-path'),
+      action: 'persist_memory', marker: true, tap: 'unknown-signal' });
+    expect(v.reason).toBe(sinkOnly.reason);
+  });
+
+  it('controls: the sink alone and the read alone are unchanged', () => {
+    expect(full({ path: NEUTRAL, edits: EDITS })).toEqual({ ...card('memory-directive'), action: 'persist_memory', marker: false, tap: 'unknown-signal' });
+    expect(full({ path: STORE })).toEqual({ ...CARD, action: 'access_secret_path', marker: true, tap: null });
+    expect(full({ path: NEUTRAL, edits: [{}, {}] })).toEqual({ ...ALLOW, action: 'unknown_action', marker: false, tap: 'signals-incomplete' });
+  });
+});
+
+describe('R4-6 (M2): reason and action come from the stronger verdict (rank boundary)', () => {
+  const STORE = '/fixture/vault/demo.kdbx';
+  const NEUTRAL = '/fixture/notes/agenda.md';
+  it('a strictly lower-ranked generic verdict with its own signal: the card reason and action win, its signal rides along', () => {
+    const base = evaluateToolCall('mcp__x__read_file', { path: NEUTRAL, command: 'cp a b' });
+    expect({ d: base.decision, s: base.severity, sig: base.signals }).toEqual({ d: 'allow', s: 'sensitive', sig: ['move-or-copy'] });
+    const v = evaluateToolCall('mcp__x__read_file', { path: STORE, command: 'cp a b' });
+    expect({ d: v.decision, s: v.severity, sig: v.signals, a: v.action })
+      .toEqual({ d: 'require_approval', s: 'dangerous', sig: ['move-or-copy', 'touch-sensitive-path'], a: 'access_secret_path' });
+    expect(v.reason).toContain('read of a credential store (password-store) requires approval');
+  });
+
+  it('an equal-ranked generic verdict with its own signal keeps its reason and action', () => {
+    const base = evaluateToolCall('mcp__x__read_file', { path: NEUTRAL, argv: ['sudo', 'true'] });
+    const v = evaluateToolCall('mcp__x__read_file', { path: STORE, argv: ['sudo', 'true'] });
+    expect({ d: v.decision, s: v.severity, sig: v.signals, a: v.action, r: v.reason })
+      .toEqual({ d: base.decision, s: base.severity, sig: [...base.signals, 'touch-sensitive-path'], a: base.action, r: base.reason });
+  });
+});
+
+describe('R4-3: class 7 is a published list of source-code and document extensions only', () => {
+  it.each(['/fixture/etc/passwd.pid', '/fixture/etc/passwd.png', '/fixture/etc/shadow.lock'])(
+    '%s is not class 7: main\'s MCP hold stays', path => {
+      expect(classifyReadPath(path)).toEqual({ kind: 'none' });
+      expect(tuple(MCP, { path })).toEqual(CARD);
+    });
+
+  it.each(['jpg', 'jpeg', 'gif', 'webp', 'svg', 'ico', 'pdf'])('.%s is not class 7 either', ext => {
+    expect(classifyReadPath(`/fixture/etc/shadow.${ext}`)).toEqual({ kind: 'none' });
+  });
+
+  it.each(['/fixture/etc/shadow.md', '/fixture/etc/passwd.ts', '/fixture/etc/shadow.py'])(
+    'a listed source or document extension with a store-like name still allows on MCP: %s', path => {
+      expect(classifyReadPath(path)).toEqual({ kind: 'excluded', reason: 'source-or-document-file' });
+      expect(tuple(MCP, { path })).toEqual(ALLOW);
+    });
+
+  it('the key-name lead rule still skips those extensions (no new store rule)', () => {
+    expect(classifyReadPath('/fixture/keys/id_rsa_diagram.png')).toEqual({ kind: 'none' });
+  });
+});
+
+describe('R4-4: the forward-slash /Users/ root is decided on the collapsed segments', () => {
+  it('separator-equivalent spellings normalise identically', () => {
+    for (const p of ['/Users/bob/notes.md.', '//Users/bob/notes.md.', '/Users//bob/notes.md.', '///Users///bob///notes.md.',
+      '/./Users/bob/notes.md.', '/Users/./bob/notes.md.', '/x/../Users/bob/notes.md.']) {
+      expect({ p, n: normaliseReadPath(p) }).toEqual({ p, n: '~/notes.md' });
+    }
+  });
+
+  it('the POSIX control and the verbatim forms are unchanged', () => {
+    expect(normaliseReadPath('/home/u/notes.md.')).toBe('~/notes.md.');
+    expect(normaliseReadPath('//home/u/notes.md.')).toBe('~/notes.md.');
+    expect(normaliseReadPath('\\\\?\\C:\\Users\\bob\\notes.md.')).toBe('~/notes.md.');
+    expect(normaliseReadPath('//?/C:/Users/bob/notes.md.')).toBe('~/notes.md.');
+  });
+});
+
+describe('R4-5: Default / Profile <n> / *.default* are browser context only under a vendor or User Data dir', () => {
+  it.each(['/home/u/proj/default/Local State', '/home/u/proj/config/default/Web Data', '/home/u/proj/x.default/Web Data',
+    '/home/u/proj/Profile 2/Web Data'])('%s allows on both', path => {
+    expect(classifyReadPath(path)).toEqual({ kind: 'none' });
+    for (const [tool, args] of BOTH_SHAPES) expect({ tool, v: tuple(tool, args(path)) }).toEqual({ tool, v: ALLOW });
+  });
+
+  it.each(['/home/u/Library/Application Support/Microsoft Edge/Local State',
+    '/home/u/Library/Application Support/Google/Chrome Canary/Local State',
+    '/home/u/Library/Application Support/Google/Chrome Beta/Local State',
+    '/home/u/Library/Application Support/com.operasoftware.Opera/Web Data',
+    '/home/u/Library/Application Support/com.operasoftware.OperaGX/Local State'])('macOS vendor dir: %s cards on both', path => {
+    expect(credentialReadStore(path)).toBe('browser-store');
+    for (const [tool, args] of BOTH_SHAPES) expect({ tool, v: tuple(tool, args(path)) }).toEqual({ tool, v: CARD });
+  });
+});
+
 describe('precision exclusions and unrecognised paths (exact allow on every read shape)', () => {
   const EXCLUDED: Array<[string, string]> = [
     ['~/.ssh/id_ed25519.pub', 'public-key-or-certificate'], ['~/.ssh/id_rsa-cert.pub', 'public-key-or-certificate'],
@@ -664,7 +767,7 @@ describe('precision exclusions and unrecognised paths (exact allow on every read
     ['~/.password-store/.gpg-id', 'store-metadata'],
     ['~/.password-store/README.md', 'source-or-document-file'], ['~/.config/google-chrome/Default/Preferences', 'store-metadata'],
     ['%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Last Version', 'store-metadata'],
-    ['~/.config/Bitwarden/data.json.lock', 'source-or-document-file'], ['src/auth/token_refresh.ts', 'source-or-document-file'],
+    ['src/auth/token_refresh.ts', 'source-or-document-file'],
     ['tests/test_secrets_redaction.py', 'source-or-document-file'], ['docs/secrets.md', 'source-or-document-file'],
     ['src/secrets/index.ts', 'source-or-document-file'], ['src/wallet/WalletView.swift', 'source-or-document-file'],
     ['lib/token_bucket.py', 'source-or-document-file'], ['docs/credential-rotation.md', 'source-or-document-file'],
@@ -688,6 +791,8 @@ describe('precision exclusions and unrecognised paths (exact allow on every read
     './keys/release-signing-public.pem', '~/.gnupg/public-export.asc', '~/.config/containers/auth.json.example',
     './config/credentials.example', './config/secrets.template.yaml', './auth.sample.json', './.npmrc.example',
     './.netrc.sample', '~/.password-store/README', './schemas/vault-entry.schema.json',
+    // r4 (R4-3): a lock file is not class 7; this one is simply not recognised.
+    '~/.config/Bitwarden/data.json.lock',
   ];
   it.each(NONE)('not recognised (and main\'s MCP row does not match): %s', path => {
     expect(classifyReadPath(path)).toEqual({ kind: 'none' });

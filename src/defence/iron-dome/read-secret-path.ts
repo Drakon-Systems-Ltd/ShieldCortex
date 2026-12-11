@@ -98,8 +98,13 @@ export function normaliseReadPath(raw: unknown): string {
   if (verbatim) p = p.slice(3);
   p = p.replace(/^\/?[a-z]:(?=\/|$)/, '');       // drive letter: C:\x → /x
   // A forward-slash `/Users/<name>/` root is also read as Win32 (rooted on the
-  // current drive) for the trailing dot / blank trim.
-  if (!win && /^\/users\/[^/]+\//.test(p)) win = true;
+  // current drive) for the trailing dot / blank trim. Decided on the collapsed
+  // segment list, so separator-equivalent spellings get the same rule.
+  if (!win && p.startsWith('/')) {
+    const lead: string[] = [];
+    for (const s of p.split('/')) if (s === '..') lead.pop(); else if (s !== '' && s !== '.') lead.push(s);
+    win = lead.length >= 3 && lead[0] === 'users';
+  }
   for (const [re, rep] of HOME_VARS) {
     if (re.test(p)) { p = p.replace(re, rep); break; }
   }
@@ -162,14 +167,17 @@ const TEMPLATE_TOKENS = new Set([
   'readme', 'license', 'changelog', 'public', 'pub', 'pubkey', 'publickey',
 ]);
 const PUBLIC_EXTS = new Set(['pub', 'crt', 'cer', 'csr', 'crl', 'p7b', 'p7c']);
-const CODE_EXTS = new Set([
+// Class 7 (`source-or-document-file`) is exactly SOURCE_EXTS + DOC_EXTS, a
+// published list of source-code and document extensions.
+const SOURCE_EXTS = new Set([
   'ts', 'tsx', 'mts', 'cts', 'js', 'jsx', 'mjs', 'cjs', 'py', 'pyi', 'ipynb', 'go', 'rs', 'java',
   'kt', 'kts', 'scala', 'groovy', 'rb', 'php', 'cs', 'fs', 'vb', 'swift', 'm', 'mm', 'c', 'cc',
   'cpp', 'cxx', 'h', 'hh', 'hpp', 'lua', 'pl', 'pm', 'r', 'jl', 'dart', 'ex', 'exs', 'erl', 'hs',
   'ml', 'clj', 'vue', 'svelte', 'css', 'scss', 'sass', 'less',
-  'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'ico', 'pdf', 'lock', 'pid',
 ]);
 const DOC_EXTS = new Set(['html', 'htm', 'md', 'markdown', 'mdx', 'rst', 'txt', 'adoc', 'asciidoc', 'org', 'tex']);
+// Not class 7: only the `id_<alg>` name-lead rule skips these (not a raw key).
+const KEY_LEAD_SKIP_EXTS = new Set([...SOURCE_EXTS, 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'ico', 'pdf', 'lock', 'pid']);
 const DOC_EXT_STORE_NAMES = new Set(['keys.txt']);
 const STORE_METADATA_NAMES = new Set([
   '.gpg-id', 'preferences', 'secure preferences', 'version', 'last version', '.ds_store', '.gitkeep',
@@ -260,10 +268,12 @@ const BROWSER_CONTEXT_NAMES = new Set(['web data', 'local state']);
 const BROWSER_VENDOR_DIRS = new Set([
   'chrome', 'google-chrome', 'google-chrome-beta', 'google-chrome-unstable', 'chromium', 'chromium-browser',
   'brave-browser', 'bravesoftware', 'microsoft-edge', 'microsoft-edge-beta', 'edge', 'vivaldi', 'opera',
-  'opera software', 'yandexbrowser', 'arc', 'thorium',
+  'opera software', 'yandexbrowser', 'arc', 'thorium', 'microsoft edge', 'chrome canary', 'chrome beta',
 ]);
+// A `Default` / `Profile <n>` / `*.default*` dir counts only under a vendor or
+// `User Data` dir, which is itself the context, so only those two are tested.
 const inBrowserProfile = (c: ReadPathCtx): boolean => c.dirs.some(d => BROWSER_VENDOR_DIRS.has(d)
-  || d === 'user data' || d === 'default' || /^profile \d+$/.test(d) || d.includes('.default'));
+  || d === 'user data' || d.startsWith('com.operasoftware.opera'));
 
 type Rule = [string, (c: ReadPathCtx) => boolean];
 
@@ -275,7 +285,7 @@ type Rule = [string, (c: ReadPathCtx) => boolean];
 const STRONG_RULES: Rule[] = [
   ['ssh-key', c => SSH_KEY_NAME_RE.test(c.base) || HOST_KEY_NAME_RE.test(c.base) || c.ext === 'ppk'
     || (SSH_KEY_LEAD_RE.test(c.base) && !inSourceTree(c) && c.ext !== 'pub' && !TRAILING_PUB_RE.test(c.base)
-      && !CODE_EXTS.has(c.ext) && !(DOC_EXTS.has(c.ext) && c.ext !== 'txt'))],
+      && !KEY_LEAD_SKIP_EXTS.has(c.ext) && !(DOC_EXTS.has(c.ext) && c.ext !== 'txt'))],
   ['os-password-db', c => OS_PASSWORD_DB_RE.test(c.dp + c.base)
     || (['sam', 'security', 'system'].includes(c.base)
       && /\/windows\/(?:system32\/config\/(?:regback\/)?|repair\/)$/.test(c.dp))
@@ -435,7 +445,7 @@ export function classifyReadPath(raw: unknown): ReadPathClass {
 
 /** Steps after the strong classes and the location exclusions. */
 function classifyAmbiguous(c: ReadPathCtx): ReadPathClass {
-  if (CODE_EXTS.has(c.ext)) return excluded('source-or-document-file');
+  if (SOURCE_EXTS.has(c.ext)) return excluded('source-or-document-file');
   // Env files and project secrets data (a `.txt` there is data, not a doc).
   if (isEnvFile(c)) return store('env-file');
   if (isProjectSecretsData(c)) return store('secrets-dir');

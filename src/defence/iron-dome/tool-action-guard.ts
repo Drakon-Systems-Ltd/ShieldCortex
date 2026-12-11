@@ -331,9 +331,12 @@ function isTerminalVerdict(v: ToolGuardVerdict): boolean {
  */
 function mergeReadPathCard(v: ToolGuardVerdict, card: ToolGuardVerdict): ToolGuardVerdict {
   if (isTerminalVerdict(v)) return v;
-  // The card is the whole story when the generic verdict adds no signal of its
-  // own (an allow, or the same `touch-sensitive-path` from the command-text
-  // row): its action, reason and span name the store.
+  // Reason and action come from the stronger verdict. Nothing non-terminal
+  // outranks the card, so: on a strict card win (a lower-ranked generic
+  // verdict) the card's reason/action win and the other signals ride along;
+  // on an equal rank the generic verdict keeps its reason/action when it
+  // carries a signal of its own (else it is the same `touch-sensitive-path`
+  // row and the card names the store).
   const cardWins = outranks(card, v) || v.signals.every(sig => card.signals.includes(sig));
   const signals = [...new Set([...v.signals, ...card.signals])];
   const matches = cardWins ? [...(card.matches ?? [])] : [...(v.matches ?? [])];
@@ -9539,13 +9542,6 @@ export function evaluateToolCall(
   // (a schema rejection, a `sudo` the walk did reach) would otherwise carry the
   // call through `autoApprove` or advisory mode as if the guard had read it.
   if (evidence?.signals.includes('command-evidence-unscannable')) v = withUnscannableSignals(v);
-  // read-secret-file (Option B): the read-path finding is applied ONCE, for
-  // every family, after the baseline core/evidence selection above, so the
-  // card only ever adds to main's verdict. An over-budget or wrong-typed path
-  // input is held as unscannable on every family.
-  const readFinding = readPathFinding(toolName, args);
-  if (readFinding?.unscannable) v = withUnscannableReadPaths(toolName, v);
-  else if (readFinding?.card) v = mergeReadPathCard(v, readFinding.card);
   // SCN-010 PR B (G1 + G2): a memory write the guard would ALLOW is screened
   // for a standing directive. Only an allow is ever touched: a block or an
   // existing card on the same call (catastrophic write content, a dangerous
@@ -9557,6 +9553,14 @@ export function evaluateToolCall(
     // non-widenable on every plane, so they ride onto the card.
     if (sink) v = v.signals.includes('command-evidence-unscannable') ? withUnscannableSignals(sink) : sink;
   }
+  // read-secret-file (Option B): the read-path finding is applied ONCE, for
+  // every family, after every baseline stage that can change the verdict (the
+  // core/evidence selection and the memory sink above), so the card only ever
+  // adds to main's verdict. The stages below attach metadata only. An
+  // over-budget or wrong-typed path input is held as unscannable.
+  const readFinding = readPathFinding(toolName, args);
+  if (readFinding?.unscannable) v = withUnscannableReadPaths(toolName, v);
+  else if (readFinding?.card) v = mergeReadPathCard(v, readFinding.card);
   // Contract drift rides ALONGSIDE the verdict and cannot change it. The
   // recursive rescan passes (`skipSchema`) never re-observe: the outer call
   // already did, and a doubled row would double-count in every summary.
