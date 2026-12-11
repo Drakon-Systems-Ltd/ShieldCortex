@@ -478,6 +478,17 @@ describe('the goalpost-guard.yml contract, on synthetic documents', () => {
     ['a custom shell on the inspection step', '        run: |', '        shell: bash --rcfile x {0}\n        run: |'],
     ['a working directory on the inspection step', '        run: |', '        working-directory: x\n        run: |'],
     ['a pull_request_target trigger', 'jobs:', 'on: pull_request_target\njobs:'],
+    ['a workflow-level default shell', 'jobs:', 'defaults:\n  run:\n    shell: bash --rcfile x {0}\njobs:'],
+    ['a job-level default shell', '    steps:', '    defaults:\n      run:\n        shell: bash --rcfile x {0}\n    steps:'],
+    ['a workflow-level default working directory', 'jobs:', 'defaults:\n  run:\n    working-directory: x\njobs:'],
+    ['a job-level default working directory', '    steps:', '    defaults:\n      run:\n        working-directory: x\n    steps:'],
+    ['a tolerated job failure', '    steps:', '    continue-on-error: true\n    steps:'],
+    ['a tolerated inspection failure', '        run: |', '        continue-on-error: true\n        run: |'],
+    ['a job container', '    steps:', '    container: example/image\n    steps:'],
+    ['a job service container', '    steps:', '    services:\n      x:\n        image: example/image\n    steps:'],
+    ['an escaped continue-on-error key', '        run: |', '        "continue-on-erro\\x72": true\n        run: |'],
+    ['an escaped job container key', '    steps:', '    "\\x63ontainer": example/image\n    steps:'],
+    ['an escaped workflow defaults key', 'jobs:', '"default\\x73":\n  run:\n    shell: bash\njobs:'],
   ])('refuses %s', (_label, from, to) => {
     const changed = valid.replace(from, to);
     expect(changed).not.toBe(valid);
