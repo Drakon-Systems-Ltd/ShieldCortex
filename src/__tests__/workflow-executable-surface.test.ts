@@ -33,6 +33,7 @@ import {
   invokesScanner,
   isDisabledCondition,
   parseWorkflow,
+  parseWorkflowStrict,
   stripComment,
   workflowExecutableSteps,
   workflowExecutableText,
@@ -88,7 +89,7 @@ const mustLack = (code: string, node: WorkflowNode | undefined, ...keys: string[
  * and not a replacement for reviewing the workflow.
  */
 function expectGoalpostGuardContract(text: string): void {
-  const doc = parseWorkflow(text);
+  const doc = parseWorkflowStrict(text);
   // Counted on the parsed document too: the executable surface omits switched-off steps.
   const jobs = at(doc, 'jobs');
   must('jobs-mapping', jobs?.kind === 'map');
