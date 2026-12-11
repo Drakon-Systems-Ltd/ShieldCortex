@@ -197,7 +197,12 @@ export function readVersionFinding(
     ? null
     : sc?.versionWrongSource === true ? 'wrong' : sc?.versionProvenanceUnverified === true ? 'unverified' : null;
   const unmeasured = versionProofUnmeasured(sc, null, input.expectedVersion, version);
-  return { version, proofHadNoVersion, provenance, unmeasured, failedMeasured: sc?.versionProof === false && !unmeasured };
+  // A measured NEWER build also fails the proof (the self-check refuses it as
+  // "not the pinned build"), but it is not behind: never "behind", never a
+  // downgrade or pinned install (Sol F1).
+  const expectedValid = semver.valid(input.expectedVersion ?? '');
+  const newer = Boolean(version && expectedValid && semver.gt(version, expectedValid));
+  return { version, proofHadNoVersion, provenance, unmeasured, failedMeasured: sc?.versionProof === false && !unmeasured && !newer };
 }
 
 /**
@@ -277,7 +282,12 @@ export function summariseRepair(input: RepairVerdictInput): RepairVerdict {
   const majorUpgradeLag = measured && input.expectedVersion &&
     semver.valid(measured) && semver.valid(input.expectedVersion) &&
     semver.major(measured) < semver.major(input.expectedVersion);
-  if (finding.failedMeasured && (sc?.rosterState !== 'loaded' || majorUpgradeLag)) {
+  // Sol F3: a restart owed (or changes not loaded) is reported by the restart
+  // cases below, which win: their safe next step is never a reinstall, and
+  // never a restart while one may still be starting (#977).
+  const restartOwed = Boolean(input.restartPending || input.changesNotLoaded);
+  const behind = finding.failedMeasured && !restartOwed;
+  if (behind && (sc?.rosterState !== 'loaded' || majorUpgradeLag)) {
     if (selectedStale) {
       return unprovenOrProbe(
         `The installed plugin is behind this CLI: ${staleBySelected}; protection by the new build is not yet proven.`,
@@ -291,7 +301,7 @@ export function summariseRepair(input: RepairVerdictInput): RepairVerdict {
   }
 
   // A silent downgrade of the loaded build remains a real fault.
-  if (finding.failedMeasured) {
+  if (behind) {
     if (selectedStale) {
       return {
         outcome: 'unprotected',

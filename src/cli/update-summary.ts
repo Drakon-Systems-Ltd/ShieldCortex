@@ -260,7 +260,9 @@ export function buildUpdateSummary(input: UpdateSummaryInput): UpdateSummary {
   // (PR #773 follow-up: a plugin-step warning used to hide it as yellow). A
   // still-listed version does not soften it (#1105 r2): inventory cannot
   // contradict a check that proved the plugin absent at runtime.
-  const pluginAbsent = p.status === 'failed';
+  // Sol F2: a roster that proves the plugin loaded is not "absent" — a failed
+  // status there is the version finding, shown by the behind row below.
+  const pluginAbsent = p.status === 'failed' && p.loaded !== 'yes';
   // The command the plugin step itself named for finishing its work — a re-run
   // or a recovery (#952). When the step failed, the OpenClaw "couldn't be
   // updated" row gives it, and so does the Guard row when it reports the plugin
