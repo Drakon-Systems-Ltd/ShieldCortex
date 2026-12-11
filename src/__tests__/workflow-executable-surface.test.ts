@@ -66,6 +66,21 @@ const GOALPOST_BASE_COPY = [
   'python3 -I "$trusted_guard" "$BASE_SHA" "$HEAD_SHA" --report-only',
 ];
 
+/** A contract failure carries a stable code so a mutation row proves it hit ITS check, not an earlier one. */
+const must = (code: string, ok: boolean): void => {
+  if (!ok) throw new Error(`goalpost-guard contract: ${code}`);
+};
+
+/** Keys here are matched as plain text; an escaped or exotic spelling could hide a banned key from the lookup. */
+const mustHavePlainKeys = (node: WorkflowNode | undefined): void => {
+  if (node?.kind !== 'map') return;
+  must('key-syntax', node.entries.every(([key]) => /^[A-Za-z0-9_-]+$/.test(key)));
+};
+
+/** Refuse any of `keys` at this scope. */
+const mustLack = (code: string, node: WorkflowNode | undefined, ...keys: string[]): void =>
+  must(code, keys.every((key) => at(node, key) === undefined));
+
 /**
  * goalpost-guard.yml is two steps: a checkout pinned to a full commit SHA, then
  * the BASE commit's copy of the checker under isolated Python, with no
@@ -73,46 +88,56 @@ const GOALPOST_BASE_COPY = [
  * and not a replacement for reviewing the workflow.
  */
 function expectGoalpostGuardContract(text: string): void {
+  const doc = parseWorkflow(text);
   // Counted on the parsed document too: the executable surface omits switched-off steps.
-  const jobs = at(parseWorkflow(text), 'jobs');
-  if (jobs?.kind !== 'map') throw new Error('goalpost-guard.yml: no jobs mapping');
-  expect(jobs.entries.length).toBe(1);
-  const declared = at(jobs.entries[0][1], 'steps');
-  if (declared?.kind !== 'seq') throw new Error('goalpost-guard.yml: no steps sequence');
-  expect(declared.items.length).toBe(2);
+  const jobs = at(doc, 'jobs');
+  must('jobs-mapping', jobs?.kind === 'map');
+  if (jobs?.kind !== 'map') return;
+  must('one-job', jobs.entries.length === 1);
+  const jobNode = jobs.entries[0][1];
+  const declared = at(jobNode, 'steps');
+  must('steps-sequence', declared?.kind === 'seq');
+  if (declared?.kind !== 'seq') return;
+  must('two-steps', declared.items.length === 2);
+  const [checkoutStep, inspectionStep] = declared.items;
+  for (const scope of [doc, jobNode, checkoutStep, inspectionStep]) mustHavePlainKeys(scope);
   // A conditional job or inspection step could skip the check and still report green.
-  expect(at(jobs.entries[0][1], 'if')).toBeUndefined();
-  expect(at(declared.items[1], 'if')).toBeUndefined();
+  mustLack('conditional', jobNode, 'if');
+  mustLack('conditional', inspectionStep, 'if');
+  // A tolerated failure turns a failed guard into a green job or run.
+  mustLack('continue-on-error', jobNode, 'continue-on-error');
+  mustLack('continue-on-error', checkoutStep, 'continue-on-error');
+  mustLack('continue-on-error', inspectionStep, 'continue-on-error');
 
   const surfaced = workflowExecutableSteps(text);
-  expect(surfaced.map((step) => step.kind)).toEqual(['uses', 'run']);
+  must('surface-kinds', JSON.stringify(surfaced.map((step) => step.kind)) === '["uses","run"]');
   const [checkout, inspection] = surfaced;
-  expect(checkout.value).toMatch(/^actions\/checkout@[0-9a-f]{40}$/);
-  expect(inspection.value).not.toContain('npm ci');
+  must('checkout-pin', /^actions\/checkout@[0-9a-f]{40}$/.test(checkout.value));
+  must('no-install', !inspection.value.includes('npm ci'));
 
-  // The environment and shell decide which `python3` runs: nothing may be set but the two SHAs.
-  const doc = parseWorkflow(text);
-  expect(at(doc, 'env')).toBeUndefined();
-  expect(at(jobs.entries[0][1], 'env')).toBeUndefined();
-  expect(JSON.stringify(at(doc, 'on') ?? null)).not.toContain('pull_request_target');
-  const inspectionStep = declared.items[1];
-  expect(at(inspectionStep, 'shell')).toBeUndefined();
-  expect(at(inspectionStep, 'working-directory')).toBeUndefined();
+  // The environment, shell and container decide which `python3` runs: nothing may be set but the two SHAs.
+  mustLack('workflow-env', doc, 'env');
+  mustLack('job-env', jobNode, 'env');
+  mustLack('workflow-defaults', doc, 'defaults');
+  mustLack('job-defaults', jobNode, 'defaults');
+  mustLack('job-container', jobNode, 'container', 'services');
+  must('trigger', !JSON.stringify(at(doc, 'on') ?? null).includes('pull_request_target'));
+  mustLack('step-shell', inspectionStep, 'shell', 'working-directory');
   const stepEnv = at(inspectionStep, 'env');
-  if (stepEnv?.kind !== 'map') throw new Error('goalpost-guard.yml: inspection step has no env mapping');
-  expect(stepEnv.entries.map(([key]) => key)).toEqual(['BASE_SHA', 'HEAD_SHA']);
+  must('step-env', stepEnv?.kind === 'map' && stepEnv.entries.map(([key]) => key).join() === 'BASE_SHA,HEAD_SHA');
   for (const side of ['base', 'head']) {
-    expect(at(stepEnv, `${side.toUpperCase()}_SHA`)).toEqual({
-      kind: 'scalar',
-      value: `\${{ github.event.pull_request.${side}.sha }}`,
-    });
+    const bound = at(stepEnv, `${side.toUpperCase()}_SHA`);
+    must(
+      `${side}-sha`,
+      bound?.kind === 'scalar' && bound.value === `\${{ github.event.pull_request.${side}.sha }}`,
+    );
   }
   // The script is the base-copy lines exactly; only blank lines and `set -euo pipefail` may differ.
   const lines = inspection.value
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line !== '' && line !== 'set -euo pipefail');
-  expect(lines).toEqual(GOALPOST_BASE_COPY);
+  must('script', JSON.stringify(lines) === JSON.stringify(GOALPOST_BASE_COPY));
 }
 
 describe('#466 — comments are not code', () => {
@@ -449,50 +474,50 @@ describe('the goalpost-guard.yml contract, on synthetic documents', () => {
   const [, , copy, inspect] = GOALPOST_BASE_COPY;
 
   it.each([
-    ['a tag-pinned checkout', '0'.repeat(40), 'v4'],
-    ['an abbreviated SHA', '0'.repeat(40), '0'.repeat(7)],
-    ['a different action', 'actions/checkout@', 'example/checkout@'],
-    ['an extra step', '    steps:', '    steps:\n      - run: echo extra'],
-    ['an extra switched-off step', '    steps:', '    steps:\n      - if: false\n        run: echo extra'],
-    ['an extra job', 'jobs:', 'jobs:\n  other:\n    steps: []'],
-    ['a switched-off inspection step', '      - name: inspect', '      - if: false\n        name: inspect'],
-    ['an install command', inspect, `npm ci\n          ${inspect}`],
-    ['Python without -I', 'python3 -I', 'python3'],
-    ['a checker run from the checkout', 'python3 -I "$trusted_guard"', 'python3 -I "$path"'],
-    ['a second Python command', inspect, `${inspect}\n          python3 other.py`],
-    ['a copy taken from the head commit', '"$BASE_SHA:$path"', '"$HEAD_SHA:$path"'],
-    ['a base SHA bound to the head', 'pull_request.base.sha', 'pull_request.head.sha'],
-    ['a head SHA bound to the base', 'pull_request.head.sha', 'pull_request.base.sha'],
-    ['a reassigned head SHA', inspect, `HEAD_SHA="$BASE_SHA"\n          ${inspect}`],
-    ['a conditional job', '    steps:', "    if: github.actor == 'example'\n    steps:"],
-    ['a conditional inspection step', '      - name: inspect', "      - if: github.actor == 'example'\n        name: inspect"],
-    ['a command between the copy and the run', inspect, `echo between\n          ${inspect}`],
-    ['a command after the run', inspect, `${inspect}\n          echo after`],
-    ['a reassigned copy path', inspect, `trusted_guard="$path"\n          ${inspect}`],
-    ['a run before the copy', `${copy}\n          ${inspect}`, `${inspect}\n          ${copy}`],
-    ['a PATH exported before the copy', copy, `export PATH="$PWD/x:$PATH"\n          ${copy}`],
-    ['a function shadowing python3', copy, `python3() { :; }\n          ${copy}`],
-    ['a PATH in the inspection step env', '        env:', '        env:\n          PATH: ./x'],
-    ['a job-level env', '    steps:', '    env:\n      PATH: ./x\n    steps:'],
-    ['a workflow-level env', 'jobs:', 'env:\n  PATH: ./x\njobs:'],
-    ['a custom shell on the inspection step', '        run: |', '        shell: bash --rcfile x {0}\n        run: |'],
-    ['a working directory on the inspection step', '        run: |', '        working-directory: x\n        run: |'],
-    ['a pull_request_target trigger', 'jobs:', 'on: pull_request_target\njobs:'],
-    ['a workflow-level default shell', 'jobs:', 'defaults:\n  run:\n    shell: bash --rcfile x {0}\njobs:'],
-    ['a job-level default shell', '    steps:', '    defaults:\n      run:\n        shell: bash --rcfile x {0}\n    steps:'],
-    ['a workflow-level default working directory', 'jobs:', 'defaults:\n  run:\n    working-directory: x\njobs:'],
-    ['a job-level default working directory', '    steps:', '    defaults:\n      run:\n        working-directory: x\n    steps:'],
-    ['a tolerated job failure', '    steps:', '    continue-on-error: true\n    steps:'],
-    ['a tolerated inspection failure', '        run: |', '        continue-on-error: true\n        run: |'],
-    ['a job container', '    steps:', '    container: example/image\n    steps:'],
-    ['a job service container', '    steps:', '    services:\n      x:\n        image: example/image\n    steps:'],
-    ['an escaped continue-on-error key', '        run: |', '        "continue-on-erro\\x72": true\n        run: |'],
-    ['an escaped job container key', '    steps:', '    "\\x63ontainer": example/image\n    steps:'],
-    ['an escaped workflow defaults key', 'jobs:', '"default\\x73":\n  run:\n    shell: bash\njobs:'],
-  ])('refuses %s', (_label, from, to) => {
+    ['a tag-pinned checkout', '0'.repeat(40), 'v4', 'checkout-pin'],
+    ['an abbreviated SHA', '0'.repeat(40), '0'.repeat(7), 'checkout-pin'],
+    ['a different action', 'actions/checkout@', 'example/checkout@', 'checkout-pin'],
+    ['an extra step', '    steps:', '    steps:\n      - run: echo extra', 'two-steps'],
+    ['an extra switched-off step', '    steps:', '    steps:\n      - if: false\n        run: echo extra', 'two-steps'],
+    ['an extra job', 'jobs:', 'jobs:\n  other:\n    steps: []', 'one-job'],
+    ['a switched-off inspection step', '      - name: inspect', '      - if: false\n        name: inspect', 'conditional'],
+    ['an install command', inspect, `npm ci\n          ${inspect}`, 'no-install'],
+    ['Python without -I', 'python3 -I', 'python3', 'script'],
+    ['a checker run from the checkout', 'python3 -I "$trusted_guard"', 'python3 -I "$path"', 'script'],
+    ['a second Python command', inspect, `${inspect}\n          python3 other.py`, 'script'],
+    ['a copy taken from the head commit', '"$BASE_SHA:$path"', '"$HEAD_SHA:$path"', 'script'],
+    ['a base SHA bound to the head', 'pull_request.base.sha', 'pull_request.head.sha', 'base-sha'],
+    ['a head SHA bound to the base', 'pull_request.head.sha', 'pull_request.base.sha', 'head-sha'],
+    ['a reassigned head SHA', inspect, `HEAD_SHA="$BASE_SHA"\n          ${inspect}`, 'script'],
+    ['a conditional job', '    steps:', "    if: github.actor == 'example'\n    steps:", 'conditional'],
+    ['a conditional inspection step', '      - name: inspect', "      - if: github.actor == 'example'\n        name: inspect", 'conditional'],
+    ['a command between the copy and the run', inspect, `echo between\n          ${inspect}`, 'script'],
+    ['a command after the run', inspect, `${inspect}\n          echo after`, 'script'],
+    ['a reassigned copy path', inspect, `trusted_guard="$path"\n          ${inspect}`, 'script'],
+    ['a run before the copy', `${copy}\n          ${inspect}`, `${inspect}\n          ${copy}`, 'script'],
+    ['a PATH exported before the copy', copy, `export PATH="$PWD/x:$PATH"\n          ${copy}`, 'script'],
+    ['a function shadowing python3', copy, `python3() { :; }\n          ${copy}`, 'script'],
+    ['a PATH in the inspection step env', '        env:', '        env:\n          PATH: ./x', 'step-env'],
+    ['a job-level env', '    steps:', '    env:\n      PATH: ./x\n    steps:', 'job-env'],
+    ['a workflow-level env', 'jobs:', 'env:\n  PATH: ./x\njobs:', 'workflow-env'],
+    ['a custom shell on the inspection step', '        run: |', '        shell: bash --rcfile x {0}\n        run: |', 'step-shell'],
+    ['a working directory on the inspection step', '        run: |', '        working-directory: x\n        run: |', 'step-shell'],
+    ['a pull_request_target trigger', 'jobs:', 'on: pull_request_target\njobs:', 'trigger'],
+    ['a workflow-level default shell', 'jobs:', 'defaults:\n  run:\n    shell: bash --rcfile x {0}\njobs:', 'workflow-defaults'],
+    ['a job-level default shell', '    steps:', '    defaults:\n      run:\n        shell: bash --rcfile x {0}\n    steps:', 'job-defaults'],
+    ['a workflow-level default working directory', 'jobs:', 'defaults:\n  run:\n    working-directory: x\njobs:', 'workflow-defaults'],
+    ['a job-level default working directory', '    steps:', '    defaults:\n      run:\n        working-directory: x\n    steps:', 'job-defaults'],
+    ['a tolerated job failure', '    steps:', '    continue-on-error: true\n    steps:', 'continue-on-error'],
+    ['a tolerated inspection failure', '        run: |', '        continue-on-error: true\n        run: |', 'continue-on-error'],
+    ['a job container', '    steps:', '    container: example/image\n    steps:', 'job-container'],
+    ['a job service container', '    steps:', '    services:\n      x:\n        image: example/image\n    steps:', 'job-container'],
+    ['an escaped continue-on-error key', '        run: |', '        "continue-on-erro\\x72": true\n        run: |', 'key-syntax'],
+    ['an escaped job container key', '    steps:', '    "\\x63ontainer": example/image\n    steps:', 'key-syntax'],
+    ['an escaped workflow defaults key', 'jobs:', '"default\\x73":\n  run:\n    shell: bash\njobs:', 'key-syntax'],
+  ])('refuses %s', (_label, from, to, code) => {
     const changed = valid.replace(from, to);
     expect(changed).not.toBe(valid);
-    expect(() => expectGoalpostGuardContract(changed)).toThrow();
+    expect(() => expectGoalpostGuardContract(changed)).toThrow(`goalpost-guard contract: ${code}`);
   });
 });
 
