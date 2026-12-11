@@ -509,6 +509,8 @@ describe('the goalpost-guard.yml contract, on synthetic documents', () => {
     ['a job-level default working directory', '    steps:', '    defaults:\n      run:\n        working-directory: x\n    steps:', 'job-defaults'],
     ['a tolerated job failure', '    steps:', '    continue-on-error: true\n    steps:', 'continue-on-error'],
     ['a tolerated inspection failure', '        run: |', '        continue-on-error: true\n        run: |', 'continue-on-error'],
+    ['a tolerated checkout failure', '# v4', '# v4\n        continue-on-error: true', 'continue-on-error'],
+    ['an explicit mapping key hiding a tolerated failure', inspect, `${inspect}\n        ? hidden\n        : x\n        continue-on-error: true`, 'unparsed-input'],
     ['a job container', '    steps:', '    container: example/image\n    steps:', 'job-container'],
     ['a job service container', '    steps:', '    services:\n      x:\n        image: example/image\n    steps:', 'job-container'],
     ['an escaped continue-on-error key', '        run: |', '        "continue-on-erro\\x72": true\n        run: |', 'key-syntax'],
