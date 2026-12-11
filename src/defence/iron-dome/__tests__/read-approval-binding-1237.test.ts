@@ -1,21 +1,20 @@
 /**
- * read-secret-file, Option B (PR #1237 r2 P2-a, r3 R3-3): a one-shot
+ * read-secret-file, Option B (PR #1237 r2 P2-a, r3 R3-3, r4 R4-2): a one-shot
  * approval of a read-origin card is filed and spent under `readApprovalHash`,
- * which binds the exact call digest (no whitespace collapse) and the session
- * cwd unless every path is proven absolute. A bag that needs a cwd it was not
- * given has no hash at all, and an explicit malformed hash is refused rather
- * than read as a request for the tolerant hash. The tolerant `hashToolCall`
- * is unchanged for every other caller. Every path is fabricated.
+ * which binds the exact call digest (no whitespace collapse) AND the session
+ * directory, for every path spelling. With no non-empty cwd there is no hash
+ * at all, and an explicit malformed hash is refused rather than read as a
+ * request for the tolerant hash. The tolerant `hashToolCall` is unchanged for
+ * every other caller. Every path is fabricated.
  */
 import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   approveRequest, consumeApproval, exactCallDigest, hashToolCall, listApprovals, readApprovalHash, recordPending,
-  READ_BINDING_PATH_KEYS,
 } from '../action-approvals.js';
-import { FILE_READ_PATH_KEYS } from '../tool-action-guard.js';
 
 const TOOL = 'mcp__fixturefs__read_text_file';
 
@@ -32,38 +31,29 @@ describe('readApprovalHash', () => {
     expect(exactCallDigest(TOOL, { path: ' /fixture/vault/demo.kdbx' })).not.toBe(exactCallDigest(TOOL, { path: '/fixture/vault/demo.kdbx' }));
   });
 
-  it('only a path PROVEN absolute is free of the cwd (r3, R3-3c)', () => {
-    const free: Array<Record<string, unknown>> = [
-      { path: '/fixture/vault/demo.kdbx' }, { path: 'C:\\fixture\\.netrc' }, { path: 'C:/fixture/.netrc' },
-      { path: '\\\\?\\C:\\x\\.netrc' }, { path: '\\\\host\\share\\.netrc' }, { uri: 'file:///fixture/.netrc' },
-      { url: 'file://localhost/fixture/.netrc' }, { paths: ['/fixture/a.md', 'D:\\b.md'] }, { paths: '/fixture/a.md' },
-      { path: '/fixture/a.md', file: '/fixture/b.md', uri: 'https://example.test/x' },
-    ];
-    for (const input of free) {
-      expect({ input, same: readApprovalHash(TOOL, input, '/fixture/a') === readApprovalHash(TOOL, input, '/fixture/b') })
-        .toEqual({ input, same: true });
-    }
-    const bound: Array<Record<string, unknown>> = [
-      { path: 'config/.env' }, { path: './.env' }, { path: '../.env' }, { paths: ['/fixture/a.md', '.env'] }, { relative_path: '.env' },
-      { path: '~/.netrc' }, { path: '$HOME/.netrc' }, { path: '%USERPROFILE%\\.netrc' }, { path: 'C:fixture\\.netrc' },
-      { path: '//fixture/.netrc' }, { path: ' /fixture/.netrc' }, { uri: 'file:.env' }, { uri: 'file:~/.netrc' },
-      { url: 'file://otherhost/fixture/.netrc' }, { path: '/fixture/a.md', target_file: 'b.md' }, { paths: 'b.md' },
-    ];
-    for (const input of bound) {
-      expect({ input, same: readApprovalHash(TOOL, input, '/fixture/a') === readApprovalHash(TOOL, input, '/fixture/b') })
-        .toEqual({ input, same: false });
+  // r4 (R4-2): no spelling is proof the reader resolves it the same way from
+  // another directory, so an absolute, drive, `/proc/<id>/cwd` or relative
+  // path is bound to the cwd exactly like any other.
+  const SPELLINGS: Array<Record<string, unknown>> = [
+    { path: '/fixture/vault/demo.kdbx' }, { path: 'C:/fixture/vault/demo.kdbx' }, { path: 'C:\\fixture\\vault\\demo.kdbx' },
+    { path: '/proc/self/cwd/vault/demo.kdbx' }, { path: 'vault/demo.kdbx' }, { path: '\\\\host\\share\\vault\\demo.kdbx' },
+    { uri: 'file:///fixture/vault/demo.kdbx' }, { paths: ['/fixture/a.md', 'D:\\b.md'] }, { path: '~/vault/demo.kdbx' },
+  ];
+
+  it('every path spelling is bound to the session directory (r4, R4-2)', () => {
+    for (const input of SPELLINGS) {
+      const a = readApprovalHash(TOOL, input, '/fixture/a');
+      expect({ input, a }).toEqual({ input, a: expect.stringMatching(/^[0-9a-f]{64}$/) });
+      expect({ input, same: a === readApprovalHash(TOOL, input, '/fixture/b') }).toEqual({ input, same: false });
     }
   });
 
-  it('a cwd-bound bag with no non-empty cwd cannot be bound: null, never an unbound hash', () => {
-    for (const cwd of [undefined, '', '   ']) {
-      expect({ cwd, h: readApprovalHash(TOOL, { path: 'config/.env' }, cwd) }).toEqual({ cwd, h: null });
+  it('with no non-empty cwd nothing can be bound: null for every spelling, never an unbound hash (r4, R4-2)', () => {
+    for (const input of SPELLINGS) {
+      for (const cwd of [undefined, '', '   ']) {
+        expect({ input, cwd, h: readApprovalHash(TOOL, input, cwd) }).toEqual({ input, cwd, h: null });
+      }
     }
-    expect(readApprovalHash(TOOL, { path: '/fixture/.netrc' }, undefined)).toMatch(/^[0-9a-f]{64}$/);
-  });
-
-  it('the binding reads the same path keys the guard classifies', () => {
-    expect([...READ_BINDING_PATH_KEYS].sort()).toEqual([...FILE_READ_PATH_KEYS].sort());
   });
 });
 
@@ -92,6 +82,33 @@ describe('the approvals store under a read hash', () => {
     expect(consumeApproval(TOOL, input, { home })).toBeNull();
     expect(consumeApproval(TOOL, input, { home, hash })?.hash).toBe(hash);
     expect(consumeApproval(TOOL, input, { home, hash })).toBeNull();
+  });
+
+  it('an absolute, drive, /proc cwd or relative read spends once in its own cwd and never from another (r4, R4-2)', () => {
+    const inputs: Array<Record<string, unknown>> = [
+      { path: '/fixture/vault/demo.kdbx' }, { path: 'C:/fixture/vault/demo.kdbx' }, { path: '/proc/self/cwd/vault/demo.kdbx' }, { path: 'vault/demo.kdbx' },
+    ];
+    for (const input of inputs) {
+      const hash = readApprovalHash(TOOL, input, '/fixture/app') as string;
+      recordPending({ tool: TOOL, input, summary: 's', signals: ['touch-sensitive-path'], hash }, { home });
+      expect(approveRequest(hash.slice(0, 12), { home }).ok).toBe(true);
+      const other = readApprovalHash(TOOL, input, '/fixture/other') as string;
+      expect({ input, spent: consumeApproval(TOOL, input, { home, hash: other }) }).toEqual({ input, spent: null });
+      expect({ input, spent: consumeApproval(TOOL, input, { home, hash })?.hash }).toEqual({ input, spent: hash });
+      expect({ input, spent: consumeApproval(TOOL, input, { home, hash }) }).toEqual({ input, spent: null });
+    }
+  });
+
+  it('the domain tag moved to v2: a record filed under the r3 cwd-free binding is never spent (r4, R4-2)', () => {
+    const input = { path: '/fixture/vault/demo.kdbx' };
+    const v1 = createHash('sha256').update(JSON.stringify(['shieldcortex-read-approval/v1', exactCallDigest(TOOL, input), null]), 'utf8').digest('hex');
+    recordPending({ tool: TOOL, input, summary: 's', signals: ['touch-sensitive-path'], hash: v1 }, { home });
+    expect(approveRequest(v1.slice(0, 12), { home }).ok).toBe(true);
+    for (const cwd of ['/fixture/a', '/fixture/b']) {
+      const h = readApprovalHash(TOOL, input, cwd) as string;
+      expect(h).not.toBe(v1);
+      expect({ cwd, spent: consumeApproval(TOOL, input, { home, hash: h }) }).toEqual({ cwd, spent: null });
+    }
   });
 
   it('an explicit hash that is not 64 lowercase hex files nothing and spends nothing (r3, R3-3b)', () => {

@@ -10,10 +10,10 @@
  * exactly as on main (those verdicts carry no marker), and an older dist whose
  * verdicts carry no marker behaves as main.
  *
- * P2-a / R3-3: a one-shot approval of a read-origin card binds the exact call
- * (no whitespace collapse) and the session cwd unless every path is proven
- * absolute. A marked card that cannot be bound that way gets no one-shot at
- * all (no spend, no pending record, no approve line); the prompt still asks.
+ * P2-a / R3-3 / R4-2: a one-shot approval of a read-origin card binds the
+ * exact call (no whitespace collapse) and the session directory, for every
+ * path spelling. A marked card that cannot be bound that way gets no one-shot
+ * at all (no spend, no pending record, no approve line); the prompt still asks.
  *
  * The broker is replaced through the SHIELDCORTEX_DIST_ROOT seam with one that
  * always pre-clears and never spawns a judge, so no model or network call is
@@ -241,9 +241,12 @@ describe('PR #1237 P1-f / P2-a — read-origin cards through the built hook', ()
     expect(rows.map(x => ({ hash: x.hash, approved: !!x.approvedAt }))).toEqual([{ hash: tolerant, approved: true }]);
   }, 60_000);
 
-  it('R3-3a/c: a cwd-bound read with no cwd from the host asks and mints nothing', async () => {
+  it.each([
+    ['a relative path', { path: 'config/.env' }],
+    ['an absolute path (r4, R4-2)', { path: '/fixture/vault/demo.kdbx' }],
+  ] as Array<[string, Record<string, unknown>]>)('R3-3a/c, R4-2: %s with no cwd from the host asks and mints nothing', async (_label, input) => {
     writeConfig({});
-    const call: Call = { tool: 'mcp__fixturefs__read_text_file', input: { path: 'config/.env' } };
+    const call: Call = { tool: 'mcp__fixturefs__read_text_file', input };
     const r = runHook(call, { cwd: '' });
     expect(r.decision).toBe('ask');
     expect(r.reason).not.toMatch(/shieldcortex approve/);
@@ -255,7 +258,11 @@ describe('PR #1237 P1-f / P2-a — read-origin cards through the built hook', ()
     ['a home variable', { path: '$HOME/.netrc' }],
     ['a drive-relative path', { path: 'C:fixture\\.env' }],
     ['a file: URI with no absolute path', { uri: 'file:.env' }],
-  ] as Array<[string, Record<string, unknown>]>)('R3-3c: %s is bound to the session cwd', async (_label, input) => {
+    // r4 (R4-2): no spelling is free of the cwd.
+    ['a POSIX absolute path (r4, R4-2)', { path: '/fixture/vault/demo.kdbx' }],
+    ['a forward-slash drive path (r4, R4-2)', { path: 'C:/fixture/vault/demo.kdbx' }],
+    ['a /proc/self/cwd path (r4, R4-2)', { path: '/proc/self/cwd/vault/demo.kdbx' }],
+  ] as Array<[string, Record<string, unknown>]>)('R3-3c, R4-2: %s is bound to the session cwd', async (_label, input) => {
     writeConfig({});
     const call: Call = { tool: 'mcp__fixturefs__read_text_file', input };
     const refused = runHook(call, { cwd: '/fixture/a' });
@@ -268,15 +275,6 @@ describe('PR #1237 P1-f / P2-a — read-origin cards through the built hook', ()
     expect(spent.decision).toBeUndefined();
     expect(spent.stderr).toMatch(/consumed operator approval/);
   }, 90_000);
-
-  it('R3-3 control: a proven-absolute read path is bound to the call, not the cwd', async () => {
-    writeConfig({});
-    const refused = runHook(MCP_READ_CARD, { cwd: '/fixture/a' });
-    const hash = refused.reason!.match(/shieldcortex approve ([0-9a-f]{12})/)![1];
-    const { approveRequest } = await realApprovals();
-    expect(approveRequest(hash, { home }).ok).toBe(true);
-    expect(runHook(MCP_READ_CARD, { cwd: '/fixture/b' }).decision).toBeUndefined();
-  }, 60_000);
 
   it('P2-a control: a shell card keeps the tolerant one-shot binding (a whitespace variant spends it)', async () => {
     writeConfig({});
