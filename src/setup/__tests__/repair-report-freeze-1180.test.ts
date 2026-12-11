@@ -178,7 +178,7 @@ const UNMEASURED = [
 
 describe('#1180 (1): a failed consented probe is stated beside every restart warning, in the headline and the ledger', () => {
   for (const r of RESTARTS) {
-    for (const u of [...UNMEASURED, { name: 'version current', over: { onDiskVersion: CLI } }]) {
+    for (const u of [...UNMEASURED, { name: 'version current', over: { onDiskVersion: CLI } }, { name: 'version measured older (Sol F3)', over: { onDiskVersion: '5.20.0' } }]) {
       it(`${r.name} × ${u.name}: full, compact and ledger state the probe AND the restart; never "not known-broken"`, () => {
         consentCanary();
         const sc = check({ canary: FAILED_PROBE, ...u.over });
@@ -331,6 +331,43 @@ describe('#1180 (2, 4): with no reading of the selected copy, no version is repo
     expect(row!.text).toMatch(/version unconfirmed/);
     expect(row!.mark).toBe('check');
     expect(row!.command).toBe(ledger.facts.nextCommand);
+  });
+
+  it('Sol F2: roster proves loaded, selected v5.20.0 older than CLI: the update screen shows the version problem, never "started without the plugin"', () => {
+    const sc = check({ onDiskVersion: '5.20.0', canary: LIVE_PROBE });
+    expect(sc.rosterState).toBe('loaded');
+    const ledger = protectionLedgerFromReconcile(applied(postState('4.0.0'), sc, LIVE_PROBE));
+    expect(ledger).toMatchObject({ status: 'failed' });
+    expect(ledger.facts.loaded).toBe('yes');
+    const summary = buildUpdateSummary({
+      fromVersion: '5.21.0', toVersion: CLI, packageState: 'updated', engine: { ok: true },
+      plugin: { status: 'ok' }, skill: { status: 'ok' }, hook: { status: 'ok' }, hermes: { status: 'skip' }, guardOn: true,
+      protection: { status: ledger.status, ...ledger.facts },
+    });
+    const row = summary.rows.find((r) => r.label === 'OpenClaw')!;
+    expect(row.text).toBe(`plugin 5.20.0 is behind ShieldCortex ${CLI}`);
+    for (const r of summary.rows) expect(r.text).not.toMatch(/started without|isn't running the plugin|isn\'t running the plugin/);
+  });
+
+  it('Sol F1: a measured NEWER selected build (v5.23.0 vs CLI 5.22.1) with an unproven roster is never "behind" and never gets a downgrade or pinned install', () => {
+    const sc = check({ onDiskVersion: '5.23.0', liveRoster: null });
+    expect(sc.versionProof).toBe(false);
+    const result = applied(postState(null), sc, NO_CANARY);
+    const ledger = protectionLedgerFromReconcile(result);
+    expect(ledger.facts.versionOk).not.toBe(false);
+    for (const text of [head(formatReconcileReport(result)), head(formatReconcileReport(result, { compact: true })), ledger.detail.join('\n'), String(ledger.facts.nextCommand ?? '')]) {
+      expect(text).not.toMatch(/behind|downgrade/i);
+      expect(text).not.toMatch(INSTALL);
+    }
+    const v = summariseRepair({ applied: true, expectedVersion: CLI, selfCheck: { ok: false, rosterState: 'unproven', canaryProof: false, versionProof: false, selectedCopyVersion: '5.23.0' } });
+    expect(v.nextCommand ?? '').not.toMatch(INSTALL);
+    expect(v.headline).not.toMatch(/behind|older/i);
+    const screen = buildUpdateSummary({
+      fromVersion: '5.21.0', toVersion: CLI, packageState: 'updated', engine: { ok: true },
+      plugin: { status: 'ok' }, skill: { status: 'ok' }, hook: { status: 'ok' }, hermes: { status: 'skip' }, guardOn: false,
+      protection: { status: ledger.status, ...ledger.facts },
+    });
+    expect(screen.rows.find((r) => r.label === 'OpenClaw')!.text).not.toMatch(/behind/);
   });
 
   it('control: a selected copy measured OLDER still reports "behind" on the update screen, by its own version', () => {
