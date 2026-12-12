@@ -301,6 +301,16 @@ describe('#466 — the reader can read this repository’s real workflows', () =
     text: readFileSync(join(WORKFLOWS, name), 'utf8'),
   }));
 
+  const expectedSteps: Record<string, number> = {
+    'approval-policy.yml': 3,
+    'approval-policy-selftest.yml': 3,
+    'approval-policy-review-relay.yml': 1,
+  };
+
+  it.each(Object.keys(expectedSteps))('finds the expected workflow %s', (name) => {
+    expect(files.map((f) => f.name)).toContain(name);
+  });
+
   it('finds workflow files to read', () => {
     expect(files.length).toBeGreaterThan(0);
   });
@@ -311,19 +321,16 @@ describe('#466 — the reader can read this repository’s real workflows', () =
     const values = executableSurface(parseWorkflow(file.text)).map((step) => step.value);
     if (/^approval-policy/.test(name)) {
       // The approval-policy workflows (review-protocol P10) never check out or npm-install anything.
-      // approval-policy.yml fetches the check and the policy from the default branch and runs them;
-      // approval-policy-selftest.yml fetches the PR's own check files (via the API, no checkout) and
-      // runs their stdlib unit tests; approval-policy-review-relay.yml is one echo step.
+      // approval-policy.yml fetches the default branch's check and policy, then runs the check against that policy.
+      // The selftest fetches the candidate files via the API, runs the stdlib unit tests and checks the policy
+      // with --validate. The review relay only echoes a message.
       // Pin each file's step count so a reader that drops steps cannot pass.
-      const expectedSteps: Record<string, number> = {
-        'approval-policy.yml': 3,
-        'approval-policy-selftest.yml': 3,
-        'approval-policy-review-relay.yml': 1,
-      };
       const expected = expectedSteps[name];
       if (expected === undefined) throw new Error(`new approval-policy workflow ${name}: add its step count`);
       expect(values.length).toBe(expected);
-      if (name !== 'approval-policy-review-relay.yml') {
+      if (name === 'approval-policy-review-relay.yml') {
+        expect(values[0]).toBe('echo "review event relayed; approval-policy re-evaluates from the default branch"');
+      } else {
         expect(values.join('\n')).toContain('approval_policy_check.py');
       }
       expect(values.join('\n')).not.toContain('actions/checkout');
