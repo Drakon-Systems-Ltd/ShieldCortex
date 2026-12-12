@@ -37,6 +37,9 @@ const MCP_READ_CARD: Call = { tool: 'mcp__fixturefs__read_text_file', input: { p
 const SHELL_CAT: Call = { tool: 'Bash', input: { command: 'cat /home/u/.ssh/id_ed25519' } };
 const WRITE_CARD: Call = { tool: 'Write', input: { file_path: '/fixture/app/.env', content: 'A=1' } };
 const EDIT_CARD: Call = { tool: 'Edit', input: { file_path: '/home/u/.ssh/known_hosts', old_string: 'a', new_string: 'b' } };
+// Older-dist compatibility calls: inert paths only.
+const INERT_READ: Call = { tool: 'Read', input: { file_path: '/fixture/app/docs/notes.md' } };
+const INERT_MCP_READ: Call = { tool: 'mcp__fixturefs__read_text_file', input: { path: '/fixture/app/docs/notes.md' } };
 
 /** Broad entries, substrings of the read card's family/action/signal, and case variants. */
 const ENTRIES: string[] = ['', 'read', 'READ', 'unknown', 'access', 'secret', 'path', 'sensitive', 'touch',
@@ -167,17 +170,24 @@ describe('PR #1237 P1-f / P2-a — read-origin cards through the built hook', ()
     expect(shell.stderr).toMatch(/PRE-CLEARED/);
   }, 60_000);
 
-  it('an older dist (no marker, no predicate export) releases the read card as main releases any card', () => {
+  it('an older dist (no marker, no predicate export) releases its unmarked read card as main releases any card', () => {
+    // The shim returns a synthetic card of the read card's shape with NO
+    // `readOrigin` field, built from the inert call's own verdict; no store
+    // path is evaluated.
     const realGuard = JSON.stringify(pathToFileURL(join(REAL_IRON, 'tool-action-guard.js')).href);
     writeFileSync(join(distRoot, 'defence', 'iron-dome', 'tool-action-guard.js'), [
       `import * as real from ${realGuard};`,
       `export * from ${realGuard};`,
       'export const isReadOriginCredentialVerdict = undefined;',
-      'export function evaluateToolCall(...a) { const v = real.evaluateToolCall(...a); const { readOrigin, ...rest } = v; return rest; }',
+      'export function evaluateToolCall(t, ...a) {',
+      '  return { ...real.evaluateToolCall(t, ...a), decision: "require_approval", severity: "dangerous",',
+      '    family: t === "Read" ? "read" : "unknown", action: "access_secret_path", signals: ["touch-sensitive-path"],',
+      '    reason: "test shim: an unmarked read card from an older dist" };',
+      '}',
     ].join('\n'));
     writeConfig({ autoApprove: ['touch'] });
-    expect(runHook(READ_CARD).decision).toBeUndefined();
-    expect(runHook(MCP_READ_CARD).decision).toBeUndefined();
+    expect(runHook(INERT_READ).decision).toBeUndefined();
+    expect(runHook(INERT_MCP_READ).decision).toBeUndefined();
     expect(approvedRows()).toHaveLength(2);
   }, 60_000);
 

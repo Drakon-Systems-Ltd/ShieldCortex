@@ -30,6 +30,9 @@ const MCP_READ_CARD: Call = { tool: 'mcp__fixturefs__read_text_file', args: { pa
 const SHELL_CAT: Call = { tool: 'Bash', args: { command: 'cat /home/u/.ssh/id_ed25519' } };
 const WRITE_CARD: Call = { tool: 'Write', args: { file_path: '/fixture/app/.env', content: 'A=1' } };
 const EDIT_CARD: Call = { tool: 'Edit', args: { file_path: '/home/u/.ssh/known_hosts', old_string: 'a', new_string: 'b' } };
+// Older-dist compatibility calls: inert paths only.
+const INERT_READ: Call = { tool: 'Read', args: { file_path: '/fixture/app/docs/notes.md' } };
+const INERT_MCP_READ: Call = { tool: 'mcp__fixturefs__read_text_file', args: { path: '/fixture/app/docs/notes.md' } };
 const ENTRIES: string[] = ['', 'read', 'READ', 'unknown', 'access', 'secret', 'path', 'sensitive', 'touch',
   'Touch-Sensitive-Path', 'access_secret_path'];
 
@@ -53,8 +56,17 @@ function preClearingBroker(approvalMs = 0): BrokerRuntime {
 }
 
 type Evaluator = (t: string, a: Record<string, unknown>) => ReturnType<typeof evaluateToolCall>;
-/** A dist that predates the marker: the same verdicts with the field absent. */
-const olderDist: Evaluator = (t, a) => { const { readOrigin: _r, ...rest } = evaluateToolCall(t, a); return rest; };
+/**
+ * A dist that predates the marker: a synthetic card of the read card's shape
+ * (decision, severity, family, action and signal as the real read card carries
+ * them) with NO `readOrigin` field. Built from the inert call's own verdict;
+ * no store path is evaluated.
+ */
+const olderDist: Evaluator = (t, a) => ({
+  ...evaluateToolCall(t, a),
+  decision: 'require_approval', severity: 'dangerous', family: t === 'Read' ? 'read' : 'unknown',
+  action: 'access_secret_path', signals: ['touch-sensitive-path'], reason: 'test shim: an unmarked read card from an older dist',
+});
 
 function interceptor(guard: Record<string, unknown>, opts: { extra?: Record<string, unknown>; broker?: BrokerRuntime; warnings?: string[]; evaluate?: Evaluator } = {}) {
   const config = {
@@ -145,8 +157,8 @@ describe('PR #1237 P1-f — the OpenClaw interceptor releases a read-origin card
     }
   });
 
-  it('an older dist (field absent) behaves as main: the allowlist releases the read card', async () => {
-    for (const c of [READ_CARD, MCP_READ_CARD]) {
+  it('an older dist (field absent) behaves as main: the allowlist releases its unmarked read card', async () => {
+    for (const c of [INERT_READ, INERT_MCP_READ]) {
       expect({ tool: c.tool, o: await outcome(interceptor({ autoApprove: ['touch'] }, { evaluate: olderDist }), c) }).toEqual({ tool: c.tool, o: 'released' });
     }
   });
