@@ -157,6 +157,9 @@ export interface ToolGuardVerdictLike {
   signals: string[];
   /** Present only when a reviewed contract drifted. Never a verdict input. */
   contractDrift?: ContractDriftLike;
+  /** read-secret-file (Option B): the core's read-origin credential marker.
+   *  Absent on an older dist and on every non-read verdict. */
+  readOrigin?: true;
   /** Rule → matched-span evidence behind `signals` (issue #192).
    *  #184: optional source/line/chain when the match came from folded script. */
   matches?: Array<{
@@ -1317,6 +1320,16 @@ export const PROMPT_ONLY_SIGNALS: readonly string[] = ['reverse-shell', 'memory-
 
 function isPromptOnlyVerdict(signals: readonly string[] | undefined): boolean {
   return Array.isArray(signals) && signals.some(s => PROMPT_ONLY_SIGNALS.includes(s));
+}
+
+// read-secret-file (Option B): a verdict carrying the core's read-origin
+// marker (a file-content read of a recognised credential store) is released
+// only by a human answer — never by `autoApprove`, a broker pre-clear, or the
+// broker's auto-approve on silence. DUPLICATED from tool-action-guard.ts
+// `isReadOriginCredentialVerdict` (this plugin does not import the guard
+// module). An older dist never sets the field, so it reads as absent (main).
+export function isReadOriginVerdict(v: unknown): boolean {
+  return !!v && typeof v === 'object' && (v as { readOrigin?: unknown }).readOrigin === true;
 }
 
 /** A self-protection signal the WS2 fallback scan matches over EVERY row, or null.
@@ -2813,8 +2826,12 @@ export function createInterceptor(
     // advisory, shadow and the failure policy keep their documented meaning.
     const selfProtected = isSelfProtectionVerdict(v.signals);
     const promptOnly = isPromptOnlyVerdict(v.signals);
+    // read-secret-file (Option B): a read-origin credential card is released
+    // only by a human answer, exactly like a prompt-only verdict here.
+    const readOrigin = isReadOriginVerdict(v);
+    const humanOnly = promptOnly || readOrigin;
     const autoApprove = actionGuardCfg.autoApprove ?? [];
-    if (autoApprove.length > 0 && !unscannedBlock && !selfProtected && !promptOnly && !taintMintedBlock) {
+    if (autoApprove.length > 0 && !unscannedBlock && !selfProtected && !humanOnly && !taintMintedBlock) {
       const hay = [v.family, v.action, ...v.signals].map(s => String(s).toLowerCase());
       const matched = autoApprove.some(a => {
         const n = a.toLowerCase();
@@ -2880,7 +2897,7 @@ export function createInterceptor(
     // counting as unscanned. (The shipped broker core already refuses any
     // `block`; this keeps the enforce posture from depending on that.)
     // #1005: nor a prompt-only verdict; it goes to the approver as a hold.
-    if (brokered?.outcome === 'pre_clear' && !unscannedBlock && !selfProtected && !promptOnly && !taintMintedBlock) {
+    if (brokered?.outcome === 'pre_clear' && !unscannedBlock && !selfProtected && !humanOnly && !taintMintedBlock) {
       // Reversible, on-host, in-context, judge-confident: proceed without
       // waiting. Loud on purpose — a release nobody approved must never be a
       // silent one, because the audit row is the only thing that will ever tell
@@ -2903,7 +2920,7 @@ export function createInterceptor(
       const failAction = config.failurePolicy[severity];
       // #1005: a prompt-only verdict whose pre-clear was skipped counts as a
       // hold here, so the broker still denies it as it denies any hold.
-      const brokerDenies = brokered ? (promptOnly || broker!.timeoutOutcome(brokered) === 'deny') : false;
+      const brokerDenies = brokered ? (humanOnly || broker!.timeoutOutcome(brokered) === 'deny') : false;
       const deny = failAction === 'deny' || brokerDenies || selfProtected;
       emitAudit({ ...auditBase, action: 'require_approval', outcome: deny ? 'failure_denied' : 'failure_allowed' }, call);
       // #509: no approver means the decision was put to no human — for
@@ -2979,7 +2996,7 @@ export function createInterceptor(
         // in practice this is always a deny. It reads the broker's own derived
         // flag rather than re-deriving its own idea of what is safe.
         // #1005: a prompt-only verdict is never approved by silence either.
-        const outcome = selfProtected || promptOnly ? 'deny' : broker!.timeoutOutcome(brokered);
+        const outcome = selfProtected || humanOnly ? 'deny' : broker!.timeoutOutcome(brokered);
         emitAudit({ ...auditBase, action: 'require_approval', outcome: outcome === 'approve' ? 'approved' : 'auto_denied' }, call);
         if (outcome === 'approve') {
           log.warn(`[shieldcortex] approval broker: no answer in ${err.timeoutMs}ms — auto-approving pre-cleared ${context.toolName}`);

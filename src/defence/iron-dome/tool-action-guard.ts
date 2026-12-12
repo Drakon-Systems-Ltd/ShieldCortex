@@ -38,6 +38,7 @@ import {
   RECIPIENT_LIST_KEYS, RECIPIENT_LIST_MAX,
 } from './tool-input-schema.js';
 import type { ContractDriftObservation } from './tool-input-schema.js';
+import { classifyReadPath } from './read-secret-path.js';
 import type { NativeArtifactCapture, NativeArtifactProvenance } from './native-exec-provenance.js';
 import { forEachWindow } from '../scan-windows.js';
 import { bodyIsAllDataRead } from './heredoc-data-read.js';
@@ -121,6 +122,16 @@ export interface ToolGuardVerdict {
    */
   contractDrift?: ContractDriftObservation;
   /**
+   * read-secret-file (Option B): set by the core ONLY when the read-path
+   * credential finding (a file-content read tool opening a recognised
+   * credential store) contributed to this verdict. A host that releases
+   * approvals by `autoApprove` or broker pre-clear must not release a verdict
+   * carrying it; only a human answer does (`isReadOriginCredentialVerdict`).
+   * Absent everywhere else, including every shell, Write and Edit
+   * `touch-sensitive-path` verdict.
+   */
+  readOrigin?: true;
+  /**
    * #1025 — AUDIT-ONLY native-exec provenance observation. This call runs,
    * loads or names a native image (ELF / Mach-O / PE header) that the agent
    * wrote or compiled earlier in this session, or compiles and runs it in
@@ -202,6 +213,170 @@ export function classifyFamily(toolName: string): ToolFamily {
   if (NETWORK_TOOLS.test(n)) return 'network';
   if (WRITE_TOOLS.test(n)) return 'write';
   return 'unknown';
+}
+
+// read-secret-file (Option B, DECISIONS 2026-12-06 09:13Z): the reviewed
+// names of tools that open a file's contents, built-in and MCP alike (the
+// last segment of an MCP name). Explicit names only: a name that also
+// describes another effect is not read as a pure read, and an unlisted read
+// spelling is a named gap, not a guess. Search and listing tools are not here.
+const FILE_CONTENT_READ_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'read', 'read_file', 'readfile', 'read_text_file', 'read_media_file', 'read_multiple_files',
+  'view', 'open', 'cat', 'head', 'tail', 'less', 'more',
+]);
+
+/** True for a tool that opens a file's contents (see FILE_CONTENT_READ_TOOL_NAMES). */
+export function isFileContentReadTool(toolName: string): boolean {
+  return FILE_CONTENT_READ_TOOL_NAMES.has(normaliseToolName(toolName));
+}
+
+// Extra path spellings a file-content read tool is classified on (and only
+// such a tool), beside PATH_KEYS and `paths[]`. `uri` / `url` count only as a
+// `file://` URI.
+const FILE_READ_EXTRA_PATH_KEYS = ['relative_path', 'filepath', 'filename', 'file_name', 'absolute_path', 'target_file'] as const;
+/** Every scalar path key a file-content read is classified on. */
+export const FILE_READ_PATH_KEYS: readonly string[] = [...PATH_KEYS, ...FILE_READ_EXTRA_PATH_KEYS];
+// `paths[]` is bounded: past either budget, or with any entry that is not a
+// string, the bag is not classified at all and is held as unscannable.
+export const FILE_READ_PATHS_MAX_ENTRIES = 256;
+export const FILE_READ_PATHS_MAX_BYTES = 64 * 1024;
+
+interface FileReadPaths {
+  paths: string[];
+  /**
+   * `paths[]` broke the entry or byte budget or held a non-string entry, or a
+   * listed path key (or `paths`) carried a value of the wrong type.
+   */
+  unscannable: boolean;
+}
+
+/** Every path a file-content read names, as the caller sent the bag. */
+function fileContentReadPaths(args: Record<string, unknown>): FileReadPaths {
+  const out: string[] = [];
+  for (const k of FILE_READ_PATH_KEYS) {
+    const v = args?.[k];
+    if (typeof v === 'string') { if (v.length > 0) out.push(v); }
+    else if (v !== undefined && v !== null) return { paths: out, unscannable: true };
+  }
+  for (const k of ['uri', 'url']) {
+    const v = args?.[k];
+    if (typeof v === 'string' && /^file:/i.test(v.trim())) out.push(v.trim());
+  }
+  const many = args?.paths;
+  // A string `paths` is one path; any other non-array value is unscannable.
+  if (typeof many === 'string') { if (many.length > 0) out.push(many); }
+  else if (many !== undefined && many !== null && !Array.isArray(many)) return { paths: out, unscannable: true };
+  if (Array.isArray(many)) {
+    if (many.length > FILE_READ_PATHS_MAX_ENTRIES) return { paths: out, unscannable: true };
+    let bytes = 0;
+    for (const v of many) {
+      if (typeof v !== 'string') return { paths: out, unscannable: true };
+      bytes += Buffer.byteLength(v, 'utf8');
+      if (bytes > FILE_READ_PATHS_MAX_BYTES) return { paths: out, unscannable: true };
+      if (v.length > 0) out.push(v);
+    }
+  }
+  return { paths: out, unscannable: false };
+}
+
+/** What the read-path classifier found on a file-content read bag. */
+interface ReadPathFinding {
+  /** The approval card, when a path is a credential store. */
+  card: ToolGuardVerdict | null;
+  /** Every path was positively excluded by an enumerated branch. */
+  allExcluded: boolean;
+  unscannable: boolean;
+}
+
+function readPathFinding(toolName: string, rawArgs: Record<string, unknown>): ReadPathFinding | null {
+  if (!isFileContentReadTool(toolName)) return null;
+  const { paths, unscannable } = fileContentReadPaths(rawArgs);
+  if (unscannable) return { card: null, allExcluded: false, unscannable: true };
+  let card: ToolGuardVerdict | null = null;
+  let allExcluded = paths.length > 0;
+  for (const p of paths) {
+    const r = classifyReadPath(p);
+    if (r.kind !== 'excluded') allExcluded = false;
+    if (r.kind === 'store' && card === null) {
+      const family = classifyFamily(toolName);
+      const signals = ['touch-sensitive-path'];
+      card = {
+        ...verdict('require_approval', 'dangerous', family, dangerActionFor(signals, family),
+          buildReason(`read of a credential store (${r.store}) requires approval`, signals, fmtSpan(p)),
+          signals, [{ signal: 'touch-sensitive-path', span: fmtSpan(p) }]),
+        readOrigin: true,
+      };
+    }
+  }
+  return { card, allExcluded, unscannable: false };
+}
+
+/** The verdict carries the read-path credential finding (Option B). */
+export function isReadOriginCredentialVerdict(v: unknown): boolean {
+  return !!v && typeof v === 'object' && (v as { readOrigin?: unknown }).readOrigin === true;
+}
+
+/** A verdict nothing may be merged into: a block, or a bag never read in full. */
+function isTerminalVerdict(v: ToolGuardVerdict): boolean {
+  return v.decision === 'block' || v.severity === 'catastrophic' || v.action === 'invalid_tool_input'
+    || v.signals.includes('invalid-tool-input') || v.signals.includes('command-evidence-unscannable');
+}
+
+/**
+ * Merge the read-path card into the generic verdict. Evidence is only ever
+ * added: decision and severity are the stricter of the two, signals are the
+ * union in stable order (so a self-protection floor signal, a prompt-only
+ * signal or a privilege signal from any key survives beside
+ * `touch-sensitive-path`), and a terminal verdict is returned untouched.
+ */
+function mergeReadPathCard(v: ToolGuardVerdict, card: ToolGuardVerdict): ToolGuardVerdict {
+  if (isTerminalVerdict(v)) return v;
+  // Reason and action come from the stronger verdict. Nothing non-terminal
+  // outranks the card, so: on a strict card win (a lower-ranked generic
+  // verdict) the card's reason/action win and the other signals ride along;
+  // on an equal rank the generic verdict keeps its reason/action when it
+  // carries a signal of its own (else it is the same `touch-sensitive-path`
+  // row and the card names the store).
+  const cardWins = outranks(card, v) || v.signals.every(sig => card.signals.includes(sig));
+  const signals = [...new Set([...v.signals, ...card.signals])];
+  const matches = cardWins ? [...(card.matches ?? [])] : [...(v.matches ?? [])];
+  for (const m of (cardWins ? v.matches : card.matches) ?? []) if (!matches.some(x => x.signal === m.signal)) matches.push(m);
+  return {
+    ...v,
+    decision: DECISION_RANK[card.decision] > DECISION_RANK[v.decision] ? card.decision : v.decision,
+    severity: SEVERITY_RANK[card.severity] > SEVERITY_RANK[v.severity] ? card.severity : v.severity,
+    action: cardWins ? card.action : v.action,
+    reason: cardWins ? card.reason : v.reason,
+    signals,
+    matches,
+    readOrigin: true,
+  };
+}
+
+/**
+ * `paths[]` over budget, or a wrong-typed path input: held as unscannable
+ * (`require_approval` / `dangerous`, non-widenable on every plane). A block
+ * already on the call is kept as it is; an already schema-invalid or
+ * unscanned verdict, or any held verdict with a signal of its own, keeps its
+ * reason and fields and gains the reason codes; an allow is replaced by the
+ * unscannable hold (its signals ride along).
+ */
+function withUnscannableReadPaths(toolName: string, v: ToolGuardVerdict): ToolGuardVerdict {
+  if (v.decision === 'block' || v.severity === 'catastrophic') return v;
+  if (isTerminalVerdict(v)) return withUnscannableSignals(v);
+  // A held baseline with a finding of its own keeps its decision, reason and
+  // action (the operator's diagnostic); the codes are only added, and the
+  // severity is at least the unscannable hold's.
+  if (v.decision !== 'allow' && v.signals.length > 0) {
+    return { ...withUnscannableSignals(v), severity: SEVERITY_RANK[v.severity] >= SEVERITY_RANK.dangerous ? v.severity : 'dangerous' };
+  }
+  const signals = [...new Set([...v.signals, 'invalid-tool-input', 'command-evidence-unscannable'])];
+  return {
+    ...verdict('require_approval', 'dangerous', classifyFamily(toolName), 'invalid_tool_input',
+      `tool input rejected: read paths[] exceeds the scan budget (${FILE_READ_PATHS_MAX_ENTRIES} entries / ${FILE_READ_PATHS_MAX_BYTES} bytes) or holds a non-string entry, or a read path input has the wrong type`,
+      signals),
+    ...(v.matches ? { matches: v.matches } : {}),
+  };
 }
 
 // ── Argument extraction ──────────────────────────────────────────────────────
@@ -9385,6 +9560,14 @@ export function evaluateToolCall(
     // non-widenable on every plane, so they ride onto the card.
     if (sink) v = v.signals.includes('command-evidence-unscannable') ? withUnscannableSignals(sink) : sink;
   }
+  // read-secret-file (Option B): the read-path finding is applied ONCE, for
+  // every family, after every baseline stage that can change the verdict (the
+  // core/evidence selection and the memory sink above), so the card only ever
+  // adds to main's verdict. The stages below attach metadata only. An
+  // over-budget or wrong-typed path input is held as unscannable.
+  const readFinding = readPathFinding(toolName, args);
+  if (readFinding?.unscannable) v = withUnscannableReadPaths(toolName, v);
+  else if (readFinding?.card) v = mergeReadPathCard(v, readFinding.card);
   // Contract drift rides ALONGSIDE the verdict and cannot change it. The
   // recursive rescan passes (`skipSchema`) never re-observe: the outer call
   // already did, and a doubled row would double-count in every summary.
@@ -9547,6 +9730,9 @@ function evaluateToolCallCore(
   skipSchema = false,
   surface?: ExpandedSurface,
 ): ToolGuardVerdict {
+  // read-secret-file: the bag as sent, before the annotate schema strips keys
+  // it does not model (`read_multiple_files.paths`).
+  const rawArgs: Record<string, unknown> = args ?? {};
   // #412 — close the tool-input bag before extractors run.
   // Exec/git: enforce (unknown keys fail closed — smuggled payloads cannot hide).
   // Other families: annotate (strip unknowns) so messaging/read tools with
@@ -9683,6 +9869,16 @@ function evaluateToolCallCore(
   if (!skipSchema && exactSpecialContractName(toolName) === 'openclaw.process') {
     return openclawProcessVerdict(args);
   }
+
+  // read-secret-file (Option B, DECISIONS 2026-12-06 09:13Z): the read-path
+  // finding is computed on the bag as the caller sent it (the annotate schema
+  // strips `paths[]`). The core returns main's baseline verdict for every
+  // family; `evaluateToolCall` applies the card once, after the baseline
+  // core/evidence selection, so no sibling key's evidence is ever dropped.
+  // Here it only decides whether the command-text row may be dropped below.
+  const readFinding = family !== 'read' && !surface && !(skipSchema && hasExactSpecialToolSchema(toolName))
+    ? readPathFinding(toolName, rawArgs)
+    : null;
 
   if (family === 'read' && !(skipSchema && hasExactSpecialToolSchema(toolName))) {
     return verdict('allow', 'benign', family, 'read_file', 'read-only operation', []);
@@ -10006,6 +10202,15 @@ function evaluateToolCallCore(
         // the line, the sweep's own (allowed) verdict covers it.
         || (findDeleteIsFiltered && !hasStandaloneRmStatement(scanSurface)))));
   let dangerSignals = dangerMatches.map(m => m.signal);
+  // read-secret-file: the command-text row is dropped from a file-content
+  // read ONLY when the read-path classifier positively excluded every path on
+  // the bag through one of its enumerated branches (`READ_PATH_EXCLUSIONS`:
+  // `.env.example`, `*.pub`, `~/.ssh/config`, ...) and the bag carries no
+  // command or url. A path the classifier merely did not recognise keeps the
+  // row exactly as before.
+  if (readFinding?.allExcluded && !command.trim() && !url) {
+    dangerSignals = dangerSignals.filter(sig => sig !== 'touch-sensitive-path');
+  }
   let dangerSpan = dangerMatches[0]?.span;
   // #192: evidence for the final verdict, keyed by signal so the filters below
   // (container-confined, force-push-invoked, firewall-read-only) drop a

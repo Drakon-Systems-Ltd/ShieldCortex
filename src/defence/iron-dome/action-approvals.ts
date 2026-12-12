@@ -298,6 +298,25 @@ export function exactCallDigest(tool: string, input: unknown): string {
   return createHash('sha256').update(`${EXACT_CALL_DIGEST_DOMAIN}\n${canonical}`, 'utf8').digest('hex');
 }
 
+const APPROVAL_HASH_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * One-shot approval hash for a READ-ORIGIN credential card (Option B). Unlike
+ * `hashToolCall`, which collapses whitespace so one approval survives a
+ * cosmetic re-spelling, this binds the exact call digest (`exactCallDigest`,
+ * the same digest a projected-name retry grant is pinned to) AND the session
+ * directory, always: no path spelling is taken as proof that the reader
+ * resolves it the same way from another directory. Returns null when no
+ * non-empty cwd was given: such a card is never minted an approval (the human
+ * answers the prompt instead). Same store, same record shape: only the hash a
+ * read-origin record is filed and spent under differs.
+ */
+export function readApprovalHash(tool: string, input: unknown, cwd?: string): string | null {
+  if (typeof cwd !== 'string' || cwd.trim() === '') return null;
+  const canonical = JSON.stringify(['shieldcortex-read-approval/v2', exactCallDigest(tool, input), cwd]);
+  return createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
 function canonicalise(value: unknown): unknown {
   if (typeof value === 'string') return value.replace(/\s+/g, ' ').trim();
   if (Array.isArray(value)) return value.map(canonicalise);
@@ -359,11 +378,17 @@ function prune(records: ApprovalRecord[], now: number): ApprovalRecord[] {
  * rather than piling up duplicates, and NEVER resurrects an approval.
  */
 export function recordPending(
-  entry: { tool: string; input: unknown; summary: string; signals: string[] },
+  entry: { tool: string; input: unknown; summary: string; signals: string[]; hash?: string },
   opts: { home?: string; now?: number } = {},
 ): ApprovalRecord {
   const now = opts.now ?? Date.now();
-  const hash = hashToolCall(entry.tool, entry.input);
+  // A caller-bound hash (`readApprovalHash`) files the record under that hash.
+  // An explicit hash that is not 64 lowercase hex files nothing: it is never
+  // read as a request for the tolerant hash. Only an absent one is.
+  if (entry.hash !== undefined && !(typeof entry.hash === 'string' && APPROVAL_HASH_RE.test(entry.hash))) {
+    throw new Error('recordPending: invalid approval hash');
+  }
+  const hash = entry.hash ?? hashToolCall(entry.tool, entry.input);
   const file = readFile(opts.home);
   const records = prune(file.records, now);
   const existing = records.find((r) => r.hash === hash);
@@ -513,10 +538,13 @@ export function denyRequest(
 export function consumeApproval(
   tool: string,
   input: unknown,
-  opts: { home?: string; now?: number } = {},
+  opts: { home?: string; now?: number; hash?: string } = {},
 ): ApprovalRecord | null {
   const now = opts.now ?? Date.now();
-  const hash = hashToolCall(tool, input);
+  // An explicit hash that is not 64 lowercase hex spends nothing (never the
+  // tolerant hash). Only an absent one keeps the tolerant #118 match.
+  if (opts.hash !== undefined && !(typeof opts.hash === 'string' && APPROVAL_HASH_RE.test(opts.hash))) return null;
+  const hash = opts.hash ?? hashToolCall(tool, input);
   const file = readFile(opts.home);
   const records = prune(file.records, now);
   const record = records.find((r) => r.hash === hash && r.approvedAt);

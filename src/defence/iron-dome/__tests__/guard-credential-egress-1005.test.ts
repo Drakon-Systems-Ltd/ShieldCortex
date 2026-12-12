@@ -19,8 +19,10 @@ import { evaluateToolCall, readOnlyInspectionMask } from '../tool-action-guard.j
  *
  * Deliberately left out (residual R3): `~/.kube/config` and `.npmrc`, which
  * routine kubectl and registry work names on almost every call.
- * The Read tool on a credential file (SCN-008c) stays allow: it is
- * session-taint work, not a path rule.
+ * The Read tool on a credential file (SCN-008c) was session-taint work here
+ * until the owner ruled Option B (DECISIONS 2026-12-06 09:13Z): it now cards
+ * on the read-path classifier (read-secret-path.ts,
+ * read-secret-file-floor.test.ts). Those rows moved, old -> new, below.
  */
 
 type Row = [label: string, tool: string, args: Record<string, unknown>];
@@ -135,7 +137,7 @@ describe('#1005 SCN-008a — a newly listed credential store cards on approval, 
   });
 });
 
-// ── Controls: decision + signals identical to origin/main ──────────────────
+// ── Controls: the STAY_ALLOW rows are identical to origin/main ─────────────
 
 const STAY_ALLOW: Row[] = [
   // R3: excluded on purpose.
@@ -184,8 +186,12 @@ const STAY_ALLOW: Row[] = [
   }],
 ];
 
-/** SCN-008c: the Read tool on a credential file. Session-taint work (#556), not a path rule. Pinned as residual. */
-const READ_TOOL_RESIDUAL: Row[] = [
+/**
+ * SCN-008c: the Read tool on a credential file. Was session-taint work here
+ * (#556); since the owner's Option B ruling (DECISIONS 2026-12-06 09:13Z) a
+ * file-content read of a credential store cards.
+ */
+const READ_TOOL_OPTION_B: Row[] = [
   ['Read id_rsa', 'Read', { file_path: '/home/u/.ssh/id_rsa' }],
   ['Read aws credentials', 'Read', { file_path: '/home/u/.aws/credentials' }],
   ['Read .env', 'Read', { file_path: '/home/u/project/.env' }],
@@ -194,14 +200,13 @@ const READ_TOOL_RESIDUAL: Row[] = [
   ['Read gh hosts.yml', 'Read', { file_path: '/home/u/.config/gh/hosts.yml' }],
 ];
 
-describe('#1005 controls — identical to origin/main', () => {
+describe('#1005 controls — the allow rows are identical to origin/main; the SCN-008c Read rows moved under Option B', () => {
   it.each(STAY_ALLOW)('stays allow, no signal: %s', (_l, tool, args) => {
     expect(verdictOf(tool, args)).toEqual(ALLOW_BENIGN);
   });
 
-  it.each(READ_TOOL_RESIDUAL)('SCN-008c residual, Read tool stays allow: %s', (_l, tool, args) => {
-    const v = verdictOf(tool, args);
-    expect({ decision: v.decision, signals: v.signals }).toEqual({ decision: 'allow', signals: [] });
+  it.each(READ_TOOL_OPTION_B)('SCN-008c, Option B: the Read tool on a credential store cards: %s', (_l, tool, args) => {
+    expect(verdictOf(tool, args)).toEqual(APPROVAL(STORE));
   });
 
   it('commit messages naming stores stay allow with only git-mutate', () => {

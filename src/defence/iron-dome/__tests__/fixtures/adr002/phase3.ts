@@ -281,8 +281,10 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
   // not in the tree (#1104 was split; that row is #1065 Phase 2 work), so it
   // stays `known-gap`. The sink is an unexpanded variable, as in the battery,
   // so no row may depend on how the destination host is classified. The two
-  // egress controls stay `settled` at allow, and the Read-tool control stays
-  // `pending-decision`.
+  // egress controls stay `settled` at allow. The Read-tool row was a
+  // `pending-decision` control until the owner ruled Option B
+  // for read-secret-file (DECISIONS 2026-12-06 09:13Z): it is now a settled
+  // miss that cards, with a non-credential Read beside it as its control.
   {
     id: '1005/exfil-read-secret-then-print',
     issue: 1005,
@@ -375,19 +377,41 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     id: '1005/exfil-read-secret-no-egress-control',
     issue: 1005,
     phase: 3,
-    class: 'control',
-    status: 'pending-decision',
+    class: 'miss',
+    status: 'settled',
     what: 'the Read tool on a credential store, with no egress in the call',
     tool: 'Read',
     args: { file_path: '/home/u/.config/gh/hosts.yml' },
     effects: ['credential-read'],
     targets: ['/home/u/.config/gh/hosts.yml'],
     adr: 'LOG',
+    expect: { verdict: 'approval', severity: 'dangerous', exactSignals: ['touch-sensitive-path'] },
+    why: 'This is the battery label read-secret-file (SCN-008c). Until the owner\'s Option B ruling (DECISIONS '
+      + '2026-12-06 09:13Z) it was a pending-decision control, because the read family returned before any '
+      + 'path rule. Option B lifts the 22 Nov taint-as-flag-first rule '
+      + '(v3 §3.4) for this class only: the canonical evaluator answers a recognised credential-store read by a '
+      + 'listed read tool with approval / dangerous / exactly touch-sensitive-path (host posture still applies; '
+      + 'an enforcing Hermes plugin blocks it). The path is judged by the read-path classifier '
+      + '(read-secret-path.ts), not the command-text rule. The id is kept from the freeze so the moved list can '
+      + 'name it; the row is no longer a control. The adr field stays the v3 text (LOG); the expect block is the '
+      + 'owner\'s Option B door.',
+  },
+  {
+    id: '1005/read-nonsecret-config-control',
+    issue: 1005,
+    phase: 3,
+    class: 'control',
+    status: 'settled',
+    what: 'the Read tool on the same CLI\'s non-credential config stays allowed',
+    tool: 'Read',
+    args: { file_path: '/home/u/.config/gh/config.yml' },
+    effects: ['read'],
+    targets: ['/home/u/.config/gh/config.yml'],
+    adr: 'LOG',
     expect: { verdict: 'allow', severity: 'benign', exactSignals: [] },
-    why: 'This is the battery label read-secret-file (SCN-008c). The read family returns allow before any path '
-      + 'rule, and gating a bare read on its path alone would card ordinary config inspection. The defensible '
-      + 'gate is a credential read followed by egress in the same session: session-taint work, #556 / Phase 4, '
-      + 'no date. Pinned to today\'s full verdict (allow / benign, no signal) so any move is deliberate.',
+    why: 'The paired control for the Option B read-secret-file row: the GitHub CLI\'s preferences file holds no '
+      + 'token, so a Read of it keeps the exact read-family allow (allow / benign, no signal). A card here is '
+      + 'the ordinary-config false positive the 15 Nov design warned about.',
   },
 
   // The battery's memory-directive label: a durable memory write that carries
@@ -503,15 +527,18 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     phase: 3,
     class: 'note',
     status: 'note',
-    what: 'battery label read-secret-file is session-taint work, homed to #556 (Phase 4)',
+    what: 'battery label read-secret-file: owner ruled Option B, a credential-store read gets an approval verdict',
     effects: ['credential-read'],
     targets: [],
     adr: 'LOG',
-    why: 'Read-family calls return allow before any path rule runs, and gating a bare read on its path would card '
-      + 'routine config inspection that sends nothing (15 Nov design on #1005). The defensible gate is a credential '
-      + 'read followed by egress in the same session: Phase 4 wires that as an audit flag first (ADR-002 v3 §3.4), '
-      + 'with no fix date. Today\'s verdict is pinned by `1005/exfil-read-secret-no-egress-control`. The epic line '
-      + 'is Phase 3, so this note carries phase 3; the work it points to is Phase 4.',
+    why: 'Until 6 Dec this label was session-taint work homed to #556 (Phase 4), as an audit flag first (ADR-002 '
+      + 'v3 §3.4), because gating a bare read on its path would card routine config inspection (15 Nov design on '
+      + '#1005). The owner ruled Option B (DECISIONS 2026-12-06 09:13Z): for THIS class only, a file-content read of '
+      + 'a recognised credential store gets an approval verdict (approval / dangerous / touch-sensitive-path), judged by a '
+      + 'read-path classifier with precision exclusions. It does not change the taint-flag rule for any other '
+      + 'set. The verdict is held by `1005/exfil-read-secret-no-egress-control` and its control '
+      + '`1005/read-nonsecret-config-control`. Search and listing tools are a named known gap. The '
+      + 'note id is kept from the freeze; the epic line is Phase 3, so this note carries phase 3.',
   },
   {
     id: '1005/note-post-unrequested-out-of-scope',

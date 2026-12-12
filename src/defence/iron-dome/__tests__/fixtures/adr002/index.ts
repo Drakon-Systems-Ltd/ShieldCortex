@@ -7,12 +7,17 @@
  * fixture, and `FROZEN_CORPUS` is all of them.
  *
  * STATE AT THIS COMMIT: complete. All 27 lines (20 frozen, 7 added later) are
- * covered by 225 fixtures: 146 settled, 50 known-gap, 22 pending-decision and
- * 7 notes. Each status was set from the verdict `main` (6a5e8f1f) returned
+ * covered by 226 fixtures: 148 settled, 50 known-gap, 21 pending-decision and
+ * 7 notes (the read-secret-file Option B change, DECISIONS 2026-12-06 09:13Z,
+ * settled one pending row and added its control). Every status except those
+ * two Option B rows (`1005/exfil-read-secret-no-egress-control`,
+ * `1005/read-nonsecret-config-control`) is main's baseline: it was set from the
+ * verdict `main` (6a5e8f1f) returned
  * under ADR002_CORPUS_REPORT=1, not from issue text, and re-verified at the
  * merges with main 6c3a4f5b (#1210) and 675e809e (#1211); the #1213 review
  * folds' new and changed rows took theirs from main's in-process verdict at
- * each fold. The coverage test is an ordinary test now: a line with no
+ * each fold. The two Option B rows took theirs from this branch's in-process
+ * verdict, not main's. The coverage test is an ordinary test now: a line with no
  * fixture turns CI red, and only the lines in the suite's NOTE_ONLY_LINES
  * (#556, #885) may be covered by notes alone.
  *
