@@ -164,6 +164,30 @@ describe('hook block-audit rows go through the chained append', () => {
     return { code, out };
   }
 
+  it('holds the write lock when handing the guarded row to the chain writer', () => {
+    const peer = new Database(dbPath, { timeout: 0 });
+    let peerResult = 'not attempted';
+    try {
+      __writeBlockAuditForTests(db, FALLBACK_FIELDS, {
+        insertChainedAuditRow(connection: Database.Database, values: Record<string, unknown>) {
+          // Probe writer ownership without changing the schema or any data.
+          try {
+            peer.transaction(() => {}).immediate();
+            peerResult = 'acquired';
+          } catch (err) {
+            peerResult = (err as { code: string }).code;
+          }
+          return insertChainedAuditRow(connection, values);
+        },
+      });
+    } finally {
+      peer.close();
+    }
+    expect(peerResult).toBe('SQLITE_BUSY');
+    expect(auditRows()).toHaveLength(1);
+    expect(verifyLedger(db).status).toBe('consistent');
+  });
+
   it('a refused session-end auto-capture writes a chained row and verify stays CONSISTENT', async () => {
     await saveAutoExtractedMemory(
       db,
