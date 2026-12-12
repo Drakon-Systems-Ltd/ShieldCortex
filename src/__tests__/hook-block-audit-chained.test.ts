@@ -283,6 +283,28 @@ describe('hook block-audit rows go through the chained append', () => {
     expect(doctor.message).toContain('2 hook audit row(s) not written');
   });
 
+  it('reports both failed commits after a rollback-journal reader releases its lock', () => {
+    const chain = { insertChainedAuditRow, noteAuditWriteFailure };
+    expect(db.pragma('journal_mode = DELETE', { simple: true })).toBe('delete');
+    db.pragma('busy_timeout = 0');
+    const peer = new Database(dbPath, { timeout: 0 });
+    try {
+      peer.exec('BEGIN');
+      peer.prepare('SELECT count(*) FROM defence_audit').get();
+      for (let i = 0; i < 2; i++) {
+        __writeBlockAuditForTests(db, FALLBACK_FIELDS, chain);
+        expect(db.inTransaction).toBe(false);
+        expect(auditRows()).toHaveLength(0);
+      }
+    } finally {
+      peer.close();
+    }
+    __writeBlockAuditForTests(db, FALLBACK_FIELDS, chain);
+    expect(auditRows()).toHaveLength(1);
+    expect(verifyLedger(db).lostCoverage.map(m => m.eventsLost)).toEqual([2]);
+    expect(lossRecord()).toEqual([]);
+  });
+
   it('a failed chained append does not throw, changes nothing in the ledger, and the loss is counted once', async () => {
     initDatabase(dbPath);
     closeDatabase();
