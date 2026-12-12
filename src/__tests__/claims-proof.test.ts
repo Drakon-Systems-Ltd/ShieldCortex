@@ -58,6 +58,7 @@ import {
 } from '../defence/trust/read-guard.js';
 
 import { evaluateToolCall } from '../defence/iron-dome/tool-action-guard.js';
+import { CANONICAL_HOOK_ON_FAILURE } from '../setup/settings-hooks.js';
 import {
   buildApprovalCard,
   buildTemplateApprovalCard,
@@ -682,11 +683,9 @@ describe('C2. Shipped posture (Claude Code hook)', () => {
     expect(r.decision).toBe('ask');
   });
 
-  it('claim 10c (hook load-failure fallback): a broken hook still blocks a recognised catastrophic command, even with the guard off; a benign call passes', () => {
-    // README: "If the Claude Code PreToolUse hook fails to load, a bounded
-    // fallback still blocks recognised catastrophic commands, even with the
-    // guard off." The launcher (`shieldcortex hook pre-tool`) is driven from a
-    // throwaway install copy whose hook script is unloadable.
+  // A throwaway install copy for the launcher (`shieldcortex hook pre-tool`),
+  // with one file replaced so the hook cannot load. Driven with the guard OFF.
+  const brokenInstall = (brokenFile: string, contents: string) => {
     writeGuardConfig(home, { enabled: false });
     const install = join(home, 'install');
     mkdirSync(install);
@@ -694,9 +693,8 @@ describe('C2. Shipped posture (Claude Code hook)', () => {
     cpSync(join(REPO_ROOT, 'scripts'), join(install, 'scripts'), { recursive: true });
     cpSync(join(REPO_ROOT, 'package.json'), join(install, 'package.json'));
     symlinkSync(join(REPO_ROOT, 'node_modules'), join(install, 'node_modules'), 'dir');
-    writeFileSync(join(install, 'scripts', 'pre-tool-hook.mjs'), 'this is not JavaScript !');
-
-    const launch = (command: string) => {
+    writeFileSync(join(install, 'scripts', ...brokenFile.split('/')), contents);
+    return (command: string) => {
       const r = spawnSync(process.execPath, [join(install, 'dist', 'index.js'), 'hook', 'pre-tool'], {
         input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } }),
         env: { ...process.env, HOME: home, USERPROFILE: home, SHIELDCORTEX_CONFIG_DIR: join(home, '.shieldcortex') },
@@ -705,16 +703,41 @@ describe('C2. Shipped posture (Claude Code hook)', () => {
       const out = (r.stdout ?? '').trim();
       return { status: r.status, decision: out ? (JSON.parse(out).hookSpecificOutput?.permissionDecision as string | undefined) : undefined, stderr: r.stderr ?? '' };
     };
+  };
 
+  // The three hook failures the launcher sees: the script will not load, a
+  // helper it imports at startup will not load, or it exits with an error.
+  const HOOK_FAILURES: Array<[string, string, string]> = [
+    ['the hook script fails to load', 'pre-tool-hook.mjs', 'this is not JavaScript !'],
+    ['a helper the hook imports statically fails to load', 'lib/harness-pid.mjs', 'this is not JavaScript !'],
+    ['the hook exits with an error', 'pre-tool-hook.mjs', "throw new Error('hook failed for a test');\n"],
+  ];
+
+  it.each(HOOK_FAILURES)('claim 10c (hook failure fallback): when %s, a recognised catastrophic command still gets a specific denial, even with the guard off', (_label, brokenFile, contents) => {
+    // README: "If the Claude Code hook script, or a helper it imports, fails
+    // to load or the hook exits with an error, recognised catastrophic
+    // commands still get a specific denial, even with the guard off (every
+    // Claude Code build)." The launcher answers it, whatever the host build.
+    const launch = brokenInstall(brokenFile, contents);
     const blocked = launch(CATASTROPHIC);
     expect(blocked.stderr).toMatch(/hook (?:load )?failed/);
     expect(blocked.status).toBe(0);
     expect(blocked.decision).toBe('deny');
+  });
 
-    // Bounded: anything the fallback does not recognise keeps fail-open, so an
-    // unavailable guard does not stop other unattended work.
-    const passed = launch('ls');
-    expect(passed.decision).toBeUndefined();
+  it.each(HOOK_FAILURES)('claim 10d (hook failure, other calls): when %s, an unmatched call gets no answer and a failing exit, and the shipped entry asks Claude Code to block on that', (_label, brokenFile, contents) => {
+    // README: any other failure of the effective synchronous hook is down to
+    // Claude Code; on 2.1.295 and later (per its changelog) the entry's
+    // `onFailure: "block"` blocks the call, even with the guard off;
+    // fail-closed is not supported on older builds. This
+    // suite cannot run Claude Code, so it proves ShieldCortex's two halves:
+    // the shipped entry carries the field, and the launcher fails (no
+    // decision, non-zero exit) rather than answering "allow".
+    expect(CANONICAL_HOOK_ON_FAILURE.PreToolUse).toBe('block');
+    const launch = brokenInstall(brokenFile, contents);
+    const unmatched = launch('ls');
+    expect(unmatched.decision).toBeUndefined();
+    expect(unmatched.status).not.toBe(0);
   });
 });
 
