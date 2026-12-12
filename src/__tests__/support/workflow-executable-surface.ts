@@ -211,6 +211,19 @@ export function parseWorkflow(text: string): WorkflowNode {
   return parseNode(lines, 0, lines[0].indent).node;
 }
 
+/**
+ * Like parseWorkflow, but fails closed when the reader stopped before the end
+ * of the input. A mapping entry it cannot model (an explicit `? key`, say)
+ * ends the mapping silently, hiding every later key from a lookup.
+ */
+export function parseWorkflowStrict(text: string): WorkflowNode {
+  const lines = readLines(text);
+  if (lines.length === 0) return { kind: 'map', entries: [] };
+  const { node, next } = parseNode(lines, 0, lines[0].indent);
+  if (next < lines.length) throw new Error('goalpost-guard contract: unparsed-input');
+  return node;
+}
+
 /** The spellings GitHub Actions reads as an unconditionally false `if:`. */
 const FALSY_LITERALS = ['false', 'off', 'no', '0', ''];
 /** What `!` turns into a falsy conjunct. Same reading GitHub's expression grammar gives them. */
