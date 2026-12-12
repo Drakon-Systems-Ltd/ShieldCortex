@@ -41,6 +41,8 @@ def tool_call_decision(
     quarantine_blocks: bool = True,
     fallback_blocked: bool = False,
     fallback_dangerous: bool = False,
+    fallback_unscanned: bool = False,
+    fallback_oversize: bool = False,
 ):
     """Return a Hermes block dict, or ``None`` to allow.
 
@@ -48,6 +50,13 @@ def tool_call_decision(
       fallback, mirroring the OpenClaw interceptor + Claude Code hook:
         * ``fallback_blocked`` (catastrophic) → block, ALWAYS (ignores advisory
           mode — the hard-block tier).
+        * ``fallback_unscanned`` (the fallback surface is longer than the
+          fallback scan reads) → block, ALWAYS: fail closed when the guard
+          cannot read the complete fallback surface, since the catastrophic
+          tier cannot be verified.
+        * ``fallback_oversize`` (longer than the dangerous scan reads, so
+          counted as dangerous unscanned) → block when enforcing, with a
+          size-limit reason rather than "matched a dangerous pattern".
         * ``fallback_dangerous`` → block when enforcing; ``enforce=False`` opts
           this tier down to advisory (allow + caller logs gate_degraded).
         * neither → fail open — a down scanner must not wedge an agent doing
@@ -63,6 +72,26 @@ def tool_call_decision(
                 "message": (
                     "ShieldCortex blocked this action — scanner unreachable and the "
                     "fallback scan matched a catastrophic pattern (failing closed)"
+                ),
+            }
+        if fallback_unscanned:
+            return {
+                "action": "block",
+                "message": (
+                    "ShieldCortex blocked this action — scanner unreachable and the "
+                    "request is longer than the fallback scan reads (failing closed: "
+                    "the guard cannot read the complete fallback surface). Restore the "
+                    "scanner or submit a smaller task"
+                ),
+            }
+        if fallback_oversize and enforce:
+            return {
+                "action": "block",
+                "message": (
+                    "ShieldCortex blocked this action — scanner unreachable and the "
+                    "request is over the size limit for the outage scan (no pattern "
+                    "matched; it is longer than that scan reads). Restore the scanner "
+                    "or submit a smaller task"
                 ),
             }
         if fallback_dangerous and enforce:
@@ -91,6 +120,8 @@ def action_guard_decision(
     fallback_blocked: bool = False,
     fallback_dangerous: bool = False,
     fallback_self_protected: bool = False,
+    fallback_unscanned: bool = False,
+    fallback_oversize: bool = False,
 ):
     """Map an Action Guard verdict to a Hermes hook decision.
 
@@ -116,6 +147,8 @@ def action_guard_decision(
             enforce=enforce,
             fallback_blocked=fallback_blocked,
             fallback_dangerous=fallback_dangerous,
+            fallback_unscanned=fallback_unscanned,
+            fallback_oversize=fallback_oversize,
         )
     if verdict.decision == "block":
         detail = verdict.reason or "policy violation"

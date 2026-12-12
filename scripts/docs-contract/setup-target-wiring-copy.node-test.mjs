@@ -181,9 +181,11 @@ describe('source facts the copy describes', () => {
     assert.ok(claudeMd.includes('writeJsonConfigWithBackup(mcpPath, existing);'));
     assert.match(install, /setupGlobalMcp\(\);/);
     // 3. ~/.claude/settings.json
-    assert.match(install, /setupHooks\(options\);/);
-    assert.ok(read('src', 'setup', 'settings-hooks.ts')
-      .includes("return path.join(os.homedir(), '.claude', 'settings.json');"));
+    assert.match(install, /setupHooks\(claudeSettingsTarget\(os\.homedir\(\), \{ ownState: true \}\), options\);/);
+    const settingsHooks = read('src', 'setup', 'settings-hooks.ts');
+    assert.ok(settingsHooks.includes("const dir = path.join(home, '.claude');"));
+    assert.ok(settingsHooks.includes("const file = path.join(dir, 'settings.json');"));
+    assert.ok(settingsHooks.includes("path: path.join(home, '.claude', 'settings.json'),"));
     // 4. ~/.claude/hooks/cortex-memory/ — the hook installer treats ~/.claude
     //    as a hook root, and the hook dir is `<root>/hooks/<HOOK_NAME>`.
     assert.match(install, /const hooksDirs = findAllHooksDirs\(\);[\s\S]{0,400}?await installOpenClawHook\(\);/);

@@ -959,3 +959,43 @@ class DangerousFailClosedPolicyTests(unittest.TestCase):
 
     def test_neither_match_still_allows(self):
         self.assertIsNone(tool_call_decision(self._unavailable(), enforce=True, fallback_blocked=False, fallback_dangerous=False))
+
+
+class CompleteFallbackSurfaceFailClosedPolicyTests(unittest.TestCase):
+    """Fail closed when the guard cannot read the complete fallback surface."""
+
+    def _unavailable(self):
+        return Verdict("ERROR", [], "down", available=False)
+
+    def test_unscanned_blocks_in_every_posture(self):
+        for enforce in (True, False):
+            d = tool_call_decision(self._unavailable(), enforce=enforce, fallback_unscanned=True)
+            self.assertEqual(d["action"], "block", enforce)
+            self.assertIn("longer than the fallback scan reads", d["message"])
+
+    def test_size_limit_has_its_own_reason_and_advice(self):
+        d = tool_call_decision(self._unavailable(), enforce=True, fallback_dangerous=True, fallback_oversize=True)
+        self.assertEqual(d["action"], "block")
+        self.assertIn("over the size limit for the outage scan", d["message"])
+        self.assertIn("Restore the scanner or submit a smaller task", d["message"])
+        self.assertNotIn("matched a dangerous pattern", d["message"])
+        self.assertNotIn("SHIELDCORTEX_ENFORCE", d["message"])
+        # Advisory keeps the documented outage policy for this tier: logged, allowed.
+        self.assertIsNone(tool_call_decision(self._unavailable(), enforce=False, fallback_dangerous=True, fallback_oversize=True))
+        # A real dangerous match within the cap keeps its own reason.
+        d2 = tool_call_decision(self._unavailable(), enforce=True, fallback_dangerous=True)
+        self.assertIn("matched a dangerous pattern", d2["message"])
+
+    def test_catastrophic_reason_outranks_unscanned(self):
+        d = tool_call_decision(self._unavailable(), enforce=False, fallback_blocked=True, fallback_unscanned=True)
+        self.assertIn("catastrophic", d["message"])
+
+    def test_action_guard_decision_passes_it_through(self):
+        down = ActionGuardVerdict("allow", [], "down", available=False)
+        d = action_guard_decision(down, enforce=False, fallback_unscanned=True)
+        self.assertEqual(d["action"], "block")
+        self.assertIsNone(action_guard_decision(down, enforce=False))
+
+    def test_an_available_verdict_ignores_it(self):
+        up = ActionGuardVerdict("allow", [])
+        self.assertIsNone(action_guard_decision(up, enforce=False, fallback_unscanned=True))

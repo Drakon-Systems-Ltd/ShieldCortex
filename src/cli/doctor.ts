@@ -10,20 +10,26 @@ import semver from 'semver';
 import { execFileSync } from 'child_process';
 import { createRequire } from 'module';
 import { pathToFileURL } from 'url';
-import { REQUIRED_HOOK_NAMES } from '../setup/settings-hooks.js';
+import { REQUIRED_HOOK_NAMES, checkedSettingsFile, claudeSettingsTarget, hooksSwitchedOff, inspectPreToolUseHooks, isGuardView, isOwnedHookCommand, reconcileWiredClaudeHooks } from '../setup/settings-hooks.js';
 import { hookCommandResolves, hookCommandTrust } from '../setup/hook-command-resolution.js';
 import {
   resolveRealtimePluginInstallPath,
   readInstalledRealtimePluginVersion,
-  readRealtimeProjectManifest,
   findEoverrideRiskPins,
-  isRealtimePluginDisabledInConfig,
+  prepareManagedReplacement,
+  readManagedPinConfig,
+  realtimePluginPolicyFrom,
+  resolveManagedPinScope,
+  MANAGED_PIN_CONFIG_LABEL,
+  POLICY_EXCLUSION_TEXT,
 } from '../integrations/openclaw-plugin-state.js';
 import {
   canonicalProjectDirFromIndex,
   gatherReconcileInput,
+  planReconcileActions,
   reconcilePluginState,
   REALTIME_PLUGIN_ID,
+  safeForReason,
   type ReconcileInput,
   type ReconcileVerdict,
 } from '../integrations/openclaw-plugin-index.js';
@@ -113,13 +119,37 @@ import { MCP_LIGHT_TICK_INTERVAL_MS } from '../worker/types.js';
 import { getDiskBudget } from '../cloud/config.js';
 import { formatBudget, LTM_CAP_MAX, LTM_CAP_MIN } from '../cloud/capacity.js';
 import { isRepairLogName } from '../logs/retention.js';
+import { checkVolumeFreeSpace } from './doctor-volume-space.js';
 import { gatewayRestartAdvice } from '../setup/gateway-restart-command.js';
 import { LIVE_CANARY_COMMAND } from '../setup/openclaw-selfcheck.js';
-import { realtimePluginInstallCommand } from '../setup/openclaw-plugin-spec.js';
+import {
+  assessRealtimeReplacement,
+  exactPluginPin,
+  REALTIME_PLUGIN_PACKAGE,
+  realtimePluginInstallCommand,
+} from '../setup/openclaw-plugin-spec.js';
+import {
+  managedManifestTargetBound,
+  MANAGED_FILE_MAX_BYTES,
+  managedPinProjectDir,
+  managedPinTextConflict,
+  managedSelectionCertification,
+  MANIFEST_NOT_PLAIN_TEXT,
+  noRecordPinDoor,
+  describeUnmeasuredPins,
+  homeRelativePath,
+  quotedHostText,
+  readManagedPinEvidence,
+  readManagedPinReplacementEvidence,
+  readRealtimeReplacementEvidence,
+  MANAGED_PIN_INSPECT_HINT,
+} from '../integrations/openclaw-realtime-install.js';
 import {
   CLAUDE_CODE_ENFORCEMENT_FLOOR,
+  CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR,
   detectClaudeCode,
   upgradeCommandFor,
+  type ClaudeCodeInstall,
   type DetectClaudeCodeDeps,
 } from '../integrations/claude-code-version.js';
 // #157 (`doctor --ai`): type-only imports, erased at build time — pulling in
@@ -1269,12 +1299,18 @@ function missingTriggerFix(state: Exclude<ProjectImmutabilityTriggerState, 'ship
  * the first bad seq), or unchained (warn: this database has no chain yet).
  * An inconsistent ledger is a warning only when every problem is the legacy
  * project backfill and the database has the trigger that prevents recurrence.
+ * Rows with the old hook writer's shape stay a fail (shape cannot prove the
+ * fault is historical). A count of hook audit rows that were not written
+ * makes an otherwise clean row a warning.
  * A pass is local only: it never claims completeness or that the whole chain
  * was not rewritten; `ledger verify` prints the full limits statement.
  */
 export async function checkChainedLedger(opts: { dbPath?: string } = {}): Promise<CheckResult> {
   const label = 'Chained ledger';
-  const { verifyLedger, summariseLedgerReport, allProblemsAreLegacyProjectBackfill } = await import('../defence/ledger/verify.js');
+  const {
+    verifyLedger, summariseLedgerReport, allProblemsAreLegacyProjectBackfill, hasLegacyUnchainedHookRows, allProblemsHaveLegacyCause, LEGACY_HOOK_ROW_EXPLANATION,
+    unwrittenHookAuditRowCount, UNWRITTEN_HOOK_AUDIT_ROWS_EXPLANATION,
+  } = await import('../defence/ledger/verify.js');
   const { resolveLedgerConfig } = await import('../defence/ledger/config.js');
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const Database = require('better-sqlite3');
@@ -1308,7 +1344,20 @@ export async function checkChainedLedger(opts: { dbPath?: string } = {}): Promis
           ? `${fix} The cause cannot recur while the protecting trigger is present: the trigger now refuses those changes.`
           : `${fix} ${missingTriggerFix(triggerState as Exclude<ProjectImmutabilityTriggerState, 'shipped'>)}` };
       }
-      return { label, status: 'fail', message, fix: 'Run `shieldcortex ledger verify` for the full report; the audit history in this database was edited or rows were removed' };
+      // A legacy-unchained-hook-row cause is matched on row shape alone, and a
+      // row written today by an old copy has the same shape. It explains the
+      // failure; it never downgrades it.
+      const fullReport = 'Run `shieldcortex ledger verify` for the full report; the audit history in this database was edited or rows were removed';
+      // Only unchained inserts with the legacy cause: nothing here says a row was edited or removed.
+      const onlyLegacyInserts = allProblemsHaveLegacyCause(report) && report.problems.every((p) => p.kind === 'unchained-row-after-start');
+      const verifyHint = 'Run `shieldcortex ledger verify` for the full report';
+      return { label, status: 'fail', message, fix: hasLegacyUnchainedHookRows(report)
+        ? `${onlyLegacyInserts ? verifyHint : fullReport}. Rows with the old hook writer's shape: ${LEGACY_HOOK_ROW_EXPLANATION} \`shieldcortex ledger verify\` shows the row ids.`
+        : fullReport };
+    }
+    // Lost hook audit coverage never reads as a clean pass.
+    if (unwrittenHookAuditRowCount(report) !== null) {
+      return { label, status: 'warn', message, fix: `Hook audit rows not written: ${UNWRITTEN_HOOK_AUDIT_ROWS_EXPLANATION} \`shieldcortex ledger verify\` shows the count by reason.` };
     }
     if (report.status === 'unchained') return { label, status: 'warn', message };
     return { label, status: 'pass', message };
@@ -1977,6 +2026,35 @@ async function checkMemoryStats(): Promise<CheckResult> {
  *
  * Exported for tests, in the style of runMemoryStatsCheck.
  */
+/** Total memories and how many carry no vector. Read-only; loads no model. */
+function countEmbeddings(db: { prepare(sql: string): { get(): unknown } }): { total: number; missing: number } {
+  const total = (db.prepare('SELECT COUNT(*) as count FROM memories').get() as { count: number }).count;
+  const missing = (db.prepare('SELECT COUNT(*) as count FROM memories WHERE embedding IS NULL').get() as { count: number }).count;
+  return { total, missing };
+}
+
+/**
+ * #1201: informational vectorless count for a Semantic coverage row that skips
+ * the coverage verdict. The same read-only count query as the full check; no
+ * model, no status change, no advice. Empty when the database is absent,
+ * unreadable, empty or the query fails, so the row never gets worse for it.
+ */
+function vectorlessNote(dbPath: string): string {
+  if (databasePrerequisite('Semantic coverage', dbPath)) return '';
+  try {
+    const Database = require('better-sqlite3');
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      const { total, missing } = countEmbeddings(db);
+      return total === 0 ? '' : ` ${missing} of ${total} memories have no vector (informational; keyword search still finds them).`;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return '';
+  }
+}
+
 export function runSemanticCoverageCheck(dbPath: string): CheckResult {
   const label = 'Semantic coverage';
   const prerequisite = databasePrerequisite(label, dbPath);
@@ -1986,12 +2064,11 @@ export function runSemanticCoverageCheck(dbPath: string): CheckResult {
     const Database = require('better-sqlite3');
     const db = new Database(dbPath, { readonly: true });
     try {
-      const total = (db.prepare('SELECT COUNT(*) as count FROM memories').get() as { count: number }).count;
+      const { total, missing } = countEmbeddings(db);
       if (total === 0) {
         return { label, status: 'pass', message: 'no memories stored yet' };
       }
 
-      const missing = (db.prepare('SELECT COUNT(*) as count FROM memories WHERE embedding IS NULL').get() as { count: number }).count;
       const embedded = total - missing;
       const pct = Math.round((missing / total) * 100);
 
@@ -2058,6 +2135,8 @@ export async function checkSemanticCoverageAt(
     home?: string;
     /** Injected package resolve. Default matches ESM import(), not require(). */
     resolve?: (spec: string) => string;
+    /** Injected onnxruntime-node binding probe (#1201). */
+    nativeBinding?: OptionalMlNativeBindingProbe;
   } = {},
 ): Promise<CheckResult> {
   const label = 'Semantic coverage';
@@ -2065,13 +2144,13 @@ export async function checkSemanticCoverageAt(
   // must not fall through to "that would download model.onnx".
   const blocked = optionalMlUseBlock(opts);
   if (blocked) {
-    return {
-      label,
-      status: 'pass',
-      message: blocked === 'disabled'
-        ? 'embeddings are intentionally disabled via SHIELDCORTEX_SKIP_EMBEDDINGS=1 — coverage skipped (see the Optional ML stack row). A backfill cannot run while that flag is set.'
-        : 'optional package is not installed — coverage skipped (see the Optional ML stack row). A backfill cannot load without that package.',
-    };
+    const message = blocked.kind === 'disabled'
+      ? 'embeddings are intentionally disabled via SHIELDCORTEX_SKIP_EMBEDDINGS=1 — coverage skipped (see the Optional ML stack row). A backfill cannot run while that flag is set.'
+      : blocked.kind === 'missing'
+        ? 'optional package is not installed — coverage skipped (see the Optional ML stack row). A backfill cannot load without that package.'
+        : `${nativeBuildGapText(blocked)} — coverage skipped (see the Optional ML stack row). A backfill cannot load the model on this machine.` +
+          vectorlessNote(dbPath);
+    return { label, status: 'pass', message };
   }
   try {
     const { inspectEmbeddingReadiness } = await import('../embeddings/model-cache.js');
@@ -2223,7 +2302,14 @@ async function checkWritePath(): Promise<CheckResult> {
  * at a temp settings.json (or a deliberately absent one) without touching the
  * real homedir.
  */
-export function runHooksCheck(settingsPath: string, env: Environment = detectEnvironment()): CheckResult {
+export function runHooksCheck(
+  settingsPath: string,
+  env: Environment = detectEnvironment(),
+  /** The detected Claude Code build (null: not on PATH; undefined: not looked up). */
+  cli?: ClaudeCodeInstall | null,
+  /** Does a hook command resolve to something runnable? Injectable for tests. */
+  resolves: (command: string) => boolean = hookCommandResolves,
+): CheckResult {
   const probe = probePath(settingsPath);
 
   if (probe.kind === 'denied' || probe.kind === 'error') {
@@ -2273,8 +2359,21 @@ export function runHooksCheck(settingsPath: string, env: Environment = detectEnv
     // report that state as a clean pass.
     const unresolvable: string[] = [];
 
+    // PreToolUse is counted only through a hook Claude Code runs as the guard
+    // (settings-hooks.ts inspectPreToolUseHooks / isGuardView: synchronous,
+    // type command, every tool, our command, valid fields, not replaced by a
+    // later duplicate). Others are named, never counted.
+    const preToolViews = inspectPreToolUseHooks(settings);
+    const preToolIneffective = preToolViews.filter((v) => !isGuardView(v));
+    const preToolEffective = preToolViews.length > preToolIneffective.length;
+    const switchedOff = hooksSwitchedOff(settings);
+
     for (const name of hookNames) {
       const hookConfig = hooks[name];
+      if (name === 'PreToolUse' && preToolViews.length > 0 && !preToolEffective) {
+        missing.push('PreToolUse');
+        continue;
+      }
       if (hookConfig) {
         // Check if any hook command references shieldcortex.
         // Settings format: [{ hooks: [{ type, command, timeout }] }]
@@ -2282,12 +2381,12 @@ export function runHooksCheck(settingsPath: string, env: Environment = detectEnv
           ? hookConfig.flatMap((entry: { hooks?: Array<{ command?: string }> }) =>
               (Array.isArray(entry?.hooks) ? entry.hooks : [])
                 .map(h => h?.command)
-                .filter((c): c is string => typeof c === 'string' && c.includes('shieldcortex')),
+                .filter((c): c is string => isOwnedHookCommand(c)),
             )
           : [];
         if (commands.length > 0) {
           installed++;
-          if (!commands.every(hookCommandResolves)) unresolvable.push(name);
+          if (!commands.every((c) => resolves(c))) unresolvable.push(name);
         } else {
           missing.push(name);
         }
@@ -2296,15 +2395,60 @@ export function runHooksCheck(settingsPath: string, env: Environment = detectEnv
       }
     }
 
+    // The file's own switch comes first. With disableAllHooks: true nothing
+    // here runs, so an unresolved command is reported as dormant, never as a
+    // hook that blocks or fails at run time. A value Claude Code does not
+    // accept is reported as it is, with any unresolved command, and no claim
+    // either way about whether or when the hooks run.
+    if (switchedOff) {
+      const where = tildify(settingsPath);
+      const unresolvedList = `${unresolvable.length} of them do not resolve (${unresolvable.join(', ')})`;
+      const rewrite = 'run `shieldcortex setup claude` to rewrite the unresolved commands to an absolute path (#146)';
+      if (switchedOff.malformed) {
+        return {
+          label: 'Hooks',
+          status: 'warn',
+          message: `${installed}/${hookNames.length} installed, but ${where} sets disableAllHooks to ${JSON.stringify(switchedOff.value)}, which Claude Code does not accept (true or false)` +
+            (unresolvable.length > 0 ? `; ${unresolvedList}` : ', so doctor cannot tell whether they run'),
+          fix: `Set disableAllHooks in ${where} to true or false, or remove it, by hand; ShieldCortex leaves it as it is` +
+            (unresolvable.length > 0 ? `. Separately, ${rewrite}` : ''),
+        };
+      }
+      return {
+        label: 'Hooks',
+        status: 'warn',
+        message: `${installed}/${hookNames.length} installed but switched off: ${where} sets disableAllHooks: true, so Claude Code runs none of them` +
+          (unresolvable.length > 0 ? `; ${unresolvable.length} of them also do not resolve (${unresolvable.join(', ')}), which matters only once hooks are back on` : ''),
+        fix: `Remove disableAllHooks from ${where} by hand to turn hooks back on; ShieldCortex leaves it as it is` +
+          (unresolvable.length > 0 ? `. Before that, ${rewrite}` : ''),
+      };
+    }
+
     // A configured-but-dead hook is worse than a missing one: the operator
     // believes they are protected. FAIL, not warn.
     if (unresolvable.length > 0) {
+      // What an unresolvable PreToolUse hook does depends on that hook's own
+      // onFailure and on whether this Claude Code applies the field: say which,
+      // for the unresolved hook only.
+      const deadPreTool = unresolvable.includes('PreToolUse')
+        ? preToolViews.filter((v) => !resolves(v.command))
+        : [];
+      const deadBlocking = deadPreTool.filter((v) => v.onFailure === 'block' && isGuardView(v));
+      let preToolNote = 'these hooks never run, so the guard is not enforcing here';
+      if (deadBlocking.length > 0) {
+        const applies = onFailureApplies(cli);
+        preToolNote = applies === 'yes'
+          ? 'PreToolUse fails closed, so Claude Code blocks EVERY tool call until this is fixed'
+          : applies === 'no'
+            ? `PreToolUse is set to fail closed, but Claude Code ${cli?.version} predates ${CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR}, so fail-closed is not supported on this build: these hooks never run and the guard is not enforcing here`
+            : `PreToolUse is set to fail closed, but doctor could not confirm this Claude Code applies onFailure (${CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR}+): either every tool call is blocked or the guard is not enforcing here`;
+      }
       return {
         label: 'Hooks',
         status: 'fail',
         message:
           `${installed}/${hookNames.length} installed but ${unresolvable.length} DO NOT RESOLVE ` +
-          `(${unresolvable.join(', ')}) — these hooks never run, so the guard is not enforcing here`,
+          `(${unresolvable.join(', ')}) — ` + preToolNote,
         fix: 'Run `shieldcortex setup claude` to rewrite them to an absolute path (#146)',
       };
     }
@@ -2312,10 +2456,13 @@ export function runHooksCheck(settingsPath: string, env: Environment = detectEnv
     if (installed === hookNames.length) {
       return { label: 'Hooks', status: 'pass', message: `${installed}/${hookNames.length} installed and resolving` };
     } else {
+      const ineffective = !preToolEffective && preToolIneffective.length > 0
+        ? `; the ShieldCortex PreToolUse entry would not run as the guard (${whyNotGuard(preToolIneffective[0]!)})`
+        : '';
       return {
         label: 'Hooks',
         status: 'warn',
-        message: `${installed}/${hookNames.length} installed — missing: ${missing.join(', ')}`,
+        message: `${installed}/${hookNames.length} installed — missing: ${missing.join(', ')}${ineffective}`,
         fix: 'Run `shieldcortex setup claude` to configure hooks',
       };
     }
@@ -2331,8 +2478,69 @@ export function runHooksCheck(settingsPath: string, env: Environment = detectEnv
   }
 }
 
-async function checkHooks(): Promise<CheckResult> {
-  return runHooksCheck(path.join(os.homedir(), '.claude', 'settings.json'));
+/**
+ * The operator's Claude settings file, through the same validated target
+ * setup, update and repair use (doctor's entry point reads the home here).
+ * Returns the checked, resolved file (checkedSettingsFile): callers open it
+ * straight away, synchronously, so no await falls between check and open. A
+ * target refused by its link policy is a warn row, never silently read.
+ */
+function doctorClaudeSettingsPath(label: string): { path: string } | { refused: CheckResult } {
+  try {
+    return { path: checkedSettingsFile(claudeSettingsTarget(os.homedir())) };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { refused: { label, status: 'warn', message: msg, fix: 'Point ~/.claude (and its settings.json) at a location inside your home, or edit the hooks by hand' } };
+  }
+}
+
+/** Why a ShieldCortex PreToolUse hook is not counted as the guard, in words. */
+function whyNotGuard(v: import('../setup/settings-hooks.js').PreToolUseHookView): string {
+  if (v.problems.length > 0) return v.problems.join('; ');
+  if (v.invalidTimeout !== undefined) return `its timeout is ${JSON.stringify(v.invalidTimeout)}, which Claude Code does not accept (a positive number of seconds), so it does not load this hook`;
+  if (v.displacedBy) return `a later entry with the same command replaces it, and that one would not run as the guard (${v.displacedBy.join('; ')})`;
+  return 'it runs as the guard';
+}
+
+/**
+ * What doctor's Claude settings rows look up, injectable so a test can pin
+ * the order. Everything that can wait on another process or on an import
+ * (the environment, `claude --version`, the settings-hooks module) runs
+ * first; only then is the settings path checked (doctorClaudeSettingsPath),
+ * and the file is opened straight after, with no lookup in between.
+ */
+export interface DoctorSettingsRowLookups {
+  environment?: () => Environment;
+  claudeCode?: () => ClaudeCodeInstall | null;
+  settingsHooks?: () => Promise<Pick<typeof import('../setup/settings-hooks.js'), 'CANONICAL_HOOK_ON_FAILURE' | 'CANONICAL_HOOK_TIMEOUTS'>>;
+  settingsPath?: (label: string) => { path: string } | { refused: CheckResult };
+}
+
+const loadSettingsHooks = () => import('../setup/settings-hooks.js');
+
+export async function checkHooks(lookups: DoctorSettingsRowLookups = {}): Promise<CheckResult> {
+  const env = (lookups.environment ?? detectEnvironment)();
+  const cli = (lookups.claudeCode ?? detectedClaudeCode)();
+  const target = (lookups.settingsPath ?? doctorClaudeSettingsPath)('Hooks');
+  if ('refused' in target) return target.refused;
+  return runHooksCheck(target.path, env, cli);
+}
+
+/** One `claude --version` per doctor run, shared by the rows that need it. */
+let claudeCodeMemo: { install: ClaudeCodeInstall | null } | null = null;
+function detectedClaudeCode(): ClaudeCodeInstall | null {
+  if (claudeCodeMemo === null) claudeCodeMemo = { install: detectClaudeCode() };
+  return claudeCodeMemo.install;
+}
+
+/**
+ * Whether this Claude Code applies a hook's `onFailure`: 'yes' at or above
+ * CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR, 'no' below it, 'unknown' when the build
+ * or its version could not be read (never treated as yes).
+ */
+export function onFailureApplies(cli: ClaudeCodeInstall | null | undefined): 'yes' | 'no' | 'unknown' {
+  if (!cli?.version) return 'unknown';
+  return semver.lt(cli.version, CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR) ? 'no' : 'yes';
 }
 
 // ── Check 4b: Auto-memory hook gates ──────────────────────
@@ -2351,19 +2559,19 @@ async function checkHooks(): Promise<CheckResult> {
  * side by hand and should re-run setup.
  */
 export async function checkAutoMemoryHooks(): Promise<CheckResult[]> {
-  const settingsPath = path.join(os.homedir(), '.claude', 'settings.json');
+  // The same validated target the hook rows read; a refused link reads as unwired.
+  const target = doctorClaudeSettingsPath('Auto-memory hooks');
+  const settingsPath = 'path' in target ? target.path : null;
   let wiredStop = false;
   let wiredSessionEnd = false;
   try {
-    if (fs.existsSync(settingsPath)) {
+    if (settingsPath !== null && fs.existsSync(settingsPath)) {
       const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
       const hooks = settings?.hooks || {};
       const isCortexWired = (entries: unknown): boolean =>
         Array.isArray(entries) && entries.some(
           (entry: { hooks?: Array<{ command?: string }> }) =>
-            Array.isArray(entry?.hooks) && entry.hooks.some(
-              (h) => typeof h?.command === 'string' && h.command.includes('shieldcortex'),
-            ),
+            Array.isArray(entry?.hooks) && entry.hooks.some((h) => isOwnedHookCommand(h?.command)),
         );
       wiredStop = isCortexWired(hooks.Stop);
       wiredSessionEnd = isCortexWired(hooks.SessionEnd);
@@ -6144,7 +6352,7 @@ export async function checkClaudeCodeVersion(
 ): Promise<CheckResult> {
   const label = 'Claude Code version';
 
-  const install = detectClaudeCode(deps);
+  const install = Object.keys(deps).length === 0 ? detectedClaudeCode() : detectClaudeCode(deps);
   if (!install) {
     return { label, status: 'info', message: 'skipped (Claude Code not detected on PATH)' };
   }
@@ -6180,7 +6388,10 @@ export async function checkClaudeCodeVersion(
   return {
     label,
     status: 'pass',
-    message: `${install.version} (${where}) — at or above the ${CLAUDE_CODE_ENFORCEMENT_FLOOR} enforcement floor`,
+    message: `${install.version} (${where}) — at or above the ${CLAUDE_CODE_ENFORCEMENT_FLOOR} enforcement floor` +
+      (semver.lt(install.version, CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR)
+        ? `; below ${CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR}, so it does not apply a hook's onFailure (see Hook fail-closed)`
+        : ''),
   };
 }
 
@@ -8222,7 +8433,14 @@ export async function checkMemoryHostContract(): Promise<CheckResult> {
       (() => {
         const scan = scanClaudeNativeStores(home);
         return {
-          settings: readJsonProbe(path.join(home, '.claude', 'settings.json')),
+          // Through the validated target: a refused link is unreadable evidence, not read.
+          settings: (() => {
+            try {
+              return readJsonProbe(checkedSettingsFile(claudeSettingsTarget(home)));
+            } catch (err) {
+              return { kind: 'unreadable' as const, detail: err instanceof Error ? err.message : String(err) };
+            }
+          })(),
           nativeStores: scan.stores,
           storeScanComplete: scan.scanComplete,
           // Shape-valid commands must also RESOLVE cleanly (#393 SOL r2 B3).
@@ -8565,15 +8783,18 @@ export async function checkProjectKeyConsistency(): Promise<CheckResult> {
  * the v4.13.x silent-recall failure mode where users on a hand-edited
  * settings.json still ran with `UserPromptSubmit.timeout: 2`.
  */
-async function checkHookTimeouts(): Promise<CheckResult> {
-  const settingsPath = path.join(os.homedir(), '.claude', 'settings.json');
+export async function checkHookTimeouts(lookups: DoctorSettingsRowLookups = {}): Promise<CheckResult> {
+  const { CANONICAL_HOOK_TIMEOUTS } = await (lookups.settingsHooks ?? loadSettingsHooks)();
+  // Checked after the import, right before the read: no await in between.
+  const target = (lookups.settingsPath ?? doctorClaudeSettingsPath)('Hook timeouts');
+  if ('refused' in target) return target.refused;
+  const settingsPath = target.path;
   if (!fs.existsSync(settingsPath)) {
     return { label: 'Hook timeouts', status: 'info', message: 'skipped (settings.json not found)' };
   }
   try {
-    const { CANONICAL_HOOK_TIMEOUTS } = await import('../setup/settings-hooks.js');
     const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) as {
-      hooks?: Record<string, Array<{ hooks?: Array<{ command?: string; timeout?: number }> }>>;
+      hooks?: Record<string, Array<{ hooks?: Array<{ command?: string; timeout?: unknown }> }>>;
     };
     const hooks = settings.hooks ?? {};
     const drift: string[] = [];
@@ -8581,9 +8802,13 @@ async function checkHookTimeouts(): Promise<CheckResult> {
       const entries = hooks[name];
       if (!Array.isArray(entries)) continue;
       for (const entry of entries) {
-        for (const h of entry.hooks ?? []) {
-          if (typeof h.command !== 'string' || !h.command.includes('shieldcortex')) continue;
-          if (typeof h.timeout === 'number' && h.timeout < expected) {
+        for (const h of entry?.hooks ?? []) {
+          if (!isOwnedHookCommand(h?.command)) continue;
+          if (h.timeout === undefined) continue;
+          if (typeof h.timeout !== 'number' || !Number.isFinite(h.timeout) || h.timeout <= 0) {
+            // Claude Code's schema wants a positive number; it does not load the hook otherwise.
+            drift.push(`${name}=${JSON.stringify(h.timeout)} (not a value Claude Code accepts; canonical ${expected}s)`);
+          } else if (h.timeout < expected) {
             drift.push(`${name}=${h.timeout}s (canonical ${expected}s)`);
           }
         }
@@ -8595,13 +8820,221 @@ async function checkHookTimeouts(): Promise<CheckResult> {
     return {
       label: 'Hook timeouts',
       status: 'warn',
-      message: `below canonical: ${drift.join(', ')}`,
+      message: `not canonical: ${drift.join(', ')}`,
       fix: 'Re-run `shieldcortex setup claude` to restore canonical timeouts',
     };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return { label: 'Hook timeouts', status: 'info', message: `check skipped — ${msg}` };
   }
+}
+
+// ── Check 12b: Hook fail-closed (onFailure) ────────────────────────
+/**
+ * Compares `onFailure` on the ShieldCortex PreToolUse hook in
+ * ~/.claude/settings.json with the canonical value `shieldcortex setup`
+ * writes (CANONICAL_HOOK_ON_FAILURE: fail closed when the pre-tool hook fails
+ * or times out), and the installed Claude Code with the build that applies the
+ * field (CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR).
+ *
+ * It never passes on settings alone: only a hook Claude Code runs as the
+ * guard counts (synchronous, `type: "command"`, every tool, our command; see
+ * inspectPreToolUseHooks), and only on a build known to apply the field. A
+ * missing value is drift that `setup claude` / `update` / `repair` rewrite; an
+ * explicit "continue" is the operator's and is only reported; any other value
+ * is not one Claude Code accepts. On "block" the row also names what it
+ * costs: while the hook cannot run, Claude Code blocks every tool call.
+ */
+export function runHookFailurePolicyCheck(
+  settingsPath: string,
+  canonical: Readonly<Record<string, string>>,
+  ctx: {
+    /** The detected Claude Code build: null when none is on PATH. */
+    cli: ClaudeCodeInstall | null;
+    /** An OS policy lock pins the guard on, so `enabled:false` is not an off switch. */
+    lockActive?: boolean;
+  },
+): CheckResult {
+  const label = 'Hook fail-closed';
+  if (!fs.existsSync(settingsPath)) {
+    return { label, status: 'info', message: 'skipped (settings.json not found)' };
+  }
+  try {
+    const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) as unknown;
+    const expected = canonical.PreToolUse;
+    if (expected === undefined) return { label, status: 'info', message: 'no hook sets a canonical onFailure' };
+    const views = inspectPreToolUseHooks(settings);
+    if (views.length === 0) {
+      return { label, status: 'info', message: 'no ShieldCortex PreToolUse hook is wired' };
+    }
+    // The file's own hooks switch comes first: with it on, no hook here runs,
+    // whatever the entries say. ShieldCortex never changes it.
+    const switchedOff = hooksSwitchedOff(settings);
+    if (switchedOff) {
+      return {
+        label,
+        status: 'fail',
+        message: switchedOff.malformed
+          ? `configured but not attested: ${tildify(settingsPath)} sets disableAllHooks to ${JSON.stringify(switchedOff.value)}, which Claude Code does not accept (true or false)`
+          : `configured but disabled: ${tildify(settingsPath)} sets disableAllHooks: true, so Claude Code runs no hook from this file and the guard does not run`,
+        fix: `Remove disableAllHooks from ${tildify(settingsPath)} by hand if you want the guard; ShieldCortex leaves it as it is`,
+      };
+    }
+    const setup = 'Run `shieldcortex setup claude` (or `shieldcortex update` / `shieldcortex repair`)';
+    const effective = views.filter(isGuardView);
+    const displaced = views.filter((v) => v.problems.length === 0 && v.displacedBy !== undefined);
+    const invalidTimeout = views.filter((v) => v.problems.length === 0 && v.displacedBy === undefined && v.invalidTimeout !== undefined);
+    const ineffective = views.filter((v) => v.problems.length > 0);
+    if (effective.length === 0) {
+      if (displaced.length > 0) {
+        return {
+          label,
+          status: 'fail',
+          message: `the ShieldCortex PreToolUse entry is replaced: ${whyNotGuard(displaced[0]!)}. Claude Code keeps the last hook with a given command, so the guard does not run as configured`,
+          fix: `${setup} to add the canonical entry after it, or remove that later entry from ${tildify(settingsPath)} by hand`,
+        };
+      }
+      if (invalidTimeout.length > 0) {
+        return {
+          label,
+          status: 'warn',
+          message: `the ShieldCortex PreToolUse entry would not run as the guard (${whyNotGuard(invalidTimeout[0]!)})`,
+          fix: `${setup} to restore its timeout`,
+        };
+      }
+      return {
+        label,
+        status: 'warn',
+        message: `the ShieldCortex PreToolUse entry would not run as the guard (${whyNotGuard(ineffective[0]!)}), so its onFailure is not attested`,
+        fix: `${setup} to add the canonical entry, then remove the old one from ${tildify(settingsPath)} by hand`,
+      };
+    }
+    const defaultNote = 'Claude Code applies its default, "continue": when the hook fails to start or times out, Claude Code goes on with the tool call';
+    if (effective.some((v) => v.onFailure === undefined)) {
+      return {
+        label,
+        status: 'warn',
+        message: `PreToolUse has no onFailure, so ${defaultNote}`,
+        fix: `${setup} to set onFailure: "${expected}" (applied by Claude Code ${CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR} and later, per its changelog)`,
+      };
+    }
+    const odd = effective.find((v) => v.onFailure !== 'continue' && v.onFailure !== expected);
+    if (odd) {
+      return {
+        label,
+        status: 'warn',
+        message: `PreToolUse has onFailure: ${JSON.stringify(odd.onFailure)}, which is not a value Claude Code accepts ("continue" or "block")`,
+        fix: `Set it to "${expected}" by hand in ${tildify(settingsPath)}`,
+      };
+    }
+    if (effective.some((v) => v.onFailure === 'continue')) {
+      return {
+        label,
+        status: 'warn',
+        message: `PreToolUse is set to onFailure: "continue" in settings.json, so ${defaultNote}`,
+        fix: `Remove that onFailure field and run \`shieldcortex setup claude\`, or set it to "${expected}" by hand`,
+      };
+    }
+    if (ineffective.length > 0) {
+      // A leftover that does not replace the guard entry (an earlier
+      // duplicate, or a different shell, args or if): drift, not a gap.
+      return {
+        label,
+        status: 'warn',
+        message: `the guard entry runs, but another ShieldCortex PreToolUse entry would not run as the guard (${whyNotGuard(ineffective[0]!)}); it does not replace the guard entry`,
+        fix: `Remove that entry from ${tildify(settingsPath)} by hand if you no longer need it`,
+      };
+    }
+    const applies = onFailureApplies(ctx.cli);
+    if (applies === 'no') {
+      const upgrade = upgradeCommandFor(ctx.cli!.channel);
+      return {
+        label,
+        status: 'warn',
+        message:
+          `PreToolUse sets onFailure: "${expected}", but Claude Code ${ctx.cli!.version} predates ` +
+          `${CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR}, the first build that applies it per the Claude Code ` +
+          `changelog: fail-closed is not supported on this build`,
+        fix: `Upgrade Claude Code: \`${upgrade}\``,
+      };
+    }
+    if (applies === 'unknown') {
+      const why = ctx.cli === null
+        ? 'Claude Code was not found on PATH'
+        : `could not read a version from \`${ctx.cli.binPath} --version\``;
+      return {
+        label,
+        status: ctx.cli === null ? 'info' : 'warn',
+        message:
+          `PreToolUse sets onFailure: "${expected}", but fail-closed is unverified: ${why}, and only ` +
+          `Claude Code ${CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR} and later apply the field`,
+        fix: `Run \`claude --version\` by hand; below ${CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR}, upgrade Claude Code`,
+      };
+    }
+    const offSwitch = ctx.lockActive
+      ? 'a policy lock pins the guard on here, so actionGuard.enabled:false does not turn the guard off'
+      : 'actionGuard.enabled:false turns the guard off while the hook can still start';
+    return {
+      label,
+      status: 'pass',
+      message:
+        `PreToolUse fails closed in ${tildify(settingsPath)} (onFailure: "${expected}"; Claude Code applies ` +
+        `the field from ${CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR} per its changelog, and this host runs ` +
+        `${ctx.cli!.version}). This row reads that one file: project, local and managed Claude Code ` +
+        `settings, which Claude Code merges with it, are not inspected. While the hook cannot start or ` +
+        `answer, Claude Code blocks EVERY tool call, even with the guard off: fix ShieldCortex, or set ` +
+        `this entry's onFailure to "continue" by hand (setup, update and repair keep that choice; while ` +
+        `another ShieldCortex hook remains in this file, update and repair add a deleted entry back). ` +
+        `If Claude Code skips this file due to a settings error, the guard does not run. ` +
+        `Off switch: ${offSwitch}.`,
+    };
+  } catch (err: unknown) {
+    // Unreadable or unparseable: Claude Code cannot load hooks from it either.
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      label,
+      status: 'warn',
+      message: `not attested: ${tildify(settingsPath)} could not be read as JSON (${msg}), so whether the guard runs is unknown`,
+      fix: `Fix ${tildify(settingsPath)}, then run \`shieldcortex doctor\` again`,
+    };
+  }
+}
+
+/**
+ * `doctor --repair`'s Claude Code hook pass, on `home` (the home the host
+ * table was scanned for, which is this process's own): when its settings file
+ * carries a hook ShieldCortex wrote (claudeHooksWiredState, the decision
+ * update and repair use), reconcile it; otherwise do nothing and leave wiring
+ * to the consent flow. Exported for its test.
+ */
+export function doctorReconcileClaudeHooks(home: string): { ran: boolean; line: string | null } {
+  try {
+    const target = claudeSettingsTarget(home, { ownState: true });
+    const summary = reconcileWiredClaudeHooks(target);
+    return summary
+      ? { ran: true, line: `Claude Code hooks reconciled in ${target.path}.` }
+      : { ran: false, line: null };
+  } catch (err) {
+    return { ran: false, line: `Claude Code hooks: could not reconcile — ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+export async function checkHookFailurePolicy(lookups: DoctorSettingsRowLookups = {}): Promise<CheckResult> {
+  const { CANONICAL_HOOK_ON_FAILURE } = await (lookups.settingsHooks ?? loadSettingsHooks)();
+  let lockActive = false;
+  try {
+    const status = describePolicyLock(readPolicyLock({ audit: false, warn: false })).status;
+    lockActive = status === 'locked' || status === 'unverifiable';
+  } catch { /* unreadable: the policy lock row says so */ }
+  const cli = (lookups.claudeCode ?? detectedClaudeCode)();
+  // Checked last, right before the read: no lookup in between.
+  const target = (lookups.settingsPath ?? doctorClaudeSettingsPath)('Hook fail-closed');
+  if ('refused' in target) return target.refused;
+  return runHookFailurePolicyCheck(
+    target.path,
+    CANONICAL_HOOK_ON_FAILURE,
+    { cli, lockActive },
+  );
 }
 
 // ── Check: recall lane pin (#718 / #722) ─────────────────
@@ -8761,43 +9194,293 @@ export async function checkOpenClawManagedPinDrift(
 ): Promise<CheckResult> {
   const label = 'OpenClaw plugin pins';
 
-  if (!fs.existsSync(path.join(home, '.openclaw'))) {
+  /**
+   * PR A r6: a "could not be checked" row points to a read-only native
+   * inspection. Those commands need a usable OpenClaw config, so the row
+   * carries the CLI gate, whose fallback is the same fix without them.
+   */
+  const withInspect = (row: CheckResult): CheckResult =>
+    row.fix
+      ? { ...row, fix: `${row.fix} ${MANAGED_PIN_INSPECT_HINT}`, needsOpenClawCli: { subcommand: 'plugins', fallbackFix: row.fix } }
+      : row;
+
+  // PR A r6 (envelope a): the scope is judged FIRST, by the one resolver the
+  // repair uses too, so a moved home, state folder, profile or config is
+  // "could not be checked" — never "OpenClaw not detected" because the
+  // default ~/.openclaw happens to be missing.
+  // PR A r7 (Sol SF1, Opus SHOULD-FIX-1 / NIT-1): the home is the ONE
+  // decision the repair's managed-pin step makes too; homes that disagree
+  // with no OpenClaw under any of them are main's "not detected".
+  const scope = resolveManagedPinScope(home);
+  if (scope.state === 'absent') {
     return { label, status: 'info', message: 'skipped (OpenClaw not detected)' };
   }
-  const manifest = readRealtimeProjectManifest(home);
-  if (!manifest) {
-    return { label, status: 'info', message: 'skipped (realtime plugin not installed)' };
+  if (scope.state === 'unknown') {
+    return withInspect({
+      label,
+      status: 'warn',
+      message: `managed pins could not be checked: ${scope.text}`,
+      fix: 'Repair\'s managed-pin step will not change anything here.',
+    });
+  }
+  // PR A r8 (Sol B4): only ENOENT/ENOTDIR is "not detected"; a ~/.openclaw
+  // that cannot be inspected (an access error) is "could not be checked".
+  try {
+    fs.statSync(path.join(home, '.openclaw'));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { label, status: 'info', message: 'skipped (OpenClaw not detected)' };
+    return withInspect({
+      label,
+      status: 'warn',
+      message: 'managed pins could not be checked: ~/.openclaw could not be inspected (an access error, not a missing folder), so whether OpenClaw and the plugin are installed is unknown',
+      fix: 'Repair\'s managed-pin step will not change anything here.',
+    });
+  }
+  // PR A (F1): the measurement is the managed manifest of the copy OpenClaw
+  // SELECTED, not the disk resolver's newest copy (which can be a leftover
+  // project). Every read is tri-state; unknown never passes (F2).
+  // PR A r5/r6: the default config, read ONCE; the policy and the
+  // managed-pin selection's envelope (managed-pin only — other rows and
+  // commands keep main's shared reader) both judge that one snapshot. PR A
+  // r4: the verdict and its wording come from the same policy value (never
+  // from a second read).
+  const pinConfig = readManagedPinConfig(home, scope);
+  const policy = realtimePluginPolicyFrom(pinConfig);
+  const evidence = readManagedPinReplacementEvidence(home, pinConfig);
+  // The repair judges the same evidence through the same helper. r25 (Sol
+  // r23 B2): with the selection unknown no stand-in manifest is read.
+  const { read, manifest, sourceText: source, binding } = readManagedPinEvidence(home, evidence);
+  const risks = manifest ? findEoverrideRiskPins(manifest) : [];
+
+  // #260 r12 (Sol): never offer the repair where its own target check (the
+  // same function) refuses — diagnostic advice only, no repair command, and
+  // no host path in the text (round 8). PR A (F3): nor where its replacement
+  // preflight refuses, checked first and in the repair's own order.
+  const withTarget = (row: CheckResult): CheckResult => {
+    const { needsOpenClawCli: _gate, ...rest } = row;
+    void _gate;
+    // PR A r2: the repair changes nothing while it cannot read the plugin
+    // policy, so it is not offered then either.
+    if (policy.state === 'unknown') {
+      return withInspect({ ...rest, fix: `Check it: \`shieldcortex openclaw status\`. Repair's managed-pin step will not change anything while the plugin policy is not read: ${policy.text}.` });
+    }
+    const pin = exactPluginPin(pkg.version);
+    if (!pin) {
+      // PR A r8 (Sol SF): what could not be checked, and the read-only hint.
+      return withInspect({ ...rest, fix: 'Check it: `shieldcortex openclaw status`. Repair will not rewrite the managed pins here: this CLI\'s own version is not exact.' });
+    }
+    const keep = assessRealtimeReplacement(evidence, pin);
+    if (!keep.replace) {
+      const refused: CheckResult = {
+        ...rest,
+        fix:
+          'Check it: `shieldcortex openclaw status`. Repair will not rewrite the managed pins here: ' +
+          `${PREFLIGHT_REFUSAL[keep.why]}.\n` +
+          `Repair's safety check said: ${quotedHostText(keep.summary.replace(/^left alone — /, ''))}`,
+        fixNoteWithCommands: true,
+      };
+      // r8: every refusal for something unknown carries the read-only hint.
+      return evidence.selected.state === 'unknown' || keep.why === 'unknown' ? withInspect(refused) : refused;
+    }
+    // r25 (Sol r23 B1): the repair compares its pin with the selected copy's
+    // version TEXT, so the offer does too — the same version written another
+    // way (`+local.1`) is refused there, so it is not offered here.
+    const pinConflict = managedPinTextConflict(evidence.selected, pin);
+    if (pinConflict) {
+      return withInspect({ ...rest, fix: `Check it: \`shieldcortex openclaw status\`. Repair will not rewrite the managed pins here: ${pinConflict}.` });
+    }
+    // r25 (Sol r23 B2): the project from the admitted evidence (no file read),
+    // as the repair binds it — never main's disk resolver, whose scan
+    // plain-reads the selected copy's package.json.
+    const projectDir = managedPinProjectDir(home, evidence);
+    // PR A r22 (Sol r20 SF1): three-state, as the repair binds it — "not a
+    // plain file" only when observed; an lstat / realpath error is a doubt.
+    const target = managedManifestTargetBound(home, evidence, projectDir);
+    if (target.ok) {
+      // PR A r29 (Sol r27 SF1): the repair's own replacement preparation
+      // (prepareManagedReplacement, from exactly the admitted bytes): offered
+      // only where it succeeds; otherwise its fixed refusal reason.
+      const prepared = binding
+        ? prepareManagedReplacement(binding.text, pkg.version, MANAGED_FILE_MAX_BYTES)
+        : { ok: false as const, reason: 'the managed project\'s package.json was not read for this check' };
+      if (prepared.ok) return row;
+      return withInspect({ ...rest, fix: `Check it: \`shieldcortex openclaw status\`. Repair will not rewrite the managed pins here: ${prepared.reason}.` });
+    }
+    // r15: the same door the repair prints when it refuses for this reason.
+    // PR A (F4): that door's remedy is an `openclaw plugins install`, so the
+    // row keeps the CLI gate (and votes on the config row's severity).
+    if (target.why === 'no-record' && projectDir) {
+      return { ...rest, fix: noRecordPinDoor(home, projectDir, manifest, pkg.version), needsOpenClawCli: { subcommand: 'plugins' } };
+    }
+    return withInspect({
+      ...rest,
+      fix: 'Check it: `shieldcortex openclaw status`. Repair will not rewrite the managed pins here: ' +
+        (target.why === 'folders-disagree'
+          ? 'the managed project holding this manifest is not the one holding the copy OpenClaw selected.'
+          : target.why === 'folders-unverifiable'
+            ? 'it could not verify the plugin folder (whether the managed project holding this manifest is the one holding the copy OpenClaw selected could not be confirmed).'
+          : target.why === 'manifest-unverifiable'
+            ? 'the managed project\'s package.json in the folder holding the copy OpenClaw selected could not be verified as a plain file (it could not be inspected).'
+            : NOT_PLAIN_REFUSAL),
+    });
+  };
+  // PR A r3 (Sol B4): `~`-relative against the lexical home or its real path.
+  const fileLine = (file: string | undefined): string =>
+    file ? `\nFile: ${quotedHostText(homeRelativePath(home, file))}` : '';
+  // r4: when which copy is selected is unknown AND the plugin config was not
+  // read, say why the config was not read (fixed text, no path).
+  const unmeasured = (): string => describeUnmeasuredPins(read) +
+    (read.state === 'unknown' && read.why === 'selection' && policy.state === 'unknown' ? ` (${policy.text})` : '');
+  /** The fix for a manifest that was not measured. */
+  const unmeasuredFix = (): string =>
+    read.state === 'unknown' && read.kind === 'not-plain'
+      ? `Check it: \`shieldcortex openclaw status\`. Repair will not rewrite the managed pins here: ${read.reason === MANIFEST_NOT_PLAIN_TEXT ? NOT_PLAIN_REFUSAL : `the managed project's package.json ${read.reason}.`}`
+      : read.state === 'unknown' && read.why === 'selection'
+        ? 'Check it: `shieldcortex openclaw status`. Repair\'s managed-pin step will not change anything while which copy OpenClaw selected is unknown.'
+        : 'Check it: `shieldcortex openclaw status`. Repair will not rewrite managed pins it could not read.';
+  const notInstalled = read.state === 'absent' && read.why === 'not-installed';
+  // Confirmed: nothing installed, or the measured project has no package.json.
+  const confirmedNoPins = read.state === 'absent' && read.why !== 'not-managed';
+  const driftDetail = risks.length ? ` (manifest still has a version-drifted pin: ${risks.map((r) => r.name).join(', ')})` : '';
+  const pinsText = (): string => manifest
+    ? `${driftDetail} (pins read from ${source})`
+    : `; its managed pins were not checked: ${unmeasured()}`;
+  const fileText = (): string => (manifest ? '' : fileLine(read.state === 'present' ? undefined : read.file));
+
+  // PR A r4 (Opus BLOCKER-1, SHOULD-FIX-1): the operator's policy keeps the
+  // plugin out (global disable, deny, or an allow list without it). That is a
+  // deliberate choice, so `warn` (as the plugin-loaded row treats a
+  // deliberate disable), and the repair is not offered: its reinstall would
+  // add the plugin to the allow list / remove it from deny, which overrides
+  // the policy. Nothing installed is still the info skip.
+  if (policy.state === 'excluded' && !notInstalled) {
+    // PR A r10 (Sol SHOULD-FIX): ANY unknown evidence (which copy is
+    // selected, its project, its manifest), not just an unknown selection.
+    const evidenceUnknown = read.state === 'unknown';
+    const excludedRow: CheckResult = {
+      label,
+      status: 'warn',
+      message: `realtime plugin is excluded by OpenClaw's plugin policy (${POLICY_EXCLUSION_TEXT[policy.by]})${pinsText()}` + fileText(),
+      // PR A r8 (Sol SF): with which copy is selected unknown, the advice is
+      // the read-only inspection — no config change it could not verify.
+      fix: evidenceUnknown
+        ? 'Check it: `shieldcortex openclaw status`. Repair does not override OpenClaw\'s plugin policy.'
+        : `Check it: \`shieldcortex openclaw status\`. Repair does not override OpenClaw's plugin policy; change ${MANAGED_PIN_CONFIG_LABEL} if the plugin should load.`,
+    };
+    return evidenceUnknown ? withInspect(excludedRow) : excludedRow;
   }
 
-  const disabled = isRealtimePluginDisabledInConfig(home);
-  const risks = findEoverrideRiskPins(manifest);
-
-  if (disabled) {
-    const detail = risks.length
-      ? ` (manifest still has a version-drifted pin: ${risks.map((r) => r.name).join(', ')})`
-      : '';
-    return {
+  // F2: the disabled state first — a plugin OpenClaw disabled is a failure
+  // whatever the manifest evidence says. PR A r3 (Opus SHOULD-FIX-1): except
+  // where there is confirmed nothing to measure — that is the info skip below.
+  if (policy.state === 'entry-disabled' && !confirmedNoPins) {
+    if (manifest) {
+      return withTarget({
+        label,
+        status: 'fail',
+        message: `realtime plugin is DISABLED in OpenClaw config${driftDetail} — threat telemetry is not flowing (pins read from ${source})`,
+        fix: 'Run `shieldcortex openclaw repair` to reconcile the managed pins, reinstall, and re-enable the plugin.',
+        needsOpenClawCli: { subcommand: 'plugins' },
+      });
+    }
+    if (read.state === 'absent') {
+      // not-managed: an installed copy with no managed pins. Repair has
+      // nothing to reconcile (and so does not re-enable it).
+      return {
+        label,
+        status: 'fail',
+        message: `realtime plugin is DISABLED in OpenClaw config — threat telemetry is not flowing; ${unmeasured()}`,
+        fix: `Repair has no managed pins to reconcile here. To turn the plugin back on: \`openclaw plugins enable ${REALTIME_PLUGIN_ID}\`, then \`openclaw gateway restart\`, then \`shieldcortex doctor\` to confirm.`,
+        needsOpenClawCli: { subcommand: 'plugins' },
+      };
+    }
+    const disabledRow: CheckResult = {
       label,
       status: 'fail',
-      message: `realtime plugin is DISABLED in OpenClaw config${detail} — threat telemetry is not flowing`,
-      fix: 'Run `shieldcortex openclaw repair` to reconcile the managed pins, reinstall, and re-enable the plugin.',
-      needsOpenClawCli: { subcommand: 'plugins' },
+      message: `realtime plugin is DISABLED in OpenClaw config — threat telemetry is not flowing${pinsText()}` + fileText(),
+      fix: unmeasuredFix(),
     };
+    // r8: an unmeasured manifest is something unknown — the read-only hint always.
+    return read.state === 'unknown' ? withInspect(disabledRow) : disabledRow;
   }
 
   if (risks.length > 0) {
     const list = risks.map((r) => `${r.name} (dep ${r.dependencyVersion} ≠ override ${r.overrideVersion})`).join(', ');
-    return {
+    const configText = policy.state === 'unknown'
+      ? `; whether the plugin is enabled is unknown (${policy.text})`
+      : '';
+    // r25 (Sol r23 B2): `manifest` is always the selected (or dangling-record)
+    // project's own; no stand-in that only convicts is read any more.
+    return withTarget({
       label,
       status: 'warn',
-      message: `managed-pin drift will EOVERRIDE on the next \`openclaw update\`: ${list}`,
+      message: `managed-pin drift will EOVERRIDE on the next \`openclaw update\`: ${list} (in ${source})${configText}`,
       fix: 'Run `shieldcortex openclaw repair` now to reconcile the pins before an update disables the plugin.',
       needsOpenClawCli: { subcommand: 'plugins' },
-    };
+    });
   }
 
-  return { label, status: 'pass', message: 'no managed-pin drift; plugin enabled' };
+  if (read.state === 'absent') {
+    // PR A r3/r4 (Sol S3, BLOCKER 3): a config this check could not read is
+    // never hidden by the skip — not even behind "not installed", since that
+    // config may name the copy.
+    if (policy.state === 'unknown') {
+      return withInspect({
+        label,
+        status: 'warn',
+        message: read.why === 'not-installed'
+          ? `managed pins could not be checked: no install record or copy was found, but the plugin config, which can name one, was not read: ${policy.text}`
+          : `${unmeasured()}, but whether the plugin is enabled could not be checked: ${policy.text}`,
+        fix: 'Check it: `shieldcortex openclaw status`.',
+      });
+    }
+    return { label, status: 'info', message: `skipped (${unmeasured()})` };
+  }
+  if (read.state === 'unknown') {
+    const row: CheckResult = {
+      label,
+      status: 'warn',
+      message: `managed pins could not be checked: ${unmeasured()}` + fileLine(read.file),
+      fix: unmeasuredFix(),
+    };
+    // r8 (Sol SF): every "could not be checked" ends with the read-only hint.
+    return withInspect(row);
+  }
+  if (policy.state === 'unknown') {
+    return withInspect({
+      label,
+      status: 'warn',
+      message: `no managed-pin drift in ${source}, but whether the plugin is enabled could not be checked: ${policy.text}`,
+      fix: 'Check it: `shieldcortex openclaw status`.',
+    });
+  }
+
+  // PR A r24 (TARS design, Sol r22 B1/B2): `pass` certifies the selected
+  // copy, so only a copy whose metadata equals this CLI's own plugin exactly;
+  // anything else could not be checked (the replacement rule may still let
+  // the repair replace it, and the result is then certified the same way).
+  const certification = managedSelectionCertification(evidence.selected);
+  if (!certification.exact) {
+    return withInspect({
+      label,
+      status: 'warn',
+      message: `managed pins could not be checked: ${certification.why}`,
+      fix: 'Check it: `shieldcortex openclaw status`. ShieldCortex certifies the managed pins only for a copy that is exactly its own plugin.',
+    });
+  }
+  // PR A r3/r4 (Sol B1): "enabled" only on positive registration in config
+  // (not proof the gateway loaded it), from the same snapshot.
+  return {
+    label,
+    status: 'pass',
+    message: `no managed-pin drift in ${source}; ${policy.state === 'enabled' ? 'plugin enabled in OpenClaw config' : 'OpenClaw config does not disable the plugin'}`,
+  };
 }
+
+/** Fixed text: the r12 refusal for a manifest that is not the project's own regular file. */
+const NOT_PLAIN_REFUSAL = 'the managed project\'s package.json is not a plain file in the folder holding the copy OpenClaw selected.';
+
 
 // ── Check: OpenClaw hook freshness (Task 6b) ─────────────
 /**
@@ -8995,9 +9678,13 @@ export async function checkOpenClawPluginLoadState(
 
   const input = gatherReconcileInput(home, { expectedVersion });
   const verdict = reconcilePluginState(input);
-  const result = verdict.state === 'duplicate-install'
-    ? withDuplicateInstallEvidence(renderPluginLoadVerdict(verdict), home, input)
-    : renderPluginLoadVerdict(verdict);
+  const result = withRepairPreflight(
+    verdict.state === 'duplicate-install'
+      ? withDuplicateInstallEvidence(renderPluginLoadVerdict(verdict), home, input)
+      : renderPluginLoadVerdict(verdict),
+    verdict,
+    home,
+  );
 
   // #226: "loaded" is not "protecting the conversation". A plugin whose
   // conversation-access grant is missing has had its llm_input/llm_output
@@ -9025,6 +9712,55 @@ export async function checkOpenClawPluginLoadState(
     }
   }
   return result;
+}
+
+/**
+ * #260 r7 (Sol): doctor never offers a repair that repair's own #1109
+ * preflight would refuse for the same host. When the verdict's plan forces a
+ * realtime install and {@link assessRealtimeReplacement} would leave the
+ * plugin alone (a newer, linked or unreadable copy, or install evidence that
+ * conflicts), the fix says that and what to check — no repair or install
+ * command. The preflight's refusals are not weakened here; this only stops
+ * doctor promising what repair will not do.
+ *
+ * r8 (Sol): the preflight's own summary names host paths and versions, so it
+ * never shares a line with a command: the command line is code-authored, the
+ * reason is chosen from the refusal kind, and the summary goes on its own
+ * detail line, quoted, with every control, bidi, quote and backtick character
+ * escaped ({@link quotedHostText}) — no line break, no command span. The
+ * human report prints that prose beside the command (`fixNoteWithCommands`).
+ */
+const PREFLIGHT_REFUSAL: Record<'linked' | 'newer' | 'unknown', string> = {
+  linked: 'the plugin is a linked install',
+  newer: 'a copy on disk is newer than this CLI',
+  unknown: 'it could not confirm which copy OpenClaw uses, or could not read that copy',
+};
+
+function withRepairPreflight(result: CheckResult, verdict: ReconcileVerdict, home: string): CheckResult {
+  if (result.status === 'pass') return result;
+  const pin = exactPluginPin(verdict.expectedVersion);
+  if (!pin) return result;
+  const plan = planReconcileActions(verdict, {
+    expectedVersion: verdict.expectedVersion,
+    pluginId: REALTIME_PLUGIN_ID,
+    packageName: REALTIME_PLUGIN_PACKAGE,
+  });
+  if (!plan.some((s) => s.kind === 'openclaw-install' || s.kind === 'openclaw-install-pinned')) return result;
+  const keep = assessRealtimeReplacement(readRealtimeReplacementEvidence(home), pin);
+  if (keep.replace) return result;
+  // The fix no longer runs an `openclaw plugins` command, so it is not gated.
+  // A display copy of the old fix would replace this one in the human report.
+  const { needsOpenClawCli: _gate, displayFix: _display, ...rest } = result;
+  void _gate;
+  void _display;
+  return {
+    ...rest,
+    fix:
+      'Check it: `shieldcortex openclaw status`. Repair will not reinstall the plugin here: ' +
+      `${PREFLIGHT_REFUSAL[keep.why]}.\n` +
+      `Repair's safety check said: ${quotedHostText(keep.summary.replace(/^left alone — /, ''))}`,
+    fixNoteWithCommands: true,
+  };
 }
 
 /**
@@ -9083,6 +9819,24 @@ export function withDuplicateInstallEvidence(
 }
 
 /**
+ * The version text for a passing plugin row (#260, Case r2 #1): `v<measured>`
+ * when the reconciler measured one, else "version unverified". Never the
+ * expected version: that is what this CLI wants, not what is on the host.
+ * Hand-built verdicts without `installedVersion` fall back to the layers they
+ * do carry (on-disk, then the index record), never to the pin; r7 (Sol): the
+ * index record's version is worded as the record's, not as a measured build.
+ * (`onDiskVersion` may itself be installs.json's record — #1176 scope.)
+ */
+export function measuredVersionText(verdict: ReconcileVerdict): string {
+  if (verdict.versionUnverified === true) return 'version unverified';
+  if (verdict.installedVersion !== undefined) {
+    return verdict.installedVersion ? `v${verdict.installedVersion}` : 'version unverified';
+  }
+  if (verdict.onDiskVersion) return `v${verdict.onDiskVersion}`;
+  return verdict.indexVersion ? `v${verdict.indexVersion} per OpenClaw's install record` : 'version unverified';
+}
+
+/**
  * Verdict → operator-facing check result. Split out of
  * `checkOpenClawPluginLoadState` so every state can be asserted directly
  * (#222): the bug there was not the classification but the RENDERING — a
@@ -9094,6 +9848,14 @@ export function withDuplicateInstallEvidence(
 export function renderPluginLoadVerdict(verdict: ReconcileVerdict): CheckResult {
   const label = 'OpenClaw plugin loaded';
   const fix = 'Run `shieldcortex repair` to reconcile the plugin install metadata and verify it actually loads.';
+
+  // #260 (Sol finding 4): "not installed" is a claim about records, and the
+  // install index — the main one — is there but could not be read. The
+  // reconciler no longer produces this pairing; a verdict built elsewhere
+  // that does must not reach the install advice below.
+  if (verdict.state === 'enabled-not-installed' && verdict.indexUnreadable === true) {
+    return renderPluginLoadVerdict({ ...verdict, state: 'index-unreadable', severity: 'warn', recommendedAction: 'none' });
+  }
 
   switch (verdict.state) {
     case 'not-installed':
@@ -9184,14 +9946,30 @@ export function renderPluginLoadVerdict(verdict: ReconcileVerdict): CheckResult 
         // the old wording ("roster", "SQLite index unreadable") read as a fault.
         message:
           'couldn\'t read OpenClaw\'s plugin list, so couldn\'t check the realtime plugin is running. ' +
-          'This is a check that couldn\'t run, not a fault (the list file may be locked, or OpenClaw is older than 2026.6.1)',
-        fix: 'Couldn\'t read OpenClaw\'s plugin list file. If the plugin is already loaded you are protected. Do not run repair from this warning.',
+          'This is a check that couldn\'t run, not a fault (the list may be locked, or this OpenClaw version stores it in a way this ShieldCortex version cannot read yet)',
+        fix: 'Couldn\'t read OpenClaw\'s plugin list. If the plugin is already loaded you are protected. Do not run repair from this warning.',
       };
     case 'load-unproven':
       // #142: the boot roster snapshot races plugin registration, and a
       // registration line was sighted after the snapshot. Neither loaded nor
       // absent can be proven from logs — a confident UNPROTECTED here is the
       // false alarm that trains operators to ignore the check that caught #74.
+      if (verdict.indexPathMissing) {
+        // #260: a different cause — OpenClaw's record points at a folder that
+        // holds no build, and nothing shows which other copy (if any) OpenClaw
+        // selected. A copy elsewhere on disk is not a selection (Sol finding
+        // 3), so the message does not depend on whether one was found. Not a
+        // pass, not a conviction.
+        return {
+          label,
+          status: 'warn',
+          message:
+            'couldn\'t confirm the realtime plugin is installed and loaded — OpenClaw\'s plugin list points to a folder that holds no plugin build, ' +
+            'and nothing shows that OpenClaw uses any other copy. It may be installed somewhere else. Neither OK nor a fault is confirmed',
+          fix: 'Check it: `shieldcortex openclaw status`',
+          verboseNote: `Prove enforcement live: ${LIVE_CANARY_COMMAND}`,
+        };
+      }
       return {
         label,
         status: 'warn',
@@ -9219,9 +9997,63 @@ export function renderPluginLoadVerdict(verdict: ReconcileVerdict): CheckResult 
       return {
         label,
         status: 'fail',
-        message: `realtime plugin regressed to v${verdict.onDiskVersion ?? verdict.indexVersion} (older than expected v${verdict.expectedVersion}) — running stale, refuse the downgrade`,
+        // Case r5: an unverified regression is a claim, not a measurement —
+        // say whose claim it is and that the running version is unknown. Only
+        // a measured regression says "running stale".
+        // r8: `record-path-build` is the build in the record's folder — a
+        // measured copy, but not the one OpenClaw selects.
+        message: verdict.versionUnverified === true
+          ? `realtime plugin: ${
+            verdict.installedVersionSource === 'disk'
+              ? 'the build on disk is'
+              : verdict.installedVersionSource === 'record-path-build'
+                ? "the build in the folder OpenClaw's install record names is"
+                : "OpenClaw's install record says"
+          } v${verdict.installedVersion ?? verdict.onDiskVersion ?? verdict.indexVersion}, ` +
+            `older than expected v${verdict.expectedVersion}; running version unknown (nothing measured the copy OpenClaw uses) — refuse the downgrade`
+          : `realtime plugin regressed to v${verdict.installedVersion ?? verdict.onDiskVersion ?? verdict.indexVersion} (older than expected v${verdict.expectedVersion}) — running stale, refuse the downgrade`,
         fix,
         // The exact line the #221 operator chased for five days.
+        needsOpenClawCli: { subcommand: 'plugins' },
+      };
+    case 'version-unverified':
+      // #260 (jarvis r3): the selected build is real but its version could not
+      // be read. A version check that cannot measure must not pass — warn, and
+      // never print the expected version as if it had been read.
+      // r6: say what the evidence is — a copy whose version could not be
+      // read, or (indexPathMissing) a folder that holds no build at all.
+      return {
+        label,
+        status: 'warn',
+        message:
+          (verdict.indexPathMissing === true
+            ? 'realtime plugin enabled, but OpenClaw\'s plugin index points to a folder that holds no build, so which copy OpenClaw uses and its version are unknown (version unverified)'
+            : 'realtime plugin installed and enabled, but the version of the copy OpenClaw uses could not be read (version unverified)') +
+          (verdict.loadedInLiveRoster === true
+            ? ' — the running gateway loaded it; which version is not confirmed'
+            : ' — and the running gateway\'s start-up list could not be read, so the load is not confirmed either'),
+        // r7 (Sol): no action, so the fix is diagnostic only — never an
+        // install command (repair's #1109 preflight refuses to replace a
+        // copy it cannot read, or one the index evidence disagrees about).
+        fix: verdict.indexPathMissing === true
+          ? 'Check it: `shieldcortex openclaw status` — it shows which folder OpenClaw\'s plugin index points to and which copies are on disk.'
+          : 'Check it: `shieldcortex openclaw status`, and check that the selected copy\'s package.json and openclaw.plugin.json can be read and carry an exact version.',
+      };
+    case 'stale-index-record':
+      // #260 r6 (owner ruling): fails on the STALE INDEX RECORD — the folders
+      // OpenClaw's index points at hold no build and its record is older than
+      // expected. Not a measured regression: no version is printed as the
+      // running one. Repair reinstalls pinned to the expected version, which
+      // rewrites the record.
+      return {
+        label,
+        status: 'fail',
+        message:
+          'realtime plugin: OpenClaw\'s plugin index points to folders that hold no build (stale index record), and that record names a version older than expected; running version unknown' +
+          (verdict.loadedInLiveRoster === true
+            ? '. The running gateway loaded a copy, but nothing shows which one'
+            : ''),
+        fix: `Run \`shieldcortex repair\`: it reinstalls the plugin pinned to v${verdict.expectedVersion}, which rewrites OpenClaw's stale index record, and then checks the plugin loads.`,
         needsOpenClawCli: { subcommand: 'plugins' },
       };
     case 'conflicted-metadata':
@@ -9236,7 +10068,11 @@ export function renderPluginLoadVerdict(verdict: ReconcileVerdict): CheckResult 
       return {
         label,
         status: 'warn',
-        message: `${(verdict.onDiskVersion && 'realtime plugin has ') || ''}multiple install dirs on disk — prune the stale duplicate before a toggle re-resolves to it`,
+        // #260 Sol r2: no removal advice — doctor cannot tell which copy is
+        // stale, and the stale-looking one may be the only intact copy.
+        // `shieldcortex repair` removes only proven older/equal duplicates of
+        // the verified selected build, and nothing otherwise.
+        message: `${(verdict.onDiskVersion && 'realtime plugin has ') || ''}multiple install dirs on disk — a toggle could re-resolve to the wrong one`,
         fix,
         needsOpenClawCli: { subcommand: 'plugins' },
       };
@@ -9259,7 +10095,15 @@ export function renderPluginLoadVerdict(verdict: ReconcileVerdict): CheckResult 
       // with an explicit diagnostic gap, matching the reconciler's `ok` verdict
       // without turning installation evidence into a live-load assertion.
       const rosterProven = verdict.loadedInLiveRoster === true;
-      const version = verdict.onDiskVersion ?? verdict.expectedVersion;
+      // #260 (Case r2 #1): only a version the reconciler MEASURED for the copy
+      // it judged — never the expected version, which is the pin this CLI
+      // wants and was not read off this host. Both passes below use it.
+      const versionText = measuredVersionText(verdict);
+      // r4c: a version check that cannot measure never passes — not even on a
+      // hand-built `healthy` verdict that carries no version.
+      if (versionText === 'version unverified') {
+        return renderPluginLoadVerdict({ ...verdict, state: 'version-unverified', severity: 'warn' });
+      }
       if (!rosterProven) {
         // Status stays `pass`: the reconciler classified this `severity: 'ok'`
         // (installed, enabled, versions agree) and nothing is known to be
@@ -9270,7 +10114,7 @@ export function renderPluginLoadVerdict(verdict: ReconcileVerdict): CheckResult 
           label,
           status: 'pass',
           message:
-            `realtime plugin installed and enabled at v${version} — but the RUNNING gateway's boot roster ` +
+            `realtime plugin installed and enabled (${versionText}) — but the RUNNING gateway's boot roster ` +
             'could not be read, so load is NOT separately proven',
           // Not in the message: a pass becomes a default-report warn when
           // conversation access is withheld, and that row must stay plain.
@@ -9298,8 +10142,8 @@ export function renderPluginLoadVerdict(verdict: ReconcileVerdict): CheckResult 
         label,
         status: 'pass',
         message: hotReload
-          ? `realtime plugin loaded (gateway-PID registration after boot / hot-reload, v${version}); enforcement not probed here`
-          : `realtime plugin loaded (roster-confirmed, v${version}); enforcement not probed here`,
+          ? `realtime plugin loaded (gateway-PID registration after boot / hot-reload, ${versionText}); enforcement not probed here`
+          : `realtime plugin loaded (roster-confirmed, ${versionText}); enforcement not probed here`,
         verboseNote: `Prove it live with: ${LIVE_CANARY_COMMAND}`,
       };
     }
@@ -9489,16 +10333,27 @@ export function realRunningPluginVersionDeps(home: string = os.homedir()): Runni
     readGatewayPid: (): number | null => readRunningGatewayProcess(home)?.pid ?? null,
     readRosterConfirmedVersion: (): string | null => {
       try {
-        const verdict = reconcilePluginState(gatherReconcileInput(home, { expectedVersion: pkg.version }));
-        if (verdict.loadedInLiveRoster === true) {
-          return readInstalledRealtimePluginVersion(home);
-        }
+        return rosterConfirmedSelectedVersion(
+          reconcilePluginState(gatherReconcileInput(home, { expectedVersion: pkg.version })),
+        );
       } catch {
         // roster unreadable — log path stays the only proof
       }
       return null;
     },
   };
+}
+
+/**
+ * #317's roster-composed version, honestly sourced (#260, Sol r2): the
+ * version read out of the build OpenClaw SELECTED, and only when the running
+ * gateway's roster proves the plugin loaded. Null otherwise — in particular
+ * for a version that came from ShieldCortex's own disk scan, which is not the
+ * selected copy and used to be compared against itself (disk vs disk).
+ */
+export function rosterConfirmedSelectedVersion(verdict: ReconcileVerdict): string | null {
+  if (verdict.loadedInLiveRoster !== true || verdict.installedVersionSource !== 'selected-build') return null;
+  return verdict.installedVersion ?? null;
 }
 
 export async function checkOpenClawRunningPluginVersion(
@@ -9555,8 +10410,8 @@ export async function checkOpenClawRunningPluginVersion(
         label,
         status: 'pass',
         message:
-          `running v${roster} matches on-disk v${diskVersion} (roster-confirmed; ` +
-          `log line unavailable on this platform)`,
+          `loaded (roster-confirmed) from the selected build v${roster}, which matches on-disk v${diskVersion}; ` +
+          `no registration line names the version this process loaded (log line unavailable on this platform)`,
       };
     }
     return {
@@ -9783,6 +10638,52 @@ export interface OptionalMlProbe {
   env?: Record<string, string | undefined>;
   /** Injected. Production uses {@link defaultResolveOptionalMlPackage}. */
   resolve?: OptionalMlResolve;
+  /** Injected. Production uses {@link defaultOptionalMlNativeBinding}. */
+  nativeBinding?: OptionalMlNativeBindingProbe;
+}
+
+/**
+ * #1201. Whether onnxruntime-node, as the resolved transformers entry would
+ * require it, has a native binding for this platform. 'unknown' means the
+ * probe could not see the layout it knows; doctor then claims nothing.
+ */
+export type OptionalMlNativeBinding =
+  | { state: 'present' }
+  | { state: 'absent'; target: string; version: string | null }
+  | { state: 'unknown' };
+
+export type OptionalMlNativeBindingProbe = (resolvedEntry: string) => OptionalMlNativeBinding;
+
+/**
+ * onnxruntime-node 1.24+ ships no darwin/x64 prebuild. On an Intel Mac the
+ * optional package installs, resolves and has every JS file, and still cannot
+ * load: transformers requires onnxruntime-node at import, and its
+ * dist/binding.js requires ../bin/napi-v6/<platform>/<arch>/onnxruntime_binding.node.
+ * That throws before any model download. This stats the same file from the
+ * same resolution point (transformers' own require). It does not import or
+ * load anything. No bin/napi-v6 directory at all means a layout this probe does
+ * not know, so it reports 'unknown' rather than a missing build on every host.
+ */
+function defaultOptionalMlNativeBinding(resolvedEntry: string): OptionalMlNativeBinding {
+  try {
+    const from = resolvedEntry.startsWith('file:') ? new URL(resolvedEntry) : resolvedEntry;
+    const ortMain = createRequire(from).resolve('onnxruntime-node');
+    const ortRoot = path.dirname(path.dirname(ortMain));
+    const napiDir = path.join(ortRoot, 'bin', 'napi-v6');
+    if (!fs.statSync(napiDir).isDirectory()) return { state: 'unknown' };
+    const binding = path.join(napiDir, process.platform, process.arch, 'onnxruntime_binding.node');
+    if (fs.existsSync(binding)) return { state: 'present' };
+    let version: string | null = null;
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(ortRoot, 'package.json'), 'utf8')) as { version?: unknown };
+      if (typeof pkg.version === 'string') version = pkg.version;
+    } catch {
+      // Version is only display text; the missing binding is the finding.
+    }
+    return { state: 'absent', target: `${process.platform}/${process.arch}`, version };
+  } catch {
+    return { state: 'unknown' };
+  }
 }
 
 /**
@@ -9792,7 +10693,7 @@ export interface OptionalMlProbe {
  * condition the worker loads (package exports `node.import` →
  * dist/transformers.node.mjs). `createRequire().resolve` is a different
  * contract: this package is `"type": "module"` and its `require` condition
- * points at dist/transformers.node.cjs. Both files exist in the pinned 3.8.1,
+ * points at dist/transformers.node.cjs. Both files exist in 3.8.1 and 4.3.2,
  * so a require-resolve would pass on a complete install, but a missing CJS
  * entry must not be reported as a missing package while the ESM entry the
  * runtime imports is a file on disk. Resolution is not presence:
@@ -9834,24 +10735,60 @@ function resolvedOptionalMlFileExists(resolved: string): boolean {
   }
 }
 
-function optionalMlPackagePresent(resolve?: OptionalMlResolve): boolean {
+/** The resolved ESM entry when it is a file on disk, else null. */
+function optionalMlPresentEntry(resolve?: OptionalMlResolve): string | null {
   try {
-    return resolvedOptionalMlFileExists(resolveOptionalMlPackage(resolve));
+    const resolved = resolveOptionalMlPackage(resolve);
+    return resolvedOptionalMlFileExists(resolved) ? resolved : null;
   } catch {
-    return false;
+    return null;
   }
 }
+
+/** #1201: the platform the native binding is missing for, or null. */
+function optionalMlNativeBuildGap(
+  entry: string,
+  opts: OptionalMlProbe,
+): { target: string; version: string | null } | null {
+  const probe = (opts.nativeBinding ?? defaultOptionalMlNativeBinding)(entry);
+  return probe.state === 'absent' ? { target: probe.target, version: probe.version } : null;
+}
+
+type OptionalMlBlock =
+  | { kind: 'missing' }
+  | { kind: 'disabled' }
+  | { kind: 'no-native-build'; target: string; version: string | null };
 
 /**
  * Shared gate for the cache and coverage rows. One presence helper, not a
  * second copy of the resolve call. 'disabled' wins over 'missing': an
  * intentional opt-out is not a failed install. A missing exported file is
- * 'missing', so those rows do not promise a download.
+ * 'missing', so those rows do not promise a download. A present package whose
+ * onnxruntime-node has no binding for this platform (#1201, Intel Macs) fails
+ * at import, before any download, so those rows must not promise one either.
  */
-function optionalMlUseBlock(opts: OptionalMlProbe = {}): 'missing' | 'disabled' | null {
-  if (embeddingsIntentionallyDisabled(opts.env)) return 'disabled';
-  if (!optionalMlPackagePresent(opts.resolve)) return 'missing';
-  return null;
+function optionalMlUseBlock(opts: OptionalMlProbe = {}): OptionalMlBlock | null {
+  if (embeddingsIntentionallyDisabled(opts.env)) return { kind: 'disabled' };
+  const entry = optionalMlPresentEntry(opts.resolve);
+  if (entry === null) return { kind: 'missing' };
+  const gap = optionalMlNativeBuildGap(entry, opts);
+  return gap ? { kind: 'no-native-build', ...gap } : null;
+}
+
+/**
+ * A bounded semver-shaped onnxruntime-node version. The value comes from the
+ * installed package.json and is display text only: anything else is omitted,
+ * never echoed, so junk or overlong metadata cannot swamp the warning.
+ */
+const DISPLAYABLE_ORT_VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[0-9A-Za-z.-]{1,40})?$/;
+
+/** Display text for a missing onnxruntime-node build. */
+function nativeBuildGapText(gap: { target: string; version: string | null }): string {
+  const ort =
+    gap.version !== null && DISPLAYABLE_ORT_VERSION.test(gap.version)
+      ? `onnxruntime-node ${gap.version}`
+      : 'onnxruntime-node';
+  return `${ort} has no native build for ${gap.target}`;
 }
 
 /**
@@ -9871,7 +10808,8 @@ function optionalMlUseBlock(opts: OptionalMlProbe = {}): 'missing' | 'disabled' 
 export async function checkOptionalMlStack(opts: OptionalMlProbe = {}): Promise<CheckResult> {
   const label = 'Optional ML stack';
   const skipped = embeddingsIntentionallyDisabled(opts.env);
-  const present = optionalMlPackagePresent(opts.resolve);
+  const entry = optionalMlPresentEntry(opts.resolve);
+  const present = entry !== null;
   if (!present && !skipped) {
     return {
       label,
@@ -9904,6 +10842,26 @@ export async function checkOptionalMlStack(opts: OptionalMlProbe = {}): Promise<
         'Package presence only — model cache and inference were not checked.',
     };
   }
+  // #1201: present is not loadable. WARN, not FAIL: nothing is broken that a
+  // repair would mend, memories are still saved and keyword search works.
+  const gap = entry === null ? null : optionalMlNativeBuildGap(entry, opts);
+  if (gap) {
+    const intelMac = gap.target === 'darwin/x64';
+    return {
+      label,
+      status: 'warn',
+      message:
+        `@huggingface/transformers is installed, but ${nativeBuildGapText(gap)}, so it cannot load` +
+        (intelMac ? ' (onnxruntime-node stopped shipping Intel Mac builds in 1.24)' : '') + '. ' +
+        'Semantic recall, dedup and the semantic-analysis defence layer are unavailable on this machine; ' +
+        'memories are still saved and found by keyword search. No model is downloaded: the import fails first.',
+      fix: intelMac
+        ? 'No reinstall or cache repair restores this on an Intel Mac. x64 Node under Rosetta on Apple silicon also reports darwin/x64: install arm64 Node to fix that case. ' +
+          'To acknowledge it and quiet this row, set SHIELDCORTEX_SKIP_EMBEDDINGS=1.'
+        : `Reinstall so the optional package is complete. If ${gap.target} is still missing afterwards, onnxruntime-node does not ship it; ` +
+          'set SHIELDCORTEX_SKIP_EMBEDDINGS=1 to acknowledge it. Do not repair the model cache or the database for this row.',
+    };
+  }
   return {
     label,
     status: 'pass',
@@ -9926,7 +10884,7 @@ export async function checkModelCache(
   // row; this row must not invent a second, and it must not relabel a missing
   // package as a corrupt cache.
   const blocked = optionalMlUseBlock(opts);
-  if (blocked === 'missing') {
+  if (blocked?.kind === 'missing') {
     return {
       label: 'Embeddings',
       status: 'info',
@@ -9935,13 +10893,22 @@ export async function checkModelCache(
         'This is not a corrupt cache. No download is offered from this row.',
     };
   }
-  if (blocked === 'disabled') {
+  if (blocked?.kind === 'disabled') {
     return {
       label: 'Embeddings',
       status: 'info',
       message:
         'model cache not inspected — embeddings are intentionally disabled via SHIELDCORTEX_SKIP_EMBEDDINGS=1 ' +
         '(see the Optional ML stack row). No download is offered while that flag is set.',
+    };
+  }
+  if (blocked?.kind === 'no-native-build') {
+    return {
+      label: 'Embeddings',
+      status: 'info',
+      message:
+        `model cache not inspected — ${nativeBuildGapText(blocked)} (see the Optional ML stack row), ` +
+        'so the package fails to load before any download. No download is offered from this row.',
     };
   }
   try {
@@ -10263,6 +11230,7 @@ export async function runDoctor(
     checkSemanticCoverage, // #458: how much of the store semantic recall can actually see
     checkHooks,
     checkHookTimeouts,
+    checkHookFailurePolicy,
     async () => checkRecallLanePin(),
     async () => checkRecallRepetition(), // #717: same top-k on every recent interactive recall
     checkAutoMemoryHooks,
@@ -10276,6 +11244,7 @@ export async function runDoctor(
     checkProcesses,
     checkDashboardFreshness,
     checkDiskUsage,
+    async () => checkVolumeFreeSpace(getConfigDir()), // #1124: the filesystem, not the budget
     checkStatePermissions,
     checkLockFile,
     // #221: ahead of every OpenClaw check, so the root cause prints above the
@@ -10490,7 +11459,16 @@ export async function runDoctor(
     if (!isInteractiveTerminal()) {
       console.log('doctor --repair needs a terminal. Run `shieldcortex setup` instead.');
     } else {
-      const jobs = repairJobsFor(hostTable);
+      // An already-wired Claude Code host gets the same hook reconcile
+      // `setup claude`, `update` and `repair` run, so the drift the hook rows
+      // report (onFailure, timeouts, command paths, a deleted entry) heals
+      // here too. "Already wired" is the shared strict decision, not the
+      // host table's display detector.
+      const reconciled = doctorReconcileClaudeHooks(hostTable.home);
+      if (reconciled.line) console.log(reconciled.line);
+      // Jobs from the table as it is now: a host the reconcile just healed is
+      // not offered again.
+      const jobs = repairJobsFor(reconciled.ran ? scanHostTable(hostTable.home) : hostTable);
       if (jobs.length === 0) {
         console.log('No named repair jobs. Hosts that are present are already wired.');
       } else if (args.includes('--agent')) {

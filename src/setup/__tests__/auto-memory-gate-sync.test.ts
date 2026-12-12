@@ -60,7 +60,10 @@ describe('setupHooks aligns autoMemory enable gate with install flags (#41)', ()
 
   it('--with-stop-hook flips autoMemory.enableStop=true so the runtime gate matches the wiring', async () => {
     jest.spyOn(os, 'homedir').mockReturnValue(tmpHome);
-    const { setupHooks } = await import('../settings-hooks.js');
+    // HOME isolation: the settings target is built from the stubbed home, asserted here.
+    expect(os.homedir()).toBe(tmpHome);
+    const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../settings-hooks.js');
+    const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
     setupHooks({ stopHook: true });
     const cfg = readScConfig();
     expect((cfg.autoMemory as { enableStop?: boolean })?.enableStop).toBe(true);
@@ -68,7 +71,10 @@ describe('setupHooks aligns autoMemory enable gate with install flags (#41)', ()
 
   it('--with-session-end flips autoMemory.enableSessionEnd=true', async () => {
     jest.spyOn(os, 'homedir').mockReturnValue(tmpHome);
-    const { setupHooks } = await import('../settings-hooks.js');
+    // HOME isolation: the settings target is built from the stubbed home, asserted here.
+    expect(os.homedir()).toBe(tmpHome);
+    const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../settings-hooks.js');
+    const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
     setupHooks({ sessionEnd: true });
     const cfg = readScConfig();
     expect((cfg.autoMemory as { enableSessionEnd?: boolean })?.enableSessionEnd).toBe(true);
@@ -80,7 +86,10 @@ describe('setupHooks aligns autoMemory enable gate with install flags (#41)', ()
     const seed = path.join(tmpScDir, 'config.json');
     fs.writeFileSync(seed, JSON.stringify({ autoMemory: { enableStop: true } }, null, 2) + '\n');
     seedSettings({ stop: true });
-    const { setupHooks } = await import('../settings-hooks.js');
+    // HOME isolation: the settings target is built from the stubbed home, asserted here.
+    expect(os.homedir()).toBe(tmpHome);
+    const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../settings-hooks.js');
+    const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
     setupHooks({ stopHook: false });
     const cfg = readScConfig();
     expect((cfg.autoMemory as { enableStop?: boolean })?.enableStop).toBe(false);
@@ -92,7 +101,10 @@ describe('setupHooks aligns autoMemory enable gate with install flags (#41)', ()
 
   it('calling setupHooks() with no opt-in fields leaves autoMemory untouched (no churn for default installs)', async () => {
     jest.spyOn(os, 'homedir').mockReturnValue(tmpHome);
-    const { setupHooks } = await import('../settings-hooks.js');
+    // HOME isolation: the settings target is built from the stubbed home, asserted here.
+    expect(os.homedir()).toBe(tmpHome);
+    const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../settings-hooks.js');
+    const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
     setupHooks();
     const cfg = readScConfig();
     expect(cfg.autoMemory).toBeUndefined();
@@ -100,7 +112,10 @@ describe('setupHooks aligns autoMemory enable gate with install flags (#41)', ()
 
   it('runtime config-loader honours SHIELDCORTEX_CONFIG_DIR — gate read at hook fire matches what setupHooks wrote', async () => {
     jest.spyOn(os, 'homedir').mockReturnValue(tmpHome);
-    const { setupHooks } = await import('../settings-hooks.js');
+    // HOME isolation: the settings target is built from the stubbed home, asserted here.
+    expect(os.homedir()).toBe(tmpHome);
+    const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../settings-hooks.js');
+    const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
     setupHooks({ stopHook: true, sessionEnd: true });
 
     // The .mjs hook script reads via getAutoMemoryConfig — must resolve to
@@ -123,7 +138,10 @@ describe('setupHooks aligns autoMemory enable gate with install flags (#41)', ()
       JSON.stringify({ autoMemory: { enableStop: true } }, null, 2) + '\n'
     );
     seedSettings({ stop: true });
-    const { setupHooks } = await import('../settings-hooks.js');
+    // HOME isolation: the settings target is built from the stubbed home, asserted here.
+    expect(os.homedir()).toBe(tmpHome);
+    const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../settings-hooks.js');
+    const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
     setupHooks({ sessionEnd: true });
     const cfg = readScConfig();
     expect((cfg.autoMemory as { enableStop?: boolean })?.enableStop).toBe(true);
@@ -137,7 +155,10 @@ describe('setupHooks aligns autoMemory enable gate with install flags (#41)', ()
       JSON.stringify({ autoMemory: { enableSessionEnd: true } }, null, 2) + '\n'
     );
     seedSettings({ sessionEnd: true });
-    const { setupHooks } = await import('../settings-hooks.js');
+    // HOME isolation: the settings target is built from the stubbed home, asserted here.
+    expect(os.homedir()).toBe(tmpHome);
+    const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../settings-hooks.js');
+    const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
     setupHooks();
     const after = JSON.parse(fs.readFileSync(path.join(tmpHome, '.claude', 'settings.json'), 'utf-8'));
     expect(after.hooks.SessionEnd).toBeDefined();
@@ -151,7 +172,10 @@ describe('setupHooks aligns autoMemory enable gate with install flags (#41)', ()
       JSON.stringify({ autoMemory: { enableSessionEnd: true } }, null, 2) + '\n'
     );
     seedSettings({ sessionEnd: true });
-    const { setupHooks } = await import('../settings-hooks.js');
+    // HOME isolation: the settings target is built from the stubbed home, asserted here.
+    expect(os.homedir()).toBe(tmpHome);
+    const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../settings-hooks.js');
+    const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
     setupHooks({ stopHook: true });
     const after = JSON.parse(fs.readFileSync(path.join(tmpHome, '.claude', 'settings.json'), 'utf-8'));
     expect(after.hooks.SessionEnd).toBeDefined();
@@ -165,7 +189,10 @@ describe('setupHooks aligns autoMemory enable gate with install flags (#41)', ()
       JSON.stringify({ autoMemory: { enableSessionEnd: true } }, null, 2) + '\n'
     );
     seedSettings({ sessionEnd: true });
-    const { setupHooks } = await import('../settings-hooks.js');
+    // HOME isolation: the settings target is built from the stubbed home, asserted here.
+    expect(os.homedir()).toBe(tmpHome);
+    const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../settings-hooks.js');
+    const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
     setupHooks({ sessionEnd: false });
     const after = JSON.parse(fs.readFileSync(path.join(tmpHome, '.claude', 'settings.json'), 'utf-8'));
     expect(after.hooks.SessionEnd).toBeUndefined();
@@ -206,8 +233,10 @@ describe('setupHooks aligns autoMemory enable gate with install flags (#41)', ()
         SessionEnd: [cmd('shieldcortex hook session-end')],
       },
     }, null, 2) + '\n');
-
-    const { setupHooks } = await import('../settings-hooks.js');
+    // HOME isolation: the settings target is built from the stubbed home, asserted here.
+    expect(os.homedir()).toBe(tmpHome);
+    const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../settings-hooks.js');
+    const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
     setupHooks(); // no opt-in → the stale SessionEnd must be removed AND written
 
     const after = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
