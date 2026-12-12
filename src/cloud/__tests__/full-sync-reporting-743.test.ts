@@ -23,7 +23,8 @@ const BODY_SENTINEL = 'BODY-SENTINEL-743';
  */
 const POLICY_NOTE =
   'The retry worker treats every HTTP 4xx status except 429 as non-retryable under the current policy. ' +
-  'If it receives one for a queued entry, it marks that entry failed.';
+  'If the retry worker receives one while processing a queued entry, ' +
+  'it marks that entry failed only if it still holds the lease.';
 const RETENTION_CLAIM = /(are|stays?|remains?) in the (sync )?queue|not queued/i;
 const SERVER_DIAGNOSIS = /permanent|temporary|outage/i;
 
@@ -161,7 +162,7 @@ describe('#743 full sync reports the HTTP status class', () => {
     }
   }
 
-  it('402: rejected, not "queued for retry"; rows still queued pending; body never read', async () => {
+  it('402: reported with its status, not "failed with a retryable error"; rows still queued pending; body never read', async () => {
     mockFetch({ memories: [{ status: 402 }], graph: [{ status: 402 }] });
     const { memory, graph, lines } = await runFullSync();
 
@@ -174,9 +175,9 @@ describe('#743 full sync reports the HTTP status class', () => {
     expectQueueWritesUnchanged(120, 1);
 
     const text = lines.join('\n');
-    expect(text).not.toMatch(/queued for retry/);
+    expect(text).not.toMatch(/retryable error/);
     expect(text).not.toMatch(RETENTION_CLAIM);
-    expect(lines[0]).toBe('Finished. 0/120 memories synced, 120 rejected by the cloud (HTTP 402).');
+    expect(lines[0]).toBe('Finished. 0/120 memories synced, 120 failed (HTTP 402).');
     expect(lines).toHaveLength(3);
     expect(lines[2]).toBe(POLICY_NOTE);
     expect(text).not.toMatch(SERVER_DIAGNOSIS);
@@ -201,14 +202,14 @@ describe('#743 full sync reports the HTTP status class', () => {
     expectQueueWritesUnchanged(120, 1);
 
     expect(lines).toEqual([
-      'Finished. 0/120 memories synced, 120 rejected by the cloud (HTTP 408).',
-      'Graph replica: 0 entities, 0 relationships, 0 memory links, 1 batch rejected by the cloud (HTTP 425).',
+      'Finished. 0/120 memories synced, 120 failed (HTTP 408).',
+      'Graph replica: 0 entities, 0 relationships, 0 memory links, 1 batch failed (HTTP 425).',
       POLICY_NOTE,
     ]);
     const text = lines.join('\n');
     expect(text).not.toMatch(SERVER_DIAGNOSIS);
     expect(text).not.toMatch(RETENTION_CLAIM);
-    expect(text).not.toMatch(/queued for retry/);
+    expect(text).not.toMatch(/retryable error/);
     for (const forbidden of [BASE_URL, API_KEY, BODY_SENTINEL]) {
       expect(text).not.toContain(forbidden);
     }
@@ -218,24 +219,24 @@ describe('#743 full sync reports the HTTP status class', () => {
     }
   });
 
-  it('429: transient, "queued for retry"', async () => {
+  it('429: transient, "failed with a retryable error"', async () => {
     mockFetch({ memories: [{ status: 429 }], graph: [{ status: 200 }] });
     const { memory, lines } = await runFullSync();
     expect(memory.failures).toMatchObject({ permanent: 0, transient: 120 });
     expectQueueWritesUnchanged(120, 0);
     expect(lines).toEqual([
-      'Finished. 0/120 memories synced, 120 queued for retry.',
+      'Finished. 0/120 memories synced, 120 failed with a retryable error.',
       'Graph replica: 0 entities, 0 relationships, 0 memory links.',
     ]);
   });
 
-  it('503: transient, "queued for retry" for memories and graph', async () => {
+  it('503: transient, "failed with a retryable error" for memories and graph', async () => {
     mockFetch({ memories: [{ status: 503 }], graph: [{ status: 503 }] });
     const { lines } = await runFullSync();
     expectQueueWritesUnchanged(120, 1);
     expect(lines).toEqual([
-      'Finished. 0/120 memories synced, 120 queued for retry.',
-      'Graph replica: 0 entities, 0 relationships, 0 memory links, 1 batch queued for retry.',
+      'Finished. 0/120 memories synced, 120 failed with a retryable error.',
+      'Graph replica: 0 entities, 0 relationships, 0 memory links, 1 batch failed with a retryable error.',
     ]);
   });
 
@@ -244,7 +245,7 @@ describe('#743 full sync reports the HTTP status class', () => {
     const { memory, lines } = await runFullSync();
     expect(memory.failures).toMatchObject({ permanent: 0, transient: 120, permanentStatus: null });
     expectQueueWritesUnchanged(120, 1);
-    expect(lines[0]).toBe('Finished. 0/120 memories synced, 120 queued for retry.');
+    expect(lines[0]).toBe('Finished. 0/120 memories synced, 120 failed with a retryable error.');
     expect(lines.join('\n')).not.toMatch(/HTTP/);
   });
 
@@ -256,9 +257,9 @@ describe('#743 full sync reports the HTTP status class', () => {
     expect(graph.failures).toMatchObject({ permanent: 0, transient: 1 });
     expectQueueWritesUnchanged(70, 1);
     expect(lines[0]).toBe(
-      'Finished. 50/120 memories synced, 20 queued for retry, 50 rejected by the cloud (HTTP 402).',
+      'Finished. 50/120 memories synced, 20 failed with a retryable error, 50 failed (HTTP 402).',
     );
-    expect(lines[1]).toBe('Graph replica: 0 entities, 0 relationships, 0 memory links, 1 batch queued for retry.');
+    expect(lines[1]).toBe('Graph replica: 0 entities, 0 relationships, 0 memory links, 1 batch failed with a retryable error.');
     expect(lines).toHaveLength(3);
   });
 
@@ -270,7 +271,7 @@ describe('#743 full sync reports the HTTP status class', () => {
     expect(memory.failures).toMatchObject({ permanent: 0, transient: 0, skipped: 120 });
     expectQueueWritesUnchanged(120, 1);
     expect(lines[0]).toBe('Finished. 0/120 memories synced, 120 not sent (local precondition).');
-    expect(lines.join('\n')).not.toMatch(/rejected|HTTP|queued for retry/);
+    expect(lines.join('\n')).not.toMatch(/failed|HTTP|retryable error/);
   });
 });
 
@@ -337,7 +338,7 @@ describe('#743 live dispatch: one status-only diagnostic per process', () => {
     const line = errors.mock.calls[0].map(String).join(' ');
     expect(line).toBe(
       `[shieldcortex] Cloud sync received HTTP 402 for a live update. ${POLICY_NOTE} ` +
-      'Further non-retryable statuses in this process are not logged.',
+      'This diagnostic is logged only once per process.',
     );
     expect(line).not.toMatch(RETENTION_CLAIM);
     expect(line).not.toMatch(SERVER_DIAGNOSIS);

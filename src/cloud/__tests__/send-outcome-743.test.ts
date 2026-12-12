@@ -33,7 +33,8 @@ const skipped: SendFailure = { ok: false, kind: 'skipped' };
  */
 const POLICY_NOTE =
   'The retry worker treats every HTTP 4xx status except 429 as non-retryable under the current policy. ' +
-  'If it receives one for a queued entry, it marks that entry failed.';
+  'If the retry worker receives one while processing a queued entry, ' +
+  'it marks that entry failed only if it still holds the lease.';
 const RETENTION_CLAIM = /(are|stays?|remains?) in the (sync )?queue|not queued/i;
 const SERVER_DIAGNOSIS = /permanent|temporary|outage/i;
 const LOCAL_SKIP = 'not sent (local precondition)';
@@ -113,17 +114,17 @@ describe('#743 formatFullSyncSummary', () => {
     ]);
   });
 
-  it('402: does not say "queued for retry", names the status once, and does not claim "not queued"', () => {
+  it('402: does not say "failed with a retryable error", names the status once, and does not claim "not queued"', () => {
     const lines = formatFullSyncSummary(
       memory(120, 0, [[http(402), 120]]),
       graph([[http(402), 2]]),
     );
     const text = lines.join('\n');
-    expect(text).not.toMatch(/queued for retry/);
+    expect(text).not.toMatch(/retryable error/);
     expect(text).not.toMatch(/not queued/i);
-    expect(lines[0]).toBe('Finished. 0/120 memories synced, 120 rejected by the cloud (HTTP 402).');
+    expect(lines[0]).toBe('Finished. 0/120 memories synced, 120 failed (HTTP 402).');
     expect(lines[1]).toBe(
-      'Graph replica: 4 entities, 2 relationships, 3 memory links, 2 batches rejected by the cloud (HTTP 402).',
+      'Graph replica: 4 entities, 2 relationships, 3 memory links, 2 batches failed (HTTP 402).',
     );
     // One explanatory line for the whole command, not one per row or batch.
     expect(lines).toHaveLength(3);
@@ -139,33 +140,33 @@ describe('#743 formatFullSyncSummary', () => {
       expect(classifySendFailure(http(status))).toBe('permanent');
       const lines = formatFullSyncSummary(memory(3, 0, [[http(status), 3]]), graph([[http(status), 1]]));
       expect(lines).toEqual([
-        `Finished. 0/3 memories synced, 3 rejected by the cloud (HTTP ${status}).`,
-        `Graph replica: 4 entities, 2 relationships, 3 memory links, 1 batch rejected by the cloud (HTTP ${status}).`,
+        `Finished. 0/3 memories synced, 3 failed (HTTP ${status}).`,
+        `Graph replica: 4 entities, 2 relationships, 3 memory links, 1 batch failed (HTTP ${status}).`,
         POLICY_NOTE,
       ]);
       const text = lines.join('\n');
       expect(text).not.toMatch(SERVER_DIAGNOSIS);
       expect(text).not.toMatch(RETENTION_CLAIM);
-      expect(text).not.toMatch(/queued for retry/);
+      expect(text).not.toMatch(/retryable error/);
     },
   );
 
-  it('429 and 503 are still "queued for retry", with no permanent note', () => {
+  it('429 and 503 still "failed with a retryable error", with no permanent note', () => {
     const r429 = formatFullSyncSummary(memory(50, 0, [[http(429), 50]]), cleanGraph);
     expect(r429).toEqual([
-      'Finished. 0/50 memories synced, 50 queued for retry.',
+      'Finished. 0/50 memories synced, 50 failed with a retryable error.',
       'Graph replica: 4 entities, 2 relationships, 3 memory links.',
     ]);
     const r503 = formatFullSyncSummary(memory(50, 0, [[http(503), 50]]), graph([[http(503), 1]]));
     expect(r503).toEqual([
-      'Finished. 0/50 memories synced, 50 queued for retry.',
-      'Graph replica: 4 entities, 2 relationships, 3 memory links, 1 batch queued for retry.',
+      'Finished. 0/50 memories synced, 50 failed with a retryable error.',
+      'Graph replica: 4 entities, 2 relationships, 3 memory links, 1 batch failed with a retryable error.',
     ]);
   });
 
-  it('a network failure is "queued for retry" and prints no status', () => {
+  it('a network failure is reported as "failed with a retryable error" and prints no status', () => {
     const lines = formatFullSyncSummary(memory(5, 0, [[network, 5]]), cleanGraph);
-    expect(lines[0]).toBe('Finished. 0/5 memories synced, 5 queued for retry.');
+    expect(lines[0]).toBe('Finished. 0/5 memories synced, 5 failed with a retryable error.');
     expect(lines.join('\n')).not.toMatch(/HTTP/);
   });
 
@@ -175,19 +176,19 @@ describe('#743 formatFullSyncSummary', () => {
       graph([[http(429), 1], [http(402), 1]]),
     );
     expect(lines[0]).toBe(
-      'Finished. 50/160 memories synced, 58 queued for retry, 50 rejected by the cloud (HTTP 402), ' +
+      'Finished. 50/160 memories synced, 58 failed with a retryable error, 50 failed (HTTP 402), ' +
       `2 ${LOCAL_SKIP}.`,
     );
     expect(lines[1]).toBe(
-      'Graph replica: 4 entities, 2 relationships, 3 memory links, 1 batch queued for retry, ' +
-      '1 batch rejected by the cloud (HTTP 402).',
+      'Graph replica: 4 entities, 2 relationships, 3 memory links, 1 batch failed with a retryable error, ' +
+      '1 batch failed (HTTP 402).',
     );
     expect(lines).toHaveLength(3);
   });
 
   it('different permanent statuses are not collapsed into one number', () => {
     const lines = formatFullSyncSummary(memory(2, 0, [[http(402), 1], [http(403), 1]]), cleanGraph);
-    expect(lines[0]).toBe('Finished. 0/2 memories synced, 2 rejected by the cloud (HTTP 402 and other 4xx).');
+    expect(lines[0]).toBe('Finished. 0/2 memories synced, 2 failed (HTTP 402 and other 4xx).');
   });
 
   it('a local skip alone is not described as a cloud refusal or a retry', () => {
@@ -205,8 +206,8 @@ describe('#743 formatFullSyncSummary', () => {
         { entities: 0, triples: 0, memoryEntities: 0, failedBatches: 2 },
       ),
     ).toEqual([
-      'Finished. 1/4 memories synced, 3 queued for retry.',
-      'Graph replica: 0 entities, 0 relationships, 0 memory links, 2 batches queued for retry.',
+      'Finished. 1/4 memories synced, 3 failed with a retryable error.',
+      'Graph replica: 0 entities, 0 relationships, 0 memory links, 2 batches failed with a retryable error.',
     ]);
   });
 });
@@ -230,9 +231,9 @@ describe('#743 createFirstSendDiagnostic', () => {
     const line = log.mock.calls[0][0];
     expect(line).toBe(
       `[shieldcortex] Cloud sync received HTTP 402 for a live update. ${POLICY_NOTE} ` +
-      'Further non-retryable statuses in this process are not logged.',
+      'This diagnostic is logged only once per process.',
     );
-    expect(line).not.toMatch(/queued for retry/);
+    expect(line).not.toMatch(/retryable error/);
     expect(line).not.toMatch(RETENTION_CLAIM);
     expect(line).not.toMatch(SERVER_DIAGNOSIS);
   });
@@ -245,7 +246,7 @@ describe('#743 createFirstSendDiagnostic', () => {
     const line = log.mock.calls[0][0];
     expect(line).toBe(
       `[shieldcortex] Cloud sync received HTTP ${status} for a live update. ${POLICY_NOTE} ` +
-      'Further non-retryable statuses in this process are not logged.',
+      'This diagnostic is logged only once per process.',
     );
     expect(line).not.toMatch(SERVER_DIAGNOSIS);
   });

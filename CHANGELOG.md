@@ -7,6 +7,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`shieldcortex cloud sync --full` reports refused requests by HTTP status instead of "queued for retry" (#743).** A request the cloud refused with a status the retry worker does not retry (every 4xx except 429, for example 402 when a plan does not include memory sync) used to be counted as "queued for retry". The summary now says how many failed and with which status, and adds one line on what the retry worker does with such a status. Retryable failures (429, 5xx, network errors) are reported as "failed with a retryable error", without promising the entry is still queued. Live sync logs the first such status once per process, status number only; no response body is read or logged. Retry behaviour, queue writes, entitlements and billing are unchanged.
+
 ## [5.26.0] - 2026-12-12
 
 No extra steps are needed to upgrade. Hooks now chain audit rows for refused auto-captures. Doctor and `ledger verify` explain which rows match the old hook writer and report missed audit writes. Old unchained rows still fail verification. Action Guard is still off by default. When enabled, it has one new rule that asks for approval for certain reverse shells that use a named pipe (FIFO).

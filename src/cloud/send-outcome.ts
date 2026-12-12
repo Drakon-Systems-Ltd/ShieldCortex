@@ -92,8 +92,8 @@ function failureParts(failed: number, tally: SendFailureTally | undefined, unit:
   // No tally (older result shape): every failure is an ordinary retry, as before.
   const t = tally ?? { ...emptySendFailureTally(), transient: failed };
   const parts: string[] = [];
-  if (t.transient > 0) parts.push(`${unit(t.transient)} queued for retry`);
-  if (t.permanent > 0) parts.push(`${unit(t.permanent)} rejected by the cloud (${statusLabel(t)})`);
+  if (t.transient > 0) parts.push(`${unit(t.transient)} failed with a retryable error`);
+  if (t.permanent > 0) parts.push(`${unit(t.permanent)} failed (${statusLabel(t)})`);
   if (t.skipped > 0) parts.push(`${unit(t.skipped)} not sent (local precondition)`);
   return parts;
 }
@@ -107,11 +107,13 @@ function failureParts(failed: number, tally: SendFailureTally | undefined, unit:
  */
 const RETRY_POLICY_NOTE =
   'The retry worker treats every HTTP 4xx status except 429 as non-retryable under the current policy. ' +
-  'If it receives one for a queued entry, it marks that entry failed.';
+  'If the retry worker receives one while processing a queued entry, ' +
+  'it marks that entry failed only if it still holds the lease.';
 
 /**
- * The `cloud sync --full` summary. "Queued for retry" is reserved for
- * transient failures. Rows with a non-retryable status still take the
+ * The `cloud sync --full` summary. "Failed with a retryable error" is
+ * reserved for transient failures; it makes no claim that the entry is still
+ * queued (the queue cap can evict). Rows with a non-retryable status still take the
  * unchanged enqueue path; the one-line note says what the worker does with
  * them, not what the status means.
  */
@@ -147,7 +149,7 @@ export function createFirstSendDiagnostic(log: (line: string) => void): (outcome
     reported = true;
     log(
       `[shieldcortex] Cloud sync received HTTP ${outcome.status} for a live update. ${RETRY_POLICY_NOTE} ` +
-      'Further non-retryable statuses in this process are not logged.',
+      'This diagnostic is logged only once per process.',
     );
   };
 }
