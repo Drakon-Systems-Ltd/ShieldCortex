@@ -359,7 +359,7 @@ describe('#1180 (2, 4): with no reading of the selected copy, no version is repo
       expect(text).not.toMatch(/behind|downgrade/i);
       expect(text).not.toMatch(INSTALL);
     }
-    const v = summariseRepair({ applied: true, canaryConsented: false, expectedVersion: CLI, selfCheck: { ok: false, rosterState: 'unproven', canaryProof: false, versionProof: false, selectedCopyVersion: '5.23.0' } });
+    const v = summariseRepair({ applied: true, expectedVersion: CLI, selfCheck: { ok: false, rosterState: 'unproven', canaryProof: false, versionProof: false, selectedCopyVersion: '5.23.0' } });
     expect(v.nextCommand ?? '').not.toMatch(INSTALL);
     expect(v.headline).not.toMatch(/behind|older/i);
     const screen = buildUpdateSummary({
