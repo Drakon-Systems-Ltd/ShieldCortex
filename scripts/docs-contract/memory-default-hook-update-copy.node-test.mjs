@@ -76,7 +76,7 @@ describe('source facts the copy describes', () => {
   it('the UserPromptSubmit recall hook is added by setupHooks (setup / install), not by postinstall', () => {
     const hooks = read('src', 'setup', 'settings-hooks.ts');
     assert.match(blockAfter(hooks, 'UserPromptSubmit:'), /shieldcortex hook prompt-recall/);
-    assert.ok(read('src', 'setup', 'claude-md.ts').includes('setupHooks(options);'));
+    assert.ok(read('src', 'setup', 'claude-md.ts').includes('setupHooks(claudeSettingsTarget(os.homedir(), { ownState: true }), options);'));
     const index = read('src', 'index.ts');
     assert.ok(index.includes("process.argv[2] === 'setup' || process.argv[2] === 'install'"));
     assert.ok(read('src', 'setup', 'host-table.ts').includes('await setupClaudeMd({});'));

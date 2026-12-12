@@ -309,7 +309,28 @@ describe('#466 — the reader can read this repository’s real workflows', () =
     const file = files.find((f) => f.name === name);
     if (!file) throw new Error(`missing fixture ${name}`);
     const values = executableSurface(parseWorkflow(file.text)).map((step) => step.value);
-    // Every real workflow here checks out and installs; if the reader returns
+    if (/^approval-policy/.test(name)) {
+      // The approval-policy workflows (review-protocol P10) never check out or npm-install anything.
+      // approval-policy.yml fetches the check and the policy from the default branch and runs them;
+      // approval-policy-selftest.yml fetches the PR's own check files (via the API, no checkout) and
+      // runs their stdlib unit tests; approval-policy-review-relay.yml is one echo step.
+      // Pin each file's step count so a reader that drops steps cannot pass.
+      const expectedSteps: Record<string, number> = {
+        'approval-policy.yml': 3,
+        'approval-policy-selftest.yml': 3,
+        'approval-policy-review-relay.yml': 1,
+      };
+      const expected = expectedSteps[name];
+      if (expected === undefined) throw new Error(`new approval-policy workflow ${name}: add its step count`);
+      expect(values.length).toBe(expected);
+      if (name !== 'approval-policy-review-relay.yml') {
+        expect(values.join('\n')).toContain('approval_policy_check.py');
+      }
+      expect(values.join('\n')).not.toContain('actions/checkout');
+      expect(values.join('\n')).not.toContain('npm ci');
+      return;
+    }
+    // Every other real workflow here checks out and installs; if the reader returns
     // nothing for a 3-to-14 KB file, the rule built on it is vacuous.
     expect(values.length).toBeGreaterThan(3);
     expect(values.join('\n')).toContain('actions/checkout@v4');

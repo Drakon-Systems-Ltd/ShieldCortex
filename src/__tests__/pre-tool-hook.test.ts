@@ -289,10 +289,11 @@ describe('pre-tool hook — WS1 enforce-by-default on Claude Code', () => {
     expect(String(row.preview)).toMatch(/redacted action surface/i);
   });
 
-  it('malformed stdin exits 0 with no output', async () => {
+  it('malformed stdin denies while the guard is enabled (fails closed)', async () => {
     const result = await runHook('this is not json');
     expect(result.code).toBe(0);
-    expect(result.stdout).toBe('');
+    expect(JSON.parse(result.stdout.trim()).hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(result.stdout).toMatch(/could not parse this PreToolUse request/);
   });
 
   it('WS2: missing dist guard fails CLOSED (denies) a catastrophic command via the fallback scan', async () => {

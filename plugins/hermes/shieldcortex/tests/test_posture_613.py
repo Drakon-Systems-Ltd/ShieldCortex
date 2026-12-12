@@ -249,6 +249,45 @@ class RegisterTests(PostureCase):
         self.assertEqual(denied["configured_posture"], "enforce")
 
 
+class DegradedCompleteFallbackSurfaceTests(PostureCase):
+    """Scanner down: a fallback surface longer than the fallback scan reads is
+    blocked in every posture; a complete one keeps the degraded policy, and
+    one between the two caps gets the size-limit reason."""
+
+    DOWN = ActionGuardVerdict("allow", [], "down", available=False)
+
+    def run_call(self, command):
+        ctx = FakeCtx()
+        shieldcortex.register(ctx)
+        with mock.patch.object(shieldcortex, "evaluate_tool_call", return_value=self.DOWN):
+            return ctx.hooks["pre_tool_call"]("terminal", {"command": command})
+
+    def benign(self, n):
+        return ("ls -la . " * (n // 9 + 1))[:n]
+
+    def test_advisory(self):
+        os.environ["SHIELDCORTEX_ENFORCE"] = "0"
+        self.assertIsNone(self.run_call(self.benign(4096)))
+        out = self.run_call(self.benign(4097))
+        self.assertEqual(out["action"], "block")
+        self.assertIn("longer than the fallback scan reads", out["message"])
+
+    def test_enforcing(self):
+        self.assertIsNone(self.run_call(self.benign(2304)))
+        between = self.run_call(self.benign(2305))
+        self.assertEqual(between["action"], "block")
+        self.assertIn("over the size limit for the outage scan", between["message"])
+        self.assertNotIn("matched a dangerous pattern", between["message"])
+        over = self.run_call(self.benign(4097))
+        self.assertEqual(over["action"], "block")
+        self.assertIn("longer than the fallback scan reads", over["message"])
+
+    def test_advisory_between_the_caps_is_logged_not_blocked(self):
+        os.environ["SHIELDCORTEX_ENFORCE"] = "0"
+        self.assertIsNone(self.run_call(self.benign(2305)))
+        self.assertIsNone(self.run_call(self.benign(4096)))
+
+
 VERDICTS = [
     ActionGuardVerdict("allow", []),
     ActionGuardVerdict("block", ["x"], "nope"),

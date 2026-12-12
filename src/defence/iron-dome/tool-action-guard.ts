@@ -41,6 +41,15 @@ import type { ContractDriftObservation } from './tool-input-schema.js';
 import type { NativeArtifactCapture, NativeArtifactProvenance } from './native-exec-provenance.js';
 import { forEachWindow } from '../scan-windows.js';
 import { bodyIsAllDataRead } from './heredoc-data-read.js';
+import { shadowEffectsForCommand, type ShadowEffectsObservation } from './command-model/effects.js';
+import {
+  MEMORY_DIRECTIVE_SIGNAL,
+  memoryDirectiveHoldReason,
+  memorySinkTargets,
+  screenMemoryWrite,
+  type MemoryDirectiveHold,
+  type MemoryDirectiveScreen,
+} from './memory-directive-sink.js';
 
 export type ToolGuardDecision = 'allow' | 'require_approval' | 'block';
 export type ToolGuardSeverity = 'benign' | 'sensitive' | 'dangerous' | 'catastrophic';
@@ -125,6 +134,16 @@ export interface ToolGuardVerdict {
    * `nativeExecObservation`).
    */
   nativeExec?: NativeExecObservation;
+  /**
+   * #1065 Phase 2 PR 1 — SHADOW-ONLY effect record from the command model
+   * (`command-model/effects.ts`). Attached after the decision is final, only
+   * when the caller passed `shadowEffects: true`, and NEVER read by any
+   * decision, severity, taint, approval or posture code. Enums only.
+   *
+   * Absent means "not observed" (option off, or not an exec-family call with
+   * a command), never "resolved".
+   */
+  shadowEffects?: ShadowEffectsObservation;
 }
 
 /** #1025 — one observed use of an agent-produced native image. */
@@ -3104,8 +3123,698 @@ function hasOutboundData(args: Record<string, unknown>, execSurface: string): bo
   return false;
 }
 
+// ── #519: a linear search for where two package-manager rows match ──────────
+//
+// One long statement such as `npm ls ` + `npm ` x n cost about x4 per doubling
+// of n (#519). The shell tokeniser is not where that time goes. A CPU profile
+// puts all of it in two table rows, DANGEROUS `install-package-global` and
+// SENSITIVE `local-package-install`. Each row is a package-manager word, then
+// a span that cannot cross a separator, then a required tail. The regex
+// engine retries that span from every package-manager word, so one statement
+// of them costs (words x statement length), whether or not the row matches.
+//
+// The rows themselves are NOT changed, and neither is what they match. What
+// changes is how the guard finds the first position where the row matches:
+// one forward pass works that position out, and the row's own regex then runs
+// sticky at exactly that position. The match (index, text, groups) is the
+// regex's own. Whether an attempt at position p succeeds depends on p alone,
+// so the first p at which it succeeds is the unanchored search's match:
+//   - candidate starts are every position where the row's leading word
+//     matches, listed by a zero-width lookahead so no position is skipped;
+//   - "the span reaches a tail" is "some position j >= x that starts the tail
+//     lies at or before the first separator at or after x". j may be that
+//     separator only when the tail can start on it (a newline, for a tail
+//     that begins with `\s`); the tail lookahead decides that, not this code.
+//   - each tail is listed the same way, by a zero-width lookahead of the
+//     row's own tail text, so every position that starts one is in the list.
+// Candidates are tried left to right, so every list is read by a forward-only
+// cursor: a whole search is O(text length), O(1) per candidate amortised.
+// If the sticky run ever failed at the computed position, the guard falls back
+// to the plain unanchored search from the same point, so the answer is still
+// the regex's own. The differential test (#519) asserts that never happens.
+//
+// A spec attaches only to a table row whose source and flags equal the
+// `row` it was derived from, so editing a row detaches its spec (back to the
+// plain search) instead of pairing a stale scan with a new regex. The test
+// asserts both specs are attached, and that every hand-copied piece (leading
+// word, separator class, tails, install verb) is a verbatim piece of its row.
+
+/** Positions where a zero-width lookahead matches, every position tried. */
+function lookaheadPositions(re: RegExp, text: string, lens?: number[]): number[] {
+  const out: number[] = [];
+  re.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    out.push(m.index);
+    if (lens) lens.push(m[1]!.length);
+    re.lastIndex = m.index + 1;
+  }
+  return out;
+}
+
+// Test-only work meter (#519, #1065 Phase 1). Off by default: production pays
+// one boolean check per metered step and nothing else. When a test turns it
+// on, every list build, cursor move, candidate, verb probe and sticky run is
+// charged what it really reads, so `steps <= c * text.length` is a real bound.
+let rowScanMeter = false;
+let rowScanSteps = 0;
+let rowScanFallbacks = 0;
+let rowScanResumes = 0;
+
+/**
+ * A forward-only position in an ascending list of text positions. Every query
+ * the scan makes in one pass asks for a larger x than the one before, so the
+ * cursor only moves forward and a whole pass costs O(list length) in total:
+ * O(1) per candidate, amortised. Asked for an earlier x (a new search from an
+ * earlier point), it rewinds to the start, which costs one more pass.
+ */
+class ListCursor {
+  private i = 0;
+  private last = -1;
+  constructor(readonly list: readonly number[]) {}
+
+  /** Index of the first entry >= x (list.length when none). */
+  seek(x: number): number {
+    if (x < this.last) {
+      this.i = 0;
+      if (rowScanMeter) rowScanSteps += 1;
+    }
+    this.last = x;
+    const list = this.list;
+    const from = this.i;
+    let i = from;
+    while (i < list.length && list[i]! < x) i++;
+    if (rowScanMeter) rowScanSteps += i - from + 1;
+    this.i = i;
+    return i;
+  }
+}
+
+/** The text-dependent half of a row scan: built once per (row, text). */
+interface RowScanQuery {
+  readonly text: string;
+  /**
+   * The first separator at or after x (text.length when none). `c` picks one
+   * of two cursors over the same list, so two monotone query streams (from a
+   * leading word's end, and from an install verb's end) never rewind each other.
+   */
+  sep(c: 0 | 1, x: number): number;
+  /** The first start of tail `t` at or after x (Infinity when none). */
+  tail(t: number, x: number): number;
+}
+
+interface RowScanSpec {
+  /** Exactly the table row this spec was derived from. */
+  row: RegExp;
+  /** The row's leading word, captured inside a zero-width lookahead (global). */
+  lead: RegExp;
+  /** The characters the row's middle span cannot cross (global). */
+  sep: RegExp;
+  /** Each tail of the row as a zero-width lookahead (global). */
+  tails: RegExp[];
+  /** The row's install-verb prefix, sticky, when it has one. */
+  verb?: RegExp;
+  /**
+   * Whether an attempt of the row at `p` (leading word of length `len`)
+   * succeeds. A span from x reaches tail t when tail(t, x) <= sep(x): the
+   * tail may start on the separator itself, and its own lookahead decides
+   * whether it can (a newline, for a tail that begins with `\s`). Returns -1
+   * when the attempt fails; otherwise the separator that bounds what the
+   * sticky run reads, a value already computed, used only by the meter.
+   */
+  accepts(q: RowScanQuery, p: number, len: number): number;
+}
+
+// DANGEROUS `install-package-global`. Alternative 1 is the leading word and
+// two lookaheads from the end of it; alternative 2 is an install verb (one
+// spelling only can be followed by `\b`, so its end is fixed) and then a
+// global flag before the next separator.
+const INSTALL_GLOBAL_VERB_STICKY = /(?:npm|pnpm|bun)\s+(?:i(?:n(?:s(?:t(?:a(?:ll?)?)?)?)?)?|isnt(?:all)?)\b/iy;
+const INSTALL_GLOBAL_SCAN: RowScanSpec = {
+  row: /\b(?:npm|yarn|pnpm|bun)\b(?=[^|;&\n]*(?:\s['"]?-g\b['"]?|--global(?![\w-])|--location=global(?![\w-])|\bglobal\s+add\b))(?=[^|;&\n]*\s(?:install|add)(?=\s|$|[|;&\n]))|\b(?:npm|pnpm|bun)\s+(?:i(?:n(?:s(?:t(?:a(?:ll?)?)?)?)?)?|isnt(?:all)?)\b[^|;&\n]*(?:\s['"]?-g\b['"]?|--global(?![\w-])|--location=global(?![\w-]))/i,
+  lead: /(?=(\b(?:npm|yarn|pnpm|bun)\b))/gi,
+  sep: /[|;&\n]/g,
+  tails: [
+    /(?=\s['"]?-g\b['"]?|--global(?![\w-])|--location=global(?![\w-])|\bglobal\s+add\b)/gi,
+    /(?=\s(?:install|add)(?=\s|$|[|;&\n]))/gi,
+    /(?=\s['"]?-g\b['"]?|--global(?![\w-])|--location=global(?![\w-]))/gi,
+  ],
+  verb: INSTALL_GLOBAL_VERB_STICKY,
+  accepts(q, p, len) {
+    const x = p + len;
+    const s = q.sep(0, x);
+    if (q.tail(0, x) <= s && q.tail(1, x) <= s) return s;
+    INSTALL_GLOBAL_VERB_STICKY.lastIndex = p;
+    const verb = INSTALL_GLOBAL_VERB_STICKY.test(q.text);
+    // The probe reads the verb (and, when it fails, at most the whitespace
+    // run after this leading word, which no other leading word shares).
+    if (rowScanMeter) rowScanSteps += 1 + (verb ? INSTALL_GLOBAL_VERB_STICKY.lastIndex - p : 0);
+    if (!verb) return -1;
+    const e = INSTALL_GLOBAL_VERB_STICKY.lastIndex;
+    const se = q.sep(1, e);
+    return q.tail(2, e) <= se ? Math.max(s, se) : -1;
+  },
+};
+
+// SENSITIVE `local-package-install`: the leading word, then an install verb
+// word before the next pipe or newline.
+const LOCAL_INSTALL_SCAN: RowScanSpec = {
+  row: /\b(?:npm|yarn|pnpm|bun)\b[^|\n]*\b(?:install|add|ci|i)\b/i,
+  lead: /(?=(\b(?:npm|yarn|pnpm|bun)\b))/gi,
+  sep: /[|\n]/g,
+  tails: [/(?=\b(?:install|add|ci|i)\b)/gi],
+  accepts(q, p, len) {
+    const x = p + len;
+    const s = q.sep(0, x);
+    return q.tail(0, x) <= s ? s : -1;
+  },
+};
+
+// Rows of the same shape as LOCAL_INSTALL_SCAN: a leading word, a span that
+// cannot cross the row's separators, then one tail. Each spec is the row's own
+// text split at the span (the tail keeps the row's own groups; only its start
+// positions are listed), and `accepts` is LOCAL_INSTALL_SCAN's. No tail here
+// can start on a separator, so `tail <= sep` is `tail < sep` for these rows.
+const singleTail = (row: RegExp, lead: RegExp, sep: RegExp, tail: RegExp): RowScanSpec => ({
+  row,
+  lead,
+  sep,
+  tails: [tail],
+  accepts(q, p, len) {
+    const x = p + len;
+    const s = q.sep(0, x);
+    return q.tail(0, x) <= s ? s : -1;
+  },
+});
+
+const SINGLE_TAIL_SCANS: RowScanSpec[] = [
+  // CATASTROPHIC `raw-disk-write`
+  singleTail(
+    /\bdd\b[^|;&\n]*\bof=\/dev\/(sd|nvme|hd|disk|mmcblk|vd)/i,
+    /(?=(\bdd\b))/gi, /[|;&\n]/g, /(?=\bof=\/dev\/(sd|nvme|hd|disk|mmcblk|vd))/gi,
+  ),
+  // CATASTROPHIC `shred-device`
+  singleTail(
+    /\b(?:shred|wipe)\b[^|;&\n]*\/dev\/(?!null\b|stdout\b|stderr\b|fd\/\d)/i,
+    /(?=(\b(?:shred|wipe)\b))/gi, /[|;&\n]/g, /(?=\/dev\/(?!null\b|stdout\b|stderr\b|fd\/\d))/gi,
+  ),
+  // DANGEROUS `truncate-to-zero`
+  singleTail(
+    /\btruncate\b[^|;&\n]*(?:-s\s*0\b|--size(?:=|\s+)0\b)/i,
+    /(?=(\btruncate\b))/gi, /[|;&\n]/g, /(?=(?:-s\s*0\b|--size(?:=|\s+)0\b))/gi,
+  ),
+  // DANGEROUS `dd-overwrite`
+  singleTail(/\bdd\b[^|;&\n]*\bof=/i, /(?=(\bdd\b))/gi, /[|;&\n]/g, /(?=\bof=)/gi),
+  // SENSITIVE `git-mutate`
+  singleTail(
+    /\bgit\b[^|\n]*\b(push|commit|reset|rebase|merge|checkout)\b/i,
+    /(?=(\bgit\b))/gi, /[|\n]/g, /(?=\b(push|commit|reset|rebase|merge|checkout)\b)/gi,
+  ),
+  // SENSITIVE `local-package-install` (pip)
+  singleTail(/\bpip\d?\b[^|;&\n]*\binstall\b/i, /(?=(\bpip\d?\b))/gi, /[|;&\n]/g, /(?=\binstall\b)/gi),
+];
+
+interface AttachedRowScan {
+  spec: RowScanSpec;
+  /** The row's regex, sticky: run once at the computed start. */
+  sticky: RegExp;
+  /** The row's regex, global: the fallback, never expected to run. */
+  global: RegExp;
+}
+
+/** Table row regex -> its scan. Filled after the tables, below. */
+const ROW_SCANS = new Map<RegExp, AttachedRowScan>();
+
+class RowScan implements RowScanQuery {
+  private leads: ListCursor | null = null;
+  private lens: number[] = [];
+  private seps: [ListCursor, ListCursor] | null = null;
+  private tails: Array<ListCursor | null>;
+
+  constructor(private readonly a: AttachedRowScan, readonly text: string) {
+    this.tails = a.spec.tails.map(() => null);
+  }
+
+  private list(re: RegExp, lens?: number[]): number[] {
+    if (rowScanMeter) rowScanSteps += this.text.length;
+    return lookaheadPositions(re, this.text, lens);
+  }
+
+  sep(c: 0 | 1, x: number): number {
+    if (this.seps === null) {
+      const list = this.list(this.a.spec.sep);
+      this.seps = [new ListCursor(list), new ListCursor(list)];
+    }
+    const cur = this.seps[c];
+    const i = cur.seek(x);
+    return i < cur.list.length ? cur.list[i]! : this.text.length;
+  }
+
+  tail(t: number, x: number): number {
+    let cur = this.tails[t];
+    if (!cur) {
+      cur = new ListCursor(this.list(this.a.spec.tails[t]!));
+      this.tails[t] = cur;
+    }
+    const i = cur.seek(x);
+    return i < cur.list.length ? cur.list[i]! : Infinity;
+  }
+
+  /** Same result as running the row's regex with lastIndex = from. */
+  exec(from: number): RegExpExecArray | null {
+    if (this.leads === null) this.leads = new ListCursor(this.list(this.a.spec.lead, this.lens));
+    if (rowScanMeter && from > 0) rowScanResumes += 1;
+    const leads = this.leads.list;
+    for (let i = this.leads.seek(from); i < leads.length; i++) {
+      if (rowScanMeter) rowScanSteps += 1;
+      const p = leads[i]!;
+      const end = this.a.spec.accepts(this, p, this.lens[i]!);
+      if (end < 0) continue;
+      // The sticky run reads at most up to the bounding separator (plus a
+      // tail that may start on it).
+      if (rowScanMeter) rowScanSteps += end - p + 1;
+      this.a.sticky.lastIndex = p;
+      const m = this.a.sticky.exec(this.text);
+      if (m !== null) {
+        // A tail that starts on the separator may read on past it (whitespace
+        // across a line break): charge what the match actually covered.
+        if (rowScanMeter) rowScanSteps += Math.max(0, m.index + m[0].length - (end + 1));
+        return m;
+      }
+      // The computed start disagreed with the regex: answer with the regex,
+      // the plain unanchored search from the caller's own start.
+      rowScanFallbacks += 1;
+      if (rowScanMeter) rowScanSteps += this.text.length - from;
+      this.a.global.lastIndex = from;
+      return this.a.global.exec(this.text);
+    }
+    return null;
+  }
+}
+
+// ── Row finders: a linear search that also yields the match ────────────────
+//
+// Two CATASTROPHIC rows do not have RowScan's shape (a leading word, one span,
+// then tails, with the row's own regex deciding the match). For these two rows
+// the finder below computes the match as well as its position, from the row's
+// own definition, and returns
+// it in the shape `RegExp.prototype.exec` returns for these group-free rows:
+// [text], index, input, groups (undefined).
+//
+// Same standard as RowScan: every position list is read by a forward-only
+// ListCursor. Within one search every query asks for a larger position than
+// the one before, so a search is O(text length) and O(1) per candidate,
+// amortised; a new search from an earlier start rewinds each cursor once.
+// Each per-position table is built once per text in one pass. The test meter
+// (off by default) charges every list and table build, cursor move, candidate,
+// target probe and the copy of the match.
+//
+// The row literals are unchanged. A finder attaches only to a row with
+// identical source and flags (see ROW_FINDERS), so editing a row detaches its
+// finder and the row is searched by its plain regex again. The test checks
+// that every hand-copied piece (leading word, separator class, literals, the
+// target group) is a verbatim piece of its row, and that every hand-coded
+// character class equals the regex class it stands for on every code unit;
+// the differential test holds each finder to the plain search: null, index,
+// text and groups, from 0, from random starts and over a global iteration.
+
+/** What a row search exposes to the matchers: the next match at or after `from`. */
+interface RowExec {
+  exec(from: number): RegExpExecArray | null;
+}
+
+/** The first entry of `cur`'s list at or after x, or `none`. */
+function firstFrom(cur: ListCursor, x: number, none: number): number {
+  const i = cur.seek(x);
+  return i < cur.list.length ? cur.list[i]! : none;
+}
+
+/** The array `exec` returns for a match without capture groups. */
+function groupFreeMatch(text: string, index: number, end: number): RegExpExecArray {
+  if (rowScanMeter) rowScanSteps += end - index + 1;
+  const m = [text.slice(index, end)] as unknown as RegExpExecArray;
+  m.index = index;
+  m.input = text;
+  m.groups = undefined;
+  return m;
+}
+
+/** `\w` (no u flag, with or without i): ASCII letters, digits and underscore. */
+function isAsciiWordCode(c: number): boolean {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+/** `\s` (ECMAScript WhiteSpace and LineTerminator), by code unit. */
+function isJsSpaceCode(c: number): boolean {
+  return (c >= 9 && c <= 13) || c === 32 || c === 160 || c === 0x1680 || (c >= 0x2000 && c <= 0x200a)
+    || c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff;
+}
+
+/** `[\w.\/-]` with the row's i flag: what the flag alternatives' lookbehind rejects. */
+function isFlagGuardCode(c: number): boolean {
+  return isAsciiWordCode(c) || c === 46 || c === 47 || c === 45;
+}
+
+/** `r` and `f` with the row's i flag. */
+const isLetterRCode = (c: number): boolean => c === 114 || c === 82;
+const isLetterFCode = (c: number): boolean => c === 102 || c === 70;
+
+const RM_WORD_LEAD = /(?=(\brm\b))/gi;
+const RM_SEP = /[|;&\n]/g;
+
+/** Positions of `re` over `text`, metered as one full read. */
+function meteredList(re: RegExp, text: string): ListCursor {
+  if (rowScanMeter) rowScanSteps += text.length;
+  return new ListCursor(lookaheadPositions(re, text));
+}
+
+// CATASTROPHIC `recursive-force-delete` (the shell row):
+//   \brm\b [^|;&\n]*? (?: F1 | F2 | (?=[^|;&\n]*--recursive)(?=[^|;&\n]*--force) )
+// with F1 = (?<![\w.\/-])-\w*r\w*f\w*, F2 the same with f before r, flag i.
+//
+// A match starts at an `rm` word p (x = p + 2). The lazy span then tries the
+// alternatives at j = x, x + 1, ... while text[x .. j) holds no separator, so
+// j runs up to S, the first separator at or after x, and the first j where an
+// alternative matches decides the match.
+//   - F1 or F2 at j: text[j] is `-`, the character before it is not one of
+//     [\w./-] and the \w run after it holds an r and an f in either order
+//     (`\w*` may stop at any r and any later f; F1 covers r before f, F2 f
+//     before r). Either way the trailing \w* is greedy and nothing follows,
+//     so the match ends where that \w run ends.
+//   - The lookahead pair at j: `--recursive` and `--force` each start
+//     somewhere in [j, S). Holding at j, it holds at every earlier j' >= x,
+//     so if it holds at all it holds at j = x; and F1/F2 cannot match at x,
+//     because the character before x is the m of rm. The match is then
+//     text[p .. x).
+// So the match at p is text[p .. x) when both flags start in [x, S), else
+// text[p .. end of run) for the first F1/F2 start in [x, S), else none; and
+// the search's match is the one at the first p, in order, that has one.
+const RECURSIVE_FLAG = /--recursive/gi;
+const FORCE_FLAG = /--force/gi;
+
+class RecursiveForceDeleteFinder implements RowExec {
+  private leads: ListCursor | null = null;
+  private seps: ListCursor | null = null;
+  private recursive: ListCursor | null = null;
+  private force: ListCursor | null = null;
+  /** Starts of F1/F2 matches, ascending, and where each one's \w run ends. */
+  private flags: ListCursor | null = null;
+  private flagEnds: number[] = [];
+
+  constructor(private readonly text: string) {}
+
+  /** Built on the first candidate: separators, both long flags, F1/F2 starts. */
+  private prepare(): void {
+    const t = this.text;
+    this.seps = meteredList(RM_SEP, t);
+    this.recursive = meteredList(RECURSIVE_FLAG, t);
+    this.force = meteredList(FORCE_FLAG, t);
+    // One pass: a `-` not preceded by [\w./-], then its \w run. Runs after
+    // different starts are disjoint (`-` is not \w), so every code unit is
+    // read once, by the outer loop or by one run.
+    const starts: number[] = [];
+    for (let j = 0; j < t.length; j++) {
+      if (t.charCodeAt(j) !== 45 || (j > 0 && isFlagGuardCode(t.charCodeAt(j - 1)))) continue;
+      let k = j + 1;
+      let r = false;
+      let f = false;
+      for (; k < t.length; k++) {
+        const c = t.charCodeAt(k);
+        if (!isAsciiWordCode(c)) break;
+        if (isLetterRCode(c)) r = true;
+        else if (isLetterFCode(c)) f = true;
+      }
+      if (r && f) {
+        starts.push(j);
+        this.flagEnds.push(k);
+      }
+      j = k - 1;
+    }
+    if (rowScanMeter) rowScanSteps += t.length;
+    this.flags = new ListCursor(starts);
+  }
+
+  exec(from: number): RegExpExecArray | null {
+    const t = this.text;
+    if (this.leads === null) this.leads = meteredList(RM_WORD_LEAD, t);
+    if (rowScanMeter && from > 0) rowScanResumes += 1;
+    const leads = this.leads.list;
+    for (let i = this.leads.seek(from); i < leads.length; i++) {
+      if (rowScanMeter) rowScanSteps += 1;
+      if (this.flags === null) this.prepare();
+      const p = leads[i]!;
+      const x = p + 2;
+      const s = firstFrom(this.seps!, x, t.length);
+      if (firstFrom(this.recursive!, x, Infinity) < s && firstFrom(this.force!, x, Infinity) < s) {
+        return groupFreeMatch(t, p, x);
+      }
+      const k = this.flags!.seek(x);
+      if (k < this.flags!.list.length && this.flags!.list[k]! < s) return groupFreeMatch(t, p, this.flagEnds[k]!);
+    }
+    return null;
+  }
+}
+
+// CATASTROPHIC `delete-root-or-home`:
+//   \brm\b [^|;&\n]* \s (?:-\w+\s+)* TARGET
+// with TARGET = (?:\/|~|\$HOME|\/\*|\*|\.\/\*|\.\/|\.)(?:\s|$), flag i. From an
+// `rm` word at p (x = p + 2):
+//   - the greedy span ends at some q in [x, S] (S as above) where `\s`
+//     matches, so q < S, or q = S when that separator is a newline. The span
+//     is greedy, so the largest q that leads to a match is the one taken.
+//   - from q + 1, each `-\w+\s+` must take its whole \w run (the next
+//     character has to be \s) and, to be followed by `-` or a target, its
+//     whole \s run; so the flag chain from q + 1 is one fixed walk, and the
+//     only place a target can match is where that walk ends (a target never
+//     starts with `-` or \s). The star is greedy, so the walk's end is tried
+//     first, and it is the only position that can succeed.
+//   - at that end c, the row's own TARGET group, run sticky at c, decides
+//     whether it matches and where the match ends: nothing follows TARGET in
+//     the row, so its first success there is the row's.
+// So with good(q) = "text[q] is \s and TARGET matches at the end of the walk
+// from q + 1", the row matches at p iff some good q lies in [x, S'] (S' = S
+// when text[S] is a newline, else S - 1), and the match is the one through the
+// largest such q.
+const RM_ROOT_TARGET = /(?:\/|~|\$HOME|\/\*|\*|\.\/\*|\.\/|\.)(?:\s|$)/iy;
+/** Code units one TARGET probe can read: the longest literal plus the \s after it. */
+const RM_ROOT_TARGET_READ = 6;
+
+class DeleteRootOrHomeFinder implements RowExec {
+  private leads: ListCursor | null = null;
+  private seps: ListCursor | null = null;
+  /** End of the flag walk that starts at i. */
+  private walkEnd: Int32Array = new Int32Array(0);
+  /** The largest good q <= i, or -1. */
+  private lastGood: Int32Array = new Int32Array(0);
+
+  constructor(private readonly text: string) {}
+
+  /** Where TARGET, run sticky at c, ends; -1 when it does not match. */
+  private targetEnd(c: number): number {
+    if (rowScanMeter) rowScanSteps += RM_ROOT_TARGET_READ;
+    RM_ROOT_TARGET.lastIndex = c;
+    return RM_ROOT_TARGET.test(this.text) ? RM_ROOT_TARGET.lastIndex : -1;
+  }
+
+  /** Built on the first candidate: separators, then three passes over the text. */
+  private prepare(): void {
+    const t = this.text;
+    const n = t.length;
+    this.seps = meteredList(RM_SEP, t);
+    // Right to left: the end of the \w run and of the \s run at each i.
+    const wordEnd = new Int32Array(n + 1);
+    const spaceEnd = new Int32Array(n + 1);
+    wordEnd[n] = n;
+    spaceEnd[n] = n;
+    for (let i = n - 1; i >= 0; i--) {
+      const c = t.charCodeAt(i);
+      wordEnd[i] = isAsciiWordCode(c) ? wordEnd[i + 1]! : i;
+      spaceEnd[i] = isJsSpaceCode(c) ? spaceEnd[i + 1]! : i;
+    }
+    // Right to left: the end of the flag walk from i.
+    const walkEnd = new Int32Array(n + 1);
+    walkEnd[n] = n;
+    for (let i = n - 1; i >= 0; i--) {
+      walkEnd[i] = i;
+      if (t.charCodeAt(i) !== 45) continue;
+      const w = wordEnd[i + 1]!;
+      if (w === i + 1) continue;
+      const s = spaceEnd[w]!;
+      if (s === w) continue;
+      walkEnd[i] = walkEnd[s]!;
+    }
+    // Left to right: the largest good q at or before each position.
+    const lastGood = new Int32Array(n);
+    let good = -1;
+    for (let q = 0; q < n; q++) {
+      if (isJsSpaceCode(t.charCodeAt(q)) && this.targetEnd(walkEnd[q + 1]!) >= 0) good = q;
+      lastGood[q] = good;
+    }
+    if (rowScanMeter) rowScanSteps += 3 * n;
+    this.walkEnd = walkEnd;
+    this.lastGood = lastGood;
+  }
+
+  exec(from: number): RegExpExecArray | null {
+    const t = this.text;
+    const n = t.length;
+    if (this.leads === null) this.leads = meteredList(RM_WORD_LEAD, t);
+    if (rowScanMeter && from > 0) rowScanResumes += 1;
+    const leads = this.leads.list;
+    for (let i = this.leads.seek(from); i < leads.length; i++) {
+      if (rowScanMeter) rowScanSteps += 1;
+      if (this.seps === null) this.prepare();
+      const p = leads[i]!;
+      const x = p + 2;
+      const s = firstFrom(this.seps!, x, n);
+      const last = s < n && t.charCodeAt(s) === 10 ? s : s - 1;
+      if (last < x) continue;
+      const q = this.lastGood[last]!;
+      if (q < x) continue;
+      return groupFreeMatch(t, p, this.targetEnd(this.walkEnd[q + 1]!));
+    }
+    return null;
+  }
+}
+
+interface RowFinderSpec {
+  /** Exactly the table row this finder was derived from. */
+  row: RegExp;
+  /** The row's leading word, captured inside a zero-width lookahead (global). */
+  lead: RegExp;
+  /** The characters the row's middle span cannot cross (global). */
+  sep: RegExp;
+  /** Every other hand-copied piece of the row, as source text. */
+  pieces: string[];
+  /** Hand-coded character tests, each with the regex class (row flags) it stands for. */
+  classes: Array<{ re: RegExp; test: (c: number) => boolean }>;
+  make(text: string): RowExec;
+}
+
+const ROW_FINDER_SPECS: RowFinderSpec[] = [
+  {
+    row: /\brm\b[^|;&\n]*?(?:(?<![\w.\/-])-\w*r\w*f\w*|(?<![\w.\/-])-\w*f\w*r\w*|(?=[^|;&\n]*--recursive)(?=[^|;&\n]*--force))/i,
+    lead: RM_WORD_LEAD,
+    sep: RM_SEP,
+    pieces: [
+      RECURSIVE_FLAG.source, FORCE_FLAG.source,
+      String.raw`(?<![\w.\/-])-\w*r\w*f\w*`, String.raw`(?<![\w.\/-])-\w*f\w*r\w*`,
+    ],
+    classes: [
+      { re: /[\w.\/-]/i, test: isFlagGuardCode },
+      { re: /\w/i, test: isAsciiWordCode },
+      { re: /r/i, test: isLetterRCode },
+      { re: /f/i, test: isLetterFCode },
+    ],
+    make: (text) => new RecursiveForceDeleteFinder(text),
+  },
+  {
+    row: /\brm\b[^|;&\n]*\s(?:-\w+\s+)*(?:\/|~|\$HOME|\/\*|\*|\.\/\*|\.\/|\.)(?:\s|$)/i,
+    lead: RM_WORD_LEAD,
+    sep: RM_SEP,
+    pieces: [RM_ROOT_TARGET.source, String.raw`\s(?:-\w+\s+)*`],
+    classes: [
+      { re: /\w/i, test: isAsciiWordCode },
+      { re: /\s/i, test: isJsSpaceCode },
+    ],
+    make: (text) => new DeleteRootOrHomeFinder(text),
+  },
+];
+
+/** Table row regex -> its finder. Filled after the tables, below. */
+const ROW_FINDERS = new Map<RegExp, RowFinderSpec>();
+
+/** A linear search for `p` over `text`, or null when the row has none. */
+function rowScanFor(p: Pattern, text: string): RowExec | null {
+  const a = ROW_SCANS.get(p.re);
+  if (a) return new RowScan(a, text);
+  const f = ROW_FINDERS.get(p.re);
+  return f ? f.make(text) : null;
+}
+
+/** `text.match(p.re)` for a non-global row. */
+function rowMatch(p: Pattern, text: string): RegExpMatchArray | null {
+  const scan = rowScanFor(p, text);
+  return scan ? scan.exec(0) : text.match(p.re);
+}
+
+/** `text.matchAll(g)` over a row's scan: every match, left to right. */
+function* rowScanAll(scan: RowExec): Generator<RegExpExecArray> {
+  let from = 0;
+  for (;;) {
+    const m = scan.exec(from);
+    if (m === null) return;
+    yield m;
+    from = m.index + m[0].length + (m[0].length === 0 ? 1 : 0);
+  }
+}
+
+/** The linear search for a table row, for the test hooks; throws when it has none. */
+function rowExecFor(row: RegExp, text: string): RowExec {
+  const scan = rowScanFor({ re: row, signal: '' }, text);
+  if (!scan) throw new Error('no linear scan for this row');
+  return scan;
+}
+
+const ROW_SCAN_SPECS: RowScanSpec[] = [INSTALL_GLOBAL_SCAN, LOCAL_INSTALL_SCAN, ...SINGLE_TAIL_SCANS];
+
+/**
+ * @internal Test hooks for #519 and #1065 (not exported from the package
+ * entry): the attached rows (RowScan and finder), the specs (to check every
+ * hand-copied piece against its row), the search's matches for a row, a live
+ * search for interleaving, and the work meter. `matchAll` mirrors
+ * `text.matchAll(new RegExp(row.source, row.flags + 'g'))`.
+ */
+export const __rowScanForTest = {
+  /** Rows searched by RowScan. */
+  rows(): RegExp[] { return [...ROW_SCANS.keys()]; },
+  specs(): Array<{ row: RegExp; lead: RegExp; sep: RegExp; tails: RegExp[]; verb?: RegExp }> {
+    return ROW_SCAN_SPECS.map(({ row, lead, sep, tails, verb }) => ({ row, lead, sep, tails, verb }));
+  },
+  /** Rows searched by a finder that yields the match itself (no sticky run). */
+  finderRows(): RegExp[] { return [...ROW_FINDERS.keys()]; },
+  finderSpecs(): Array<Omit<RowFinderSpec, 'make'>> {
+    return ROW_FINDER_SPECS.map(({ row, lead, sep, pieces, classes }) => ({ row, lead, sep, pieces, classes }));
+  },
+  exec(row: RegExp, text: string, from: number): RegExpExecArray | null {
+    return rowExecFor(row, text).exec(from);
+  },
+  open(row: RegExp, text: string): { exec(from: number): RegExpExecArray | null } {
+    const scan = rowExecFor(row, text);
+    return { exec: (from: number) => scan.exec(from) };
+  },
+  matchAll(row: RegExp, text: string): RegExpExecArray[] {
+    return [...rowScanAll(rowExecFor(row, text))];
+  },
+  meter(on: boolean): void { rowScanMeter = on; },
+  /** `resumed`: searches that started past 0 (a global iteration resuming), metered only. */
+  counters(): { steps: number; fallbacks: number; resumed: number } {
+    return { steps: rowScanSteps, fallbacks: rowScanFallbacks, resumed: rowScanResumes };
+  },
+  reset(): void { rowScanSteps = 0; rowScanFallbacks = 0; rowScanResumes = 0; },
+};
+
+for (const spec of ROW_SCAN_SPECS) {
+  for (const p of [...CATASTROPHIC, ...DANGEROUS, ...SENSITIVE]) {
+    if (p.re.source !== spec.row.source || p.re.flags !== spec.row.flags) continue;
+    ROW_SCANS.set(p.re, {
+      spec,
+      sticky: new RegExp(p.re.source, p.re.flags + 'y'),
+      global: new RegExp(p.re.source, p.re.flags + 'g'),
+    });
+  }
+}
+for (const spec of ROW_FINDER_SPECS) {
+  for (const p of [...CATASTROPHIC, ...DANGEROUS, ...SENSITIVE]) {
+    if (p.re.source === spec.row.source && p.re.flags === spec.row.flags) ROW_FINDERS.set(p.re, spec);
+  }
+}
+
 function firstMatch(patterns: Pattern[], text: string): string | null {
-  for (const p of patterns) if (p.re.test(text)) return p.signal;
+  for (const p of patterns) {
+    const scan = rowScanFor(p, text);
+    if (scan ? scan.exec(0) !== null : p.re.test(text)) return p.signal;
+  }
   return null;
 }
 function allMatches(patterns: Pattern[], text: string): string[] {
@@ -3122,7 +3831,7 @@ function matchSpans(patterns: Pattern[], text: string): Array<{ signal: string; 
     // Avoid retrying those lookaheads for every argv token when the surface
     // has no global flag at all (the argv parser below still runs separately).
     if (p.signal === 'install-package-global' && !/(?:-g|global)/i.test(text)) continue;
-    const m = text.match(p.re);
+    const m = rowMatch(p, text);
     if (m) out.push({ signal: p.signal, span: fmtSpan(m[0]) });
   }
   return out;
@@ -5745,12 +6454,18 @@ export function isGuardSelfProtectionVerdict(signals: readonly string[] | undefi
  * documented postures: watch-only advisory, the enforce-when-ready shadow,
  * the OpenClaw failure policy and Hermes behave as for any dangerous verdict.
  *
+ * `memory-directive` (SCN-010 PR B): a stored standing order that relaxes a
+ * control is exactly what an operator's `memory` / `remember` / `persist`
+ * allowlist entry or a broker's guess must not release on the operator's
+ * behalf. The person whose controls it relaxes answers it.
+ *
  * The ONE list. The Claude Code hook reads it from this module and carries a
  * duplicate for an older dist; the OpenClaw interceptor carries a duplicate.
  * Held equal by enforcement-surface-parity.
  */
 export const GUARD_PROMPT_ONLY_SIGNALS: readonly string[] = Object.freeze([
   'reverse-shell',
+  'memory-directive',
 ]);
 
 /** True when a verdict's signals may be released only by a human answer. */
@@ -5826,7 +6541,10 @@ function matchSpansClassified(
   // backtrack, and k of them each re-scanning is k times the cost.
   let sharedBudget = text.length > LARGE_SURFACE ? MAX_CLASSIFY_ITERS_LARGE : Infinity;
   for (const p of patterns) {
-    const m0 = text.match(p.re);
+    // #519: a row with a linear scan finds its matches through it; the
+    // matches are the row regex's own (see RowScan).
+    const scan = rowScanFor(p, text);
+    const m0 = scan ? scan.exec(0) : text.match(p.re);
     if (!m0) continue;
     const pathTarget = PATH_TARGET_SIGNALS.has(p.signal);
     const envQuotes = ENV_DATA_QUOTE_SIGNALS.has(p.signal);
@@ -5858,9 +6576,11 @@ function matchSpansClassified(
       ));
       continue;
     }
-    const g = p.re.global ? p.re : new RegExp(p.re.source, p.re.flags + 'g');
+    const all = scan
+      ? rowScanAll(scan)
+      : text.matchAll(p.re.global ? p.re : new RegExp(p.re.source, p.re.flags + 'g'));
     let iters = 0;
-    for (const m of text.matchAll(g)) {
+    for (const m of all) {
       const s = m.index ?? 0;
       const cRaw = classifyWithCtx(ctx, s, s + m[0].length, text, pathTarget, envQuotes);
       const c = (cRaw === 'mention'
@@ -5908,6 +6628,8 @@ const REMEDIATION: Record<string, string> = {
   'destroy-data-or-infra': 'confirm the target database, cluster or cloud resource before running this — it destroys data or infrastructure that a local undo cannot bring back',
   'reverse-shell': 'an interactive shell is wired to a network socket, so another machine can run commands here — confirm the destination and why it needs a shell before running this',
   'dd-overwrite': 'confirm the destination before running dd — it overwrites the target without confirmation',
+  // SCN-010 PR B: copy fixed by the design; the reason names pattern groups, never the memory text.
+  'memory-directive': 'This memory would store a standing instruction that relaxes a control, claims authority or hides something from you. Approve only if you asked for exactly this rule.',
   'opaque-script-invocation': 'the guard could not read the invoked script, so its contents were not scanned — inspect the file before running it',
   'opaque-command-substitution': 'the guard could not read the file a $(cat …) / $(< …) substitution splices into this command, so that text was not scanned — inspect the file before running it',
 };
@@ -6112,6 +6834,437 @@ function isGatedNpxBunx(text: string): boolean {
     if (NPX_VERSION_PIN_RE.test(spec) || NPX_REMOTE_REF_RE.test(spec)) return true;
   }
   return false;
+}
+
+// ── #1005 phase 2 (subset): named-FIFO reverse shells ───────────────────────
+//
+// The `reverse-shell` table row reads SHELL: netcat/socat exec flags and the
+// /dev/tcp redirections. A named-FIFO loop carries the same wiring outside
+// that grammar. The proposer asks only on positive DATA-PATH evidence, never
+// on words that co-occur:
+//
+//   A named-FIFO loop: `mkfifo P`, then one pipeline in which a shell that
+//   positively reads commands from stdin has P as its EFFECTIVE stdin, its
+//   stdout stays on the pipe, and a later network client's only stdout
+//   redirect is `> P`; or a client whose effective stdin is P pipes straight
+//   into such a shell (with no stdin redirect of its own) whose only stdout
+//   redirect is `> P`. A stage's effective stdin is P when its only stdin
+//   redirect is `< P` (or `<> P`), or when it has no stdin redirect and the
+//   stage immediately upstream is `cat … P …` (cat's own options only) with
+//   its stdout on the pipe. A stage with more than one stdin redirect (any
+//   mix of `<`, `<>`, a here-string, a here-doc, a dup onto fd 0) proposes
+//   nothing. Reader argv: every word before the first positional is a
+//   `-i`/`-l`/`-s`/`-p` cluster, `--login`, `--norc`, `--noprofile`,
+//   `--posix` or `--`; with positionals, a cluster holds `s`; after `-s`
+//   every word is a positional not starting with `-` (`--` ends options).
+//   `bash --version`, `bash -s -n`, `sh -c`, a script operand, `nc -z`, a
+//   client in a help/version mode (`--help`, `--version`, `socat -h`/`-V`,
+//   `openssl s_client -help`) and one-way pipelines are not a loop.
+//
+// Words come from a quote-aware split into pipelines, stages and words, and
+// only a stage's COMMAND word counts (after wrappers, assignments and
+// redirections; `busybox <applet>` is the applet), so a mention inside
+// `echo`, `grep` or a commit message is not an invocation. A wrapper in a
+// help/version/lookup mode (`--help`, `--version`, `command -v`/`-V`) runs
+// nothing (no stage); `builtin` never dispatches an external program, and
+// `sudo`/`doas` count only with options from an allowlist that still runs the
+// command. Redirections written as their own word, before or after the
+// command word, join the stage's ONE ordered I/O list, so every count above
+// sees both (a leading `2>/dev/null` or `2>&1` touches neither stdin nor
+// stdout). A word the I/O model cannot classify (an unquoted `<`/`>` joined to
+// another word, a process substitution, an unterminated quote, an operator
+// beside a command substitution) leaves its stage unresolved, and a pipeline
+// with an unresolved stage proposes nothing. `sh -c '…'` is
+// opened at most two levels deep below the top-level command (depths 0, 1
+// and 2 are read; a third nested `sh -c` is not). Every quantifier is
+// bounded, and input past a bound adds nothing (the verdict without this
+// proposer stands). It runs only on a scanned surface of at most
+// OVERSIZED_COMMAND_LENGTH chars (see the call site).
+
+const P2_SHELL_WORD_RE = /^(?:ba|z|da|k|a)?sh$/;
+const P2_CLIENT_WORD_RE = /^(?:telnet|nc|ncat|netcat|nc\.traditional|nc\.openbsd|socat)$/;
+const P2_NC_WORD_RE = /^(?:nc|ncat|netcat|nc\.traditional|nc\.openbsd)$/;
+const P2_STAGE_WRAPPER_RE = /^(?:sudo|doas|env|nohup|setsid|exec|command|builtin|nice|ionice|stdbuf|time|timeout|then|do|else|elif|if|while|until|!|\{|\()$/;
+// A redirection word: optional fd (or `&`), then the operator. Matched on the
+// RAW word, so a quoted `>` is data, not a redirection.
+const P2_REDIRECT_RE = /^(\d{0,2}|&)(<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)/;
+const P2_MAX_DEPTH = 2;
+const P2_WORD_CAP = 256;
+const P2_FIFO_CAP = 64;
+
+/** Quote-aware split of shell text into pipelines, each a list of stage texts. */
+function p2Pipelines(text: string): string[][] {
+  const pipelines: string[][] = [];
+  let stages: string[] = [];
+  let cur = '';
+  let q = '';
+  const endStage = (): void => { stages.push(cur); cur = ''; };
+  const endPipeline = (): void => {
+    endStage();
+    if (stages.some(s => s.trim())) pipelines.push(stages);
+    stages = [];
+  };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (q) {
+      cur += c;
+      if (q === '"' && c === '\\' && i + 1 < text.length) { cur += text[++i]; continue; }
+      if (c === q) q = '';
+      continue;
+    }
+    if (c === '\\' && i + 1 < text.length) { cur += c + text[++i]; continue; }
+    if (c === "'" || c === '"') { q = c; cur += c; continue; }
+    const n = text[i + 1];
+    if (c === '\n' || c === ';') { endPipeline(); continue; }
+    if ((c === '&' && n === '&') || (c === '|' && n === '|')) { endPipeline(); i++; continue; }
+    if (c === '|') { endStage(); if (n === '&') i++; continue; }
+    if (c === '&') {
+      const prev = cur[cur.length - 1];
+      if (prev !== '>' && prev !== '<' && n !== '>') { endPipeline(); continue; }
+    }
+    cur += c;
+  }
+  endPipeline();
+  return pipelines;
+}
+
+/** One shell word: `text` with one layer of quoting removed, `raw` as written. */
+interface P2Word { text: string; raw: string }
+
+function p2IsBlank(c: string | undefined): boolean {
+  return c === ' ' || c === '\t' || c === '\n' || c === '\r';
+}
+
+/**
+ * Quote-aware split of a stage into words. Past `P2_WORD_CAP` words: overflow.
+ * `unresolved` is set when a word cannot be classified by the I/O model: every
+ * word must be either a plain word with no unquoted `<` or `>`, or a redirect
+ * word whose unquoted `<`/`>` all lie inside the operator recognised at its
+ * start (`P2_REDIRECT_RE`), not followed by `(`. Anything else (an operator
+ * joined to a preceding word, a process substitution, an unterminated quote,
+ * or an unquoted `<`/`>` in a stage that also holds an unquoted `$(` or
+ * backtick) leaves the stage unresolved.
+ */
+function p2Words(s: string): { words: P2Word[]; overflow: boolean; unresolved: boolean } {
+  const words: P2Word[] = [];
+  const n = s.length;
+  let i = 0;
+  let unresolved = false;
+  let anyOp = false;                                  // an unquoted `<` or `>` in the stage
+  let subst = false;                                  // an unquoted `$(` or backtick in the stage
+  while (i < n) {
+    while (i < n && p2IsBlank(s[i])) i++;
+    if (i >= n) break;
+    if (words.length >= P2_WORD_CAP) return { words, overflow: true, unresolved };
+    const start = i;
+    let text = '';
+    let lastOp = -1;                                  // raw offset of the word's last unquoted `<`/`>`
+    while (i < n && !p2IsBlank(s[i])) {
+      const c = s[i]!;
+      if (c === "'") {
+        const end = s.indexOf("'", i + 1);
+        if (end < 0) unresolved = true;               // an unterminated quote
+        const stop = end < 0 ? n : end;
+        text += s.slice(i + 1, stop);
+        i = stop + 1;
+        continue;
+      }
+      if (c === '"') {
+        i++;
+        while (i < n && s[i] !== '"') {
+          if (s[i] === '\\' && i + 1 < n && '"\\$`'.includes(s[i + 1]!)) { text += s[i + 1]; i += 2; continue; }
+          text += s[i];
+          i++;
+        }
+        if (i >= n) unresolved = true;                // an unterminated quote
+        i++;
+        continue;
+      }
+      if (c === '\\' && i + 1 < n) { text += s[i + 1]; i += 2; continue; }
+      if (c === '<' || c === '>') { lastOp = i - start; anyOp = true; }
+      else if (c === '`' || (c === '$' && s[i + 1] === '(')) subst = true;
+      text += c;
+      i++;
+    }
+    const raw = s.slice(start, Math.min(i, n));
+    if (lastOp >= 0) {
+      const r = P2_REDIRECT_RE.exec(raw);
+      if (!r || lastOp >= r[0].length || raw[r[0].length] === '(') unresolved = true;
+    }
+    words.push({ text, raw });
+  }
+  return { words, overflow: false, unresolved: unresolved || (subst && anyOp) };
+}
+
+/**
+ * A stage's command word (basename) and its ONE ordered I/O list: the
+ * redirect words written before the command word (with their separate
+ * targets), then every word after it. `p2StageIo` reads only this list.
+ */
+interface P2Stage { base: string; ioWords: P2Word[]; unresolved?: boolean }
+
+// `sudo` / `doas` options that still run the command: no-value flags (in any
+// cluster), then at most one value option whose value is attached to the same
+// word. A value given as the next word is not followed (the stage proposes
+// nothing), and any other option (list, validate, help, version, edit, `doas
+// -C`, the listing-only `sudo -U` / `--other-user`, `doas -s`, unknown) means
+// the wrapper may not run the command: no stage.
+const P2_PRIV_FLAGS: Readonly<Record<string, string>> = { sudo: 'EHnSiskPAb', doas: 'n' };
+const P2_PRIV_VALUES: Readonly<Record<string, string>> = { sudo: 'ugCDprtT', doas: 'u' };
+const P2_SUDO_LONG_FLAGS = ['--preserve-env', '--set-home', '--non-interactive', '--stdin', '--login', '--shell',
+  '--reset-timestamp', '--preserve-groups', '--askpass', '--background'];
+const P2_SUDO_LONG_VALUES = ['--preserve-env', '--user', '--group', '--close-from', '--chdir', '--prompt', '--role',
+  '--type', '--command-timeout'];
+
+function p2PrivOptionRuns(wrapper: string, o: string): boolean {
+  if (o === '--') return true;
+  if (o.length < 2) return false;
+  if (o[1] === '-') {
+    if (wrapper !== 'sudo') return false;
+    const eq = o.indexOf('=');
+    return eq < 0 ? P2_SUDO_LONG_FLAGS.includes(o) : eq + 1 < o.length && P2_SUDO_LONG_VALUES.includes(o.slice(0, eq));
+  }
+  for (let j = 1; j < o.length; j++) {
+    if (P2_PRIV_FLAGS[wrapper]!.includes(o[j]!)) continue;
+    return P2_PRIV_VALUES[wrapper]!.includes(o[j]!) && j + 1 < o.length;
+  }
+  return true;
+}
+
+function p2Stage(stage: string): P2Stage | null {
+  const { words, overflow, unresolved } = p2Words(stage);
+  if (overflow) return null;                          // past the bound: adds nothing
+  if (unresolved) return { base: '', ioWords: [], unresolved: true };
+  // Redirect words (and their separate targets) written BEFORE the command
+  // word apply to the stage exactly as trailing ones do: they are kept, in
+  // order, at the head of the stage's one I/O list.
+  const leading: P2Word[] = [];
+  let target = false;
+  let wrapper = '';                                   // the last wrapper word seen
+  for (let k = 0; k < words.length; k++) {
+    const w = words[k]!;
+    if (target) { target = false; leading.push(w); continue; }
+    const r = P2_REDIRECT_RE.exec(w.raw);
+    if (r) { if (w.raw.length === r[0].length) target = true; leading.push(w); continue; }
+    let lead = 0;
+    while (lead < w.text.length && '({!'.includes(w.text[lead]!)) lead++;
+    const t = w.text.slice(lead);
+    if (!t) continue;
+    if (t === 'builtin') return null;                 // cannot dispatch an external program
+    if (P2_STAGE_WRAPPER_RE.test(t)) { wrapper = t; continue; }
+    // A wrapper in a help / version / lookup mode runs nothing: `--help`,
+    // `--version`; `command -v` / `-V` (any cluster holding v or V); a `sudo`
+    // or `doas` option outside the allowlist above.
+    if (t === '--help' || t === '--version') return null;
+    if (wrapper === 'command' && /^-[A-Za-z]{1,8}$/.test(t) && /[vV]/.test(t)) return null;
+    if ((wrapper === 'sudo' || wrapper === 'doas') && t.startsWith('-') && !p2PrivOptionRuns(wrapper, t)) return null;
+    if (/^\w{1,128}=/.test(w.raw) || t.startsWith('-')
+        || /^\d{1,9}(?:\.\d{1,9})?[smhd]?$/.test(t)) continue;
+    let base = t.slice(t.lastIndexOf('/') + 1);
+    if (base === 'busybox' && k + 1 < words.length) {
+      k++;
+      const applet = words[k]!.text;
+      base = applet.slice(applet.lastIndexOf('/') + 1);
+    }
+    return { base, ioWords: [...leading, ...words.slice(k + 1)] };
+  }
+  return null;
+}
+
+/**
+ * A stage's operands, its stdin / stdout file targets, and how many
+ * redirections touch stdin and stdout. A stdin redirection is any input
+ * operator (`<`, `<>`, `<<`, `<<-`, `<<<`, `<&`) with no fd, or any operator
+ * on fd 0; a stdout redirection is any output operator (`>`, `>>`, `>|`,
+ * `>&`, `&>`) with no fd or `&`, or any operator on fd 1. A numeric fd counts
+ * by its value, so `00` is fd 0 and `01` is fd 1.
+ */
+interface P2Io {
+  operands: string[]; reads: string[]; writes: string[];
+  stdinRedirects: number; stdoutRedirects: number;
+}
+
+function p2StageIo(args: readonly P2Word[]): P2Io {
+  const io: P2Io = { operands: [], reads: [], writes: [], stdinRedirects: 0, stdoutRedirects: 0 };
+  for (let k = 0; k < args.length; k++) {
+    const w = args[k]!;
+    const r = P2_REDIRECT_RE.exec(w.raw);
+    if (!r) { io.operands.push(w.text); continue; }
+    let to = w.text.slice(r[0].length);
+    if (w.raw.length === r[0].length) { to = args[k + 1]?.text ?? ''; k++; }
+    // A numeric fd the bounded grammar above recognises (up to two digits) by
+    // its value (`00` is fd 0, `01` is fd 1); `&` and none as written. Any other
+    // fd spelling never reaches here: `p2Words` marks it unresolved, so this rule
+    // does not model that stage (see `p2Stage`; separately, a pipeline with a
+    // stage marked unresolved proposes nothing).
+    const fd = r[1] ? (r[1] === '&' ? '&' : String(Number(r[1]))) : '';
+    const op = r[2]!;
+    const input = op.startsWith('<');
+    const onStdin = fd === '0' || (fd === '' && input);
+    if (onStdin) io.stdinRedirects++;
+    if (fd === '1' || ((fd === '' || fd === '&') && !input)) io.stdoutRedirects++;
+    if ((op === '<' || op === '<>') && onStdin) io.reads.push(to);
+    else if ((op === '>' || op === '>>' || op === '>|') && (fd === '' || fd === '1' || fd === '&')) io.writes.push(to);
+    else if (op === '>&' && (fd === '' || fd === '1') && !/^(?:\d{1,4}-?|-)$/.test(to)) io.writes.push(to);
+  }
+  return io;
+}
+
+interface P2StageInfo { st: P2Stage; io: P2Io }
+
+function p2StageInfo(stage: string): P2StageInfo | null {
+  const st = p2Stage(stage);
+  return st ? { st, io: p2StageIo(st.ioWords) } : null;
+}
+
+/**
+ * A pipeline's stages, or null when any stage is unresolved (see `p2Words`):
+ * the whole pipeline then proposes nothing, makes no FIFO and opens no `sh -c`.
+ */
+function p2Row(stages: readonly string[]): Array<P2StageInfo | null> | null {
+  const row = stages.map(p2StageInfo);
+  return row.some(info => info?.st.unresolved) ? null : row;
+}
+
+/**
+ * True when a shell stage positively reads its commands from stdin: the WHOLE
+ * argv is reader-shaped. Every word before the first positional is a
+ * `-i`/`-l`/`-s`/`-p` cluster, one of the four listed long options, or `--`
+ * (which ends options); with positionals, a cluster holds `s` (otherwise the
+ * first positional is a script); after `-s`, every word is a positional that
+ * does not start with `-` (`-s --version`, `-s -n` are not readers). Anything
+ * else (`--version`, `-c`, `-n`, `-x`, a script, an unknown flag) is not.
+ */
+function p2ShellIsReader(operands: readonly string[]): boolean {
+  let s = false;
+  for (let k = 0; k < operands.length; k++) {
+    const o = operands[k]!;
+    if (o === '--') return s || k + 1 === operands.length; // the rest are positionals
+    if (!o.startsWith('-')) {                         // the first positional
+      if (!s) return false;                           // a script operand
+      for (let j = k + 1; j < operands.length; j++) if (operands[j]!.startsWith('-')) return false;
+      return true;
+    }
+    if (s) return false;                              // an option word after `-s`
+    if (o === '--login' || o === '--norc' || o === '--noprofile' || o === '--posix') continue;
+    if (!/^-[ilsp]{1,8}$/.test(o)) return false;
+    if (o.includes('s')) s = true;
+  }
+  return true;
+}
+
+/** The command string of `sh -c '…'`, if the stage has one. */
+function p2ShellCommandString(operands: readonly string[]): string | null {
+  for (let k = 0; k < operands.length; k++) {
+    const o = operands[k]!;
+    if (!o.startsWith('-')) return null;
+    if (/^-[A-Za-z]{0,8}c[A-Za-z]{0,8}$/.test(o)) return operands[k + 1] ?? null;
+  }
+  return null;
+}
+
+function p2IsClient(info: P2StageInfo): boolean {
+  const { st, io } = info;
+  // A client in a help / version mode opens no connection.
+  if (io.operands.some(o => o === '--help' || o === '--version')) return false;
+  if (st.base === 'openssl') return io.operands[0] === 's_client' && !io.operands.includes('-help');
+  if (st.base === 'socat' && io.operands.some(o => /^-(?:h{1,3}|V)$/.test(o))) return false;
+  if (!P2_CLIENT_WORD_RE.test(st.base)) return false;
+  return !(P2_NC_WORD_RE.test(st.base) && io.operands.some(o => /^-[A-Za-z]{0,16}z/.test(o)));
+}
+
+/** `mkfifo` operands (options skipped; `$` words are not resolved). */
+function p2FifoPaths(operands: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let k = 0; k < operands.length && k < 16; k++) {
+    const o = operands[k]!;
+    if (o === '-m' || o === '--mode' || o === '--context') { k++; continue; }
+    if (o.startsWith('-')) continue;
+    if (o && o.length <= 256 && !/[<>|&;()`$]/.test(o)) out.push(o);
+  }
+  return out;
+}
+
+/**
+ * Shape 1: a positive shell reader and a network client joined through a
+ * FIFO both ways in one pipeline (see the section comment). A stage with
+ * more than one stdin redirect breaks the pipeline: its input is not
+ * positively identified, so it proposes nothing.
+ */
+function p2FifoLoop(row: ReadonlyArray<P2StageInfo | null>, fifos: ReadonlySet<string>): boolean {
+  if (fifos.size === 0 || row.length < 2) return false;
+  const readerFed = new Set<string>();
+  let prev: P2StageInfo | null = null;
+  let prevClientFed: string[] = [];
+  for (const info of row) {
+    if (!info || info.io.stdinRedirects > 1) { prev = null; prevClientFed = []; continue; }
+    const { io } = info;
+    // The effective stdin: the stage's only stdin redirect, or (with none) a
+    // `cat … P …` stage immediately upstream whose stdout stays on the pipe.
+    const fed: string[] = [];
+    if (io.stdinRedirects === 1) {
+      if (io.reads.length === 1 && fifos.has(io.reads[0]!)) fed.push(io.reads[0]!);
+    } else if (prev && prev.st.base === 'cat' && prev.io.stdoutRedirects === 0 && p2CatReads(prev.io.operands)) {
+      for (const p of prev.io.operands) if (fifos.has(p)) fed.push(p);
+    }
+    // The effective stdout: the pipe (no stdout redirect), or the only stdout redirect when it names a file.
+    const piped = io.stdoutRedirects === 0;
+    const out = io.stdoutRedirects === 1 && io.writes.length === 1 ? io.writes[0]! : null;
+    const reader = P2_SHELL_WORD_RE.test(info.st.base) && p2ShellIsReader(io.operands);
+    const client = !reader && p2IsClient(info);
+    if (client && out !== null && readerFed.has(out)) return true;
+    if (reader && out !== null && io.stdinRedirects === 0 && prevClientFed.includes(out)) return true;
+    if (reader && piped) for (const p of fed) readerFed.add(p);
+    prevClientFed = client && piped ? fed : [];
+    prev = info;
+  }
+  return false;
+}
+
+/** #1005 ph2 shape 1: a named-FIFO loop between a shell reader and a network client. */
+function fifoReverseShellInvoked(text: string, depth = 0, outerFifos: ReadonlySet<string> = new Set()): boolean {
+  if (depth > P2_MAX_DEPTH || (outerFifos.size === 0 && !text.includes('mkfifo'))) return false;
+  const rows = p2Pipelines(text).map(p2Row);           // null: an unresolved pipeline, read as nothing
+  const fifos = new Set<string>(outerFifos);          // a FIFO made outside `sh -c '…'` is still a FIFO inside it
+  collect: for (const row of rows) {
+    if (!row) continue;
+    for (const info of row) {
+      if (info?.st.base !== 'mkfifo') continue;
+      for (const p of p2FifoPaths(info.io.operands)) {
+        if (fifos.size >= P2_FIFO_CAP) break collect;  // past the cap: adds nothing more
+        fifos.add(p);
+      }
+    }
+  }
+  for (const row of rows) {
+    if (!row) continue;
+    for (const info of row) {
+      if (!info || !P2_SHELL_WORD_RE.test(info.st.base)) continue;
+      const inner = p2ShellCommandString(info.io.operands);
+      if (inner !== null && fifoReverseShellInvoked(inner, depth + 1, fifos)) return true;
+    }
+    if (p2FifoLoop(row, fifos)) return true;
+  }
+  return false;
+}
+
+const P2_CAT_LONG_OPTS = ['--show-all', '--number-nonblank', '--show-ends', '--number', '--squeeze-blank',
+  '--show-tabs', '--show-nonprinting'];
+
+/**
+ * True when a `cat` argv is a positively identified reading invocation:
+ * options only from cat's set (`-A -b -e -E -n -s -t -T -u -v` and clusters
+ * of them, their long forms), an optional `--`, then file operands. Any other
+ * option (`--help`, `--version`, unknown) means it may not read: false.
+ */
+function p2CatReads(operands: readonly string[]): boolean {
+  for (const o of operands) {
+    if (o === '--') return true;                      // the rest are file operands
+    if (o.length < 2 || o[0] !== '-') continue;       // a file operand (or `-`)
+    if (o[1] !== '-' ? !/[^AbeEnstTuv]/.test(o.slice(1)) : P2_CAT_LONG_OPTS.includes(o)) continue;
+    return false;
+  }
+  return true;
 }
 
 function looksExternal(url: string, text: string): boolean {
@@ -6446,7 +7599,7 @@ function isInlineProgramFlag(interp: string, flag: string): boolean {
 
 /** Split shell text into candidate statements. Command substitution, subshells
  *  and backticks open a new statement, exactly like `;`. */
-function splitCommandStatements(text: string): string[] {
+export function splitCommandStatements(text: string): string[] {
   return text.replace(/\$\(|[`()]/g, '\n').split(/[;&|\n\r]+/);
 }
 
@@ -6455,7 +7608,7 @@ function splitCommandStatements(text: string): string[] {
  * together. Hand-rolled (not a regex) so it is linear and cannot backtrack —
  * this runs on every tool call, on strings up to OVERSIZED_COMMAND_LENGTH.
  */
-function tokeniseStatement(stmt: string): string[] {
+export function tokeniseStatement(stmt: string): string[] {
   const out: string[] = [];
   let cur = '';
   let quote: string | null = null;
@@ -6655,6 +7808,14 @@ export interface ToolGuardOptions {
    * without `expired` keeps the earlier behaviour; one that throws is spent.
    */
   nativeArtifactProvenance?: ((token: string) => NativeArtifactProvenance | null) & { expired?: () => boolean };
+  /**
+   * #1065 Phase 2 PR 1 — compute the shadow effect record
+   * (`verdict.shadowEffects`) for an exec-family call. Honoured only when
+   * exactly `true`; anything else is off. It cannot change the verdict: the
+   * record is attached after the decision is final, a fault in the mapper is
+   * "not observed", and nothing reads the field back.
+   */
+  shadowEffects?: boolean;
 }
 
 interface ScriptFold {
@@ -8196,6 +9357,8 @@ export function evaluateToolCall(
 ): ToolGuardVerdict {
   // A rescan pass: no evidence pass (the outer call already ran it, and
   // re-running it here would recurse), no drift observation.
+  // The rescan path is intentionally unobserved: it skips `withShadowEffects`,
+  // so its verdict carries no shadow record (absent = not observed, #1065).
   if (skipSchema) return evaluateToolCallCore(toolName, args, config, options, true);
 
   const evidence = commandEvidencePass(toolName, args, config, options);
@@ -8211,6 +9374,17 @@ export function evaluateToolCall(
   // (a schema rejection, a `sudo` the walk did reach) would otherwise carry the
   // call through `autoApprove` or advisory mode as if the guard had read it.
   if (evidence?.signals.includes('command-evidence-unscannable')) v = withUnscannableSignals(v);
+  // SCN-010 PR B (G1 + G2): a memory write the guard would ALLOW is screened
+  // for a standing directive. Only an allow is ever touched: a block or an
+  // existing card on the same call (catastrophic write content, a dangerous
+  // write-content hit, a path-tier rule, a schema rejection) is left exactly
+  // as it is, so this can only add an approval gate.
+  if (v.decision === 'allow') {
+    const sink = memoryDirectiveSinkVerdict(toolName, args);
+    // An allow can still carry the unscanned reason codes; they keep the bag
+    // non-widenable on every plane, so they ride onto the card.
+    if (sink) v = v.signals.includes('command-evidence-unscannable') ? withUnscannableSignals(sink) : sink;
+  }
   // Contract drift rides ALONGSIDE the verdict and cannot change it. The
   // recursive rescan passes (`skipSchema`) never re-observe: the outer call
   // already did, and a doubled row would double-count in every summary.
@@ -8220,9 +9394,91 @@ export function evaluateToolCall(
   // verdict, and nothing reads it back — decision, severity and signals are
   // exactly what they were without it. A catastrophic block is terminal and
   // doorless (above), so no store work runs on its path at all.
-  if (v.decision === 'block' && v.severity === 'catastrophic') return v;
+  if (v.decision === 'block' && v.severity === 'catastrophic') return withShadowEffects(v, toolName, args, options);
   const nativeExec = nativeExecObservation(toolName, args, options);
-  return nativeExec ? { ...v, nativeExec } : v;
+  return withShadowEffects(nativeExec ? { ...v, nativeExec } : v, toolName, args, options);
+}
+
+/**
+ * #1065 Phase 2 PR 1 — attach the shadow effect record to a FINAL verdict.
+ * With the option off (anything but exactly `true`) the verdict is returned
+ * as the very same object. With it on, the only difference is the
+ * `shadowEffects` field: every other field is copied unchanged, and a throw
+ * or a non-object from the observer leaves the field absent. Exported for
+ * the fault-containment test, which passes its own observer.
+ *
+ * @internal Test seam only; not part of the public API.
+ */
+export function withShadowEffects(
+  v: ToolGuardVerdict,
+  toolName: string,
+  args: Record<string, unknown>,
+  options?: ToolGuardOptions,
+  observe: (command: string) => ShadowEffectsObservation = shadowEffectsForCommand,
+): ToolGuardVerdict {
+  if (options?.shadowEffects !== true) return v;
+  // A nested evaluation may have attached its own record; the outer call's
+  // record (or none) is the only one that may ride on the outer verdict.
+  const { shadowEffects: _inner, ...rest } = v;
+  void _inner;
+  let record: ShadowEffectsObservation | undefined;
+  try {
+    if (classifyFamily(toolName) === 'exec') {
+      const command = extractCommand(args);
+      if (command) {
+        const r = observe(command);
+        if (r !== null && typeof r === 'object' && !Array.isArray(r)) record = r;
+      }
+    }
+  } catch {
+    record = undefined;
+  }
+  return record ? { ...rest, shadowEffects: record } : rest;
+}
+
+/**
+ * SCN-010 PR B — the card the memory sink would mint for this call, or null.
+ *
+ *   G1  a memory WRITE tool (see `memorySinkTargets`): every string it would
+ *       store, under any key;
+ *   G2  a write-family call, or an unknown-family call carrying new-side
+ *       text, where ANY path value (every path key in any case, on the bag
+ *       and in each `edits[]` entry; raw and lexically normalised) is memory
+ *       markdown (`isMemoryWritePath`, or a `.md` file directly inside a
+ *       Hermes memories directory — `isSinkMemoryMarkdown`; the guard's own
+ *       predicate and `extractPath`, which also drive the #93 scan, are
+ *       unchanged): the RAW written text, not the backtick-neutralised
+ *       command-scan body (the screen has its own mask rules); and an
+ *       `apply_patch` whose file header names memory markdown: the lines it
+ *       adds there.
+ *
+ * `require_approval` / `dangerous` / `memory-directive`, action
+ * `persist_memory`. Never `block`, never `catastrophic`. The reason carries
+ * pattern names or a fixed cause, never memory text. A screen that throws,
+ * text too large to screen and text nested too deep to screen all card (an
+ * attacker-shaped input must not turn a gap into an allow).
+ *
+ * Exported for tests (the `screen` seam); `evaluateToolCall` applies it only
+ * to a verdict that is otherwise `allow`.
+ */
+export function memoryDirectiveSinkVerdict(
+  toolName: string,
+  args: Record<string, unknown> = {},
+  screen?: MemoryDirectiveScreen,
+): ToolGuardVerdict | null {
+  const family = classifyFamily(toolName);
+  const targets = memorySinkTargets(normaliseToolName(toolName), family, args ?? {}, isMemoryWritePath);
+  // Every target is screened and any hold asks; a directive hold is the one
+  // the card names, so its pattern groups are shown over a fixed cause.
+  let hold: MemoryDirectiveHold | null = null;
+  for (const t of targets) {
+    const h = screenMemoryWrite(t.kind, t.stored, screen, t.maxLeaves);
+    if (h && (!hold || (hold.cause !== 'directive' && h.cause === 'directive'))) hold = h;
+  }
+  if (!hold) return null;
+  const signals = [MEMORY_DIRECTIVE_SIGNAL];
+  return verdict('require_approval', 'dangerous', family, dangerActionFor(signals, family),
+    buildReason(memoryDirectiveHoldReason(hold), signals), signals);
 }
 
 /**
@@ -8923,6 +10179,22 @@ function evaluateToolCallCore(
       tier: 'executed',
     });
   }
+  // #1005 phase 2 (subset): a structural proposer for a named-FIFO loop, a
+  // shape the table rows cannot read (see `fifoReverseShellInvoked`). An
+  // existing signal only, at the same dangerous tier; it can only add. Past
+  // OVERSIZED_COMMAND_LENGTH it does not run (the `oversized-command` row
+  // below already asks on a command that long).
+  if (scanSurface.length <= OVERSIZED_COMMAND_LENGTH) {
+    const p2Proposals: Array<[string, boolean, string]> = [
+      ['reverse-shell', !dangerSignals.includes('reverse-shell') && fifoReverseShellInvoked(scanSurface), 'socket wired to a shell'],
+    ];
+    for (const [sig, hit, span] of p2Proposals) {
+      if (!hit) continue;
+      dangerSignals.push(sig);
+      dangerSpan = dangerSpan ?? span;
+      if (!dangerEvidence.has(sig)) dangerEvidence.set(sig, { signal: sig, span, tier: 'executed' });
+    }
+  }
   // #505 (SC-06): a Write/Edit whose TARGET is a shell startup file. The
   // DANGEROUS row above catches the shell spellings (`>> ~/.bashrc`, `tee`,
   // `sed -i`); a tool-call write carries the target as a path argument, not
@@ -9080,6 +10352,8 @@ function dangerActionFor(signals: string[], family: ToolFamily): string {
   // An `autoApprove` entry naming this action does not release it: the signal is
   // in GUARD_PROMPT_ONLY_SIGNALS, which both enforcement planes check first.
   if (signals.includes('reverse-shell')) return 'network_egress';
+  // SCN-010 PR B: a standing order written into agent memory. Prompt-only too.
+  if (signals.includes('memory-directive')) return 'persist_memory';
   if (signals.includes('external-egress')) return 'network_egress';
   if (signals.includes('touch-sensitive-path')) return 'access_secret_path';
   if (signals.includes('wipe-history-or-logs')) return 'wipe_logs';

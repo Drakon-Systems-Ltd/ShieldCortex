@@ -147,12 +147,14 @@ describe('Hermes outage fallback documentation', () => {
   it('source keeps self-protection and catastrophic floors, plus dangerous matches when enforcing', () => {
     const plugin = read('plugins', 'hermes', 'shieldcortex', '__init__.py');
     const policy = read('plugins', 'hermes', 'shieldcortex', 'policy.py');
-    assert.match(plugin, /fallback_denies = fallback_blocked or fallback_self_protected or \(fallback_dangerous and enforce\)/);
+    assert.match(plugin, /fallback_denies = fallback_blocked or fallback_self_protected or fallback_unscanned or \(fallback_dangerous and enforce\)/);
     const actionFallback = between(policy, '    if not verdict.available:', '    if verdict.decision == "block":');
     assert.match(actionFallback, /if fallback_self_protected:/);
     assert.match(actionFallback, /return tool_call_decision\([\s\S]*enforce=enforce,[\s\S]*fallback_blocked=fallback_blocked,[\s\S]*fallback_dangerous=fallback_dangerous,/);
     const toolFallback = between(policy, '    if not verdict.available:', '    if not enforce:');
     assert.match(toolFallback, /if fallback_blocked:/);
+    assert.match(toolFallback, /if fallback_unscanned:/);
+    assert.match(toolFallback, /if fallback_oversize and enforce:/);
     assert.match(toolFallback, /if fallback_dangerous and enforce:/);
   });
 
@@ -164,7 +166,11 @@ describe('Hermes outage fallback documentation', () => {
       assert.ok(paragraph, `no Hermes gate paragraph in ${file}`);
       assert.match(paragraph, /enforces by default/);
       assert.match(paragraph, /While the API is unreachable, its bounded fallback scan blocks the self-protection and catastrophic shapes it recognises in every mode, and recognised dangerous shapes while enforcing \(the default\)\./);
-      assert.match(paragraph, /In advisory mode, only the recognised self-protection and catastrophic shapes are blocked by the fallback\./);
+      // The CHANGELOG entry is a past release's record; the README describes
+      // the current fallback, which also blocks a surface it cannot read in full.
+      assert.match(paragraph, file === 'README.md'
+        ? /In advisory mode, the fallback blocks only the recognised self-protection and catastrophic shapes, and a fallback surface too large for it to read in full\./
+        : /In advisory mode, only the recognised self-protection and catastrophic shapes are blocked by the fallback\./);
       assert.doesNotMatch(paragraph, /bounded fallback scan blocks only/);
     });
   }
@@ -172,7 +178,7 @@ describe('Hermes outage fallback documentation', () => {
   it('plugin README names the same outage fallback tiers as the main README', () => {
     const plugin = read('plugins', 'hermes', 'shieldcortex', 'README.md').replace(/\s+/g, ' ');
     assert.match(plugin, /While the API is unreachable, its bounded fallback scan blocks the self-protection and catastrophic shapes it recognises in every mode, and recognised dangerous shapes while enforcing \(the default\)\./);
-    assert.match(plugin, /In advisory mode, only the recognised self-protection and catastrophic shapes are blocked by the fallback\./);
+    assert.match(plugin, /In advisory mode, the fallback blocks only the recognised self-protection and catastrophic shapes, and a fallback surface it cannot read in full/);
     assert.doesNotMatch(plugin, /still denies the unambiguous catastrophic shapes/);
   });
 
