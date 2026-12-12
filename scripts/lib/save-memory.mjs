@@ -653,9 +653,11 @@ function writeBlockAudit(db, { project, sourceType, sourceIdentifier, reason, in
   // On a database with no ledger tables the helper does a plain INSERT itself.
   if (chain && typeof chain.insertChainedAuditRow === 'function') {
     try {
-      // With the ledger_meta TABLE gone the helper would plain-INSERT.
-      if (refuseOrphanedChainWrite(db)) return;
-      chain.insertChainedAuditRow(db, values);
+      // Keep the write lock from the survivor check through the helper's
+      // legacy/plain insert decision. The helper nests using a savepoint.
+      db.transaction(() => {
+        if (!refuseOrphanedChainWrite(db)) chain.insertChainedAuditRow(db, values);
+      }).immediate();
     } catch (err) {
       // Never raise into the hook. The append rolled back as a whole, so the
       // ledger is unchanged. A hook is a short-lived process: the in-memory
@@ -741,16 +743,11 @@ export function __writeBlockAuditForTests(db, fields, chain) {
  * Returns true when the write was refused. Throws only if the state is unreadable.
  */
 function refuseOrphanedChainWrite(db) {
-  const refused = db.transaction(() => {
-    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_meta'").get() !== undefined) return false;
-    if (!hasChainStarted(db)) return false;
-    upsertAuditLoss(db, 'chain-writer-unavailable');
-    return true;
-  }).immediate();
-  if (refused) {
-    process.stderr.write('[shieldcortex save-memory] audit row not written: the ledger_meta table is missing but chained history survives\n');
-  }
-  return refused;
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_meta'").get() !== undefined) return false;
+  if (!hasChainStarted(db)) return false;
+  upsertAuditLoss(db, 'chain-writer-unavailable');
+  process.stderr.write('[shieldcortex save-memory] audit row not written: the ledger_meta table is missing but chained history survives\n');
+  return true;
 }
 
 /**

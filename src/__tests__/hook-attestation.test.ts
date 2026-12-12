@@ -210,7 +210,21 @@ describe('hook plane attestation', () => {
     expect(startedExit).toBeGreaterThan(startedRead);
     expect(guarded.slice(startedRead, startedExit)).toContain('if (started) {');
     expect(guarded).toContain('db.transaction(() => {');
-    expect(fnBody.indexOf('}).immediate();')).toBeGreaterThan(insertStart);
+    // Both paths now own a write transaction. Pin each close relative to
+    // its own opening so an early close on either path fails this check.
+    const txOpen = 'db.transaction(() => {';
+    const txClose = '}).immediate();';
+    const chainedOpen = fnBody.indexOf(txOpen);
+    const guardedCall = fnBody.indexOf('refuseOrphanedChainWrite(db)');
+    expect(chainedOpen).toBeGreaterThan(valuesEnd);
+    expect(guardedCall).toBeGreaterThan(chainedOpen);
+    expect(chainedWrite).toBeGreaterThan(guardedCall);
+    const chainedClose = fnBody.indexOf(txClose, chainedOpen);
+    expect(chainedClose).toBeGreaterThan(chainedWrite);
+    const fallbackOpen = fnBody.indexOf(txOpen, chainedClose + txClose.length);
+    expect(fallbackOpen).toBeGreaterThan(chainedClose);
+    expect(fnBody.indexOf('started = hasChainStarted(db);')).toBeGreaterThan(fallbackOpen);
+    expect(fnBody.indexOf(txClose, fallbackOpen)).toBeGreaterThan(insertStart);
   });
 
   it('emitRecallAudit stamps attested=1 (hook:recall-defence is a code literal)', () => {
