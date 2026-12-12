@@ -20,6 +20,12 @@ jobs:
 
 it.each([valid, valid.replace(/\n/g, '\r\n')])('accepts the pinned document', doc => check(doc));
 
+it('accepts an equivalent spelling of the same decoded event', () => {
+  const spelled = valid.replace('pull_request:', '"pull_request":');
+  expect(spelled).not.toBe(valid);
+  check(spelled);
+});
+
 const rows: [string, string, string][] = [
   ['full comment line', valid + '          # marker\n', 'script'],
   ['comment suffix', valid.replace('--report-only', '--report-only # marker'), 'script'],
@@ -30,6 +36,11 @@ const rows: [string, string, string][] = [
   ['unapproved expression', 'name: ${{ 0 }}\n' + valid, 'expression'],
   ['expression in YAML comment', '# ${{ 0 }}\n' + valid, 'expression'],
   ['incorrect binding', valid.replace('base.sha', 'head.sha'), 'binding'],
+  // The opening is spelled with a YAML escape, so only the decoded walk can see it.
+  ['escaped expression in value', 'name: "$\\x7b{ 0 }}"\n' + valid, 'expression'],
+  ['escaped expression in key', '"$\\x7b{ 0 }}": marker\n' + valid, 'expression'],
+  ['alias reused as value', 'first: &shared\n  key: marker\nsecond: *shared\n' + valid, 'shape'],
+  ['second event', valid.replace('pull_request: {}', 'pull_request: {}\n  pull_request_marker: {}'), 'trigger'],
 ];
 for (const anchor of ['on:', 'jobs:', 'steps:', '- env:', 'run: |', '--report-only']) {
   rows.push(['CR after ' + anchor, valid.replace(anchor, anchor + '\r# marker'), 'bytes']);
