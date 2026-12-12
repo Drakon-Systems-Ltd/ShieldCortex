@@ -15,7 +15,7 @@ declare module 'js-yaml' {
    * on whatever YAML refuses — a duplicate mapping key, a quote left open, a
    * line indented under nothing.
    */
-  export function safeLoad(text: string, options?: { filename?: string }): unknown;
+  export function safeLoad(text: string, options?: { filename?: string; schema?: unknown }): unknown;
 
   export class YAMLException extends Error {
     /** The refusal without its position, e.g. `duplicated mapping key`. */
@@ -31,6 +31,11 @@ declare module 'js-yaml' {
    * import links as "does not provide an export named". The default is the
    * export object itself and is always there.
    */
-  const yaml: { safeLoad: typeof safeLoad; YAMLException: typeof YAMLException };
+  const yaml: {
+    safeLoad: typeof safeLoad;
+    YAMLException: typeof YAMLException;
+    /** Plain strings, sequences and mappings only; no implicit typing. */
+    FAILSAFE_SCHEMA: unknown;
+  };
   export default yaml;
 }
