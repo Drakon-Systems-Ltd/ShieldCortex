@@ -70,6 +70,12 @@ export interface UpdateSummaryInput {
     loaded?: 'yes' | 'no' | 'unknown';
     /** False when the running build is older than this CLI. */
     versionOk?: boolean;
+    /**
+     * #1180: the plugin check could not confirm which build OpenClaw uses (no
+     * reading of the selected copy, or its source failed the check). Never
+     * "behind": that needs a measured older version (`versionOk: false`).
+     */
+    versionUnconfirmed?: boolean;
     pluginVersion?: string | null;
     /** The plugin version this CLI expects (the CLI's own version). */
     expectedVersion?: string | null;
@@ -254,7 +260,9 @@ export function buildUpdateSummary(input: UpdateSummaryInput): UpdateSummary {
   // (PR #773 follow-up: a plugin-step warning used to hide it as yellow). A
   // still-listed version does not soften it (#1105 r2): inventory cannot
   // contradict a check that proved the plugin absent at runtime.
-  const pluginAbsent = p.status === 'failed';
+  // Sol F2: a roster that proves the plugin loaded is not "absent" — a failed
+  // status there is the version finding, shown by the behind row below.
+  const pluginAbsent = p.status === 'failed' && p.loaded !== 'yes';
   // The command the plugin step itself named for finishing its work — a re-run
   // or a recovery (#952). When the step failed, the OpenClaw "couldn't be
   // updated" row gives it, and so does the Guard row when it reports the plugin
@@ -315,8 +323,20 @@ export function buildUpdateSummary(input: UpdateSummaryInput): UpdateSummary {
       rows.push({
         label: 'OpenClaw',
         mark: 'check',
-        text: 'plugin ' + (pv ? pv + ' ' : '') + (p.status === 'ok' ? 'loaded' : 'installed') + reloaded,
+        text: 'plugin ' + (pv ? pv + ' ' : '') + (p.status === 'ok' ? 'loaded' : 'installed')
+          + (p.versionUnconfirmed ? ', version unconfirmed' : '') + reloaded,
         ...restartIssue,
+      });
+    } else if (p.versionUnconfirmed) {
+      // #1180: installed, but which build OpenClaw uses was not confirmed.
+      // Yellow with the check's own next step; never "behind", never a tick.
+      rows.push({
+        label: 'OpenClaw',
+        mark: 'check',
+        text: 'plugin ' + (pv ? pv + ' ' : '') + 'installed, version unconfirmed' + reloaded,
+        why: 'The check could not confirm OpenClaw uses this update\'s plugin.',
+        command: p.nextCommand ?? 'shieldcortex doctor',
+        commandLabel: 'Check',
       });
     } else if (p.status === 'ok') {
       rows.push({ label: 'OpenClaw', mark: 'ok', text: 'plugin ' + (pv ? pv + ' ' : '') + 'loaded' + reloaded });

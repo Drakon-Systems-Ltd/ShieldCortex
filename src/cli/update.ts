@@ -2512,6 +2512,7 @@ export async function runUpdate(options: UpdateOptions): Promise<void> {
       status: protection.status,
       loaded: protection.facts?.loaded,
       versionOk: protection.facts?.versionOk,
+      ...(protection.facts?.versionUnconfirmed ? { versionUnconfirmed: true } : {}),
       pluginVersion: protection.facts?.pluginVersion ?? null,
       expectedVersion: protection.facts?.expectedVersion ?? null,
       gatewayReloaded: protection.facts?.gatewayReloaded,

@@ -3830,7 +3830,16 @@ function notEnabledText(p: RealtimePluginPolicy, configLabel: string): string {
   }
 }
 
-export async function repairOpenClawPlugin(): Promise<void> {
+export async function repairOpenClawPlugin(
+  /**
+   * #1179: what the managed-pin heal below launches, passed straight through
+   * (see {@link ManagedPinRepairDeps}). The CLI passes nothing and gets the
+   * real lookup and runner; a suite driving this entry point passes recording
+   * fakes, so a case that gets past the heal's refusals cannot reach a host's
+   * `openclaw`.
+   */
+  launch: ManagedPinRepairDeps = {},
+): Promise<void> {
   const home = resolveUserHome();
   const openclawDir = path.join(home, '.openclaw');
   const configPath = path.join(openclawDir, 'openclaw.json');
@@ -3882,7 +3891,7 @@ export async function repairOpenClawPlugin(): Promise<void> {
   // Next concern: reconcile managed-pin drift / re-enable a plugin that
   // OpenClaw auto-disabled after an EOVERRIDE on update (openclaw#91772).
   try {
-    const pinResult = await repairOpenClawManagedPins(home, bareRetryBudget);
+    const pinResult = await repairOpenClawManagedPins(home, bareRetryBudget, launch);
     if (pinResult.status === 'healed') {
       console.log(`  ✓ ${pinResult.message}`);
       console.log('');

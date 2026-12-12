@@ -14,7 +14,7 @@ import {
 } from '../integrations/openclaw-plugin-index.js';
 import { runPluginSelfCheck, type SelfCheckRunResult } from './openclaw-selfcheck.js';
 import { waitForGatewayReady } from './gateway-readiness.js';
-import { summariseRepair, renderRepairHeadline } from './repair-verdict.js';
+import { summariseRepair, renderRepairHeadline, readVersionFinding, type RepairVerdictInput } from './repair-verdict.js';
 import { resolveRepairConsent } from './repair-consent.js';
 import { resolveConversationAccessConsent } from './conversation-access-consent.js';
 import { summariseCommandOutput } from '../integrations/child-output.js';
@@ -752,19 +752,81 @@ export interface FormatReconcileReportOptions {
   compact?: boolean;
 }
 
+/**
+ * #1179 r2 (Astra): the post-remediation verdict's reading of the build
+ * OpenClaw selected, or null. Only the post-state (never the pre-remediation
+ * snapshot), and only a `selected-build` reading (never a disk-scan copy, a
+ * record-path build or an install record).
+ */
+function selectedBuildRead(result: ReconcileExecResult): string | null {
+  const post = result.postVerdict;
+  return post?.installedVersionSource === 'selected-build' ? post.installedVersion ?? null : null;
+}
+
+/**
+ * #1179 r3 / #1180: the one plugin version the report names — the compact
+ * chip and the ledger's `facts.pluginVersion` — so neither can contradict the
+ * headline. When a self-check ran, it is the selected copy's version from
+ * `readVersionFinding` (the self-check reader's own reading, else the
+ * post-state's selected-build reading), or null when nothing identifies it.
+ * Never the version this run's update step installed, a disk-scan copy or an
+ * install record. With no self-check at all (a dry run), the step's version
+ * or the scan version stays, as before.
+ */
+function reportedPluginVersion(result: ReconcileExecResult, input: RepairVerdictInput): string | null {
+  if (result.selfCheck) return readVersionFinding(input).version;
+  const step = result.stepResults.find((s) => s.kind === 'openclaw-update' && s.ok);
+  const fromStep = step?.detail.match(/(\d+\.\d+\.\d+)/)?.[1];
+  if (fromStep) return fromStep;
+  return (result.postVerdict ?? result.verdict).onDiskVersion ?? null;
+}
+
+/**
+ * What both report adapters (`formatReconcileReport`,
+ * `protectionLedgerFromReconcile`) hand `summariseRepair`, built once so they
+ * cannot drift (#1179 r2).
+ */
+function repairVerdictInput(result: ReconcileExecResult): RepairVerdictInput {
+  const selected = selectedBuildRead(result);
+  return {
+    applied: result.applied,
+    onDiskVersion: (result.postVerdict ?? result.verdict).onDiskVersion,
+    expectedVersion: (result.postVerdict ?? result.verdict).expectedVersion,
+    canaryConsented: process.env.SHIELDCORTEX_ALLOW_GATEWAY_CANARY === '1' || Boolean(process.stdin.isTTY),
+    ...restartVerdictInputs(result.stepResults),
+    // r2: the selected measurement and its source, as one pair.
+    ...(selected ? { installedVersion: selected, installedVersionSource: 'selected-build' as const } : {}),
+    ...(result.selfCheck
+      ? {
+        selfCheck: {
+          ok: result.selfCheck.ok,
+          rosterState: result.selfCheck.rosterState,
+          canaryProof: result.selfCheck.canaryProof,
+          versionProof: result.selfCheck.versionProof,
+          // #1179 r1: an unread version stays unknown, never "behind".
+          ...(result.selfCheck.versionUnread ? { versionUnread: true } : {}),
+          // r2: a known wrong source is not an unread version.
+          ...(result.selfCheck.versionWrongSource ? { versionWrongSource: true } : {}),
+          // r3: a source recorded for another folder; #1180: the selected
+          // copy's own version whenever the self-check's reader read one.
+          ...(result.selfCheck.versionProvenanceUnverified ? { versionProvenanceUnverified: true } : {}),
+          ...(result.selfCheck.selectedCopyVersion ? { selectedCopyVersion: result.selfCheck.selectedCopyVersion } : {}),
+        },
+      }
+      : {}),
+    ...(result.postVerdict ? { postState: result.postVerdict.state } : {}),
+  };
+}
+
 function shortProofChips(result: ReconcileExecResult): string {
   const sc = result.selfCheck;
   const bits: string[] = [];
   if (sc) {
     if (sc.canaryProof) bits.push('guard live');
     else if (sc.canary?.ran) bits.push('guard unproven');
-    const verStep = result.stepResults.find((s) => s.kind === 'openclaw-update' && s.ok);
-    if (verStep) {
-      const m = verStep.detail.match(/(\d+\.\d+\.\d+)/);
-      if (m) bits.push(`v${m[1]}`);
-    } else if (result.postVerdict?.onDiskVersion) {
-      bits.push(`v${result.postVerdict.onDiskVersion}`);
-    }
+    // #1179 r3: the same version the ledger facts name (see reportedPluginVersion).
+    const version = reportedPluginVersion(result, repairVerdictInput(result));
+    if (version) bits.push(`v${version}`);
     if (sc.rosterState === 'loaded') bits.push('roster ok');
     else if (sc.rosterState === 'absent') bits.push('roster absent');
     else bits.push('roster unread');
@@ -789,24 +851,7 @@ export function formatReconcileReport(
   const { verdict } = result;
 
   // Always compute the English headline first (#156).
-  const summary = summariseRepair({
-    applied: result.applied,
-    onDiskVersion: (result.postVerdict ?? result.verdict).onDiskVersion,
-    expectedVersion: (result.postVerdict ?? result.verdict).expectedVersion,
-    canaryConsented: process.env.SHIELDCORTEX_ALLOW_GATEWAY_CANARY === '1' || Boolean(process.stdin.isTTY),
-    ...restartVerdictInputs(result.stepResults),
-    ...(result.selfCheck
-      ? {
-        selfCheck: {
-          ok: result.selfCheck.ok,
-          rosterState: result.selfCheck.rosterState,
-          canaryProof: result.selfCheck.canaryProof,
-          versionProof: result.selfCheck.versionProof,
-        },
-      }
-      : {}),
-    ...(result.postVerdict ? { postState: result.postVerdict.state } : {}),
-  });
+  const summary = summariseRepair(repairVerdictInput(result));
   lines.push(...renderRepairHeadline(summary));
 
   // Compact operator path (update footer / mobile): no double FAIL essay.
@@ -890,8 +935,18 @@ export function formatReconcileReport(
 export interface ProtectionFacts {
   /** Plugin seen on the running gateway's load list: yes / no / unknown. */
   loaded: 'yes' | 'no' | 'unknown';
-  /** False only when the running build is proven older than expected. */
+  /**
+   * False only when the version proof failed on a measured version of the
+   * selected copy (#1180: never on an unread version, a source finding, or
+   * another copy's version).
+   */
   versionOk?: boolean;
+  /**
+   * #1180: the version proof failed and nothing measured the selected copy
+   * older — which build OpenClaw uses is unconfirmed. Never with `versionOk`.
+   */
+  versionUnconfirmed?: true;
+  /** The selected copy's version (see `reportedPluginVersion`), or null. */
   pluginVersion: string | null;
   /** The plugin version this CLI expects (its own version). */
   expectedVersion?: string | null;
@@ -974,8 +1029,6 @@ export function protectionFactsFromReconcile(
   nextCommand?: string,
 ): ProtectionFacts {
   const sc = result.selfCheck;
-  const verStep = result.stepResults.find((s) => s.kind === 'openclaw-update' && s.ok);
-  const fromStep = verStep?.detail.match(/(\d+\.\d+\.\d+)/)?.[1] ?? null;
   const restartOutcome = gatewayRestartOutcomeFromSteps(result.stepResults);
   // #977 review: never a restart command while the run's one restart is not
   // proven back up (timed-out / unconfirmed outrank pending above).
@@ -983,10 +1036,15 @@ export function protectionFactsFromReconcile(
     ? gatewayRestartCommand().command
     : null;
   const changesUnloaded = result.stepResults.some((s) => s.kind === 'gateway-reload' && s.changesUnloaded === true);
+  // #1180: the headline's own finding, carried — never re-derived here.
+  const input = repairVerdictInput(result);
+  const finding = readVersionFinding(input);
   return {
     loaded: sc?.rosterState === 'loaded' ? 'yes' : sc?.rosterState === 'absent' ? 'no' : 'unknown',
-    ...(sc && sc.versionProof === false ? { versionOk: false } : {}),
-    pluginVersion: fromStep ?? (result.postVerdict ?? result.verdict).onDiskVersion ?? null,
+    ...(sc && finding.failedMeasured ? { versionOk: false } : {}),
+    ...(sc && finding.unmeasured ? { versionUnconfirmed: true as const } : {}),
+    // #1179 r3 (Astra 1): the version the headline and the chip go by.
+    pluginVersion: reportedPluginVersion(result, input),
     expectedVersion: (result.postVerdict ?? result.verdict).expectedVersion ?? null,
     gatewayReloaded: result.stepResults.some((s) => s.kind === 'gateway-reload' && s.ok),
     ...(restartOutcome ? { gatewayRestart: restartOutcome } : {}),
@@ -1003,24 +1061,7 @@ export function protectionLedgerFromReconcile(result: ReconcileExecResult): {
   outcome: ReturnType<typeof summariseRepair>['outcome'];
   facts: ProtectionFacts;
 } {
-  const summary = summariseRepair({
-    applied: result.applied,
-    onDiskVersion: (result.postVerdict ?? result.verdict).onDiskVersion,
-    expectedVersion: (result.postVerdict ?? result.verdict).expectedVersion,
-    canaryConsented: process.env.SHIELDCORTEX_ALLOW_GATEWAY_CANARY === '1' || Boolean(process.stdin.isTTY),
-    ...restartVerdictInputs(result.stepResults),
-    ...(result.selfCheck
-      ? {
-        selfCheck: {
-          ok: result.selfCheck.ok,
-          rosterState: result.selfCheck.rosterState,
-          canaryProof: result.selfCheck.canaryProof,
-          versionProof: result.selfCheck.versionProof,
-        },
-      }
-      : {}),
-    ...(result.postVerdict ? { postState: result.postVerdict.state } : {}),
-  });
+  const summary = summariseRepair(repairVerdictInput(result));
   const detail: string[] = [summary.headline];
   if (summary.nextCommand) detail.push(`next: ${summary.nextCommand}`);
   const facts = protectionFactsFromReconcile(result, summary.nextCommand);
