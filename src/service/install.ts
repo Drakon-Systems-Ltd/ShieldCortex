@@ -212,7 +212,7 @@ function isLaunchdServiceNotFound(err: unknown): boolean {
 
 const MACOS_SERVICE_LABEL = 'com.shieldcortex.dashboard';
 const LINUX_SERVICE_UNIT = 'shieldcortex-dashboard.service';
-const SERVICE_USAGE = 'Usage: shieldcortex service <install|repair|uninstall|status> [--dashboard|--api|--headless]';
+const SERVICE_USAGE = 'Usage: shieldcortex service <install|repair|uninstall|status> [--dashboard|--api|--headless] [--clean-logs]';
 
 function macosGuiDomain(): string {
   const uid = process.getuid?.();
