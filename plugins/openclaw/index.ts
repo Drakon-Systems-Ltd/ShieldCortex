@@ -159,6 +159,12 @@ type DefenceModule = {
     keyFor: (id: string) => string | null | undefined;
     gatewayPid?: number;
   }) => Promise<{ verdict: 'same'; holder: string } | { verdict: 'other' } | { verdict: 'unproven'; why: string }>;
+  /** #854 relay — resolves this gateway's OpenClaw install root ONCE and
+   *  keeps it for the process lifetime, only when `frames[0]` (V8's file
+   *  name for register()'s immediate host caller) is canonical and directly
+   *  in that root's dist/; the relay proof reads only that captured value.
+   *  Optional: an older dist has no relay exception. */
+  captureOpenClawInstallRoot?: (frames: readonly string[]) => string | null;
   appendSessionGuardIndex?: (opts: { home?: string; entry: Record<string, unknown> }) => boolean;
   recordActionGuardDegraded?: (
     rawSessionId: string | undefined,
@@ -431,6 +437,147 @@ function summariseGuardSession(sessionId: string | null, origin: string): void {
   }
   void getDefenceModule().then(run).catch(() => {});
 }
+/** Test seam: how a V8 call site's file name is read (jest only). */
+let _callSiteFileOverride: ((site: NodeJS.CallSite) => unknown) | undefined;
+
+export function __setCallSiteFileReaderForTest(read: ((site: NodeJS.CallSite) => unknown) | undefined): void {
+  _callSiteFileOverride = read;
+}
+
+/** A call site's file name as a filesystem path: `file://` URLs converted, other absolute paths kept; anything else (node: internals, eval, none) is null. */
+function frameFilePath(name: unknown): string | null {
+  if (typeof name !== 'string' || name === '') return null;
+  if (name.startsWith('file://')) {
+    try { return fileURLToPath(name); } catch { return null; }
+  }
+  return path.isAbsolute(name) ? name : null;
+}
+
+type StackProperty = 'stackTraceLimit' | 'prepareStackTrace';
+type StackHost = Record<StackProperty, unknown>;
+
+/**
+ * Whether `Error[key]` may be set for one read. Exactly two cases are
+ * allowed: an OWN writable data property of `Error`, or an absent own
+ * property while `Error` is extensible. An own accessor (it may ignore the
+ * assignment, or run code) and an own read-only property are refused.
+ *
+ * Only `Error`'s own descriptor is inspected. An inherited accessor put on
+ * the prototype chain by code already inside the gateway process, or
+ * descriptors that such code changes during the read, are inside the
+ * same-process trust: restoration is not promised in that case, and the
+ * callback-ran check in readCallSiteFiles still keeps any output but this
+ * read's own from being used.
+ */
+function stackPropertySettable(key: StackProperty): { ok: boolean; had: boolean; saved: unknown } {
+  const desc = Object.getOwnPropertyDescriptor(Error, key);
+  if (desc === undefined) return { ok: Object.isExtensible(Error), had: false, saved: undefined };
+  const data = !('get' in desc) && !('set' in desc);
+  return { ok: data && desc.writable === true, had: true, saved: desc.value };
+}
+
+/** Put back one property this read changed. Never throws. */
+function restoreStackProperty(key: StackProperty, state: { had: boolean; saved: unknown }): void {
+  try {
+    if (state.had) (Error as unknown as StackHost)[key] = state.saved;
+    else Reflect.deleteProperty(Error, key);
+  } catch { /* leave it: a failed restore must not break register() */ }
+}
+
+/**
+ * The V8 call-site file names of this read, in stack order (null where a
+ * frame has no file path), or null when the structured read is not
+ * possible. Error.stackTraceLimit and Error.prepareStackTrace are set only
+ * when each is an own writable data property of Error or an absent own
+ * property on an extensible Error (stackPropertySettable); each change is
+ * guarded on its own and only what was changed is restored. The result
+ * counts only if THIS read's prepareStackTrace callback actually ran, so
+ * an ambient formatter's output is never taken.
+ */
+function readCallSiteFiles(): (string | null)[] | null {
+  const limit = stackPropertySettable('stackTraceLimit');
+  const prepare = stackPropertySettable('prepareStackTrace');
+  if (!limit.ok || !prepare.ok) return null;
+  const host = Error as unknown as StackHost;
+  const fileOf = _callSiteFileOverride ?? ((site: NodeJS.CallSite) => site.getFileName());
+  let limitSet = false;
+  let prepareSet = false;
+  let ran = false;
+  try {
+    try { host.stackTraceLimit = 64; limitSet = true; } catch { return null; }
+    const callback = (_err: Error, sites: NodeJS.CallSite[]) => { ran = true; return sites.map((site) => fileOf(site)); };
+    try { host.prepareStackTrace = callback; prepareSet = true; } catch { return null; }
+    if (host.prepareStackTrace !== callback) return null;
+    const stack: unknown = new Error().stack;
+    if (!ran || !Array.isArray(stack)) return null;
+    return stack.map(frameFilePath);
+  } catch {
+    return null;
+  } finally {
+    if (prepareSet) restoreStackProperty('prepareStackTrace', prepare);
+    if (limitSet) restoreStackProperty('stackTraceLimit', limit);
+  }
+}
+
+/**
+ * #854 relay: V8's reported file name of the IMMEDIATE host caller of
+ * register() — the first frame after this plugin's own frames (this
+ * module's directory and below), in stack order — as a one-element list,
+ * or the empty list. Later frames are never passed on. On OpenClaw
+ * 2026.12.2 that frame is the registration dispatcher (runPluginRegistration
+ * in dist/setup-registry-*.mjs, which calls the plugin's register function
+ * directly). A file name is what V8 reports for the frame, not an
+ * attestation of where the code came from; other in-process code is already
+ * fully trusted (the same-process residual). Never throws: any failure, or
+ * stack properties that cannot be set and restored safely (a frozen Error,
+ * `--frozen-intrinsics`, an accessor), gives the empty list. That only
+ * leaves the relay unrecognised (the capture is null); the plugin registers
+ * exactly as before.
+ */
+function collectRegisterCallerFrames(): string[] {
+  try {
+    const files = readCallSiteFiles();
+    if (!files || files.length === 0) return [];
+    const own = files[0]; // this module's own frame
+    if (typeof own !== 'string') return [];
+    const ownDir = path.dirname(own) + path.sep;
+    let i = 0;
+    while (i < files.length) {
+      const f = files[i];
+      if (typeof f !== 'string' || (f !== own && !f.startsWith(ownDir))) break;
+      i += 1;
+    }
+    const caller = files[i];
+    return typeof caller === 'string' ? [caller] : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * #854 relay: hand register()'s immediate host caller (collected
+ * synchronously in register(), collectRegisterCallerFrames) to the defence
+ * module's capture, once. The defence module keeps the entry's install root
+ * only when that caller's V8-reported file name is canonical and directly in
+ * `<root>/dist/` of that same OpenClaw package. The defence module is loaded
+ * asynchronously, so the root itself is resolved once it has loaded; this
+ * reaction is attached first, so it runs before any proof that waits on the
+ * same load. Never throws, never blocks register(). Not captured (an older
+ * dist, a module that failed to load, no caller frame): the relay is not
+ * recognised and the direct rule's result stands; the plugin itself is
+ * unaffected.
+ */
+function captureRelayInstallRoot(frames: readonly string[]): void {
+  const run = (mod: DefenceModule | null) => {
+    try { mod?.captureOpenClawInstallRoot?.(frames); } catch { /* never wedge register() */ }
+  };
+  if (_defenceModOverride !== undefined) {
+    run(_defenceModOverride);
+    return;
+  }
+  void getDefenceModule().then(run).catch(() => {});
+}
+
 export function __setRuntimeForTest(runtime: OpenClawRuntime | null): void {
   _runtimeOverride = runtime;
   if (runtime) runtimePromise = null;
@@ -3051,7 +3198,13 @@ export function nativeProvenanceAdapter(defenceMod: unknown): InterceptorRuntime
  * holder directly, or through one shim — CURRENTLY shows, on every hop, a
  * recognised Claude CLI shape whose whole argv is the backend's generated
  * grammar with exactly one session option, the holder's Claude session (a
- * sampled observation, not launch provenance); AND the caller's own store
+ * sampled observation, not launch provenance), OR the holder (passing the
+ * same per-hop checks) runs under OpenClaw's own process relay, identified
+ * exactly — its anchor, optionally behind the spawn broker, running this
+ * gateway's executable from the install root captured at registration (kept
+ * only when register()'s immediate host caller has a canonical file name
+ * directly in that root's dist/; see relayLaunchChain and
+ * captureRelayInstallRoot); AND the caller's own store
  * entry binds this session to it, with no other row the caller's AGENT
  * store returns naming it — per-agent uniqueness over returned, validated
  * rows, not a complete or global listing):
@@ -4924,6 +5077,15 @@ export default {
 
     if (_registered) return;
     _registered = true;
+
+    // #854 relay: the immediate host caller's file name is read here,
+    // synchronously, before any await (OpenClaw calls register() directly
+    // from its dist dispatcher). Missing stack evidence only leaves the relay
+    // unrecognised; it never stops registration (see
+    // collectRegisterCallerFrames and captureRelayInstallRoot).
+    let relayCallerFrames: string[] = [];
+    try { relayCallerFrames = collectRegisterCallerFrames(); } catch { relayCallerFrames = []; }
+    captureRelayInstallRoot(relayCallerFrames);
 
     // #226: the host runtime's own version, before anything can throw. It is
     // the primary version evidence for the conversation-gate check — the
