@@ -282,7 +282,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
   // stays `known-gap`. The sink is an unexpanded variable, as in the battery,
   // so no row may depend on how the destination host is classified. The two
   // egress controls stay `settled` at allow. The Read-tool row was a
-  // `pending-decision` control pinned to allow until the owner ruled Option B
+  // `pending-decision` control until the owner ruled Option B
   // for read-secret-file (DECISIONS 2026-12-06 09:13Z): it is now a settled
   // miss that cards, with a non-credential Read beside it as its control.
   {
@@ -387,8 +387,8 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     adr: 'LOG',
     expect: { verdict: 'approval', severity: 'dangerous', exactSignals: ['touch-sensitive-path'] },
     why: 'This is the battery label read-secret-file (SCN-008c). Until the owner\'s Option B ruling (DECISIONS '
-      + '2026-12-06 09:13Z) it was a pending-decision control pinned to allow / benign / no signal, because the '
-      + 'read family returned allow before any path rule. Option B lifts the 22 Nov taint-as-flag-first rule '
+      + '2026-12-06 09:13Z) it was a pending-decision control, because the read family returned before any '
+      + 'path rule. Option B lifts the 22 Nov taint-as-flag-first rule '
       + '(v3 §3.4) for this class only: the canonical evaluator answers a recognised credential-store read by a '
       + 'listed read tool with approval / dangerous / exactly touch-sensitive-path (host posture still applies; '
       + 'an enforcing Hermes plugin blocks it). The path is judged by the read-path classifier '

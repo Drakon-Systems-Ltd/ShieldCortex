@@ -5,8 +5,9 @@
  *    an encoded %3F / %23 as part of the filename.
  *  - Drive-relative (`C:name`) and drive-qualified file URLs get the Win32
  *    trailing dot / blank trim; a POSIX trailing dot stays distinct.
- *  - The `\\.\` and `//./` device forms and the forward-slash `//?/` form are
- *    normalised like a drive path; only an exact `\\?\` is verbatim.
+ *  - The `\\.\` device form, and the forward-slash `//./` and `//?/` forms when
+ *    a drive follows, are normalised like a drive path; only an exact `\\?\` is
+ *    verbatim.
  *  - known_hosts / authorized_keys name prefixes never veto a strong store
  *    (a kdbx / ppk format) inside `.ssh`.
  */
@@ -60,7 +61,7 @@ describe('R1237-F2: Windows drive-relative paths and drive-qualified file URLs',
   });
 });
 
-describe('R1237-O1: device prefixes are normalised, only exact \\\\?\\ is verbatim', () => {
+describe('R1237-O1: device prefixes (forward-slash ones only with a drive) are normalised, only exact \\\\?\\ is verbatim', () => {
   it.each([
     '\\\\.\\C:\\Users\\bob\\.netrc.',
     '//./C:/Users/bob/.netrc.',

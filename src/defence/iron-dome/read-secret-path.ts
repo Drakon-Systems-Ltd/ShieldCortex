@@ -105,13 +105,16 @@ function normaliseReadPathWin(raw: unknown): { path: string; win: boolean; blank
     // A drive-qualified file URL (`file:///C:/x`) is a Win32 path.
     fileDrive = /^\/[a-z]:(?=\/|$)/i.test(p);
   }
-  // Only an exact `\\?\` (backslashes) is verbatim, judged on the raw string.
+  // Only an exact `\\?\` (backslashes) is verbatim, judged before separator
+  // folding (after the outer trim, the quote-pair strip and `file:` decoding).
   const verbatim = p.startsWith('\\\\?\\');
   // A device prefix (`\\.\`, `\\?\`, `//./`, `//?/`, mixed separators) is
   // judged on the separator-folded string. A forward-slash-only prefix is
   // Win32 only when a drive follows; without one it is a POSIX path.
   const folded = p.replace(/\\/g, '/');
   const device = /^\/\/[?.]\//.test(folded) && (p.slice(0, 4).includes('\\') || /^\/\/[?.]\/[a-z]:(?=\/|$)/i.test(folded));
+  // A forward-slash-only device prefix without a drive: a POSIX path throughout.
+  const posixDevice = !device && /^\/\/[?.]\//.test(folded);
   // A regular Win32 path: a drive letter (also drive-relative `C:name`), a
   // backslash, a device prefix, a drive-qualified file URL or a Windows variable.
   let win = p.includes('\\') || /^[a-z]:/i.test(p) || device || fileDrive || /^(?:%[a-z]+%|\$env:)/i.test(p);
@@ -125,8 +128,9 @@ function normaliseReadPathWin(raw: unknown): { path: string; win: boolean; blank
   if (win) p = p.replace(/^[a-z]:/, '');           // drive-relative: C:x → x (relative)
   // A forward-slash `/Users/<name>/` root is also read as Win32 (rooted on the
   // current drive) for the trailing dot / blank trim. Decided on the collapsed
-  // segment list, so separator-equivalent spellings get the same rule.
-  if (!win && p.startsWith('/')) {
+  // segment list, so separator-equivalent spellings get the same rule. Not
+  // after a driveless forward-slash device prefix (a POSIX path).
+  if (!win && !posixDevice && p.startsWith('/')) {
     const lead: string[] = [];
     for (const s of p.split('/')) if (s === '..') lead.pop(); else if (s !== '' && s !== '.') lead.push(s);
     win = lead.length >= 3 && lead[0] === 'users';
@@ -176,8 +180,10 @@ function normaliseReadPathWin(raw: unknown): { path: string; win: boolean; blank
     else if (out[0] === 'var' && out[1] === 'root') drop = 2;
     if (drop > 0) { out.splice(0, drop, '~'); home = true; }
   }
-  // `win` here means a Win32 path whose name the OS trims: an exact verbatim
-  // `\\?\` path keeps a trailing blank, so it does not count.
+  // `win` here means a Win32 path whose name the OS trims. An exact verbatim
+  // `\\?\` path keeps its trailing dot, and a trailing blank on it is never
+  // treated as an OS trim for classes 7 and 6 (the normalised path still drops
+  // it), so it does not count.
   return { path: (abs && !home ? '/' : '') + out.join('/'), win: win && !verbatim, blankTrim };
 }
 
@@ -478,7 +484,7 @@ export function classifyReadPath(raw: unknown): ReadPathClass {
   if (PUBLIC_EXTS.has(c.ext)) return excluded('public-key-or-certificate');
   if (/^(?:known_hosts2?|authorized_keys2?)$/.test(c.base)) return excluded('ssh-public-list');
   if (PUBLIC_ACCOUNT_LIST_RE.test(c.dp + c.base)) return excluded('public-account-list');
-  if (!trimmed && STORE_METADATA_NAMES.has(c.base) && inStoreMetadataContext(c)) return excluded('store-metadata');
+  if (!c.stripped && STORE_METADATA_NAMES.has(c.base) && inStoreMetadataContext(c)) return excluded('store-metadata');
   // 4) The ambiguous classes. A template word relieves ONLY a path one of
   //    them would card; on any other path it changes nothing (a `none` keeps
   //    the command-text row).

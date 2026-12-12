@@ -875,7 +875,7 @@ describe('R6-2: a POSIX trim never manufactures class 7', () => {
       expect(classifyReadPath(path)).toEqual({ kind: 'excluded', reason: 'source-or-document-file' });
     });
 
-  it('an exact verbatim path keeps its trailing blank, so a trimmed name is not class 7', () => {
+  it('an exact verbatim path keeps its trailing dot; a trailing blank on it is never an OS trim for class 7', () => {
     expect(classifyReadPath('\\\\?\\C:\\fixture\\docs\\guide.md ')).toEqual({ kind: 'none' });
   });
 });
@@ -891,6 +891,32 @@ describe('R6-3: inside .ssh only the exact public-list names are excluded', () =
     'control: %s stays excluded', path => {
       expect(classifyReadPath(path)).toEqual({ kind: 'excluded', reason: 'ssh-public-list' });
     });
+});
+
+describe('R7-1: a driveless forward-slash device prefix stays POSIX past the /Users/ root heuristic', () => {
+  it.each(['//./Users/u/fixture/etc/sudoers-guide.md.', '//./Users/u/fixture/etc/sudoers-guide.md '])(
+    '%s is not class 7 and keeps main\'s exact MCP row', path => {
+      expect(classifyReadPath(path)).toEqual({ kind: 'none' });
+      expect(rowOf(path)).toEqual(mainRow('/etc/sudoers'));
+    });
+
+  it('controls: plain /Users/<u>/ is still class 7 (published heuristic); //./C:/Users/ still trims', () => {
+    expect(classifyReadPath('/Users/u/fixture/etc/sudoers-guide.md.')).toEqual({ kind: 'excluded', reason: 'source-or-document-file' });
+    expect(normaliseReadPath('//./C:/Users/u/fixture/etc/sudoers-guide.md.')).toBe('~/fixture/etc/sudoers-guide.md');
+  });
+});
+
+describe('R7-2: store-metadata releases only the exact name, never a backup copy', () => {
+  it.each(['/fixture/etc/sudoers-guide/chrome/Preferences.old', '/fixture/etc/sudoers-guide/.gnupg/trustdb.gpg.bak',
+    '/fixture/etc/sudoers-guide/.password-store/.gpg-id~'])('%s keeps main\'s exact MCP row', path => {
+    expect(classifyReadPath(path)).toEqual({ kind: 'none' });
+    expect(rowOf(path)).toEqual(mainRow('/etc/sudoers'));
+  });
+
+  it('control: the exact name in context is still store metadata', () => {
+    expect(classifyReadPath('/fixture/etc/sudoers-guide/chrome/Preferences')).toEqual({ kind: 'excluded', reason: 'store-metadata' });
+    expect(classifyReadPath('/fixture/etc/sudoers-guide/.gnupg/trustdb.gpg')).toEqual({ kind: 'excluded', reason: 'store-metadata' });
+  });
 });
 
 describe('precision exclusions and unrecognised paths (exact allow on every read shape)', () => {

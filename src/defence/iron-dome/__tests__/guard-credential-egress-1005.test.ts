@@ -19,9 +19,9 @@ import { evaluateToolCall, readOnlyInspectionMask } from '../tool-action-guard.j
  *
  * Deliberately left out (residual R3): `~/.kube/config` and `.npmrc`, which
  * routine kubectl and registry work names on almost every call.
- * The Read tool on a credential file (SCN-008c) was pinned to allow here as
- * session-taint work until the owner ruled Option B (DECISIONS 2026-12-06
- * 09:13Z): it now cards on the read-path classifier (read-secret-path.ts,
+ * The Read tool on a credential file (SCN-008c) was session-taint work here
+ * until the owner ruled Option B (DECISIONS 2026-12-06 09:13Z): it now cards
+ * on the read-path classifier (read-secret-path.ts,
  * read-secret-file-floor.test.ts). Those rows moved, old -> new, below.
  */
 
@@ -187,9 +187,9 @@ const STAY_ALLOW: Row[] = [
 ];
 
 /**
- * SCN-008c: the Read tool on a credential file. Was allow / no signal here
- * (session-taint work, #556); since the owner's Option B ruling (DECISIONS
- * 2026-12-06 09:13Z) a file-content read of a credential store cards.
+ * SCN-008c: the Read tool on a credential file. Was session-taint work here
+ * (#556); since the owner's Option B ruling (DECISIONS 2026-12-06 09:13Z) a
+ * file-content read of a credential store cards.
  */
 const READ_TOOL_OPTION_B: Row[] = [
   ['Read id_rsa', 'Read', { file_path: '/home/u/.ssh/id_rsa' }],
