@@ -36,6 +36,15 @@ import path from 'path';
  */
 export const CLAUDE_CODE_ENFORCEMENT_FLOOR = '2.1.215';
 
+/**
+ * Lowest Claude Code version that honours `onFailure` on a command hook, per
+ * the Claude Code changelog ("Added `onFailure: "block"` for command and HTTP
+ * hooks" in 2.1.295). Taken from that changelog, not verified here against
+ * historical builds. Fail-closed is not supported below it: doctor does not
+ * attest it there and advises an upgrade.
+ */
+export const CLAUDE_CODE_HOOK_ON_FAILURE_FLOOR = '2.1.295';
+
 /** Where a Claude Code build came from — the two channels differ in upgrade path. */
 export type ClaudeCodeChannel = 'native' | 'npm' | 'unknown';
 

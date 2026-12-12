@@ -19,6 +19,12 @@ describe('#632 mapping onto the installed transformers.js', () => {
   let root: string;
   let fetchSpy: ReturnType<typeof jest.spyOn>;
   const savedToken = process.env.HF_TOKEN;
+  // transformers.js 4.x captures globalThis.fetch at import time and routes
+  // every request through env.fetch, so a spy on globalThis would see nothing
+  // (and the offline "never fetches" case would pass vacuously). 3.x called
+  // globalThis.fetch directly. Spy on whichever the installed library uses.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const fetchTarget = (): any => (typeof tf?.env?.fetch === 'function' ? tf.env : globalThis);
 
   beforeEach(async () => {
     tf = await import('@huggingface/transformers');
@@ -48,9 +54,9 @@ describe('#632 mapping onto the installed transformers.js', () => {
     process.env.HF_TOKEN = 'hf_s3cr3t';
     const urls: string[] = [];
     const headers: Array<Headers | undefined> = [];
-    fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    fetchSpy = jest.spyOn(fetchTarget(), 'fetch').mockImplementation(async (input, init) => {
       urls.push(String(input));
-      headers.push(init?.headers as Headers | undefined);
+      headers.push((init as RequestInit | undefined)?.headers as Headers | undefined);
       return new Response('not found', { status: 404 });
     });
     applyEmbeddingModelConfig(tf.env, resolveEmbeddingModelConfig({
@@ -66,7 +72,7 @@ describe('#632 mapping onto the installed transformers.js', () => {
   });
 
   it('offline: an empty cache fails locally and fetch is never called', async () => {
-    fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(() => {
+    fetchSpy = jest.spyOn(fetchTarget(), 'fetch').mockImplementation(() => {
       throw new Error('offline mode must not fetch');
     });
     applyEmbeddingModelConfig(tf.env, resolveEmbeddingModelConfig({
@@ -101,7 +107,7 @@ describe('#632 mapping onto the installed transformers.js', () => {
       fallback = mkdtempSync(join(tmpdir(), 'sc-632-tf-fallback-'));
       tf.env.localModelPath = `${fallback}/`;
       writeConfig(fallback, 'package-local-fallback');
-      fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(() => {
+      fetchSpy = jest.spyOn(fetchTarget(), 'fetch').mockImplementation(() => {
         throw new Error('offline mode must not fetch');
       });
     });
