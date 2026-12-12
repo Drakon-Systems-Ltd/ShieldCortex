@@ -874,6 +874,10 @@ describe('R6-2: a POSIX trim never manufactures class 7', () => {
     'a Win32 drive path is trimmed as today: %s is class 7', path => {
       expect(classifyReadPath(path)).toEqual({ kind: 'excluded', reason: 'source-or-document-file' });
     });
+
+  it('an exact verbatim path keeps its trailing blank, so a trimmed name is not class 7', () => {
+    expect(classifyReadPath('\\\\?\\C:\\fixture\\docs\\guide.md ')).toEqual({ kind: 'none' });
+  });
 });
 
 describe('R6-3: inside .ssh only the exact public-list names are excluded', () => {

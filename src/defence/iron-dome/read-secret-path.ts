@@ -176,7 +176,9 @@ function normaliseReadPathWin(raw: unknown): { path: string; win: boolean; blank
     else if (out[0] === 'var' && out[1] === 'root') drop = 2;
     if (drop > 0) { out.splice(0, drop, '~'); home = true; }
   }
-  return { path: (abs && !home ? '/' : '') + out.join('/'), win, blankTrim };
+  // `win` here means a Win32 path whose name the OS trims: an exact verbatim
+  // `\\?\` path keeps a trailing blank, so it does not count.
+  return { path: (abs && !home ? '/' : '') + out.join('/'), win: win && !verbatim, blankTrim };
 }
 
 // A copy of a secret file is the secret file: editor and rotation suffixes are
