@@ -214,14 +214,27 @@ describe('hook plane attestation', () => {
     // its own opening so an early close on either path fails this check.
     const txOpen = 'db.transaction(() => {';
     const txClose = '}).immediate();';
-    const chainedOpen = fnBody.indexOf(txOpen);
-    const guardedCall = fnBody.indexOf('refuseOrphanedChainWrite(db)');
+    const chainedOpen = fnBody.indexOf('withGuardedAppend(db, (db) => {');
     expect(chainedOpen).toBeGreaterThan(valuesEnd);
-    expect(guardedCall).toBeGreaterThan(chainedOpen);
-    expect(chainedWrite).toBeGreaterThan(guardedCall);
-    const chainedClose = fnBody.indexOf(txClose, chainedOpen);
+    expect(chainedWrite).toBeGreaterThan(chainedOpen);
+    const chainedClose = fnBody.indexOf('});', chainedOpen);
     expect(chainedClose).toBeGreaterThan(chainedWrite);
-    const fallbackOpen = fnBody.indexOf(txOpen, chainedClose + txClose.length);
+
+    // The guard now hands ownership of the real commit to the chain writer.
+    const helperStart = src.indexOf('function withGuardedAppend(');
+    expect(helperStart).toBeGreaterThan(-1);
+    const helper = src.slice(helperStart, src.indexOf('\n}', helperStart));
+    const begin = helper.indexOf("db.exec('BEGIN IMMEDIATE');");
+    const guard = helper.indexOf('if (refuseOrphanedChainWrite(db)) {');
+    const append = helper.indexOf('append(guardedDb);');
+    expect(begin).toBeGreaterThan(-1);
+    expect(guard).toBeGreaterThan(begin);
+    expect(append).toBeGreaterThan(guard);
+    expect(helper.slice(guard, append)).toMatch(/if \(refuseOrphanedChainWrite\(db\)\) \{\s*db.exec\('COMMIT'\);\s*return;/);
+    expect(helper.slice(guard, append)).toMatch(/const result = fn\(\);\s*db.exec\('COMMIT'\);/);
+    expect(helper.split("db.exec('COMMIT');")).toHaveLength(3);
+
+    const fallbackOpen = fnBody.indexOf(txOpen, chainedClose);
     expect(fallbackOpen).toBeGreaterThan(chainedClose);
     expect(fnBody.indexOf('started = hasChainStarted(db);')).toBeGreaterThan(fallbackOpen);
     expect(fnBody.indexOf(txClose, fallbackOpen)).toBeGreaterThan(insertStart);

@@ -653,11 +653,9 @@ function writeBlockAudit(db, { project, sourceType, sourceIdentifier, reason, in
   // On a database with no ledger tables the helper does a plain INSERT itself.
   if (chain && typeof chain.insertChainedAuditRow === 'function') {
     try {
-      // Keep the write lock from the survivor check through the helper's
-      // legacy/plain insert decision. The helper nests using a savepoint.
-      db.transaction(() => {
-        if (!refuseOrphanedChainWrite(db)) chain.insertChainedAuditRow(db, values);
-      }).immediate();
+      withGuardedAppend(db, (db) => {
+        chain.insertChainedAuditRow(db, values);
+      });
     } catch (err) {
       // Never raise into the hook. The append rolled back as a whole, so the
       // ledger is unchanged. A hook is a short-lived process: the in-memory
@@ -725,6 +723,43 @@ function writeBlockAudit(db, { project, sourceType, sourceIdentifier, reason, in
     );
   } else if (outcome !== 'written') {
     process.stderr.write(`[shieldcortex save-memory] audit row not written (${outcome})\n`);
+  }
+}
+
+/**
+ * Start the writer's IMMEDIATE transaction early enough to check for orphaned
+ * history. Hand its commit to the writer: it clears process-local pending loss
+ * when its transaction returns, so a nested savepoint is not sufficient.
+ * This adapter is local to one synchronous append; the real db is not patched.
+ */
+function withGuardedAppend(db, append) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (refuseOrphanedChainWrite(db)) {
+      db.exec('COMMIT');
+      return;
+    }
+
+    let adopted = false;
+    const guardedDb = {
+      prepare: db.prepare.bind(db),
+      transaction(fn) {
+        if (adopted) return db.transaction(fn); // e.g. ensureLedger's savepoint
+        return {
+          immediate() {
+            adopted = true;
+            const result = fn();
+            db.exec('COMMIT'); // throws before the writer can consume pending loss
+            return result;
+          },
+        };
+      },
+    };
+    append(guardedDb);
+    if (!adopted) throw new Error('chain writer did not adopt the guarded transaction');
+  } finally {
+    // BEGIN succeeded here; a failed COMMIT can leave the transaction open.
+    if (db.inTransaction) db.exec('ROLLBACK');
   }
 }
 
