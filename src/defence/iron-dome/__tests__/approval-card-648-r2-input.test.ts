@@ -198,13 +198,37 @@ function notification(card: OperatorNotification['card']): OperatorNotification 
 }
 
 describe('#648 r2 S2 — no catastrophic backtracking on a hostile target', () => {
-  it('safeTarget and the card grow linearly from 1024 to 8192 token-token-… characters (#757)', () => {
+  it('at 1024 and 8192 characters safeTarget withholds every hostile shape by length, and the card grows linearly (#757, #1256)', () => {
+    // #1256: both sizes are past the raw-length guard, so safeTarget is an
+    // O(1) early return there and timing it only measured the clock (it came
+    // back inconclusive on fast runners). Assert the guard itself instead.
     expect(tokens(BIG_CHARS)).toHaveLength(8192);
-    for (const [label, shape] of SHAPES) expectLinear(`safeTarget ${label}`, scaling(safeTarget, shape));
+    for (const [label, shape] of SHAPES) {
+      for (const n of [SMALL_CHARS, BIG_CHARS]) expect({ label, n, shown: safeTarget(shape(n)) }).toEqual({ label, n, shown: WITHHELD_TOO_LONG });
+    }
+    // Only the raw guard (before trimming) withholds this one: trimmed it is a
+    // one-character target, so the post-trim check alone would let it through.
+    const padded = `${' '.repeat(2 * 256)}a`;
+    expect(safeTarget(padded)).toBe(WITHHELD_TOO_LONG);
+    expect(safeTarget(' a ')).toBe('a'); // the same target, unpadded past the guard, is shown
     expectLinear('buildApprovalCard cat token-…', scaling(
       (target) => buildApprovalCard({ tool: 'Bash', input: { command: `cat ${target}` }, signals: ['touch-sensitive-path'], plane: 'claude-code', host: 'h' }),
       tokens,
     ));
+  });
+
+  it('below the length guard, safeTarget grows linearly from 31 to 248 characters, where the scan really runs (#1256)', () => {
+    // A trimmed target over 256 characters is withheld before the scan, and the
+    // shapes add up to 4 characters, so 8N + 4 <= 256 caps N at 31. Every input
+    // here must get past both length checks and reach the credential scan.
+    const small = 31;
+    for (const [label, shape] of SHAPES) {
+      for (const n of [small, 8 * small]) {
+        expect(shape(n).length).toBeLessThanOrEqual(256);
+        expect({ label, n, shown: safeTarget(shape(n)) }).toEqual(expect.objectContaining({ shown: expect.not.stringMatching(/^\(withheld: (too long|unusual)/) }));
+      }
+      expectLinear(`safeTarget ${label} below the guard`, scaling(safeTarget, shape, small));
+    }
   });
 
   it('the secret scan itself is linear: 1024 to 8192 characters straight into it (#757)', () => {
