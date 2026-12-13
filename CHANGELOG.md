@@ -7,6 +7,28 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **Action Guard asks before an OpenClaw `exec` that survives a Gateway restart (#1259).** The guard recognises a request to keep a command running as a launchd job (macOS) or a systemd user service (Linux) past the turn and a Gateway restart. On OpenClaw 2026.12.9 and later, its prereleases included (from 2026.12.9-beta.1), that request is `background: true` without `pty: true`. On 2026.12.1–2026.12.8 it is `durable: true`, a field the `openclaw.exec` contract used to drop as drift. Whether the job really survives a restart also depends on the host: a Linux or macOS Gateway with a reachable user service manager (a systemd user manager, or a macOS login session). The guard cannot check that, so a recognised request asks anyway. It asks with `require_approval` / `dangerous` (the same tier as `modify-scheduler`) and the `persistence-risk` signal. That signal already existed in the card and log vocabulary, but no rule emitted it before this one. `background` counts when the recorded OpenClaw version is 2026.12.9 or later (a 2026.12.9 prerelease counts), or is unknown. `durable` counts on every version. Neither ever lowers a stronger verdict. Both fields must be booleans: any other value, including `null` and `""`, goes to the existing `invalid-tool-input` approval, which `autoApprove`, watch-only and broker pre-clear cannot release. Applies to `exec`, `gateway_exec` and `openclawgateway_exec`. Fields were measured from the published 2026.12.1–2026.12.12-beta.2 packages. An undeclared key is still dropped and reported as drift, and an undeclared command, path or URL key is still rejected.
+- **How OpenClaw policy treats a persistence verdict (#1259).** Watch-only mode lets the call run and logs a warning, unless policy (`autoApprove`) has already approved it. `autoApprove` releases a call carrying `persistence-risk` only if it covers persistence and every other signal on the call, or grants the whole family (for example `exec`). Action-name grants such as `execute_command`, `modify_cron` or `cron` no longer release a persistence verdict.
+- **Audit rows for a call the persistence gate holds (#1259).** The gate never adds an audit row with argument values that the same call would not have written without it, and never removes one it would have written.
+  - If, without the gate, the call would have run without leaving argument values (benign, or sensitive with `auditAllows: false`), every row the gate causes keeps metadata only. That covers:
+    - the watch-only warning;
+    - the approval outcomes, failure-policy and `autoApprove` rows;
+    - the enforce-when-ready shadow row;
+    - the card-decision and broker rows.
+  - Metadata only means:
+    - the preview is the tool name followed by ` :: persistence` (for example `exec :: persistence`);
+    - the row carries only rule names, the session-taint reason and dropped drift key names, never this call's argument values;
+    - the enforcement binding is built with no arguments.
+
+    This still holds when a non-malicious package-vetting finding or a session-taint escalation is also present.
+  - The enforce-when-ready transition notice that such a call triggers is value-free too: its preview stays `exec :: readiness … notice` and it binds no arguments. This is a deliberate exception to parity, on the privacy side. The same call without the persistence field still binds its arguments to that notice, as before.
+  - If the call would have left a row with argument values anyway, the normal rows are written, with the lower-tier rule names and evidence spans put back. That happens for a sensitive call with `auditAllows` on (the recognised-allow row), or in a tainted session that would have asked anyway.
+  - A call gated for its own reasons keeps its normal rows. Examples are a dangerous call, invalid input, or a known-malicious package. When the persistence gate had also raised that call from a lower tier (for example a workspace `npm install` of a known-malicious package), the lower-tier rule names and evidence spans are put back on its rows, as main writes them. The block itself and the live verdict are unchanged.
+  - The guarantee covers the audit JSONL, the session index and the cloud audit rows. It does not cover gateway log lines, which can still carry the verdict's reason text. The approval card shows the operator a redacted summary of the call, not necessarily the literal command.
+- **OpenClaw `exec` `title` is accepted, and treated as prose (#1259).** `title` no longer logs a contract-drift warning and is never read as a command. On these tools it is handled like `description` (#185): it is kept out of the secret-in-arguments check and takes none of that check's byte budget, so a run label that names a credential cannot block a clean call. A credential in the command still blocks. On other tools `title` is scanned as before.
+
 ### Fixed
 
 - **`shieldcortex cloud sync --full` reports refused requests by HTTP status instead of "queued for retry" (#743).** A request the cloud refused with a status the retry worker does not retry (every 4xx except 429, for example 402 when a plan does not include memory sync) used to be counted as "queued for retry". The summary now says how many failed and with which status, and adds one line on what the retry worker does with such a status. Retryable failures (429, 5xx, network errors) are reported as "failed with a retryable error", without promising the entry is still queued. Live sync logs the first such status once per process, status number only; no response body is read or logged. Retry behaviour, queue writes, entitlements and billing are unchanged.

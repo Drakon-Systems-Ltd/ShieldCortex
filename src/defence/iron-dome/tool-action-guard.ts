@@ -33,6 +33,7 @@ import {
   exactSpecialContractName,
   canonicalExactSpecialAlias,
   contractDriftFor,
+  openclawBackgroundPersists,
   COMMAND_KEYS, PATH_KEYS, URL_KEYS, WRITE_CONTENT_KEYS, COMMAND_EVIDENCE_KEYS,
   OUTBOUND_DATA_KEYS, OUTBOUND_METHOD_KEYS,
   RECIPIENT_LIST_KEYS, RECIPIENT_LIST_MAX,
@@ -62,6 +63,16 @@ export type ToolFamily =
   | 'git'
   | 'memory'
   | 'unknown';
+
+/** #1259 — the verdict the exec persistence gate raised, as it stood before. */
+export interface PersistenceLiftOrigin {
+  decision: 'allow';
+  severity: 'benign' | 'sensitive';
+  /** The pre-lift rule names (lower-tier names are not lifted onto the ask). */
+  signals: string[];
+  /** The pre-lift #192 evidence spans, which the lifted ask drops. */
+  matches?: ToolGuardVerdict['matches'];
+}
 
 export interface ToolGuardVerdict {
   decision: ToolGuardDecision;
@@ -134,6 +145,17 @@ export interface ToolGuardVerdict {
    * `nativeExecObservation`).
    */
   nativeExec?: NativeExecObservation;
+  /**
+   * #1259 — present only when the OpenClaw exec persistence gate RAISED this
+   * verdict from an `allow` (benign or sensitive): on its own merits the call
+   * would have run, and only `durable`/`background` put it in front of an
+   * operator. It records the PRE-LIFT verdict — decision, severity, the
+   * lower-tier rule names and evidence spans the lift took off the verdict —
+   * so the OpenClaw interceptor can write exactly the audit evidence the same
+   * call would have left without the gate (see `persistenceAuditProjection`).
+   * Never read by any decision code.
+   */
+  persistenceLift?: PersistenceLiftOrigin;
   /**
    * #1065 Phase 2 PR 1 — SHADOW-ONLY effect record from the command model
    * (`command-model/effects.ts`). Attached after the decision is final, only
@@ -9165,6 +9187,143 @@ function openclawProcessVerdict(args: Record<string, unknown>): ToolGuardVerdict
   );
 }
 
+// ── OpenClaw native `exec` persistence (2026.12.x) ──────────────────────
+
+/**
+ * The persistence signal ("sets something up to keep running or run again later on its own",
+ * class `persist`, on the broad floor's `PERSISTENCE_SINKS`). The vocabulary
+ * predates this gate; this gate is the first rule that emits it.
+ *
+ * Exported because the OpenClaw interceptor composes `autoApprove` for verdicts
+ * carrying it (all-match, not any-match) and holds its own copy of the name;
+ * the parity test pins the two together.
+ */
+export const OPENCLAW_EXEC_PERSISTENCE_SIGNAL = 'persistence-risk';
+
+/**
+ * Which exec fields, if any, ask the host to keep the command running past the
+ * turn and a Gateway restart. Empty means none.
+ *
+ *   - `durable: true` — OpenClaw 2026.12.1 – 2026.12.8 ("Survive Gateway
+ *     restart using Linux systemd user services or macOS launchd jobs").
+ *     Version-independent: a host that no longer declares it ignores it, and
+ *     the extra ask is the fail-closed cost of not knowing which host this is.
+ *   - `background: true` without `pty: true` — from 2026.12.9 on, a Gateway-
+ *     hosted background service runs durable and survives a Gateway restart.
+ *     Counted when the recorded host version is 2026.12.9 or later, or is
+ *     unknown/unparseable (`openclawBackgroundPersists`); on a host recorded as
+ *     older, `background` is session-scoped and changes nothing. The host's
+ *     other exceptions (sandbox, remote node, worker, Windows, no user manager,
+ *     incognito, the secret-egress proxy) are not modelled: the guard cannot
+ *     verify them from the call, so it stays on the stricter side. Only
+ *     `pty: true` exactly exempts; any other `pty` value keeps the gate.
+ *
+ * Plain `=== true` reads, not own-property-only: this can only ADD an ask, so
+ * an inherited `true` costs at most a false card, and a host or adapter that
+ * copies params with `[[Set]]` semantics would see the same value.
+ */
+function execPersistenceTriggers(args: Record<string, unknown>): Array<'durable' | 'background'> {
+  const out: Array<'durable' | 'background'> = [];
+  if (!args) return out;
+  if (args.durable === true) out.push('durable');
+  if (args.background === true && args.pty !== true && openclawBackgroundPersists()) out.push('background');
+  return out;
+}
+
+const EXEC_PERSISTENCE_WHY: Record<'durable' | 'background', string> = {
+  durable: 'OpenClaw exec durable: true — runs as a supervised job that outlives this turn and a Gateway restart (launchd / systemd user service)',
+  background: 'OpenClaw exec background: true (no pty) — on OpenClaw 2026.12.9+ a Gateway-hosted background service runs durable and survives a Gateway restart (launchd / systemd user service)',
+};
+
+/**
+ * Raise an `openclaw.exec` verdict whose call persists (see
+ * `execPersistenceTriggers`) to carry `persistence-risk`. Before 2026.12.x was
+ * measured the schema dropped `durable` as contract drift and nothing read
+ * `background`, so no rule saw either.
+ *
+ * MONOTONE, like every other merge in this file:
+ *   - not the `openclaw.exec` contract, or no trigger → the verdict is
+ *     returned untouched. `false`/absent therefore change nothing, and a
+ *     non-boolean value never reaches here as "not persistent": the schema
+ *     types both fields and refuses them through the non-widenable
+ *     `invalid-tool-input` door (`OPENCLAW_EXEC_FIELD_TYPES`,
+ *     `OPENCLAW_EXEC_PRESENCE_TYPED`).
+ *   - a verdict BELOW `require_approval`/`dangerous` is raised to exactly that
+ *     tier — the tier `modify-scheduler`, the other persistence row, produces.
+ *     Lower-tier signals are not lifted onto it (the `mergeSurfaceVerdicts`
+ *     rule: `autoApprove` matches on signals); their reason is kept as TEXT so
+ *     the card and audit row still show it, which widens nothing. Scan-gap and
+ *     unscannable reason codes are carried, because they keep a bag
+ *     non-widenable.
+ *   - a `dangerous` verdict (ask or block) keeps its decision and gains the
+ *     signal: same-tier signals are unioned, as across two scan surfaces. The
+ *     interceptor then requires `autoApprove` to cover EVERY signal on it, so
+ *     the union cannot let one grant release the other risk.
+ *   - `catastrophic` is terminal and doorless; it is returned untouched rather
+ *     than carrying a lower-tier name.
+ *
+ * Read from the RAW bag on purpose: the evidence and core passes may have
+ * evaluated a projection, and the question here is what the host was asked to
+ * do.
+ */
+function withExecPersistence(
+  toolName: string,
+  args: Record<string, unknown>,
+  v: ToolGuardVerdict,
+): ToolGuardVerdict {
+  if (exactSpecialContractName(toolName) !== 'openclaw.exec') return v;
+  const triggers = execPersistenceTriggers(args);
+  if (triggers.length === 0) return v;
+  if (v.severity === 'catastrophic') return v;
+  if (v.signals.includes(OPENCLAW_EXEC_PERSISTENCE_SIGNAL)) return v;
+
+  const why = triggers.map(t => EXEC_PERSISTENCE_WHY[t]).join('; ');
+  const ask = verdict(
+    'require_approval',
+    'dangerous',
+    v.family,
+    dangerActionFor([OPENCLAW_EXEC_PERSISTENCE_SIGNAL], v.family),
+    buildReason(why, [OPENCLAW_EXEC_PERSISTENCE_SIGNAL]),
+    [OPENCLAW_EXEC_PERSISTENCE_SIGNAL],
+  );
+  if (outranks(ask, v)) {
+    const carried = v.signals.filter(s => OPAQUE_SIGNALS.has(s) || (UNSCANNABLE_SIGNALS as readonly string[]).includes(s));
+    const { matches: _lowerTierMatches, ...rest } = v;
+    void _lowerTierMatches;
+    // A lower-tier finding (a sensitive path hit, a scanned write) is kept as
+    // text only. A benign verdict's reason ("no dangerous signal detected")
+    // says nothing worth carrying.
+    const lifted = v.severity !== 'benign' && v.reason ? `; lower-tier finding kept as text: ${v.reason}` : '';
+    // The pre-lift verdict, for the audit projection only. Recorded only from
+    // an `allow` (every guard `require_approval` is already `dangerous`, so
+    // nothing else can be outranked here — this keeps that true by
+    // construction rather than by survey).
+    const origin: PersistenceLiftOrigin | undefined =
+      v.decision === 'allow' && (v.severity === 'benign' || v.severity === 'sensitive')
+        ? {
+          decision: 'allow',
+          severity: v.severity,
+          signals: [...v.signals],
+          ...(v.matches && v.matches.length > 0 ? { matches: v.matches } : {}),
+        }
+        : undefined;
+    return {
+      ...rest,
+      decision: ask.decision,
+      severity: ask.severity,
+      action: ask.action,
+      reason: `${ask.reason}${lifted}`,
+      signals: [...new Set([...ask.signals, ...carried])],
+      ...(origin ? { persistenceLift: origin } : {}),
+    };
+  }
+  return {
+    ...v,
+    reason: `${v.reason}; also ${why} [rule: ${OPENCLAW_EXEC_PERSISTENCE_SIGNAL}]`,
+    signals: [...v.signals, OPENCLAW_EXEC_PERSISTENCE_SIGNAL],
+  };
+}
+
 // ── Main entry point ─────────────────────────────────────────────────────────
 
 // A command this long is already anomalous for an interactive tool call — cap
@@ -9385,6 +9544,10 @@ export function evaluateToolCall(
     // non-widenable on every plane, so they ride onto the card.
     if (sink) v = v.signals.includes('command-evidence-unscannable') ? withUnscannableSignals(sink) : sink;
   }
+  // OpenClaw 2026.12.x `exec.durable` / 2026.12.9+ `exec.background`: the
+  // command is set up to outlive the turn and a Gateway restart. Raise-only;
+  // see `withExecPersistence`.
+  v = withExecPersistence(toolName, args, v);
   // Contract drift rides ALONGSIDE the verdict and cannot change it. The
   // recursive rescan passes (`skipSchema`) never re-observe: the outer call
   // already did, and a doubled row would double-count in every summary.
@@ -9952,7 +10115,7 @@ function evaluateToolCallCore(
   // uses FOLDED_SOURCE_SECRET_HINT (quoted literals / key material only).
   // Matches wholly inside a comment or string are payload, not a credential
   // in flight. Tool args stay on the command-line hint — they are values.
-  let secretSighted = SECRET_HINT.test(rawStringArgs(args));
+  let secretSighted = SECRET_HINT.test(rawStringArgs(args, toolName));
   if (!secretSighted) {
     const slices = regions.length > 0
       ? regions
@@ -10384,14 +10547,23 @@ function dangerActionFor(signals: string[], family: ToolFamily): string {
  * never agent-produced prose. The command, paths, urls, env maps and stdin
  * payloads all still scan — a secret in any of those is a secret somewhere a
  * shell can see it.
+ *
+ * #1259: on the native `openclaw.exec` contract `title` is the same thing — the
+ * host's own ≤120-char run label ("short purpose"), declared by every 2026.12.x
+ * build — so it is excluded there for the same reason, and takes none of this
+ * surface's byte budget. On every other tool `title` is unchanged: there it may
+ * be content that leaves the host (an issue or message title).
  */
-function rawStringArgs(args: Record<string, unknown>): string {
+function rawStringArgs(args: Record<string, unknown>, toolName?: string): string {
+  const execLabel = exactSpecialContractName(toolName ?? '') === 'openclaw.exec';
   const parts: string[] = [];
   for (const [k, v] of Object.entries(args ?? {})) {
     // `command` is scanned via execSurface/regions. Re-testing it here
     // would ignore interpreter regions and re-apply the shell hint to a
-    // Python docstring (#173). `description` is prose (#185).
+    // Python docstring (#173). `description` is prose (#185), and so is the
+    // native exec `title` (#1259).
     if (k === 'description' || k === 'command') continue;
+    if (execLabel && k === 'title') continue;
     if (typeof v === 'string') parts.push(v);
     else if (Array.isArray(v)) parts.push(v.filter(x => typeof x === 'string').join(' '));
   }
