@@ -15,11 +15,17 @@ All notable changes to this project will be documented in this file.
   - If, without the gate, the call would have run without leaving argument values (benign, or sensitive with `auditAllows: false`), every row the gate causes keeps metadata only. That covers:
     - the watch-only warning;
     - the approval outcomes, failure-policy and `autoApprove` rows;
-    - the enforce-when-ready shadow and transition-notice rows;
+    - the enforce-when-ready shadow row;
     - the card-decision and broker rows.
-  - Metadata only means the preview is the tool name followed by ` :: persistence` (for example `exec :: persistence`), rule names only, and an enforcement binding built with no arguments. This still holds when a non-malicious package-vetting finding or a session-taint escalation is also present.
+  - Metadata only means:
+    - the preview is the tool name followed by ` :: persistence` (for example `exec :: persistence`);
+    - the row carries only rule names, the session-taint reason and dropped drift key names, never this call's argument values;
+    - the enforcement binding is built with no arguments.
+
+    This still holds when a non-malicious package-vetting finding or a session-taint escalation is also present.
+  - The enforce-when-ready transition notice that such a call triggers is value-free too: its preview stays `exec :: readiness … notice` and it binds no arguments. This is a deliberate exception to parity, on the privacy side. The same call without the persistence field still binds its arguments to that notice, as before.
   - If the call would have left a row with argument values anyway, the normal rows are written, with the lower-tier rule names and evidence spans put back. That happens for a sensitive call with `auditAllows` on (the recognised-allow row), or in a tainted session that would have asked anyway.
-  - A call gated for its own reasons (dangerous, invalid input, a known-malicious package) keeps its normal rows.
+  - A call gated for its own reasons keeps its normal rows. Examples are a dangerous call, invalid input, or a known-malicious package. When the persistence gate had also raised that call from a lower tier (for example a workspace `npm install` of a known-malicious package), the lower-tier rule names and evidence spans are put back on its rows, as main writes them. The block itself and the live verdict are unchanged.
   - The guarantee covers the audit JSONL, the session index and the cloud audit rows. It does not cover gateway log lines, which can still carry the verdict's reason text. The approval card shows the operator a redacted summary of the call, not necessarily the literal command.
 - **OpenClaw `exec` `title` is accepted, and treated as prose (#1259).** `title` no longer logs a contract-drift warning and is never read as a command. On these tools it is handled like `description` (#185): it is kept out of the secret-in-arguments check and takes none of that check's byte budget, so a run label that names a credential cannot block a clean call. A credential in the command still blocks. On other tools `title` is scanned as before.
 
