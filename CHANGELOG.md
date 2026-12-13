@@ -7,6 +7,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **Action Guard asks before an OpenClaw `exec` with `durable: true`, and stops logging `title` as contract drift (#1259).** OpenClaw 2026.12.1–2026.12.8 declare `durable` on the native exec tool. It runs the command as a supervised job that outlives the turn and a Gateway restart (a launchd job on macOS, a systemd user service on Linux). The `openclaw.exec` contract did not declare it, so it was dropped as contract drift and no rule saw it. `durable: true` now adds the existing `persistence-risk` signal and asks for approval (`require_approval` / `dangerous`, the tier of the other persistence rule). It never lowers a stronger verdict, and watch-only mode logs it as a warning. `durable` must be a boolean: any other value goes to the existing `invalid-tool-input` approval, which `autoApprove`, watch-only and broker pre-clear cannot release. `false` or absent changes nothing. `title`, the run label every 2026.12.x build declares, is now accepted the way `description` is: no drift warning, and never read as a command. Applies to `exec`, `gateway_exec` and `openclawgateway_exec`. Field names and types were measured from the published 2026.12.1–2026.12.12-beta.2 packages. A key the contract does not declare is still dropped and reported as drift.
+
 ### Fixed
 
 - **`shieldcortex cloud sync --full` reports refused requests by HTTP status instead of "queued for retry" (#743).** A request the cloud refused with a status the retry worker does not retry (every 4xx except 429, for example 402 when a plan does not include memory sync) used to be counted as "queued for retry". The summary now says how many failed and with which status, and adds one line on what the retry worker does with such a status. Retryable failures (429, 5xx, network errors) are reported as "failed with a retryable error", without promising the entry is still queued. Live sync logs the first such status once per process, status number only; no response body is read or logged. Retry behaviour, queue writes, entitlements and billing are unchanged.

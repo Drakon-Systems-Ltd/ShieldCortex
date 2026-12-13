@@ -9165,6 +9165,81 @@ function openclawProcessVerdict(args: Record<string, unknown>): ToolGuardVerdict
   );
 }
 
+// ── OpenClaw native `exec.durable` (2026.12.x) ──────────────────────────
+
+/**
+ * The existing persistence signal ("sets something up to run again later on
+ * its own", class `persist`, on the broad floor's `PERSISTENCE_SINKS`).
+ */
+const PERSISTENCE_SIGNAL = 'persistence-risk';
+
+/**
+ * OpenClaw 2026.12.1 – 2026.12.8 declare `exec.durable: boolean` — "Survive
+ * Gateway restart using Linux systemd user services or macOS launchd jobs". A
+ * durable exec of even `ls` is a supervised job that outlives the turn and the
+ * Gateway itself: the call sets something up to keep running on its own, which
+ * is exactly what `persistence-risk` names. Before 2026.12.x was measured the
+ * schema dropped the key as contract drift, so no reader ever saw it.
+ *
+ * MONOTONE, like every other merge in this file:
+ *   - not the `openclaw.exec` contract, or `durable` not exactly `true` → the
+ *     verdict is returned untouched. `false`/absent therefore change nothing,
+ *     and a non-boolean value never reaches here as "not durable": the schema
+ *     types the field and refuses it through the non-widenable
+ *     `invalid-tool-input` door (`OPENCLAW_EXEC_FIELD_TYPES`).
+ *   - a verdict BELOW `require_approval`/`dangerous` is raised to exactly that
+ *     tier — the tier `modify-scheduler`, the other persistence row, produces.
+ *     Lower-tier signals are not lifted onto it (the `mergeSurfaceVerdicts`
+ *     rule: `autoApprove` matches any signal); scan-gap and unscannable reason
+ *     codes are carried, because they are what keep a bag non-widenable.
+ *   - a `dangerous` verdict (ask or block) keeps its decision and gains the
+ *     signal: same-tier signals are unioned, as across two scan surfaces.
+ *   - `catastrophic` is terminal and doorless; it is returned untouched rather
+ *     than carrying a lower-tier name.
+ *
+ * Read from the RAW bag on purpose: the evidence and core passes may have
+ * evaluated a projection, and the question here is what the host was asked to
+ * do. Own property only — an inherited `durable` is not part of the call.
+ */
+function withDurableExecPersistence(
+  toolName: string,
+  args: Record<string, unknown>,
+  v: ToolGuardVerdict,
+): ToolGuardVerdict {
+  if (exactSpecialContractName(toolName) !== 'openclaw.exec') return v;
+  if (!args || !Object.prototype.hasOwnProperty.call(args, 'durable') || args.durable !== true) return v;
+  if (v.severity === 'catastrophic') return v;
+  if (v.signals.includes(PERSISTENCE_SIGNAL)) return v;
+
+  const why = 'OpenClaw exec durable: true — runs as a supervised job that outlives this turn and a Gateway restart (launchd / systemd user service)';
+  const ask = verdict(
+    'require_approval',
+    'dangerous',
+    v.family,
+    dangerActionFor([PERSISTENCE_SIGNAL], v.family),
+    buildReason(why, [PERSISTENCE_SIGNAL]),
+    [PERSISTENCE_SIGNAL],
+  );
+  if (outranks(ask, v)) {
+    const carried = v.signals.filter(s => OPAQUE_SIGNALS.has(s) || (UNSCANNABLE_SIGNALS as readonly string[]).includes(s));
+    const { matches: _lowerTierMatches, ...rest } = v;
+    void _lowerTierMatches;
+    return {
+      ...rest,
+      decision: ask.decision,
+      severity: ask.severity,
+      action: ask.action,
+      reason: ask.reason,
+      signals: [...new Set([...ask.signals, ...carried])],
+    };
+  }
+  return {
+    ...v,
+    reason: `${v.reason}; also ${why} [rule: ${PERSISTENCE_SIGNAL}]`,
+    signals: [...v.signals, PERSISTENCE_SIGNAL],
+  };
+}
+
 // ── Main entry point ─────────────────────────────────────────────────────────
 
 // A command this long is already anomalous for an interactive tool call — cap
@@ -9385,6 +9460,9 @@ export function evaluateToolCall(
     // non-widenable on every plane, so they ride onto the card.
     if (sink) v = v.signals.includes('command-evidence-unscannable') ? withUnscannableSignals(sink) : sink;
   }
+  // OpenClaw 2026.12.x `exec.durable`: the command is set up to outlive the
+  // turn and a Gateway restart. Raise-only; see `withDurableExecPersistence`.
+  v = withDurableExecPersistence(toolName, args, v);
   // Contract drift rides ALONGSIDE the verdict and cannot change it. The
   // recursive rescan passes (`skipSchema`) never re-observe: the outer call
   // already did, and a doubled row would double-count in every summary.

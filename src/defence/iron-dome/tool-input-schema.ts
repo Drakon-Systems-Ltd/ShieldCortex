@@ -529,6 +529,26 @@ const COLLABORATION_SPAWN_ALIASES = new Set([
  * Live OpenClaw 2026.8.1 `exec` bag (`bash-tools.schemas.ts` `execSchema`).
  * Extra host fields are typed control, not Claude `cwd`/`timeout` spellings.
  * `host` here is auto|sandbox|gateway|node — not a URL.
+ *
+ * 2026.12.x additions, measured from the published packages' shipped
+ * `dist/bash-tools.schemas-*.mjs` `execSchema` (2026.12.1, .5, .8, .9, .10 and
+ * 2026.12.12-beta.2):
+ *   - `title`   — `executionTitleSchema()`, a ≤120-char string label ("short
+ *                 purpose"), declared in every one of those builds. Inert, and
+ *                 handled exactly as `description`: declared, untyped here, not a
+ *                 GUARD_EVIDENCE_KEY, never command evidence.
+ *   - `durable` — `Type.Optional(Type.Boolean())`, "Survive Gateway restart using
+ *                 Linux systemd user services or macOS launchd jobs", declared
+ *                 2026.12.1 – 2026.12.8 and REMOVED in 2026.12.9 (folded into
+ *                 `background`). Persistence, so it is NOT inert: typed boolean
+ *                 below, and `evaluateToolCall` reads it (`persistence-risk`).
+ *
+ * ONE set, not a per-host-version table like `sessions_spawn` (#594): the
+ * revision table only ever narrows which keys are declared, and narrowing this
+ * contract to the 2026.12.9+ bag would drop `durable` as drift again — the very
+ * blind spot this field closes — on the hosts where models were still observed
+ * sending it (the field report is a 2026.12.10 host). Every key here is either
+ * inert or evaluated, so the union of measured revisions is the safe judge.
  */
 const OPENCLAW_EXEC_KEYS = new Set<string>([
   ...COMMAND_KEYS,
@@ -536,7 +556,25 @@ const OPENCLAW_EXEC_KEYS = new Set<string>([
   'pty', 'elevated', 'host', 'security', 'ask', 'node',
   'description', 'timeout', 'run_in_background', 'cwd', 'working_directory',
   'stdin', 'stdout', 'stderr', 'args', 'argv',
+  'title', 'durable',
 ]);
+
+/**
+ * Typed half of the exec bag, with the same exact-type discipline as
+ * `OPENCLAW_PROCESS_FIELD_TYPES`. Only `durable` is typed in this change: it is
+ * the one field the guard READS, and a reader that saw `'yes'` and answered "not
+ * durable" would fail open. A non-boolean `durable` is a shape the host cannot
+ * send, so it fails closed through the schema door (`TYPE_COERCION` /
+ * `NESTED_INVALID` → `invalid-tool-input`, which no plane can widen).
+ *
+ * `durable` is deliberately NOT added to `GUARD_EVIDENCE_KEYS`: its only reader
+ * is scoped to this contract, where the key is declared. On every other
+ * exact-special contract no reader consults it, so dropping it there as drift
+ * stays truthful and their behaviour is unchanged.
+ */
+const OPENCLAW_EXEC_FIELD_TYPES: Record<string, 'string' | 'boolean' | 'number'> = {
+  durable: 'boolean',
+};
 
 /**
  * #87 (internal) — the Codex harness projects the native `exec` tool as a
@@ -661,6 +699,7 @@ function exactSpecialSchemaFor(toolName: string): ExactSpecialSchema | null {
   if (OPENCLAW_EXEC_ALIASES.has(exact)) {
     return {
       allowed: OPENCLAW_EXEC_KEYS,
+      fieldTypes: OPENCLAW_EXEC_FIELD_TYPES,
       family: 'exec',
       contract: 'openclaw.exec',
     };
