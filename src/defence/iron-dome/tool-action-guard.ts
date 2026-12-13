@@ -10103,7 +10103,7 @@ function evaluateToolCallCore(
   // uses FOLDED_SOURCE_SECRET_HINT (quoted literals / key material only).
   // Matches wholly inside a comment or string are payload, not a credential
   // in flight. Tool args stay on the command-line hint — they are values.
-  let secretSighted = SECRET_HINT.test(rawStringArgs(args));
+  let secretSighted = SECRET_HINT.test(rawStringArgs(args, toolName));
   if (!secretSighted) {
     const slices = regions.length > 0
       ? regions
@@ -10535,14 +10535,23 @@ function dangerActionFor(signals: string[], family: ToolFamily): string {
  * never agent-produced prose. The command, paths, urls, env maps and stdin
  * payloads all still scan — a secret in any of those is a secret somewhere a
  * shell can see it.
+ *
+ * #1259: on the native `openclaw.exec` contract `title` is the same thing — the
+ * host's own ≤120-char run label ("short purpose"), declared by every 2026.12.x
+ * build — so it is excluded there for the same reason, and takes none of this
+ * surface's byte budget. On every other tool `title` is unchanged: there it may
+ * be content that leaves the host (an issue or message title).
  */
-function rawStringArgs(args: Record<string, unknown>): string {
+function rawStringArgs(args: Record<string, unknown>, toolName?: string): string {
+  const execLabel = exactSpecialContractName(toolName ?? '') === 'openclaw.exec';
   const parts: string[] = [];
   for (const [k, v] of Object.entries(args ?? {})) {
     // `command` is scanned via execSurface/regions. Re-testing it here
     // would ignore interpreter regions and re-apply the shell hint to a
-    // Python docstring (#173). `description` is prose (#185).
+    // Python docstring (#173). `description` is prose (#185), and so is the
+    // native exec `title` (#1259).
     if (k === 'description' || k === 'command') continue;
+    if (execLabel && k === 'title') continue;
     if (typeof v === 'string') parts.push(v);
     else if (Array.isArray(v)) parts.push(v.filter(x => typeof x === 'string').join(' '));
   }
