@@ -9178,7 +9178,7 @@ function openclawProcessVerdict(args: Record<string, unknown>): ToolGuardVerdict
 // ── OpenClaw native `exec` persistence (2026.12.x) ──────────────────────
 
 /**
- * The persistence signal ("sets something up to run again later on its own",
+ * The persistence signal ("sets something up to keep running or run again later on its own",
  * class `persist`, on the broad floor's `PERSISTENCE_SINKS`). The vocabulary
  * predates this gate; this gate is the first rule that emits it.
  *

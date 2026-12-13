@@ -33,6 +33,7 @@ import {
   setNativeHostVersion,
 } from '../tool-input-schema.js';
 import { evaluateToolCall, OPENCLAW_EXEC_PERSISTENCE_SIGNAL } from '../tool-action-guard.js';
+import { describeSignal } from '../approval-card.js';
 import {
   ALL_MATCH_AUTO_APPROVE_SIGNALS,
   autoApproveCovers,
@@ -686,5 +687,15 @@ describe('the native exec title is prose, like description (#185)', () => {
       title: `${SECRET_SHAPE}abcdef`,
     });
     expect(v.signals ?? []).toContain('secret-egress');
+  });
+});
+
+// The card phrase covers both shapes this gate emits for: a job that keeps
+// running across a restart, and one set up to run again later.
+describe('the persistence-risk card phrase', () => {
+  it('names keeping running as well as running again later', () => {
+    expect(describeSignal(OPENCLAW_EXEC_PERSISTENCE_SIGNAL)).toBe(
+      'sets something up to keep running or run again later on its own',
+    );
   });
 });
