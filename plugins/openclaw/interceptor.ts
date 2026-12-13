@@ -179,9 +179,16 @@ export interface ToolGuardVerdictLike {
    *  input: attached by the evaluator after the decision is final. */
   nativeExec?: NativeExecLike;
   /** #1259 — set by the guard when the exec persistence gate RAISED a verdict
-   *  that was below the approval tier on its own. Audit shape only: such a row
-   *  is written value-free (see `isPersistenceLiftOnly`). */
-  persistenceLift?: true;
+   *  from an `allow`: the PRE-LIFT decision, severity, rule names and spans.
+   *  Audit shape only (see `persistenceAuditProjection`). */
+  persistenceLift?: PersistenceLiftOriginLike;
+}
+/** #1259 — structurally typed like the guard's `PersistenceLiftOrigin`. */
+export interface PersistenceLiftOriginLike {
+  decision: string;
+  severity: string;
+  signals?: readonly string[];
+  matches?: ToolGuardVerdictLike['matches'];
 }
 /** #1025 — structurally typed like ToolGuardVerdictLike; the real type is
  *  `NativeExecObservation` in tool-action-guard.ts. */
@@ -1334,6 +1341,57 @@ function isPromptOnlyVerdict(signals: readonly string[] | undefined): boolean {
 export const ALL_MATCH_AUTO_APPROVE_SIGNALS: readonly string[] = ['persistence-risk'];
 
 /**
+ * #1259 — how the audit rows of a call held by the exec persistence gate are
+ * projected. The gate must never cause a value-bearing row that the same call
+ * would not have left without it, and must never remove one it would have
+ * left. So this is decided from the PRE-LIFT verdict the guard recorded
+ * (`persistenceLift`), the agent's `auditAllows` and the session's taint —
+ * not from which other signals are on the verdict now:
+ *
+ *  - `'value-free'`: without the gate the call would have been an `allow` that
+ *    wrote no value-bearing row — benign (unaudited, or the arg-free
+ *    drift/native-exec row), or sensitive with `auditAllows: false` and no
+ *    taint. Every row the gate causes is the #1025/#1031 projection: preview
+ *    `<tool> :: persistence`, rule names only, an empty-args binding. That
+ *    holds even with annotations added after the guard that change neither
+ *    decision nor severity (a non-malicious package-vetting finding, an
+ *    "unchecked" note) and with taint escalation of the lifted decision; those
+ *    signals stay on the verdict for policy and the card.
+ *  - `'evidence'`: without the gate the call would have left a value-bearing
+ *    row — sensitive with `auditAllows` on (the #95 recognised-allow row: full
+ *    preview, `matches`, sensitive rule names), or sensitive in a tainted
+ *    session (taint makes it an ask on its own, with normal rows). The normal
+ *    rows are written, with the pre-lift rule names and spans the lift took
+ *    off the verdict put back, so nothing main recorded is lost.
+ *  - `'normal'`: not a lift, or something other than the gate and taint
+ *    changed the decision or severity after the guard (a known-malicious
+ *    package). Unchanged.
+ *
+ * `liftIntact` is whether the verdict still stood at the gate's
+ * `require_approval`/`dangerous` after package vetting, before taint.
+ */
+export type PersistenceAuditProjection = 'normal' | 'evidence' | 'value-free';
+
+export function persistenceAuditProjection(
+  v: { persistenceLift?: PersistenceLiftOriginLike | unknown },
+  ctx: { auditAllows: boolean; tainted: boolean; liftIntact: boolean },
+): PersistenceAuditProjection {
+  const pre = v.persistenceLift as PersistenceLiftOriginLike | undefined;
+  if (!pre || typeof pre !== 'object' || pre.decision !== 'allow') return 'normal';
+  if (pre.severity !== 'benign' && pre.severity !== 'sensitive') return 'normal';
+  if (!ctx.liftIntact) return 'normal';
+  // What the same call would have been without the gate, after taint.
+  const withoutGate = escalateForTaint({
+    decision: 'allow',
+    severity: pre.severity as GuardSeverity,
+    tainted: ctx.tainted,
+  }).decision;
+  if (withoutGate !== 'allow') return 'evidence';
+  if (pre.severity === 'sensitive' && ctx.auditAllows) return 'evidence';
+  return 'value-free';
+}
+
+/**
  * Does the per-agent `autoApprove` list release this verdict?
  *
  * Unchanged for every verdict without an ALL-match signal: one entry matching
@@ -1347,30 +1405,6 @@ export const ALL_MATCH_AUTO_APPROVE_SIGNALS: readonly string[] = ['persistence-r
  * (e.g. `exec`), which releases every dangerous call of that family — keeps
  * working exactly as before.
  */
-// #1259 (Sol round-2 blocker A on #1260): the signals a verdict RAISED by the
-// exec persistence gate can carry. DUPLICATED from tool-action-guard.ts
-// `OPENCLAW_EXEC_PERSISTENCE_LIFT_SIGNALS`; held equal by
-// persistence-audit-canary-1259.test.ts.
-export const PERSISTENCE_LIFT_SIGNALS: readonly string[] = [
-  'persistence-risk', 'opaque-script-invocation', 'opaque-command-substitution',
-  'invalid-tool-input', 'command-evidence-unscannable',
-];
-
-/**
- * A verdict that is on the gated path ONLY because the exec persistence gate
- * raised it: the guard marked it `persistenceLift`, and nothing after the guard
- * (package vetting) added a signal of its own. The call was benign or sensitive
- * by itself, and before the gate it wrote no argument values to the audit, so
- * its rows stay value-free (#1031 discipline). A verdict that was dangerous on
- * its own merits is never marked and keeps its normal rows. Taint escalation
- * changes only the decision, so an escalated lift is still a lift.
- */
-export function isPersistenceLiftOnly(v: { persistenceLift?: unknown; signals?: readonly string[] }): boolean {
-  return v.persistenceLift === true
-    && Array.isArray(v.signals)
-    && v.signals.every(s => PERSISTENCE_LIFT_SIGNALS.includes(s));
-}
-
 export function autoApproveCovers(
   autoApprove: readonly string[],
   v: { family: string; action: string; signals: readonly string[] },
@@ -2265,8 +2299,8 @@ export function createInterceptor(
     };
   }
 
-  /** #1259 (Sol round-2 blocker A): the gated-path base for a verdict the exec
-   *  persistence gate alone raised (`isPersistenceLiftOnly`). Same allow-list
+  /** #1259 (Sol round-2 blocker A): the gated-path base for a verdict whose
+   *  projection is `'value-free'` (`persistenceAuditProjection`). Same allow-list
    *  discipline as {@link benignObservationEntry}: fixed fields, enums, bounded
    *  rule names and dropped key NAMES only. No `summariseToolArgs` preview, no
    *  `matches` spans, no `reviewedScripts`/`expandedSubstitutions`, no
@@ -2276,7 +2310,9 @@ export function createInterceptor(
     return {
       type: 'intercept', tool: toolName,
       severity: v.decision === 'allow' ? 'low' : 'high',
-      firewallResult: 'ACTION_GUARD', threats: ruleNamesOnly(v.signals),
+      // Names only: the verdict's rule names plus the pre-lift ones.
+      firewallResult: 'ACTION_GUARD',
+      threats: ruleNamesOnly([...new Set([...(v.signals ?? []), ...(v.persistenceLift?.signals ?? [])])]),
       anomalyScore: v.decision === 'block' ? 1 : v.decision === 'allow' ? 0.1 : 0.6,
       trustScore: 0, sensitivityLevel: 'INTERNAL', fragmentationScore: null, pipelineDurationMs: 0,
       preview: `${toolName} :: persistence`.slice(0, 200), ts: new Date().toISOString(),
@@ -2431,6 +2467,7 @@ export function createInterceptor(
   async function resolveReadinessGate(
     toolName: string,
     call: CallAuditContext,
+    opts: { valueFree?: boolean } = {},
   ): Promise<{
     whenReady: boolean;
     shadow: boolean;
@@ -2457,9 +2494,12 @@ export function createInterceptor(
       const shadow = resolved.mode === 'shadow';
       // r9 (T5): the notify row is written after `await announce`; it is
       // stamped with THIS call's session, args and pin.
+      // #1259 (Sol P2-2): for a call whose rows are value-free (a persistence
+      // lift of an otherwise unaudited call), the transition row binds empty
+      // args too — same session, same pin, the fixed notice preview.
       let sessionKey: string | undefined;
       try { sessionKey = options?.sessionGuard?.keyFor(call.sessionId) ?? undefined; } catch { /* unkeyed row */ }
-      const notifyCtx: CapturedAuditContext = { sessionKey, args: call.args, readinessPin: pin };
+      const notifyCtx: CapturedAuditContext = { sessionKey, args: opts.valueFree ? {} : call.args, readinessPin: pin };
       if (resolved.tamper) {
         log.warn(`[shieldcortex] ⚠️ enforce-when-ready: readiness tamper signal — ${String(resolved.tamper).slice(0, 300)}. Recorded; run \`shieldcortex doctor\`.`);
       }
@@ -2697,6 +2737,10 @@ export function createInterceptor(
       }
     }
     const vettingAudit = vetting && vetting.audit.length > 0 ? { packageVetting: vetting.audit } : {};
+    // #1259: did the persistence gate's ask survive vetting unchanged? A
+    // known-malicious package re-gates the call on its own merits; a
+    // non-malicious finding changes neither decision nor severity.
+    const liftIntact = v.decision === 'require_approval' && v.severity === 'dangerous' && !(vetting && vetting.malicious);
     const vettingReasons = vetting && !vetting.malicious ? vetting.reasons : undefined;
 
 
@@ -2779,7 +2823,15 @@ export function createInterceptor(
     // evaluation, before any verdict is applied — exactly where the hook does.
     // Every row below is written from `call`, this call's own context
     // (#509 r10) — nothing a call running during this await can touch.
-    const gate = await resolveReadinessGate(context.toolName, call);
+    // #1259 (Sol P2-1, Opus N1): the audit projection for a call the exec
+    // persistence gate raised, decided from its pre-lift verdict — before the
+    // readiness gate, whose transition row is one of this call's rows (P2-2).
+    const persistenceProjection = persistenceAuditProjection(v, {
+      auditAllows: actionGuardCfg.auditAllows !== false,
+      tainted: taint !== null,
+      liftIntact,
+    });
+    const gate = await resolveReadinessGate(context.toolName, call, { valueFree: persistenceProjection === 'value-free' });
 
     if (v.decision === 'allow') {
       // Issue #95: a RECOGNISED allow (the guard evaluated a known operation
@@ -2833,21 +2885,28 @@ export function createInterceptor(
       return;
     }
 
-    // #1259 (Sol round-2 blocker A): a call that is here ONLY because the exec
-    // persistence gate raised it was benign or sensitive on its own. Before the
-    // gate it wrote no argument values to the audit, so every row below (the
-    // watch-only warning, the approval outcomes, the failure-policy and
-    // autoApprove rows, the shadow row) stays value-free: a fixed preview, no
-    // evidence spans, and an arg-free #224 binding. The approval CARD still
-    // shows the command to the operator; only what is persisted changes.
-    const persistenceOnly = isPersistenceLiftOnly(v);
-    const preview = persistenceOnly
+    // #1259: see `persistenceAuditProjection`. `'value-free'` — without the
+    // gate this call would have left no value-bearing row, so every row below
+    // (watch-only warning, approval outcomes, failure-policy, autoApprove,
+    // shadow, card decision, broker) is a fixed preview, rule names only and an
+    // arg-free #224 binding. `'evidence'` — it would have left one, so the
+    // normal rows are written with the pre-lift rule names and spans put back.
+    // The approval CARD is built from the real arguments either way.
+    const valueFree = persistenceProjection === 'value-free';
+    const pre = persistenceProjection === 'evidence' ? v.persistenceLift : undefined;
+    const liftEvidence = pre
+      ? {
+        threats: [...new Set([...v.signals, ...(pre.signals ?? [])])],
+        ...(pre.matches && pre.matches.length > 0 ? { matches: pre.matches } : {}),
+      }
+      : {};
+    const preview = valueFree
       ? `${context.toolName} :: persistence`
       : `${context.toolName} :: ${summariseToolArgs(context.arguments)}`;
-    const base = persistenceOnly
+    const base = valueFree
       ? { ...persistenceLiftAuditBase(context.toolName, v), ...(escalation ? { escalated: escalation } : {}), ...(drift ?? {}) }
-      : { ...guardAuditBase(context.toolName, v, preview), ...vettingAudit, ...(escalation ? { escalated: escalation } : {}), ...(drift ?? {}) };
-    const rowCall: CallAuditContext = persistenceOnly ? { ...call, args: {} } : call;
+      : { ...guardAuditBase(context.toolName, v, preview), ...liftEvidence, ...vettingAudit, ...(escalation ? { escalated: escalation } : {}), ...(drift ?? {}) };
+    const rowCall: CallAuditContext = valueFree ? { ...call, args: {} } : call;
     const severity: Severity = v.severity === 'catastrophic' ? 'critical' : 'high';
 
     // Catastrophic / exfil — hard block, always enforced when the guard is enabled.

@@ -1,16 +1,21 @@
 /**
- * #1259 (Sol round-2 blocker A on #1260) — a call that is gated ONLY because
- * the OpenClaw exec persistence gate raised it writes no argument value to the
- * local audit.
+ * #1259 (Sol blockers on #1260, rounds 2 and 3; Opus N1/N2) — the exec
+ * persistence gate never causes a value-bearing audit row the same call would
+ * not have written without it, and never removes one it would have written.
  *
  * Before the gate, a benign exec (`ls …`) was an unaudited allow, or at most
- * the name-only drift/native-exec row (#1025/#1031). The gate puts the same
- * call on the gated path, where the row normally carries a
+ * the name-only drift/native-exec row (#1025/#1031); a sensitive one wrote the
+ * #95 recognised-allow row (full preview) unless `auditAllows: false`. The gate
+ * puts the same call on the gated path, where a row normally carries a
  * `summariseToolArgs` preview and an #224 `actionKey` built from the command's
- * tokens (dash-prefixed ones kept verbatim). This suite drives the REAL guard,
- * the REAL interceptor and the REAL binding (`attachEnforcementBinding`, the
- * plugin's own `bindAudit` shape) and reads every row as written to the local
- * audit file, the cloud sink and the session-guard index.
+ * tokens (dash-prefixed ones kept verbatim). So the projection is decided from
+ * the PRE-LIFT verdict and `auditAllows` (`persistenceAuditProjection`).
+ *
+ * This suite drives the REAL guard, the REAL interceptor, the REAL binding
+ * (`attachEnforcementBinding`, the plugin's own `bindAudit` shape) and, for the
+ * package case, the REAL vetter (`vetToolCall` against a fixture registry, so
+ * `package-vetting` is the vetter's own annotation). It reads every row as
+ * written to the local audit file, the cloud sink and the session-guard index.
  *
  * A verdict that was dangerous on its own merits keeps its normal row; that is
  * pinned here too, so the value-free treatment cannot quietly widen.
@@ -23,16 +28,15 @@ import path from 'node:path';
 import {
   createInterceptor,
   DEFAULT_CONFIG,
-  isPersistenceLiftOnly,
-  PERSISTENCE_LIFT_SIGNALS,
+  persistenceAuditProjection,
   type InterceptAuditEntry,
+  type ReadinessRuntime,
+  type ResolvedReadinessLike,
 } from '../interceptor.js';
-import {
-  evaluateToolCall,
-  OPENCLAW_EXEC_PERSISTENCE_LIFT_SIGNALS,
-} from '../../../src/defence/iron-dome/tool-action-guard.js';
+import { evaluateToolCall } from '../../../src/defence/iron-dome/tool-action-guard.js';
 import { setNativeHostVersion } from '../../../src/defence/iron-dome/tool-input-schema.js';
 import { attachEnforcementBinding } from '../../../src/defence/iron-dome/enforcement-binding.js';
+import { applyVettingToVerdict, vetToolCall } from '../../../src/defence/iron-dome/package-vetting.js';
 
 // Synthetic; never a real credential. Distinctive so a substring hit is unambiguous.
 const CANARY = 'scCanary1259PqA7wZ3xN8vB2kL6';
@@ -75,18 +79,40 @@ function durableLines(): string[] {
     .flatMap((n) => fs.readFileSync(path.join(auditDir, n), 'utf-8').split('\n').filter(Boolean));
 }
 
-function bound(enforce: boolean, autoApprove: string[] = []) {
+interface BoundOpts {
+  auditAllows?: boolean;
+  readiness?: ReadinessRuntime;
+  tainted?: boolean;
+  vetting?: boolean;
+  broker?: unknown;
+}
+
+function bound(enforce: boolean, autoApprove: string[] = [], o: BoundOpts = {}) {
   const sink: InterceptAuditEntry[] = [];
   const indexed: InterceptAuditEntry[] = [];
   const i = createInterceptor(
     {
       ...DEFAULT_CONFIG,
-      actionGuard: { enabled: true, enforce, autoApprove },
+      actionGuard: {
+        enabled: true, enforce, autoApprove,
+        ...(o.auditAllows === false ? { auditAllows: false } : {}),
+        ...(o.readiness ? { readinessGate: true } : {}),
+      },
       logger: { info: () => {}, warn: () => {} },
     } as never,
     okPipeline as never,
     {
       evaluateToolCall: evaluateToolCall as never,
+      ...(o.readiness ? { readiness: o.readiness } : {}),
+      ...(o.tainted ? { sessionTaint: () => ({ reason: 'injection seen earlier (test)' }) } : {}),
+      ...(o.broker ? { broker: o.broker } : {}),
+      // The REAL vetter against a fixture registry (no network).
+      ...(o.vetting ? {
+        packageVetting: {
+          vet: (tool: string, args: Record<string, unknown>) => vetToolCall(tool, args, { fetchImpl: fixtureRegistry, nowMs: NOW, stateDir: path.join(root, 'vet-state') }),
+          apply: applyVettingToVerdict,
+        },
+      } : {}),
       onAuditEntry: (e: InterceptAuditEntry) => sink.push(e),
       sessionGuard: { keyFor: (id: string | undefined) => (id === SESSION ? KEY : null), index: (e: InterceptAuditEntry) => { indexed.push(e); } },
       bindAudit: (entry: InterceptAuditEntry, args?: Record<string, unknown>) => attachEnforcementBinding(entry, {
@@ -113,6 +139,42 @@ function argsFor(shape: 'durable' | 'background', command = `ls --format=${CANAR
 }
 
 const SHAPES = ['durable', 'background'] as const;
+
+// ── fixture registry for the real vetter ─────────────────────────────────────
+// One npm package whose only release is 11 h old: the vetter's `new-version`
+// finding — substantive, NOT malicious, so it adds `package-vetting` and changes
+// neither decision nor severity (package-vetting.ts `applyVettingToVerdict`).
+const NOW = Date.parse('2026-11-05T12:00:00Z');
+const FRESH = 'fresh-lib';
+const freshTime = new Date(NOW - 11 * 3_600_000).toISOString();
+async function fixtureRegistry(url: string, init?: { method?: string; body?: string }) {
+  const json = (body: unknown, status = 200) => ({ ok: status < 400, status, json: async () => body });
+  if (url === 'https://api.osv.dev/v1/querybatch') {
+    const { queries } = JSON.parse(init!.body!) as { queries: unknown[] };
+    return json({ results: queries.map(() => ({})) });
+  }
+  if (url === 'https://api.osv.dev/v1/query') return json({});
+  if (url === `https://registry.npmjs.org/${FRESH}`) {
+    return json({ 'dist-tags': { latest: '3.5.0' }, versions: { '3.5.0': { name: FRESH, version: '3.5.0' } }, time: { '3.5.0': freshTime } });
+  }
+  if (url === `https://registry.npmjs.org/${FRESH}/3.5.0`) return json({ name: FRESH, version: '3.5.0', time: freshTime });
+  return json({}, 404);
+}
+
+// ── a readiness runtime that reports a chosen resolution ─────────────────────
+const PIN = { adapter: 'openclaw', policy: 'pol-1259' };
+function readinessReporting(resolved: ResolvedReadinessLike): ReadinessRuntime {
+  return {
+    resolve: () => resolved,
+    pin: () => PIN,
+    channelConfigured: () => false,
+    recordReach: () => {},
+    newAttemptId: () => 'attempt-1259',
+    describeDemotion: () => 'demoted (test)',
+    describeStart: () => 'started (test)',
+    announce: async () => null,
+  };
+}
 
 async function settle(p: Promise<unknown>): Promise<'resolved' | 'rejected'> {
   try { await p; return 'resolved'; } catch { return 'rejected'; }
@@ -144,12 +206,10 @@ describe('controls: the leak path is reachable, and the calls are lifted ONLY by
     delete plain.background;
     expect(evaluateToolCall('exec', plain)).toMatchObject({ decision: 'allow', severity: 'benign' });
     const v = evaluateToolCall('exec', argsFor(shape));
-    expect(v).toMatchObject({ decision: 'require_approval', severity: 'dangerous', persistenceLift: true });
-    expect(isPersistenceLiftOnly(v)).toBe(true);
-  });
-
-  it('the interceptor holds the same lift-signal set the guard exports', () => {
-    expect([...PERSISTENCE_LIFT_SIGNALS].sort()).toEqual([...OPENCLAW_EXEC_PERSISTENCE_LIFT_SIGNALS].sort());
+    expect(v).toMatchObject({
+      decision: 'require_approval', severity: 'dangerous',
+      persistenceLift: { decision: 'allow', severity: 'benign', signals: [] },
+    });
   });
 });
 
@@ -217,7 +277,7 @@ describe('a verdict that was dangerous on its own merits keeps its normal row (u
     const v = evaluateToolCall('exec', args);
     expect(v.signals).toEqual(expect.arrayContaining(['file-delete', 'persistence-risk']));
     expect(v.persistenceLift).toBeUndefined();
-    expect(isPersistenceLiftOnly(v)).toBe(false);
+    expect(persistenceAuditProjection(v, { auditAllows: false, tainted: false, liftIntact: true })).toBe('normal');
     const b = bound(false);
     const before = durableLines().length;
     expect(await settle(b.i.handleToolCall({ toolName: 'exec', arguments: args, sessionId: SESSION }))).toBe('resolved');
@@ -226,10 +286,255 @@ describe('a verdict that was dangerous on its own merits keeps its normal row (u
     expect(warn).toBeDefined();
     expect(warn!.preview).toContain(CANARY);
   });
+});
 
-  it('isPersistenceLiftOnly is false once a signal outside the lift set rides on the verdict', () => {
-    expect(isPersistenceLiftOnly({ persistenceLift: true, signals: ['persistence-risk'] })).toBe(true);
-    expect(isPersistenceLiftOnly({ persistenceLift: true, signals: ['persistence-risk', 'package-advisory'] })).toBe(false);
-    expect(isPersistenceLiftOnly({ signals: ['persistence-risk'] })).toBe(false);
+// ── Sol P2-1 / Opus N1: the projection follows the PRE-LIFT verdict ─────────
+
+describe('persistenceAuditProjection: decided from the pre-lift verdict, auditAllows and taint', () => {
+  const lift = (severity: 'benign' | 'sensitive') => ({ persistenceLift: { decision: 'allow', severity, signals: [] } });
+  it.each([
+    ['benign, auditAllows on', 'benign', true, false, true, 'value-free'],
+    ['benign, auditAllows off', 'benign', false, false, true, 'value-free'],
+    ['benign, tainted (taint leaves benign alone)', 'benign', true, true, true, 'value-free'],
+    ['sensitive, auditAllows on (#95 row)', 'sensitive', true, false, true, 'evidence'],
+    ['sensitive, auditAllows off', 'sensitive', false, false, true, 'value-free'],
+    ['sensitive, auditAllows off, tainted (taint asks on its own)', 'sensitive', false, true, true, 'evidence'],
+    ['re-gated after the guard (malicious package)', 'benign', true, false, false, 'normal'],
+  ] as const)('%s', (_l, sev, auditAllows, tainted, liftIntact, want) => {
+    expect(persistenceAuditProjection(lift(sev), { auditAllows, tainted, liftIntact })).toBe(want);
+  });
+  it('no lift → normal', () => {
+    expect(persistenceAuditProjection({}, { auditAllows: false, tainted: false, liftIntact: true })).toBe('normal');
+  });
+});
+
+describe.each(SHAPES)('%s + a non-malicious package-vetting finding from the REAL vetter', (shape) => {
+  it('benign npx call: watch-only and enforce rows are value-free; the vetting signal stays on the verdict', async () => {
+    const args = argsFor(shape, `npx ${FRESH} --label=${CANARY}`);
+    const plain = { ...args }; delete plain.durable; delete plain.background;
+    expect(evaluateToolCall('exec', plain)).toMatchObject({ decision: 'allow', severity: 'benign' });
+
+    const w = bound(false, [], { vetting: true });
+    const before = durableLines().length;
+    expect(await settle(w.i.handleToolCall({ toolName: 'exec', arguments: args, sessionId: SESSION }))).toBe('resolved');
+    const { lines, rows } = rowsSince(before, w);
+    const warn = rows.find((r) => r.outcome === 'warned')!;
+    expect(warn.preview).toBe('exec :: persistence');
+    expect(warn.threats).toEqual(expect.arrayContaining(['persistence-risk', 'package-vetting']));
+    expect(warn.packageVetting).toBeUndefined();
+    expectNoCanary(lines, w);
+    for (const l of lines) expect(l).not.toContain(FRESH);
+
+    const e = bound(true, [], { vetting: true });
+    const before2 = durableLines().length;
+    let prompt = '';
+    expect(await settle(e.i.handleToolCall({
+      toolName: 'exec', arguments: args, sessionId: SESSION,
+      requireApproval: async (p: string) => { prompt = p; return true; },
+    }))).toBe('resolved');
+    // The card still carries the vetting reason (policy and the card keep it).
+    expect(prompt).toContain('published 11 h ago');
+    const r2 = rowsSince(before2, e);
+    expect(r2.rows.find((r) => r.outcome === 'approved')!.preview).toBe('exec :: persistence');
+    expectNoCanary(r2.lines, e);
+  });
+
+  it('sensitive install, auditAllows:false (main wrote no row): value-free', async () => {
+    const args = argsFor(shape, `npm install ${FRESH} --tag-note=${CANARY}`);
+    const b = bound(false, [], { vetting: true, auditAllows: false });
+    const before = durableLines().length;
+    expect(await settle(b.i.handleToolCall({ toolName: 'exec', arguments: args, sessionId: SESSION }))).toBe('resolved');
+    const { lines, rows } = rowsSince(before, b);
+    expect(rows.find((r) => r.outcome === 'warned')!.preview).toBe('exec :: persistence');
+    expectNoCanary(lines, b);
+  });
+
+  it('sensitive install, auditAllows on (main wrote the #95 row): the normal evidence is kept', async () => {
+    const args = argsFor(shape, `npm install ${FRESH} --tag-note=${CANARY}`);
+    const b = bound(false, [], { vetting: true });
+    const before = durableLines().length;
+    expect(await settle(b.i.handleToolCall({ toolName: 'exec', arguments: args, sessionId: SESSION }))).toBe('resolved');
+    const warn = rowsSince(before, b).rows.find((r) => r.outcome === 'warned')!;
+    expect(warn.preview).toContain(CANARY);
+    expect(warn.threats).toEqual(expect.arrayContaining(['persistence-risk', 'package-vetting', 'local-package-install']));
+    expect(warn.packageVetting?.[0]).toMatchObject({ name: FRESH, kinds: ['new-version'] });
+  });
+});
+
+describe.each(SHAPES)('%s + a sensitive command (`mv`) on a 2026.12.10 host', (shape) => {
+  const args = () => argsFor(shape, `mv --suffix=${CANARY} a.txt b.txt`);
+
+  it('the pre-lift verdict is sensitive and recorded on the lift', () => {
+    expect(evaluateToolCall('exec', args()).persistenceLift).toMatchObject({ decision: 'allow', severity: 'sensitive', signals: ['move-or-copy'] });
+  });
+
+  it('auditAllows on: main-equivalent evidence (full preview, sensitive rule name) on watch-only and enforce rows', async () => {
+    // What main wrote for the same call without the field: the #95 row.
+    const plain = args(); delete plain.durable; delete plain.background;
+    const m = bound(false);
+    const mBefore = durableLines().length;
+    await settle(m.i.handleToolCall({ toolName: 'exec', arguments: plain, sessionId: SESSION }));
+    const mainRow = rowsSince(mBefore, m).rows.find((r) => r.outcome === 'allowed')!;
+    expect(mainRow.preview).toContain(CANARY);
+    expect(mainRow.threats).toContain('move-or-copy');
+
+    const w = bound(false);
+    const before = durableLines().length;
+    await settle(w.i.handleToolCall({ toolName: 'exec', arguments: args(), sessionId: SESSION }));
+    const warn = rowsSince(before, w).rows.find((r) => r.outcome === 'warned')!;
+    // Main's preview, plus the persistence field the call also carries.
+    expect(warn.preview.startsWith(mainRow.preview)).toBe(true);
+    expect(warn.threats).toEqual(expect.arrayContaining(['persistence-risk', 'move-or-copy']));
+    expect(String(mainRow.actionKey)).toContain(CANARY);
+    expect(String(warn.actionKey)).toContain(CANARY);
+
+    const e = bound(true);
+    const before2 = durableLines().length;
+    await settle(e.i.handleToolCall({ toolName: 'exec', arguments: args(), sessionId: SESSION, requireApproval: async () => false }));
+    const denied = rowsSince(before2, e).rows.find((r) => r.outcome === 'denied')!;
+    expect(denied.preview.startsWith(mainRow.preview)).toBe(true);
+    expect(denied.threats).toContain('move-or-copy');
+  });
+
+  it('auditAllows off: value-free on watch-only and enforce rows', async () => {
+    const w = bound(false, [], { auditAllows: false });
+    const before = durableLines().length;
+    await settle(w.i.handleToolCall({ toolName: 'exec', arguments: args(), sessionId: SESSION }));
+    const r = rowsSince(before, w);
+    const warn = r.rows.find((x) => x.outcome === 'warned')!;
+    expect(warn.preview).toBe('exec :: persistence');
+    // Rule names may ride along — names only.
+    expect(warn.threats).toEqual(expect.arrayContaining(['persistence-risk', 'move-or-copy']));
+    expectNoCanary(r.lines, w);
+
+    const e = bound(true, [], { auditAllows: false });
+    const before2 = durableLines().length;
+    await settle(e.i.handleToolCall({ toolName: 'exec', arguments: args(), sessionId: SESSION, requireApproval: async () => true }));
+    const r2 = rowsSince(before2, e);
+    expect(r2.rows.find((x) => x.outcome === 'approved')!.preview).toBe('exec :: persistence');
+    expectNoCanary(r2.lines, e);
+  });
+
+  it('auditAllows off but the session is tainted (taint alone makes it an ask): evidence kept', async () => {
+    const e = bound(true, [], { auditAllows: false, tainted: true });
+    const before = durableLines().length;
+    await settle(e.i.handleToolCall({ toolName: 'exec', arguments: args(), sessionId: SESSION, requireApproval: async () => false }));
+    const rows = rowsSince(before, e).rows;
+    expect(rows.find((x) => x.outcome === 'denied' || x.outcome === 'auto_denied')!.preview).toContain(CANARY);
+  });
+});
+
+// ── Sol P2-2 + Opus N2: enforce-when-ready, card decision and broker rows ───
+
+describe.each(SHAPES)('a benign %s exec under enforce-when-ready writes no value in ANY row', (shape) => {
+  it.each([
+    ['start (shadow)', { mode: 'shadow', transition: null, started: true } as ResolvedReadinessLike, 'start'],
+    ['promote', { mode: 'enforcing', transition: 'promote' } as ResolvedReadinessLike, 'promote'],
+    ['demote (shadow)', { mode: 'shadow', transition: 'demote', demotionReason: 'test' } as ResolvedReadinessLike, 'demote'],
+  ])('%s: the transition notify row keeps session and pin, binds no args', async (_l, resolved, which) => {
+    const b = bound(true, [], { readiness: readinessReporting(resolved) });
+    const before = durableLines().length;
+    await settle(b.i.handleToolCall({ toolName: 'exec', arguments: argsFor(shape), sessionId: SESSION, requireApproval: async () => true }));
+    const { lines, rows } = rowsSince(before, b);
+    const notify = rows.find((r) => r.action === 'notify')!;
+    expect(notify).toBeDefined();
+    expect(notify.readinessTransition).toBe(which);
+    expect(notify.preview).toBe(`exec :: readiness ${which} notice`);
+    expect(notify.readinessPin).toEqual(PIN);
+    expect(String(notify.actionKey)).not.toContain(CANARY);
+    expect(b.indexed.some((r) => r.action === 'notify')).toBe(true);
+    if (resolved.mode === 'shadow') {
+      const shadow = rows.find((r) => (r as Record<string, unknown>).shadow === true)!;
+      expect(shadow).toBeDefined();
+      expect(shadow.preview).toBe('exec :: persistence');
+      expect(shadow.readinessPin).toEqual(PIN);
+    }
+    expectNoCanary(lines, b);
+  });
+
+  it('control: a dangerous call that triggers a transition still binds its args to the notify row (unchanged)', async () => {
+    const b = bound(true, [], { readiness: readinessReporting({ mode: 'shadow', transition: null, started: true }) });
+    const before = durableLines().length;
+    await settle(b.i.handleToolCall({ toolName: 'exec', arguments: argsFor(shape, `git push --force --repo=${CANARY}`), sessionId: SESSION }));
+    const notify = rowsSince(before, b).rows.find((r) => r.action === 'notify')!;
+    expect(String(notify.actionKey)).toContain(CANARY);
+  });
+
+  it('card decisionAudit (#372) row is value-free', async () => {
+    const b = bound(true);
+    const card = await b.i.handleToolCall({
+      toolName: 'exec', arguments: argsFor(shape), sessionId: SESSION,
+      requireApproval: async () => { const e = new Error('ShieldCortex approval required'); e.name = 'TypedApprovalRequest'; throw e; },
+    }).then(() => null, (e: unknown) => e as Error & { decisionAudit?: (o: string) => void });
+    expect(card?.name).toBe('TypedApprovalRequest');
+    expect(typeof card!.decisionAudit).toBe('function');
+    const before = durableLines().length;
+    card!.decisionAudit!('approved_once');
+    const { lines, rows } = rowsSince(before, b);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.preview).toBe('exec :: persistence');
+    expectNoCanary(lines, b);
+  });
+
+  it('broker rows (a broker that pre-clears everything, unattended) are value-free', async () => {
+    const broker = {
+      config: { enabled: true, allowPreClear: true, preClearConfidence: 0, judgeTimeoutMs: 10, approvalTimeoutMs: { sensitive: 10, dangerous: 10 } },
+      runJudge: async () => null,
+      brokerDecision: () => ({
+        outcome: 'pre_clear' as const, reason: 'forced pre-clear (test)', canAutoApproveOnTimeout: true,
+        audit: { outcome: 'pre_clear', judgeAssessment: 'benign', judgeConfidence: 1, injectionSuspected: false, inContext: true, reason: 'forced pre-clear (test)' },
+      }),
+      timeoutOutcome: () => 'approve' as const,
+    };
+    const b = bound(true, [], { broker });
+    const before = durableLines().length;
+    await settle(b.i.handleToolCall({ toolName: 'exec', arguments: argsFor(shape), sessionId: SESSION }));
+    const { lines, rows } = rowsSince(before, b);
+    expect(rows.length).toBeGreaterThan(0);
+    for (const r of rows) expect(r.preview).toBe('exec :: persistence');
+    expectNoCanary(lines, b);
+  });
+});
+
+// Opus N1: the lifted ask drops the lower-tier spans; `'evidence'` puts back
+// what main's #95 row held. A folded Python script whose only dangerous text is
+// data (`'sudo reboot'` in a literal, the script shells out elsewhere) is the
+// guard's sensitive exit WITH spans; the canary is the script's file name, so
+// it reaches the row only through those spans and the preview.
+describe.each(SHAPES)('%s + a sensitive verdict that carries evidence spans', (shape) => {
+  function scriptCall() {
+    const dir = path.join(root, 'work');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${CANARY}.py`), "import subprocess\nWARN = 'sudo reboot'\nsubprocess.run(['ls'])\n");
+    return { command: `python3 ./${CANARY}.py`, workdir: dir, ...(shape === 'durable' ? { durable: true } : { background: true }) };
+  }
+
+  it('auditAllows on: the spans main recorded are on the lifted row', async () => {
+    const args = scriptCall();
+    const plain: Record<string, unknown> = { ...args }; delete plain.durable; delete plain.background;
+    const m = bound(false);
+    const mBefore = durableLines().length;
+    await settle(m.i.handleToolCall({ toolName: 'exec', arguments: plain, sessionId: SESSION }));
+    const mainRow = rowsSince(mBefore, m).rows.find((r) => r.outcome === 'allowed')!;
+    expect(mainRow.threats).toContain('privilege-escalation');
+    expect(JSON.stringify(mainRow.matches)).toContain(CANARY);
+
+    const w = bound(false);
+    const before = durableLines().length;
+    await settle(w.i.handleToolCall({ toolName: 'exec', arguments: args, sessionId: SESSION }));
+    const warn = rowsSince(before, w).rows.find((r) => r.outcome === 'warned')!;
+    expect(warn.threats).toEqual(expect.arrayContaining(['persistence-risk', 'privilege-escalation']));
+    expect(warn.matches).toEqual(mainRow.matches);
+  });
+
+  it('auditAllows off: value-free — no spans, no canary', async () => {
+    const w = bound(false, [], { auditAllows: false });
+    const before = durableLines().length;
+    await settle(w.i.handleToolCall({ toolName: 'exec', arguments: scriptCall(), sessionId: SESSION }));
+    const r = rowsSince(before, w);
+    const warn = r.rows.find((x) => x.outcome === 'warned')!;
+    expect(warn.preview).toBe('exec :: persistence');
+    expect(warn.matches).toBeUndefined();
+    expectNoCanary(r.lines, w);
   });
 });

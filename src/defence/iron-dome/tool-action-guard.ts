@@ -64,6 +64,16 @@ export type ToolFamily =
   | 'memory'
   | 'unknown';
 
+/** #1259 — the verdict the exec persistence gate raised, as it stood before. */
+export interface PersistenceLiftOrigin {
+  decision: 'allow';
+  severity: 'benign' | 'sensitive';
+  /** The pre-lift rule names (lower-tier names are not lifted onto the ask). */
+  signals: string[];
+  /** The pre-lift #192 evidence spans, which the lifted ask drops. */
+  matches?: ToolGuardVerdict['matches'];
+}
+
 export interface ToolGuardVerdict {
   decision: ToolGuardDecision;
   severity: ToolGuardSeverity;
@@ -136,14 +146,16 @@ export interface ToolGuardVerdict {
    */
   nativeExec?: NativeExecObservation;
   /**
-   * #1259 — present (always `true`) when the OpenClaw exec persistence gate
-   * RAISED this verdict from below `require_approval`/`dangerous`: the call was
-   * benign or sensitive on its own, and only `durable`/`background` put it in
-   * front of an operator. Never read by any decision code. The OpenClaw
-   * interceptor uses it to keep such a row value-free, because before the gate
-   * the same benign call wrote no argument values to the audit.
+   * #1259 — present only when the OpenClaw exec persistence gate RAISED this
+   * verdict from an `allow` (benign or sensitive): on its own merits the call
+   * would have run, and only `durable`/`background` put it in front of an
+   * operator. It records the PRE-LIFT verdict — decision, severity, the
+   * lower-tier rule names and evidence spans the lift took off the verdict —
+   * so the OpenClaw interceptor can write exactly the audit evidence the same
+   * call would have left without the gate (see `persistenceAuditProjection`).
+   * Never read by any decision code.
    */
-  persistenceLift?: true;
+  persistenceLift?: PersistenceLiftOrigin;
   /**
    * #1065 Phase 2 PR 1 — SHADOW-ONLY effect record from the command model
    * (`command-model/effects.ts`). Attached after the decision is final, only
@@ -9282,6 +9294,19 @@ function withExecPersistence(
     // text only. A benign verdict's reason ("no dangerous signal detected")
     // says nothing worth carrying.
     const lifted = v.severity !== 'benign' && v.reason ? `; lower-tier finding kept as text: ${v.reason}` : '';
+    // The pre-lift verdict, for the audit projection only. Recorded only from
+    // an `allow` (every guard `require_approval` is already `dangerous`, so
+    // nothing else can be outranked here — this keeps that true by
+    // construction rather than by survey).
+    const origin: PersistenceLiftOrigin | undefined =
+      v.decision === 'allow' && (v.severity === 'benign' || v.severity === 'sensitive')
+        ? {
+          decision: 'allow',
+          severity: v.severity,
+          signals: [...v.signals],
+          ...(v.matches && v.matches.length > 0 ? { matches: v.matches } : {}),
+        }
+        : undefined;
     return {
       ...rest,
       decision: ask.decision,
@@ -9289,7 +9314,7 @@ function withExecPersistence(
       action: ask.action,
       reason: `${ask.reason}${lifted}`,
       signals: [...new Set([...ask.signals, ...carried])],
-      persistenceLift: true,
+      ...(origin ? { persistenceLift: origin } : {}),
     };
   }
   return {
@@ -9643,19 +9668,6 @@ interface ExpandedSurface {
  *  tier carries them (see `opaqueSignals`), so they ride across a merge of
  *  two surfaces whatever tier wins. */
 const OPAQUE_SIGNALS = new Set(['opaque-script-invocation', 'opaque-command-substitution']);
-
-/**
- * #1259 — every signal a verdict RAISED by the exec persistence gate can carry:
- * the persistence signal plus the scan-gap and unscannable codes it keeps
- * (`withExecPersistence`). Defined here, after both sets, because a top-level
- * read of them earlier in the file would run before they exist. The OpenClaw
- * interceptor holds a copy (`PERSISTENCE_LIFT_SIGNALS`) and writes a lifted
- * row value-free only while the verdict's signals stay inside this set, so a
- * signal added after the guard (package vetting) restores the normal row.
- */
-export const OPENCLAW_EXEC_PERSISTENCE_LIFT_SIGNALS: readonly string[] = [
-  OPENCLAW_EXEC_PERSISTENCE_SIGNAL, ...OPAQUE_SIGNALS, ...UNSCANNABLE_SIGNALS,
-];
 
 /**
  * Merge the typed-surface verdict with the expanded-surface verdict of the
