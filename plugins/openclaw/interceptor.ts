@@ -1319,6 +1319,46 @@ function isPromptOnlyVerdict(signals: readonly string[] | undefined): boolean {
   return Array.isArray(signals) && signals.some(s => PROMPT_ONLY_SIGNALS.includes(s));
 }
 
+// #1259 (Sol P1a on #1260): signals for which `autoApprove` is ALL-match
+// rather than any-match. DUPLICATED from tool-action-guard.ts
+// `OPENCLAW_EXEC_PERSISTENCE_SIGNAL` (this plugin does not import the guard
+// module); held equal by openclaw-exec-durable-title.test.ts. The exec
+// persistence gate ADDS this signal beside whatever the command itself
+// triggered, so under any-match a grant for persistence alone would release a
+// separate, ungranted command risk — and a grant for the command's risk would
+// silently cover persistence it never named. That gate is the only emitter.
+export const ALL_MATCH_AUTO_APPROVE_SIGNALS: readonly string[] = ['persistence-risk'];
+
+/**
+ * Does the per-agent `autoApprove` list release this verdict?
+ *
+ * Unchanged for every verdict without an ALL-match signal: one entry matching
+ * the family, the action or any signal (exact or substring) releases it.
+ *
+ * For a verdict carrying one, the shipped broker's rule (every signal must be
+ * covered, approval-broker.ts `brokerDecision`) applies instead: EVERY signal
+ * must be matched by some entry. The action is not accepted in place of a
+ * signal, because on a merged verdict it names the command's risk only. The one
+ * broad grant the policy already has — an entry matching the verdict's FAMILY
+ * (e.g. `exec`), which releases every dangerous call of that family — keeps
+ * working exactly as before.
+ */
+export function autoApproveCovers(
+  autoApprove: readonly string[],
+  v: { family: string; action: string; signals: readonly string[] },
+): boolean {
+  const entries = autoApprove.map(a => String(a).toLowerCase());
+  const covered = (item: unknown): boolean => {
+    const h = String(item).toLowerCase();
+    return entries.some(n => h === n || h.includes(n));
+  };
+  const signals = Array.isArray(v.signals) ? v.signals : [];
+  if (signals.some(s => ALL_MATCH_AUTO_APPROVE_SIGNALS.includes(s))) {
+    return covered(v.family) || signals.every(covered);
+  }
+  return [v.family, v.action, ...signals].some(covered);
+}
+
 /** A self-protection signal the WS2 fallback scan matches over EVERY row, or null.
  *  Exported so the regression suite drives the capped entry point itself. */
 export function fallbackSelfProtectionMatch(args: Record<string, unknown> | undefined, toolName?: string): string | null {
@@ -2815,12 +2855,7 @@ export function createInterceptor(
     const promptOnly = isPromptOnlyVerdict(v.signals);
     const autoApprove = actionGuardCfg.autoApprove ?? [];
     if (autoApprove.length > 0 && !unscannedBlock && !selfProtected && !promptOnly && !taintMintedBlock) {
-      const hay = [v.family, v.action, ...v.signals].map(s => String(s).toLowerCase());
-      const matched = autoApprove.some(a => {
-        const n = a.toLowerCase();
-        return hay.some(h => h === n || h.includes(n));
-      });
-      if (matched) {
+      if (autoApproveCovers(autoApprove, v)) {
         emitAudit({ ...base, action: 'require_approval', outcome: 'approved' }, call);
         return;
       }
