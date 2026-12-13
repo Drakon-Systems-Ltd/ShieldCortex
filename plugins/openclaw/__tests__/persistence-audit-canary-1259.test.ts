@@ -140,6 +140,12 @@ function argsFor(shape: 'durable' | 'background', command = `ls --format=${CANAR
 
 const SHAPES = ['durable', 'background'] as const;
 
+/** The #224 action key the real binding gives `exec` with no arguments at all. */
+const EMPTY_ARGS_ACTION_KEY = () => attachEnforcementBinding({ tool: 'exec' }, {
+  plane: 'action_guard', hookName: 'before_tool_call', pluginId: 'shieldcortex-realtime',
+  tool: 'exec', args: {}, home: root,
+}).actionKey;
+
 // ── fixture registry for the real vetter ─────────────────────────────────────
 // One npm package whose only release is 11 h old: the vetter's `new-version`
 // finding — substantive, NOT malicious, so it adds `package-vetting` and changes
@@ -147,13 +153,27 @@ const SHAPES = ['durable', 'background'] as const;
 const NOW = Date.parse('2026-11-05T12:00:00Z');
 const FRESH = 'fresh-lib';
 const freshTime = new Date(NOW - 11 * 3_600_000).toISOString();
+// And one package OSV lists as known malicious (a synthetic MAL- id): the
+// vetter turns that into a catastrophic block on its own merits.
+const MAL = 'evil-lib';
+const MAL_ID = 'MAL-2026-90001';
+const malTime = new Date(NOW - 40 * 24 * 3_600_000).toISOString();
 async function fixtureRegistry(url: string, init?: { method?: string; body?: string }) {
   const json = (body: unknown, status = 200) => ({ ok: status < 400, status, json: async () => body });
+  const malVuln = { vulns: [{ id: MAL_ID, modified: '2026-11-05T00:00:00Z' }] };
   if (url === 'https://api.osv.dev/v1/querybatch') {
-    const { queries } = JSON.parse(init!.body!) as { queries: unknown[] };
-    return json({ results: queries.map(() => ({})) });
+    const { queries } = JSON.parse(init!.body!) as { queries: Array<{ package: { name: string } }> };
+    return json({ results: queries.map((q) => (q.package.name === MAL ? malVuln : {})) });
   }
-  if (url === 'https://api.osv.dev/v1/query') return json({});
+  if (url === 'https://api.osv.dev/v1/query') {
+    const q = JSON.parse(init!.body!) as { package: { name: string } };
+    return json(q.package.name === MAL ? malVuln : {});
+  }
+  if (url.startsWith('https://api.osv.dev/v1/vulns/')) return json({ id: MAL_ID, aliases: [] });
+  if (url === `https://registry.npmjs.org/${MAL}`) {
+    return json({ 'dist-tags': { latest: '1.0.3' }, versions: { '1.0.3': { name: MAL, version: '1.0.3' } }, time: { '1.0.3': malTime } });
+  }
+  if (url === `https://registry.npmjs.org/${MAL}/1.0.3`) return json({ name: MAL, version: '1.0.3', time: malTime });
   if (url === `https://registry.npmjs.org/${FRESH}`) {
     return json({ 'dist-tags': { latest: '3.5.0' }, versions: { '3.5.0': { name: FRESH, version: '3.5.0' } }, time: { '3.5.0': freshTime } });
   }
@@ -441,6 +461,8 @@ describe.each(SHAPES)('a benign %s exec under enforce-when-ready writes no value
     expect(notify.readinessTransition).toBe(which);
     expect(notify.preview).toBe(`exec :: readiness ${which} notice`);
     expect(notify.readinessPin).toEqual(PIN);
+    expect(notify.sessionKey).toBe(KEY);
+    expect(notify.actionKey).toBe(EMPTY_ARGS_ACTION_KEY());
     expect(String(notify.actionKey)).not.toContain(CANARY);
     expect(b.indexed.some((r) => r.action === 'notify')).toBe(true);
     if (resolved.mode === 'shadow') {
@@ -536,5 +558,43 @@ describe.each(SHAPES)('%s + a sensitive verdict that carries evidence spans', (s
     expect(warn.preview).toBe('exec :: persistence');
     expect(warn.matches).toBeUndefined();
     expectNoCanary(r.lines, w);
+  });
+});
+
+// Sol P2 / Opus N1 at 824f277c: a lifted call that something else re-gates
+// (here the REAL vetter finding a known-malicious package) is `'normal'`; its
+// terminal row must still carry the pre-lift evidence main's row had.
+describe.each(SHAPES)('%s + a sensitive install of a known-malicious package (REAL vetter)', (shape) => {
+  it('the denial row keeps `local-package-install` and the spans main wrote; the block is unchanged', async () => {
+    const withField = argsFor(shape, `npm install ${MAL} --tag-note=${CANARY}`);
+    const plain: Record<string, unknown> = { ...withField }; delete plain.durable; delete plain.background;
+    expect(evaluateToolCall('exec', plain)).toMatchObject({ decision: 'allow', severity: 'sensitive', signals: ['local-package-install'] });
+
+    const deny = async (args: Record<string, unknown>) => {
+      const b = bound(true, [], { vetting: true });
+      const before = durableLines().length;
+      let asked = 0;
+      const settled = await settle(b.i.handleToolCall({
+        toolName: 'exec', arguments: args, sessionId: SESSION,
+        requireApproval: async () => { asked += 1; return true; },
+      }));
+      expect(settled).toBe('rejected');
+      expect(asked).toBe(0);
+      const rows = rowsSince(before, b).rows.filter((r) => r.outcome === 'auto_denied');
+      expect(rows).toHaveLength(1);
+      return rows[0]!;
+    };
+    const mainRow = await deny(plain);
+    const liftedRow = await deny(withField);
+
+    for (const row of [mainRow, liftedRow]) {
+      expect(row.severity).toBe('critical');
+      expect(row.threats).toEqual(expect.arrayContaining(['local-package-install', 'package-vetting', 'known-malicious-package']));
+      expect(row.packageVetting?.[0]).toMatchObject({ name: MAL, kinds: ['malicious'] });
+    }
+    expect(liftedRow.threats).toContain('persistence-risk');
+    expect(liftedRow.matches).toEqual(mainRow.matches);
+    // The full row, as main writes it: main's preview plus the persistence field.
+    expect(liftedRow.preview.startsWith(mainRow.preview)).toBe(true);
   });
 });

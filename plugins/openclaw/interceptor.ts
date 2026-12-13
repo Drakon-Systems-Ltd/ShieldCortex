@@ -1365,7 +1365,8 @@ export const ALL_MATCH_AUTO_APPROVE_SIGNALS: readonly string[] = ['persistence-r
  *    off the verdict put back, so nothing main recorded is lost.
  *  - `'normal'`: not a lift, or something other than the gate and taint
  *    changed the decision or severity after the guard (a known-malicious
- *    package). Unchanged.
+ *    package). Normal rows; on a lifted verdict the pre-lift rule names and
+ *    spans are put back too, as for `'evidence'`, so the row matches main's.
  *
  * `liftIntact` is whether the verdict still stood at the gate's
  * `require_approval`/`dangerous` after package vetting, before taint.
@@ -2891,13 +2892,17 @@ export function createInterceptor(
     // shadow, card decision, broker) is a fixed preview, rule names only and an
     // arg-free #224 binding. `'evidence'` — it would have left one, so the
     // normal rows are written with the pre-lift rule names and spans put back.
+    // That also holds for `'normal'` on a lifted verdict (Sol P2 / Opus N1 at
+    // 824f277c): a call re-gated after the guard — a known-malicious package —
+    // keeps the lower-tier names and spans main's row had. Audit row only: the
+    // live verdict, its signals and the decision are untouched.
     // The approval CARD is built from the real arguments either way.
     const valueFree = persistenceProjection === 'value-free';
-    const pre = persistenceProjection === 'evidence' ? v.persistenceLift : undefined;
+    const pre = !valueFree ? v.persistenceLift : undefined;
     const liftEvidence = pre
       ? {
         threats: [...new Set([...v.signals, ...(pre.signals ?? [])])],
-        ...(pre.matches && pre.matches.length > 0 ? { matches: pre.matches } : {}),
+        ...(pre.matches && pre.matches.length > 0 ? { matches: [...(v.matches ?? []), ...pre.matches] } : {}),
       }
       : {};
     const preview = valueFree
