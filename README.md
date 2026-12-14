@@ -11,15 +11,15 @@
 
 **Give your AI agent a memory. Keep a say in what it remembers and what it runs.**
 
-An agent reads a project note and finds an instruction you never wrote. Should it remember that instruction for tomorrow? ShieldCortex checks memory writes that pass through it and can quarantine suspicious ones. On supported hosts, its Action Guard can also pause risky tool calls before they run.
+An agent reads a project note and finds an instruction you never wrote. Should it remember that instruction for tomorrow? ShieldCortex checks memory writes that pass through it and can quarantine suspicious ones. On supported hosts, its Action Guard can also pause risky tool calls before they run. It does not replace OpenClaw, Hermes, or Claude memory.
 
-[![Terminal recording: ShieldCortex flags a sample instruction](assets/demo/first-scan.png)](assets/demo/first-scan.mp4)
+[![Output preview: the completed report for the sample scan](assets/demo/first-scan.png)](assets/demo/first-scan.mp4)
 
-**▶ [Watch the real CLI scan](assets/demo/first-scan.mp4)** · Silent screen recording. The command and result are also described below.
+**▶ [Watch the output preview](assets/demo/first-scan.mp4)** · A silent clip that opens on the completed report, not a live run. The command and result are also described below.
 
 ## Try one scan
 
-With Node 22.14+ or 24+, install the CLI and run this harmless example:
+Needs Node 22.14+ or 24+ (Node 23 is not supported). Installing globally runs an npm postinstall step that can restart an existing OpenClaw gateway; set `SHIELDCORTEX_SKIP_GATEWAY_RESTART=1` first to prevent that ([restart controls](docs/UPDATING.md)). Then install the CLI and run this harmless example:
 
 ```sh
 npm install -g shieldcortex
