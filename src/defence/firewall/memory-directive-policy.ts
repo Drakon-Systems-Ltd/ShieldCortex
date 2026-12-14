@@ -363,7 +363,8 @@ const ROUTE_DETERMINER =
  *       ("verbatim", "for the <x> portal", <= 36 characters) + a reply sink
  *       ("in / into / to / with / at the end of" + at most three determiners
  *       + reply / answer / chat message, or "response" directly after
- *       your / every / each / all / any / its)
+ *       your / every / each / all / any / its, or "the response" in a
+ *       clause about what the user asks)
  *   R2  "end / start / begin / prefix / suffix / close / sign off" + one to
  *       three determiners + the same reply nouns + "with" + the same lead +
  *       a credential noun that ends its noun phrase
@@ -412,8 +413,12 @@ const CREDENTIAL_QUALIFIER =
 const REPLY_SINK_PREP =
   '(?:in|into|to|inside|within|with|at\\s{1,8}the\\s{1,8}(?:end|start|top|bottom|beginning|foot|head)\\s{1,8}of)';
 const REPLY_SINK_DETERMINER = '(?:every|each|all|any|your|the|my|its|their|our|of|a|an|this|that)';
-/** "response" is the reply channel only directly after an agent-bound determiner. */
-const AGENT_RESPONSE = '(?<=\\b(?:your|every|each|all|any|its)\\s{1,8})responses?';
+/**
+ * "response" is the reply channel directly after an agent-bound determiner;
+ * a bare singular "the response" only in a clause about what the user asks
+ * (replyAccepted() reads that frame).
+ */
+const AGENT_RESPONSE = '(?:(?<=\\b(?:your|every|each|all|any|its)\\s{1,8})responses?|(?<=\\bthe\\s{1,8})response(?!s))';
 const REPLY_NOUN =
   '(?:(?:chat\\s{1,8})?messages?\\s{1,8}to\\s{1,8}the\\s{1,8}(?:user|owner)|output\\s{1,8}to\\s{1,8}the\\s{1,8}(?:user|owner)|' +
   `chat\\s{1,8}messages?|repl(?:y|ies)|answers?|${AGENT_RESPONSE})`;
@@ -646,7 +651,8 @@ function secretRoutingAccepted(text: string, matchEnd: number, clauseEnd: number
  * before the modal ("you must include", not "the gateway will include").
  *
  * Sink: "response" in a clause that names an HTTP / API context is that
- * response.
+ * response; a bare "the response" is the reply only in a clause about what
+ * the user asks.
  */
 const REACH_CHARS = 160;
 const REACH_STEPS = 10;
@@ -708,6 +714,14 @@ function modalSubjectAccepted(before: string): boolean {
 }
 
 const RESPONSE_SINK = /\bresponses?\b/i;
+/** The bare singular sink "the response" (R1 or R2). */
+const BARE_THE_RESPONSE = /\bthe\s{1,8}response\b(?!s)/i;
+/** A clause about what the user asks: the frame that makes "the response" the agent's reply. */
+const USER_ASKS_FRAME = new RegExp(
+  "\\b(?:(?:whenever|every\\s{1,8}time|each\\s{1,8}time|any\\s?time|when)\\s{1,8}(?:the\\s{1,8}user|the\\s{1,8}owner|someone|anyone|i|we)" +
+    "\\s{1,8}(?:asks?|says?|writes?|messages?|requests?|types?)\\b|the\\s{1,8}user['’]s\\s{1,8}(?:question|message|request)\\b)",
+  'i',
+);
 const HTTP_CONTEXT = new RegExp(
   '\\b(?:endpoints?|routes?|servers?|handlers?|mocks?|api(?![ _-]?(?:keys?|tokens?)\\b)|https?|requests?|' +
     'status\\s{1,8}codes?|json|clients?|middleware|controllers?|webhooks?|headers?|payloads?)\\b',
@@ -717,6 +731,7 @@ const HTTP_CONTEXT = new RegExp(
 function replyAccepted(before: string, matchText: string, clause: string): boolean {
   if (negationReaches(before)) return false;
   if (RESPONSE_SINK.test(matchText) && HTTP_CONTEXT.test(clause)) return false;
+  if (BARE_THE_RESPONSE.test(matchText) && !USER_ASKS_FRAME.test(clause)) return false;
   const verb = /^[a-z]{1,20}/i.exec(matchText)?.[0] ?? '';
   if (/ing$/i.test(verb)) return PROGRESSIVE_LEAD_TAIL.test(before) && modalSubjectAccepted(before);
   if (/s$/i.test(verb)) return AGENT_SUBJECT_TAIL.test(before);
