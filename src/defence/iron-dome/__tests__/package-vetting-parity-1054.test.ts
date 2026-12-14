@@ -151,7 +151,8 @@ const row = (from: string, cmd: string, must: string[], mainOnly?: Record<string
   const from = 'release review nits (898196d1)';
   row(from, j('npm', 'install', `${P}@https://example.com/x.tgz`), []);
   row(from, j('npm', 'install', `${P}@github:someone/repo`), []);
-  row(from, j('npm', 'install', `${P}@git+ssh://git@example.com/x/y.git`), [], { [P]: REMOTE });
+  // Oracle (main at 482f30a9) looks up nothing for a git+ssh spec, so there is no mainOnly name to exclude.
+  row(from, j('npm', 'install', `${P}@git+ssh://git@example.com/x/y.git`), []);
   row(from, j('npm', 'install', `${P}@git+https://example.com/x.git`, 'synth-other'), ['synth-other'], { [P]: REMOTE });
   row(from, j('npm', 'install', `${P}@latest`, `synth-other@^1.2.3`), [P, 'synth-other']);
 }
