@@ -2224,10 +2224,10 @@ describe('#1054 — a runner command word after an unrecognised option is vetted
     }
   });
 
-  it('a chain of unrecognised options is followed, up to four candidates', () => {
+  it('a chain of unrecognised options is followed, with no limit on the candidates (#1054 Part B: a later package option must still be read)', () => {
     expect(names(j('bunx', '--u1', 'v1', '--u2', 'v2', 'evil-pkg', 'arg'))).toEqual(['v1', 'v2', 'evil-pkg']);
     expect(names(j('npx', '--u1', 'v1', '--u2', 'v2', 'evil-pkg', 'arg'))).toEqual(['v1', 'v2', 'evil-pkg']);
-    expect(names(j('bunx', '--u1', 'v1', '--u2', 'v2', '--u3', 'v3', '--u4', 'v4', 'fifth'))).toEqual(['v1', 'v2', 'v3', 'v4']);
+    expect(names(j('bunx', '--u1', 'v1', '--u2', 'v2', '--u3', 'v3', '--u4', 'v4', 'fifth'))).toEqual(['v1', 'v2', 'v3', 'v4', 'fifth']);
   });
 
   it('an option after the ambiguous word cannot take the first candidate off the public path or drop it', () => {
@@ -2610,14 +2610,19 @@ describe('#1054 — npm\'s default public registry named explicitly is not a cus
     expect(custom('npx', flag, PRIVATE, 'some-pkg')).toEqual([['some-pkg', true]]);
   });
 
-  it('pinned: nothing but the https default counts as default', () => {
-    for (const url of [
-      'http://registry.npmjs.org', 'https://registry.npmjs.org.internal.example', 'https://registry.yarnpkg.com',
-      'https://registry.npmjs.org:8443', 'https://registry.npmjs.org/mirror', 'https://registry.npmjs.org//', 'registry.npmjs.org',
-      'https://user@registry.npmjs.org', 'https://registry.npmmirror.com',
-    ]) {
+  it('pinned: another host is custom; any spelling of registry.npmjs.org, or a value that is not a URL, is the public registry', () => {
+    // Another host replaces the public registry: custom.
+    for (const url of ['https://registry.npmjs.org.internal.example', 'https://registry.yarnpkg.com', 'https://registry.npmmirror.com']) {
       expect({ url, refs: custom('npm', 'install', '--registry', url, 'some-pkg') }).toEqual({ url, refs: [['some-pkg', true]] });
       expect({ url, refs: custom('npm', 'install', `--reg=${url}`, 'some-pkg') }).toEqual({ url, refs: [['some-pkg', true]] });
+    }
+    // Reaches the public registry (#1054 Part B: the lookup-parity test pins these against main's parser): looked up.
+    for (const url of [
+      'http://registry.npmjs.org', 'https://registry.npmjs.org:8443', 'https://registry.npmjs.org/mirror', 'https://registry.npmjs.org//',
+      'registry.npmjs.org', 'https://user@registry.npmjs.org', 'https://registry.npmjs.org./',
+    ]) {
+      expect({ url, refs: custom('npm', 'install', '--registry', url, 'some-pkg') }).toEqual({ url, refs: [['some-pkg', false]] });
+      expect({ url, refs: custom('npm', 'install', `--reg=${url}`, 'some-pkg') }).toEqual({ url, refs: [['some-pkg', false]] });
     }
   });
 
