@@ -7,6 +7,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.27.0] - 2026-12-14
+
+No extra steps are needed to upgrade. Action Guard is still off by default. When it is on, it now asks before a read tool opens a recognised credential store (SSH keys, password managers, browser login stores, cloud token caches, env files and similar). On the Claude Code hook and the OpenClaw interceptor only a human answer releases that card; an enforcing Hermes plugin has no prompt, so it blocks it. Some MCP reads that the older command-text rule held, such as public keys, placeholder env files and source files, are now allowed; the full list is below. The guard also asks before an OpenClaw `exec` that would keep running after a Gateway restart, and accepts the `exec` `title` field as prose. `shieldcortex cloud sync --full` reports refused requests by HTTP status. An internal, observation-only command-model record that no shipped hook, plugin or CLI command turns on got a parser fix (#1263); no verdict changes.
+
 ### Changed
 - **Action Guard: an approval verdict on recognised credential-store reads (read-secret-file, owner ruling Option B, 6 Dec 2026).** The Action Guard is still off by default. When it is enabled, the canonical evaluator adds an approval verdict (`require_approval`, `dangerous`, signal `touch-sensitive-path`) on a recognised credential-store read by the listed tools; other guards and the host's posture still apply.
   - **Tools covered:** exactly these read tool names, built in or as the last segment of an MCP name: `Read`, `read_file`, `readfile`, `read_text_file`, `read_media_file`, `read_multiple_files`, `view`, `open`, `cat`, `head`, `tail`, `less`, `more`. Other spellings, such as a `read_file_contents`-style suffix, are a named gap.
