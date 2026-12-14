@@ -278,7 +278,21 @@ const UV_EXTRA_PACKAGE_FLAGS = new Set(['--with', '-w', '--with-executables-from
 /** pipx's `--preinstall <pkg>` (installed before the package itself), in every unique prefix pipx's parser accepts (`--pr` … `--preinstall`). */
 const PIPX_EXTRA_PACKAGE_FLAGS = new Set(Array.from({ length: '--preinstall'.length - 3 }, (_, n) => '--preinstall'.slice(0, n + 4)));
 /** uv reads `--with a,b` as two packages; a comma inside one requirement (`a>=1,<2`) is followed by a version operator. */
-const splitPackageList = (value: string): string[] => value.split(/,(?![<>=!~])/).map((s) => s.trim()).filter(Boolean);
+const splitPackageList = (value: string): string[] => {
+  // A comma separates two packages only outside an extras list (`requests[security,socks]`) and when
+  // no version operator follows it (`a>=1,<2`, also `a >= 1, < 2`).
+  const out: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < value.length; i++) {
+    const c = value[i];
+    if (c === '[') depth++;
+    else if (c === ']') depth = Math.max(0, depth - 1);
+    else if (c === ',' && depth === 0 && !/^\s*[<>=!~]/.test(value.slice(i + 1))) { out.push(value.slice(start, i)); start = i + 1; }
+  }
+  out.push(value.slice(start));
+  return out.map((x) => x.trim()).filter(Boolean);
+};
 const INDEX_FLAGS_NPM = new Set(['--registry']);
 const INDEX_FLAGS_PIP = new Set(['-i', '--index-url', '--extra-index-url', '--default-index', '--index', '-f', '--find-links']);
 /**
@@ -490,8 +504,9 @@ interface CollectOptions {
    * Which word is that first positional is not certain when it directly follows an option this
    * check does not recognise (or one it cannot tell takes a value) written without `=`: the
    * installer may read the word as that option's value, and then the NEXT positional is the
-   * command. Both readings are returned, so every package the command could name is vetted
-   * (at most {@link RUNNER_CANDIDATES_MAX}).
+   * command. Both readings are returned, so every package the command could name is vetted.
+   * The scan ends at the first word that does not follow such an option, so a later package
+   * option is always read.
    */
   stopAtFirstPositional?: boolean;
   /**
@@ -513,9 +528,6 @@ function runnerPackages(a: Positionals): string[] {
   // Every candidate read before a later package option may be the command (so a package); the words after that option are commands only.
   return a.packageFlags.length ? [...a.positionals.slice(0, a.candidatesBeforePackageFlag ?? 1), ...a.packageFlags] : a.positionals;
 }
-
-/** Positionals a runner form may yield when the command word is ambiguous (see {@link CollectOptions.stopAtFirstPositional}). */
-const RUNNER_CANDIDATES_MAX = 4;
 
 function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, indexFlags: ReadonlySet<string>, pkgFlags: ReadonlySet<string>, opts: CollectOptions = {}): Positionals {
   const out: Positionals = { positionals: [], packageFlags: [], extraPackages: [], customIndex: false, fileInputs: false };
@@ -563,7 +575,7 @@ function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, i
     }
     if (opts.stopAtFirstPositional) out.packageFlagsBeforeCommand ??= out.packageFlags.length;
     out.positionals.push(a);
-    if (opts.stopAtFirstPositional && (!followsAmbiguous || out.positionals.length >= RUNNER_CANDIDATES_MAX)) break;
+    if (opts.stopAtFirstPositional && !followsAmbiguous) break;
   }
   return out;
 }
@@ -816,13 +828,27 @@ function ctxOf(a: Positionals, ...pre: Array<{ preIndex: boolean; versionOption?
  * the trailing slash, host in any case. Nothing else is the default: not `http://`, not a mirror,
  * not another host.
  */
-const NPM_DEFAULT_REGISTRY = /^https:\/\/registry\.npmjs\.org\/?$/i;
+const NPM_PUBLIC_HOST = 'registry.npmjs.org';
+const PYPI_PUBLIC_HOST = 'pypi.org';
+
+/**
+ * Whether an index / registry value replaces the public index with another host: a URL whose host
+ * is not `publicHost`. Any spelling of the public host (scheme, case, port, user, trailing dot or
+ * slashes) and any value that is not a URL (npm and pip reject it; `lodash --reg not-a-url`) leaves
+ * the install on the public path, where it is checked.
+ */
+function replacesPublicIndex(value: string, publicHost: string): boolean {
+  let host: string;
+  try { host = new URL(value.trim()).hostname.toLowerCase().replace(/\.+$/, ''); } catch { return false; }
+  return host !== publicHost;
+}
 
 /**
  * Index / version options on npm's own command line, and its `--package` values. The registry
  * option (in any spelling {@link parseNpmArgv} resolves to `registry`: `--reg`, a unique prefix)
- * makes the install a custom-index one only when the value the LAST one took is not npm's default
- * public registry; with the default, no value or an empty value the public lookup runs.
+ * makes the install a custom-index one only when the value the LAST one took is a URL on a host other
+ * than npm's public registry; with the public host (any spelling), a value that is not a URL, no
+ * value or an empty value the public lookup runs.
  */
 function npmContext(p: NpmArgv): RefContext & { packages: string[] } {
   let customIndex = false;
@@ -831,7 +857,7 @@ function npmContext(p: NpmArgv): RefContext & { packages: string[] } {
   const packages: string[] = [];
   for (const o of p.options) {
     if (!o.known) { unknown = true; continue; }
-    if (o.key === 'registry' && !o.negated) customIndex = !!o.value && !NPM_DEFAULT_REGISTRY.test(o.value);
+    if (o.key === 'registry' && !o.negated) customIndex = !!o.value && replacesPublicIndex(o.value, NPM_PUBLIC_HOST);
     if (NPM_VERSION_KEYS.has(o.key)) selected ??= `--${o.key}`;
     if (o.key === 'package' && o.value) packages.push(o.value);
   }
@@ -842,11 +868,11 @@ function npmContext(p: NpmArgv): RefContext & { packages: string[] } {
  * The word(s) `npm exec` / `npx` may run as the command, from `remain[from]`. npm 10 reads an
  * option it does not define as a switch, so the word after it is the command; an npm that
  * defines the option might read that word as its value, and then the next word is the command.
- * Every such reading is returned (at most {@link RUNNER_CANDIDATES_MAX}), so each is vetted.
+ * Every such reading is returned, so each is vetted: there is no limit, or a later package option could be missed.
  */
 function commandCandidates(p: NpmArgv, from: number): string[] {
   const out: string[] = [];
-  for (let i = from; i < p.remain.length && out.length < RUNNER_CANDIDATES_MAX; i++) {
+  for (let i = from; i < p.remain.length; i++) {
     out.push(p.remain[i]);
     if (!p.afterUnknown.has(i)) break;
   }
@@ -988,6 +1014,18 @@ function parsePipx(rest: string[]): PackageRef[] {
 }
 
 /**
+ * An MCP entry's index variable that takes the install off the public path: the one that REPLACES
+ * the default index (npm `registry`, pip `PIP_INDEX_URL`, uv `UV_DEFAULT_INDEX` / `UV_INDEX_URL`)
+ * with a URL on another host. The public index named in any spelling, a value npm or pip rejects,
+ * an extra index, a links page, a scoped registry and an empty value keep the public lookup.
+ */
+function mcpEnvReplacesIndex(name: string, value: string): boolean {
+  if (/^npm_config_registry$/i.test(name)) return replacesPublicIndex(value, NPM_PUBLIC_HOST);
+  if (/^(?:PIP_INDEX_URL|UV_DEFAULT_INDEX|UV_INDEX_URL)$/i.test(name)) return replacesPublicIndex(value, PYPI_PUBLIC_HOST);
+  return false;
+}
+
+/**
  * An MCP server entry that launches a package (`command: npx|uvx|…`,
  * `args: ['-y', 'pkg@1']`). Reuses the command parser so the two paths cannot
  * disagree about what an invocation names.
@@ -997,12 +1035,14 @@ export function parseMcpServerEntry(entry: unknown): PackageRef[] {
   const e = entry as Record<string, unknown>;
   if (typeof e.command !== 'string') return [];
   const args = Array.isArray(e.args) ? e.args.filter((a): a is string => typeof a === 'string') : [];
-  // The entry's `env` is the launched process's environment: a registry/index or a
-  // version-selection variable there applies exactly as a `VAR=value` prefix would.
+  // The entry's `env` is the launched process's environment: a version-selection variable there
+  // applies as a `VAR=value` prefix would, and an index variable only when it replaces the default
+  // index with a URL on another host (see {@link mcpEnvReplacesIndex}).
   // Only the names the parser acts on are carried (values never leave this function).
   const env = e.env && typeof e.env === 'object' && !Array.isArray(e.env)
     ? Object.entries(e.env as Record<string, unknown>)
-      .filter(([k, v]) => typeof v === 'string' && /^[A-Za-z_][A-Za-z0-9_@:.-]*$/.test(k) && (INDEX_ENV.test(`${k}=`) || VERSION_ENV.test(`${k}=`)))
+      .filter(([k, v]) => typeof v === 'string' && /^[A-Za-z_][A-Za-z0-9_@:.-]*$/.test(k)
+        && (VERSION_ENV.test(`${k}=`) || mcpEnvReplacesIndex(k, v as string)))
       .map(([k, v]) => `${k}=${v as string}`)
     : [];
   const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
