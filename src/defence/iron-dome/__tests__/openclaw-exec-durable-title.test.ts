@@ -50,7 +50,7 @@ const EXEC_ALIASES = ['exec', 'gateway_exec', 'openclawgateway_exec'] as const;
 const LIVE_EXEC_2026_12 = {
   title: 'List the workspace',
   command: 'ls',
-  workdir: '/home/friday/clawd',
+  workdir: '/home/dev/project',
   env: { LANG: 'C' },
   yieldMs: 10_000,
   background: false,
@@ -59,7 +59,7 @@ const LIVE_EXEC_2026_12 = {
   elevated: false,
   host: 'gateway',
   ask: 'off',
-  node: 'friday-mac',
+  node: 'build-mac',
 };
 
 /** The comparable parts of a verdict: what a plane acts on. */
@@ -418,16 +418,16 @@ describe('the real interceptor', () => {
   });
 
   it('watch-only: the field-reported re-arm shape on 2026.12.10 (background, NO durable) is a persistence signal', async () => {
-    // Friday-Mac, 13 Dec ~01:42Z: an owned read-only nightly sampler re-armed as
+    // Field report on 2026.12.10: a read-only nightly job re-armed as
     // a background job — a workspace zsh script with one integer arg. On the
     // reporting host (2026.12.10) `background: true` is what survives a Gateway
     // restart; the 2026.12.10 schema has no `durable`.
     setNativeHostVersion('openclaw', '2026.12.10');
     const args = {
-      command: 'zsh artifacts/sampler/rearm.zsh 3',
+      command: 'zsh scripts/rearm.zsh 3',
       background: true,
       timeoutSeconds: 600,
-      title: 'Re-arm nightly sampler',
+      title: 'Re-arm nightly job',
     };
     expect(contractDriftFor('exec', args)).toBeNull();
     const v = evaluateToolCall('exec', args);
@@ -446,7 +446,7 @@ describe('the real interceptor', () => {
     let asked = 0;
     await expect(make(true, []).handleToolCall({
       toolName: 'exec',
-      arguments: { command: 'zsh artifacts/sampler/rearm.zsh 3', background: true, timeoutSeconds: 600, title: 'Re-arm nightly sampler' },
+      arguments: { command: 'zsh scripts/rearm.zsh 3', background: true, timeoutSeconds: 600, title: 'Re-arm nightly job' },
       requireApproval: async () => { asked += 1; return false; },
     })).rejects.toThrow(/denied/i);
     expect(asked).toBe(1);
