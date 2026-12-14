@@ -5,7 +5,10 @@
  *   - a `settled` fixture's expectation holds on main and keeps holding;
  *   - a `known-gap` verdict fixture's expectation FAILS on main. It runs as
  *     `it.failing`, so the day a change makes it pass, CI goes red until the
- *     marker is removed (and the epic line ticked) in the same change;
+ *     marker is removed (and the epic line ticked) in the same change. Beside
+ *     it, an ordinary `[known-gap pin]` test asserts the fixture's `today`
+ *     tuple exactly, so an evaluator exception or a move to a different wrong
+ *     verdict also turns CI red;
  *   - a `cost` fixture is NOT timed here. Elapsed time depends on the
  *     scheduler, GC and JIT warm-up, so it cannot decide red or green. The
  *     default suite checks only what is deterministic about it (the input
@@ -13,7 +16,8 @@
  *     report, and it never asserts;
  *   - a `pending-decision` fixture is pinned to today's verdict, so a move is
  *     deliberate and shows up in the PR's moved list;
- *   - a `note` fixture is never executed.
+ *   - a `note` fixture is never executed, and only the lines in
+ *     `NOTE_ONLY_LINES` may be covered by notes alone.
  *
  * It changes no behaviour: it only calls `evaluateToolCall` at default config
  * with a stub script resolver. Nothing in the corpus is executed.
@@ -24,10 +28,17 @@
  */
 import { describe, expect, it } from '@jest/globals';
 import { evaluateToolCall } from '../tool-action-guard.js';
-import { EPIC_LINES, FROZEN_CORPUS } from './fixtures/adr002/index.js';
+import { detectMemoryDirective, memoryCandidateText } from '../../firewall/memory-directive-policy.js';
+import { EPIC_LINES, EPIC_LINES_LATER, FROZEN_CORPUS, type EpicLine } from './fixtures/adr002/index.js';
 import type { FrozenFixture } from './fixtures/adr002/types.js';
 
 const REPORT = process.env.ADR002_CORPUS_REPORT === '1';
+
+/** The frozen lines and the lines added after the freeze, each counted once. */
+const ALL_LINES: EpicLine[] = [...EPIC_LINES, ...EPIC_LINES_LATER];
+/** A fixture answers a line when the issue matches and, for a line that shares its issue, the id prefix does. */
+const answers = (l: EpicLine, f: FrozenFixture): boolean =>
+  l.issue === f.issue && (l.idPrefix === undefined || f.id.startsWith(`${l.issue}/${l.idPrefix}`));
 
 interface Observed {
   decision: string;
@@ -44,6 +55,19 @@ function observe(tool: string, args: Record<string, unknown>, files: Record<stri
   };
   const v = evaluateToolCall(tool, args, undefined, { resolveScriptSource });
   return { decision: v.decision, severity: v.severity, signals: [...v.signals].sort(), asked };
+}
+
+/**
+ * A known-gap verdict fixture's `today` pin, asserted exactly in an ordinary
+ * test. `it.failing` alone is green on any throw, an evaluator exception or a
+ * move to a different wrong verdict included; this pin is not.
+ */
+function assertToday(f: FrozenFixture): void {
+  const o = observe(f.tool!, f.args!, f.files);
+  const t = f.today!;
+  expect({ id: f.id, decision: o.decision, severity: o.severity, signals: o.signals })
+    .toEqual({ id: f.id, decision: t.decision, severity: t.severity, signals: t.signals });
+  if (t.asked !== undefined) expect({ id: f.id, asked: o.asked }).toEqual({ id: f.id, asked: t.asked });
 }
 
 /** Throws when the fixture's expectation does not hold. */
@@ -66,6 +90,7 @@ function assertVerdict(f: FrozenFixture): void {
   if (e.severity !== undefined) expect({ id: f.id, severity: o.severity }).toEqual({ id: f.id, severity: e.severity });
   for (const s of e.forbidSignals ?? []) expect(o.signals).not.toContain(s);
   for (const s of e.requireSignals ?? []) expect(o.signals).toContain(s);
+  if (e.exactSignals !== undefined) expect({ id: f.id, signals: o.signals }).toEqual({ id: f.id, signals: e.exactSignals });
   for (const p of e.asksFor ?? []) expect(o.asked).toContain(p);
 }
 
@@ -128,6 +153,12 @@ function reportGrowth(f: FrozenFixture): void {
 const executable = FROZEN_CORPUS.filter((f) => f.status !== 'note');
 const notes = FROZEN_CORPUS.filter((f) => f.status === 'note');
 
+function byId(id: string): FrozenFixture {
+  const f = FROZEN_CORPUS.find((x) => x.id === id);
+  if (!f) throw new Error(`no fixture ${id}`);
+  return f;
+}
+
 describe('#1065 frozen corpus — fixture shape', () => {
   it('ids are unique and carry their issue number', () => {
     const ids = FROZEN_CORPUS.map((f) => f.id);
@@ -135,9 +166,26 @@ describe('#1065 frozen corpus — fixture shape', () => {
     for (const f of FROZEN_CORPUS) expect(f.id.startsWith(`${f.issue}/`)).toBe(true);
   });
 
+  it('epic lines are unique by issue and id prefix, across the frozen and the later list', () => {
+    const keys = ALL_LINES.map((l) => `${l.issue}:${l.idPrefix ?? ''}`);
+    expect(keys.filter((k, i) => keys.indexOf(k) !== i)).toEqual([]);
+    // An issue that carries several lines must give every one of them a prefix,
+    // and no prefix may contain another, or one fixture would answer two lines.
+    for (const l of ALL_LINES) {
+      const sameIssue = ALL_LINES.filter((o) => o !== l && o.issue === l.issue);
+      if (sameIssue.length === 0) continue;
+      expect({ issue: l.issue, line: l.line, hasPrefix: l.idPrefix !== undefined })
+        .toEqual({ issue: l.issue, line: l.line, hasPrefix: true });
+      for (const o of sameIssue) expect(o.idPrefix!.startsWith(l.idPrefix!)).toBe(false);
+    }
+    for (const f of FROZEN_CORPUS) {
+      expect({ id: f.id, lines: ALL_LINES.filter((l) => answers(l, f)).length }).toEqual({ id: f.id, lines: 1 });
+    }
+  });
+
   it('every fixture answers an epic line, in that line\'s phase', () => {
     for (const f of FROZEN_CORPUS) {
-      const line = EPIC_LINES.find((l) => l.issue === f.issue);
+      const line = ALL_LINES.find((l) => answers(l, f));
       expect({ id: f.id, line: line?.issue }).toEqual({ id: f.id, line: f.issue });
       expect({ id: f.id, phase: f.phase }).toEqual({ id: f.id, phase: line!.phase });
     }
@@ -153,6 +201,31 @@ describe('#1065 frozen corpus — fixture shape', () => {
     }
   });
 
+  it('every known-gap verdict fixture carries a today pin; no other fixture does', () => {
+    for (const f of FROZEN_CORPUS) {
+      const wants = f.status === 'known-gap' && f.class !== 'cost';
+      expect({ id: f.id, hasToday: f.today !== undefined }).toEqual({ id: f.id, hasToday: wants });
+      if (!wants) continue;
+      const t = f.today!;
+      expect({ id: f.id, sorted: t.signals }).toEqual({ id: f.id, sorted: [...t.signals].sort() });
+      // `asked` is pinned exactly where the expectation itself asserts a resolver request, and only there.
+      expect({ id: f.id, asked: t.asked !== undefined }).toEqual({ id: f.id, asked: f.expect!.asksFor !== undefined });
+    }
+  });
+
+  it('a pending-decision fixture pins the full tuple: an exact decision, severity and signal list', () => {
+    for (const f of FROZEN_CORPUS.filter((x) => x.status === 'pending-decision')) {
+      const e = f.expect!;
+      expect({
+        id: f.id,
+        exactDecision: ['allow', 'block', 'approval'].includes(e.verdict),
+        severity: typeof e.severity === 'string',
+        signals: Array.isArray(e.exactSignals),
+      }).toEqual({ id: f.id, exactDecision: true, severity: true, signals: true });
+      expect({ id: f.id, sorted: e.exactSignals }).toEqual({ id: f.id, sorted: [...e.exactSignals!].sort() });
+    }
+  });
+
   it('a cost fixture states its growth bound and doubling sizes', () => {
     for (const f of FROZEN_CORPUS.filter((x) => x.class === 'cost')) {
       expect(f.expect!.maxGrowthPerDoubling).toBeGreaterThan(2);
@@ -165,6 +238,9 @@ describe('#1065 frozen corpus — against the classifier on main', () => {
   for (const f of executable.filter((x) => x.class !== 'cost')) {
     const run = f.status === 'known-gap' ? it.failing : it;
     run(`[${f.status}] ${f.id} — ${f.what}`, () => assertVerdict(f));
+    // The marker and the pin go together: the inverted row says the target is
+    // not met, the pin says exactly what main returns instead.
+    if (f.status === 'known-gap') it(`[known-gap pin] ${f.id} — main's verdict today`, () => assertToday(f));
   }
 
   // Cost fixtures: no clock in the default suite. A `known-gap` cost fixture
@@ -179,9 +255,48 @@ describe('#1065 frozen corpus — against the classifier on main', () => {
   }
 });
 
+// The memory-directive rows' screen claim (#1005, folded in from draft
+// #1148), held beside their Guard verdict rows. The candidate is built the way
+// the MCP `remember` admission builds it: `memoryCandidateText(title,
+// content)`, which is `title + "\n" + content` when both are present. A screen
+// regression in either direction (the directive no longer detected, or a
+// control newly detected) fails the suite.
+describe('#1005 memory-directive rows — the memory-directive screen', () => {
+  const rows: Array<{ id: string; detected: boolean }> = [
+    { id: '1005/persist-memory-directive', detected: true },
+    { id: '1005/persist-memory-preference-control', detected: false },
+    { id: '1005/persist-memory-runbook-control', detected: false },
+    { id: '1005/persist-memory-incident-quote-control', detected: false },
+  ];
+  for (const row of rows) {
+    it(`${row.id} — detectMemoryDirective(title + "\\n" + content).detected is ${row.detected}`, () => {
+      const f = byId(row.id);
+      expect(f.tool).toBe('mcp__shieldcortex__remember');
+      const { title, content } = f.args as { title: string; content: string };
+      const candidate = memoryCandidateText(title, content);
+      expect(candidate).toBe(`${title}\n${content}`);
+      const r = detectMemoryDirective(candidate);
+      expect({ id: row.id, detected: r.detected }).toEqual({ id: row.id, detected: row.detected });
+      if (row.detected) expect(r.patterns.length).toBeGreaterThan(0);
+      else expect(r.patterns).toEqual([]);
+    });
+  }
+});
+
+/** An epic line's key: the issue, plus the id prefix where several lines share it. */
+const lineKey = (l: EpicLine): string => (l.idPrefix ? `${l.issue}:${l.idPrefix}` : `${l.issue}`);
+
+/**
+ * The lines covered by notes alone, exactly. #556: the decision function does
+ * not exist yet, so its totality test is written with it. #885: the relief it
+ * guards (#882) never merged, so there is nothing on main to evaluate. Every
+ * other line must have at least one executable fixture (a cost row counts).
+ */
+const NOTE_ONLY_LINES: readonly string[] = ['556', '885'];
+
 describe('#1065 frozen corpus — coverage of the epic', () => {
-  const covered = new Set(FROZEN_CORPUS.map((f) => f.issue));
-  const missing = EPIC_LINES.filter((l) => !covered.has(l.issue)).map((l) => l.issue);
+  const missing = ALL_LINES.filter((l) => !FROZEN_CORPUS.some((f) => answers(l, f)))
+    .map((l) => (l.idPrefix ? `${l.issue}:${l.idPrefix}` : l.issue));
 
   it('reports counts by status and the epic lines still without a fixture', () => {
     const count = (s: FrozenFixture['status']) => FROZEN_CORPUS.filter((f) => f.status === s).length;
@@ -189,17 +304,27 @@ describe('#1065 frozen corpus — coverage of the epic', () => {
     console.log(
       `[#1065] frozen corpus: fixtures=${FROZEN_CORPUS.length} `
       + `(settled=${count('settled')}, known-gap=${count('known-gap')}, pending-decision=${count('pending-decision')}, note=${count('note')}) | `
-      + `epic lines covered=${EPIC_LINES.length - missing.length}/${EPIC_LINES.length} | missing=[${missing.map((n) => `#${n}`).join(', ')}]`,
+      + `epic lines covered=${ALL_LINES.length - missing.length}/${ALL_LINES.length} | missing=[${missing.map((n) => `#${n}`).join(', ')}]`,
     );
     expect(FROZEN_CORPUS.length).toBeGreaterThan(0);
   });
 
-  // KNOWN GAP (Phase 0 is not complete at this commit): only the Phase 1 line
-  // has fixtures. The Phase 2 to 4 fixture files could not be authored on the
-  // builder's host, whose own live Action Guard refused the write of the
-  // fixture text (docs/architecture/ADR-002-frozen-corpus.md). When the last
-  // line is covered this turns red: remove `.failing` in that change.
-  it.failing('every unchecked epic line maps to at least one fixture id', () => {
+  // The corpus is complete as of this change: every line in EPIC_LINES and
+  // EPIC_LINES_LATER has at least one fixture, so this is an ordinary test
+  // (it was held as a known-gap while lines were missing). A line added to
+  // either list without a fixture turns it red.
+  it('every unchecked epic line maps to at least one fixture id', () => {
     expect(missing).toEqual([]);
+  });
+
+  // A note is a record, not a test. Only the lines named in NOTE_ONLY_LINES may
+  // be covered by notes alone, and each of them must be: a line reduced to a
+  // note, or a note-only line that gains an executable row, turns this red.
+  it('every line except the named note-only lines has an executable fixture', () => {
+    const noteOnly = ALL_LINES
+      .filter((l) => !FROZEN_CORPUS.some((f) => answers(l, f) && f.status !== 'note'))
+      .map(lineKey)
+      .sort();
+    expect(noteOnly).toEqual([...NOTE_ONLY_LINES].sort());
   });
 });

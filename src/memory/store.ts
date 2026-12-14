@@ -79,7 +79,7 @@ import {
   syncMemoryUpsertToCloud,
 } from '../cloud/memory-sync.js';
 import { isFeatureEnabled } from '../license/gate.js';
-import type { DefenceSource, DefencePipelineResult, AuditOperation } from '../defence/types.js';
+import type { DefenceSource, DefencePipelineResult, AuditOperation, MemoryAdmission } from '../defence/types.js';
 import { checkAccess } from '../defence/trust/access-control.js';
 import { scoreSource } from '../defence/trust/source-scorer.js';
 import { logAudit, createContentHash, createAuditContentHash, attestedFlag } from '../defence/audit/logger.js';
@@ -638,8 +638,12 @@ function assessMemoryAdmissionInternal(
   sideEffects: AdmissionSideEffects,
   deferredEffects?: DeferredMemoryEffect[],
   sanitiseInputForTest?: (content: string) => SanitisationResult,
+  memoryAdmission?: MemoryAdmission,
 ): MemoryAdmissionAssessment {
   const effectiveSource: DefenceSource = source ?? UNATTRIBUTED_SOURCE;
+  // SCN-010: only the agent's own MCP admission (M3) sets this; every other
+  // caller leaves it undefined and keeps exactly the pre-SCN-010 pipeline.
+  const admission = memoryAdmission ? { memoryAdmission } : {};
   const result = sideEffects === 'preview'
     ? runDefencePipelinePreviewInternal(
       input.content,
@@ -647,7 +651,7 @@ function assessMemoryAdmissionInternal(
       effectiveSource,
       undefined,
       input.project,
-      { sourceAttested, redactionSiblings: { tags: input.tags, metadata: input.metadata } },
+      { sourceAttested, redactionSiblings: { tags: input.tags, metadata: input.metadata }, ...admission },
       sanitiseInputForTest,
     )
     : sideEffects === 'transactional'
@@ -658,10 +662,10 @@ function assessMemoryAdmissionInternal(
         deferredEffects ?? [],
         undefined,
         input.project,
-        { sourceAttested, redactionSiblings: { tags: input.tags, metadata: input.metadata } },
+        { sourceAttested, redactionSiblings: { tags: input.tags, metadata: input.metadata }, ...admission },
         sanitiseInputForTest,
       )
-      : runDefencePipeline(input.content, input.title, effectiveSource, undefined, input.project, { sourceAttested, redactionSiblings: { tags: input.tags, metadata: input.metadata } });
+      : runDefencePipeline(input.content, input.title, effectiveSource, undefined, input.project, { sourceAttested, redactionSiblings: { tags: input.tags, metadata: input.metadata }, ...admission });
   const disposition = resolveDispositionV2({
     allowed: result.allowed,
     firewallResult: result.firewall.result,
@@ -690,9 +694,11 @@ function assessMemoryAdmissionInternal(
 function assessMemoryAdmission(
   input: MemoryInput,
   source?: DefenceSource,
-  options?: { sourceAttested?: boolean },
+  options?: { sourceAttested?: boolean; memoryAdmission?: MemoryAdmission },
 ): MemoryAdmissionAssessment {
-  return assessMemoryAdmissionInternal(input, source, options?.sourceAttested, 'record');
+  return assessMemoryAdmissionInternal(
+    input, source, options?.sourceAttested, 'record', undefined, undefined, options?.memoryAdmission,
+  );
 }
 
 const NATIVE_IMPORT_ADMISSION_TOKEN = Symbol('native-import-admission');
@@ -726,13 +732,13 @@ export function addMemory(
   input: MemoryInput,
   config?: MemoryConfig,
   source?: DefenceSource,
-  options?: { sourceAttested?: boolean },
+  options?: { sourceAttested?: boolean; memoryAdmission?: MemoryAdmission },
 ): Memory;
 export function addMemory(
   input: MemoryInput,
   config: MemoryConfig = resolveMemoryConfig(),
   source?: DefenceSource,
-  options?: { sourceAttested?: boolean },
+  options?: { sourceAttested?: boolean; memoryAdmission?: MemoryAdmission },
   internal?: InternalAddMemoryOptions,
 ): Memory {
   if (internal && internal.token !== NATIVE_IMPORT_ADMISSION_TOKEN) {
@@ -776,6 +782,7 @@ export function addMemory(
   // throttled by the shared synthetic key.
   const assessment = internal?.assessment ?? assessMemoryAdmission(input, source, {
     sourceAttested: options?.sourceAttested,
+    memoryAdmission: options?.memoryAdmission,
   });
   if (internal) {
     assertAssessmentMatches(input, source, assessment);
@@ -1460,7 +1467,9 @@ function updateProvenance(memory: Memory): TripleProvenance | undefined {
 
 export function updateMemory(
   id: number,
-  updates: Partial<MemoryInput>
+  updates: Partial<MemoryInput>,
+  /** SCN-010 M3: the MCP remember dedupe branch passes the agent admission flag. */
+  options?: { memoryAdmission?: MemoryAdmission },
 ): Memory | null {
   const db = getDatabase();
   const existing = getMemoryById(id);
@@ -1475,6 +1484,7 @@ export function updateMemory(
     const scanTitle = updates.title !== undefined ? updates.title : existing.title;
     const defenceResult = runDefencePipeline(scanContent, scanTitle, UNATTRIBUTED_SOURCE, undefined, existing.project ?? undefined, {
       redactionSiblings: { tags: updates.tags ?? existing.tags, metadata: updates.metadata ?? existing.metadata },
+      ...(options?.memoryAdmission ? { memoryAdmission: options.memoryAdmission } : {}),
     });
     if (defenceResult.firewall.result !== 'ALLOW') {
       throw new MemoryBlockedError(defenceResult.firewall.reason);
@@ -2076,19 +2086,51 @@ export function countMemories(project?: string, filters?: MemoryListFilters): nu
   return (db.prepare(`SELECT COUNT(*) as count FROM memories ${clause}`).get(...params) as { count: number }).count;
 }
 
+function isPositiveSafeInteger(value: number): boolean {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
 export function getRecentMemories(
   limit: number = 10,
   project?: string,
   source?: DefenceSource,
   filters?: MemoryListFilters,
   attested?: boolean,
+  offset: number = 0,
 ): Memory[] {
   const db = getDatabase();
   const { clause, params } = buildMemoryFilterClause(project, filters);
   let sql = `SELECT * FROM memories ${clause}`;
 
-  sql += ' ORDER BY last_accessed DESC LIMIT ?';
+  // The stored `last_accessed` text, newest first, then `id ASC` so rows that
+  // share a timestamp have one stated order instead of whatever order the
+  // chosen index or sort happens to hand them back in. That makes consecutive
+  // pages of an unchanged table line up; it is not a cursor or a snapshot, and
+  // rows written, deleted or accessed between two reads still shift the pages.
+  //
+  // `id` and `+id` are the same value (`id` is the INTEGER PRIMARY KEY), so
+  // both spellings state the same order; they differ only in how SQLite plans.
+  // Unfiltered, bare `id` lets idx_memories_last_accessed, whose entries run
+  // last_accessed DESC then rowid ASC, hand rows back already in this order,
+  // so a deep page stays an index walk with no sort. Filtered, a bare rowid
+  // term makes SQLite cost every index as a possible source of the order, and
+  // once sqlite_stat1 exists that moved a filter matching most rows off the
+  // ordered scan onto its own index plus a sort of every match. `+id` is not a
+  // column reference, so the index choice stays what it is without the
+  // tie-break; the ordered scan then sorts only each run of equal timestamps.
+  const tieBreak = clause ? '+id ASC' : 'id ASC';
+  sql += ` ORDER BY last_accessed DESC, ${tieBreak} LIMIT ?`;
   params.push(source ? limit * 2 : limit); // over-fetch when access-filtering
+
+  // `offset` is honoured only when `source` is absent and both limit and
+  // offset are positive integers: the rows before the page are skipped in SQL
+  // rather than read and mapped. With `source` set it is ignored, because
+  // skipping rows before the access filter would change which allowed rows
+  // come back. Any other limit/offset leaves the statement above untouched.
+  if (!source && isPositiveSafeInteger(limit) && isPositiveSafeInteger(offset)) {
+    sql += ' OFFSET ?';
+    params.push(offset);
+  }
 
   let rows = db.prepare(sql).all(...params) as Record<string, unknown>[];
   if (source) rows = filterRowsByAccess(rows, source, attested);
@@ -2144,7 +2186,12 @@ export function getHighPriorityMemories(
     params.push(filters.category);
   }
 
-  sql += ' ORDER BY COALESCE(decayed_score, salience) DESC, last_accessed DESC LIMIT ?';
+  // `id ASC` last: rows equal on both the effective score and the stored
+  // `last_accessed` come back in one stated order (see getRecentMemories).
+  // No index serves the leading expression, so this is always a full sort,
+  // and the plan test in memories-filtered-pagination pins that the bare `id`
+  // does not change which index the rows are read through.
+  sql += ' ORDER BY COALESCE(decayed_score, salience) DESC, last_accessed DESC, id ASC LIMIT ?';
   params.push(source ? limit * 2 : limit);
 
   let rows = db.prepare(sql).all(...params) as Record<string, unknown>[];

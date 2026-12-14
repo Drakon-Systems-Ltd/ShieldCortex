@@ -64,6 +64,7 @@ import { dirname, join } from 'node:path';
 
 import {
   DEFAULT_RETRY_GRANT_TTL_MS,
+  NO_EXACT_RECORD_MESSAGE,
   RETRY_CARD_LIFETIME_MS,
   grantRetry,
   recordDenySuppression,
@@ -303,8 +304,14 @@ export async function runRetryWaiter(
           event: 'action_guard_denial',
           outcome: 'retry_grant_failed',
           origin: 'claude-code-hook',
-          reason: `retry grant refused (${outcome.reason}) after an operator Approve — authorise from a terminal instead`,
-          nextStep: `shieldcortex approve --denial ${args.actionId ?? '<actionId>'}`,
+          // #1214: a terminal approval of the same denial would be refused
+          // for the same reason, so it is not offered as the next step.
+          ...(outcome.reason === 'no-exact-record'
+            ? { reason: `retry grant refused (no-exact-record) after an operator Approve. ${NO_EXACT_RECORD_MESSAGE}` }
+            : {
+              reason: `retry grant refused (${outcome.reason}) after an operator Approve — authorise from a terminal instead`,
+              nextStep: `shieldcortex approve --denial ${args.actionId ?? '<actionId>'}`,
+            }),
           ...(args.actionId ? { actionId: args.actionId } : {}),
         },
         { home: deps.home },

@@ -711,6 +711,38 @@ describe('#815 B — tap grants bind an exact versioned call digest', () => {
 });
 
 
+describe('#1214 — a tap nonce binds the denial it was minted for, not the row\'s latest', () => {
+  const MCP = 'mcp__openclaw__exec';
+  const A = { command: 'curl -sS https://api.example.com/v1/report' };
+  const A2 = { command: 'curl -sS  https://api.example.com/v1/report' };
+
+  it.each([['an MCP ("tool") row', MCP, 'tool'], ['a Bash row', 'Bash', 'Bash']])(
+    '%s: minted for X after the whitespace variant Y was denied, the nonce carries X\'s digest',
+    (_label, tool, stored) => {
+      const hash = hashToolCall(tool, A);
+      expect(hashToolCall(tool, A2)).toBe(hash);
+      const X = 'act-1214000000000001';
+      const Y = 'act-1214000000000002';
+      seedDenial({ tool: stored, hash, exactDigest: exactCallDigest(tool, A), actionId: X, now: base + 50 });
+      seedDenial({ tool: stored, hash, exactDigest: exactCallDigest(tool, A2), actionId: Y, now: base + 60 });
+
+      const forX = mint(base + 100, undefined, X);
+      expect(forX).toMatchObject({ ok: true, argsHash: exactCallDigest(tool, A) });
+      const forY = mint(base + 100, undefined, Y);
+      expect(forY).toMatchObject({ ok: true, argsHash: exactCallDigest(tool, A2) });
+    },
+  );
+
+  it('an action id recorded without an exact digest is unbound, even when a later denial on the row has one', () => {
+    const hash = hashToolCall(MCP, A);
+    const X = 'act-1214000000000001';
+    const Y = 'act-1214000000000002';
+    seedDenial({ tool: 'tool', hash, exactDigest: null, actionId: X, now: base + 50 });
+    seedDenial({ tool: 'tool', hash, exactDigest: exactCallDigest(MCP, A2), actionId: Y, now: base + 60 });
+    expect(mint(base + 100, undefined, X)).toMatchObject({ ok: false, reason: 'unbound' });
+  });
+});
+
 describe('#815 B7 — a namespaced tool whose name merely looks like exec binds every field', () => {
   // `classifyFamily` reads every one of these as exec, by a substring of the
   // last MCP segment (`process`, `run`, `exec`, `bash`). On such a tool the

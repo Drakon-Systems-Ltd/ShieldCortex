@@ -72,7 +72,10 @@ describe('setupHooks reconciles existing hook timeouts to canonical', () => {
     });
 
     jest.spyOn(os, 'homedir').mockReturnValue(tmpHome);
-    const { setupHooks } = await import('../settings-hooks.js');
+    // HOME isolation: the settings target is built from the stubbed home, asserted here.
+    expect(os.homedir()).toBe(tmpHome);
+    const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../settings-hooks.js');
+    const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
     setupHooks();
 
     expect(userPromptSubmitTimeout()).toBe(5);
@@ -94,7 +97,10 @@ describe('setupHooks reconciles existing hook timeouts to canonical', () => {
     });
 
     jest.spyOn(os, 'homedir').mockReturnValue(tmpHome);
-    const { setupHooks } = await import('../settings-hooks.js');
+    // HOME isolation: the settings target is built from the stubbed home, asserted here.
+    expect(os.homedir()).toBe(tmpHome);
+    const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../settings-hooks.js');
+    const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
     setupHooks();
 
     expect(userPromptSubmitTimeout()).toBe(5);
@@ -110,7 +116,10 @@ describe('setupHooks reconciles existing hook timeouts to canonical', () => {
     });
 
     jest.spyOn(os, 'homedir').mockReturnValue(tmpHome);
-    const { setupHooks } = await import('../settings-hooks.js');
+    // HOME isolation: the settings target is built from the stubbed home, asserted here.
+    expect(os.homedir()).toBe(tmpHome);
+    const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../settings-hooks.js');
+    const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
     setupHooks();
 
     const settings = readSettings() as {
@@ -132,7 +141,10 @@ describe('setupHooks reconciles existing hook timeouts to canonical', () => {
     });
 
     jest.spyOn(os, 'homedir').mockReturnValue(tmpHome);
-    const { setupHooks } = await import('../settings-hooks.js');
+    // HOME isolation: the settings target is built from the stubbed home, asserted here.
+    expect(os.homedir()).toBe(tmpHome);
+    const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../settings-hooks.js');
+    const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
     setupHooks();
 
     expect(userPromptSubmitTimeout()).toBe(30);

@@ -1,0 +1,283 @@
+# approval-policy.yml for Drakon-Systems-Ltd/ShieldCortex (improvement lane 8f2cc37a).
+# Read by .github/scripts/approval_policy_check.py from the DEFAULT branch, never from the PR head.
+# It posts the commit status `approval-policy` on the PR head. The status is green only when every rule
+# that the PR's touched paths, labels or title match is evidenced at the exact head. The strictest
+# combination wins. A file that matches no class, or a policy that fails to parse, makes the check red.
+#
+# Evidence that counts (formats: clawd skills/fleet-doctrine/references/review-protocol.md P10):
+#   REVIEW head <full sha> | <seat>: APPROVE ...       (or INDEPENDENT REVIEW PANEL head <full sha> | ...)
+#     the seat field must START with its verdict; anything else is no verdict
+#   FABLE GREEN-LIGHT head <full sha> | decision: MERGE | ref: reports/fable-greenlights/<file>
+#   MIGRATION GATE head <full sha> | downgrade: <observed round-trip> | backward-compatible: yes | backup: <id>
+#   a formal GitHub APPROVE at the exact head from a fleet account or the owner (each fills one seat), or a
+#   fleet comment whose FIRST line is exactly "[<label>:] APPROVE at <full sha>" (nothing after the sha).
+#   Change-request or unclear approval wording in a fleet comment or COMMENTED review, a formal
+#   CHANGES_REQUESTED, or a DISMISSED change request blocks until that same account approves the exact head.
+#   Dismissing a review clears nothing.
+# Only full 40-character SHAs count. Fenced code and '>' quotes are never evidence. Comments count only from
+# trusted.lane / trusted.owner / trusted.fleet; anything else is ignored (P7).
+#
+# This file is a FLOOR. A stricter rule in the lane prompt, DECISIONS.md or a freeze still applies.
+# Owner-only items (money, prices, legal, credentials, data deletion, Guard posture, freezes) can never be
+# approved by this policy: they need the owner's own GitHub APPROVE at the exact head, and a lane never merges them.
+# Changing this file is a rule-file change (P5): its own PR, full review and a Fable decision.
+# Threat model (DECISIONS 2026-11-29 08:31Z): the status guards against our own agents' MISTAKES, not a malicious
+# insider. ACCEPTED RISK (owner ruling Q1): any workflow with statuses: write can post this context; there is no
+# GitHub App pin. Only the lane's fresh default-branch dispatch run counts (P10 step 2).
+# Listed files are scanned WHOLE for price content; an unreadable or undecodable file is owner-only.
+# A fleet block lasts until that account approves the exact head, or the owner's formal APPROVE at the exact head
+# (newer than the block) clears it (Q3). The PR-opening lane login may post REVIEW lines; each APPROVE line must
+# cite the reviewer's own output file in `reports:` (Q4).
+version: 1
+repo: Drakon-Systems-Ltd/ShieldCortex
+lane: 8f2cc37a
+trusted:
+  owner: [mkdelta221]
+  lane: [jarvis-drakon]
+  fleet: [TARSDrakon, CASE-Drakon, Veronica-Drakon, FRIDAY-Drakon]
+seats:
+  sol: [sol, gpt-6.2-sol, gpt-6.1-sol]
+  opus: [opus, claude-opus-5-5]
+fleet_stand_in: true
+# DECISIONS 2026-11-28 12:10Z Q2: on one-seat lanes only a Tars or Case FORMAL APPROVE fills a seat.
+stand_in_logins: [TARSDrakon, CASE-Drakon]
+stand_in_formal_only: true
+# The PR author's own formal review or fleet comment never fills a seat (CASE B3, 2026-11-28).
+ci:
+  require_at_least_one: true
+  app: github-actions
+  required: ["build-and-test (22.14.0)", "build-and-test (24)", "macos-test"]
+  required_unless_only: []
+  required_unless_all_paths: []
+  ignore: ["approval-policy-evaluate", "approval-policy-review-relay"]
+fable:
+  approve_decisions: [MERGE, "MERGE WITH FOLLOW-UP", APPROVE, GREEN-LIGHT, NORMAL RELEASE]
+default_class: default
+classes:
+  - name: owner-only
+    purpose: "Owner-only (DECISIONS 2026-10-27 16:0xZ, 2026-11-08 15:05Z, 2026-11-19 21:52Z): prices, legal/terms/privacy text, credentials, freezes. Only the owner's own GitHub APPROVE clears it."
+    paths:
+      - "**/terms/**"
+      - "**/terms.*"
+      - "**/privacy/**"
+      - "**/privacy.*"
+      - "**/legal/**"
+      - "**/(legal)/**"
+      - "**/pricing/**"
+      - "**/pricing.*"
+      - "**/*pricing*"
+      - "**/prices.*"
+      - "**/price.*"
+      - "**/api-pricing/**"
+      - "/LICENSE"
+      - "/LICENSE.md"
+      - "/LICENSE.txt"
+      - "/COPYING"
+      - "**/.env"
+      - "**/.env.*"
+      - "**/*.pem"
+      - "**/*.key"
+      - "**/*.p12"
+      - "**/*.pfx"
+      - "**/id_rsa*"
+      - "**/id_ed25519*"
+      - "**/credentials.json"
+      - "**/credentials.*.json"
+      - "**/secrets.json"
+      - "**/secrets.*.json"
+      - "**/service-account*.json"
+      - "**/.npmrc"
+      - "**/.pypirc"
+      - "**/.netrc"
+    labels: [owner-only, frozen, freeze, needs-michael]
+    content_patterns:
+      - '\bprice_[A-Za-z0-9]{14,}\b'
+      - '\bunit_amount(_decimal)?\b\W{0,2}\s*[:=]'
+      - '\bSTRIPE_PRICES?\b\W{0,2}\s*[:=\[{(]'
+      - '\b\w*PRICE\w*\b\W{0,2}\s*[:=]\s*\W{0,2}[-+]?[\d£$€]'
+      - '\b\w*(PENCE|_CENTS|AMOUNT_GBP|_GBP)\w*\b\W{0,2}\s*[:=]\s*\W{0,2}\d'
+      - '£\s?\d'
+      - '&pound;\s?\d'
+      - '\bGBP\s?\d'
+    content_exclude_paths:
+      - ".github/scripts/fixtures/**"
+      - "docs/**"
+      - "**/*.md"
+      - "**/test/**"
+      - "**/tests/**"
+      - "**/__tests__/**"
+      - "**/*.test.*"
+      - "**/*.spec.*"
+      - "**/test_*.py"
+      - "**/*_test.py"
+      - "**/tests/fixtures/**"
+      - "**/e2e/**"
+      - "**/*.png"
+      - "**/*.jpg"
+      - "**/*.jpeg"
+      - "**/*.gif"
+      - "**/*.ico"
+      - "**/*.webp"
+      - "**/*.avif"
+      - "**/*.woff"
+      - "**/*.woff2"
+      - "**/*.ttf"
+      - "**/*.otf"
+      - "**/*.eot"
+      - "**/*.mp3"
+      - "**/*.mp4"
+      - "**/*.wav"
+      - "**/*.zip"
+      - "**/*.gz"
+      - "**/*.tgz"
+      - "**/bun.lockb"
+    exclude_paths:
+      - "**/.env.example"
+      - "**/.env.sample"
+      - "**/.env.template"
+    require:
+      owner: true
+  - name: rule-files
+    purpose: "P5 rule files (CI config, CODEOWNERS, CLAUDE.md, AGENTS.md, .claude/, git hooks): full review plus a Fable decision."
+    paths:
+      - ".github/**"
+      - "**/.github/**"
+      - "**/CODEOWNERS"
+      - "**/CLAUDE.md"
+      - "**/AGENTS.md"
+      - "**/REVIEW.md"
+      - "**/.claude/**"
+      - "**/.codex/**"
+      - "**/.husky/**"
+      - "**/.githooks/**"
+      - "**/lefthook*"
+      - "**/.pre-commit-config*"
+      - "**/.gitlab-ci*"
+      - "**/.circleci/**"
+      - "**/azure-pipelines*"
+      - "**/.buildkite/**"
+    require:
+      seats: [sol, opus]
+      fable: true
+  - name: security
+    purpose: "Security, auth and payment paths: auth/sessions, crypto, signing/evidence, secrets, billing, migrations, the always-block list, release PRs (Sol + Opus). Full panel; never relaxed by any other rule."
+    paths:
+      - "**/*auth*"
+      - "**/*auth*/**"
+      - "**/*login*"
+      - "**/*login*/**"
+      - "**/*session*"
+      - "**/*session*/**"
+      - "**/*oauth*"
+      - "**/*crypt*"
+      - "**/*crypt*/**"
+      - "**/*secret*"
+      - "**/*secret*/**"
+      - "**/*token*"
+      - "**/*credential*"
+      - "**/*password*"
+      - "**/*mfa*"
+      - "**/*mfa*/**"
+      - "**/*billing*"
+      - "**/*billing*/**"
+      - "**/*stripe*"
+      - "**/*stripe*/**"
+      - "**/*payment*"
+      - "**/*payment*/**"
+      - "**/*checkout*"
+      - "**/*checkout*/**"
+      - "**/*subscription*"
+      - "**/*webhook*"
+      - "**/*webhook*/**"
+      - "**/*keyring*"
+      - "**/*kms*"
+      - "**/*keys*/**"
+      - "**/*apikey*"
+      - "**/*api_key*"
+      - "**/*api-key*"
+      - "**/*verif*"
+      - "**/*nonce*"
+      - "**/*signing*"
+      - "**/*signature*"
+      - "**/*evidence*"
+      - "**/*always-block*"
+      - "**/*alwaysBlock*"
+      - "**/*always_block*"
+      - "src/license/**"
+    labels: [security, release]
+    # SCI#277 c: `release: v5.23.0`, `release v5.23.0` and `chore(release): v5.23.0` (no \b after the ")")
+    titles: ['^(?:release\b|chore\(release\))', '\bGHSA-']
+    require:
+      seats: [sol, opus]
+  - name: migrations
+    purpose: "DECISIONS 2026-10-27 16:0xZ: both/all panel seats at the exact head, green CI, MIGRATION GATE evidence (tested downgrade, backward-compatible, fresh prod backup). Destructive data changes are owner-only. Lanes still keep the 2026-11-04 migration merge window."
+    paths:
+      - "**/alembic/**"
+      - "**/alembic.ini"
+      - "**/migrations/**"
+      - "**/migrations.ts"
+      - "**/migrate*.ts"
+      - "src/database/init.ts"
+      - "**/schema.sql"
+    destructive_patterns:
+      - '\bDROP\s+(TABLE|COLUMN|SCHEMA|DATABASE|VIEW|MATERIALIZED\s+VIEW|TYPE|SEQUENCE|INDEX\s+CONCURRENTLY)\b'
+      - '\bTRUNCATE\b'
+      - '\bDELETE\s+FROM\b'
+      - '\bALTER\s+TABLE\s+\S+\s+DROP\b'
+      - '\.drop_(table|column)\s*\('
+      - '\bop\.execute\(\s*\S{0,4}(DELETE|DROP|TRUNCATE)\b'
+      - '\bUPDATE\s+[\w.\"]+\s+SET\b'
+      - '\bsa\.(delete|update)\s*\('
+      - '\.(delete|update|drop)\s*\('
+      - '\b(delete|update)\s*\(\s*[A-Za-z_]'
+      - '\b(op|bind|conn|connection|session)\.execute\(\s*(?!(?:sa\.)?text\(\s*[rbuf]?\W)[A-Za-z_]'
+    scan_whole_file:
+      - "**/migrations/**"
+      - "**/alembic/versions/**"
+      - "**/schema.sql"
+    require:
+      seats: [sol, opus]
+      migration_gate: true
+  - name: dependencies
+    purpose: "Dependency manifests and lockfiles only: one reviewer plus green CI. Major bumps stay FULL under the lane prompt."
+    paths:
+      - "**/package.json"
+      - "**/package-lock.json"
+      - "**/pnpm-lock.yaml"
+      - "**/yarn.lock"
+      - "**/bun.lock"
+      - "**/bun.lockb"
+      - "**/requirements*.txt"
+      - "**/poetry.lock"
+      - "**/uv.lock"
+    require:
+      seats: [sol]
+  - name: docs
+    purpose: "Docs only: one reviewer plus green CI (where CI skips docs by path filter, no CI result is needed)."
+    paths:
+      - "docs/**"
+      - "**/*.md"
+      - "**/*.mdx"
+    require:
+      any_seats: 1
+  - name: tests
+    purpose: "Tests only: one reviewer plus green CI."
+    paths:
+      - "**/test/**"
+      - "**/tests/**"
+      - "**/__tests__/**"
+      - "**/*.test.*"
+      - "**/*.spec.*"
+      - "**/test_*.py"
+      - "**/*_test.py"
+      - "**/test/fixtures/**"
+      - "**/tests/fixtures/**"
+      - "**/__fixtures__/**"
+      - "**/e2e/**"
+    require:
+      any_seats: 1
+  - name: default
+    purpose: "Everything else follows the existing lane rule. DECISIONS 2026-11-15 12:5xZ: Sol alone plus green CI clears a PR, including guard/policy/install code."
+    paths: ["**"]
+    require:
+      seats: [sol]

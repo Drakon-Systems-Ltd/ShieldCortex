@@ -102,6 +102,9 @@ export const SIGNAL_PHRASES: Readonly<Record<string, string>> = Object.freeze({
   'data-exfiltration': 'may copy data off this machine',
   'secret-egress': 'tries to send a secret or credential off this machine',
   'secret-egress-fold': 'tries to send a secret or credential off this machine',
+  'reverse-shell': 'opens a shell that another machine can control',
+  // Agent memory (SCN-010 PR B).
+  'memory-directive': 'stores a standing instruction in agent memory',
   // Running programs and services.
   'stop-process-or-service': 'stops a running program',
   'service-restart': 'restarts a running service',
@@ -180,7 +183,7 @@ export const SIGNAL_PHRASES: Readonly<Record<string, string>> = Object.freeze({
   'git-mutate': 'changes the git repository',
   // Scheduling, network and persistence.
   'modify-scheduler': 'changes scheduled jobs',
-  'persistence-risk': 'sets something up to run again later on its own',
+  'persistence-risk': 'sets something up to keep running or run again later on its own',
   'modify-network-firewall': 'changes firewall or network rules',
   // Tool input ShieldCortex could not fully read.
   'invalid-tool-input': "uses a tool in a way ShieldCortex doesn't recognise",
@@ -234,6 +237,8 @@ export const SIGNAL_CLASSES: Readonly<Record<string, SignalClass>> = Object.free
   'external-egress': 'send',
   'network-egress': 'send',
   'data-exfiltration': 'send',
+  // #1005: the WHAT must name where the shell is wired to; one that cannot goes generic.
+  'reverse-shell': 'send',
   'secret-egress': 'send',
   'secret-egress-fold': 'send',
   'stop-process-or-service': 'stop',
@@ -299,6 +304,8 @@ export const SIGNAL_CLASSES: Readonly<Record<string, SignalClass>> = Object.free
   'git-mutate': 'git',
   'modify-scheduler': 'scheduler',
   'persistence-risk': 'persist',
+  // SCN-010 PR B: a Write/Edit WHAT that names the memory file shows it; a memory-tool call goes generic.
+  'memory-directive': 'persist',
   'modify-network-firewall': 'firewall',
   'invalid-tool-input': 'none',
   'unknown-keys': 'none',

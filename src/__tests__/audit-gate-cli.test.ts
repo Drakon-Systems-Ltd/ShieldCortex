@@ -25,27 +25,78 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(HERE, '..', '..');
 const AUDIT_SCRIPT = join(REPO_ROOT, 'scripts', 'lab', 'audit-report.mjs');
 const CLAIMS_SUITE = join('src', '__tests__', 'release-audit-claims.test.ts');
 
-/** The two advisory ids docs/security/audit-waivers.md waives. */
+const REAL_WAIVER_FILE = join(REPO_ROOT, 'docs', 'security', 'audit-waivers.md');
+
+/**
+ * The two advisory ids the FIXTURE waiver file waives. The repository's real
+ * waiver file has no active waivers since #1201 retired the sharp one, so the
+ * waived-path cases need a fixture waiver.
+ *
+ * Every case runs the REAL script in place, by its real repository path, so
+ * `process.argv[1]` is the same path as the script's own `import.meta.url` on
+ * every OS. (An earlier version copied the script into a tmp fixture; on macOS
+ * the tmpdir is /var -> /private/var, the script's entry guard compared the
+ * two spellings, and the copy exited 0 without running.)
+ *
+ * The production gate has no knob for its waiver file, and none is added for
+ * tests. Instead the waived-path cases preload a test-only module with
+ * `node --import` that answers reads of the real waiver path with the fixture
+ * text. Nothing on disk in the repository is written, and the real waiver file
+ * is never touched.
+ */
 const WAIVED = [1124066, 1193725];
 
 let fakeBin: string;
 let home: string;
+let fixtureDir: string;
+let waiverPreload: string;
 
 beforeAll(() => {
   fakeBin = mkdtempSync(join(tmpdir(), 'sc466-fakebin-'));
   home = mkdtempSync(join(tmpdir(), 'sc466-fakehome-'));
+  fixtureDir = mkdtempSync(join(tmpdir(), 'sc466-waiver-'));
+  const record = {
+    waivers: [{
+      id: 'SC-WAIVER-FIXTURE-sharp', package: 'sharp', advisories: WAIVED, severity: 'high',
+      reason: 'test fixture', reviewed: '2026-01-01', expires: '2099-12-31', owner: 'test',
+    }],
+  };
+  const fixtureMarkdown =
+    '# fixture\n\n```json audit-waivers\n' + JSON.stringify(record, null, 2) + '\n```\n';
+  // Redirect only the real waiver path, compared by realpath so a symlinked
+  // checkout or tmpdir cannot make the redirect silently miss. Everything else
+  // reads through. `syncBuiltinESMExports` makes the script's own
+  // `import { readFileSync } from 'fs'` binding see the wrapper.
+  waiverPreload = join(fixtureDir, 'waiver-preload.mjs');
+  writeFileSync(
+    waiverPreload,
+    `import fs from 'node:fs';\n` +
+      `import { syncBuiltinESMExports } from 'node:module';\n` +
+      `const target = fs.realpathSync(${JSON.stringify(REAL_WAIVER_FILE)});\n` +
+      `const fixture = ${JSON.stringify(fixtureMarkdown)};\n` +
+      `const original = fs.readFileSync;\n` +
+      `const isTarget = (p) => {\n` +
+      `  if (typeof p !== 'string') return false;\n` +
+      `  try { return fs.realpathSync(p) === target; } catch { return false; }\n` +
+      `};\n` +
+      `fs.readFileSync = function (p, ...rest) {\n` +
+      `  return isTarget(p) ? fixture : original.call(this, p, ...rest);\n` +
+      `};\n` +
+      `syncBuiltinESMExports();\n`,
+  );
 });
 
 afterAll(() => {
   rmSync(fakeBin, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });
+  rmSync(fixtureDir, { recursive: true, force: true });
 });
 
 /**
@@ -77,11 +128,13 @@ function runGate(
     delayMs = 0,
     extraArgs = [] as string[],
     timeoutMs = 0,
+    realWaiverFile = false,
   } = {},
 ): { status: number | null; stdout: string; stderr: string } {
   installFakeNpm(stdout, { code, stderr, delayMs });
 
-  const res = spawnSync(process.execPath, [AUDIT_SCRIPT, ...extraArgs], {
+  const preload = realWaiverFile ? [] : ['--import', pathToFileURL(waiverPreload).href];
+  const res = spawnSync(process.execPath, [...preload, AUDIT_SCRIPT, ...extraArgs], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     env: {
@@ -371,6 +424,23 @@ describe('#466 CLI — a report the gate CAN read still decides on the merits', 
     expect(parsed.pass).toBe(true);
     expect(parsed.npmTotals.total).toBe(1);
     expect(parsed.waivedAdvisoryIdsHit.sort()).toEqual([...WAIVED].sort());
+  });
+
+  it('the repository waiver file waives nothing: a former sharp advisory now fails the real gate', () => {
+    // #1201 retired SC-WAIVER-466-sharp. If a vulnerable sharp ever came back,
+    // the real gate must say so instead of quietly honouring a dead waiver.
+    const res = runGate(
+      realisticReport({ sharp: { severity: 'high', via: WAIVED.map((source) => ({ source })) } }),
+      { realWaiverFile: true },
+    );
+    expect(res.status).toBe(1);
+    expect(res.stderr).toMatch(/FAIL — 1 unwaived production advisory node/);
+  });
+
+  it('the repository waiver file passes a clean tree with 0 waived', () => {
+    const res = runGate(realisticReport({}), { realWaiverFile: true });
+    expect(res.status).toBe(0);
+    expect(res.stderr).toMatch(/PASS — 0 unwaived production advisories \(0 waived/);
   });
 });
 
