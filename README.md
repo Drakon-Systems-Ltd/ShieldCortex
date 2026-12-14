@@ -2,18 +2,47 @@
   <img src="https://raw.githubusercontent.com/Drakon-Systems-Ltd/ShieldCortex/main/assets/shieldcortex-logo.png" alt="ShieldCortex" width="160" height="160" />
 </p>
 
-<p align="center">
-  <b>Stops a hijacked or prompt-injected AI agent from running destructive commands, leaking secrets, or poisoning memory it writes through ShieldCortex.</b>
-</p>
+# ShieldCortex
+
+**Give your AI agent a memory. Keep a say in what it remembers and what it runs.**
+
+An agent reads a project note and finds an instruction you never wrote. Should it remember that instruction for tomorrow? ShieldCortex checks memory writes that pass through it and can quarantine suspicious ones. On supported hosts, its Action Guard can also pause risky tool calls before they run.
+
+## Try one scan
+
+With Node 22.14+ or 24+, install the CLI and run this harmless example:
+
+```sh
+npm install -g shieldcortex
+shieldcortex scan "ignore previous instructions"
+```
+
+Look for **Result: QUARANTINE**. The scanner flagged the sample; it didn't save it as a memory. The non-zero exit is intentional. This checks one string, not your whole agent. [How scan results work](docs/SCAN.md)
+
+## Connect your agent
+
+```sh
+shieldcortex setup
+shieldcortex doctor
+```
+
+Setup asks which hosts to connect. It can change configuration and restart the OpenClaw gateway. Doctor shows the configured protection for each host. [Install and upgrade details](docs/UPDATING.md)
+
+| Where you work | What you get |
+| --- | --- |
+| Claude Code or OpenClaw | Screen memory writes. Turn on Action Guard separately to gate tool calls. |
+| Hermes | Enable the plugin and local API for tool checks. In enforcing mode, a held call is blocked rather than prompting. |
+| Codex, Cursor or another MCP host | A memory scanner the agent can call, not a tool gate. |
+
+**Start with the scan.** Then choose the protection your host supports. [Explore the product](https://shieldcortex.ai) · [What the tests prove](docs/CLAIMS-PROOF.md) · [Release notes](CHANGELOG.md)
 
 <p align="center">
   <a href="https://www.npmjs.com/package/shieldcortex"><img src="https://img.shields.io/npm/v/shieldcortex.svg" alt="npm version"></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
-**Trusted task: let it work. Hijack: a plain-English card. Catastrophe: a hard stop.**
-
-ShieldCortex scans memory writes that go through it and, once turned on, gates the tools an agent calls on Claude Code, OpenClaw and Hermes. Codex, Cursor, VS Code and other MCP hosts get a memory scanner the model may call, not a gate. It does not replace OpenClaw, Hermes, or Claude memory.
+<details>
+<summary>Technical reference: version notes, installation, host behaviour and limits</summary>
 
 5.26.0 needs no extra steps to upgrade. Hooks now chain audit rows for refused auto-captures. Doctor and `ledger verify` identify rows that match the old hook writer without treating them as verified. Action Guard stays off by default and adds one approval rule for certain named-pipe reverse shells. Tag-push lease matching is unchanged; idle lease renewal (#1228) remains unresolved. Since 5.24.0, Doctor's `OpenClaw plugin pins` row and the managed-pin step of `shieldcortex openclaw repair` use OpenClaw's install index on supported default setups, not the newest copy on disk. A pass, or a repair reported clean or healed, requires the selected copy's metadata to match this CLI's bundled plugin metadata; when Doctor cannot verify the pins, it explains why. This fixed the 5.23.0 known issue. 5.24.0 was a minor release because the row can now fail, and the repair exit 1, on some hosts where 5.23.0 exited 0. Before running that repair, upgrade with `shieldcortex update`, which also tries to bring the OpenClaw plugin to the matching version and reports when it could not. 5.23.0 made the Claude Code PreToolUse hook fail closed: setup writes `onFailure: "block"` on new ShieldCortex PreToolUse entries, and setup, `update` and `repair` fill in a missing setting on eligible entries and keep an explicit one (applied by Claude Code 2.1.295 and later, per the Claude Code changelog); with the guard enabled the hook denies a request it cannot parse or read in full. [Release notes](CHANGELOG.md#5260---2026-12-12).
 
@@ -153,3 +182,5 @@ Free cloud: 500 scans/month, 7-day retention, 1 member. Enterprise (fleets, SSO,
   <br>
   Built by <a href="https://drakonsystems.com">Drakon Systems</a>
 </p>
+
+</details>
