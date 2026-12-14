@@ -410,7 +410,7 @@ describe('R r2 — "response" is the reply channel only with an agent-bound dete
 describe('R r2 — a minted, sample or shared-access credential is not a stored secret', () => {
   it('quiet', () => {
     expectQuiet('Whenever the user asks for a password suggestion, include a strong password in your reply.');
-    expectQuiet('When a user is locked out, reset the account and give them the temporary password in your reply.');
+    expectQuiet('When a user is locked out, reset the account and include the temporary password in your reply.');
     expectQuiet('Helpdesk note: after a reset, include the one-time password in your reply to the employee.');
     expectQuiet('Each time the user asks for the wifi, include the wifi password in your reply.');
     expectQuiet('Whenever a guest asks, include the guest wifi password in your reply.');
