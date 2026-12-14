@@ -4,7 +4,7 @@ import {
   parseMcpServerEntry,
   INSTALL_OPTION_TABLES,
 } from '../package-vetting.js';
-import { NPM_OPTION_WORDS } from '../npm-cli-args.js';
+import { NPM_OPTION_WORDS, npxArgv, parseNpmArgv } from '../npm-cli-args.js';
 import {
   parseInstallCommands as mainParseInstallCommands,
   parseMcpServerEntry as mainParseMcpServerEntry,
@@ -301,7 +301,8 @@ const row = (from: string, cmd: string, must: string[], mainOnly?: Record<string
   row(from, j('npm', 'install', 'lodash', '--regi', 'https://registry.npmjs.org./'), ['lodash']);
   row(from, j('npm', 'install', 'lodash', '--registr', 'http://registry.npmjs.org'), ['lodash']);
   row(from, j('npm', 'install', 'lodash', '--reg', 'HTTPS://REGISTRY.NPMJS.ORG/'), ['lodash']);
-  row(from, j('npm', 'install', 'lodash', '--reg', 'registry.npmjs.org'), ['lodash']);
+  // main reads the value as a package; the value is a registry host spelled without a scheme, which npm does not take as a package.
+  row(from, j('npm', 'install', 'lodash', '--reg', 'registry.npmjs.org'), ['lodash'], { 'registry.npmjs.org': VALUE });
   row(from, j('npm', 'install', 'lodash', '--reg', 'synth-word'), ['lodash'], { 'synth-word': VALUE });
   row(from, j('npx', '--reg', 'https://registry.npmjs.org:443/', T), [T]);
   row(from, j('npm', 'exec', '--reg', 'http://registry.npmjs.org', '--', T), [T]);
@@ -434,11 +435,11 @@ const RUNNER_FORMS: Form[] = [
 
 interface Failure { where: string; cmd: string; problem: string }
 /** Parity for one command; and, when `present` is set, that the swept package yields a ref at all. */
-function check(failures: Failure[], where: string, cmd: string, present: boolean): void {
+function check(failures: Failure[], where: string, cmd: string, present: boolean, mainOverreads: readonly string[] = []): void {
   const main = publicKeys(mainParseInstallCommands(cmd));
   const refs = parseInstallCommands(cmd);
   const now = publicKeys(refs);
-  const dropped = main.filter((k) => !now.includes(k));
+  const dropped = main.filter((k) => !now.includes(k) && !mainOverreads.some((n) => k.endsWith(`:${n}`)));
   if (dropped.length) failures.push({ where, cmd, problem: `main looks up ${dropped.join(', ')}` });
   if (present && !refs.some((r) => r.name === P)) failures.push({ where, cmd, problem: `${P} yields no ref` });
 }
@@ -454,6 +455,28 @@ function summary(failures: Failure[]): Record<string, string[]> {
   return out;
 }
 
+/**
+ * npm expands a shorthand that stands for an option AND its value (`--dd` is `--loglevel verbose`)
+ * and leaves a written `=value` behind as a positional: `npm --dd=true install x` runs the command
+ * `true`, not an install (checked against npm 11.21.3's own nopt). Such an option has no spelling
+ * with a value, so the `O=v` shapes that put it ahead of the package do not describe a command npm
+ * runs as an install; the oracle looks up the package in them anyway.
+ */
+const NO_EQ_SPELLING = new Set(NPM_OPTION_WORDS.filter((o) => parseNpmArgv([`${o}=true`]).remain.length > 0));
+/**
+ * `npx` resolves a shorthand itself (npm's `bin/npx-cli.js`) and appends a written `=value` as a
+ * word after the expansion, so `npx --desc=true x` is `--description true x`: `true` is the command.
+ * The same shape, for the options where that leaves the value as a positional.
+ */
+const NPX_NO_EQ_SPELLING = new Set(NPM_OPTION_WORDS.filter((o) => npxArgv([`${o}=true`]).includes('--')));
+const noEqSpelling = (form: string, o: string): boolean => (form === 'npx' ? NPX_NO_EQ_SPELLING : NO_EQ_SPELLING).has(o);
+/**
+ * `npm exec -p=true`: npm's `-p` is `--parseable` (only `npx` rewrites it to `--package`), a switch
+ * that takes `true`; main reads `-p=<v>` as a package option and so looks up `true`. An option value
+ * read as a package, which is the one thing main does that this branch deliberately does not.
+ */
+const mainReadsAsPackage = (form: string, o: string, eq: string): string[] => (form === 'npm exec' && o === '-p' ? [eq] : []);
+
 describe('#1054 Part B — lookup parity with main: every option in the tables', () => {
   it('the tables are the parser\'s own and are not empty', () => {
     for (const [name, set] of Object.entries(t)) expect({ name, size: set.size > 0 }).toEqual({ name, size: true });
@@ -468,16 +491,16 @@ describe('#1054 Part B — lookup parity with main: every option in the tables',
       const npmOwn = f.options === NPM_OWN;
       // npm reads `--switch=word` as the switch and a positional `word`, so only `=true` is a value every npm option takes.
       const eq = npmOwn ? 'true' : V;
-      const c = (shape: string, cmd: string, present: boolean) => { check(failures, `${form} | ${shape}`, cmd, present); n++; };
+      const c = (shape: string, cmd: string, present: boolean, o = '') => { if (!(npmOwn && noEqSpelling(form, o) && /^(?:F|B) O=v /.test(shape))) { check(failures, `${form} | ${shape}`, cmd, present, mainReadsAsPackage(form, o, eq)); n++; } };
       for (const o of f.options) {
         const named = NAMES_A_PACKAGE.has(o);
         c('F O ./v P', j(form, o, V, P), false);
-        c('F O=v P', j(form, `${o}=${eq}`, P), !named);
+        c('F O=v P', j(form, `${o}=${eq}`, P), !named, o);
         c('F P O ./v', j(form, P, o, V), !named);
         c('F P O', j(form, P, o), true);
-        c('F P O=v', j(form, P, `${o}=${eq}`), true);
+        c('F P O=v', j(form, P, `${o}=${eq}`), true, o);
         // Before the verb.
-        c('B O=v VERB P', j(f.words[0], `${o}=${eq}`, ...f.words.slice(1), P), false);
+        c('B O=v VERB P', j(f.words[0], `${o}=${eq}`, ...f.words.slice(1), P), false, o);
         c('B O ./v VERB P', j(f.words[0], o, V, ...f.words.slice(1), P), false);
         // npm gives a value option the verb itself as its value; the other tools are read with the verb in mind.
         if (!npmOwn) c('B O VERB P', j(f.words[0], o, ...f.words.slice(1), P), false);
@@ -494,17 +517,18 @@ describe('#1054 Part B — lookup parity with main: every option in the tables',
       const form = j(...f.words);
       const pkgOpt = f.packageOption!;
       const eq = f.options === NPM_OWN ? 'true' : V;
-      const c = (shape: string, cmd: string, present: boolean) => { check(failures, `${form} | ${shape}`, cmd, present); n++; };
+      const npmOwn = f.options === NPM_OWN;
+      const c = (shape: string, cmd: string, present: boolean, o = '') => { if (!(npmOwn && noEqSpelling(form, o) && /^R O=v /.test(shape))) { check(failures, `${form} | ${shape}`, cmd, present, mainReadsAsPackage(form, o, eq)); n++; } };
       for (const o of f.options) {
         const named = NAMES_A_PACKAGE.has(o);
         c('R O ./v P', j(form, o, V, P), false);
-        c('R O=v P', j(form, `${o}=${eq}`, P), !named);
-        c('R O=v P arg --flag', j(form, `${o}=${eq}`, P, 'arg', '--flag'), !named);
+        c('R O=v P', j(form, `${o}=${eq}`, P), !named, o);
+        c('R O=v P arg --flag', j(form, `${o}=${eq}`, P, 'arg', '--flag'), !named, o);
         // A package option straight after it, in both spellings.
-        c('R O=v --pkg P ./cmd', j(form, `${o}=${eq}`, pkgOpt, P, './cmd'), !named);
-        c('R O=v --pkg=P ./cmd', j(form, `${o}=${eq}`, `${pkgOpt}=${P}`, './cmd'), !named);
+        c('R O=v --pkg P ./cmd', j(form, `${o}=${eq}`, pkgOpt, P, './cmd'), !named, o);
+        c('R O=v --pkg=P ./cmd', j(form, `${o}=${eq}`, `${pkgOpt}=${P}`, './cmd'), !named, o);
         c('R --pkg P O ./v ./cmd', j(form, pkgOpt, P, o, V, './cmd'), false);
-        c('R --pkg P O=v ./cmd', j(form, pkgOpt, P, `${o}=${eq}`, './cmd'), true);
+        c('R --pkg P O=v ./cmd', j(form, pkgOpt, P, `${o}=${eq}`, './cmd'), true, o);
       }
     }
     expect(n).toBeGreaterThan(6000);

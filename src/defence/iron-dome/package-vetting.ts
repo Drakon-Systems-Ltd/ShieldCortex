@@ -349,12 +349,15 @@ const NPM_FAMILY_EXTRA = new Set([
  * Options of {@link NPM_FAMILY_EXTRA} that take a value in pnpm, yarn or bun and are not in
  * {@link VALUE_FLAGS_NPM}. Whether the tool at hand reads the NEXT word as that value (rather than
  * only the `=` form) is not established here, and `-c` is a switch for pnpm (`--shell-mode`) and
- * `--config` for bun: so the word after one is read both ways (`maybeValue`). In a runner form
+ * `--config` for bun, and `--workspace` / `-w` is a switch for pnpm and takes a workspace name for
+ * yarn and bun: so the word after one is read both ways (`maybeValue`). In a runner form
  * that keeps the scan going, and a later `--package` / `-p` is still read.
  */
 const NPM_FAMILY_MAYBE_VALUE = new Set([
   '--allow-build', '--global-dir', '--workspace-concurrency', '--save-catalog-name', '--mode', '--backend', '--config',
   '--linker', '--concurrent-scripts', '--cache-dir', '-c',
+  // `--workspace` / `-w` is a switch in pnpm (`--workspace-root` is the root flag) and takes a package name in yarn and bun.
+  '--workspace', '-w',
 ]);
 /** Single-letter options of the pnpm / yarn / bun forms whose next word is, or may be, their value. */
 const NPM_FAMILY_VALUE_SHORTS = new Set([...VALUE_FLAGS_NPM, ...NPM_FAMILY_MAYBE_VALUE].filter((f) => /^-[^-]$/.test(f)));
@@ -394,6 +397,18 @@ const PY_KNOWN = new Set([
   ...('--include-deps --suffix --fetch-missing-python --system-site-packages --pip-args --preinstall --global '
     + '--backend --path --pypackages --spec').split(' '),
   ...'-C -I -P -U -V -b -c -e -f -h -i -m -n -p -q -r -t -v -w'.split(' '),
+]);
+
+/**
+ * pipx 1's own options (`install`, `run` and the global ones). A pip or uv option is not one of
+ * them: pipx passes those through `--pip-args`, so it is unrecognised here, and the word after it
+ * is read both ways.
+ */
+const PIPX_KNOWN = new Set([
+  ...('--include-deps --suffix --python --fetch-missing-python --preinstall --editable --index-url --pip-args '
+    + '--system-site-packages --global --backend --path --pypackages --spec --force --verbose --quiet --help --version '
+    + '--no-cache --install-deps').split(' '),
+  ...'-f -e -i -v -q -h'.split(' '),
 ]);
 
 /**
@@ -464,6 +479,16 @@ function classifyNpmFamily(word: string): OptionClass {
   if (version) return { version: `--${version.key}`, takesValue };
   if (opts.length && opts.every((o) => o.known)) return { takesValue };
   if (/^-[^-]/.test(flag)) return shortCluster(flag, NPM_FAMILY_EXTRA, NPM_FAMILY_VALUE_SHORTS);
+  return { unknown: true };
+}
+
+function classifyPipx(word: string): OptionClass {
+  const flag = word.split('=')[0];
+  // `--editable` / `-e` is a switch on `pipx install`, but its path is what the project is: the word after it is read both ways.
+  if (flag === '--editable' || flag === '-e') return { maybeValue: true };
+  if (VERSION_FLAGS_PIP.has(flag) && PIPX_KNOWN.has(flag)) return { version: flag };
+  if (PIPX_KNOWN.has(flag)) return {};
+  if (/^-[^-]/.test(flag)) return shortCluster(flag, PIPX_KNOWN, VALUE_FLAGS_PIPX);
   return { unknown: true };
 }
 
@@ -584,7 +609,8 @@ function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, i
  * Pre-verb options (`pnpm --tag beta add x`, `uv --prerelease allow pip install x`): value-skipping scan up to the verb.
  * An unrecognised option may take a value the check does not know about (and so may a
  * version-selection option npm gives a value that this tool is not known to: `maybeValue`):
- * the word after it is skipped as that value when it is not itself one of `verbs`.
+ * the word after it is skipped as that value when it is not itself one of `verbs`; nor is the word
+ * after a value-taking option when that word is a verb.
  */
 interface PreVerb { at: number; preIndex: boolean; versionOption?: string }
 function scanPreVerb(args: readonly string[], valueFlags: ReadonlySet<string>, indexFlags: ReadonlySet<string>, classify: Classify, verbs: ReadonlySet<string>): PreVerb {
@@ -596,8 +622,11 @@ function scanPreVerb(args: readonly string[], valueFlags: ReadonlySet<string>, i
     const cls = classify(args[i]);
     if (cls.version) out.versionOption ??= cls.version;
     else if (cls.unknown) out.versionOption ??= UNRECOGNISED_OPTION;
-    const takesNext = !args[i].includes('=') && (valueFlags.has(args[i]) || cls.takesValue === true
-      || ((cls.unknown === true || cls.maybeValue === true) && i + 1 < args.length && !args[i + 1].startsWith('-') && !verbs.has(args[i + 1])));
+    // Before the verb no option takes a verb word as its value: an option read as a value-taker
+    // that is followed by the verb is read as a switch, so the install after it is still seen.
+    const takesNext = !args[i].includes('=') && i + 1 < args.length && !verbs.has(args[i + 1])
+      && (valueFlags.has(args[i]) || cls.takesValue === true
+        || ((cls.unknown === true || cls.maybeValue === true) && !args[i + 1].startsWith('-')));
     i += takesNext ? 2 : 1;
   }
   out.at = i < args.length ? i : -1;
@@ -996,17 +1025,17 @@ const PIPX_VERBS = new Set(['install', 'run']);
 const INDEX_FLAGS_PIPX = new Set(['-i', '--index-url']);
 
 function parsePipx(rest: string[]): PackageRef[] {
-  const f = scanPreVerb(rest, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, classifyPython, PIPX_VERBS);
+  const f = scanPreVerb(rest, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, classifyPipx, PIPX_VERBS);
   if (f.at < 0) return [];
   const verb = rest[f.at];
   const after = rest.slice(f.at + 1);
   if (verb === 'install') {
-    // The package, and every package `--preinstall` has pipx install before it.
-    const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(), { classify: classifyPython, extraPackageFlags: PIPX_EXTRA_PACKAGE_FLAGS });
-    return pyRefs('pipx install', [...a.positionals.slice(0, 1), ...a.extraPackages], ctxOf(a, f));
+    // Every package named (a word after an unrecognised option may be that option's value or a package), and every package `--preinstall` has pipx install before it.
+    const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(), { classify: classifyPipx, extraPackageFlags: PIPX_EXTRA_PACKAGE_FLAGS });
+    return pyRefs('pipx install', [...a.positionals, ...a.extraPackages], ctxOf(a, f));
   }
   if (verb === 'run') {
-    const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(['--spec']), { classify: classifyPython, stopAtFirstPositional: true, extraPackageFlags: PIPX_EXTRA_PACKAGE_FLAGS });
+    const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(['--spec']), { classify: classifyPipx, stopAtFirstPositional: true, extraPackageFlags: PIPX_EXTRA_PACKAGE_FLAGS });
     const ctx = ctxOf(a, f);
     return pyRefs('pipx run', [...runnerPackages(a), ...a.extraPackages], ctx);
   }
