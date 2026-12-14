@@ -486,14 +486,16 @@ describe('#509 R4-1 — the guard self-protection floor is ONE list, duplicated 
   });
 
   it('r5 finding 3: every auto-approval and failure-allow exit consults the floor, in both planes', () => {
-    expect(hookSrc).toMatch(/if \(autoApprove\.length > 0 && !unscannedBlock && !selfProtected && !promptOnly\)/);
-    expect(hookSrc).toMatch(/brokered\?\.outcome === 'pre_clear' && !unscannedBlock && !selfProtected && !promptOnly\)/);
+    // read-secret-file Option B (#1237 r2): plus the read-origin card.
+    expect(hookSrc).toMatch(/if \(autoApprove\.length > 0 && !unscannedBlock && !selfProtected && !promptOnly && !readOrigin\)/);
+    expect(hookSrc).toMatch(/brokered\?\.outcome === 'pre_clear' && !unscannedBlock && !selfProtected && !promptOnly && !readOrigin\)/);
     // #999: the plugin's two operator releases also refuse a taint-minted
     // block — it left `unscannedBlock` (it is a scanned verdict) but must not
     // become releasable by the allowlist or a broker pre-clear under enforce.
     // The hook has no taint escalation, so it has no counterpart clause.
-    expect(pluginSrc).toMatch(/if \(autoApprove\.length > 0 && !unscannedBlock && !selfProtected && !promptOnly && !taintMintedBlock\)/);
-    expect(pluginSrc).toMatch(/brokered\?\.outcome === 'pre_clear' && !unscannedBlock && !selfProtected && !promptOnly && !taintMintedBlock\)/);
+    // read-secret-file Option B (#1237 r2): `humanOnly` is prompt-only OR read-origin.
+    expect(pluginSrc).toMatch(/if \(autoApprove\.length > 0 && !unscannedBlock && !selfProtected && !humanOnly && !taintMintedBlock\)/);
+    expect(pluginSrc).toMatch(/brokered\?\.outcome === 'pre_clear' && !unscannedBlock && !selfProtected && !humanOnly && !taintMintedBlock\)/);
     expect(pluginSrc).toMatch(/const deny = failAction === 'deny' \|\| brokerDenies \|\| selfProtected;/);
     expect(pluginSrc).toMatch(/const failAction: FailureAction = selfProtected \? 'deny' : config\.failurePolicy\[severity\];/);
     expect(pluginSrc).toMatch(/config\.failurePolicy\.high === 'allow' && !selfProtectSignal \? 'allow' : 'deny'/);
@@ -544,13 +546,30 @@ describe('#1005 — the prompt-only signals are ONE list, duplicated verbatim (C
   it('both planes gate the allowlist and the broker pre-clear on it; the plugin also gates the broker timeout approval', () => {
     expect(hookSrc).toMatch(/const promptOnly = Array\.isArray\(verdict\.signals\) && verdict\.signals\.some\(\(s\) => onlySignals\.includes\(s\)\);/);
     expect(pluginSrc).toMatch(/const promptOnly = isPromptOnlyVerdict\(v\.signals\);/);
-    expect(pluginSrc).toMatch(/const outcome = selfProtected \|\| promptOnly \? 'deny' : broker!\.timeoutOutcome\(brokered\);/);
-    expect(pluginSrc).toMatch(/const brokerDenies = brokered \? \(promptOnly \|\| broker!\.timeoutOutcome\(brokered\) === 'deny'\) : false;/);
+    expect(pluginSrc).toMatch(/const humanOnly = promptOnly \|\| readOrigin;/);
+    expect(pluginSrc).toMatch(/const outcome = selfProtected \|\| humanOnly \? 'deny' : broker!\.timeoutOutcome\(brokered\);/);
+    expect(pluginSrc).toMatch(/const brokerDenies = brokered \? \(humanOnly \|\| broker!\.timeoutOutcome\(brokered\) === 'deny'\) : false;/);
     // Advisory and shadow are unchanged: prompt-only is not part of those conditions.
     expect(hookSrc).toMatch(/if \(shadow && !unscannedBlock && !selfProtected\) \{/);
     expect(hookSrc).toMatch(/if \(!cfg\.enforce && !unscannedBlock && !selfProtected\) \{/);
     expect(pluginSrc).toMatch(/if \(gate\.shadow && !unscannedBlock && !selfProtected\) \{/);
     expect(pluginSrc).toMatch(/if \(!actionGuardCfg\.enforce && !unscannedBlock && !selfProtected\) \{/);
+  });
+});
+
+describe('#1237 r2 — the read-origin predicate is one rule, duplicated for older dists', () => {
+  it('the hook reads the guard export, else its duplicate; both duplicates test exactly `readOrigin === true`', async () => {
+    const { isReadOriginCredentialVerdict } = await import('../defence/iron-dome/tool-action-guard.js');
+    expect(hookSrc).toMatch(/guard\?\.isReadOriginCredentialVerdict/);
+    expect(hookSrc).toMatch(/return !!verdict && typeof verdict === 'object' && verdict\.readOrigin === true;/);
+    expect(pluginSrc).toMatch(/return !!v && typeof v === 'object' && \(v as \{ readOrigin\?: unknown \}\)\.readOrigin === true;/);
+    for (const v of [{ readOrigin: true }, { readOrigin: 'true' }, {}, null]) {
+      expect({ v, core: isReadOriginCredentialVerdict(v) }).toEqual({ v, core: !!v && (v as { readOrigin?: unknown }).readOrigin === true });
+    }
+    // Advisory and shadow do not consult it (operator postures are unchanged).
+    expect(hookSrc).toMatch(/const readOrigin = isReadOriginVerdict\(guard, verdict\);/);
+    expect(hookSrc).not.toMatch(/if \(shadow && [^)]*readOrigin/);
+    expect(hookSrc).not.toMatch(/if \(!cfg\.enforce && [^)]*readOrigin/);
   });
 });
 
