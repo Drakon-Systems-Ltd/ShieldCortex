@@ -4,9 +4,18 @@
 
 # ShieldCortex
 
+<p align="center">
+  <a href="https://www.npmjs.com/package/shieldcortex"><img src="https://img.shields.io/npm/v/shieldcortex.svg?color=087f8c" alt="npm version"></a>
+  <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
+</p>
+
 **Give your AI agent a memory. Keep a say in what it remembers and what it runs.**
 
 An agent reads a project note and finds an instruction you never wrote. Should it remember that instruction for tomorrow? ShieldCortex checks memory writes that pass through it and can quarantine suspicious ones. On supported hosts, its Action Guard can also pause risky tool calls before they run.
+
+[![Terminal recording: ShieldCortex flags a sample instruction](assets/demo/first-scan.png)](assets/demo/first-scan.mp4)
+
+**▶ [Watch the real CLI scan](assets/demo/first-scan.mp4)** · Silent screen recording. The command and result are also described below.
 
 ## Try one scan
 
@@ -36,10 +45,7 @@ Setup asks which hosts to connect. It can change configuration and restart the O
 
 **Start with the scan.** Then choose the protection your host supports. [Explore the product](https://shieldcortex.ai) · [What the tests prove](docs/CLAIMS-PROOF.md) · [Release notes](CHANGELOG.md)
 
-<p align="center">
-  <a href="https://www.npmjs.com/package/shieldcortex"><img src="https://img.shields.io/npm/v/shieldcortex.svg" alt="npm version"></a>
-  <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
-</p>
+
 
 <details>
 <summary>Technical reference: version notes, installation, host behaviour and limits</summary>
