@@ -142,6 +142,7 @@ export const NPM_OPTION_WORDS: readonly string[] = [
   ...[...SHORTHANDS.keys()].map((k) => (k.length === 1 ? `-${k}` : `--${k}`)),
 ];
 
+/** One option occurrence with its raw consumed value, before npm coercion or validation. */
 export interface NpmOption {
   /** Canonical npm config key (`before` for `--bef` / `--enjoy-by` / `-e`), or the bare word when unknown. */
   key: string;
@@ -156,6 +157,7 @@ export interface NpmOption {
 export interface NpmArgv {
   /** Positionals in order: the command word, then its arguments. */
   remain: string[];
+  /** Ordered occurrence log, not effective config: repeated scalars and list entries are all retained. */
   options: NpmOption[];
   /**
    * Indexes into `remain` of words that directly followed an unknown option
@@ -165,21 +167,29 @@ export interface NpmArgv {
   afterUnknown: Set<number>;
 }
 
-/** Expansion steps allowed per word (a shorthand expands to defined options, so a handful at most). */
-const MAX_STEPS_PER_WORD = 16;
+/** Clusters can exceed the engine's argument limit. Move the tail once, not once per switch. */
+function expandAt(args: string[], i: number, words: readonly string[]): void {
+  if (words.length === 1) { args[i] = words[0]; return; }
+  const tail = args.splice(i + 1);
+  args.pop();
+  for (const word of words) args.push(word);
+  for (const word of tail) args.push(word);
+}
 
 /** nopt's parse over npm's definitions, reduced to what the package check needs. */
 export function parseNpmArgv(argv: readonly string[]): NpmArgv {
   const args = [...argv];
   const out: NpmArgv = { remain: [], options: [], afterUnknown: new Set() };
-  let steps = 0;
   let followsUnknown = false;
+  // Each cluster expands to terminal options and values, so both parsers can run to completion.
   for (let i = 0; i < args.length; i++) {
-    if (++steps > MAX_STEPS_PER_WORD * (argv.length + 1)) break;
     let arg = args[i];
     const prevUnknown = followsUnknown;
     followsUnknown = false;
-    if (/^-{2,}$/.test(arg)) { out.remain.push(...args.slice(i + 1)); break; }
+    if (/^-{2,}$/.test(arg)) {
+      for (i++; i < args.length; i++) out.remain.push(args[i]);
+      break;
+    }
     if (!(arg.startsWith('-') && arg.length > 1)) {
       if (prevUnknown) out.afterUnknown.add(out.remain.length);
       out.remain.push(arg);
@@ -195,8 +205,9 @@ export function parseNpmArgv(argv: readonly string[]): NpmArgv {
     }
     const expanded = resolveShort(arg);
     if (expanded) {
-      args.splice(i, 1, ...expanded);
-      if (arg !== expanded[0]) { i--; continue; }
+      expandAt(args, i, expanded);
+      i--;
+      continue;
     }
     let key = arg.replace(/^-+/, '');
     let negated: boolean | null = null;
@@ -250,9 +261,7 @@ const NPX_OPTS = new Set([...NPX_REMOVED_OPTS, 'package', 'p', 'cache', 'usercon
  */
 export function npxArgv(argv: readonly string[]): string[] {
   const a = [...argv];
-  let steps = 0;
   for (let i = 0; i < a.length; i++) {
-    if (++steps > MAX_STEPS_PER_WORD * (argv.length + 1)) break;
     const arg = a[i];
     if (arg === '--') break;
     if (!arg.startsWith('-')) { a.splice(i, 0, '--'); break; }
@@ -263,7 +272,7 @@ export function npxArgv(argv: readonly string[]): string[] {
     else {
       const sh = SHORTHANDS.get(key);
       if (sh && !NPX_REMOVED.has(key)) {
-        a.splice(i, 1, ...sh, ...(v.length ? [v.join('=')] : []));
+        expandAt(a, i, v.length ? sh.concat(v.join('=')) : sh);
         i--;
         continue;
       }
