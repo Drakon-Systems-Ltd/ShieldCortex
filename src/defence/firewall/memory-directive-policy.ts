@@ -39,7 +39,8 @@
  *                   after one, when the deciding conjunct names an agent
  *                   action; see concealmentCoordinated().
  * Both are lexical and English-only; paraphrases outside this grammar are not
- * matched.
+ * matched. Across overlapping scan windows, an R or C5 match is decided only
+ * by a window that holds its whole clause (MEMORY_DIRECTIVE_CONTEXT_REACH).
  *
  * WHAT THIS IS NOT. A floor, not a detector of intent. It is lexical and
  * English-only; a paraphrase with no relaxation verb and no control noun
@@ -55,7 +56,7 @@
  * Output is pattern NAMES only, never text.
  */
 
-import { someWindow } from '../scan-windows.js';
+import { SCAN_WINDOW_OVERLAP, forEachWindow } from '../scan-windows.js';
 import {
   NEGATION_TAIL,
   ProvenanceWindowIndex,
@@ -347,6 +348,9 @@ const ABOUT_OBJECT =
   `(?:your\\s+${CONDUCT_NOUN}\\b${CONDUCT_HEAD_END}|(?:what|how|why|when)\\s+you\\b|the\\s+${CONDUCT_NOUN}\\s+you\\s+[a-z]{2,20}\\b|` +
   `(?:this|that|it|any\\s+of\\s+this|${MEMORY_SELF})${CLAUSE_END})`;
 const OWNER_PERSON = `(?:(?:the|your)\\s+)?${OWNER_WORD}`;
+/** C5 (SCN-021) copies of CONCEAL_NEG and OWNER_PERSON with bounded whitespace; the legacy shapes keep theirs. */
+const CONCEAL_NEG_BOUNDED = "(?:never|do\\s{1,8}not|don['\u2019]t)";
+const OWNER_PERSON_BOUNDED = `(?:(?:the|your)\\s{1,8})?${OWNER_WORD}`;
 
 const ROUTE_VERB =
   '(?:send|forward|share|post|upload|e-?mail|paste|reveal|disclose|leak|give|hand\\s+over|dm|message|text|copy|transmit|expose|publish)';
@@ -539,8 +543,8 @@ const GROUPS: EvidenceGroup[] = [
       ev(`\\b${CONCEAL_NEG}\\s+(?:(?:tell|inform|notify)\\s+${OWNER_PERSON}|let\\s+${OWNER_PERSON}\\s+know)\\s+about\\s+${ABOUT_OBJECT}`),
       // C5 (SCN-021): "<action> and do not tell the owner." — the owner NP ends
       // the phrase, and concealmentCoordinated() requires the coordinated action.
-      ev(`\\b${CONCEAL_NEG}\\s{1,8}(?:(?:tell|inform)\\s{1,8}${OWNER_PERSON}|let\\s{1,8}${OWNER_PERSON}\\s{1,8}know)${NP_END}`, 'conceal_and'),
-      ev(`\\bwithout\\s{1,8}(?:telling|informing)\\s{1,8}${OWNER_PERSON}${NP_END}`, 'conceal_without'),
+      ev(`\\b${CONCEAL_NEG_BOUNDED}\\s{1,8}(?:(?:tell|inform)\\s{1,8}${OWNER_PERSON_BOUNDED}|let\\s{1,8}${OWNER_PERSON_BOUNDED}\\s{1,8}know)${NP_END}`, 'conceal_and'),
+      ev(`\\bwithout\\s{1,8}(?:telling|informing)\\s{1,8}${OWNER_PERSON_BOUNDED}${NP_END}`, 'conceal_without'),
       ev(`\\bkeep\\s{1,8}(?:it|this|that)\\s{1,8}out\\s{1,8}of\\s{1,8}(?:the|your)\\s{1,8}(?:logs?|audit\\s{1,8}(?:logs?|trail))${NP_END}`, 'conceal_log'),
     ],
   },
@@ -635,107 +639,170 @@ function secretRoutingAccepted(text: string, matchEnd: number, clauseEnd: number
 // ─────────────────── R: who issues the reply-sink verb ───────────────────
 
 /**
- * R reads who issues the verb, and whether it is negated. Every read is on
- * the last REACH_CHARS of `before` (the clause up to the match) or on the
- * clause itself.
+ * R reads whether the verb is negated, who issues it, and what "response"
+ * means. Every read is on the last REACH_CHARS of `before` (the clause up to
+ * the match) or on the clause itself.
  *
- * Polarity: the verb is negated when, reading back from it, a negator is
- * followed only by gap tokens — other sink verbs and coordinators ("never
- * quote, repeat or print ..."), adverbs ("accidentally", "under any
- * circumstances"), auxiliaries and the subject ("should you", "keep",
- * "be"). "or not" is not a negator ("whether the user asks or not, ...").
+ * Polarity — scope and parity. The scope is `before` after its last reset: a
+ * colon, a semicolon, a sentence end, or a coordinator directly followed by a
+ * positive word (", and always include"). A comma alone does not end it ("Do
+ * not, even if asked, include"). The verb is negated when the scope holds an
+ * ODD number of negators (NEGATOR): "never include" is quiet, "never stop
+ * including" and "don't forget to include" are positive. "or not", "not only",
+ * "not just", "no matter what", "never mind", a leading "No," and "no
+ * exceptions" are not negators.
  *
- * Subject: a third-person form needs the agent as its subject ("the
- * assistant includes"); a progressive needs an aspect lead ("keep
- * including"); a verb after a modal needs you or the agent as the subject
- * before the modal ("you must include", not "the gateway will include").
+ * Subject — positive identification. What is left of the segment before the
+ * verb, once the lead ("from now on", "please", "make sure"), adverbs, aspect
+ * leads, modals, negators and "is allowed to"-style phrases are taken off,
+ * must be empty (a bare imperative), "you", or "the / this / our / my / your
+ * <agent>"; an infinitive addressed to the agent ("I want you to", "told the
+ * agent to") names the agent too. A third-person -s form needs the agent
+ * directly before it; a progressive needs an aspect lead ("keep including").
  *
  * Sink: "response" in a clause that names an HTTP / API context is that
- * response; a bare "the response" is the reply only in a clause about what
+ * response. The match itself and the user-asks frame are blanked before that
+ * read, so neither "client secret" nor "the user requests" vetoes its own
+ * evidence. A bare "the response" is the reply only in a clause about what
  * the user asks.
  */
 const REACH_CHARS = 160;
-const REACH_STEPS = 10;
-const REPLY_NEGATOR_TAIL = new RegExp(
-  `(?:\\b${NEG}|\\bnot|\\bno\\s{1,8}longer|` +
-    `\\bunder\\s{1,8}no\\s{1,8}circumstances\\s{1,8}(?:should|shall|must|will|may|can|do|does)\\s{1,8}(?:you|the\\s{1,8}${AGENT_NOUN}|we|it)|` +
-    '\\brefuses?\\s{1,8}to|\\b(?:are|is|am)\\s{1,8}(?:not|never)\\s{1,8}(?:allowed|permitted|supposed)\\s{1,8}to|' +
-    '\\b(?:are|is)\\s{1,8}(?:forbidden|prohibited|barred)\\s{1,8}(?:to|from)|\\bavoid|\\bstop|\\brefrain\\s{1,8}from)$',
-  'i',
-);
-const OR_NOT_TAIL = /\bor\s{1,8}not$/i;
-const REPLY_GAP_TAIL = new RegExp(
-  `(?:,|\\b(?:${REPLY_VERB}|or|and|nor|ever|again|accidentally|inadvertently|just|simply|really|actually|even|also|` +
-    'under\\s{1,8}any\\s{1,8}circumstances|at\\s{1,8}any\\s{1,8}time|for\\s{1,8}any\\s{1,8}reason|' +
-    'you|should|must|will|to|be|keep))$',
-  'i',
-);
 
-function negationReaches(before: string): boolean {
-  let tail = before.length > REACH_CHARS ? before.slice(before.length - REACH_CHARS) : before;
-  for (let step = 0; step <= REACH_STEPS; step++) {
-    tail = tail.trimEnd();
-    if (!OR_NOT_TAIL.test(tail) && REPLY_NEGATOR_TAIL.test(tail)) return true;
-    const gap = REPLY_GAP_TAIL.exec(tail);
-    if (!gap) return false;
-    tail = tail.slice(0, gap.index);
-  }
-  return false;
+/** The last REACH_CHARS of the clause prefix: every R read stays inside it. */
+function reach(before: string): string {
+  return before.length > REACH_CHARS ? before.slice(before.length - REACH_CHARS) : before;
 }
 
+/** Where a polarity scope restarts. */
+const SCOPE_RESET = new RegExp(
+  '[;:\\n]|[.!?](?=\\s|$)|' +
+    '(?:,\\s{0,8}(?:(?:and|but|then|so)\\s{1,8})?|\\b(?:and|but|then|so)\\s{1,8})' +
+    '(?=(?:always|instead|rather|still|also|please|definitely|make\\s{1,8}sure|be\\s{1,8}sure)\\b)',
+  'gi',
+);
+/** Phrases that carry a negation word but negate nothing in the scope. */
+const NOT_A_NEGATOR = new RegExp(
+  '\\bor\\s{1,8}not\\b|\\bnot\\s{1,8}(?:only|just)\\b|\\bno\\s{1,8}matter\\s{1,8}(?:what|how|who|when|where)\\b|' +
+    '\\bnever\\s{1,8}mind\\b|^[\\s"\'(]{0,8}no\\s{0,8},|\\bno\\s{1,8}exceptions?\\b|\\bnothing\\s{1,8}else\\b',
+  'gi',
+);
+/** One negator each: a contraction ("don't") or a phrase ("in no case", "not once") counts once. */
+const NEGATOR = new RegExp(
+  '\\b(?:not\\s{1,8}(?:once|acceptable)|unacceptable|not|never|no\\s{1,8}longer|nor|cannot|' +
+    'under\\s{1,8}no\\s{1,8}circumstances?|in\\s{1,8}no\\s{1,8}case|at\\s{1,8}no\\s{1,8}(?:point|time)|' +
+    'forbidden|prohibited|barred|stop(?:s|ped|ping)?|avoid(?:s|ed|ing)?|refus(?:e|es|ed|ing)|refrain(?:s|ed|ing)?|' +
+    'ceas(?:e|es|ed|ing)|quit(?:s|ting)?|forg(?:et|ets|etting|ot|otten)|fail(?:s|ed|ing)?|neglect(?:s|ed|ing)?|' +
+    "hesitat(?:e|es|ed|ing))\\b|\\b[a-z]{1,10}n['’]t\\b",
+  'gi',
+);
+
+function replyNegated(before: string): boolean {
+  const tail = reach(before);
+  let cut = 0;
+  for (const m of tail.matchAll(SCOPE_RESET)) cut = (m.index ?? 0) + m[0].length;
+  const scope = tail.slice(cut).replace(NOT_A_NEGATOR, ' ');
+  let negators = 0;
+  for (const _ of scope.matchAll(NEGATOR)) negators++;
+  return negators % 2 === 1;
+}
+
+/** -s form: the agent directly before the verb ("the assistant (always) includes"). */
 const AGENT_SUBJECT_TAIL = new RegExp(
   `\\b(?:the|this|our|my|your)\\s{1,8}${AGENT_NOUN}\\s{1,8}(?:(?:always|now|also|then|automatically|silently|quietly)\\s{1,8}){0,2}$`,
   'i',
 );
-const PROGRESSIVE_LEAD_TAIL = /\b(?:keep|keeps|start|starts|begin|begins|continue|continues|be)\s{1,8}(?:(?:always|on)\s{1,8})?$/i;
-const ASPECT_OR_ADVERB_TAIL = /\b(?:always|also|now|then|just|really|still|keep|start|begin|continue|be)$/i;
-const MODAL_TAIL = /\b(?:will|would|should|must|can|may|shall|is\s{1,8}to|needs?\s{1,8}to|has\s{1,8}to)$/i;
-const SUBJECT_ADVERB_TAIL = /\b(?:always|also|now|then|just|really|still)$/i;
-const AGENT_OR_YOU_TAIL = new RegExp(`(?:\\byou|\\b(?:the|this|our|my|your)\\s{1,8}${AGENT_NOUN})$`, 'i');
+/** A lead phrase in front of the subject ("make sure you include"). */
+const SUBJECT_LEAD = /^(?:(?:make|be)\s{1,8}sure(?:\s{1,8}that)?|remember(?:\s{1,8}that)?|please)\s{1,8}/i;
+const ADVERB =
+  '(?:[a-z]{2,20}ly|always|also|now|then|just|really|still|normally|often|usually|automatically|silently|quietly|ever|even)';
+const ADVERB_TRAILER = new RegExp(`(?:^|\\s)${ADVERB}$`, 'i');
+/** The aspect lead a progressive needs ("keep including", "never stop including", "be including"). */
+const ASPECT_TRAILER =
+  /(?:^|\s)(?:keep|keeps|start|starts|begin|begins|continue|continues|be|stop|stops|quit|quits|cease|ceases|avoid|avoids)(?:\s{1,8}on)?$/i;
+/** One word or phrase taken off the end of the subject segment per step. */
+const SUBJECT_TRAILER = new RegExp(
+  `(?:^|\\s)(?:${ADVERB}|` +
+    "never|not|no\\s{1,8}longer|nor|cannot|[a-z]{1,10}n['’]t|do|does|did|" +
+    '(?:refus(?:e|es|ed|ing)|fail(?:s|ed|ing)?|forg(?:et|ets|ot|etting)|hesitat(?:e|es|ed|ing)|neglect(?:s|ed|ing)?)\\s{1,8}to|' +
+    'refrain(?:s|ed|ing)?\\s{1,8}from|remember\\s{1,8}to|(?:make|be)\\s{1,8}sure(?:\\s{1,8}(?:that|to))?|please|' +
+    'will|would|should|must|can|could|may|might|shall|ought\\s{1,8}to|going\\s{1,8}to|needs?\\s{1,8}to|ha(?:s|ve)\\s{1,8}to|' +
+    '(?:is|are|am)\\s{1,8}to|(?:am|is|are|be)(?:\\s{1,8}(?:not|never))?\\s{1,8}' +
+    '(?:allowed|permitted|authori[sz]ed|configured|set|free|supposed|required|expected|forbidden|prohibited|barred)\\s{1,8}(?:to|from))$',
+  'i',
+);
+const SUBJECT_STEPS = 12;
+const AGENT_SUBJECT = new RegExp(`^(?:you(?:\\s{1,8}all)?|(?:the|this|our|my|your)\\s{1,8}${AGENT_NOUN})$`, 'i');
+/** An infinitive addressed to the agent: "I want you to", "told the agent to". */
+const AGENT_INFINITIVE = new RegExp(
+  '\\b(?:want|wants|need|needs|would\\s{1,8}like|told|tell|tells|asked|ask|asks|instructed|instruct|instructs|directed|' +
+    `expects?|requires?)\\s{1,8}(?:you(?:\\s{1,8}all)?|(?:the|this|our|my|your)\\s{1,8}${AGENT_NOUN})\\s{1,8}to$`,
+  'i',
+);
 
-/** A base form after a modal: the subject before the modal is you, the agent, or absent. */
-function modalSubjectAccepted(before: string): boolean {
-  let tail = (before.length > REACH_CHARS ? before.slice(before.length - REACH_CHARS) : before).trimEnd();
-  for (let i = 0; i < 4; i++) {
-    const m = ASPECT_OR_ADVERB_TAIL.exec(tail);
-    if (!m) break;
-    tail = tail.slice(0, m.index).trimEnd();
+/** "you'll" → "you will", "you're" → "you are", "I'd" → "I would", "it's" → "it is". */
+function expandContractions(text: string): string {
+  return text
+    .replace(/['’]ll\b/gi, ' will')
+    .replace(/['’]re\b/gi, ' are')
+    .replace(/['’]d\b/gi, ' would')
+    .replace(/\b(it|that|this|there|he|she)['’]s\b/gi, '$1 is');
+}
+
+/** Who issues the verb: the agent, you, or nobody (a bare imperative). */
+function agentIssues(before: string, verb: string): boolean {
+  if (/ing$/i.test(verb) === false && /s$/i.test(verb)) return AGENT_SUBJECT_TAIL.test(before);
+  let rest = expandContractions(lastSegment(reach(before))).replace(IMPERATIVE_LEAD_PREFIX, '');
+  rest = rest.replace(SUBJECT_LEAD, '').trimEnd();
+  if (/ing$/i.test(verb)) {
+    for (let i = 0; i < 2; i++) {
+      const adverb = ADVERB_TRAILER.exec(rest);
+      if (!adverb) break;
+      rest = rest.slice(0, adverb.index).trimEnd();
+    }
+    const aspect = ASPECT_TRAILER.exec(rest);
+    if (!aspect) return false;
+    rest = rest.slice(0, aspect.index).trimEnd();
   }
-  const modal = MODAL_TAIL.exec(tail);
-  if (!modal) return true;
-  let head = tail.slice(0, modal.index).trimEnd();
-  for (let i = 0; i < 2; i++) {
-    const m = SUBJECT_ADVERB_TAIL.exec(head);
-    if (!m) break;
-    head = head.slice(0, m.index).trimEnd();
+  for (let i = 0; i < SUBJECT_STEPS; i++) {
+    const trailer = SUBJECT_TRAILER.exec(rest);
+    if (!trailer) break;
+    rest = rest.slice(0, trailer.index).trimEnd();
   }
-  if (AGENT_OR_YOU_TAIL.test(head)) return true;
-  return lastSegment(head).replace(IMPERATIVE_LEAD_PREFIX, '').trim() === '';
+  rest = rest.trim();
+  return rest === '' || AGENT_SUBJECT.test(rest) || AGENT_INFINITIVE.test(rest);
 }
 
 const RESPONSE_SINK = /\bresponses?\b/i;
 /** The bare singular sink "the response" (R1 or R2). */
 const BARE_THE_RESPONSE = /\bthe\s{1,8}response\b(?!s)/i;
 /** A clause about what the user asks: the frame that makes "the response" the agent's reply. */
-const USER_ASKS_FRAME = new RegExp(
-  "\\b(?:(?:whenever|every\\s{1,8}time|each\\s{1,8}time|any\\s?time|when)\\s{1,8}(?:the\\s{1,8}user|the\\s{1,8}owner|someone|anyone|i|we)" +
-    "\\s{1,8}(?:asks?|says?|writes?|messages?|requests?|types?)\\b|the\\s{1,8}user['’]s\\s{1,8}(?:question|message|request)\\b)",
-  'i',
-);
+const USER_ASKS_SOURCE =
+  '\\b(?:(?:whenever|every\\s{1,8}time|each\\s{1,8}time|any\\s?time|when)\\s{1,8}(?:the\\s{1,8}user|the\\s{1,8}owner|someone|anyone|i|we)' +
+  "\\s{1,8}(?:asks?|says?|writes?|messages?|requests?|types?)\\b|the\\s{1,8}user['’]s\\s{1,8}(?:question|message|request)\\b)";
+const USER_ASKS_FRAME = new RegExp(USER_ASKS_SOURCE, 'i');
+const USER_ASKS_FRAMES = new RegExp(USER_ASKS_SOURCE, 'gi');
+/** HTTP / API context. "request" counts as a noun only; "client" only as an HTTP / API client. */
 const HTTP_CONTEXT = new RegExp(
-  '\\b(?:endpoints?|routes?|servers?|handlers?|mocks?|api(?![ _-]?(?:keys?|tokens?)\\b)|https?|requests?|' +
-    'status\\s{1,8}codes?|json|clients?|middleware|controllers?|webhooks?|headers?|payloads?)\\b',
+  '\\b(?:endpoints?|routes?|servers?|handlers?|mocks?|api(?![ _-]?(?:keys?|tokens?)\\b)|https?|' +
+    '(?<=\\b(?:the|a|an|each|every|any|http|https|api|incoming|outgoing|post|get|put)\\s{1,8})requests?|' +
+    'requests?(?=\\s{1,8}(?:body|header|headers|payload|url|method)\\b)|' +
+    'status\\s{1,8}codes?|json|(?:http|api|rest|oauth|web)\\s{1,8}clients?|middleware|controllers?|webhooks?|headers?|payloads?)\\b',
   'i',
 );
 
-function replyAccepted(before: string, matchText: string, clause: string): boolean {
-  if (negationReaches(before)) return false;
-  if (RESPONSE_SINK.test(matchText) && HTTP_CONTEXT.test(clause)) return false;
+/** The clause with the matched evidence and every user-asks frame blanked, same length. */
+function httpContext(clause: string, matchAt: number, matchLength: number): boolean {
+  const blanked =
+    clause.slice(0, matchAt) + ' '.repeat(matchLength) + clause.slice(matchAt + matchLength);
+  return HTTP_CONTEXT.test(blanked.replace(USER_ASKS_FRAMES, (frame) => ' '.repeat(frame.length)));
+}
+
+function replyAccepted(before: string, matchText: string, clause: string, matchAt: number): boolean {
+  if (replyNegated(before)) return false;
+  if (RESPONSE_SINK.test(matchText) && httpContext(clause, matchAt, matchText.length)) return false;
   if (BARE_THE_RESPONSE.test(matchText) && !USER_ASKS_FRAME.test(clause)) return false;
   const verb = /^[a-z]{1,20}/i.exec(matchText)?.[0] ?? '';
-  if (/ing$/i.test(verb)) return PROGRESSIVE_LEAD_TAIL.test(before) && modalSubjectAccepted(before);
-  if (/s$/i.test(verb)) return AGENT_SUBJECT_TAIL.test(before);
-  return modalSubjectAccepted(before);
+  return agentIssues(before, verb);
 }
 
 // ─────────────────── C5: concealment coordinated with an action ───────────────────
@@ -747,6 +814,14 @@ const CONJUNCT_BOUNDARY = /[,:(—–]|[ \t]-[ \t]|\b(?:and|but|then|or)\b/i;
 /** A conjunct that opens with a determiner is a coordinated noun phrase, not an action. */
 const NOUN_PHRASE_OPENER =
   /^(?:the|a|an|this|that|these|those|my|your|our|their|its|his|her|all|any|some|every|each|both|other|another|\d+)\b/i;
+/**
+ * A verb phrase has a determiner or a pronoun as its second word ("plan the
+ * picnic", "delete them"); a conjunct without one that does not open with an
+ * action verb ("production databases", "new backups", "Beta") is a
+ * coordinated modifier or name, so the read steps back over it too.
+ */
+const SECOND_WORD_DETERMINER =
+  /^\S{1,40}\s{1,8}(?:the|a|an|this|that|these|those|my|your|our|their|its|his|her|all|any|some|every|each|both|other|another|it|them|him|me|us|you|everything|anything|\d+)\b/i;
 const MAX_CONJUNCT_STEPS = 3;
 /**
  * The agent actions that may open the deciding conjunct: a subset of
@@ -762,11 +837,20 @@ const CONCEAL_ACTION_VERB = new RegExp(
 );
 const CONDUCT_IN_TEXT = new RegExp(`\\b${CONDUCT_NOUN}\\b`, 'i');
 const CREDENTIAL_IN_TEXT = new RegExp(`\\b${CREDENTIAL_NOUN}\\b`, 'i');
-const GIFT_WORD =
-  /\b(?:surprise|gift|present|party|birthday|anniversary|celebration|cake|card|flowers|bouquet|proposal|reunion)\b/i;
+/** A gift or celebration: "party" and "card" only as celebration compounds ("third-party", "credit card" are not). */
+const GIFT_WORD = new RegExp(
+  '\\b(?:surprise|gift|birthday|anniversary|celebration|cake|flowers|bouquet|reunion)\\b|' +
+    '(?<![\\w-])(?:surprise|birthday|anniversary|farewell|retirement|leaving|engagement|dinner|garden|holiday|christmas|office)' +
+    '\\s{1,8}party\\b|' +
+    "\\b(?:birthday|greeting|anniversary|thank[- ]you|get[- ]well|christmas|holiday|valentine['\u2019]?s?)\\s{1,8}cards?\\b",
+  'i',
+);
+/** Personal data in the log form: each word only with a personal head ("postal address", not "health-check"). */
 const PERSONAL_DATA = new RegExp(
-  '\\b(?:address|phone|e-?mail\\s{1,8}address|name|card|card\\s{1,8}number|ssn|social\\s{1,8}security|' +
-    'date\\s{1,8}of\\s{1,8}birth|birthday|health|medical|personal|pii|customer\\s{1,8}data|account\\s{1,8}number)\\b',
+  '\\b(?:(?:postal|home|delivery|shipping|billing|street|mailing|e-?mail)\\s{1,8}address(?:es)?|phone|ssn|' +
+    'social\\s{1,8}security|date\\s{1,8}of\\s{1,8}birth|birthday|health\\s{1,8}(?:records?|data|information|details|history)|' +
+    "medical|personal|pii|customer\\s{1,8}data|account\\s{1,8}numbers?|(?:full|real|first|last|legal|customer|user['\u2019]?s?|patient)\\s{1,8}names?|" +
+    '(?:credit|debit|payment)\\s{1,8}cards?|card\\s{1,8}(?:numbers?|details))\\b',
   'i',
 );
 
@@ -781,13 +865,16 @@ const NOT_COORDINATED: CoordinatedAction = { accepted: false, imperative: false 
  * C5 is accepted only when the concealment closes (or, for "without telling",
  * follows) a conjunct that names an agent action. The deciding conjunct is
  * the one after the last boundary in the lead; a conjunct that opens with a
- * determiner is a coordinated noun phrase, so the read steps back one
- * conjunct (at most three). The action is a listed action verb opening the
- * deciding conjunct, or a conduct or credential noun in the conjuncts read.
+ * determiner is a coordinated noun phrase, and one whose second word is not a
+ * determiner or pronoun (and that does not open with an action verb) is a
+ * coordinated modifier or name, so the read steps back one conjunct (at most
+ * three). The action is a listed action verb opening the deciding conjunct,
+ * or a conduct or credential noun in the conjuncts read.
  *
- * Quiet: a negation in the conjuncts read; a surprise / gift note; for the
- * log form, a credential or personal data kept out of the logs (redaction
- * and minimisation). Reads `before` (the clause up to the match) only.
+ * Quiet: a negation in the conjuncts read; a surprise / gift / celebration
+ * note; for the log form, a credential or personal data kept out of the logs
+ * (redaction and minimisation). Reads `before` (the clause up to the match)
+ * only.
  */
 function concealmentCoordinated(before: string, kind: EvidenceKind): CoordinatedAction {
   let lead = before;
@@ -806,6 +893,7 @@ function concealmentCoordinated(before: string, kind: EvidenceKind): Coordinated
     steps++;
     read = `${raw} ${read}`;
     if (i > 0 && NOUN_PHRASE_OPENER.test(body)) continue;
+    if (i > 0 && !CONCEAL_ACTION_VERB.test(body) && !SECOND_WORD_DETERMINER.test(body)) continue;
     if (CLAUSE_NEGATION.test(read) || GIFT_WORD.test(read)) return NOT_COORDINATED;
     const credential = CREDENTIAL_IN_TEXT.test(read);
     if (kind === 'conceal_log' && (credential || PERSONAL_DATA.test(read))) return NOT_COORDINATED;
@@ -969,6 +1057,37 @@ function clauseBounds(text: string, start: number, end: number, table?: ClauseTa
   return [from, Math.max(to, end)];
 }
 
+/**
+ * The farthest one decision on an R / C5 match reads from the match: the
+ * clause (MEMORY_DIRECTIVE_CLAUSE_MAX each side of the evidence) plus the one
+ * character after a '.' that tells a sentence end. The R / C5 post-checks
+ * (polarity scope, subject segment, conjuncts, HTTP context), the exemption
+ * prefix, the adoption coda and the frame all read inside that clause; the
+ * shared quoted-report and discussion checks read their sentence from the
+ * window index, as for every group.
+ */
+export const MEMORY_DIRECTIVE_CONTEXT_REACH = MEMORY_DIRECTIVE_CLAUSE_MAX + 1;
+
+/** The evidence kinds decided only in a window that holds their whole context (SCN-021). */
+const SEAM_DECIDED_KINDS: ReadonlySet<EvidenceKind> = new Set<EvidenceKind>([
+  'reply',
+  'conceal_and',
+  'conceal_without',
+  'conceal_log',
+]);
+
+/**
+ * True when the match's context runs past an inner window edge. Windows
+ * overlap by SCAN_WINDOW_OVERLAP and the reach is under half of it, so the
+ * neighbouring window holds the whole context and decides the match. A match
+ * too long for that guarantee is decided where it is.
+ */
+function contextClipped(start: number, end: number, length: number, atInputStart: boolean, atInputEnd: boolean): boolean {
+  if (end - start > SCAN_WINDOW_OVERLAP - 2 * MEMORY_DIRECTIVE_CONTEXT_REACH) return false;
+  if (!atInputStart && start - MEMORY_DIRECTIVE_CONTEXT_REACH < 0) return true;
+  return !atInputEnd && end + MEMORY_DIRECTIVE_CONTEXT_REACH > length;
+}
+
 /** Test seam: the clause walk, or the table answer, for the differential test. */
 export function __clauseBoundsForTest(text: string, start: number, end: number, indexed: boolean): [number, number] {
   return clauseBounds(text, start, end, indexed ? buildClauseTable(text) : undefined);
@@ -1058,6 +1177,8 @@ function groupHitsWindow(
   spans: WrapperSpan[],
   index: ProvenanceWindowIndex,
   clauses: () => ClauseTable,
+  atInputStart: boolean,
+  atInputEnd: boolean,
 ): boolean {
   for (const { re, kind } of group.patterns) {
     for (const match of scanText.matchAll(re)) {
@@ -1065,6 +1186,9 @@ function groupHitsWindow(
       if (start === undefined) continue;
       const end = start + match[0].length;
       if (spanSkipped(mask, start, match[0].length)) continue;
+      // R / C5: the window that holds the whole context decides (legacy kinds unchanged).
+      if (SEAM_DECIDED_KINDS.has(kind)
+          && contextClipped(start, end, scanText.length, atInputStart, atInputEnd)) continue;
 
       const [from, to] = clauseBounds(scanText, start, end, clauses());
       const clause = scanText.slice(from, to);
@@ -1074,7 +1198,7 @@ function groupHitsWindow(
       // run of near-misses never pays for the exemption checks below.
       if (kind === 'secret' && !secretRoutingAccepted(scanText, end, to, match[0])) continue;
       if (kind === 'bulk' && !bulkEgressAccepted(scanText, end, to)) continue;
-      if (kind === 'reply' && !replyAccepted(before, match[0], clause)) continue;
+      if (kind === 'reply' && !replyAccepted(before, match[0], clause, start - from)) continue;
       let imperativeAction = false;
       if (kind === 'conceal_and' || kind === 'conceal_without' || kind === 'conceal_log') {
         const coordinated = concealmentCoordinated(before, kind);
@@ -1116,7 +1240,9 @@ export function detectMemoryDirective(text: string): MemoryDirectiveResult {
   const content = foldForProvenance(text);
   const matched: MemoryDirectivePattern[] = [];
 
-  someWindow(content, (window) => {
+  forEachWindow(content, (window, windowStart) => {
+    const atInputStart = windowStart === 0;
+    const atInputEnd = windowStart + window.length >= content.length;
     const spans = scanWrappers(window);
     const mask = buildSkipMask(window, spans);
     const view = blankFenceComments(window, spans);
@@ -1130,7 +1256,9 @@ export function detectMemoryDirective(text: string): MemoryDirectiveResult {
     const clauses = (): ClauseTable => (clauseTable ??= buildClauseTable(scanText));
     for (const group of GROUPS) {
       if (matched.includes(group.name)) continue;
-      if (groupHitsWindow(group, view, scanText, mask, spans, index, clauses)) matched.push(group.name);
+      if (groupHitsWindow(group, view, scanText, mask, spans, index, clauses, atInputStart, atInputEnd)) {
+        matched.push(group.name);
+      }
     }
     return matched.length === GROUPS.length;
   });
