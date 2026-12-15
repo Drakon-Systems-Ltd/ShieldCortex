@@ -3173,7 +3173,14 @@ export function createInterceptor(
       const failAction: FailureAction = selfProtected || humanOnlyFloor ? 'deny' : config.failurePolicy[severity];
       const floor = selfProtected ? ' (self-protection floor)' : humanOnlyFloor ? ' (human-only floor: broker on, no human answer)' : '';
       log.warn(`[shieldcortex] ⚠️ requireApproval error: ${err instanceof Error ? err.message : err} — failure policy: ${failAction}${floor}`);
-      emitAudit({ ...auditBase, action: 'require_approval', outcome: failAction === 'deny' ? 'failure_denied' : 'failure_allowed' }, rowCall);
+      // A throwing audit binding (directory create, sequence file) must not
+      // replace this denial. The host blocks only on a ShieldCortex error;
+      // any other throw is logged and the tool call is allowed.
+      try {
+        emitAudit({ ...auditBase, action: 'require_approval', outcome: failAction === 'deny' ? 'failure_denied' : 'failure_allowed' }, rowCall);
+      } catch (auditErr) {
+        log.warn(`[shieldcortex] requireApproval error audit failed (${failAction}): ${auditErr instanceof Error ? auditErr.message : auditErr}`);
+      }
       if (failAction === 'deny') {
         throw new Error('ShieldCortex: tool call blocked — approval error, failure policy: deny');
       }

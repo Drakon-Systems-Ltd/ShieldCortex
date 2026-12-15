@@ -83,7 +83,7 @@ const olderDist: Evaluator = (t, a) => ({
   action: 'access_secret_path', signals: ['touch-sensitive-path'], reason: 'test shim: an unmarked read card from an older dist',
 });
 
-function interceptor(guard: Record<string, unknown>, opts: { extra?: Record<string, unknown>; broker?: BrokerRuntime; warnings?: string[]; evaluate?: Evaluator } = {}) {
+function interceptor(guard: Record<string, unknown>, opts: { extra?: Record<string, unknown>; broker?: BrokerRuntime; warnings?: string[]; evaluate?: Evaluator; bindAudit?: (entry: unknown, args?: Record<string, unknown>) => unknown } = {}) {
   const config = {
     ...DEFAULT_CONFIG,
     ...(opts.extra ?? {}),
@@ -93,6 +93,7 @@ function interceptor(guard: Record<string, unknown>, opts: { extra?: Record<stri
   return createInterceptor(config, okPipeline as any, {
     evaluateToolCall: (opts.evaluate ?? evaluateToolCall) as any,
     ...(opts.broker ? { broker: opts.broker } : {}),
+    ...(opts.bindAudit ? { bindAudit: opts.bindAudit } : {}),
     maxPromptsPerMinute: 10_000,
   } as any);
 }
@@ -194,6 +195,22 @@ describe('PR #1237 P1-f — the OpenClaw interceptor releases a read-origin card
     })).resolves.toBeUndefined();
     expect(asked).toBe(1);
     expect(warnings.some(w => /requireApproval error: approver transport failed — failure policy: allow$/.test(w))).toBe(true);
+  });
+
+  it('#1271 a throwing audit binding does not replace the human-only denial', async () => {
+    const extra = { failurePolicy: { ...DEFAULT_CONFIG.failurePolicy, high: 'allow' } };
+    const warnings: string[] = [];
+    await expect(interceptor({}, {
+      broker: holdingBroker(),
+      extra,
+      warnings,
+      bindAudit: () => { throw new Error('audit dir unavailable'); },
+    }).handleToolCall({
+      toolName: READ_CARD.tool,
+      arguments: READ_CARD.args,
+      requireApproval: async () => { throw new Error('approver transport failed'); },
+    })).rejects.toThrow(/ShieldCortex: tool call blocked — approval error/);
+    expect(warnings.some(w => /audit failed \(deny\): audit dir unavailable/.test(w))).toBe(true);
   });
 
   it('an older dist (field absent) behaves as main: the allowlist releases its unmarked read card', async () => {
