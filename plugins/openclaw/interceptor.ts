@@ -3164,9 +3164,33 @@ export function createInterceptor(
         log.warn(`[shieldcortex] approval broker: no answer in ${err.timeoutMs}ms — DENYING ${context.toolName} (fail-closed)`);
         throw new Error(`ShieldCortex: tool call blocked — no answer from the operator within ${err.timeoutMs}ms (fail-closed)`);
       }
-      const failAction: FailureAction = selfProtected ? 'deny' : config.failurePolicy[severity];
-      log.warn(`[shieldcortex] ⚠️ requireApproval error: ${err instanceof Error ? err.message : err} — failure policy: ${failAction}${selfProtected ? ' (self-protection floor)' : ''}`);
-      emitAudit({ ...auditBase, action: 'require_approval', outcome: failAction === 'deny' ? 'failure_denied' : 'failure_allowed' }, rowCall);
+      // #1271: with the broker on, a human-only card (prompt-only or a
+      // read-origin credential read) is released only by a human answer — an
+      // approver error is no answer, so it denies exactly like the brokered
+      // timeout above. Without a broker (`brokered` null) the failure policy
+      // keeps its documented meaning.
+      const humanOnlyFloor = !!brokered && humanOnly;
+      const failAction: FailureAction = selfProtected || humanOnlyFloor ? 'deny' : config.failurePolicy[severity];
+      const floor = selfProtected ? ' (self-protection floor)' : humanOnlyFloor ? ' (human-only floor: broker on, no human answer)' : '';
+      try {
+        const detail = err instanceof Error ? err.message : typeof err === 'string' ? err : 'unprintable';
+        log.warn(`[shieldcortex] ⚠️ requireApproval error: ${detail} — failure policy: ${failAction}${floor}`);
+      } catch { /* denial still applies */ }
+      // A throwing audit binding (directory create, sequence file) must not
+      // replace this denial. The host blocks only on a ShieldCortex error;
+      // any other throw is logged and the tool call is allowed.
+      try {
+        emitAudit({ ...auditBase, action: 'require_approval', outcome: failAction === 'deny' ? 'failure_denied' : 'failure_allowed' }, rowCall);
+      } catch (auditErr) {
+        // Formatting and the logger are diagnostics. A Symbol, or a warn()
+        // that throws, must not replace the denial the host actually enforces.
+        try {
+          const detail = auditErr instanceof Error ? auditErr.message
+            : typeof auditErr === 'string' ? auditErr
+            : 'unprintable';
+          log.warn(`[shieldcortex] requireApproval error audit failed (${failAction}): ${detail}`);
+        } catch { /* denial still applies */ }
+      }
       if (failAction === 'deny') {
         throw new Error('ShieldCortex: tool call blocked — approval error, failure policy: deny');
       }

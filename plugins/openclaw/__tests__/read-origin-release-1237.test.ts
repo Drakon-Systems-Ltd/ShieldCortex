@@ -55,6 +55,21 @@ function preClearingBroker(approvalMs = 0): BrokerRuntime {
   };
 }
 
+/** A broker that holds every brokerable call for the operator (`brokered` is
+ *  set, nothing is pre-cleared), so a non-human-only card still reaches the
+ *  approver. */
+function holdingBroker(): BrokerRuntime {
+  return {
+    config: normaliseBrokerConfig({ enabled: true }),
+    runJudge: runJudge as BrokerRuntime['runJudge'],
+    brokerDecision: ((input: Parameters<typeof brokerDecision>[0]) => {
+      const d = brokerDecision(input);
+      return { ...d, outcome: 'hold', reason: 'test shim: holds everything', canAutoApproveOnTimeout: false, audit: { ...d.audit, outcome: 'hold' } };
+    }) as unknown as BrokerRuntime['brokerDecision'],
+    timeoutOutcome: timeoutOutcome as unknown as BrokerRuntime['timeoutOutcome'],
+  };
+}
+
 type Evaluator = (t: string, a: Record<string, unknown>) => ReturnType<typeof evaluateToolCall>;
 /**
  * A dist that predates the marker: a synthetic card of the read card's shape
@@ -68,16 +83,17 @@ const olderDist: Evaluator = (t, a) => ({
   action: 'access_secret_path', signals: ['touch-sensitive-path'], reason: 'test shim: an unmarked read card from an older dist',
 });
 
-function interceptor(guard: Record<string, unknown>, opts: { extra?: Record<string, unknown>; broker?: BrokerRuntime; warnings?: string[]; evaluate?: Evaluator } = {}) {
+function interceptor(guard: Record<string, unknown>, opts: { extra?: Record<string, unknown>; broker?: BrokerRuntime; warnings?: string[]; evaluate?: Evaluator; bindAudit?: (entry: unknown, args?: Record<string, unknown>) => unknown; warnImpl?: (message: string) => void } = {}) {
   const config = {
     ...DEFAULT_CONFIG,
     ...(opts.extra ?? {}),
-    logger: { info: () => {}, warn: (m: string) => { opts.warnings?.push(m); } },
+    logger: { info: () => {}, warn: (m: string) => { opts.warnImpl?.(m); opts.warnings?.push(m); } },
     actionGuard: { ...DEFAULT_CONFIG.actionGuard, enabled: true, enforce: true, ...guard },
   } as any;
   return createInterceptor(config, okPipeline as any, {
     evaluateToolCall: (opts.evaluate ?? evaluateToolCall) as any,
     ...(opts.broker ? { broker: opts.broker } : {}),
+    ...(opts.bindAudit ? { bindAudit: opts.bindAudit } : {}),
     maxPromptsPerMinute: 10_000,
   } as any);
 }
@@ -155,6 +171,82 @@ describe('PR #1237 P1-f — the OpenClaw interceptor releases a read-origin card
     for (const c of [READ_CARD, MCP_READ_CARD]) {
       await expect(interceptor({}, { broker: preClearingBroker(), extra }).handleToolCall({ toolName: c.tool, arguments: c.args })).rejects.toThrow(/no approver/);
     }
+  });
+
+  it('#1271 a broker, approver ERROR: a read card is DENIED even where failurePolicy.high is "allow"', async () => {
+    const extra = { failurePolicy: { ...DEFAULT_CONFIG.failurePolicy, high: 'allow' } };
+    for (const broker of [preClearingBroker, holdingBroker]) {
+      for (const c of [READ_CARD, MCP_READ_CARD]) {
+        let asked = 0;
+        const warnings: string[] = [];
+        await expect(interceptor({}, { broker: broker(), extra, warnings }).handleToolCall({
+          toolName: c.tool, arguments: c.args, requireApproval: async () => { asked += 1; throw new Error('approver transport failed'); },
+        })).rejects.toThrow(/approval error/);
+        expect({ broker: broker.name, tool: c.tool, asked }).toEqual({ broker: broker.name, tool: c.tool, asked: 1 });
+        expect(warnings.some(w => /requireApproval error: approver transport failed — failure policy: deny \(human-only floor/.test(w))).toBe(true);
+      }
+    }
+    // Control: the same approver error on a card that is not human-only, with
+    // the broker on and holding, still follows failurePolicy.high = allow.
+    let asked = 0;
+    const warnings: string[] = [];
+    await expect(interceptor({}, { broker: holdingBroker(), extra, warnings }).handleToolCall({
+      toolName: SHELL_CAT.tool, arguments: SHELL_CAT.args, requireApproval: async () => { asked += 1; throw new Error('approver transport failed'); },
+    })).resolves.toBeUndefined();
+    expect(asked).toBe(1);
+    expect(warnings.some(w => /requireApproval error: approver transport failed — failure policy: allow$/.test(w))).toBe(true);
+  });
+
+  it('#1271 control: NO broker, approver ERROR: a read card follows failurePolicy.high = "allow"', async () => {
+    // Without a broker decision the failure policy keeps its documented
+    // meaning, for a human-only card too (#1272 review, finding 1).
+    const extra = { failurePolicy: { ...DEFAULT_CONFIG.failurePolicy, high: 'allow' } };
+    for (const c of [READ_CARD, MCP_READ_CARD]) {
+      let asked = 0;
+      const warnings: string[] = [];
+      await expect(interceptor({}, { extra, warnings }).handleToolCall({
+        toolName: c.tool, arguments: c.args, requireApproval: async () => { asked += 1; throw new Error('approver transport failed'); },
+      })).resolves.toBeUndefined();
+      expect({ tool: c.tool, asked }).toEqual({ tool: c.tool, asked: 1 });
+      expect({ tool: c.tool, allowed: warnings.some(w => /requireApproval error: approver transport failed — failure policy: allow$/.test(w)) })
+        .toEqual({ tool: c.tool, allowed: true });
+    }
+  });
+
+  it('#1271 a throwing audit binding does not replace the human-only denial', async () => {
+    const extra = { failurePolicy: { ...DEFAULT_CONFIG.failurePolicy, high: 'allow' } };
+    const warnings: string[] = [];
+    await expect(interceptor({}, {
+      broker: holdingBroker(),
+      extra,
+      warnings,
+      bindAudit: () => { throw new Error('audit dir unavailable'); },
+    }).handleToolCall({
+      toolName: READ_CARD.tool,
+      arguments: READ_CARD.args,
+      requireApproval: async () => { throw new Error('approver transport failed'); },
+    })).rejects.toThrow(/ShieldCortex: tool call blocked — approval error/);
+    expect(warnings.some(w => /audit failed \(deny\): audit dir unavailable/.test(w))).toBe(true);
+  });
+
+  it('#1271 a Symbol from the audit binding, or a throwing warning, still denies', async () => {
+    const extra = { failurePolicy: { ...DEFAULT_CONFIG.failurePolicy, high: 'allow' } };
+    const call = {
+      toolName: READ_CARD.tool,
+      arguments: READ_CARD.args,
+      requireApproval: async () => { throw new Error('approver transport failed'); },
+    };
+    await expect(interceptor({}, {
+      broker: holdingBroker(),
+      extra,
+      bindAudit: () => { throw Symbol('audit'); },
+    }).handleToolCall(call)).rejects.toThrow(/ShieldCortex: tool call blocked — approval error/);
+    await expect(interceptor({}, {
+      broker: holdingBroker(),
+      extra,
+      bindAudit: () => { throw new Error('audit dir unavailable'); },
+      warnImpl: () => { throw new Error('logger down'); },
+    }).handleToolCall(call)).rejects.toThrow(/ShieldCortex: tool call blocked — approval error/);
   });
 
   it('an older dist (field absent) behaves as main: the allowlist releases its unmarked read card', async () => {
