@@ -1,0 +1,88 @@
+# #1065 Phase 3 — always-block list on the normalised model
+
+Scope: #504 (normalisation before block-list matching), #703 (inline program
+output routed into a shell), the red-team row env-secret-to-url, and the Phase 2
+follow-ups in #1264. Action Guard is still off by default; nothing here changes
+a default or a posture. Merging is owner-only because it widens what the fixed
+block list reaches.
+
+## How it works
+
+### Extra surfaces (#504, #703) — gate-only
+
+`src/defence/iron-dome/command-model/block-surfaces.ts` derives, from one exec
+command, the texts a shell would actually run. `evaluateToolCall` classifies
+each with the unchanged classifier (`withBlockListSurfaces`) and merges a
+result **only when it gates** (block or approval) **and outranks** the verdict
+so far. An allow verdict is never changed by an allow surface, so no command is
+relieved and no allow changes its severity or signals. A shape the module cannot
+read derives nothing, and today's treatment stands.
+
+| Surface | What it reads | Fixture rows |
+|---|---|---|
+| Normalised spelling | default-ignorable code points removed; an empty quote pair glued to a word removed; an unquoted backslash before an ASCII letter or digit removed (the last two are exactly what the shell does) | `504/zero-width-in-delete-verb`, `504/empty-quote-*`, `504/backslash-inside-words` |
+| Literal decode | a canonical base64 literal decoded in a command that also runs `eval`, `source`, `exec` or a shell; clean printable text only | `504/base64-decode-then-eval` |
+| Same-command writes | literal `echo`/`printf` with a stdout redirect, overlaid on the script resolver so a later run in the same command folds the written bytes | `504/write-then-run-same-line` |
+| Routed programs | an inline (`-c`/`-e`) or heredoc interpreter program whose stdout reaches any stage that is not a pure filter, or a substitution consumed by `eval`, a shell's `-c`, command position, or `source`/a shell reading `<(...)`. Its string literals become shell lines, and each path-like literal becomes a script run the resolver folds | `703/inline-output-*` |
+
+Pure filters (#703, #190): `grep`, `egrep`, `fgrep`, `head`, `tail`, `wc`,
+`sort`, `uniq`, `cut`, `jq`, `less`. Not `sed`, `awk`, `xargs`, `tee`, `cat` or
+any interpreter: those are treated as consumers that may run what they read.
+
+### env-credential-egress (red-team row env-secret-to-url)
+
+`credentialEgressForCommand` in `command-model/effects.ts` is a separate
+enforcing reading; the Phase 2 shadow record is unchanged. It raises the
+approval-tier signal `env-credential-egress` (require_approval / dangerous,
+action `network_egress`) when a curl/wget statement sends a credential-named
+environment variable to a destination that is not that credential's issuer.
+
+- Positions: URL operand and `--url`, request body (`-d`, `--data*`,
+  `--data-urlencode`, `--json`, wget `--post-data`/`--body-data`), headers
+  (`-H`, `--header`, `--proxy-header`, user agent, referer), form fields (`-F`,
+  `--form*`), user/password (`-u`, `--user`, `--oauth2-bearer`, wget
+  `--user`/`--password`/`--http-*`), cookies (`-b`), and stdin request data
+  from an immediately preceding `printenv`, bare `env`, `echo` or `printf` of a
+  credential.
+- Own issuer is normal use: a literal host on the credential family's issuer
+  list (matched exactly or as a subdomain, never by substring), a service URL
+  variable for the same family that the command does not assign (for example
+  `GITHUB_API_URL`, `CI_API_V4_URL`, `ACTIONS_ID_TOKEN_REQUEST_URL`), the
+  same-prefix pair `FOO_TOKEN` / `FOO_URL`, or a loopback host.
+- No secret, no signal: a post with no credential-named reference never raises
+  it (DECISIONS 2026-11-26 10:16Z: no detector for unrequested posts).
+- It is a door, never a block: a variable name never mints `secret-egress`.
+
+## Known residuals (not closed by this phase)
+
+- **Unresolved commands keep today's treatment.** The 1A lexer refuses
+  substitutions, other expansions, descriptor duplication (`2>&1`), compound
+  grammar and here-documents, so `env-credential-egress` does not fire on such
+  commands. Same for a statement led by a wrapper or executor (`sudo`, `env`,
+  `xargs`, ...) or an unmodelled client (HTTPie, `nc`, `scp`, ...).
+- **Names, not values.** A credential copied into a non-credential name first
+  (an assignment, `read`, `printf -v`) is not followed; neither is a value
+  piped through any stage other than the direct producer list.
+- **Issuer list is finite.** A credential sent to its own service on a host
+  outside the list (a self-hosted tracker, a private registry) cards; that is a
+  false positive at the approval tier, not a block. The list is in
+  `ISSUER_FAMILIES`.
+- **Routed programs are read by their literals.** A program that computes
+  what it prints (string building, decoding, network reads) yields only its
+  literals; a two-step capture (`X=$(program)` then `eval "$X"`) is not
+  followed (the literal base64 case is).
+- **Confusable operands are not folded.** `504/fullwidth-solidus-target` stays
+  pending an owner decision on operand normalisation.
+- **Write-then-run** reads literal `echo`/`printf` writes only; `tee`, heredoc
+  writes into a later-run script and writes in another call are out of scope
+  here.
+- `#1114` (echoed data consumed by an executing pipeline) shares the #703 class
+  but keeps its own known-gap rows; this phase does not claim it.
+
+## Evidence
+
+The frozen corpus (`__tests__/fixtures/adr002/phase3.ts`) moves 11 rows from
+`known-gap` to `settled`. The paired guard-level tests are in
+`__tests__/always-block-ph3-1065.test.ts` (misses fail on origin/main; controls
+return the same verdict on origin/main and on this change) and the unit tests
+in `command-model/__tests__/block-surfaces.test.ts`.
