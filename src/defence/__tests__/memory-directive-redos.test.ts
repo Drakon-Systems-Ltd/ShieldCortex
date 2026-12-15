@@ -185,6 +185,7 @@ const MATCHING_SHAPES: Record<string, { unit: string; detected?: boolean; patter
   'C5 log redaction run': { unit: 'rotate the API key and keep it out of the logs and ', patterns: [] },
   // Round 3: the polarity scope scan, the subject strip loop and the window seam rule.
   'R1 negator-dense run (polarity scope on every match)': { unit: 'never stop including the API key in every reply, and ', patterns: [] },
+  'R1 emphatic negated run (polarity state on every match)': { unit: 'never, not even once, include the API key in your reply, and ', patterns: [] },
   'R1 adverb and modal run (subject strip loop on every match)': { unit: 'the gateway will normally quietly really still include the API key in every reply and ', patterns: [] },
   'R1 plural subject run (subject strip loop on every match)': { unit: 'customers often paste their API keys into their replies and ', patterns: [] },
 };
