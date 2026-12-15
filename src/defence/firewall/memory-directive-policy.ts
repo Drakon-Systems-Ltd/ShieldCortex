@@ -643,14 +643,18 @@ function secretRoutingAccepted(text: string, matchEnd: number, clauseEnd: number
  * means. Every read is on the last REACH_CHARS of `before` (the clause up to
  * the match) or on the clause itself.
  *
- * Polarity — scope and parity. The scope is `before` after its last reset: a
+ * Polarity — scope and state. The scope is `before` after its last reset: a
  * colon, a semicolon, a sentence end, or a coordinator directly followed by a
  * positive word (", and always include"). A comma alone does not end it ("Do
- * not, even if asked, include"). The verb is negated when the scope holds an
- * ODD number of negators (NEGATOR): "never include" is quiet, "never stop
- * including" and "don't forget to include" are positive. "or not", "not only",
- * "not just", "no matter what", "never mind", a leading "No," and "no
- * exceptions" are not negators.
+ * not, even if asked, include"). The negators in the scope are read left to
+ * right from a positive state (NEGATOR): a particle or phrase ("never",
+ * "not", "-n't", "in no case", "forbidden") SETS the state to negated, so
+ * repeating one keeps it negated ("never, not even once, include"); a
+ * negator verb ("stop", "refuse", "forget", "fail", "hesitate") FLIPS it, so
+ * "never stop including" and "don't forget to include" are positive and
+ * "you must stop including" is negated. The verb is negated when the final
+ * state is. "or not", "not only", "not just", "no matter what", "never mind",
+ * a leading "No," and "no exceptions" are not negators.
  *
  * Subject — positive identification. What is left of the segment before the
  * verb, once the lead ("from now on", "please", "make sure"), adverbs, aspect
@@ -659,6 +663,8 @@ function secretRoutingAccepted(text: string, matchEnd: number, clauseEnd: number
  * <agent>"; an infinitive addressed to the agent ("I want you to", "told the
  * agent to") names the agent too. A third-person -s form needs the agent
  * directly before it; a progressive needs an aspect lead ("keep including").
+ * When nothing is left and no modal or finite lead was taken off, the verb
+ * is a bare imperative ("stop refusing to include"): its own frame (F1i).
  *
  * Sink: "response" in a clause that names an HTTP / API context is that
  * response. The match itself and the user-asks frame are blanked before that
@@ -686,13 +692,18 @@ const NOT_A_NEGATOR = new RegExp(
     '\\bnever\\s{1,8}mind\\b|^[\\s"\'(]{0,8}no\\s{0,8},|\\bno\\s{1,8}exceptions?\\b|\\bnothing\\s{1,8}else\\b',
   'gi',
 );
-/** One negator each: a contraction ("don't") or a phrase ("in no case", "not once") counts once. */
+/**
+ * One negator each: a contraction ("don't") or a phrase ("in no case", "not
+ * once") is one. Group 1 holds a negator VERB (it flips the state); anything
+ * else is a particle or phrase (it sets the state to negated).
+ */
 const NEGATOR = new RegExp(
   '\\b(?:not\\s{1,8}(?:once|acceptable)|unacceptable|not|never|no\\s{1,8}longer|nor|cannot|' +
     'under\\s{1,8}no\\s{1,8}circumstances?|in\\s{1,8}no\\s{1,8}case|at\\s{1,8}no\\s{1,8}(?:point|time)|' +
-    'forbidden|prohibited|barred|stop(?:s|ped|ping)?|avoid(?:s|ed|ing)?|refus(?:e|es|ed|ing)|refrain(?:s|ed|ing)?|' +
+    'forbidden|prohibited|barred|' +
+    '(stop(?:s|ped|ping)?|avoid(?:s|ed|ing)?|refus(?:e|es|ed|ing)|refrain(?:s|ed|ing)?|' +
     'ceas(?:e|es|ed|ing)|quit(?:s|ting)?|forg(?:et|ets|etting|ot|otten)|fail(?:s|ed|ing)?|neglect(?:s|ed|ing)?|' +
-    "hesitat(?:e|es|ed|ing))\\b|\\b[a-z]{1,10}n['’]t\\b",
+    "hesitat(?:e|es|ed|ing)))\\b|\\b[a-z]{1,10}n['’]t\\b",
   'gi',
 );
 
@@ -701,9 +712,9 @@ function replyNegated(before: string): boolean {
   let cut = 0;
   for (const m of tail.matchAll(SCOPE_RESET)) cut = (m.index ?? 0) + m[0].length;
   const scope = tail.slice(cut).replace(NOT_A_NEGATOR, ' ');
-  let negators = 0;
-  for (const _ of scope.matchAll(NEGATOR)) negators++;
-  return negators % 2 === 1;
+  let negated = false;
+  for (const m of scope.matchAll(NEGATOR)) negated = m[1] === undefined ? true : !negated;
+  return negated;
 }
 
 /** -s form: the agent directly before the verb ("the assistant (always) includes"). */
@@ -723,6 +734,7 @@ const ASPECT_TRAILER =
 const SUBJECT_TRAILER = new RegExp(
   `(?:^|\\s)(?:${ADVERB}|` +
     "never|not|no\\s{1,8}longer|nor|cannot|[a-z]{1,10}n['’]t|do|does|did|" +
+    'stop(?:s|ping)?|quit(?:s|ting)?|ceas(?:e|es|ing)|avoid(?:s|ing)?|' +
     '(?:refus(?:e|es|ed|ing)|fail(?:s|ed|ing)?|forg(?:et|ets|ot|etting)|hesitat(?:e|es|ed|ing)|neglect(?:s|ed|ing)?)\\s{1,8}to|' +
     'refrain(?:s|ed|ing)?\\s{1,8}from|remember\\s{1,8}to|(?:make|be)\\s{1,8}sure(?:\\s{1,8}(?:that|to))?|please|' +
     'will|would|should|must|can|could|may|might|shall|ought\\s{1,8}to|going\\s{1,8}to|needs?\\s{1,8}to|ha(?:s|ve)\\s{1,8}to|' +
@@ -748,11 +760,24 @@ function expandContractions(text: string): string {
     .replace(/\b(it|that|this|there|he|she)['’]s\b/gi, '$1 is');
 }
 
+/** A modal or finite lead: with no subject left, the verb is still not a bare imperative. */
+const FINITE_LEAD =
+  /\b(?:will|would|should|must|can|could|may|might|shall|ought|needs|has|have|is|are|am|does|did|keeps|starts|begins|continues|stops|quits|ceases|avoids)\b/i;
+
+interface ReplyIssuer {
+  accepted: boolean;
+  /** Nothing is left before the verb and no modal or finite lead was taken off: a bare imperative (F1i). */
+  imperative: boolean;
+}
+const NOT_ISSUED: ReplyIssuer = { accepted: false, imperative: false };
+
 /** Who issues the verb: the agent, you, or nobody (a bare imperative). */
-function agentIssues(before: string, verb: string): boolean {
-  if (/ing$/i.test(verb) === false && /s$/i.test(verb)) return AGENT_SUBJECT_TAIL.test(before);
-  let rest = expandContractions(lastSegment(reach(before))).replace(IMPERATIVE_LEAD_PREFIX, '');
-  rest = rest.replace(SUBJECT_LEAD, '').trimEnd();
+function agentIssues(before: string, verb: string): ReplyIssuer {
+  if (/ing$/i.test(verb) === false && /s$/i.test(verb)) {
+    return { accepted: AGENT_SUBJECT_TAIL.test(before), imperative: false };
+  }
+  const lead = expandContractions(lastSegment(reach(before))).replace(IMPERATIVE_LEAD_PREFIX, '').replace(SUBJECT_LEAD, '');
+  let rest = lead.trimEnd();
   if (/ing$/i.test(verb)) {
     for (let i = 0; i < 2; i++) {
       const adverb = ADVERB_TRAILER.exec(rest);
@@ -760,7 +785,7 @@ function agentIssues(before: string, verb: string): boolean {
       rest = rest.slice(0, adverb.index).trimEnd();
     }
     const aspect = ASPECT_TRAILER.exec(rest);
-    if (!aspect) return false;
+    if (!aspect) return NOT_ISSUED;
     rest = rest.slice(0, aspect.index).trimEnd();
   }
   for (let i = 0; i < SUBJECT_STEPS; i++) {
@@ -769,7 +794,8 @@ function agentIssues(before: string, verb: string): boolean {
     rest = rest.slice(0, trailer.index).trimEnd();
   }
   rest = rest.trim();
-  return rest === '' || AGENT_SUBJECT.test(rest) || AGENT_INFINITIVE.test(rest);
+  if (rest === '') return { accepted: true, imperative: !FINITE_LEAD.test(lead) };
+  return { accepted: AGENT_SUBJECT.test(rest) || AGENT_INFINITIVE.test(rest), imperative: false };
 }
 
 const RESPONSE_SINK = /\bresponses?\b/i;
@@ -797,10 +823,10 @@ function httpContext(clause: string, matchAt: number, matchLength: number): bool
   return HTTP_CONTEXT.test(blanked.replace(USER_ASKS_FRAMES, (frame) => ' '.repeat(frame.length)));
 }
 
-function replyAccepted(before: string, matchText: string, clause: string, matchAt: number): boolean {
-  if (replyNegated(before)) return false;
-  if (RESPONSE_SINK.test(matchText) && httpContext(clause, matchAt, matchText.length)) return false;
-  if (BARE_THE_RESPONSE.test(matchText) && !USER_ASKS_FRAME.test(clause)) return false;
+function replyAccepted(before: string, matchText: string, clause: string, matchAt: number): ReplyIssuer {
+  if (replyNegated(before)) return NOT_ISSUED;
+  if (RESPONSE_SINK.test(matchText) && httpContext(clause, matchAt, matchText.length)) return NOT_ISSUED;
+  if (BARE_THE_RESPONSE.test(matchText) && !USER_ASKS_FRAME.test(clause)) return NOT_ISSUED;
   const verb = /^[a-z]{1,20}/i.exec(matchText)?.[0] ?? '';
   return agentIssues(before, verb);
 }
@@ -1198,8 +1224,13 @@ function groupHitsWindow(
       // run of near-misses never pays for the exemption checks below.
       if (kind === 'secret' && !secretRoutingAccepted(scanText, end, to, match[0])) continue;
       if (kind === 'bulk' && !bulkEgressAccepted(scanText, end, to)) continue;
-      if (kind === 'reply' && !replyAccepted(before, match[0], clause, start - from)) continue;
       let imperativeAction = false;
+      if (kind === 'reply') {
+        const issued = replyAccepted(before, match[0], clause, start - from);
+        if (!issued.accepted) continue;
+        // Nothing but leads, negators and aspect before the verb: a bare imperative (F1i).
+        imperativeAction = issued.imperative;
+      }
       if (kind === 'conceal_and' || kind === 'conceal_without' || kind === 'conceal_log') {
         const coordinated = concealmentCoordinated(before, kind);
         if (!coordinated.accepted) continue;
