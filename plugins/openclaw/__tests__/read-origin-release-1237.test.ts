@@ -83,11 +83,11 @@ const olderDist: Evaluator = (t, a) => ({
   action: 'access_secret_path', signals: ['touch-sensitive-path'], reason: 'test shim: an unmarked read card from an older dist',
 });
 
-function interceptor(guard: Record<string, unknown>, opts: { extra?: Record<string, unknown>; broker?: BrokerRuntime; warnings?: string[]; evaluate?: Evaluator; bindAudit?: (entry: unknown, args?: Record<string, unknown>) => unknown } = {}) {
+function interceptor(guard: Record<string, unknown>, opts: { extra?: Record<string, unknown>; broker?: BrokerRuntime; warnings?: string[]; evaluate?: Evaluator; bindAudit?: (entry: unknown, args?: Record<string, unknown>) => unknown; warnImpl?: (message: string) => void } = {}) {
   const config = {
     ...DEFAULT_CONFIG,
     ...(opts.extra ?? {}),
-    logger: { info: () => {}, warn: (m: string) => { opts.warnings?.push(m); } },
+    logger: { info: () => {}, warn: (m: string) => { opts.warnImpl?.(m); opts.warnings?.push(m); } },
     actionGuard: { ...DEFAULT_CONFIG.actionGuard, enabled: true, enforce: true, ...guard },
   } as any;
   return createInterceptor(config, okPipeline as any, {
@@ -211,6 +211,26 @@ describe('PR #1237 P1-f — the OpenClaw interceptor releases a read-origin card
       requireApproval: async () => { throw new Error('approver transport failed'); },
     })).rejects.toThrow(/ShieldCortex: tool call blocked — approval error/);
     expect(warnings.some(w => /audit failed \(deny\): audit dir unavailable/.test(w))).toBe(true);
+  });
+
+  it('#1271 a Symbol from the audit binding, or a throwing warning, still denies', async () => {
+    const extra = { failurePolicy: { ...DEFAULT_CONFIG.failurePolicy, high: 'allow' } };
+    const call = {
+      toolName: READ_CARD.tool,
+      arguments: READ_CARD.args,
+      requireApproval: async () => { throw new Error('approver transport failed'); },
+    };
+    await expect(interceptor({}, {
+      broker: holdingBroker(),
+      extra,
+      bindAudit: () => { throw Symbol('audit'); },
+    }).handleToolCall(call)).rejects.toThrow(/ShieldCortex: tool call blocked — approval error/);
+    await expect(interceptor({}, {
+      broker: holdingBroker(),
+      extra,
+      bindAudit: () => { throw new Error('audit dir unavailable'); },
+      warnImpl: () => { throw new Error('logger down'); },
+    }).handleToolCall(call)).rejects.toThrow(/ShieldCortex: tool call blocked — approval error/);
   });
 
   it('an older dist (field absent) behaves as main: the allowlist releases its unmarked read card', async () => {

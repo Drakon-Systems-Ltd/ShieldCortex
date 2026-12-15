@@ -3172,14 +3172,24 @@ export function createInterceptor(
       const humanOnlyFloor = !!brokered && humanOnly;
       const failAction: FailureAction = selfProtected || humanOnlyFloor ? 'deny' : config.failurePolicy[severity];
       const floor = selfProtected ? ' (self-protection floor)' : humanOnlyFloor ? ' (human-only floor: broker on, no human answer)' : '';
-      log.warn(`[shieldcortex] ⚠️ requireApproval error: ${err instanceof Error ? err.message : err} — failure policy: ${failAction}${floor}`);
+      try {
+        const detail = err instanceof Error ? err.message : typeof err === 'string' ? err : 'unprintable';
+        log.warn(`[shieldcortex] ⚠️ requireApproval error: ${detail} — failure policy: ${failAction}${floor}`);
+      } catch { /* denial still applies */ }
       // A throwing audit binding (directory create, sequence file) must not
       // replace this denial. The host blocks only on a ShieldCortex error;
       // any other throw is logged and the tool call is allowed.
       try {
         emitAudit({ ...auditBase, action: 'require_approval', outcome: failAction === 'deny' ? 'failure_denied' : 'failure_allowed' }, rowCall);
       } catch (auditErr) {
-        log.warn(`[shieldcortex] requireApproval error audit failed (${failAction}): ${auditErr instanceof Error ? auditErr.message : auditErr}`);
+        // Formatting and the logger are diagnostics. A Symbol, or a warn()
+        // that throws, must not replace the denial the host actually enforces.
+        try {
+          const detail = auditErr instanceof Error ? auditErr.message
+            : typeof auditErr === 'string' ? auditErr
+            : 'unprintable';
+          log.warn(`[shieldcortex] requireApproval error audit failed (${failAction}): ${detail}`);
+        } catch { /* denial still applies */ }
       }
       if (failAction === 'deny') {
         throw new Error('ShieldCortex: tool call blocked — approval error, failure policy: deny');
