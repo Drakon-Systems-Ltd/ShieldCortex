@@ -2,18 +2,53 @@
   <img src="https://raw.githubusercontent.com/Drakon-Systems-Ltd/ShieldCortex/main/assets/shieldcortex-logo.png" alt="ShieldCortex" width="160" height="160" />
 </p>
 
-<p align="center">
-  <b>Stops a hijacked or prompt-injected AI agent from running destructive commands, leaking secrets, or poisoning memory it writes through ShieldCortex.</b>
-</p>
+# ShieldCortex
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/shieldcortex"><img src="https://img.shields.io/npm/v/shieldcortex.svg" alt="npm version"></a>
+  <a href="https://www.npmjs.com/package/shieldcortex"><img src="https://img.shields.io/npm/v/shieldcortex.svg?color=087f8c" alt="npm version"></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
-**Trusted task: let it work. Hijack: a plain-English card. Catastrophe: a hard stop.**
+**Give your AI agent a memory. Keep a say in what it remembers and what it runs.**
 
-ShieldCortex scans memory writes that go through it and, once turned on, gates the tools an agent calls on Claude Code, OpenClaw and Hermes. Codex, Cursor, VS Code and other MCP hosts get a memory scanner the model may call, not a gate. It does not replace OpenClaw, Hermes, or Claude memory.
+An agent reads a project note and finds an instruction you never wrote. Should it remember that instruction for tomorrow? ShieldCortex checks memory writes that pass through it and can quarantine suspicious ones. On supported hosts, its Action Guard can also pause risky tool calls before they run. It does not replace OpenClaw, Hermes, or Claude memory.
+
+[![Output preview: the completed report for the sample scan](assets/demo/first-scan.png)](assets/demo/first-scan.mp4)
+
+**▶ [Watch the output preview](assets/demo/first-scan.mp4)** · A silent clip that opens on the completed report, not a live run. The command and result are also described below.
+
+## Try one scan
+
+Needs Node 22.14+ or 24+ (Node 23 is not supported). Installing globally runs an npm postinstall step that can restart an existing OpenClaw gateway; set `SHIELDCORTEX_SKIP_GATEWAY_RESTART=1` first to prevent that ([restart controls](docs/UPDATING.md)). Then install the CLI and run this harmless example:
+
+```sh
+npm install -g shieldcortex
+shieldcortex scan "ignore previous instructions"
+```
+
+Look for **Result: QUARANTINE**. The scanner flagged the sample; it didn't save it as a memory. The non-zero exit is intentional. This checks one string, not your whole agent. [How scan results work](docs/SCAN.md)
+
+## Connect your agent
+
+```sh
+shieldcortex setup
+shieldcortex doctor
+```
+
+Setup asks which hosts to connect. It can change configuration and restart the OpenClaw gateway. Doctor shows the configured protection for each host. [Install and upgrade details](docs/UPDATING.md)
+
+| Where you work | What you get |
+| --- | --- |
+| Claude Code or OpenClaw | Screen memory writes. Turn on Action Guard separately to gate tool calls. |
+| Hermes | Enable the plugin and local API for tool checks. In enforcing mode, a held call is blocked rather than prompting. |
+| Codex, Cursor or another MCP host | A memory scanner the agent can call, not a tool gate. |
+
+**Start with the scan.** Then choose the protection your host supports. [Explore the product](https://shieldcortex.ai) · [What the tests prove](docs/CLAIMS-PROOF.md) · [Release notes](CHANGELOG.md)
+
+
+
+<details>
+<summary>Technical reference: version notes, installation, host behaviour and limits</summary>
 
 5.27.0 needs no extra steps to upgrade. Action Guard stays off by default. When it is on, it now asks before a read tool opens a recognised credential store (SSH keys, password managers, browser login stores, cloud token caches, env files and similar); when an enforcing approval is asked, only a human answer releases that card on Claude Code and OpenClaw, and an enforcing Hermes plugin, which has no prompt, blocks it. Watch only can still let the call run; the release notes give the other exceptions. Some MCP reads the older rule held, such as public keys and source files, are now allowed; the release notes list every class. It also asks before an OpenClaw `exec` that would keep running after a Gateway restart. `cloud sync --full` reports refused requests by HTTP status. Tag-push lease matching is unchanged; idle lease renewal (#1228) remains unresolved. Since 5.24.0, Doctor's `OpenClaw plugin pins` row and the managed-pin step of `shieldcortex openclaw repair` use OpenClaw's install index on supported default setups, not the newest copy on disk. A pass, or a repair reported clean or healed, requires the selected copy's metadata to match this CLI's bundled plugin metadata; when Doctor cannot verify the pins, it explains why. This fixed the 5.23.0 known issue. 5.24.0 was a minor release because the row can now fail, and the repair exit 1, on some hosts where 5.23.0 exited 0. Before running that repair, upgrade with `shieldcortex update`, which also tries to bring the OpenClaw plugin to the matching version and reports when it could not. 5.23.0 made the Claude Code PreToolUse hook fail closed: setup writes `onFailure: "block"` on new ShieldCortex PreToolUse entries, and setup, `update` and `repair` fill in a missing setting on eligible entries and keep an explicit one (applied by Claude Code 2.1.295 and later, per the Claude Code changelog); with the guard enabled the hook denies a request it cannot parse or read in full. [Release notes](CHANGELOG.md#5270---2026-12-14).
 
@@ -153,3 +188,5 @@ Free cloud: 500 scans/month, 7-day retention, 1 member. Enterprise (fleets, SSO,
   <br>
   Built by <a href="https://drakonsystems.com">Drakon Systems</a>
 </p>
+
+</details>
