@@ -497,7 +497,10 @@ describe('#509 R4-1 — the guard self-protection floor is ONE list, duplicated 
     expect(pluginSrc).toMatch(/if \(autoApprove\.length > 0 && !unscannedBlock && !selfProtected && !humanOnly && !taintMintedBlock\)/);
     expect(pluginSrc).toMatch(/brokered\?\.outcome === 'pre_clear' && !unscannedBlock && !selfProtected && !humanOnly && !taintMintedBlock\)/);
     expect(pluginSrc).toMatch(/const deny = failAction === 'deny' \|\| brokerDenies \|\| selfProtected;/);
-    expect(pluginSrc).toMatch(/const failAction: FailureAction = selfProtected \? 'deny' : config\.failurePolicy\[severity\];/);
+    // #1271: a brokered human-only card also denies on an approver error; the
+    // self-protection floor stays first and still forces deny.
+    expect(pluginSrc).toMatch(/const humanOnlyFloor = !!brokered && humanOnly;/);
+    expect(pluginSrc).toMatch(/const failAction: FailureAction = selfProtected \|\| humanOnlyFloor \? 'deny' : config\.failurePolicy\[severity\];/);
     expect(pluginSrc).toMatch(/config\.failurePolicy\.high === 'allow' && !selfProtectSignal \? 'allow' : 'deny'/);
   });
 

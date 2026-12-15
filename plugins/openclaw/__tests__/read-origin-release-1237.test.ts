@@ -197,6 +197,22 @@ describe('PR #1237 P1-f — the OpenClaw interceptor releases a read-origin card
     expect(warnings.some(w => /requireApproval error: approver transport failed — failure policy: allow$/.test(w))).toBe(true);
   });
 
+  it('#1271 control: NO broker, approver ERROR: a read card follows failurePolicy.high = "allow"', async () => {
+    // Without a broker decision the failure policy keeps its documented
+    // meaning, for a human-only card too (#1272 review, finding 1).
+    const extra = { failurePolicy: { ...DEFAULT_CONFIG.failurePolicy, high: 'allow' } };
+    for (const c of [READ_CARD, MCP_READ_CARD]) {
+      let asked = 0;
+      const warnings: string[] = [];
+      await expect(interceptor({}, { extra, warnings }).handleToolCall({
+        toolName: c.tool, arguments: c.args, requireApproval: async () => { asked += 1; throw new Error('approver transport failed'); },
+      })).resolves.toBeUndefined();
+      expect({ tool: c.tool, asked }).toEqual({ tool: c.tool, asked: 1 });
+      expect({ tool: c.tool, allowed: warnings.some(w => /requireApproval error: approver transport failed — failure policy: allow$/.test(w)) })
+        .toEqual({ tool: c.tool, allowed: true });
+    }
+  });
+
   it('#1271 a throwing audit binding does not replace the human-only denial', async () => {
     const extra = { failurePolicy: { ...DEFAULT_CONFIG.failurePolicy, high: 'allow' } };
     const warnings: string[] = [];
