@@ -24,6 +24,19 @@ describe('npm CLI argument parsing', () => {
     expect(remain).toEqual(['install', 'demo']);
   });
 
+  it('keeps the command and package after a long boolean cluster', () => {
+    const { remain, options } = parseNpmArgv(['-' + 'g'.repeat(128), 'install', 'evil']);
+    expect(remain).toEqual(['install', 'evil']);
+    expect(options).toHaveLength(128);
+  });
+
+  it('leaves a long npx cluster intact for npm exec to expand before the package', () => {
+    const cluster = '-' + 'g'.repeat(128);
+    const args = npxArgv([cluster, 'evil']);
+    expect(args).toEqual([cluster, 'evil']);
+    expect(parseNpmArgv(['exec', ...args]).remain).toEqual(['exec', 'evil']);
+  });
+
   it('marks only positionals following unknown options without inline values', () => {
     const result = parseNpmArgv(['install', '--future', 'one', '--other=x', 'two']);
     expect(result.options).toEqual([
