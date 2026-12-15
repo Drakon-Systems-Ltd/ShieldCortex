@@ -37,6 +37,43 @@ describe('npm CLI argument parsing', () => {
     expect(parseNpmArgv(['exec', ...args]).remain).toEqual(['exec', 'evil']);
   });
 
+  it('expands a cluster beyond the variadic argument limit even with two words per switch', () => {
+    const count = 100_000;
+    const { options, remain } = parseNpmArgv(['-' + 'd'.repeat(count), 'i', 'demo']);
+    expect(options).toHaveLength(count);
+    expect(options.every(({ key, value }) => key === 'loglevel' && value === 'info')).toBe(true);
+    expect(remain).toEqual(['i', 'demo']);
+  });
+
+  // Generous tripwires for quadratic work; time the parser only, not setup or assertions.
+  it('rewrites a 60 KB npx shorthand chain without repeatedly scanning the suffix', () => {
+    const count = 20_000;
+    const chain = '-d='.repeat(count) + 'x';
+    const start = performance.now();
+    const args = npxArgv([chain]);
+    const elapsed = performance.now() - start;
+    expect(args).toHaveLength(2 * count + 2);
+    expect(args.slice(-4)).toEqual(['--loglevel', 'info', '--', 'x']);
+    expect(elapsed).toBeLessThan(4_000);
+  });
+
+  it('expands many short clusters without repeatedly copying the remaining argv', () => {
+    const count = 40_000;
+    const args = [...Array<string>(count).fill('-gD'), 'i', 'demo'];
+    const start = performance.now();
+    const { options, remain } = parseNpmArgv(args);
+    const elapsed = performance.now() - start;
+    expect(options).toHaveLength(2 * count);
+    expect(options.every(({ key }, i) => key === (i % 2 ? 'save-dev' : 'global'))).toBe(true);
+    expect(remain).toEqual(['i', 'demo']);
+    expect(elapsed).toBeLessThan(4_000);
+  });
+
+  it('preserves inline equals and leaves option values unexpanded during npx rewriting', () => {
+    expect(npxArgv(['--npm', 'old', '-p=a=b', '--shell=', '-c', '-d', '-g=', 'child']))
+      .toEqual(['--package=a=b', '--script-shell=', '--call', '-d', '--global', '--', '', 'child']);
+  });
+
   it('marks only positionals following unknown options without inline values', () => {
     const result = parseNpmArgv(['install', '--future', 'one', '--other=x', 'two']);
     expect(result.options).toEqual([
