@@ -3164,8 +3164,15 @@ export function createInterceptor(
         log.warn(`[shieldcortex] approval broker: no answer in ${err.timeoutMs}ms — DENYING ${context.toolName} (fail-closed)`);
         throw new Error(`ShieldCortex: tool call blocked — no answer from the operator within ${err.timeoutMs}ms (fail-closed)`);
       }
-      const failAction: FailureAction = selfProtected ? 'deny' : config.failurePolicy[severity];
-      log.warn(`[shieldcortex] ⚠️ requireApproval error: ${err instanceof Error ? err.message : err} — failure policy: ${failAction}${selfProtected ? ' (self-protection floor)' : ''}`);
+      // #1271: with the broker on, a human-only card (prompt-only or a
+      // read-origin credential read) is released only by a human answer — an
+      // approver error is no answer, so it denies exactly like the brokered
+      // timeout above. Without a broker (`brokered` null) the failure policy
+      // keeps its documented meaning.
+      const humanOnlyFloor = !!brokered && humanOnly;
+      const failAction: FailureAction = selfProtected || humanOnlyFloor ? 'deny' : config.failurePolicy[severity];
+      const floor = selfProtected ? ' (self-protection floor)' : humanOnlyFloor ? ' (human-only floor: broker on, no human answer)' : '';
+      log.warn(`[shieldcortex] ⚠️ requireApproval error: ${err instanceof Error ? err.message : err} — failure policy: ${failAction}${floor}`);
       emitAudit({ ...auditBase, action: 'require_approval', outcome: failAction === 'deny' ? 'failure_denied' : 'failure_allowed' }, rowCall);
       if (failAction === 'deny') {
         throw new Error('ShieldCortex: tool call blocked — approval error, failure policy: deny');
