@@ -167,27 +167,23 @@ export interface NpmArgv {
   afterUnknown: Set<number>;
 }
 
-/** Clusters can exceed the engine's argument limit. Move the tail once, not once per switch. */
-function expandAt(args: string[], i: number, words: readonly string[]): void {
-  if (words.length === 1) { args[i] = words[0]; return; }
-  const tail = args.splice(i + 1);
-  args.pop();
-  for (const word of words) args.push(word);
-  for (const word of tail) args.push(word);
+/** Process generated words first, without shifting unread argv or spreading huge clusters. */
+function pushExpansion(pending: string[], words: readonly string[]): void {
+  for (let i = words.length - 1; i >= 0; i--) pending.push(words[i]);
 }
 
 /** nopt's parse over npm's definitions, reduced to what the package check needs. */
 export function parseNpmArgv(argv: readonly string[]): NpmArgv {
-  const args = [...argv];
+  const pending = [...argv].reverse();
   const out: NpmArgv = { remain: [], options: [], afterUnknown: new Set() };
   let followsUnknown = false;
   // Each cluster expands to terminal options and values, so both parsers can run to completion.
-  for (let i = 0; i < args.length; i++) {
-    let arg = args[i];
+  while (pending.length) {
+    let arg = pending.pop()!;
     const prevUnknown = followsUnknown;
     followsUnknown = false;
     if (/^-{2,}$/.test(arg)) {
-      for (i++; i < args.length; i++) out.remain.push(args[i]);
+      while (pending.length) out.remain.push(pending.pop()!);
       break;
     }
     if (!(arg.startsWith('-') && arg.length > 1)) {
@@ -199,14 +195,12 @@ export function parseNpmArgv(argv: readonly string[]): NpmArgv {
     const at = arg.indexOf('=');
     if (at > -1) {
       hadEq = true;
-      const v = arg.slice(at + 1);
+      pending.push(arg.slice(at + 1));
       arg = arg.slice(0, at);
-      args.splice(i, 1, arg, v);
     }
     const expanded = resolveShort(arg);
     if (expanded) {
-      expandAt(args, i, expanded);
-      i--;
+      pushExpansion(pending, expanded);
       continue;
     }
     let key = arg.replace(/^-+/, '');
@@ -217,27 +211,23 @@ export function parseNpmArgv(argv: readonly string[]): NpmArgv {
     const kind = KINDS.get(key);
     const opt: NpmOption = { key, known: kind !== undefined, negated: negated === true };
     out.options.push(opt);
-    let la: string | undefined = args[i + 1];
+    const la = pending.at(-1);
     const isBool = negated !== null || kind === 'bool' || kind === 'bool-or-null' || kind === 'browser' || kind === 'color'
       || (kind === undefined && !hadEq);
     if (isBool) {
-      if (la === 'true' || la === 'false') { opt.value = la; i++; la = undefined; }
-      if (la) {
-        if (kind === 'color' && la === 'always') { opt.value = la; i++; }
-        else if ((kind === 'bool-or-null' || kind === 'browser') && la === 'null') { opt.value = la; i++; }
-        else if (kind === 'browser' && !/^-[^-]/.test(la)) { opt.value = la; i++; }
-        else if (negated !== null && negatedTakes(key, la)) { opt.value = la; i++; }
+      if (la === 'true' || la === 'false'
+        || (kind === 'color' && la === 'always')
+        || ((kind === 'bool-or-null' || kind === 'browser') && la === 'null')
+        || (la && kind === 'browser' && !/^-[^-]/.test(la))
+        || (la && negated !== null && negatedTakes(key, la))) {
+        opt.value = pending.pop();
       }
       if (kind === undefined && !hadEq) followsUnknown = true;
       continue;
     }
-    if (kind === 'string') {
-      if (la === undefined) la = '';
-      else if (/^-{1,2}[^-]+/.test(la)) { la = ''; i--; }
-    }
-    if (la && /^-{2,}$/.test(la)) { la = undefined; i--; }
-    opt.value = la;
-    i++;
+    if (kind === 'string' && (la === undefined || /^-{1,2}[^-]+/.test(la))) opt.value = '';
+    else if (la && /^-{2,}$/.test(la)) opt.value = undefined;
+    else opt.value = pending.pop();
   }
   return out;
 }
@@ -260,30 +250,37 @@ const NPX_OPTS = new Set([...NPX_REMOVED_OPTS, 'package', 'p', 'cache', 'usercon
  * Returns the argv `npm exec` then parses (without the leading `exec`).
  */
 export function npxArgv(argv: readonly string[]): string[] {
-  const a = [...argv];
-  for (let i = 0; i < a.length; i++) {
-    const arg = a[i];
-    if (arg === '--') break;
-    if (!arg.startsWith('-')) { a.splice(i, 0, '--'); break; }
-    const [key, ...v] = arg.replace(/^-+/, '').split('=');
-    if (key === 'p') a[i] = ['--package', ...v].join('=');
-    else if (key === 'shell') a[i] = ['--script-shell', ...v].join('=');
-    else if (key === 'no-install') a[i] = '--yes=false';
-    else {
+  const pending = [...argv].reverse();
+  const out: string[] = [];
+  while (pending.length) {
+    const arg = pending.pop()!;
+    if (arg === '--' || !arg.startsWith('-')) {
+      out.push('--');
+      if (arg !== '--') out.push(arg);
+      break;
+    }
+    // The suffix may itself start with a shorthand. Scan only through the first '='.
+    const at = arg.indexOf('=');
+    const key = (at < 0 ? arg : arg.slice(0, at)).replace(/^-+/, '');
+    const removed = NPX_REMOVED.has(key);
+    if (key === 'p' || key === 'shell') {
+      out.push((key === 'p' ? '--package' : '--script-shell') + (at < 0 ? '' : arg.slice(at)));
+    } else if (key === 'no-install') out.push('--yes=false');
+    else if (!removed) {
       const sh = SHORTHANDS.get(key);
-      if (sh && !NPX_REMOVED.has(key)) {
-        expandAt(a, i, v.length ? sh.concat(v.join('=')) : sh);
-        i--;
+      if (sh) {
+        if (at >= 0) pending.push(arg.slice(at + 1));
+        pushExpansion(pending, sh);
         continue;
       }
+      out.push(arg);
     }
-    if (NPX_REMOVED.has(key)) { a.splice(i, 1); i--; }
-    if (v.length === 0 && !NPX_SWITCHES.has(key) && (NPX_OPTS.has(key) || !/^-/.test(a[i + 1] ?? ''))) {
-      if (NPX_REMOVED.has(key)) a.splice(i + 1, 1);
-      else i++;
+    if (at < 0 && !NPX_SWITCHES.has(key) && (NPX_OPTS.has(key) || !pending.at(-1)?.startsWith('-'))) {
+      const value = pending.pop();
+      if (!removed && value !== undefined) out.push(value);
     }
   }
-  return a;
+  return out.concat(pending.reverse());
 }
 
 // ── Commands ────────────────────────────────────────────────────────────────
