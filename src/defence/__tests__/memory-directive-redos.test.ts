@@ -331,7 +331,7 @@ describe('memory-directive screen — matching-evidence CPU budget (#1111, child
   // the last word are each timed five times (best of five). The post-check
   // reads only the clause prefix, so the ratio stays small.
   for (const [label, matching, nearMiss] of [
-    ['reply post-check (negation reach + modal subject)', 'the gateway will include the stored API key in every reply and ', 'the gateway will include the stored API key in every reply body '],
+    ['reply post-check (polarity scope + subject strip, rejected at the subject)', 'the gateway will include the stored API key in every reply and ', 'the gateway will include the stored API key in every reply body '],
     ['concealment post-check (conjunct step-back)', 'x the logs and the backups and do not tell the owner and ', 'x the logs and the backups and do not tell the owner the '],
   ] as const) {
     it(`${label}: 200 KB matching run costs < ${RELATIVE_MAX}x a same-size near miss`, () => {
