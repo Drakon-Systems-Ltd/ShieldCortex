@@ -1170,8 +1170,7 @@ function scanAssignments(statements: WordToken[][], names: string[]): Assignment
 //     (`GITHUB_TOKEN` to `api.github.com`), a URL variable that names the
 //     same service and is not assigned in the command (`$GITHUB_API_URL`,
 //     `$CI_API_V4_URL`, and the same-prefix pair `FOO_TOKEN` / `FOO_URL`),
-//     or a loopback host. A credential-named variable that IS the leading part
-//     of the URL operand chooses the destination; it is not data sent there.
+//     or a loopback host.
 //   - UNKNOWN DESTINATION IS NOT AN ISSUER. A variable host that is not an
 //     issuer variable, a URL read from elsewhere (`-K`, `@file`), or no URL
 //     operand at all counts as a foreign destination.
@@ -1456,11 +1455,10 @@ export function credentialEgressForCommand(command: string): CredentialEgressRea
     const foreign = (credential: string | null): boolean => !sentOnlyToIssuer(credential, dests, assigned.names);
 
     for (const u of reading.urls) {
-      const text = wordText(u);
-      const lead = /^\u0001scph(\d+)\u0001/.exec(text);
-      // The leading variable chooses the destination; it is not data sent there.
-      const rest = lead ? text.slice(lead[0].length) : text;
-      for (const cred of namesIn(rest, pre.names).filter(isCredentialName)) {
+      // A credential-named variable anywhere in a URL operand is recorded, the
+      // leading position included (its value is at least resolved and
+      // contacted; the shadow mapper over-claims the same way).
+      for (const cred of namesIn(wordText(u), pre.names).filter(isCredentialName)) {
         if (foreign(cred)) record(sink, 'url');
       }
     }
