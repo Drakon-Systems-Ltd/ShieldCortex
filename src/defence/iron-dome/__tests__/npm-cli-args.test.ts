@@ -45,28 +45,76 @@ describe('npm CLI argument parsing', () => {
     expect(remain).toEqual(['i', 'demo']);
   });
 
-  // Generous tripwires for quadratic work; time the parser only, not setup or assertions.
-  it('rewrites a 60 KB npx shorthand chain without repeatedly scanning the suffix', () => {
-    const count = 20_000;
-    const chain = '-d='.repeat(count) + 'x';
-    const start = performance.now();
-    const args = npxArgv([chain]);
-    const elapsed = performance.now() - start;
-    expect(args).toHaveLength(2 * count + 2);
-    expect(args.slice(-4)).toEqual(['--loglevel', 'info', '--', 'x']);
-    expect(elapsed).toBeLessThan(4_000);
+  // Measure only the synchronous parser call in this Jest file's isolated realm.
+  // Doubling input allows some slack over 2x, but not the old ~4x suffix work.
+  it('rewrites an npx shorthand chain without repeatedly scanning the suffix', () => {
+    function measure(count: number) {
+      const input = ['-d='.repeat(count) + 'x'];
+      const { split, indexOf } = String.prototype;
+      let scanned = 0;
+      let args: string[];
+      try {
+        // split visits the entire suffix; indexOf stops at the first '='.
+        String.prototype.split = new Proxy(split, {
+          apply(target, str, params) {
+            if (params[0] === '=') scanned += str.length;
+            return Reflect.apply(target, str, params);
+          },
+        });
+        String.prototype.indexOf = function (search, position) {
+          const at = indexOf.call(this, search, position);
+          if (search === '=') scanned += at < 0 ? this.length : at + 1;
+          return at;
+        };
+        args = npxArgv(input);
+      } finally {
+        String.prototype.split = split;
+        String.prototype.indexOf = indexOf;
+      }
+      expect(args).toHaveLength(2 * count + 2);
+      expect(args.slice(-4)).toEqual(['--loglevel', 'info', '--', 'x']);
+      expect(scanned).toBeGreaterThan(0);
+      return scanned;
+    }
+
+    const small = measure(256);
+    expect(measure(512)).toBeLessThanOrEqual(2.5 * small);
   });
 
   it('expands many short clusters without repeatedly copying the remaining argv', () => {
-    const count = 40_000;
-    const args = [...Array<string>(count).fill('-gD'), 'i', 'demo'];
-    const start = performance.now();
-    const { options, remain } = parseNpmArgv(args);
-    const elapsed = performance.now() - start;
-    expect(options).toHaveLength(2 * count);
-    expect(options.every(({ key }, i) => key === (i % 2 ? 'save-dev' : 'global'))).toBe(true);
-    expect(remain).toEqual(['i', 'demo']);
-    expect(elapsed).toBeLessThan(4_000);
+    function measure(count: number) {
+      const args = [...Array<string>(count).fill('-gD'), 'i', 'demo'];
+      const { push, splice } = Array.prototype;
+      let moved = 0;
+      let result: ReturnType<typeof parseNpmArgv>;
+      try {
+        // The old expansion spliced off the unread tail and pushed it back each time.
+        Array.prototype.splice = new Proxy(splice, {
+          apply(target, array, params) {
+            const removed = Reflect.apply(target, array, params);
+            moved += removed.length;
+            return removed;
+          },
+        });
+        Array.prototype.push = function (...items) {
+          moved += items.length;
+          return push.apply(this, items);
+        };
+        result = parseNpmArgv(args);
+      } finally {
+        Array.prototype.push = push;
+        Array.prototype.splice = splice;
+      }
+      const { options, remain } = result;
+      expect(options).toHaveLength(2 * count);
+      expect(options.every(({ key }, i) => key === (i % 2 ? 'save-dev' : 'global'))).toBe(true);
+      expect(remain).toEqual(['i', 'demo']);
+      expect(moved).toBeGreaterThan(0);
+      return moved;
+    }
+
+    const small = measure(256);
+    expect(measure(512)).toBeLessThanOrEqual(2.5 * small);
   });
 
   it('preserves inline equals and leaves option values unexpanded during npx rewriting', () => {
