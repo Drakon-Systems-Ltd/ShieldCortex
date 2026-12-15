@@ -37,6 +37,9 @@ describe('normaliseCommandText (#504)', () => {
     "echo 'r\\m'",            // and inside single quotes
     'find . -name \\*.ts',    // a backslash before a non-alphanumeric is kept
     `${DEL} -rf \uff0f`,       // confusables are not folded (pending owner decision)
+    'x = """doc"""',            // a triple quote is not an empty pair glued to a word
+    "python3 - <<'PY'\nf(''+a)\nprint(r\"\\d\")\nPY",  // a here-document body is copied verbatim
+    "cat <<-EOF\n\tr''m\n\tEOF",   // including a tab-stripped one
   ])('leaves %j unchanged', (input) => {
     expect(normaliseCommandText(input)).toBe(input);
   });

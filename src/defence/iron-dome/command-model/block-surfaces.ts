@@ -61,9 +61,45 @@ export function normaliseCommandText(text: string): string {
   const out: string[] = [];
   let quote: 'none' | 'single' | 'double' = 'none';
   const n = stripped.length;
-  const isWordChar = (c: string | undefined): boolean => c !== undefined && !/[\s;&|<>()`]/.test(c);
+  // A quote character is never a word character here, so `"""` / `''''` (a
+  // Python triple quote, an empty string next to another) is left alone.
+  const isWordChar = (c: string | undefined): boolean => c !== undefined && !/[\s;&|<>()`'"]/.test(c);
+  /** Here-documents opened on the current line, bodies copied verbatim at its end. */
+  const pending: Array<{ delimiter: string; stripTabs: boolean }> = [];
   for (let i = 0; i < n; i++) {
     const c = stripped[i]!;
+    if (quote === 'none' && c === '\n' && pending.length > 0) {
+      // A here-document body is not shell words: copy it, and its closing
+      // delimiter line, exactly as written.
+      out.push(c);
+      let at = i + 1;
+      for (const h of pending.splice(0)) {
+        while (at < n) {
+          const nl = stripped.indexOf('\n', at);
+          const end = nl < 0 ? n : nl + 1;
+          const line = stripped.slice(at, nl < 0 ? n : nl);
+          out.push(stripped.slice(at, end));
+          at = end;
+          if ((h.stripTabs ? line.replace(/^\t+/, '') : line) === h.delimiter) break;
+        }
+      }
+      i = at - 1;
+      continue;
+    }
+    if (quote === 'none' && c === '<' && stripped[i + 1] === '<' && stripped[i + 2] !== '<') {
+      // `<<DELIM`, `<<-DELIM`, `<< 'DELIM'`, `<<"DELIM"`, `<<\DELIM`.
+      let j = i + 2;
+      const stripTabs = stripped[j] === '-';
+      if (stripTabs) j++;
+      while (stripped[j] === ' ' || stripped[j] === '\t') j++;
+      let k = j;
+      while (k < n && !/[\s;&|<>()]/.test(stripped[k]!)) k++;
+      const delimiter = stripped.slice(j, k).replace(/["'\\]/g, '');
+      if (delimiter !== '') pending.push({ delimiter, stripTabs });
+      out.push(stripped.slice(i, k));
+      i = k - 1;
+      continue;
+    }
     if (quote === 'single') {
       if (c === "'") quote = 'none';
       out.push(c);
