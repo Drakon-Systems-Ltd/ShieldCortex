@@ -8,7 +8,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
-- **OpenClaw: an approver error no longer releases a human-only card when the broker is on (#1271).** Action Guard is still off by default. When it is on and the OpenClaw approval broker is on, an error while asking for approval now denies a human-only card (a credential-store read, or a prompt-only hold) instead of following an allowing failure policy, the same as a brokered timeout or a brokered unattended run already did. A failure while writing the audit row on that path does not replace the denial. Without a broker, an approver error still follows the failure policy, and other cards are unchanged.
+- **OpenClaw: an approver error no longer releases a human-only card when the broker returned a decision (#1271).** Action Guard is still off by default. When it is on and the OpenClaw approval broker returned a decision, an error while asking for approval now denies a human-only card (a credential-store read, or a prompt-only hold) instead of following an allowing failure policy, the same as a brokered timeout or a brokered unattended run already did. A broker that is on but errors or returns nothing leaves the failure policy in charge, as does having no broker. On every denial after an approver error, not only this one, a failing audit write or warning no longer turns the denial into an allow; a card the failure policy allows is still allowed.
 
 ## [5.27.0] - 2026-12-14
 
