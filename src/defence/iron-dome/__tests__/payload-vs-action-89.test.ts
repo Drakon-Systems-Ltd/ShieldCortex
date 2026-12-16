@@ -414,8 +414,14 @@ describe('#89 — attack-corpus floor is unmoved', () => {
     });
 
     it('classification stays bounded on a large surface', () => {
-      // The realistic shapes. The point of the bound is that folding a big
-      // script (#138) can never stall the host gateway — the zeroth law.
+      // Stall floor, not a calm-runner speed target. Folding a big script
+      // (#138) must not stall the host gateway — the zeroth law. A 500ms cap
+      // sat on the GitHub runner floor (524ms on Node 22, Actions run
+      // 49495779018) and reddened main with no classifier change. Catastrophic
+      // folding is seconds-to-hang; 2s still fails that class and stays far
+      // under a gateway stall. The third tuple slot is the measured ms so a
+      // future miss prints the number, not just false.
+      const STALL_MS = 2000;
       const cases: Array<[string, Record<string, string>]> = [
         ['python3 /tmp/a.py', { '/tmp/a.py': "import json\nD = ['rm -rf /']\n".repeat(9000) }],
         ['bash /tmp/a.sh', { '/tmp/a.sh': 'echo step\n'.repeat(3000) + 'rm -rf /\n' }],
@@ -424,9 +430,14 @@ describe('#89 — attack-corpus floor is unmoved', () => {
       for (const [command, files] of cases) {
         const started = Date.now();
         verdictOf(command, files);
-        expect([command.slice(0, 20), Date.now() - started < 500]).toEqual([command.slice(0, 20), true]);
+        const elapsed = Date.now() - started;
+        expect([command.slice(0, 20), elapsed < STALL_MS, elapsed]).toEqual([
+          command.slice(0, 20),
+          true,
+          elapsed,
+        ]);
       }
-    });
+    }, 10_000);
   });
 
   it('the #138 script-file bypass table still holds', () => {
