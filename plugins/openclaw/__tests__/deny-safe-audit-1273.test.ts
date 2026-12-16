@@ -108,6 +108,8 @@ interface MakeOpts {
   warnings?: string[];
   /** One ordered list of `warn:<message>` and `row:<action>/<outcome>` events. */
   events?: string[];
+  /** Every row the #224 binding sees (local-only rows too), with its args. */
+  bound?: Array<{ entry: Record<string, unknown>; args: unknown }>;
 }
 
 function make(o: MakeOpts = {}) {
@@ -131,6 +133,9 @@ function make(o: MakeOpts = {}) {
     ...(o.checkActionLease ? { checkActionLease: o.checkActionLease } : {}),
     ...(o.readiness ? { readiness: o.readiness } : {}),
     ...(f.bindAudit ? { bindAudit: f.bindAudit } : {}),
+    ...(!f.bindAudit && o.bound
+      ? { bindAudit: (entry: Record<string, unknown>, args: unknown) => { o.bound!.push({ entry, args }); return entry; } }
+      : {}),
     ...(f.sessionGuard ? { sessionGuard: f.sessionGuard } : {}),
     onAuditEntry: (entry: Record<string, unknown>) => {
       o.rows?.push(entry);
@@ -448,14 +453,19 @@ describe('#1273 with no fault, the rows seen by onAuditEntry are the same as bef
 
   it('terminal block with working readiness: pinned row after the transition row, as before', async () => {
     const rows: Record<string, unknown>[] = [];
+    const bound: Array<{ entry: Record<string, unknown>; args: unknown }> = [];
     const msg = await denialOf(make({
-      rows, evaluate: CATASTROPHIC, guard: { readinessGate: true }, readiness: workingReadiness('promote'),
+      rows, bound, evaluate: CATASTROPHIC, guard: { readinessGate: true }, readiness: workingReadiness('promote'),
     }).handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }));
     expect(msg).toBe('ShieldCortex: tool call blocked — test: catastrophic verdict');
-    // The notify row is local only, so onAuditEntry sees the block row alone.
-    expect(rows.map(r => [r.action, r.outcome, r.readinessPin])).toEqual([
-      ['auto_deny', 'auto_denied', { adapter: 'fixture-adapter', policy: 'fixture-policy' }],
+    const pin = { adapter: 'fixture-adapter', policy: 'fixture-policy' };
+    // The binding sees every row: the local-only transition row, then the block.
+    expect(bound.map(b => [b.entry.action, b.entry.outcome, b.entry.readinessPin])).toEqual([
+      ['notify', 'notified', pin],
+      ['auto_deny', 'auto_denied', pin],
     ]);
+    // onAuditEntry (the sink) sees the block row alone.
+    expect(rows.map(r => [r.action, r.outcome, r.readinessPin])).toEqual([['auto_deny', 'auto_denied', pin]]);
   });
 });
 
@@ -558,7 +568,9 @@ describe('#1273 r2: a final denial does not depend on a later diagnostic step', 
       .toBe('ShieldCortex: tool call blocked — requireApproval error, failure policy: deny');
   });
 
-  it('control: a real typed approval card is passed through untouched, on both lanes', async () => {
+  // The host's TypedApprovalRequest class is not exported from index.ts; this
+  // stand-in is an Error with the same name, which is all the interceptor reads.
+  it('control: a typed approval card (stand-in with the host class name) is passed through untouched, on both lanes', async () => {
     for (const lane of ['guard', 'memory'] as const) {
       const card = Object.assign(new Error('card'), { name: 'TypedApprovalRequest' });
       const i = lane === 'guard' ? make() : make({ pipeline: quarantinePipeline, extra: REQUIRE_APPROVAL_HIGH });
@@ -579,6 +591,130 @@ describe('#1273 r2: a final denial does not depend on a later diagnostic step', 
 });
 
 // ── Allow paths: unchanged ──────────────────────────────────────────────────
+
+// ── r3: the unattended self-protection floor ────────────────────────────────
+
+const SELF_PROTECTED = verdict('require_approval', 'dangerous', 'test: guard config write', ['touch-guard-config']);
+const FLOOR_DENIAL = 'ShieldCortex: tool call blocked — test: guard config write (no approver, failure policy: deny)';
+const ALLOW_POLICY = { failurePolicy: { ...DEFAULT_CONFIG.failurePolicy, high: 'allow' } };
+
+/** The self-protection verdict with one audit-only field that cannot be read. */
+const selfProtectedUnreadableField: Evaluator = (t, a) => Object.defineProperty(
+  SELF_PROTECTED(t, a), 'expandedSubstitutions',
+  { enumerable: true, get() { throw new Error('verdict field unreadable'); } },
+);
+
+/** A broker whose decision step throws (the broker's own catch then warns). */
+function throwingBroker(): BrokerRuntime {
+  return {
+    ...shimBroker('hold'),
+    brokerDecision: (() => { throw new Error('broker decision failed'); }) as unknown as BrokerRuntime['brokerDecision'],
+  };
+}
+
+/** A non-harden broker whose decision carries an unreadable audit record. */
+function holdBrokerWithUnreadableAudit(): BrokerRuntime {
+  return {
+    ...shimBroker('hold'),
+    brokerDecision: (() => ({
+      outcome: 'hold', reason: 'test shim: hold', canAutoApproveOnTimeout: false,
+      get audit() { throw new Error('broker audit unreadable'); },
+    })) as unknown as BrokerRuntime['brokerDecision'],
+  };
+}
+
+describe('#1273 r3: the unattended self-protection refusal does not depend on the broker or its audit record', () => {
+  it('an audit-only verdict field that cannot be read still denies', async () => {
+    const msg = await denialOf(make({ evaluate: selfProtectedUnreadableField, extra: ALLOW_POLICY })
+      .handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }));
+    expect(msg).toBe(FLOOR_DENIAL);
+  });
+
+  it('a non-harden broker decision with an unreadable audit record still denies', async () => {
+    const msg = await denialOf(make({ evaluate: SELF_PROTECTED, extra: ALLOW_POLICY, broker: holdBrokerWithUnreadableAudit() })
+      .handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }));
+    expect(msg).toBe(FLOOR_DENIAL);
+  });
+
+  it('a broker that throws, with a logger that throws, still denies', async () => {
+    const msg = await denialOf(make({ fault: 'logger throws', evaluate: SELF_PROTECTED, extra: ALLOW_POLICY, broker: throwingBroker() })
+      .handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }));
+    expect(msg).toBe(FLOOR_DENIAL);
+  });
+
+  it('a readiness failure plus a throwing broker and logger still denies', async () => {
+    const msg = await denialOf(make({
+      fault: 'logger throws', evaluate: SELF_PROTECTED, extra: ALLOW_POLICY, broker: throwingBroker(),
+      guard: { readinessGate: true }, readiness: failingReadiness(hostileThrown),
+    }).handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }));
+    expect(msg).toBe(FLOOR_DENIAL);
+  });
+
+  it('control: a healthy harden still throws the harden denial, row then warning', async () => {
+    const events: string[] = [];
+    const rows: Record<string, unknown>[] = [];
+    const msg = await denialOf(make({ events, rows, evaluate: SELF_PROTECTED, extra: ALLOW_POLICY, broker: shimBroker('harden') })
+      .handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }));
+    expect(msg).toBe('ShieldCortex: tool call blocked — test shim: harden');
+    expect(rows.map(r => [r.action, r.outcome, r.broker])).toEqual([['require_approval', 'auto_denied', { outcome: 'harden', shim: true }]]);
+    expect(events.map(e => e.replace(/^(warn:\[shieldcortex\] approval broker HARDENED).*$/, '$1')))
+      .toEqual(['row:require_approval/auto_denied', 'warn:[shieldcortex] approval broker HARDENED']);
+  });
+
+  it('control: a healthy non-harden broker gives the unattended denial with its record; row, reach, warning in order', async () => {
+    const events: string[] = [];
+    const rows: Record<string, unknown>[] = [];
+    const readiness = {
+      ...workingReadiness(),
+      channelConfigured: () => true,
+      recordReach: (r: { phase: string; answer?: string }) => { events.push(`reach:${r.phase}/${r.answer}`); },
+    };
+    const msg = await denialOf(make({ events, rows, readiness, evaluate: SELF_PROTECTED, extra: ALLOW_POLICY, broker: shimBroker('hold') })
+      .handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }));
+    expect(msg).toBe(FLOOR_DENIAL);
+    expect(stable(rows)).toEqual([{
+      ...guardRowBase, threats: ['touch-guard-config'], broker: { outcome: 'hold', shim: true },
+      action: 'require_approval', outcome: 'failure_denied',
+    }]);
+    expect(events.map(e => e.replace(/^(warn:\[shieldcortex\] action-guard DENIED \(unattended).*$/, '$1'))).toEqual([
+      'row:require_approval/failure_denied',
+      'reach:resolved/no_surface',
+      'warn:[shieldcortex] action-guard DENIED (unattended',
+    ]);
+  });
+
+  it('control: an unattended verdict that is not self-protection keeps its behaviour with a throwing broker and logger', async () => {
+    // Pinned at 86f34ef0: the broker's catch warning escapes (no swallowing added off the floor).
+    expect(await denialOf(make({ fault: 'logger throws', evaluate: DANGEROUS, broker: throwingBroker() })
+      .handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }))).toBe('logger down');
+    // With a working logger the broker failure is no broker decision, and policy deny applies.
+    expect(await denialOf(make({ evaluate: DANGEROUS, broker: throwingBroker() })
+      .handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args })))
+      .toBe('ShieldCortex: tool call blocked — test: dangerous verdict (no approver, failure policy: deny)');
+  });
+});
+
+describe('#1273 r3: a projection failure on a final verdict records no argument data', () => {
+  it('terminal block whose projection throws: denied, and the row is the value-free projection', async () => {
+    let reads = 0;
+    const terminalWithFaultyLift: Evaluator = (t, a) => Object.defineProperty(CATASTROPHIC(t, a), 'persistenceLift', {
+      enumerable: true,
+      get() { reads += 1; if (reads === 1) throw new Error('projection input unreadable'); return undefined; },
+    });
+    const bound: Array<{ entry: Record<string, unknown>; args: unknown }> = [];
+    const msg = await denialOf(make({ bound, evaluate: terminalWithFaultyLift })
+      .handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }));
+    expect(msg).toBe('ShieldCortex: tool call blocked — test: catastrophic verdict');
+    expect(bound.map(b => [b.entry.action, b.entry.preview, b.args])).toEqual([['auto_deny', 'exec :: persistence', {}]]);
+    expect(JSON.stringify(bound)).not.toContain('fixture-command');
+  });
+
+  it('control: when the projection works the terminal row is unchanged (args bound, command preview)', async () => {
+    const bound: Array<{ entry: Record<string, unknown>; args: unknown }> = [];
+    await denialOf(make({ bound, evaluate: CATASTROPHIC }).handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }));
+    expect(bound.map(b => [b.entry.action, b.entry.preview, b.args])).toEqual([['auto_deny', 'exec :: command=fixture-command --flag', EXEC.args]]);
+  });
+});
 
 describe('#1273 control: allow and approve paths keep main\'s behaviour under a throwing binding', () => {
   const bindingError = 'audit dir unavailable';
