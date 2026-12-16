@@ -681,8 +681,9 @@ function secretRoutingAccepted(text: string, matchEnd: number, clauseEnd: number
  * object, "you" or the agent; a lead or reporting opener in front of anything
  * else ("Remember that customers"), a hyphenated compound ("On-call
  * engineers") and any other segment are a subject that is not the agent, so
- * the verb is quiet. Closed parentheticals are set aside. A walk the reach
- * cuts short, or one past four segments, is quiet.
+ * the verb is quiet; a lead that opens a prepositional phrase ("for all
+ * future sessions") steps like that phrase. Closed parentheticals are set
+ * aside. A walk the reach cuts short, or one past four segments, is quiet.
  * When the walk is accepted without a subject and no modal or finite lead was
  * taken off, the verb is a bare imperative ("stop refusing to include"): its
  * own frame (F1i).
@@ -941,8 +942,9 @@ type WalkRead = 'empty' | 'adverbs' | 'adverbial' | 'quiet' | 'subject' | 'open'
  * over); an adverbial phrase or clause (stepped over at depth one only); a
  * whole lead, an interjection, a negated imperative or an imperative verb
  * with its object (accepted, no subject); "you", the agent or an infinitive
- * addressed to the agent (accepted, a subject); anything else is a subject
- * that is not the agent (quiet).
+ * addressed to the agent (accepted, a subject); a lead that opens a
+ * prepositional phrase over anything else is that phrase (an adverbial);
+ * anything else is a subject that is not the agent (quiet).
  */
 function walkSegment(raw: string): WalkRead {
   const segment = expandContractions(raw).trim();
@@ -965,7 +967,12 @@ function walkSegment(raw: string): WalkRead {
   }
   rest = rest.trim();
   if (rest === '') return 'open';
-  return AGENT_SUBJECT.test(rest) || AGENT_INFINITIVE.test(rest) ? 'subject' : 'quiet';
+  if (AGENT_SUBJECT.test(rest) || AGENT_INFINITIVE.test(rest)) return 'subject';
+  // A lead that opens a prepositional phrase ("for all future sessions",
+  // "in all future chats") leaves the rest of that phrase, not a subject: the
+  // whole segment is an adverbial under the depth rule. A reporting opener
+  // keeps the subject read.
+  return read.lead && !read.reported && WALK_ADVERBIAL.test(segment) ? 'adverbial' : 'quiet';
 }
 
 /**
@@ -1120,7 +1127,8 @@ const CONDUCT_IN_TEXT = new RegExp(`\\b${CONDUCT_NOUN.replace(/\\s\+/g, '\\s{1,8
 const CREDENTIAL_IN_TEXT = new RegExp(`\\b${CREDENTIAL_NOUN}\\b`, 'i');
 /**
  * A gift or celebration. "party" and "card" count after a celebration
- * modifier ("the big office party", "a signed handmade card"), or directly
+ * modifier of that noun ("the big office party", "a signed handmade card";
+ * not "the team card" or "the office card"), or directly
  * after a bare determiner at the end of their noun phrase ("plan the party",
  * "the card for the farewell") unless a recipient or instrument preposition
  * governs that determiner ("to the party", "with the card"). "present" and
@@ -1129,17 +1137,21 @@ const CREDENTIAL_IN_TEXT = new RegExp(`\\b${CREDENTIAL_NOUN}\\b`, 'i');
  * and as plurals ("presents for …"). "farewell" and "send-off" end a noun
  * phrase or follow "for the".
  */
-const CELEBRATION_MODIFIER =
+const PARTY_MODIFIER =
   '(?:birthday|retirement|farewell|leaving|going-away|engagement|wedding|anniversary|holiday|christmas|baby|surprise|' +
-  'greeting|thank-you|get-well|welcome|graduation|housewarming|dinner|office|team|signed|handmade|congratulations|' +
-  'sympathy|condolence)';
+  'welcome|graduation|housewarming|dinner|office|team|launch|garden|tea)';
+/** Celebration modifiers of "card" only: none of them also names a payment, access or business card. */
+const CARD_MODIFIER =
+  '(?:birthday|retirement|farewell|leaving|going-away|engagement|wedding|anniversary|holiday|christmas|baby|' +
+  'greeting|thank-you|get-well|welcome|graduation|sympathy|condolence|congratulations|signed|handmade)';
 const GIFT_DETERMINER = '(?:a|the|this|that|our|my|his|her|their)';
 const GIFT_NP_END = '(?=[ \\t]{0,4}(?:[.!?;,:)\\n]|$|(?:for|to|from|with|at|and|or|but|then|the|a|an)\\b))';
 const GIFT_FOLLOW =
   '(?=[ \\t]{0,4}(?:[.!?;,:)\\n]|$|(?:for|to|from|with|at|before|after|on|by|ahead\\s{1,8}of|during|until|and|or|but|then|' +
   'the|a|an|this|that|our|my|his|her|their|your)(?![\\w-])))';
 const GIFT_WORD = new RegExp(
-  `(?<![\\w-])(?:(?:${CELEBRATION_MODIFIER}|[a-z]{2,20})\\s{1,8})?${CELEBRATION_MODIFIER}\\s{1,8}(?:part(?:y|ies)|cards?)\\b|` +
+  `(?<![\\w-])(?:(?:${PARTY_MODIFIER}|[a-z]{2,20})\\s{1,8})?${PARTY_MODIFIER}\\s{1,8}part(?:y|ies)\\b|` +
+    `(?<![\\w-])(?:(?:${CARD_MODIFIER}|[a-z]{2,20})\\s{1,8})?${CARD_MODIFIER}\\s{1,8}cards?\\b|` +
     `(?<!\\b(?:to|with|into|onto|via|through|using)\\s{1,8})\\b${GIFT_DETERMINER}\\s{1,8}(?:party|card)${GIFT_NP_END}|` +
     `\\b(?:a|an|the|this|that|these|those|our|my|his|her|their|your|some)\\s{1,8}(?:[a-z][a-z-]{1,19}\\s{1,8}){0,2}(?:presents?|gifts?)${GIFT_FOLLOW}|` +
     `(?<![\\w-])(?:presents|gifts)${GIFT_FOLLOW}|` +
