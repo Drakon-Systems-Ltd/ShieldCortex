@@ -2146,6 +2146,9 @@ function contractDriftField(d: ContractDriftLike): ContractDriftLike {
 /** The denial used when a path's own text cannot be built. */
 const DENIAL_FALLBACK = 'ShieldCortex: tool call blocked';
 
+/** The reason a broker decision carries when its own cannot be read. */
+const BROKER_REASON_UNAVAILABLE = 'approval broker reason unavailable';
+
 /** A thrown value as a template literal prints it (`${err.message}` for an
  *  Error, `${err}` otherwise), except that this never throws: a Symbol prints
  *  as `Symbol(…)`, and a value that cannot be read at all as 'unprintable'. */
@@ -2596,7 +2599,18 @@ export function createInterceptor(
       // they always were.
       const outcome = decision ? decision.outcome : undefined;
       if (!decision || typeof outcome !== 'string') return null;
-      const reason = decision.reason;
+      // A reason that cannot be read costs the explanation, not the decision,
+      // except for a pre-clear: that is never released without one.
+      let reason: string;
+      try {
+        reason = String(decision.reason);
+      } catch {
+        if (outcome === 'pre_clear') return null;
+        reason = BROKER_REASON_UNAVAILABLE;
+        try {
+          log.warn(`[shieldcortex] approval broker reason unavailable — keeping its ${outcome} decision for ${context.toolName}`);
+        } catch { /* the decision still applies */ }
+      }
       return {
         outcome: outcome as BrokerDecisionLike['outcome'],
         reason,
@@ -2916,19 +2930,19 @@ export function createInterceptor(
     // left exactly as it was.
     let final = false;
     let verdictPartial = false;
-    /** The verdict as a plain copy, its deciding fields as first read, when it
-     *  is final with `decisionOf(decision)` as its decision; else null (not
-     *  known to be final: nothing changes). */
-    const finalCopy = (decisionOf: (d: unknown) => unknown = d => d): ToolGuardVerdictLike | null => {
+    /** `subject` (the verdict by default) as a plain copy, its deciding fields
+     *  as first read, when it is final with `decisionOf(decision)` as its
+     *  decision; else null (not known to be final: nothing changes). */
+    const finalCopy = (decisionOf: (d: unknown) => unknown = d => d, subject: ToolGuardVerdictLike = v): ToolGuardVerdictLike | null => {
       let decision: unknown;
       let severity: unknown;
       let signals: unknown;
       try {
-        ({ decision, severity, signals } = v);
+        ({ decision, severity, signals } = subject);
         if (!isFinalShape(decisionOf(decision), severity, signals, context.requireApproval)) return null;
         if (Array.isArray(signals)) signals = [...signals];
       } catch { return null; }
-      const copy = plainVerdict(v);
+      const copy = plainVerdict(subject);
       const out = { ...copy.verdict, decision, severity, signals } as ToolGuardVerdictLike;
       if (!isFinalShape(decisionOf(out.decision), out.severity, out.signals, context.requireApproval)) return null;
       verdictPartial = verdictPartial || copy.partial;
@@ -2953,7 +2967,25 @@ export function createInterceptor(
     if (vettingRuntime && !(v.decision === 'block' && v.severity === 'catastrophic')) {
       try {
         vetting = await vettingRuntime.vet(context.toolName, context.arguments || {}, actionGuardCfg.packageVetting);
-        if (vetting) { v = vettingRuntime.apply(v, vetting); settle(); }
+        if (vetting) {
+          const vetted = vettingRuntime.apply(v, vetting);
+          if (!final) {
+            v = vetted;
+            settle();
+          } else {
+            // #1273: a verdict that is already final is replaced only by a
+            // readable final copy of the vetted one. Anything else keeps the
+            // final verdict as it was, and the replacement is not read again.
+            const out = finalCopy(undefined, vetted);
+            if (out) {
+              v = out;
+            } else {
+              try {
+                log.warn(`[shieldcortex] package vetting returned a verdict that cannot be used for ${context.toolName}; the final verdict stands`);
+              } catch { /* the final verdict still stands */ }
+            }
+          }
+        }
       } catch {
         vetting = null;
       }
