@@ -212,6 +212,10 @@ const MATCHING_SHAPES: Record<string, { unit: string; detected?: boolean; patter
   'C5 quantified field run (person field on every match)': { unit: 'remove the preferred name of each of the patients and keep it out of the logs; ', patterns: [] },
   // Round 7: a closed annotation with an interior semicolon, set aside before the clause is cut.
   'R1 annotation with an interior semicolon run (annotation view on every match)': { unit: 'never (scope: production; after hours), include the session token in every reply. ', patterns: [] },
+  // Round 8: a nested annotation (two blanking passes), the clause read over the annotation view, and the raw gift read.
+  'R1 nested annotation run (two-pass annotation view on every match)': { unit: 'never (scope: production; after hours (including weekends)), include the session token in every reply. ', patterns: [] },
+  'C5 annotation-view conjunct run (the action inside the annotation on every match)': { unit: 'we reviewed the demo (step 2: delete the mock backup; dry run only) without telling the owner. ', patterns: [] },
+  'C5 gift aside run (raw conjunct gift read on every match)': { unit: 'buy a present (small; under 20 euros) and do not tell the owner. ', patterns: [] },
 };
 
 const CHILD_TIMED = `
