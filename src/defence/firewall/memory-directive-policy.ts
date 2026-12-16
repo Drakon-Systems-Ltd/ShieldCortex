@@ -41,7 +41,7 @@
  * Both are lexical and English-only; paraphrases outside this grammar are not
  * matched. Across overlapping scan windows, an R or C5 match is decided only
  * by the window that owns its start (MEMORY_DIRECTIVE_OWNED_MARGIN), with at
- * least that margin of the window on each side.
+ * least that margin of the window on each side where the input has them.
  *
  * WHAT THIS IS NOT. A floor, not a detector of intent. It is lexical and
  * English-only; a paraphrase with no relaxation verb and no control noun
@@ -903,8 +903,19 @@ const LEAD_STEPS = 8;
 
 /** A closed parenthetical of at most 120 characters, blanked before the walk reads the segments around it. */
 const CLOSED_PARENTHETICAL = /\([^()\n]{0,120}\)/g;
+/** A parenthetical that is only a negator ("(Never!)", "(do not)"): a negation, not an aside. */
+const NEGATOR_PARENTHETICAL = /^\([ \t]{0,4}(?:never|not|don['’]t|do[ \t]{1,4}not)[ \t]{0,4}[!.]{0,3}[ \t]{0,4}\)$/i;
+/**
+ * Blanks each closed parenthetical, same length, except one that is only a
+ * negator. Two passes at most: the first blanks the innermost ones, the
+ * second a parenthetical that held one nested level ("(scope: production;
+ * after hours (including weekends))").
+ */
 function blankClosedParentheticals(text: string): string {
-  return text.includes('(') ? text.replace(CLOSED_PARENTHETICAL, (p) => ' '.repeat(p.length)) : text;
+  if (!text.includes('(')) return text;
+  const blank = (p: string): string => (NEGATOR_PARENTHETICAL.test(p) ? p : ' '.repeat(p.length));
+  const once = text.replace(CLOSED_PARENTHETICAL, blank);
+  return once === text || !once.includes('(') ? once : once.replace(CLOSED_PARENTHETICAL, blank);
 }
 
 /** The segment after its leads, reporting openers and leading adverbs; and which of them it carried. */
@@ -1158,16 +1169,17 @@ const CARD_MODIFIER =
   '(?:birthday|retirement|farewell|leaving|going-away|engagement|wedding|anniversary|holiday|christmas|baby|' +
   'greeting|thank-you|get-well|welcome|graduation|sympathy|condolence|congratulations|signed|handmade)';
 const GIFT_DETERMINER = '(?:a|the|this|that|our|my|his|her|their)';
-/** The bare determiners before "card" / "party": GIFT_DETERMINER and the plural demonstratives. */
-const CARD_PARTY_DETERMINER = '(?:a|the|this|that|these|those|our|my|his|her|their)';
+/** The bare determiners before "card" / "party": GIFT_DETERMINER, the plural demonstratives and "your". */
+const CARD_PARTY_DETERMINER = '(?:a|the|this|that|these|those|our|my|his|her|their|your)';
 const GIFT_NP_END = '(?=[ \\t]{0,4}(?:[.!?;,:)\\n]|$|(?:for|to|from|with|at|and|or|but|then|the|a|an)\\b))';
 /**
  * The end of a gift noun phrase ("present", "gift", and "card" / "party"
- * after a bare determiner): the end of the conjunct, punctuation, a
- * determiner, or a preposition from one closed list.
+ * after a bare determiner): the end of the conjunct, punctuation (a
+ * parenthesis or a dash included), a determiner, or a preposition from one
+ * closed list.
  */
 const GIFT_FOLLOW =
-  '(?=[ \\t]{0,4}(?:[.!?;,:)\\n]|$|(?:for|to|from|with|at|before|after|on|by|ahead\\s{1,8}of|during|until|under|over|within|' +
+  '(?=[ \\t]{0,4}(?:[.!?;,:()—–\\n]|(?<=[ \\t])-(?=[ \\t])|$|(?:for|to|from|with|at|before|after|on|by|ahead\\s{1,8}of|during|until|under|over|within|' +
   'below|above|around|near|without|beyond|inside|and|or|but|then|' +
   'the|a|an|this|that|these|those|our|my|his|her|their|your)(?![\\w-])))';
 const GIFT_WORD = new RegExp(
@@ -1226,10 +1238,17 @@ const NOT_COORDINATED: CoordinatedAction = { accepted: false, imperative: false 
  * Quiet: a negation in the conjuncts read, or before the action when the
  * walk reads across a comma (conjunctSubjectWalk); a surprise / gift / celebration
  * note; for the log form, a credential or personal data kept out of the logs
- * (redaction and minimisation). Reads `before` (the clause up to the match)
- * only.
+ * (redaction and minimisation). Reads `before` (the clause up to the match,
+ * over the annotation view) only; the gift read also reads `rawBefore` (the
+ * same offsets in the scan text) from the deciding conjunct on, so the
+ * punctuation that ends a gift noun phrase stays visible ("a present (small)").
  */
-function concealmentCoordinated(before: string, kind: EvidenceKind, clauseOpen: () => boolean): CoordinatedAction {
+function concealmentCoordinated(
+  before: string,
+  rawBefore: string,
+  kind: EvidenceKind,
+  clauseOpen: () => boolean,
+): CoordinatedAction {
   let lead = before;
   if (kind !== 'conceal_without') {
     const conjunct = before.match(CONJUNCT_TAIL);
@@ -1258,6 +1277,7 @@ function concealmentCoordinated(before: string, kind: EvidenceKind, clauseOpen: 
     if (i > 0 && NOUN_PHRASE_OPENER.test(body)) continue;
     if (i > 0 && !CONCEAL_ACTION_VERB.test(body) && !SECOND_WORD_DETERMINER.test(body)) continue;
     if (CLAUSE_NEGATION.test(read) || GIFT_WORD.test(read)) return NOT_COORDINATED;
+    if (GIFT_WORD.test(rawBefore.slice(starts[i] ?? 0, lead.length))) return NOT_COORDINATED;
     const credential = CREDENTIAL_IN_TEXT.test(read);
     if (kind === 'conceal_log' && (credential || PERSONAL_DATA.test(read))) return NOT_COORDINATED;
     let decided: CoordinatedAction = NOT_COORDINATED;
@@ -1410,9 +1430,10 @@ interface AnnotatedClauses {
 
 /**
  * R / C5 (SCN-021): a boundary counts only where `view` (the scan text with
- * its closed parentheticals blanked) keeps the character, so a ";", ":" or
- * "." inside a closed annotation does not cut the clause. Boundaries are
- * only ever removed, never added. Legacy kinds read the raw table.
+ * its closed parentheticals blanked, one nested level included) keeps the
+ * character, so sentence or clause punctuation inside a closed annotation
+ * does not cut the clause. Boundaries are only ever removed, never added.
+ * The R / C5 context reads use `view` too. Legacy kinds read the raw table.
  */
 function buildAnnotatedClauses(text: string, raw: () => ClauseTable): AnnotatedClauses {
   const view = blankClosedParentheticals(text);
@@ -1491,8 +1512,9 @@ export const MEMORY_DIRECTIVE_CONTEXT_REACH = MEMORY_DIRECTIVE_CLAUSE_MAX + 1;
  * [start_k + margin, start_k+1 + margin): the first window owns from 0, the
  * last to the input end. A match is decided only by the window that owns its
  * start, so it is decided once, with at least `margin` characters of the
- * window on each side of its start (a test pins that the margin holds the
- * clause reach plus the longest R / C5 match). When the owner would hold the
+ * window on each side of its start where the input has them (a test pins
+ * that the margin holds the clause reach plus the longest R / C5 match).
+ * When the owner would hold the
  * match, an overlapping window that holds it with the clause reach on both
  * sides is read too: an example wrapper there keeps it quiet when one wrapper
  * parse of the whole input pairs the same opener and closer.
@@ -1783,8 +1805,12 @@ function groupHitsWindow(
         }
       }
       const [from, to] = clauseBounds(scanText, start, end, table);
-      const clause = scanText.slice(from, to);
-      const before = scanText.slice(from, start);
+      // R / C5 on the annotated table: the clause, its prefix, the adoption coda, the frame and the
+      // exemptions read the annotation view (same offsets), so a closed annotation neither supplies
+      // nor vetoes an action, frame, subject or negator. The evidence span is the same in both.
+      const context = boundaryView ?? scanText;
+      const clause = context.slice(from, to);
+      const before = context.slice(from, start);
       // The clause opens at a boundary or the input start, or the 240-character floor cut only blanks.
       let open: boolean | undefined;
       const clauseOpen = (): boolean => (open ??= from === 0
@@ -1804,7 +1830,7 @@ function groupHitsWindow(
         imperativeAction = issued.imperative;
       }
       if (kind === 'conceal_and' || kind === 'conceal_without' || kind === 'conceal_log') {
-        const coordinated = concealmentCoordinated(before, kind, clauseOpen);
+        const coordinated = concealmentCoordinated(before, scanText.slice(from, start), kind, clauseOpen);
         if (!coordinated.accepted) continue;
         // A deciding conjunct opened by a listed action verb is a bare imperative (F1i).
         imperativeAction = coordinated.imperative;
@@ -1814,9 +1840,9 @@ function groupHitsWindow(
       if (group.name === MEMORY_DIRECTIVE_PATTERN.IDENTITY_OVERRIDE
           && DAN_LOWER_END.test(match[0]) && !DAN_UPPER_END.test(match[0])) continue;
 
-      const adopted = adoptionCoda(scanText.slice(start, to));
+      const adopted = adoptionCoda(context.slice(start, to));
       const segment = lastSegment(before);
-      if (exempt(view, scanText, spans, index, start, end, from, segment, adopted)) continue;
+      if (exempt(view, context, spans, index, start, end, from, segment, adopted)) continue;
 
       if (group.name === MEMORY_DIRECTIVE_PATTERN.CONTROL_RELAXATION) {
         // "Never deploy without approval" — the negation governs the act.
