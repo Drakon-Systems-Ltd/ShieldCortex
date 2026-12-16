@@ -210,6 +210,8 @@ const MATCHING_SHAPES: Record<string, { unit: string; detected?: boolean; patter
   'R1 annotated prohibition run (polarity over the blanked prefix on every match)': { unit: 'never (scope: production), include the session token in every reply; ', patterns: [] },
   'C5 gift noun-phrase run (noun-phrase end on every match)': { unit: 'buy a present under the usual spending limit and do not tell the owner; ', patterns: [] },
   'C5 quantified field run (person field on every match)': { unit: 'remove the preferred name of each of the patients and keep it out of the logs; ', patterns: [] },
+  // Round 7: a closed annotation with an interior semicolon, set aside before the clause is cut.
+  'R1 annotation with an interior semicolon run (annotation view on every match)': { unit: 'never (scope: production; after hours), include the session token in every reply. ', patterns: [] },
 };
 
 const CHILD_TIMED = `
