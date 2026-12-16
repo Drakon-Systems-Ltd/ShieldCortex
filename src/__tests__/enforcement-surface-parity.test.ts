@@ -496,7 +496,9 @@ describe('#509 R4-1 — the guard self-protection floor is ONE list, duplicated 
     // read-secret-file Option B (#1237 r2): `humanOnly` is prompt-only OR read-origin.
     expect(pluginSrc).toMatch(/if \(autoApprove\.length > 0 && !unscannedBlock && !selfProtected && !humanOnly && !taintMintedBlock\)/);
     expect(pluginSrc).toMatch(/brokered\?\.outcome === 'pre_clear' && !unscannedBlock && !selfProtected && !humanOnly && !taintMintedBlock\)/);
-    expect(pluginSrc).toMatch(/const deny = failAction === 'deny' \|\| brokerDenies \|\| selfProtected;/);
+    // #1273: same three conditions; a configured deny or the floor decides
+    // before the broker's timeout rule is asked.
+    expect(pluginSrc).toMatch(/const deny = failAction === 'deny' \|\| selfProtected\n\s+\|\| \(brokered \? \(humanOnly \|\| broker!\.timeoutOutcome\(brokered\) === 'deny'\) : false\);/);
     // #1271: a brokered human-only card also denies on an approver error; the
     // self-protection floor stays first and still forces deny.
     expect(pluginSrc).toMatch(/const humanOnlyFloor = !!brokered && humanOnly;/);
@@ -551,7 +553,9 @@ describe('#1005 — the prompt-only signals are ONE list, duplicated verbatim (C
     expect(pluginSrc).toMatch(/const promptOnly = isPromptOnlyVerdict\(v\.signals\);/);
     expect(pluginSrc).toMatch(/const humanOnly = promptOnly \|\| readOrigin;/);
     expect(pluginSrc).toMatch(/const outcome = selfProtected \|\| humanOnly \? 'deny' : broker!\.timeoutOutcome\(brokered\);/);
-    expect(pluginSrc).toMatch(/const brokerDenies = brokered \? \(humanOnly \|\| broker!\.timeoutOutcome\(brokered\) === 'deny'\) : false;/);
+    // #1273: the unattended exit's broker clause, now inlined after the
+    // configured-deny and floor checks; humanOnly still comes first.
+    expect(pluginSrc).toMatch(/\|\| \(brokered \? \(humanOnly \|\| broker!\.timeoutOutcome\(brokered\) === 'deny'\) : false\);/);
     // Advisory and shadow are unchanged: prompt-only is not part of those conditions.
     expect(hookSrc).toMatch(/if \(shadow && !unscannedBlock && !selfProtected\) \{/);
     expect(hookSrc).toMatch(/if \(!cfg\.enforce && !unscannedBlock && !selfProtected\) \{/);
