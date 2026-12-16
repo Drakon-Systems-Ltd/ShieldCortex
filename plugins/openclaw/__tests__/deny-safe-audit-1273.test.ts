@@ -110,6 +110,10 @@ interface MakeOpts {
   events?: string[];
   /** Every row the #224 binding sees (local-only rows too), with its args. */
   bound?: Array<{ entry: Record<string, unknown>; args: unknown }>;
+  /** More interceptor options (taint, vetting, native provenance, lease release). */
+  opts?: Record<string, unknown>;
+  /** The logger throws `value()` on a warning that matches `when`. */
+  warnThrow?: { when: RegExp; value: () => unknown };
 }
 
 function make(o: MakeOpts = {}) {
@@ -123,6 +127,7 @@ function make(o: MakeOpts = {}) {
         o.warnings?.push(m);
         o.events?.push(`warn:${m}`);
         if (f.warnThrows) throw new Error('logger down');
+        if (o.warnThrow && o.warnThrow.when.test(m)) throw o.warnThrow.value();
       },
     },
     actionGuard: { ...DEFAULT_CONFIG.actionGuard, enabled: true, enforce: true, ...(o.guard ?? {}) },
@@ -143,6 +148,7 @@ function make(o: MakeOpts = {}) {
       if (typeof f.onAuditEntry === 'function') (f.onAuditEntry as () => void)();
     },
     maxPromptsPerMinute: o.maxPromptsPerMinute ?? 10_000,
+    ...(o.opts ?? {}),
   } as any);
 }
 
@@ -714,6 +720,200 @@ describe('#1273 r3: a projection failure on a final verdict records no argument 
     await denialOf(make({ bound, evaluate: CATASTROPHIC }).handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }));
     expect(bound.map(b => [b.entry.action, b.entry.preview, b.args])).toEqual([['auto_deny', 'exec :: command=fixture-command --flag', EXEC.args]]);
   });
+});
+
+// ── r4: every step between a final verdict and its denial ───────────────────
+
+const TAINT_REASON = 'test: tainted session';
+const TAINTED = { sessionTaint: () => ({ reason: TAINT_REASON }) };
+const escalatedFloorDenial = (reason: string, taintReason = TAINT_REASON) =>
+  `ShieldCortex: tool call blocked — ${reason} — ESCALATED by tainted session: ${taintReason} (no approver, failure policy: deny)`;
+const escalationWarningThrows = { when: /ESCALATED/, value: () => new Error('escalation warning down') };
+
+/** `obj` with `key` turned into a getter. */
+const withGetter = <T extends object>(obj: T, key: string, get: () => unknown): T =>
+  Object.defineProperty(obj, key, { enumerable: true, configurable: true, get });
+
+/** A broker decision with one field replaced by a getter. */
+function brokerWithField(key: 'outcome' | 'reason' | 'audit', get: () => unknown): BrokerRuntime {
+  return {
+    ...shimBroker('hold'),
+    brokerDecision: (() => withGetter(
+      { outcome: 'hold', reason: 'test shim: hold', canAutoApproveOnTimeout: false, audit: { outcome: 'hold', shim: true } },
+      key, get,
+    )) as unknown as BrokerRuntime['brokerDecision'],
+  };
+}
+
+/** A getter that returns `value` on its first read and throws `thrown()` after. */
+const readsOnce = (value: unknown, thrown: () => unknown) => {
+  let reads = 0;
+  return () => { reads += 1; if (reads > 1) throw thrown(); return value; };
+};
+
+describe('#1273 r4: on a final verdict no step between the verdict and the denial replaces it', () => {
+  it('the floor on a tainted session whose escalation warning throws still denies', async () => {
+    const msg = await denialOf(make({ evaluate: SELF_PROTECTED, extra: ALLOW_POLICY, opts: TAINTED, warnThrow: escalationWarningThrows })
+      .handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }));
+    expect(msg).toBe(escalatedFloorDenial('test: guard config write'));
+  });
+
+  it('a floor that the escalation itself makes (an allow carrying a self-protection signal), whose warning throws, still denies', async () => {
+    const msg = await denialOf(make({
+      evaluate: verdict('allow', 'sensitive', 'test: guard config read', ['touch-guard-config']),
+      extra: ALLOW_POLICY, opts: TAINTED, warnThrow: escalationWarningThrows,
+    }).handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }));
+    expect(msg).toBe(escalatedFloorDenial('test: guard config read'));
+  });
+
+  it('premise: a taint-minted block is never terminal (escalation mints a block only at dangerous severity)', async () => {
+    const { escalateForTaint } = await import('../session-taint.js');
+    const minted: string[] = [];
+    for (const severity of ['benign', 'sensitive', 'dangerous', 'catastrophic', 'critical']) {
+      for (const decision of ['allow', 'require_approval', 'block']) {
+        const r = escalateForTaint({ decision, severity, tainted: true } as never);
+        if (r.escalated && r.decision === 'block') minted.push(severity);
+      }
+    }
+    expect([...new Set(minted)]).toEqual(['dangerous']);
+  });
+
+  it('the floor with a broker decision whose outcome reads once, then throws, still denies', async () => {
+    const msg = await denialOf(make({
+      evaluate: SELF_PROTECTED, extra: ALLOW_POLICY,
+      broker: brokerWithField('outcome', readsOnce('hold', () => new Error('broker outcome unreadable'))),
+    }).handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }));
+    expect(msg).toBe(FLOOR_DENIAL);
+  });
+
+  it('off the floor, a broker outcome that reads once is the decision it first read (no later read)', async () => {
+    const msg = await denialOf(make({
+      evaluate: DANGEROUS,
+      broker: brokerWithField('outcome', readsOnce('hold', () => new Error('broker outcome unreadable'))),
+    }).handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }));
+    expect(msg).toBe('ShieldCortex: tool call blocked — test: dangerous verdict (no approver, failure policy: deny)');
+  });
+
+  it('control: a verdict that is not final on a tainted session still lets a throwing escalation warning escape', async () => {
+    // Pinned at 030b1f1e: the pre-decision warning is unchanged off the two final verdicts.
+    expect(await denialOf(make({ evaluate: DANGEROUS, opts: TAINTED, warnThrow: escalationWarningThrows })
+      .handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }))).toBe('escalation warning down');
+  });
+
+  it('control: a healthy escalation on the floor keeps its warning, record, rows and order', async () => {
+    const events: string[] = [];
+    const rows: Record<string, unknown>[] = [];
+    const readiness = {
+      ...workingReadiness(),
+      channelConfigured: () => true,
+      recordReach: (r: { phase: string; answer?: string }) => { events.push(`reach:${r.phase}/${r.answer}`); },
+    };
+    const msg = await denialOf(make({ events, rows, readiness, evaluate: SELF_PROTECTED, extra: ALLOW_POLICY, opts: TAINTED })
+      .handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }));
+    expect(msg).toBe(escalatedFloorDenial('test: guard config write'));
+    expect(stable(rows)).toEqual([{
+      ...guardRowBase, threats: ['touch-guard-config'], anomalyScore: 1,
+      escalated: { by: 'session-taint', from: 'require_approval', to: 'block', reason: TAINT_REASON },
+      action: 'require_approval', outcome: 'failure_denied',
+    }]);
+    expect(events.map(e => e.replace(/^(warn:\[shieldcortex\] action-guard DENIED \(unattended).*$/, '$1'))).toEqual([
+      `warn:[shieldcortex] action-guard ESCALATED exec: require_approval → block (tainted session: ${TAINT_REASON})`,
+      'row:require_approval/failure_denied',
+      'reach:resolved/no_surface',
+      'warn:[shieldcortex] action-guard DENIED (unattended',
+    ]);
+  });
+});
+
+/**
+ * #1273 r4: the statement sweep. For each final verdict, each step between
+ * the verdict and its denial that can throw is made to throw in turn, with an
+ * Error and with a Symbol, and the call must still end in that verdict's
+ * `ShieldCortex:` denial. Steps proven not to throw (pure, or plain values
+ * already read) are listed in the r4 report, not here.
+ */
+interface FinalCase { name: string; verdict: () => Record<string, unknown>; approver: boolean; denial: string; reason: string }
+const FINAL_CASES: FinalCase[] = [
+  {
+    name: 'catastrophic block', verdict: () => CATASTROPHIC('exec', {}), approver: true,
+    reason: 'test: catastrophic verdict', denial: 'ShieldCortex: tool call blocked — test: catastrophic verdict',
+  },
+  {
+    name: 'critical block', verdict: () => ({ ...CATASTROPHIC('exec', {}), severity: 'critical', reason: 'test: critical verdict' }), approver: true,
+    reason: 'test: critical verdict', denial: 'ShieldCortex: tool call blocked — test: critical verdict',
+  },
+  {
+    name: 'unattended self-protection floor', verdict: () => SELF_PROTECTED('exec', {}), approver: false,
+    reason: 'test: guard config write', denial: FLOOR_DENIAL,
+  },
+];
+
+type Thrown = () => unknown;
+const THROWN_KINDS: Array<[string, Thrown]> = [['Error', () => new Error('step failed')], ['Symbol', () => Symbol('step failed')]];
+const raise = (t: Thrown) => (): never => { throw t(); };
+const vettingRuntime = (vet: () => unknown, apply: (v: unknown) => unknown = v => v) => ({ packageVetting: { vet: async () => vet(), apply } });
+const CLEAN_VETTING = { malicious: false, reasons: [], audit: [] };
+const ALLOWED_LEASE = (extra: Record<string, unknown>) => () => ({ scope: 'exec', decision: { verdict: 'allow', reason: 'test: lease ok' }, ...extra });
+
+interface Step {
+  name: string;
+  setup: (c: FinalCase, t: Thrown) => MakeOpts;
+  /** The denial when the step changes it (the floor's escalated reason). */
+  denial?: (c: FinalCase) => string;
+}
+const floorEscalated = (taintReason = TAINT_REASON) => (c: FinalCase) =>
+  (c.approver ? c.denial : escalatedFloorDenial(c.reason, taintReason));
+
+const STEPS: Step[] = [
+  { name: 'a verdict field getter (read by the copy)', setup: (c, t) => ({ evaluate: () => withGetter(c.verdict(), 'matches', raise(t)) as never }) },
+  { name: 'the verdict decision, readable once', setup: (c, t) => ({ evaluate: () => withGetter(c.verdict(), 'decision', readsOnce(c.verdict().decision, t)) as never }) },
+  { name: 'the verdict reason, unprintable in a template', setup: (c, t) => ({ evaluate: () => ({ ...c.verdict(), reason: { toString: raise(t) } }) as never, opts: TAINTED }),
+    // A block's own text cannot be built, so it is the fixed denial; on the
+    // floor the escalation keeps its own clause of the reason.
+    denial: c => (c.approver ? 'ShieldCortex: tool call blocked'
+      : `ShieldCortex: tool call blocked — ESCALATED by tainted session: ${TAINT_REASON} (no approver, failure policy: deny)`) },
+  { name: 'package vetting lookup', setup: (_c, t) => ({ opts: vettingRuntime(raise(t)) }) },
+  { name: 'package vetting apply', setup: (_c, t) => ({ opts: vettingRuntime(() => ({ ...CLEAN_VETTING, reasons: ['test'] }), raise(t)) }) },
+  { name: 'package vetting record', setup: (_c, t) => ({ opts: vettingRuntime(() => withGetter({ ...CLEAN_VETTING }, 'audit', raise(t))) }) },
+  { name: 'session taint lookup', setup: (_c, t) => ({ opts: { sessionTaint: raise(t) } }) },
+  { name: 'session taint reason', setup: (_c, t) => ({ opts: { sessionTaint: () => withGetter({}, 'reason', raise(t)) } }), denial: floorEscalated('unreadable') },
+  { name: 'escalation warning', setup: (_c, t) => ({ opts: TAINTED, warnThrow: { when: /ESCALATED/, value: t } }), denial: floorEscalated() },
+  { name: 'native provenance record', setup: (_c, t) => ({ opts: { nativeProvenance: { budget: () => undefined, probe: () => undefined, record: raise(t) } } }) },
+  { name: 'contract drift record', setup: (c, t) => ({ evaluate: () => ({ ...c.verdict(), contractDrift: withGetter({ contract: 'test' }, 'droppedKeys', raise(t)) }) as never }) },
+  { name: 'persistence projection input', setup: (c, t) => ({ evaluate: () => ({ ...c.verdict(), persistenceLift: withGetter({}, 'decision', raise(t)) }) as never }) },
+  { name: 'readiness gate', setup: (_c, t) => ({ guard: { readinessGate: true }, readiness: failingReadiness(t) }) },
+  { name: 'lease result read', setup: (_c, t) => ({ checkActionLease: () => withGetter(ALLOWED_LEASE({})(), 'acquired', raise(t)), opts: { releaseActionLease: () => {} } }) },
+  { name: 'lease release', setup: (_c, t) => ({ checkActionLease: ALLOWED_LEASE({ acquired: true }), opts: { releaseActionLease: raise(t) } }) },
+  { name: 'broker decision', setup: (_c, t) => ({ broker: { ...shimBroker('hold'), brokerDecision: raise(t) as unknown as BrokerRuntime['brokerDecision'] } }) },
+  { name: 'broker outcome, readable once', setup: (_c, t) => ({ broker: brokerWithField('outcome', readsOnce('hold', t)) }) },
+  { name: 'broker reason', setup: (_c, t) => ({ broker: brokerWithField('reason', raise(t)) }) },
+  { name: 'broker record', setup: (_c, t) => ({ broker: brokerWithField('audit', raise(t)) }) },
+  { name: 'every warning', setup: (_c, t) => ({ warnThrow: { when: /./, value: t } }) },
+  { name: 'audit binding', setup: (_c, t) => ({ opts: { bindAudit: raise(t) } }) },
+  { name: 'audit sink', setup: (_c, t) => ({ opts: { onAuditEntry: raise(t) } }) },
+  { name: 'session key lookup', setup: (_c, t) => ({ opts: { sessionGuard: { keyFor: raise(t), index: () => {} } } }) },
+  {
+    name: 'reach record',
+    setup: (_c, t) => ({ readiness: { ...workingReadiness(), channelConfigured: () => true, recordReach: raise(t) } }),
+  },
+];
+
+describe('#1273 r4: each step on a final verdict, made to throw, still ends in the denial', () => {
+  for (const c of FINAL_CASES) {
+    for (const step of STEPS) {
+      for (const [kind, thrown] of THROWN_KINDS) {
+        it(`${c.name}: ${step.name} throws ${kind}`, async () => {
+          const o = step.setup(c, thrown);
+          const msg = await denialOf(make({ evaluate: () => c.verdict() as never, extra: ALLOW_POLICY, ...o })
+            .handleToolCall({
+              toolName: EXEC.tool, arguments: EXEC.args,
+              ...(c.approver ? { requireApproval: async () => true } : {}),
+            }));
+          expect(msg).toBe(step.denial ? step.denial(c) : c.denial);
+        });
+      }
+    }
+  }
 });
 
 describe('#1273 control: allow and approve paths keep main\'s behaviour under a throwing binding', () => {
