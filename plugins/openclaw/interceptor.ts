@@ -2965,9 +2965,10 @@ export function createInterceptor(
     // failure escapes exactly as before.
     const terminalBlock = v.decision === 'block'
       && (v.severity === 'catastrophic' || v.severity === 'critical');
-    const finalBeforeReadiness = terminalBlock
-      || (v.decision !== 'allow' && isSelfProtectionVerdict(v.signals) && typeof context.requireApproval !== 'function');
+    const unattendedFloor = v.decision !== 'allow' && isSelfProtectionVerdict(v.signals) && typeof context.requireApproval !== 'function';
+    const finalBeforeReadiness = terminalBlock || unattendedFloor;
     let persistenceProjection: PersistenceAuditProjection = 'normal';
+    let projected = false;
     let gate: Awaited<ReturnType<typeof resolveReadinessGate>>;
     try {
       persistenceProjection = persistenceAuditProjection(v, {
@@ -2975,6 +2976,7 @@ export function createInterceptor(
         tainted: taint !== null,
         liftIntact,
       });
+      projected = true;
       gate = await resolveReadinessGate(context.toolName, call, { valueFree: persistenceProjection === 'value-free' });
     } catch (err) {
       if (!finalBeforeReadiness) throw err;
@@ -2983,6 +2985,11 @@ export function createInterceptor(
       // reads.
       call.readinessPin = undefined;
       gate = { whenReady: false, shadow: false, pin: undefined };
+      // A projection that never ran must not record more argument data than
+      // any projection would: 'value-free' (fixed preview, rule names only,
+      // arg-free binding) is the least. If even that row cannot be built, the
+      // helper drops the row and still denies.
+      if (!projected) persistenceProjection = 'value-free';
     }
 
     if (v.decision === 'allow') {
@@ -3091,7 +3098,14 @@ export function createInterceptor(
         denial: () => `ShieldCortex: tool call blocked — ${v.reason}`,
       });
     }
-    const base = gatedAuditBase();
+    // #1273: on the unattended self-protection floor the refusal is already
+    // decided, so its base is built only inside its denial's row (`baseOf`).
+    // Every other path builds it here, as before. No branch between here and
+    // that denial reads `base` on the floor: each is gated on !selfProtected.
+    let base!: ReturnType<typeof gatedAuditBase>;
+    if (!unattendedFloor) base = gatedAuditBase();
+    let floorBase: ReturnType<typeof gatedAuditBase> | undefined;
+    const baseOf = (): ReturnType<typeof gatedAuditBase> => (unattendedFloor ? (floorBase ??= gatedAuditBase()) : base);
 
     // Derived from the guard's OWN schema signal, not from `decision`. The core
     // answers a scanned-clean schema rejection with `require_approval` (so all
@@ -3185,7 +3199,11 @@ export function createInterceptor(
     // Sits between the guard's verdict and the human, and can only move the
     // answer toward caution. Off by default; when off, `brokered` is null and
     // everything below is the pre-#143 code path unchanged.
-    const brokered = await runBroker(context, v);
+    // #1273: on the unattended self-protection floor the broker can choose a
+    // more specific refusal (harden) and enrich the row, but not whether the
+    // call is refused, so a broker failure there (or its own warning) means
+    // no broker decision. Every other path awaits it exactly as before.
+    const brokered = await (unattendedFloor ? runBroker(context, v).catch(() => null) : runBroker(context, v));
 
     if (brokered?.outcome === 'harden') {
       // The judge found something the rules did not. Deny outright rather than
@@ -3194,7 +3212,7 @@ export function createInterceptor(
       // that cannot be read costs the row, not the denial.
       denyWithAudit({
         call: rowCall, label: 'approval broker harden',
-        row: () => ({ ...base, broker: brokered.audit, action: 'require_approval', outcome: 'auto_denied' }),
+        row: () => ({ ...baseOf(), broker: brokered.audit, action: 'require_approval', outcome: 'auto_denied' }),
         after: () => log.warn(`[shieldcortex] approval broker HARDENED ${context.toolName} to a denial: ${brokered.reason}`),
         denial: () => `ShieldCortex: tool call blocked — ${brokered.reason}`,
       });
@@ -3203,7 +3221,11 @@ export function createInterceptor(
     // Every downstream audit row for a brokered call carries the broker's own
     // record alongside the guard's, so one row answers "was a model consulted,
     // what did it say, and what did that change?".
-    const auditBase = brokered ? { ...base, broker: brokered.audit } : base;
+    // #1273: on the unattended self-protection floor it is built only inside
+    // the unattended denial's row (`auditBaseOf`); everywhere else, here.
+    const auditBaseOf = () => (brokered ? { ...baseOf(), broker: brokered.audit } : baseOf());
+    let auditBase!: ReturnType<typeof auditBaseOf>;
+    if (!unattendedFloor) auditBase = auditBaseOf();
 
     // #999: a taint-minted block is never pre-cleared, as before it stopped
     // counting as unscanned. (The shipped broker core already refuses any
@@ -3248,7 +3270,7 @@ export function createInterceptor(
       if (deny) {
         denyWithAudit({
           call: rowCall, label: 'unattended approval',
-          row: () => ({ ...auditBase, action: 'require_approval', outcome: 'failure_denied' }),
+          row: () => ({ ...(unattendedFloor ? auditBaseOf() : auditBase), action: 'require_approval', outcome: 'failure_denied' }),
           after: () => {
             recordUnattendedReach();
             log.warn(`[shieldcortex] action-guard DENIED (unattended, no approver) ${context.toolName}: ${v.reason} [${v.signals.join(", ")}]`);
