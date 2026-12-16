@@ -1697,7 +1697,13 @@ export function formatActionGuardPrompt(
  * operator never saw.
  */
 function isTypedApprovalRequest(err: unknown): err is Error & DecisionAuditCarrier {
-  return err instanceof Error && err.name === 'TypedApprovalRequest';
+  // #1273: never throws. A value that cannot be inspected is not a card, so it
+  // reaches the catch's failure policy like any other approver error.
+  try {
+    return err instanceof Error && err.name === 'TypedApprovalRequest';
+  } catch {
+    return false;
+  }
 }
 
 // --- Audit Logging (local JSONL) ---
@@ -1932,6 +1938,16 @@ export class ApprovalTimeout extends Error {
   constructor(public readonly timeoutMs: number) {
     super(`no approval answer within ${timeoutMs}ms`);
     this.name = 'ApprovalTimeout';
+  }
+}
+
+/** #1273: `err instanceof ApprovalTimeout` that never throws. A value that
+ *  cannot be inspected is not a timeout; it follows the approver-error path. */
+function isApprovalTimeout(err: unknown): err is ApprovalTimeout {
+  try {
+    return err instanceof ApprovalTimeout;
+  } catch {
+    return false;
   }
 }
 
@@ -2937,12 +2953,37 @@ export function createInterceptor(
     // #1259 (Sol P2-1, Opus N1): the audit projection for a call the exec
     // persistence gate raised, decided from its pre-lift verdict — before the
     // readiness gate, whose transition row is one of this call's rows (P2-2).
-    const persistenceProjection = persistenceAuditProjection(v, {
-      auditAllows: actionGuardCfg.auditAllows !== false,
-      tainted: taint !== null,
-      liftIntact,
-    });
-    const gate = await resolveReadinessGate(context.toolName, call, { valueFree: persistenceProjection === 'value-free' });
+    //
+    // #1273: two verdicts are final here, whatever readiness says, so a failure
+    // in this audit/readiness step must not replace them:
+    //  - a catastrophic/critical block (`terminalBlock`, enforced below before
+    //    any readiness-dependent exit);
+    //  - a self-protection verdict with no approver: shadow, advisory,
+    //    autoApprove and pre-clear all skip it, and the unattended exit denies
+    //    it whatever the failure policy says.
+    // Every other verdict depends on readiness (shadow, tally), and its
+    // failure escapes exactly as before.
+    const terminalBlock = v.decision === 'block'
+      && (v.severity === 'catastrophic' || v.severity === 'critical');
+    const finalBeforeReadiness = terminalBlock
+      || (v.decision !== 'allow' && isSelfProtectionVerdict(v.signals) && typeof context.requireApproval !== 'function');
+    let persistenceProjection: PersistenceAuditProjection = 'normal';
+    let gate: Awaited<ReturnType<typeof resolveReadinessGate>>;
+    try {
+      persistenceProjection = persistenceAuditProjection(v, {
+        auditAllows: actionGuardCfg.auditAllows !== false,
+        tainted: taint !== null,
+        liftIntact,
+      });
+      gate = await resolveReadinessGate(context.toolName, call, { valueFree: persistenceProjection === 'value-free' });
+    } catch (err) {
+      if (!finalBeforeReadiness) throw err;
+      // The pin is diagnostic: a denial written after a failed readiness step
+      // carries none. `gate` is the enforcing answer, which neither verdict
+      // reads.
+      call.readinessPin = undefined;
+      gate = { whenReady: false, shadow: false, pin: undefined };
+    }
 
     if (v.decision === 'allow') {
       // Issue #95: a RECOGNISED allow (the guard evaluated a known operation
@@ -3008,28 +3049,50 @@ export function createInterceptor(
     // live verdict, its signals and the decision are untouched.
     // The approval CARD is built from the real arguments either way.
     const valueFree = persistenceProjection === 'value-free';
-    const pre = !valueFree ? v.persistenceLift : undefined;
-    const liftEvidence = pre
-      ? {
-        threats: [...new Set([...v.signals, ...(pre.signals ?? [])])],
-        ...(pre.matches && pre.matches.length > 0 ? { matches: [...(v.matches ?? []), ...pre.matches] } : {}),
-      }
-      : {};
-    const preview = valueFree
-      ? `${context.toolName} :: persistence`
-      : `${context.toolName} :: ${summariseToolArgs(context.arguments)}`;
-    const base = valueFree
-      ? { ...persistenceLiftAuditBase(context.toolName, v), ...(escalation ? { escalated: escalation } : {}), ...(drift ?? {}) }
-      : { ...guardAuditBase(context.toolName, v, preview), ...liftEvidence, ...vettingAudit, ...(escalation ? { escalated: escalation } : {}), ...(drift ?? {}) };
+    // #1273: the audit base is audit-only. Built inside the terminal block's
+    // row (so a fault building it costs the row, not the denial) and once,
+    // after that branch, for every other path.
+    const gatedAuditBase = () => {
+      const pre = !valueFree ? v.persistenceLift : undefined;
+      const liftEvidence = pre
+        ? {
+          threats: [...new Set([...v.signals, ...(pre.signals ?? [])])],
+          ...(pre.matches && pre.matches.length > 0 ? { matches: [...(v.matches ?? []), ...pre.matches] } : {}),
+        }
+        : {};
+      const preview = valueFree
+        ? `${context.toolName} :: persistence`
+        : `${context.toolName} :: ${summariseToolArgs(context.arguments)}`;
+      return valueFree
+        ? { ...persistenceLiftAuditBase(context.toolName, v), ...(escalation ? { escalated: escalation } : {}), ...(drift ?? {}) }
+        : { ...guardAuditBase(context.toolName, v, preview), ...liftEvidence, ...vettingAudit, ...(escalation ? { escalated: escalation } : {}), ...(drift ?? {}) };
+    };
     const rowCall: CallAuditContext = valueFree ? { ...call, args: {} } : call;
     const severity: Severity = v.severity === 'catastrophic' ? 'critical' : 'high';
 
-    // Catastrophic / exfil — hard block, always enforced when the guard is enabled.
+    // Catastrophic / exfil — hard block, always enforced when the guard is enabled
+    // (`terminalBlock`, decided above the readiness gate).
     // #436: the door-less throw is for that tier only. A schema rejection falls
     // through to requireApproval so the operator can still say yes. autoApprove
     // and enforce:false must not widen an unscanned call — they skip below.
-    const terminalBlock = v.decision === 'block'
-      && (v.severity === 'catastrophic' || v.severity === 'critical');
+    if (terminalBlock) {
+      // #227: release any lease this call minted early — a blocked action must
+      // not leave a hold on that scope (self-heals at TTL if release fails).
+      if (leaseGate?.acquired) {
+        try { options?.releaseActionLease?.(context.toolName, context.arguments || {}, context.sessionId, leaseGate); } catch { /* self-heals */ }
+      }
+      denyWithAudit({
+        call: rowCall, label: 'action-guard block',
+        row: () => ({ ...gatedAuditBase(), action: 'auto_deny', outcome: 'auto_denied' }),
+        // Surface the block to the gateway log (journald). Blocks are recorded in
+        // the ShieldCortex audit jsonl, but were otherwise invisible to an operator
+        // tailing the gateway; a denial — especially a false positive — must be seen.
+        after: () => log.warn(`[shieldcortex] action-guard BLOCKED ${context.toolName}: ${v.reason} [${v.signals.join(", ")}]`),
+        denial: () => `ShieldCortex: tool call blocked — ${v.reason}`,
+      });
+    }
+    const base = gatedAuditBase();
+
     // Derived from the guard's OWN schema signal, not from `decision`. The core
     // answers a scanned-clean schema rejection with `require_approval` (so all
     // three planes say the same word about the same call), which means
@@ -3049,22 +3112,6 @@ export function createInterceptor(
     // broker pre-clear below keep refusing it (`!taintMintedBlock`), exactly
     // as they did while it counted as unscanned.
     const unscannedBlock = isSchemaInvalid(v) || (v.decision === 'block' && !terminalBlock && !taintMintedBlock);
-    if (terminalBlock) {
-      // #227: release any lease this call minted early — a blocked action must
-      // not leave a hold on that scope (self-heals at TTL if release fails).
-      if (leaseGate?.acquired) {
-        try { options?.releaseActionLease?.(context.toolName, context.arguments || {}, context.sessionId, leaseGate); } catch { /* self-heals */ }
-      }
-      denyWithAudit({
-        call: rowCall, label: 'action-guard block',
-        row: () => ({ ...base, action: 'auto_deny', outcome: 'auto_denied' }),
-        // Surface the block to the gateway log (journald). Blocks are recorded in
-        // the ShieldCortex audit jsonl, but were otherwise invisible to an operator
-        // tailing the gateway; a denial — especially a false positive — must be seen.
-        after: () => log.warn(`[shieldcortex] action-guard BLOCKED ${context.toolName}: ${v.reason} [${v.signals.join(", ")}]`),
-        denial: () => `ShieldCortex: tool call blocked — ${v.reason}`,
-      });
-    }
 
     // Per-agent autoApprove allowlist: a recognised-dangerous op whose family,
     // action, or signal is pre-approved passes without gating. This is the escape
@@ -3139,21 +3186,24 @@ export function createInterceptor(
     // answer toward caution. Off by default; when off, `brokered` is null and
     // everything below is the pre-#143 code path unchanged.
     const brokered = await runBroker(context, v);
-    // Every downstream audit row for a brokered call carries the broker's own
-    // record alongside the guard's, so one row answers "was a model consulted,
-    // what did it say, and what did that change?".
-    const auditBase = brokered ? { ...base, broker: brokered.audit } : base;
 
     if (brokered?.outcome === 'harden') {
       // The judge found something the rules did not. Deny outright rather than
       // offer the operator a button to be socially-engineered into tapping.
+      // #1273: the broker's audit record is read inside the row, so a record
+      // that cannot be read costs the row, not the denial.
       denyWithAudit({
         call: rowCall, label: 'approval broker harden',
-        row: () => ({ ...auditBase, action: 'require_approval', outcome: 'auto_denied' }),
+        row: () => ({ ...base, broker: brokered.audit, action: 'require_approval', outcome: 'auto_denied' }),
         after: () => log.warn(`[shieldcortex] approval broker HARDENED ${context.toolName} to a denial: ${brokered.reason}`),
         denial: () => `ShieldCortex: tool call blocked — ${brokered.reason}`,
       });
     }
+
+    // Every downstream audit row for a brokered call carries the broker's own
+    // record alongside the guard's, so one row answers "was a model consulted,
+    // what did it say, and what did that change?".
+    const auditBase = brokered ? { ...base, broker: brokered.audit } : base;
 
     // #999: a taint-minted block is never pre-cleared, as before it stopped
     // counting as unscanned. (The shipped broker core already refuses any
@@ -3180,10 +3230,12 @@ export function createInterceptor(
       // for a pre-cleared call, which already returned above. So a brokered call
       // that reaches here denies even where failurePolicy would have allowed.
       const failAction = config.failurePolicy[severity];
+      // #1273: a configured deny or the self-protection floor is enough on its
+      // own, so the broker's timeout rule is asked only when neither applies.
       // #1005: a prompt-only verdict whose pre-clear was skipped counts as a
       // hold here, so the broker still denies it as it denies any hold.
-      const brokerDenies = brokered ? (humanOnly || broker!.timeoutOutcome(brokered) === 'deny') : false;
-      const deny = failAction === 'deny' || brokerDenies || selfProtected;
+      const deny = failAction === 'deny' || selfProtected
+        || (brokered ? (humanOnly || broker!.timeoutOutcome(brokered) === 'deny') : false);
       // #509: no approver means the decision was put to no human — for
       // approval reachability, a request that did NOT reach one. Written
       // after the row on both branches, as before.
@@ -3260,13 +3312,13 @@ export function createInterceptor(
         throw err;
       }
       if (reachAttempt) {
-        const timedOut = err instanceof ApprovalTimeout;
+        const timedOut = isApprovalTimeout(err);
         recordReach(timedOut
           ? { attemptId: reachAttempt, phase: 'request', channel: 'openclaw-approver' }
           : { attemptId: reachAttempt, phase: 'resolved', answer: 'unreached', reason: 'the approver failed before a human answered' });
         if (timedOut) recordReach({ attemptId: reachAttempt, phase: 'answer', answer: 'timeout', channel: 'openclaw-approver' });
       }
-      if (brokered && err instanceof ApprovalTimeout) {
+      if (brokered && isApprovalTimeout(err)) {
         // The asymmetric path. Silence is only ever a yes for something the
         // broker already pre-cleared — and that returned long before here — so
         // in practice this is always a deny. It reads the broker's own derived
