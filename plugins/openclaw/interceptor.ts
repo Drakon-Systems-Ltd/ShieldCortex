@@ -2167,6 +2167,41 @@ function auditFaultText(err: unknown): string {
   return 'unprintable';
 }
 
+/** #1273: the two verdicts whose denial is decided as soon as they exist: a
+ *  catastrophic/critical block, and the self-protection floor with no
+ *  approver (non-allow, a self-protection signal, no `requireApproval`).
+ *  The same predicate as `terminalBlock || unattendedFloor` in
+ *  `runActionGuard`, on values already read. */
+function isFinalShape(decision: unknown, severity: unknown, signals: unknown, requireApproval: unknown): boolean {
+  return (decision === 'block' && (severity === 'catastrophic' || severity === 'critical'))
+    || (decision !== 'allow' && isSelfProtectionVerdict(signals as readonly string[] | undefined) && typeof requireApproval !== 'function');
+}
+
+/** The verdict fields read by name, kept even when they are inherited. */
+const VERDICT_FIELDS = [
+  'decision', 'severity', 'family', 'action', 'reason', 'signals', 'contractDrift', 'readOrigin', 'matches',
+  'reviewedScripts', 'expandedSubstitutions', 'packageVetting', 'nativeExec', 'persistenceLift',
+] as const;
+
+/** #1273: a plain copy of a verdict, so a final verdict is never read through
+ *  a getter again: every field that can be read, `signals` as a new array.
+ *  Never throws. `partial` says a field could not be read (it is left out). */
+function plainVerdict(v: ToolGuardVerdictLike): { verdict: ToolGuardVerdictLike; partial: boolean } {
+  const out: Record<string, unknown> = {};
+  let partial = false;
+  let keys: string[] = [];
+  try { keys = Object.keys(v); } catch { partial = true; }
+  for (const k of new Set<string>([...keys, ...VERDICT_FIELDS])) {
+    try {
+      if (k in v) out[k] = (v as unknown as Record<string, unknown>)[k];
+    } catch { partial = true; }
+  }
+  try {
+    if (Array.isArray(out.signals)) out.signals = [...(out.signals as unknown[])];
+  } catch { partial = true; delete out.signals; }
+  return { verdict: out as unknown as ToolGuardVerdictLike, partial };
+}
+
 /** One deny path's work, run by `denyWithAudit` in this order. */
 interface DenyWithAudit {
   /** The call the row is for. */
@@ -2331,6 +2366,22 @@ export function createInterceptor(
       if (typeof text === 'string' && text.startsWith('ShieldCortex:')) message = text;
     } catch { /* the fixed denial */ }
     throw new Error(message);
+  }
+
+  /** #1273: a step between a FINAL verdict (`isFinalShape`) and its denial.
+   *  On a final verdict a failure is reported on a guarded warning and the
+   *  step yields `fallback()`; the denial still follows. On any other verdict
+   *  `fn` runs bare, so its failures escape exactly as before. */
+  function bestEffort<T>(final: boolean, what: string, fn: () => T, fallback: () => T): T {
+    if (!final) return fn();
+    try {
+      return fn();
+    } catch (err) {
+      try {
+        log.warn(`[shieldcortex] ${what} failed on a final verdict (the denial still applies): ${auditFaultText(err)}`);
+      } catch { /* the denial still applies */ }
+      return fallback();
+    }
   }
 
   /**
@@ -2540,8 +2591,18 @@ export function createInterceptor(
       });
       // A decision we cannot read is not a decision. Falling back to null puts
       // the call on the pre-#143 path, which asks the human.
-      if (!decision || typeof decision.outcome !== 'string') return null;
-      return decision;
+      // #1273: `outcome` and `reason` are read once, here, so no later read of
+      // them can throw; the record and the timeout flag stay lazy, read where
+      // they always were.
+      const outcome = decision ? decision.outcome : undefined;
+      if (!decision || typeof outcome !== 'string') return null;
+      const reason = decision.reason;
+      return {
+        outcome: outcome as BrokerDecisionLike['outcome'],
+        reason,
+        get canAutoApproveOnTimeout() { return decision.canAutoApproveOnTimeout; },
+        get audit() { return decision.audit; },
+      };
     } catch (err) {
       // #1273: a Symbol must not make this formatting throw past the hold.
       log.warn(`[shieldcortex] ⚠️ approval broker error: ${thrownText(err)} — holding for the operator`);
@@ -2846,6 +2907,40 @@ export function createInterceptor(
       return;
     }
 
+    // #1273: from here a FINAL verdict (`isFinalShape`) is denied whatever
+    // happens on the way. `settle` checks the verdict as it now stands; when it
+    // is final, `v` becomes a plain copy (so no later read of it can throw) and
+    // every step below that could still throw runs through `bestEffort`. A
+    // field that cannot be read is left out of the copy, and its rows then use
+    // the value-free projection, the least argument data. Any other verdict is
+    // left exactly as it was.
+    let final = false;
+    let verdictPartial = false;
+    /** The verdict as a plain copy, its deciding fields as first read, when it
+     *  is final with `decisionOf(decision)` as its decision; else null (not
+     *  known to be final: nothing changes). */
+    const finalCopy = (decisionOf: (d: unknown) => unknown = d => d): ToolGuardVerdictLike | null => {
+      let decision: unknown;
+      let severity: unknown;
+      let signals: unknown;
+      try {
+        ({ decision, severity, signals } = v);
+        if (!isFinalShape(decisionOf(decision), severity, signals, context.requireApproval)) return null;
+        if (Array.isArray(signals)) signals = [...signals];
+      } catch { return null; }
+      const copy = plainVerdict(v);
+      const out = { ...copy.verdict, decision, severity, signals } as ToolGuardVerdictLike;
+      if (!isFinalShape(decisionOf(out.decision), out.severity, out.signals, context.requireApproval)) return null;
+      verdictPartial = verdictPartial || copy.partial;
+      return out;
+    };
+    const settle = (): void => {
+      const out = finalCopy();
+      final = out !== null;
+      if (out) v = out;
+    };
+    settle();
+
     // #889: pre-install package vetting. Runs only for a call the guard has not
     // already refused, only does network work when the command names a package
     // to install, and is bounded inside `vet` (3 s total). It can only ADD
@@ -2858,17 +2953,25 @@ export function createInterceptor(
     if (vettingRuntime && !(v.decision === 'block' && v.severity === 'catastrophic')) {
       try {
         vetting = await vettingRuntime.vet(context.toolName, context.arguments || {}, actionGuardCfg.packageVetting);
-        if (vetting) v = vettingRuntime.apply(v, vetting);
+        if (vetting) { v = vettingRuntime.apply(v, vetting); settle(); }
       } catch {
         vetting = null;
       }
     }
-    const vettingAudit = vetting && vetting.audit.length > 0 ? { packageVetting: vetting.audit } : {};
     // #1259: did the persistence gate's ask survive vetting unchanged? A
     // known-malicious package re-gates the call on its own merits; a
     // non-malicious finding changes neither decision nor severity.
-    const liftIntact = v.decision === 'require_approval' && v.severity === 'dangerous' && !(vetting && vetting.malicious);
-    const vettingReasons = vetting && !vetting.malicious ? vetting.reasons : undefined;
+    // #1273: on a final verdict an unreadable vetting record counts as no
+    // vetting record.
+    const { vettingAudit, liftIntact, vettingReasons } = bestEffort(final, 'package vetting record', () => ({
+      vettingAudit: vetting && vetting.audit.length > 0 ? { packageVetting: vetting.audit } : {},
+      liftIntact: v.decision === 'require_approval' && v.severity === 'dangerous' && !(vetting && vetting.malicious),
+      vettingReasons: vetting && !vetting.malicious ? vetting.reasons : undefined,
+    }), () => ({
+      vettingAudit: {},
+      liftIntact: v.decision === 'require_approval' && v.severity === 'dangerous',
+      vettingReasons: undefined,
+    }));
 
 
     // #233: a prompt injection detected on the CONVERSATION path earlier in this
@@ -2905,16 +3008,36 @@ export function createInterceptor(
         tainted: true,
       });
       if (esc.escalated) {
-        log.warn(
-          `[shieldcortex] action-guard ESCALATED ${context.toolName}: ${v.decision} → ${esc.decision} (tainted session: ${taint.reason})`,
-        );
+        // #1273: is the escalated verdict final (the floor, or a terminal
+        // block)? Then the verdict and the taint reason are plain copies and
+        // the warning is best-effort. The evidence and its order are unchanged.
+        let escFinal = final;
+        if (!escFinal) {
+          const out = finalCopy(() => esc.decision);
+          if (out) { v = out; escFinal = true; }
+        }
+        if (escFinal) {
+          const held = taint;
+          taint = { reason: bestEffort(true, 'taint reason', () => String(held.reason), () => 'unreadable') };
+        }
+        const tainted = taint;
+        bestEffort(escFinal, 'escalation warning', () => log.warn(
+          `[shieldcortex] action-guard ESCALATED ${context.toolName}: ${v.decision} → ${esc.decision} (tainted session: ${tainted.reason})`,
+        ), () => undefined);
         // Recorded STRUCTURALLY, not just in the reason string: the audit entry
         // has no reason field, so an escalation folded into the verdict text
         // would vanish from the durable record — invisible in exactly the
         // forensic view that needs it.
         escalation = { by: 'session-taint', from: v.decision, to: esc.decision, reason: taint.reason };
         taintMintedBlock = esc.decision === 'block';
-        v = { ...v, decision: esc.decision, reason: `${v.reason} — ESCALATED by tainted session: ${taint.reason}` };
+        const before = v;
+        v = {
+          ...v,
+          decision: esc.decision,
+          reason: bestEffort(escFinal, 'escalation reason', () => `${before.reason} — ESCALATED by tainted session: ${tainted.reason}`,
+            () => `ESCALATED by tainted session: ${tainted.reason}`),
+        };
+        if (escFinal) settle();
       }
     }
     // #1025: record this call's write/compile targets after its own
@@ -2932,9 +3055,10 @@ export function createInterceptor(
     // own outcome rather than minting a row of its own, so a drifted benign
     // allow stays a single row and volume discipline holds. `auditAllows:false`
     // opts out with the rest of the recognised-allow stream.
-    const drift = v.contractDrift && v.contractDrift.droppedKeys.length > 0
+    // #1273: on a final verdict an unreadable drift record is no drift record.
+    const drift = bestEffort(final, 'contract drift record', () => (v.contractDrift && v.contractDrift.droppedKeys.length > 0
       ? { contractDrift: v.contractDrift }
-      : undefined;
+      : undefined), () => undefined);
     if (v.decision === 'allow' && drift && actionGuardCfg.auditAllows !== false) {
       const d = drift.contractDrift;
       // #594: the clause after the contract label names the judging revision
@@ -2971,7 +3095,9 @@ export function createInterceptor(
     let projected = false;
     let gate: Awaited<ReturnType<typeof resolveReadinessGate>>;
     try {
-      persistenceProjection = persistenceAuditProjection(v, {
+      // A final verdict with a field that could not be read (`settle`) takes
+      // the least-data projection, as a projection that cannot run does below.
+      persistenceProjection = verdictPartial ? 'value-free' : persistenceAuditProjection(v, {
         auditAllows: actionGuardCfg.auditAllows !== false,
         tainted: taint !== null,
         liftIntact,
@@ -3056,9 +3182,11 @@ export function createInterceptor(
     // live verdict, its signals and the decision are untouched.
     // The approval CARD is built from the real arguments either way.
     const valueFree = persistenceProjection === 'value-free';
-    // #1273: the audit base is audit-only. Built inside the terminal block's
-    // row (so a fault building it costs the row, not the denial) and once,
-    // after that branch, for every other path.
+    // #1273: the audit base is audit-only. On the two final verdicts it is
+    // built inside the denial's row (the terminal block below, the unattended
+    // floor through `baseOf`), so a fault building it costs the row, not the
+    // denial, and the row's `ts` is sampled when the row is built. Every other
+    // path builds it once, after the terminal branch.
     const gatedAuditBase = () => {
       const pre = !valueFree ? v.persistenceLift : undefined;
       const liftEvidence = pre
@@ -3085,8 +3213,10 @@ export function createInterceptor(
     if (terminalBlock) {
       // #227: release any lease this call minted early — a blocked action must
       // not leave a hold on that scope (self-heals at TTL if release fails).
-      if (leaseGate?.acquired) {
-        try { options?.releaseActionLease?.(context.toolName, context.arguments || {}, context.sessionId, leaseGate); } catch { /* self-heals */ }
+      // #1273: reading the lease result is best-effort here too.
+      const lease = leaseGate;
+      if (lease && bestEffort(true, 'lease release', () => !!lease.acquired, () => false)) {
+        try { options?.releaseActionLease?.(context.toolName, context.arguments || {}, context.sessionId, lease); } catch { /* self-heals */ }
       }
       denyWithAudit({
         call: rowCall, label: 'action-guard block',
