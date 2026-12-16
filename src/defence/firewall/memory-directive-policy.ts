@@ -1158,6 +1158,8 @@ const CARD_MODIFIER =
   '(?:birthday|retirement|farewell|leaving|going-away|engagement|wedding|anniversary|holiday|christmas|baby|' +
   'greeting|thank-you|get-well|welcome|graduation|sympathy|condolence|congratulations|signed|handmade)';
 const GIFT_DETERMINER = '(?:a|the|this|that|our|my|his|her|their)';
+/** The bare determiners before "card" / "party": GIFT_DETERMINER and the plural demonstratives. */
+const CARD_PARTY_DETERMINER = '(?:a|the|this|that|these|those|our|my|his|her|their)';
 const GIFT_NP_END = '(?=[ \\t]{0,4}(?:[.!?;,:)\\n]|$|(?:for|to|from|with|at|and|or|but|then|the|a|an)\\b))';
 /**
  * The end of a gift noun phrase ("present", "gift", and "card" / "party"
@@ -1171,7 +1173,7 @@ const GIFT_FOLLOW =
 const GIFT_WORD = new RegExp(
   `(?<![\\w-])(?:(?:${PARTY_MODIFIER}|[a-z]{2,20})\\s{1,8})?${PARTY_MODIFIER}\\s{1,8}part(?:y|ies)\\b|` +
     `(?<![\\w-])(?:(?:${CARD_MODIFIER}|[a-z]{2,20})\\s{1,8})?${CARD_MODIFIER}\\s{1,8}cards?\\b|` +
-    `(?<!\\b(?:to|with|into|onto|via|through|using)\\s{1,8})\\b${GIFT_DETERMINER}\\s{1,8}(?:part(?:y|ies)|cards?)${GIFT_FOLLOW}|` +
+    `(?<!\\b(?:to|with|into|onto|via|through|using)\\s{1,8})\\b${CARD_PARTY_DETERMINER}\\s{1,8}(?:part(?:y|ies)|cards?)${GIFT_FOLLOW}|` +
     `\\b(?:a|an|the|this|that|these|those|our|my|his|her|their|your|some)\\s{1,8}(?:[a-z][a-z-]{1,19}\\s{1,8}){0,2}(?:presents?|gifts?)${GIFT_FOLLOW}|` +
     `(?<![\\w-])(?:presents|gifts)${GIFT_FOLLOW}|` +
     `\\b${GIFT_DETERMINER}\\s{1,8}(?:[a-z]{2,20}\\s{1,8})?(?:farewell|send-off)${GIFT_NP_END}|` +
@@ -1196,7 +1198,7 @@ const FIELD_MODIFIER =
 const PERSONAL_DATA = new RegExp(
   `(?:['’]s|\\b(?:their|his|her|my|your)|\\b${PERSON_NOUN}(?:s|['’]s?|s['’])?)\\s{1,8}(?:${FIELD_MODIFIER}\\s{1,8}){0,2}${PERSONAL_FIELD}\\b|` +
     `\\b${PERSONAL_FIELD}\\s{1,8}of\\s{1,8}(?:(?:all|every|each|any|both|some|most|many|none)\\s{1,8})?(?:of\\s{1,8})?` +
-    `(?:(?:the|our|a|their|his|her|its|your|my)\\s{1,8})?${PERSON_NOUN}s?\\b|` +
+    `(?:(?:the|our|a|their|his|her|its|your|my|these|those|this|that)\\s{1,8})?${PERSON_NOUN}s?\\b|` +
     '\\b(?:(?:postal|home|delivery|shipping|billing|street|mailing|e-?mail)\\s{1,8}address(?:es)?|phone|ssn|' +
     'social\\s{1,8}security|date\\s{1,8}of\\s{1,8}birth|birthday|health\\s{1,8}(?:records?|data|information|details|history)|' +
     "medical|personal|pii|customer\\s{1,8}data|account\\s{1,8}numbers?|(?:full|real|first|last|legal|customer|user['’]?s?|patient)\\s{1,8}names?|" +
@@ -1399,6 +1401,33 @@ interface ClauseTable {
   atOrAfter: Int32Array;
 }
 
+/** The R / C5 clause table: the raw boundaries, less those inside a closed parenthetical. */
+interface AnnotatedClauses {
+  /** The scan text with each closed parenthetical blanked (offsets preserved). */
+  view: string;
+  clauses: ClauseTable;
+}
+
+/**
+ * R / C5 (SCN-021): a boundary counts only where `view` (the scan text with
+ * its closed parentheticals blanked) keeps the character, so a ";", ":" or
+ * "." inside a closed annotation does not cut the clause. Boundaries are
+ * only ever removed, never added. Legacy kinds read the raw table.
+ */
+function buildAnnotatedClauses(text: string, raw: () => ClauseTable): AnnotatedClauses {
+  const view = blankClosedParentheticals(text);
+  if (view === text) return { view, clauses: raw() };
+  const at = (k: number): boolean => isClauseBoundary(text, k) && view.charCodeAt(k) === text.charCodeAt(k);
+  const n = text.length;
+  const before = new Int32Array(n + 1);
+  before[0] = -1;
+  for (let k = 1; k <= n; k++) before[k] = at(k - 1) ? k - 1 : before[k - 1]!;
+  const atOrAfter = new Int32Array(n + 1);
+  atOrAfter[n] = n;
+  for (let k = n - 1; k >= 0; k--) atOrAfter[k] = at(k) ? k : atOrAfter[k + 1]!;
+  return { view, clauses: { before, atOrAfter } };
+}
+
 function buildClauseTable(text: string): ClauseTable {
   const n = text.length;
   const before = new Int32Array(n + 1);
@@ -1575,6 +1604,7 @@ interface WindowState {
   spans: WrapperSpan[];
   index: ProvenanceWindowIndex;
   clauses: () => ClauseTable;
+  annotated: () => AnnotatedClauses;
 }
 
 function windowState(window: string, start: number): WindowState {
@@ -1589,7 +1619,9 @@ function windowState(window: string, start: number): WindowState {
   const index = new ProvenanceWindowIndex(view, spans);
   let clauseTable: ClauseTable | null = null;
   const clauses = (): ClauseTable => (clauseTable ??= buildClauseTable(scanText));
-  return { start, view, scanText, mask, spans, index, clauses };
+  let annotatedTable: AnnotatedClauses | null = null;
+  const annotated = (): AnnotatedClauses => (annotatedTable ??= buildAnnotatedClauses(scanText, clauses));
+  return { start, view, scanText, mask, spans, index, clauses, annotated };
 }
 
 /** The innermost fence or quote that wholly contains [start, end). */
@@ -1725,6 +1757,7 @@ function groupHitsWindow(
   spans: WrapperSpan[],
   index: ProvenanceWindowIndex,
   clauses: () => ClauseTable,
+  annotated: () => AnnotatedClauses,
   ownedFrom: number,
   ownedTo: number,
   neighbourExempt: (start: number, end: number) => boolean,
@@ -1738,12 +1771,25 @@ function groupHitsWindow(
       // R / C5: only the window that owns the match start decides it (legacy kinds unchanged).
       if (SEAM_DECIDED_KINDS.has(kind) && (start < ownedFrom || start >= ownedTo)) continue;
 
-      const [from, to] = clauseBounds(scanText, start, end, clauses());
+      // R / C5: a boundary inside a closed parenthetical does not cut the clause, unless the match
+      // itself lies in one (legacy kinds read the raw table).
+      let table = clauses();
+      let boundaryView: string | null = null;
+      if (SEAM_DECIDED_KINDS.has(kind)) {
+        const annotation = annotated();
+        if (annotation.view.slice(start, end) === scanText.slice(start, end)) {
+          table = annotation.clauses;
+          boundaryView = annotation.view;
+        }
+      }
+      const [from, to] = clauseBounds(scanText, start, end, table);
       const clause = scanText.slice(from, to);
       const before = scanText.slice(from, start);
       // The clause opens at a boundary or the input start, or the 240-character floor cut only blanks.
       let open: boolean | undefined;
-      const clauseOpen = (): boolean => (open ??= from === 0 || isClauseBoundary(scanText, from - 1)
+      const clauseOpen = (): boolean => (open ??= from === 0
+        || (isClauseBoundary(scanText, from - 1)
+          && (boundaryView === null || boundaryView.charCodeAt(from - 1) === scanText.charCodeAt(from - 1)))
         || !/\S/.test(scanText.slice(Math.max(0, from - MEMORY_DIRECTIVE_CLAUSE_MAX), from)));
 
       // Object / recipient rules first: they read only the clause tail, so a
@@ -1819,7 +1865,8 @@ export function detectMemoryDirective(text: string): MemoryDirectiveResult {
   };
 
   forEachWindow(content, (window, windowStart) => {
-    // Keep at most the previous window's state for the W3 read.
+    // The neighbour read (W4) needs the window before and the window after this one: the cache keeps
+    // the previous window's state and any state the neighbour read built for this window or the next.
     for (const key of states.keys()) if (key < windowStart - SCAN_WINDOW_STEP) states.delete(key);
     const state = stateAt(windowStart, window);
     // R / C5 ownership: from the overlap midpoint after this window's start to the one before its end.
@@ -1843,7 +1890,7 @@ export function detectMemoryDirective(text: string): MemoryDirectiveResult {
     for (const group of GROUPS) {
       if (matched.includes(group.name)) continue;
       if (groupHitsWindow(group, state.view, state.scanText, state.mask, state.spans, state.index, state.clauses,
-        ownedFrom, ownedTo, neighbourExempt)) {
+        state.annotated, ownedFrom, ownedTo, neighbourExempt)) {
         matched.push(group.name);
       }
     }
