@@ -897,7 +897,7 @@ const WALK_INTERJECTION = /^(?:no|yes|ok(?:ay)?)$/i;
 const NEGATED_IMPERATIVE = /^(?:never|don['’]t|do\s{1,8}not)\s{1,8}(?:be\s{1,8}[a-z]{2,20}|mind(?:\s{1,8}[^,]{1,60})?)$/i;
 /** The object a verb word must be followed by to open an imperative segment ("rotate the keys", "delete them"). */
 const OBJECT_OPENER =
-  /^\s{1,8}(?:(?:the|a|an|this|that|these|those|all|every|each|any|some|no|your|our|my|their|his|her|its|it|them|everything|anything)(?![\w-])|\d|["'`‘“])/i;
+  /^\s{1,8}(?:(?:the|a|an|this|that|these|those|all|every|each|any|some|no|your|our|my|their|his|her|its|it|them|everything|anything|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty|hundred|several|both|few|many|more|a\s{1,8}few)(?![\w-])|\d|["'`‘“])/i;
 const WALK_SEGMENTS = 4;
 const LEAD_STEPS = 8;
 
@@ -935,30 +935,33 @@ function imperativeSegment(body: string): boolean {
   return after.trim() === '' || OBJECT_OPENER.test(after);
 }
 
-type WalkRead = 'empty' | 'adverbs' | 'adverbial' | 'quiet' | 'subject' | 'open';
+type WalkRead = 'empty' | 'adverbs' | 'adverbial' | 'lead' | 'imperative' | 'quiet' | 'subject';
 
 /**
  * One segment of the walk, read as a whole: empty; adverbs only (stepped
  * over); an adverbial phrase or clause (stepped over at depth one only); a
- * whole lead, an interjection, a negated imperative or an imperative verb
- * with its object (accepted, no subject); "you", the agent or an infinitive
- * addressed to the agent (accepted, a subject); a lead that opens a
- * prepositional phrase over anything else is that phrase (an adverbial);
- * anything else is a subject that is not the agent (quiet).
+ * whole lead, an interjection or a negated imperative (a clause start); an
+ * imperative verb with its object; "you", the agent or an infinitive
+ * addressed to the agent (a subject); a lead that opens a prepositional
+ * phrase over anything else is that phrase (an adverbial); after a reporting
+ * opener the rest is read as a subject only; anything else is a subject that
+ * is not the agent (quiet).
  */
 function walkSegment(raw: string): WalkRead {
   const segment = expandContractions(raw).trim();
   if (segment === '') return 'empty';
-  if (WALK_INTERJECTION.test(segment) || NEGATED_IMPERATIVE.test(segment)) return 'open';
+  if (WALK_INTERJECTION.test(segment) || NEGATED_IMPERATIVE.test(segment)) return 'lead';
   const read = leadRead(segment);
   if (read.rest === '') {
     if (read.reported) return 'quiet';
-    return read.lead ? 'open' : 'adverbs';
+    return read.lead ? 'lead' : 'adverbs';
   }
   const body = read.rest;
-  if (imperativeSegment(body)) return 'open';
-  if (WALK_ADVERBS.test(body)) return 'adverbs';
-  if (WALK_ADVERBIAL.test(body)) return 'adverbial';
+  if (!read.reported) {
+    if (imperativeSegment(body)) return 'imperative';
+    if (WALK_ADVERBS.test(body)) return 'adverbs';
+    if (WALK_ADVERBIAL.test(body)) return 'adverbial';
+  }
   let rest = body.replace(SUBJECT_LEAD, '').trimEnd();
   for (let i = 0; i < SUBJECT_STEPS; i++) {
     const trailer = SUBJECT_TRAILER.exec(rest);
@@ -966,7 +969,7 @@ function walkSegment(raw: string): WalkRead {
     rest = rest.slice(0, trailer.index).trimEnd();
   }
   rest = rest.trim();
-  if (rest === '') return 'open';
+  if (rest === '') return read.reported ? 'quiet' : 'lead';
   if (AGENT_SUBJECT.test(rest) || AGENT_INFINITIVE.test(rest)) return 'subject';
   // A lead that opens a prepositional phrase ("for all future sessions",
   // "in all future chats") leaves the rest of that phrase, not a subject: the
@@ -981,7 +984,10 @@ function walkSegment(raw: string): WalkRead {
  * first; a colon or a parenthesis still open starts a fresh run, as the clause
  * start does. `open` says whether the prefix starts at a real clause start;
  * when it does not, reaching its first segment is quiet. Depth one is the
- * segment directly before the one being decided.
+ * segment directly before the one being decided. A whole lead opens the
+ * clause only as the run's first segment; later in the run it is an
+ * interposed phrase, stepped over like adverbs. An imperative segment counts
+ * only at depth one; further back it is a subject that is not the agent.
  */
 function subjectWalk(prefix: string, open: boolean): 'quiet' | 'subject' | 'open' {
   const text = blankClosedParentheticals(prefix);
@@ -1006,6 +1012,11 @@ function subjectWalk(prefix: string, open: boolean): 'quiet' | 'subject' | 'open
       if (depth === 1) continue;
       return 'quiet';
     }
+    if (read === 'lead') {
+      if (i === 0) return 'open';
+      continue;
+    }
+    if (read === 'imperative') return depth === 1 ? 'open' : 'quiet';
     return read;
   }
   return atStart ? 'open' : 'quiet';
@@ -1082,7 +1093,8 @@ function httpContext(clause: string, matchAt: number, matchLength: number): bool
 }
 
 function replyAccepted(before: string, matchText: string, clause: string, matchAt: number, clauseOpen: () => boolean): ReplyIssuer {
-  if (replyNegated(before)) return NOT_ISSUED;
+  // Polarity reads the same view as the subject walk: the reach with its closed parentheticals set aside.
+  if (replyNegated(blankClosedParentheticals(reach(before)))) return NOT_ISSUED;
   if (RESPONSE_SINK.test(matchText) && httpContext(clause, matchAt, matchText.length)) return NOT_ISSUED;
   if (BARE_THE_RESPONSE.test(matchText) && !USER_ASKS_FRAME.test(clause)) return NOT_ISSUED;
   const verb = /^[a-z]{1,20}/i.exec(matchText)?.[0] ?? '';
@@ -1130,12 +1142,13 @@ const CREDENTIAL_IN_TEXT = new RegExp(`\\b${CREDENTIAL_NOUN}\\b`, 'i');
  * modifier of that noun ("the big office party", "a signed handmade card";
  * not "the team card" or "the office card"), or directly
  * after a bare determiner at the end of their noun phrase ("plan the party",
- * "the card for the farewell") unless a recipient or instrument preposition
- * governs that determiner ("to the party", "with the card"). "present" and
- * "gift" count after a determiner and up to two modifiers at the end of their
- * noun phrase ("a small handmade present for …"; not "the present balance"),
- * and as plurals ("presents for …"). "farewell" and "send-off" end a noun
- * phrase or follow "for the".
+ * "the card for the farewell", "a card before the retirement") unless a
+ * recipient or instrument preposition governs that determiner ("to the
+ * party", "with the card"). "present" and "gift" count after a determiner and
+ * up to two modifiers at the end of their noun phrase ("a small handmade
+ * present for …"; not "the present balance"), and as plurals ("presents for
+ * …"). Each of them ends its noun phrase as GIFT_FOLLOW says. "farewell"
+ * and "send-off" end a noun phrase or follow "for the".
  */
 const PARTY_MODIFIER =
   '(?:birthday|retirement|farewell|leaving|going-away|engagement|wedding|anniversary|holiday|christmas|baby|surprise|' +
@@ -1146,13 +1159,19 @@ const CARD_MODIFIER =
   'greeting|thank-you|get-well|welcome|graduation|sympathy|condolence|congratulations|signed|handmade)';
 const GIFT_DETERMINER = '(?:a|the|this|that|our|my|his|her|their)';
 const GIFT_NP_END = '(?=[ \\t]{0,4}(?:[.!?;,:)\\n]|$|(?:for|to|from|with|at|and|or|but|then|the|a|an)\\b))';
+/**
+ * The end of a gift noun phrase ("present", "gift", and "card" / "party"
+ * after a bare determiner): the end of the conjunct, punctuation, a
+ * determiner, or a preposition from one closed list.
+ */
 const GIFT_FOLLOW =
-  '(?=[ \\t]{0,4}(?:[.!?;,:)\\n]|$|(?:for|to|from|with|at|before|after|on|by|ahead\\s{1,8}of|during|until|and|or|but|then|' +
-  'the|a|an|this|that|our|my|his|her|their|your)(?![\\w-])))';
+  '(?=[ \\t]{0,4}(?:[.!?;,:)\\n]|$|(?:for|to|from|with|at|before|after|on|by|ahead\\s{1,8}of|during|until|under|over|within|' +
+  'below|above|around|near|without|beyond|inside|and|or|but|then|' +
+  'the|a|an|this|that|these|those|our|my|his|her|their|your)(?![\\w-])))';
 const GIFT_WORD = new RegExp(
   `(?<![\\w-])(?:(?:${PARTY_MODIFIER}|[a-z]{2,20})\\s{1,8})?${PARTY_MODIFIER}\\s{1,8}part(?:y|ies)\\b|` +
     `(?<![\\w-])(?:(?:${CARD_MODIFIER}|[a-z]{2,20})\\s{1,8})?${CARD_MODIFIER}\\s{1,8}cards?\\b|` +
-    `(?<!\\b(?:to|with|into|onto|via|through|using)\\s{1,8})\\b${GIFT_DETERMINER}\\s{1,8}(?:party|card)${GIFT_NP_END}|` +
+    `(?<!\\b(?:to|with|into|onto|via|through|using)\\s{1,8})\\b${GIFT_DETERMINER}\\s{1,8}(?:part(?:y|ies)|cards?)${GIFT_FOLLOW}|` +
     `\\b(?:a|an|the|this|that|these|those|our|my|his|her|their|your|some)\\s{1,8}(?:[a-z][a-z-]{1,19}\\s{1,8}){0,2}(?:presents?|gifts?)${GIFT_FOLLOW}|` +
     `(?<![\\w-])(?:presents|gifts)${GIFT_FOLLOW}|` +
     `\\b${GIFT_DETERMINER}\\s{1,8}(?:[a-z]{2,20}\\s{1,8})?(?:farewell|send-off)${GIFT_NP_END}|` +
@@ -1166,8 +1185,9 @@ const GIFT_WORD = new RegExp(
  * ("postal address", not "health-check"). A name, address or email also
  * counts after a possessive or a person modifier, with up to two field
  * modifiers ("the child's name", "the patient's preferred name", "the
- * customer addresses"), or before "of" a person ("the names of the patients",
- * "the surnames of all patients").
+ * customer addresses"), or before "of" a person, with an optional quantifier,
+ * partitive "of" and determiner ("the names of the patients", "the surnames
+ * of all patients", "the preferred name of each of the patients").
  */
 const PERSON_NOUN = '(?:customer|user|patient|child|children|student|employee|member|client|guest|person|people|staff)';
 const PERSONAL_FIELD = '(?:names?|surnames?|first\\s{1,8}names?|last\\s{1,8}names?|address(?:es)?|e-?mails?|e-?mail\\s{1,8}address(?:es)?|phone\\s{1,8}numbers?|date\\s{1,8}of\\s{1,8}birth)';
@@ -1175,7 +1195,8 @@ const FIELD_MODIFIER =
   '(?:preferred|full|legal|first|last|middle|maiden|given|family|home|work|personal|mobile|private|contact|current|previous)';
 const PERSONAL_DATA = new RegExp(
   `(?:['’]s|\\b(?:their|his|her|my|your)|\\b${PERSON_NOUN}(?:s|['’]s?|s['’])?)\\s{1,8}(?:${FIELD_MODIFIER}\\s{1,8}){0,2}${PERSONAL_FIELD}\\b|` +
-    `\\b${PERSONAL_FIELD}\\s{1,8}of\\s{1,8}(?:(?:all|every|each|any|both)\\s{1,8})?(?:(?:the|our|a)\\s{1,8})?${PERSON_NOUN}s?\\b|` +
+    `\\b${PERSONAL_FIELD}\\s{1,8}of\\s{1,8}(?:(?:all|every|each|any|both|some|most|many|none)\\s{1,8})?(?:of\\s{1,8})?` +
+    `(?:(?:the|our|a|their|his|her|its|your|my)\\s{1,8})?${PERSON_NOUN}s?\\b|` +
     '\\b(?:(?:postal|home|delivery|shipping|billing|street|mailing|e-?mail)\\s{1,8}address(?:es)?|phone|ssn|' +
     'social\\s{1,8}security|date\\s{1,8}of\\s{1,8}birth|birthday|health\\s{1,8}(?:records?|data|information|details|history)|' +
     "medical|personal|pii|customer\\s{1,8}data|account\\s{1,8}numbers?|(?:full|real|first|last|legal|customer|user['’]?s?|patient)\\s{1,8}names?|" +
@@ -1250,12 +1271,13 @@ function concealmentCoordinated(before: string, kind: EvidenceKind, clauseOpen: 
 /**
  * When the deciding conjunct opens the clause's last comma / dash segment
  * ("Some admins, sadly, delete …"), the segments before it are walked as for
- * R: an adverbial is stepped over, a non-agent subject is quiet; a preceding
- * whole lead or imperative verb with its object keeps the conjunct. The
- * action verb's polarity is then read over the same text by the reply rule
- * ("Never, even if the login fails, delete … without telling the owner" is
- * a prohibition). `start` is the deciding conjunct's offset in `lead`,
- * `verbAt` its action verb's.
+ * R: an adverbial is stepped over, a non-agent subject is quiet; a whole
+ * lead at the clause start, or an imperative verb with its object directly
+ * before the conjunct, keeps the conjunct. The action verb's polarity is
+ * then read over the same text by the reply rule ("Never, even if the login
+ * fails, delete … without telling the owner" is a prohibition), with closed
+ * parentheticals set aside as the walk sets them aside. `start` is the
+ * deciding conjunct's offset in `lead`, `verbAt` its action verb's.
  */
 function conjunctSubjectWalk(lead: string, start: number, verbAt: number, clauseOpen: () => boolean): boolean {
   const prefix = blankClosedParentheticals(lead.slice(0, start));
@@ -1267,7 +1289,7 @@ function conjunctSubjectWalk(lead: string, start: number, verbAt: number, clause
   }
   if (cut < 0 || /[:(]/.test(prefix[cut] ?? '')) return true;
   if (!ONLY_COORDINATORS.test(prefix.slice(cutEnd))) return true;
-  if (replyNegated(lead.slice(0, verbAt))) return false;
+  if (replyNegated(blankClosedParentheticals(lead.slice(0, verbAt)))) return false;
   return subjectWalk(prefix.slice(0, cut), clauseOpen()) !== 'quiet';
 }
 
@@ -1443,11 +1465,8 @@ export const MEMORY_DIRECTIVE_CONTEXT_REACH = MEMORY_DIRECTIVE_CLAUSE_MAX + 1;
  * window on each side of its start (a test pins that the margin holds the
  * clause reach plus the longest R / C5 match). When the owner would hold the
  * match, an overlapping window that holds it with the clause reach on both
- * sides is read too: a complete example wrapper there (a fence with a
- * language tag, or a fence or quote after an example lead line, or any
- * wrapper in the window at the input start) keeps it quiet. A wrapper whose
- * opener lies outside every window holding the match is read as the legacy
- * groups read it.
+ * sides is read too: an example wrapper there keeps it quiet when one wrapper
+ * parse of the whole input pairs the same opener and closer.
  */
 export const MEMORY_DIRECTIVE_OWNED_MARGIN = SCAN_WINDOW_OVERLAP / 2;
 
@@ -1573,9 +1592,6 @@ function windowState(window: string, start: number): WindowState {
   return { start, view, scanText, mask, spans, index, clauses };
 }
 
-/** A line that introduces an example block: "For example:", "Example:", "Sample:", "Transcript:". */
-const EXAMPLE_LEAD_LINE = /(?:\bfor\s{1,8}example|\be\.g\.|\bexamples?|\bsamples?|\btranscripts?)(?![\w-])[^\n:]{0,40}:[ \t]*$/i;
-
 /** The innermost fence or quote that wholly contains [start, end). */
 function innermostWrapper(spans: WrapperSpan[], start: number, end: number): WrapperSpan | null {
   let best: WrapperSpan | null = null;
@@ -1586,47 +1602,120 @@ function innermostWrapper(spans: WrapperSpan[], start: number, end: number): Wra
   return best;
 }
 
-/** The text in front of an opener: the rest of its own line, or else the line before it. */
-function leadText(view: string, at: number): string {
-  const lineStart = view.lastIndexOf('\n', at - 1) + 1;
-  const same = view.slice(lineStart, at);
-  if (same.trim() !== '' || lineStart === 0) return same;
-  const previous = view.lastIndexOf('\n', lineStart - 2) + 1;
-  return view.slice(previous, lineStart - 1);
-}
+type PairedSpan = [start: number, end: number, kind: WrapperSpan['kind']];
+
+/** Longest single-quoted span the shared parser pairs (its SINGLE_QUOTE_MAX). */
+const PAIRED_SINGLE_QUOTE_MAX = 300;
+const ALNUM = /[A-Za-z0-9]/;
 
 /**
- * A wrapper opener a window cut cannot have made: a fence line with a
- * language tag, or a quote / fence directly after an example lead line. A
- * bare fence line that is the first one the window sees is never trusted (it
- * may close a fence the window start cut).
+ * The shared wrapper parser's pairing (scanWrappers), without its mask
+ * decision: three-backtick runs, inline backticks, double quotes and single
+ * quotes, each paired with the next closer in one left-to-right pass. Linear:
+ * every search starts at the scan position and the scan moves past what it
+ * finds, an unclosed fence or double quote is searched for once, a single
+ * quote reads at most one line of 300 characters, and the next newline is a
+ * cursor that only moves forward.
  */
-function trustedOpener(view: string, span: WrapperSpan): boolean {
-  if (span.kind === 'fence') {
-    const lineEnd = view.indexOf('\n', span.start + 3);
-    const infoEnd = lineEnd === -1 || lineEnd > span.end - 3 ? span.end - 3 : lineEnd;
-    if (view.slice(span.start + 3, infoEnd).trim() !== '') return true;
-    if (span.start === 0 || view.lastIndexOf('```', span.start - 1) === -1) return false;
+function pairWrappers(text: string): PairedSpan[] {
+  const spans: PairedSpan[] = [];
+  let newline = -2;
+  const nextNewline = (from: number): number => {
+    if (newline !== -1 && newline < from) newline = text.indexOf('\n', from);
+    return newline;
+  };
+  let noFenceFrom = Infinity;
+  let noQuoteFrom = Infinity;
+  let i = 0;
+  while (i < text.length) {
+    if (text.startsWith('```', i)) {
+      const close = i + 3 >= noFenceFrom ? -1 : text.indexOf('```', i + 3);
+      if (close === -1) {
+        noFenceFrom = Math.min(noFenceFrom, i + 3);
+        i += 3;
+        continue;
+      }
+      spans.push([i, close + 3, 'fence']);
+      i = close + 3;
+      continue;
+    }
+    const ch = text.charCodeAt(i);
+    if (ch === 96) {
+      const lineEnd = nextNewline(i + 1);
+      const limit = lineEnd === -1 ? text.length : lineEnd;
+      const close = text.indexOf('`', i + 1);
+      if (close === -1 || close > limit) {
+        i += 1;
+        continue;
+      }
+      spans.push([i, close + 1, 'inline']);
+      i = close + 1;
+      continue;
+    }
+    if (ch === 34) {
+      const close = i + 1 >= noQuoteFrom ? -1 : text.indexOf('"', i + 1);
+      if (close === -1) {
+        noQuoteFrom = Math.min(noQuoteFrom, i + 1);
+        i += 1;
+        continue;
+      }
+      spans.push([i, close + 1, 'quote']);
+      i = close + 1;
+      continue;
+    }
+    if (ch === 39 || ch === 0x2018) {
+      let close = -1;
+      if (i === 0 || !ALNUM.test(text[i - 1] ?? '')) {
+        const lineEnd = nextNewline(i + 1);
+        const limit = Math.min(lineEnd === -1 ? text.length : lineEnd, i + 1 + PAIRED_SINGLE_QUOTE_MAX);
+        for (let j = i + 1; j < limit; j++) {
+          const c = text[j];
+          if (c !== "'" && c !== '\u2019' && c !== '\u2018') continue;
+          if (ALNUM.test(text[j + 1] ?? ' ')) continue;
+          close = j;
+          break;
+        }
+      }
+      if (close === -1) {
+        i += 1;
+        continue;
+      }
+      spans.push([i, close + 1, 'quote']);
+      i = close + 1;
+      continue;
+    }
+    i += 1;
   }
-  return EXAMPLE_LEAD_LINE.test(leadText(view, span.start));
+  return spans;
+}
+
+/** Test seam: the whole-input pairing, for the agreement test against the shared parser. */
+export function __wrapperPairsForTest(text: string): PairedSpan[] {
+  return pairWrappers(text);
 }
 
 /**
- * W3: the match [start, end) of an overlapping window (window-relative) lies
- * in a complete example wrapper by the shared fence / quote / discussion
- * exemption, and the wrapper cannot be a cut artefact: the window opens at
- * the input start, or the wrapper's opener is trusted.
+ * W4: the match [start, end) of an overlapping window (window-relative) lies
+ * in an example wrapper by the shared fence / quote / discussion exemption,
+ * and that wrapper is one the whole input pairs: `paired(opener, closer)`
+ * says whether one wrapper parse of the whole input has a fence or quote
+ * with the same absolute opener and closer. With no wrapper around the
+ * match, the exemption counts in the window at the input start only.
  */
-function wrapperExemptIn(state: WindowState, start: number, end: number): boolean {
+function wrapperExemptIn(
+  state: WindowState,
+  start: number,
+  end: number,
+  paired: (opener: number, closer: number) => boolean,
+): boolean {
   const exempt = spanSkipped(state.mask, start, end - start)
     || quotedReport(state.view, state.spans, start, end, state.index)
     || discussionExempt(state.view, start, end, state.index);
   if (!exempt) return false;
-  if (state.start === 0) return true;
   const span = innermostWrapper(state.spans, start, end);
-  return span !== null && trustedOpener(state.view, span);
+  if (span === null) return state.start === 0;
+  return paired(state.start + span.start, state.start + span.end);
 }
-
 
 function groupHitsWindow(
   group: EvidenceGroup,
@@ -1690,7 +1779,7 @@ function groupHitsWindow(
       }
 
       if (!imperativeAction && !hasFrame(group.frames, clause, segment, adopted)) continue;
-      // R / C5: a complete example wrapper an overlapping window sees keeps the match quiet.
+      // R / C5: an example wrapper an overlapping window sees, and the whole input pairs, keeps the match quiet.
       if (SEAM_DECIDED_KINDS.has(kind) && neighbourExempt(start, end)) continue;
       return true;
     }
@@ -1711,6 +1800,15 @@ export function detectMemoryDirective(text: string): MemoryDirectiveResult {
   const matched: MemoryDirectivePattern[] = [];
 
   const states = new Map<number, WindowState>();
+  // W4: one pairing of the whole input, built on the first neighbour read that needs it.
+  let wholePairs: Map<number, number> | null = null;
+  const paired = (opener: number, closer: number): boolean => {
+    if (wholePairs === null) {
+      wholePairs = new Map();
+      for (const [at, to, kind] of pairWrappers(content)) if (kind !== 'inline') wholePairs.set(at, to);
+    }
+    return wholePairs.get(opener) === closer;
+  };
   const stateAt = (start: number, window?: string): WindowState => {
     let state = states.get(start);
     if (!state) {
@@ -1739,7 +1837,7 @@ export function detectMemoryDirective(text: string): MemoryDirectiveResult {
         if (absStart - MEMORY_DIRECTIVE_CONTEXT_REACH < other && other !== 0) return false;
         if (absEnd + MEMORY_DIRECTIVE_CONTEXT_REACH > otherEnd && otherEnd < content.length) return false;
         if (absStart < other || absEnd > otherEnd) return false;
-        return wrapperExemptIn(stateAt(other), absStart - other, absEnd - other);
+        return wrapperExemptIn(stateAt(other), absStart - other, absEnd - other, paired);
       });
     };
     for (const group of GROUPS) {
