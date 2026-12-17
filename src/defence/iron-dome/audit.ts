@@ -8,6 +8,9 @@ import type { AuditEntry, DefenceSource } from '../types.js';
 import { attestedFlag, logAudit } from '../audit/logger.js';
 import type { SendConsentFlag } from './send-consent.js';
 
+// Literal kept here so this writer stays a type-only importer of send-consent.
+const SEND_UNATTESTED_FLAG: SendConsentFlag = 'send-unattested';
+
 export interface IronDomeAuditEvent {
   action: string;
   channel?: string;
@@ -39,7 +42,8 @@ export function logIronDomeAudit(event: IronDomeAuditEvent): void {
 }
 
 /**
- * Pure: the defence_audit row an Iron Dome event becomes. No I/O.
+ * The defence_audit row an Iron Dome event becomes. No DB I/O (reads the
+ * clock for `timestamp`).
  */
 export function buildIronDomeAuditEntry(event: IronDomeAuditEvent): Omit<AuditEntry, 'id'> {
   // No source ⇒ the code-constant cli:iron-dome identity ⇒ attested by
@@ -58,7 +62,8 @@ export function buildIronDomeAuditEntry(event: IronDomeAuditEvent): Omit<AuditEn
     operation: null, // iron-dome kill-switch / defence event, not a memory read/write/delete
     anomaly_score: 0,
     // Additive only: the send-consent flag is an indicator, never a verdict.
-    threat_indicators: JSON.stringify(event.sendConsentFlag ? [event.sendConsentFlag] : []),
+    // Closed set: only the exact known flag is ever written.
+    threat_indicators: JSON.stringify(event.sendConsentFlag === SEND_UNATTESTED_FLAG ? [SEND_UNATTESTED_FLAG] : []),
     blocked_patterns: '[]',
     reason: `[iron-dome:${event.action}] ${event.reason}`,
     fragmentation_score: null,

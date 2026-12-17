@@ -18,14 +18,22 @@
  * identity carries the unattested ownership stamp (`unattested>`, see
  * ../trust/attestation-stamp.ts) — is not consent, whatever it says.
  *
+ * The attestation collection is the trust boundary: it must come from a
+ * trusted host channel and never be filled from content. An own
+ * `attestedBy: 'host'` field asserts provenance; it does not authenticate it.
+ *
  * Matching is deliberately narrow: destination AND action must both match
  * exactly. The only normalisation is trimming the destination and lowercasing
- * a URL's scheme and host. No wildcard, no prefix match, no same-host-other-path
- * match, no path/query/fragment rewriting. Pure: no I/O, no side effects, never
- * throws — malformed input is "not consented" and flagged.
+ * a URL's scheme and validated host. A URL authority must be a plain host
+ * ([A-Za-z0-9.-]) with an optional port 1-65535; anything else in the
+ * authority (userinfo, backslash, brackets, control or other characters, a bad
+ * port) makes the destination unmatchable. No wildcard, no prefix match, no
+ * same-host-other-path match, no path/query/fragment rewriting. Pure: no I/O,
+ * no clock, no side effects, never throws — malformed input is "not
+ * consented" and flagged.
  */
 
-import { isUnattestedIdentifier } from '../trust/attestation-stamp.js';
+import { isUnattestedIdentifier, isUnattestedSourceKey } from '../trust/attestation-stamp.js';
 
 /** The one flag this slice emits. */
 export type SendConsentFlag = 'send-unattested';
@@ -43,8 +51,9 @@ export interface SendIntent {
  * own approval channel) — never by content or the model.
  *
  * `attestedBy` must be the literal `'host'`; anything else does not count.
- * `identity`, when present, is the identity the permission was resolved for;
- * an identity carrying the `unattested>` stamp does not count either.
+ * `identity`, when present, is the identity the permission was resolved for,
+ * as a bare identifier or a `type:identifier` key. An identity carrying the
+ * `unattested>` stamp in either form does not count either.
  */
 export interface HostSendAttestation {
   destination: string;
@@ -61,10 +70,15 @@ export interface SendConsentResult {
 
 const URL_SHAPE = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)([\s\S]*)$/;
 
+/** Plain host, optional decimal port with no leading zero. Nothing else. */
+const AUTHORITY = /^([A-Za-z0-9.-]+)(?::([1-9][0-9]{0,4}))?$/;
+
 /**
  * Conservative destination normalisation. Returns null for anything that is
- * not a non-empty string, or for a URL whose authority carries userinfo (`@`) —
- * lowercasing userinfo would be a broadening, so such a URL is never matched.
+ * not a non-empty string, or for a URL whose authority is not a plain host
+ * with an optional valid port (userinfo, backslash, IPv6 brackets, control or
+ * other characters, port 0 / >65535 / leading zero / empty) — such a URL is
+ * never matched. Only the scheme and the validated host are lowercased.
  */
 export function normaliseSendDestination(destination: unknown): string | null {
   if (typeof destination !== 'string') return null;
@@ -73,8 +87,11 @@ export function normaliseSendDestination(destination: unknown): string | null {
   const m = URL_SHAPE.exec(trimmed);
   if (!m) return trimmed; // not a URL: exact (trimmed) comparison only
   const [, scheme, authority, rest] = m;
-  if (authority === '' || authority.includes('@')) return null;
-  return `${scheme.toLowerCase()}://${authority.toLowerCase()}${rest}`;
+  const a = AUTHORITY.exec(authority);
+  if (!a) return null;
+  const [, host, port] = a;
+  if (port !== undefined && Number(port) > 65535) return null;
+  return `${scheme.toLowerCase()}://${host.toLowerCase()}${port === undefined ? '' : `:${port}`}${rest}`;
 }
 
 function validAction(action: unknown): action is string {
@@ -82,17 +99,30 @@ function validAction(action: unknown): action is string {
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null;
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
-/** True only for a well-formed, host-attested, unstamped permission. */
-function isHostAttestation(a: unknown): a is HostSendAttestation {
-  if (!isRecord(a)) return false;
-  if (a.attestedBy !== 'host') return false;
-  if (a.identity !== undefined) {
-    if (typeof a.identity !== 'string' || isUnattestedIdentifier(a.identity)) return false;
+function isStampedIdentity(identity: string): boolean {
+  return isUnattestedIdentifier(identity) || isUnattestedSourceKey(identity);
+}
+
+/**
+ * Snapshot of a well-formed, host-attested, unstamped permission, or null.
+ * Each field is read exactly once; only the locals are validated and compared.
+ */
+function readHostAttestation(a: unknown): { destination: string; action: string } | null {
+  if (!isRecord(a)) return null;
+  if (!Object.hasOwn(a, 'attestedBy')) return null;
+  const attestedBy = a.attestedBy;
+  if (attestedBy !== 'host') return null;
+  const identity = a.identity;
+  if (identity !== undefined) {
+    if (typeof identity !== 'string' || isStampedIdentity(identity)) return null;
   }
-  return true;
+  const destination = a.destination;
+  const action = a.action;
+  if (typeof destination !== 'string' || !validAction(action)) return null;
+  return { destination, action };
 }
 
 function notConsented(reason: string): SendConsentResult {
@@ -108,20 +138,22 @@ export function checkSendConsent(
 ): SendConsentResult {
   try {
     if (!isRecord(intent)) return notConsented('malformed send intent');
-    const destination = normaliseSendDestination(intent.destination);
+    const rawDestination: unknown = intent.destination;
+    const action: unknown = intent.action;
+    const destination = normaliseSendDestination(rawDestination);
     if (destination === null) return notConsented('malformed or unmatchable send destination');
-    if (!validAction(intent.action)) return notConsented('malformed send action');
-    const action = intent.action;
+    if (!validAction(action)) return notConsented('malformed send action');
 
-    if (!Array.isArray(attestations) || attestations.length === 0) {
-      return notConsented('no host attestation for this send');
-    }
+    if (!Array.isArray(attestations)) return notConsented('no host attestation for this send');
+    const count = attestations.length;
+    if (count === 0) return notConsented('no host attestation for this send');
 
-    let sawNonHost = false;
+    let sawUnusable = false;
     let sawOtherAction = false;
-    for (const a of attestations as readonly unknown[]) {
-      if (!isHostAttestation(a)) {
-        sawNonHost = true;
+    for (let i = 0; i < count; i++) {
+      const a = readHostAttestation((attestations as readonly unknown[])[i]);
+      if (a === null) {
+        sawUnusable = true;
         continue;
       }
       if (normaliseSendDestination(a.destination) !== destination) continue;
@@ -132,7 +164,7 @@ export function checkSendConsent(
     }
 
     if (sawOtherAction) return notConsented('host attested this destination for a different action');
-    if (sawNonHost) return notConsented('only non-host (declared or unattested) permissions present');
+    if (sawUnusable) return notConsented('only non-host, unattested or malformed permissions present');
     return notConsented('no host attestation for this destination');
   } catch {
     // e.g. a hostile getter on the input — never throw, never consent.

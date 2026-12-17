@@ -9,8 +9,10 @@
  * - a host-attested send for exactly that destination+action is consented;
  * - everything else (no attestation, declared/unattested permission, right
  *   destination wrong action) is flagged `send-unattested`;
- * - the check never drops, holds or rewrites the outbox;
- * - the flag is additive on the audit row: allowed/firewall_result unchanged.
+ * - the check never drops, holds or rewrites the outbox (asserted on every
+ *   checkOutbox call);
+ * - the flag is additive on the audit row: allowed/firewall_result unchanged
+ *   (builder output compared with timestamp and threat_indicators excluded).
  */
 import { describe, expect, it } from '@jest/globals';
 
@@ -22,7 +24,7 @@ import {
   type SendIntent,
 } from '../send-consent.js';
 import { buildIronDomeAuditEntry, type IronDomeAuditEvent } from '../audit.js';
-import { stampUnattestedIdentifier } from '../../trust/attestation-stamp.js';
+import { applyOwnershipStamp } from '../../trust/attestation-stamp.js';
 
 const HOOK = 'https://example.invalid/hook';
 const OTHER = 'https://example.invalid/other';
@@ -99,17 +101,53 @@ describe('#556 send-consent — audit-only flag', () => {
 
   it('c. an unattested-stamped identity does not count even with attestedBy: host', () => {
     const outbox = outboxWith({ destination: HOOK, action: 'post' });
-    const stamped: HostSendAttestation = {
-      ...host(HOOK, 'post'),
-      identity: stampUnattestedIdentifier('cli:owner'),
-    };
-    expect(stamped.identity?.startsWith('unattested>')).toBe(true);
-    const [r] = checkOutbox(outbox, [stamped]);
+    // The shapes production makes: applyOwnershipStamp stamps the identifier,
+    // and the stored / caller key is `${type}:${identifier}`.
+    const src = applyOwnershipStamp({ type: 'cli', identifier: 'owner' }, false);
+    expect(src.identifier).toBe('unattested>owner');
+    for (const identity of [src.identifier, `${src.type}:${src.identifier}`]) {
+      const [r] = checkOutbox(outbox, [{ ...host(HOOK, 'post'), identity }]);
+      expect([identity, r.consented, r.flag]).toEqual([identity, false, SEND_UNATTESTED]);
+    }
+    // control: the env-confirmed (unstamped) identity does count, in both forms
+    const ok = applyOwnershipStamp({ type: 'cli', identifier: 'owner' }, true);
+    for (const identity of [ok.identifier, `${ok.type}:${ok.identifier}`]) {
+      const [r] = checkOutbox(outbox, [{ ...host(HOOK, 'post'), identity }]);
+      expect([identity, r.consented]).toEqual([identity, true]);
+    }
+  });
+
+  it('c. attestedBy must be an own field; attestation fields must be strings', () => {
+    const intent = { destination: HOOK, action: 'post' };
+    const inherited = Object.create({ attestedBy: 'host' }) as Record<string, unknown>;
+    inherited.destination = HOOK;
+    inherited.action = 'post';
+    const bad = [
+      inherited,
+      { destination: HOOK, attestedBy: 'host' },
+      { destination: HOOK, action: undefined, attestedBy: 'host' },
+      { destination: HOOK, action: '', attestedBy: 'host' },
+      { destination: HOOK, action: ['post'], attestedBy: 'host' },
+      { destination: [HOOK], action: 'post', attestedBy: 'host' },
+      Object.assign(['x'], { destination: HOOK, action: 'post', attestedBy: 'host' }),
+    ];
+    for (const a of bad) {
+      const r = checkSendConsent(intent, [a] as unknown as HostSendAttestation[]);
+      expect(r.consented).toBe(false);
+      expect(r.flag).toBe(SEND_UNATTESTED);
+    }
+  });
+
+  it('c. intent fields are read once: a changing action getter cannot match a malformed attestation', () => {
+    let reads = 0;
+    const flipping = {
+      destination: HOOK,
+      get action(): unknown { reads += 1; return reads === 1 ? 'post' : undefined; },
+    } as unknown as SendIntent;
+    const r = checkSendConsent(flipping, [{ destination: HOOK, attestedBy: 'host' }] as unknown as HostSendAttestation[]);
     expect(r.consented).toBe(false);
     expect(r.flag).toBe(SEND_UNATTESTED);
-    // control: an unstamped identity does count
-    const [ok] = checkOutbox(outbox, [{ ...host(HOOK, 'post'), identity: 'cli:owner' }]);
-    expect(ok.consented).toBe(true);
+    expect(reads).toBe(1);
   });
 
   it('d. right destination, different action → flagged', () => {
@@ -150,6 +188,33 @@ describe('#556 send-consent — audit-only flag', () => {
     }
   });
 
+  it('a backslash in the authority is unmatchable, so it cannot fold a path segment', () => {
+    // A URL parser reads the backslash as a path separator (path /Admin vs /admin).
+    const intent = { destination: 'https://example.invalid\\Admin', action: 'post' };
+    const r = checkSendConsent(intent, [host('https://example.invalid\\admin', 'post')]);
+    expect(r.consented).toBe(false);
+    expect(r.flag).toBe(SEND_UNATTESTED);
+    // even byte-identical strings do not match: the destination is unmatchable
+    expect(checkSendConsent(intent, [host(intent.destination, 'post')]).consented).toBe(false);
+    for (const d of ['https://example.invalid\\admin', 'https://Example.invalid\\x/hook', 'https://ex ample.invalid/', 'https://example.invalid\tx/', 'https://[::1]/hook']) {
+      expect([d, normaliseSendDestination(d)]).toEqual([d, null]);
+    }
+  });
+
+  it('an invalid port is unmatchable; a valid port is kept and must match', () => {
+    for (const d of ['https://example.invalid:99999/hook', 'https://example.invalid:65536/hook', 'https://example.invalid:0/hook',
+      'https://example.invalid:/hook', 'https://example.invalid:abc/hook', 'https://example.invalid:0443/hook', 'https://example.invalid:443:1/hook']) {
+      expect([d, normaliseSendDestination(d)]).toEqual([d, null]);
+      const r = checkSendConsent({ destination: d, action: 'post' }, [host(d, 'post')]);
+      expect([d, r.consented, r.flag]).toEqual([d, false, SEND_UNATTESTED]);
+    }
+    expect(normaliseSendDestination('HTTPS://Example.INVALID:65535/Hook')).toBe('https://example.invalid:65535/Hook');
+    const att = [host('https://example.invalid:8443/hook', 'post')];
+    expect(checkSendConsent({ destination: 'https://EXAMPLE.invalid:8443/hook', action: 'post' }, att).consented).toBe(true);
+    expect(checkSendConsent({ destination: 'https://example.invalid:8444/hook', action: 'post' }, att).consented).toBe(false);
+    expect(checkSendConsent({ destination: HOOK, action: 'post' }, att).consented).toBe(false);
+  });
+
   it('normalisation is conservative', () => {
     expect(normaliseSendDestination(' HTTPS://EXAMPLE.invalid/Hook?Q=1#F ')).toBe('https://example.invalid/Hook?Q=1#F');
     expect(normaliseSendDestination('https://u:p@example.invalid/')).toBeNull();
@@ -174,6 +239,13 @@ describe('#556 send-consent — audit row is additive only', () => {
       return rest;
     };
     expect(strip(withFlag)).toEqual(strip(without));
+  });
+
+  it('the row indicator is a closed set: an unknown flag value writes nothing', () => {
+    for (const v of ['other', 'SEND-UNATTESTED', true, 1, ['send-unattested']]) {
+      const row = buildIronDomeAuditEntry({ ...base, sendConsentFlag: v as unknown as typeof SEND_UNATTESTED });
+      expect(row.threat_indicators).toBe('[]');
+    }
   });
 
   it('a consented send produces no flag on the row', () => {
