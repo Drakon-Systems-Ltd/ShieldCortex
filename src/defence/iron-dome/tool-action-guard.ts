@@ -83,7 +83,10 @@ export interface PersistenceLiftOrigin {
   matches?: ToolGuardVerdict['matches'];
 }
 
+const derivedUnion = Symbol.for('shieldcortex.guard.derivedUnion');
 export interface ToolGuardVerdict {
+  /** @internal Enumerable for object spreads; never serialised into audit JSON. */
+  [derivedUnion]?: true;
   decision: ToolGuardDecision;
   severity: ToolGuardSeverity;
   family: ToolFamily;
@@ -9949,6 +9952,7 @@ function mergeSurfaceVerdicts(typed: ToolGuardVerdict, expanded: ToolGuardVerdic
     : loser.signals.filter(s => OPAQUE_SIGNALS.has(s));
   const signals = [...new Set([...winner.signals, ...carried])];
   const out: ToolGuardVerdict = { ...winner, signals };
+  if (loser[derivedUnion] || signals.length > winner.signals.length) out[derivedUnion] = true;
   if (loser.severity === winner.severity && loser.matches && loser.matches.length > 0) {
     const seen = new Set((winner.matches ?? []).map(m => `${m.signal}\u0000${m.span}`));
     const extra = loser.matches.filter(m => !seen.has(`${m.signal}\u0000${m.span}`));

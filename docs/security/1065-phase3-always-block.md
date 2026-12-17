@@ -58,12 +58,13 @@ environment variable to a destination that is not that credential's issuer.
   it (DECISIONS 2026-11-26 10:16Z: no detector for unrequested posts).
 - It is a door, never a block: a variable name never mints `secret-egress`.
 
-A mixed credential hold cannot be auto-approved by matching just the action
-or one signal. Proxy or connection overrides and opaque variable assignments
+Mixed credential holds and holds combining distinct signals from derived
+surfaces require coverage of every signal for automatic approval. Proxy or connection overrides and opaque variable assignments
 invalidate destination trust. The issuer check uses host, not tenant identity.
 A leading URL variable must end the operand or precede a path, query or
 fragment delimiter. Only the Actions OIDC request URL also accepts one
-literal audience parameter containing unreserved characters.
+literal audience parameter containing unreserved characters. This exception
+is in the shared destination helper, not specific to the enforcing path.
 
 ## Known residuals (not closed by this phase)
 
@@ -80,6 +81,11 @@ literal audience parameter containing unreserved characters.
 - A disconnected producer stdout or replaced consumer stdin is not a pipeline
   route. Descriptor duplication from stdout to stderr is distinct from
   redirecting stdout away from the pipe. Only selected direct spellings are parsed.
+- Changing directory invalidates prior script writes even for absolute paths.
+- Ambient curl configuration is unknown; explicit configuration and binary
+  selector assignments invalidate issuer trust. Azure `api://` audiences can
+  still prompt for approval.
+- A direct decode pipeline must be the whole command.
 - Named decoder captures allow a simple preceding directory change, not
   arbitrary statement prefixes. Shell option parsing covers selected forms only.
 

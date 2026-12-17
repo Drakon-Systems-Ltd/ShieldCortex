@@ -1478,16 +1478,19 @@ export function credentialEgressForCommand(command: string): CredentialEgressRea
   }
   const assigned = scanAssignments(statements, pre.names);
   // Do not change the Phase 2 shadow collector's assignment semantics.
-  const opaque = assigned.opaqueTarget || statements.some(words => {
+  const opaque = assigned.opaqueTarget || [...assigned.names].some(n => CONFIG_ENV_NAMES.has(n)) || statements.some(words => {
     const cmd = words.find(w => w.role === 'command');
     if (!cmd) return false;
     const argv = words.filter(w => w === cmd || w.role === 'argument').map(wordText);
     let i = 0;
     while (i < argv.length && ['command', 'builtin'].includes(baseName(argv[i]!))) {
-      i++;
+      const wrapper = baseName(argv[i++]!);
+      if (wrapper === 'command' && argv[i] === '-p') i++;
       if (argv[i] === '--') i++;
     }
-    return i < argv.length && ['eval', 'source', '.'].includes(baseName(argv[i]!));
+    const target = baseName(argv[i] ?? '');
+    return ['eval', 'source', '.'].includes(target)
+      || (i > 0 && (ASSIGNING_BUILTINS.has(target) || target === 'printf'));
   });
   const proxyEnv = [...assigned.names].some(name => !/^no_proxy$/i.test(name) && /_proxy$/i.test(name));
   const findings: CredentialEgressFinding[] = [];
@@ -1516,7 +1519,7 @@ export function credentialEgressForCommand(command: string): CredentialEgressRea
     const foreign = (credential: string | null): boolean => !sentOnlyToIssuer(credential, dests, assigned.names);
 
     for (const u of reading.urls) {
-      // A credential-named variable anywhere in a URL operand is recorded, the
+      // A credential-named variable before the URL fragment is recorded, the
       // leading position included (its value is at least resolved and
       // contacted; the shadow mapper over-claims the same way).
       for (const cred of namesIn(wordText(u).split('#', 1)[0]!, pre.names).filter(isCredentialName)) {

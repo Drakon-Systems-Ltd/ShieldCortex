@@ -281,3 +281,20 @@ it('#1276 r2 restricts the literal audience exception to Actions OIDC', () => {
   expect(count('&audience=service@other.invalid')).toBeGreaterThan(0);
   expect(credentialEgressForCommand('curl -H "$FOO_TOKEN" "$FOO_URL&audience=service"').findings.length).toBeGreaterThan(0);
 });
+
+describe('#1276 r3', () => {
+  const issuer = (prefix: string) => credentialEgressForCommand(prefix + 'curl -H "$GITHUB_TOKEN" "$GITHUB_API_URL/user"').findings.length;
+  it.each(['command -p eval X=1; ', 'builtin -- command -p -- export X=1; ', 'command read X; ', 'builtin printf -v X a; ', 'CURL_HOME=./cfg ', 'HOME=; ', 'export XDG_CONFIG_HOME=; ', 'PATH=./bin:$PATH ', 'LD_PRELOAD= '])('unknown destination %s', prefix => expect(issuer(prefix)).toBeGreaterThan(0));
+  it.each(['command -v eval; ', 'command -V export; ', 'command ls; ', 'env echo hi; '])('no mutation %s', prefix => expect(issuer(prefix)).toBe(0));
+  const route = (before: string, after: string) => {
+    const text = before + 'python -c \'print("ok")\'' + after;
+    const start = text.indexOf('print');
+    return routedProgramSurfaces(text, [{ start, end: start + 11, plane: 'inline' }]);
+  };
+  it.each([' | sh >out <in', ' | sh >out <<<data', ' | sh >out <<EOF\nok\nEOF', ' >&11 | sh'])('disconnected %s', tail => expect(route('', tail)).toEqual([]));
+  it.each([' | sh 2<in', ' | sh 2>&1', ' 2>&1 | sh', ' |& sh'])('connected %s', tail => expect(route('', tail)).toEqual(['ok']));
+  it.each(['eval "$(', 'bash -c "$('])('redirected capture %s', prefix => expect(route(prefix, ' >out)"')).toEqual([]));
+  it('keeps empty code operand', () => expect(route("bash -c '' \"$(", ')"')).toEqual([]));
+  it.each(['"cd" d', 'builtin cd d', 'command -p cd d', '{ cd d; }'])('directory change %s', change => expect(writtenRuns('echo data > a.sh; ' + change + '; sh a.sh')).toHaveLength(0));
+  it('subshell cwd is local', () => expect(writtenRuns('echo data > a.sh; (cd d); sh a.sh')).toHaveLength(1));
+});

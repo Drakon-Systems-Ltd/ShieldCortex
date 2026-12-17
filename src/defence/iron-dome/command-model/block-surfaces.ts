@@ -102,7 +102,7 @@ export function normaliseCommandText(text: string): string {
     }
     if (quote === 'none' && c === '(' && (arithmetic || stripped.startsWith('$((', i - 1))) arithmetic++;
     if (quote === 'none' && c === ')' && arithmetic) arithmetic--;
-    if (!arithmetic && quote === 'none' && c === '<' && stripped[i + 1] === '<' && stripped[i + 2] !== '<') {
+    if (!arithmetic && quote === 'none' && c === '<' && stripped[i - 1] !== '<' && stripped[i + 1] === '<' && stripped[i + 2] !== '<') {
       // `<<DELIM`, `<<-DELIM`, `<< 'DELIM'`, `<<"DELIM"`, `<<\DELIM`.
       let j = i + 2;
       const stripTabs = stripped[j] === '-';
@@ -320,8 +320,16 @@ export function writtenRuns(text: string): { command: string; writes: Map<string
   const seen = new Set<string>();
   const runs: { command: string; writes: Map<string, ScriptWrite> }[] = [];
   for (const stmt of statementsOf(text)) {
-    if (/^\s*(?:cd|pushd|popd)(?:\s|$)/.test(stmt)) { writes.clear(); continue; }
     const parts = wordsOf(stmt.trim());
+    // A literal command prefix remains usable even with a dynamic directory.
+    const head = parts ?? wordsOf(stmt.trim().split(/[$\x60(<*?]/, 1)[0]!);
+    let k = 0;
+    while (head?.[k]?.text === '{' || /^[A-Za-z_]\w*=/.test(head?.[k]?.text ?? '')) k++;
+    while (head?.[k]?.text === 'command' || head?.[k]?.text === 'builtin') {
+      if (head[k++]!.text === 'command' && head[k]?.text === '-p') k++;
+      if (head[k]?.text === '--') k++;
+    }
+    if (['cd', 'pushd', 'popd'].includes(head?.[k]?.text ?? '')) { writes.clear(); continue; }
     if (!parts?.length) continue;
     if (parts.length === 2 && SHELLS.has(wordBase(parts[0]!.text))) {
       const key = stripDotSlash(parts[1]!.text);
@@ -378,12 +386,15 @@ function stageCommand(stage: string): string {
  * Quote-aware; stops at `;`, `&&`, `||`, a lone `&`, a newline or an
  * unbalanced `)`.
  */
-function pipedIntoNonFilter(text: string, from: number): boolean {
+function pipedIntoNonFilter(text: string, from: number, capture = false): boolean {
   let quote: string | null = null;
   let depth = 0;
   let stageStart = -1;
+  let input = true;
+  let output = true;
   const checkStage = (end: number): boolean => {
-    if (stageStart < 0) return false;
+    if (stageStart < 0) return capture && output;
+    if (!input) return false;
     const cmd = stageCommand(text.slice(stageStart, end));
     return !!cmd && !PURE_FILTERS.has(cmd);
   };
@@ -399,13 +410,19 @@ function pipedIntoNonFilter(text: string, from: number): boolean {
     if (c === '(') { depth++; continue; }
     if (c === ')') { if (depth === 0) return checkStage(i); depth--; continue; }
     if (depth > 0) continue;
-    // Descriptor duplication on stderr leaves stdout connected. A file or
-    // other descriptor replacing stdout breaks propagation to later stages.
-    if (c === '>' && text[i - 1] !== '>') {
-      const stderr = text[i - 1] === '2' && /[\s;]/.test(text[i - 2] ?? '');
-      if (!stderr && !text.startsWith('>&1', i)) return checkStage(i);
+    // Finish the entire stage before deciding whether its input is connected.
+    if ((c === '>' || c === '<') && text[i + 1] !== '(') {
+      let start = i;
+      while (start > from && /\d/.test(text[start - 1]!)) start--;
+      const explicit = start < i && (start === from || /\s/.test(text[start - 1]!));
+      const fd = explicit ? Number(text.slice(start, i)) : c === '>' ? 1 : 0;
+      const self = text[i + 1] === '&' && text[i + 2] === String(fd) && !/\d/.test(text[i + 3] ?? '');
+      if (fd === 0 && !self) input = false;
+      if (fd === 1 && !self) output = false;
+      while (text[i + 1] === c) i++;
+      if (text[i + 1] === '&') i++;
+      continue;
     }
-    if (stageStart >= 0 && c === '<' && text[i + 1] !== '(') return false;
     if (c === '\n' && stageStart >= 0 && !text.slice(stageStart, i).trim()) { stageStart = i + 1; continue; }
     if (c === '\n' || c === ';') return checkStage(i);
     if (c === '&' && text[i - 1] === '|' && i + 1 === stageStart) continue;
@@ -416,7 +433,10 @@ function pipedIntoNonFilter(text: string, from: number): boolean {
     }
     if (c === '|') {
       if (text[i + 1] === '|') return checkStage(i);
-      if (checkStage(i)) return true;
+      if (stageStart >= 0 && !input) return false;
+      if (stageStart >= 0 && checkStage(i)) return true;
+      if (!output) return false;
+      input = output = true;
       stageStart = i + (text[i + 1] === '&' ? 2 : 1);
     }
   }
@@ -474,7 +494,7 @@ function substitutionGroups(text: string): Group[] {
 /** Is the output of a substitution group executed: command position, `eval`, a shell's `-c` operand, or a shell/`source` reading a process substitution? */
 function groupOutputExecuted(text: string, g: Group): boolean {
   const prefix = text.slice(g.stmtStart, g.open).replace(/^[\s({!]+/, '');
-  const words = prefix.trim().split(/[ \t]+/).map(w => w.replace(/['"\\]/g, '')).filter(Boolean);
+  const words = prefix.trim().split(/[ \t]+/).filter(w => w && w !== '"' && w !== "'").map(w => w.replace(/['"\\]/g, ''));
   let k = 0;
   while (k < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[k]!)) k++;
   const rest = words.slice(k);
@@ -537,7 +557,8 @@ export function routedProgramSurfaces(text: string, regions: readonly ProgramReg
       pipeline = text.slice(0, r.start) + (close < 0 ? '' : text.slice(close + 1));
     }
     const routed = pipedIntoNonFilter(pipeline, producerTail(text, r))
-      || groups.some(g => g.open < r.start && r.end <= g.close && groupOutputExecuted(text, g));
+      || groups.some(g => g.open < r.start && r.end <= g.close && groupOutputExecuted(text, g)
+        && pipedIntoNonFilter(text, producerTail(text, r), true));
     if (!routed) continue;
     let body = text.slice(r.start, r.end);
     if (r.plane === 'inline' && text[r.start - 1] === '"') body = unescapeDoubleQuoted(body);
