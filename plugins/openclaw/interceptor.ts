@@ -2205,6 +2205,17 @@ function plainVerdict(v: ToolGuardVerdictLike): { verdict: ToolGuardVerdictLike;
   return { verdict: out as unknown as ToolGuardVerdictLike, partial };
 }
 
+/** #1273: a separate copy of a plain verdict for a callback that must not
+ *  change it: its fields copied, `signals` as a new array whose object
+ *  elements are copied too (shallowly). May throw on an element that cannot
+ *  be copied; the caller treats that as the callback failing. */
+function separateCopy(v: ToolGuardVerdictLike): ToolGuardVerdictLike {
+  const signals = Array.isArray(v.signals)
+    ? (v.signals as unknown[]).map(s => (s !== null && typeof s === 'object' ? { ...(s as object) } : s))
+    : v.signals;
+  return { ...v, signals } as ToolGuardVerdictLike;
+}
+
 /** One deny path's work, run by `denyWithAudit` in this order. */
 interface DenyWithAudit {
   /** The call the row is for. */
@@ -2600,7 +2611,8 @@ export function createInterceptor(
       const outcome = decision ? decision.outcome : undefined;
       if (!decision || typeof outcome !== 'string') return null;
       // A reason that cannot be read costs the explanation, not the decision,
-      // except for a pre-clear: that is never released without one.
+      // except for a pre-clear, which is then no broker decision: the broker
+      // never releases a call without its reason.
       let reason: string;
       try {
         reason = String(decision.reason);
@@ -2930,26 +2942,26 @@ export function createInterceptor(
     // left exactly as it was.
     let final = false;
     let verdictPartial = false;
-    /** `subject` (the verdict by default) as a plain copy, its deciding fields
-     *  as first read, when it is final with `decisionOf(decision)` as its
-     *  decision; else null (not known to be final: nothing changes). */
-    const finalCopy = (decisionOf: (d: unknown) => unknown = d => d, subject: ToolGuardVerdictLike = v): ToolGuardVerdictLike | null => {
+    /** `subject` as a plain copy, its deciding fields as first read, when it
+     *  is final with `decisionOf(decision)` as its decision; else null (not
+     *  known to be final, or no verdict at all: nothing changes). */
+    const finalCopy = (subject: ToolGuardVerdictLike | undefined, decisionOf: (d: unknown) => unknown = d => d): ToolGuardVerdictLike | null => {
       let decision: unknown;
       let severity: unknown;
       let signals: unknown;
       try {
-        ({ decision, severity, signals } = subject);
+        ({ decision, severity, signals } = subject as ToolGuardVerdictLike);
         if (!isFinalShape(decisionOf(decision), severity, signals, context.requireApproval)) return null;
         if (Array.isArray(signals)) signals = [...signals];
       } catch { return null; }
-      const copy = plainVerdict(subject);
+      const copy = plainVerdict(subject as ToolGuardVerdictLike);
       const out = { ...copy.verdict, decision, severity, signals } as ToolGuardVerdictLike;
       if (!isFinalShape(decisionOf(out.decision), out.severity, out.signals, context.requireApproval)) return null;
       verdictPartial = verdictPartial || copy.partial;
       return out;
     };
     const settle = (): void => {
-      const out = finalCopy();
+      const out = finalCopy(v);
       final = out !== null;
       if (out) v = out;
     };
@@ -2968,15 +2980,19 @@ export function createInterceptor(
       try {
         vetting = await vettingRuntime.vet(context.toolName, context.arguments || {}, actionGuardCfg.packageVetting);
         if (vetting) {
-          const vetted = vettingRuntime.apply(v, vetting);
+          // #1273: a verdict that is already final is handed to `apply` only
+          // as its own separate copy, so nothing `apply` does to its argument
+          // reaches the verdict that stands.
+          const vetted = vettingRuntime.apply(final ? separateCopy(v) : v, vetting);
           if (!final) {
             v = vetted;
             settle();
           } else {
             // #1273: a verdict that is already final is replaced only by a
-            // readable final copy of the vetted one. Anything else keeps the
-            // final verdict as it was, and the replacement is not read again.
-            const out = finalCopy(undefined, vetted);
+            // readable final copy of the vetted one. Anything else (including
+            // no verdict) keeps the final verdict as it was, and the
+            // replacement is not read again.
+            const out = finalCopy(vetted);
             if (out) {
               v = out;
             } else {
@@ -3045,7 +3061,7 @@ export function createInterceptor(
         // the warning is best-effort. The evidence and its order are unchanged.
         let escFinal = final;
         if (!escFinal) {
-          const out = finalCopy(() => esc.decision);
+          const out = finalCopy(v, () => esc.decision);
           if (out) { v = out; escFinal = true; }
         }
         if (escFinal) {
