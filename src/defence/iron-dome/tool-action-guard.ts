@@ -9815,6 +9815,7 @@ function withBlockListSurfaces(
 export function mergeGateReplays<T>(
   v: ToolGuardVerdict, surfaces: readonly T[], evaluate: (surface: T) => ToolGuardVerdict,
 ): ToolGuardVerdict {
+  const typed = new Set(v.signals);
   let out = v;
   for (const s of surfaces.slice(0, BLOCK_SURFACE_MAX)) {
     let sv: ToolGuardVerdict;
@@ -9823,7 +9824,7 @@ export function mergeGateReplays<T>(
       const winner = outranks(sv, out) ? sv : out;
       const original = new Set(winner.signals);
       const merged = mergeSurfaceVerdicts(out, sv);
-      if (out[derivedUnion] || sv[derivedUnion] || merged.signals.some(s => !original.has(s))) {
+      if (out[derivedUnion] || sv[derivedUnion] || merged.signals.some(sig => !original.has(sig) || !typed.has(sig))) {
         merged[derivedUnion] = true;
       }
       out = merged;

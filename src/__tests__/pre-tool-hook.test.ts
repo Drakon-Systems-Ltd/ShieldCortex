@@ -170,11 +170,29 @@ describe('pre-tool hook — WS1 enforce-by-default on Claude Code', () => {
   });
 
   it('#1276 r3 requires full grant coverage on derived ties', async () => {
-    const command = 'sudo systemctl stop nginx; ' + ["cron", "tab -r"].join("''");
+    const command = 'sudo systemctl stop nginx; ' + ['cron', 'tab -r'].join("''");
     writeActionGuardConfig({ autoApprove: ['scheduler'] });
     expect(decisionOf((await runHook(bashCall(command))).stdout).permissionDecision).toBe('ask');
     writeActionGuardConfig({ autoApprove: ['modify-scheduler', 'privilege-escalation', 'stop-process-or-service'] });
     expect((await runHook(bashCall(command))).stdout).toBe('');
+  });
+
+  it.each(['privilege-escalation', 'modify-scheduler'])('#1276 r5 hook %s', async grant => {
+    const root = path.join(tempHome, 'duplicate-fixture');
+    const dir = path.join(root, 'defence', 'iron-dome');
+    fs.mkdirSync(dir, { recursive: true });
+    const core = pathToFileURL(path.resolve(__dirname, '../../dist/defence/iron-dome/tool-action-guard.js')).href;
+    fs.writeFileSync(path.join(dir, 'tool-action-guard.js'), [
+      'import { evaluateToolCall as evaluate } from ' + JSON.stringify(core) + ';',
+      'export function evaluateToolCall() {',
+      '  return evaluate("Bash", { command: "s" + String.fromCharCode(39,39) + "udo $(cat cmd.txt)" }, undefined, {',
+      '    resolveScriptSource: p => p === "cmd.txt" ? ["cron", "tab -r"].join("") : null,',
+      '  });',
+      '}',
+    ].join('\n'));
+    const run = () => runHook(bashCall('sudo true'), { SHIELDCORTEX_DIST_ROOT: root });
+    writeActionGuardConfig({ autoApprove: [grant] });
+    expect(decisionOf((await run()).stdout).permissionDecision).toBe('ask');
   });
 
   it('#1276 r4 duplicate prior signals require full hook coverage', async () => {

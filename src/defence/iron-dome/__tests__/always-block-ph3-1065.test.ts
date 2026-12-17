@@ -280,3 +280,11 @@ it('#1276 r4 distinct reasons despite duplicates', async () => {
   expect(mixed.signals).toEqual(['one', 'two']);
   expect(Reflect.get(mixed, Symbol.for('shieldcortex.guard.derivedUnion'))).toBe(true);
 });
+
+it.each([["s''udo", true], ['sudo', false]] as const)('#1276 r5 marker %s', (prefix, expected) => {
+  const v = evaluateToolCall('Bash', { command: prefix + ' $(cat cmd.txt)' }, undefined, {
+    resolveScriptSource: p => p === 'cmd.txt' ? ['cron', 'tab -r'].join('') : null,
+  });
+  expect(v.signals).toEqual(expect.arrayContaining(['modify-scheduler', 'privilege-escalation']));
+  expect(!!Reflect.get(v, Symbol.for('shieldcortex.guard.derivedUnion'))).toBe(expected);
+});

@@ -217,3 +217,21 @@ it('#1276 r4 duplicate prior signals still require full coverage', async () => {
   expect(await outcome(interceptor({ autoApprove: ['two'] }, evaluate).i, call)).toBe('asked');
   expect(await outcome(interceptor({ autoApprove: ['one', 'two'] }, evaluate).i, call)).toBe('released');
 });
+
+it.each(['privilege-escalation', 'modify-scheduler'])('#1276 r5 interceptor %s', async grant => {
+  const command = "s''udo $(cat cmd.txt)";
+  const evaluate = () => evaluateToolCall('Bash', { command }, undefined, {
+    resolveScriptSource: p => p === 'cmd.txt' ? ['cron', 'tab -r'].join('') : null,
+  });
+  const i = interceptor({ autoApprove: [grant] }, evaluate).i;
+  expect(await outcome(i, { tool: 'Bash', args: { command } })).toBe('asked');
+});
+
+it('#1276 r5 plain file substitution keeps existing grant behaviour', async () => {
+  const command = 'sudo $(cat cmd.txt)';
+  const evaluate = () => evaluateToolCall('Bash', { command }, undefined, {
+    resolveScriptSource: p => p === 'cmd.txt' ? ['cron', 'tab -r'].join('') : null,
+  });
+  const i = interceptor({ autoApprove: ['modify-scheduler'] }, evaluate).i;
+  expect(await outcome(i, { tool: 'Bash', args: { command } })).toBe('released');
+});

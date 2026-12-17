@@ -32,7 +32,9 @@ any interpreter: those are treated as consumers that may run what they read.
 ### env-credential-egress (red-team row env-secret-to-url)
 
 `credentialEgressForCommand` in `command-model/effects.ts` is a separate
-enforcing reading; the Phase 2 shadow record is unchanged. It raises the
+enforcing reading. The Phase 2 observer remains non-enforcing, but the
+shared selector list can change the reason recorded in shadow mode.
+The enforcing check raises the
 approval-tier signal `env-credential-egress` (require_approval / dangerous,
 action `network_egress`) when a curl/wget statement sends a credential-named
 environment variable to a destination that is not that credential's issuer.
@@ -130,3 +132,5 @@ The frozen corpus (`__tests__/fixtures/adr002/phase3.ts`) moves 11 rows from
 `__tests__/always-block-ph3-1065.test.ts` (misses fail on origin/main; controls
 return the same verdict on origin/main and on this change) and the unit tests
 in `command-model/__tests__/block-surfaces.test.ts`.
+
+Equivalent device spellings beyond `/dev/stdout` and `/dev/fd/1` are not modelled.

@@ -1498,7 +1498,7 @@ export function credentialEgressForCommand(command: string): CredentialEgressRea
     }
     if (target === 'hash') return !!arg && arg.startsWith('-p');
     return ['eval', 'source', '.'].includes(target)
-      || (i > 0 && (ASSIGNING_BUILTINS.has(target) || (target === 'printf' && arg === '-v')));
+      || (i > 0 && (ASSIGNING_BUILTINS.has(target) || (target === 'printf' && arg?.startsWith('-v') === true)));
   });
   const proxyEnv = [...assigned.names].some(name => !/^no_proxy$/i.test(name) && /_proxy$/i.test(name));
   const findings: CredentialEgressFinding[] = [];

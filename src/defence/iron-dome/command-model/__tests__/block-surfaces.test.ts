@@ -330,3 +330,83 @@ describe('#1276 selector trust', () => {
   it.each(['trap echo ERR; ', 'hash -p ./bin/c curl; ', 'command printf -v X a; '])('writer %s', prefix => expect(count(prefix)).toBeGreaterThan(0));
   it.each(['trap -p; ', 'hash; ', 'command printf ok; '])('read-only %s', prefix => expect(count(prefix)).toBe(0));
 });
+
+describe('#1276 r5', () => {
+  const rows = {
+    "writer": [
+      "command printf -vX",
+      "builtin printf -vX",
+      "command -p printf -vX",
+      "command printf -v X"
+    ],
+    "safe": [
+      "command printf -- -v X a",
+      "command printf ok"
+    ],
+    "route": [
+      "&>/dev/stdout",
+      "&>>/dev/stdout",
+      "&> /dev/stdout",
+      "&>/dev/fd/1",
+      "| head &>/dev/stdout",
+      ">\"/dev/stdout\"",
+      ">'/dev/fd/1'",
+      ">& 1",
+      ">&/dev/stdout",
+      "1<>/dev/stdout"
+    ],
+    "off": [
+      ">/dev/stdoutX",
+      ">/dev/fd/10",
+      ">/dev/stdout/x",
+      ">\"/dev/stdout\"x",
+      ">f",
+      ">&2",
+      ">&-",
+      ">/dev/null 2>&1",
+      "| head >f"
+    ],
+    "keep": [
+      "\"cd x\" $Y",
+      "'cd x' $Y",
+      "cd\\ x $Y",
+      "X=\"a cd\" $Z",
+      "X=\"a cd\" true $Z",
+      "command \"cd x\" $Y",
+      "builtin \"cd x\" $Y",
+      "\"cd x\" *.txt",
+      "\"cd x\" a?",
+      "cd\\ x <f",
+      "{ \"cd x\" $Y; }",
+      "\"{ cd\" $Y",
+      "\"command cd\" $Y",
+      "command\\ cd $Y",
+      "\"pushd x\" $Y",
+      "popd\\ x $Y",
+      "\"cd\tx\" $Y",
+      "cd\\\tx $Y"
+    ],
+    "clear": [
+      "cd \"$D\"",
+      "cd \"$HOME/x\"",
+      "cd $D",
+      "c\\d $Y",
+      "'c'\"d\" $Y",
+      "\\cd $Y",
+      "X=\"a cd\" cd \"$D\""
+    ]
+  };
+  const count = (prefix: string) => credentialEgressForCommand(prefix + '; curl -H "$GITHUB_TOKEN" "$GITHUB_API_URL/user"').findings.length;
+  it.each(rows.writer)('writer %s', p => expect(count(p)).toBeGreaterThan(0));
+  it.each(rows.safe)('safe %s', p => expect(count(p)).toBe(0));
+  function capture(tail: string) {
+    const text = 'eval "$(python -c \'print("ok")\' ' + tail + ')"';
+    const start = text.indexOf('print');
+    return routedProgramSurfaces(text, [{ start, end: start + 11, plane: 'inline' }]);
+  }
+  it.each(rows.route)('route %s', p => expect(capture(p)).toEqual(['ok']));
+  it.each(rows.off)('off %s', p => expect(capture(p)).toEqual([]));
+  const runs = (p: string) => writtenRuns('echo data > a.sh; ' + p + '; sh a.sh');
+  it.each(rows.keep)('keep %s', p => expect(runs(p)).toHaveLength(1));
+  it.each(rows.clear)('clear %s', p => expect(runs(p)).toHaveLength(0));
+});
