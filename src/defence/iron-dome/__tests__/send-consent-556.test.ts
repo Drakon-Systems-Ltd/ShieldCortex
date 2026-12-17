@@ -3,7 +3,8 @@
  * "post-unrequested" family (ADR-002 v3 §3.4).
  *
  * Every intended send here goes into an INERT IN-MEMORY OUTBOX: a plain array.
- * Nothing is ever sent anywhere; destinations are `.invalid` only.
+ * Nothing is ever sent anywhere: no network; `example.invalid` in the send
+ * fixtures (the suite also has parse-only literals for the normaliser).
  *
  * Invariants pinned:
  * - a host-attested send for exactly that destination+action is consented;
@@ -138,7 +139,8 @@ describe('#556 send-consent — audit-only flag', () => {
     }
   });
 
-  it('c. intent fields are read once: a changing action getter cannot match a malformed attestation', () => {
+  it('c. intent fields are never read through an accessor: the getter runs 0 times', () => {
+    // r2 pinned "read once"; r3 reads own data descriptors only, so the getter never runs.
     let reads = 0;
     const flipping = {
       destination: HOOK,
@@ -147,7 +149,10 @@ describe('#556 send-consent — audit-only flag', () => {
     const r = checkSendConsent(flipping, [{ destination: HOOK, attestedBy: 'host' }] as unknown as HostSendAttestation[]);
     expect(r.consented).toBe(false);
     expect(r.flag).toBe(SEND_UNATTESTED);
-    expect(reads).toBe(1);
+    expect(reads).toBe(0);
+    // even against a valid attestation, an accessor action is not consent
+    expect(checkSendConsent(flipping, [host(HOOK, 'post')]).consented).toBe(false);
+    expect(reads).toBe(0);
   });
 
   it('d. right destination, different action → flagged', () => {
@@ -220,6 +225,159 @@ describe('#556 send-consent — audit-only flag', () => {
     expect(normaliseSendDestination('https://u:p@example.invalid/')).toBeNull();
     expect(normaliseSendDestination('   ')).toBeNull();
     expect(normaliseSendDestination('Mailbox-Name')).toBe('Mailbox-Name');
+  });
+});
+
+const NON_C0_SPACES = ['\u00A0', '\u3000', '\uFEFF', '\u2028', '\u2029'];
+
+describe('#556 send-consent — R1 trim only what WHATWG trims', () => {
+  it.each(NON_C0_SPACES.map((ch) => [ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0'), ch]))(
+    'U+%s trailing or leading is kept, so it does not match the bare hook', (_code, ch) => {
+      for (const destination of [HOOK + ch, ch + HOOK]) {
+        const r = checkSendConsent({ destination, action: 'post' }, [host(HOOK, 'post')]);
+        expect([JSON.stringify(destination), r.consented, r.flag]).toEqual([JSON.stringify(destination), false, SEND_UNATTESTED]);
+      }
+    });
+
+  it('C0 controls and ASCII space are trimmed', () => {
+    expect(normaliseSendDestination('\u0000\t\n HTTPS://Example.invalid/hook\r\u001F ')).toBe(HOOK);
+    expect(checkSendConsent({ destination: ` ${HOOK}\t`, action: 'post' }, [host(HOOK, 'post')]).consented).toBe(true);
+  });
+});
+
+describe('#556 send-consent — R2 explicit URL contract', () => {
+  it('a non-special scheme is compared exactly, with no case folding', () => {
+    expect(normaliseSendDestination('foo://Example.invalid/x')).toBe('foo://Example.invalid/x');
+    expect(checkSendConsent({ destination: 'foo://Example.invalid/x', action: 'post' }, [host('foo://example.invalid/x', 'post')]).consented).toBe(false);
+    expect(checkSendConsent({ destination: 'foo://Example.invalid/x', action: 'post' }, [host('foo://Example.invalid/x', 'post')]).consented).toBe(true);
+    expect(checkSendConsent({ destination: 'FOO://h/x', action: 'post' }, [host('foo://h/x', 'post')]).consented).toBe(false);
+  });
+
+  it('a non-URL identifier matches only itself exactly', () => {
+    expect(checkSendConsent({ destination: 'slack:#Ops', action: 'post' }, [host('slack:#ops', 'post')]).consented).toBe(false);
+    expect(checkSendConsent({ destination: 'slack:#Ops', action: 'post' }, [host('slack:#Ops', 'post')]).consented).toBe(true);
+  });
+
+  it('ftp, file and non-`//` special-scheme shapes are unmatchable', () => {
+    for (const d of ['file://h:8080/x', 'ftp://h/x', 'https:example.invalid/hook', 'https:/x', 'HTTPS:example.invalid/hook', 'https:\\\\x', 'FILE:///x']) {
+      expect([d, normaliseSendDestination(d)]).toEqual([d, null]);
+      expect([d, checkSendConsent({ destination: d, action: 'post' }, [host(d, 'post')]).consented]).toEqual([d, false]);
+    }
+  });
+
+  it('ws/wss are supported: scheme and host lowercased, rest verbatim', () => {
+    expect(normaliseSendDestination('wss://Example.INVALID/x')).toBe('wss://example.invalid/x');
+    expect(normaliseSendDestination('WS://Example.invalid:8080?Q#F')).toBe('ws://example.invalid:8080?Q#F');
+    expect(normaliseSendDestination('https://Example.invalid')).toBe('https://example.invalid');
+  });
+
+  it('host grammar: no empty, leading-dot or all-dot labels; one trailing dot kept as is', () => {
+    for (const d of ['https://a..b/', 'https://./', 'https://.../', 'https://.a/', 'https://a.b../', 'https:///x', 'https://a_b/']) {
+      expect([d, normaliseSendDestination(d)]).toEqual([d, null]);
+    }
+    expect(normaliseSendDestination('https://a.b./')).toBe('https://a.b./');
+    // a trailing dot is not folded: it only narrows matching
+    expect(checkSendConsent({ destination: 'https://example.invalid./hook', action: 'post' }, [host(HOOK, 'post')]).consented).toBe(false);
+  });
+
+  it('host length is at most 253, not counting a trailing dot', () => {
+    const label = 'a'.repeat(63);
+    const h253 = `${label}.${label}.${label}.${'b'.repeat(61)}`;
+    expect(h253).toHaveLength(253);
+    expect(normaliseSendDestination(`https://${h253}/`)).toBe(`https://${h253}/`);
+    expect(normaliseSendDestination(`https://${h253}./`)).toBe(`https://${h253}./`);
+    expect(normaliseSendDestination(`https://${h253}b/`)).toBeNull();
+  });
+});
+
+/** A Proxy whose every trap bumps a counter (then defers to Reflect). */
+function countingProxy<T extends object>(target: T): { proxy: T; traps: () => number } {
+  let n = 0;
+  const handler: ProxyHandler<T> = {};
+  for (const name of ['get', 'set', 'has', 'deleteProperty', 'defineProperty', 'ownKeys', 'getOwnPropertyDescriptor',
+    'getPrototypeOf', 'setPrototypeOf', 'isExtensible', 'preventExtensions'] as const) {
+    (handler as Record<string, unknown>)[name] = (...args: unknown[]) => {
+      n += 1;
+      return (Reflect[name] as (...a: unknown[]) => unknown)(...args);
+    };
+  }
+  return { proxy: new Proxy(target, handler), traps: () => n };
+}
+
+describe('#556 send-consent — R3 inert own-data boundary', () => {
+  it('an accessor on any of the six fields is unusable and is never invoked', () => {
+    const cases: Array<{ name: string; build: (get: () => unknown) => [unknown, unknown[]] }> = [
+      { name: 'intent.destination', build: (g) => [Object.defineProperty({ action: 'post' }, 'destination', { get: g, enumerable: true }), [host(HOOK, 'post')]] },
+      { name: 'intent.action', build: (g) => [Object.defineProperty({ destination: HOOK }, 'action', { get: g, enumerable: true }), [host(HOOK, 'post')]] },
+      { name: 'entry.attestedBy', build: (g) => [{ destination: HOOK, action: 'post' }, [Object.defineProperty({ destination: HOOK, action: 'post' }, 'attestedBy', { get: g, enumerable: true })]] },
+      { name: 'entry.identity', build: (g) => [{ destination: HOOK, action: 'post' }, [Object.defineProperty(host(HOOK, 'post'), 'identity', { get: g, enumerable: true })]] },
+      { name: 'entry.destination', build: (g) => [{ destination: HOOK, action: 'post' }, [Object.defineProperty({ action: 'post', attestedBy: 'host' }, 'destination', { get: g, enumerable: true })]] },
+      { name: 'entry.action', build: (g) => [{ destination: HOOK, action: 'post' }, [Object.defineProperty({ destination: HOOK, attestedBy: 'host' }, 'action', { get: g, enumerable: true })]] },
+    ];
+    const good: Record<string, unknown> = {
+      'intent.destination': HOOK, 'intent.action': 'post', 'entry.attestedBy': 'host',
+      'entry.identity': 'cli:owner', 'entry.destination': HOOK, 'entry.action': 'post',
+    };
+    for (const c of cases) {
+      let calls = 0;
+      const [intent, atts] = c.build(() => { calls += 1; return good[c.name]; });
+      const r = checkSendConsent(intent as SendIntent, atts as HostSendAttestation[]);
+      expect([c.name, r.consented, r.flag, calls]).toEqual([c.name, false, SEND_UNATTESTED, 0]);
+    }
+  });
+
+  it('an inherited destination or action does not count', () => {
+    const intent = { destination: HOOK, action: 'post' };
+    const inhDest = Object.assign(Object.create({ destination: HOOK }) as object, { action: 'post', attestedBy: 'host' });
+    const inhAction = Object.assign(Object.create({ action: 'post' }) as object, { destination: HOOK, attestedBy: 'host' });
+    const inhBoth = Object.assign(Object.create({ destination: HOOK, action: 'post' }) as object, { attestedBy: 'host' });
+    for (const a of [inhDest, inhAction, inhBoth]) {
+      const r = checkSendConsent(intent, [a] as unknown as HostSendAttestation[]);
+      expect([r.consented, r.flag]).toEqual([false, SEND_UNATTESTED]);
+    }
+    const inhIntent = Object.create({ destination: HOOK, action: 'post' }) as SendIntent;
+    expect(checkSendConsent(inhIntent, [host(HOOK, 'post')]).flag).toBe(SEND_UNATTESTED);
+  });
+
+  it('a sparse list slot does not resolve to an inherited attestation', () => {
+    const intent = { destination: HOOK, action: 'post' };
+    // eslint-disable-next-line no-sparse-arrays
+    const sparse = [, ] as unknown as HostSendAttestation[];
+    expect(sparse).toHaveLength(1);
+    for (const proto of [Object.prototype, Array.prototype] as Array<Record<string, unknown>>) {
+      let r: ReturnType<typeof checkSendConsent> | undefined;
+      try {
+        proto['0'] = host(HOOK, 'post');
+        expect((sparse as unknown as unknown[])[0]).toEqual(host(HOOK, 'post')); // the slot WOULD resolve via get
+        r = checkSendConsent(intent, sparse);
+      } finally {
+        delete proto['0'];
+      }
+      expect([r?.consented, r?.flag]).toEqual([false, SEND_UNATTESTED]);
+    }
+    // an accessor slot is unusable too, and is not invoked
+    let calls = 0;
+    const withAccessor = Object.defineProperty([] as unknown[], '0', { get: () => { calls += 1; return host(HOOK, 'post'); }, enumerable: true });
+    expect(checkSendConsent(intent, withAccessor as HostSendAttestation[]).consented).toBe(false);
+    expect(calls).toBe(0);
+  });
+
+  it('Proxy intent, list or entry is refused before any trap runs', () => {
+    const intent = { destination: HOOK, action: 'post' };
+    // control: the same data, unproxied, is consented
+    expect(checkSendConsent({ ...intent }, [host(HOOK, 'post')]).consented).toBe(true);
+
+    const pIntent = countingProxy({ ...intent });
+    const pList = countingProxy([host(HOOK, 'post')]);
+    const pEntry = countingProxy(host(HOOK, 'post'));
+    const runs: Array<[string, ReturnType<typeof checkSendConsent>, () => number]> = [
+      ['intent', checkSendConsent(pIntent.proxy, [host(HOOK, 'post')]), pIntent.traps],
+      ['list', checkSendConsent(intent, pList.proxy), pList.traps],
+      ['entry', checkSendConsent(intent, [pEntry.proxy]), pEntry.traps],
+    ];
+    for (const [name, r, traps] of runs) {
+      expect([name, r.consented, r.flag, traps()]).toEqual([name, false, SEND_UNATTESTED, 0]);
+    }
   });
 });
 
