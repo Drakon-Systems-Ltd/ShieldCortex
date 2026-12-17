@@ -460,9 +460,9 @@ describe('#556 send-consent — r3 fold', () => {
   });
 
   it('F2. a special URL the WHATWG parser rejects is unmatchable', () => {
-    // Dropped from the brief's list: `https://xn--a.invalid/hook` — this
-    // runtime's parser accepts it (URL.canParse is true), so it is matched
-    // lexically; see the module header.
+    // Dropped from the brief's list: `https://xn--a.invalid/hook`. Node 22's
+    // parser rejects it but Node 24+ accepts it (URL.canParse is true there),
+    // so its result depends on the CI matrix leg; see the module header.
     for (const d of ['https://1.2.3.999/hook', 'https://1.2.3.4.5/hook']) {
       expect([d, normaliseSendDestination(d)]).toEqual([d, null]);
       const r = checkSendConsent({ destination: d, action: 'post' }, [host(d, 'post')]);

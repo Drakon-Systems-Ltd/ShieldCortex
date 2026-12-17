@@ -38,8 +38,10 @@
  *   parser (`URL.canParse`), or it is unmatchable — for example an invalid
  *   IPv4 host such as `1.2.3.999`. This is a validity check only: the parser's
  *   serialisation is never compared or returned. Hosts are otherwise checked
- *   only by the grammar above; the parser here does not reject every invalid
- *   IDNA A-label (`xn--a` parses), so such a host is matched lexically.
+ *   only by the grammar above. Whether the parser rejects an invalid IDNA
+ *   A-label depends on the Node version (`xn--a` is rejected on Node 22 and
+ *   accepted on Node 24+); where it is accepted, such a host is matched
+ *   lexically, exactly like any other host.
  * - A special scheme spelled with embedded tab, LF or CR (`ht\ttps:`), which
  *   a WHATWG parser would strip and then recognise, is unmatchable.
  * - Every other string (no scheme, or a non-special scheme such as `foo:`,
