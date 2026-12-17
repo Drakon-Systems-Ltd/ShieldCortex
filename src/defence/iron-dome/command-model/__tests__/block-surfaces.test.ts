@@ -298,3 +298,35 @@ describe('#1276 r3', () => {
   it.each(['"cd" d', 'builtin cd d', 'command -p cd d', '{ cd d; }'])('directory change %s', change => expect(writtenRuns('echo data > a.sh; ' + change + '; sh a.sh')).toHaveLength(0));
   it('subshell cwd is local', () => expect(writtenRuns('echo data > a.sh; (cd d); sh a.sh')).toHaveLength(1));
 });
+
+describe('#1276 r4', () => {
+  const route = (text: string) => {
+    const start = text.indexOf('print');
+    return routedProgramSurfaces(text, [{ start, end: start + 11, plane: 'inline' }]);
+  };
+  const program = 'python -c \'print("ok")\'';
+  it.each([' | head -n1', ' | grep ok', ' | sort', ' >/dev/stdout', ' >/dev/fd/1', ' >>/dev/stdout', ' <>f'])('capture %s', tail => {
+    expect(route('eval "$(' + program + tail + ')"')).toEqual(['ok']);
+  });
+  it.each(['bash -c "$(', '"$(', 'source <('])('filter %s', prefix => {
+    expect(route(prefix + program + ' | head)' + (prefix.includes('"') ? '"' : ''))).toEqual(['ok']);
+  });
+  it.each([' | sh &>out <in', ' | sh >|out <in', ' >|out | sh', ' &>out | sh', ' | head >out'])('disconnect %s', tail => {
+    expect(route('eval "$(' + program + tail + ')"')).toEqual([]);
+  });
+  it.each(['cd "$D"', 'cd "$HOME/x"', 'cd $D', 'command -p -- cd "$D"'])('cwd %s', change => {
+    expect(writtenRuns('echo data > a.sh; ' + change + '; sh a.sh')).toHaveLength(0);
+  });
+  it('here-string is not a heredoc', () => {
+    expect(normaliseCommandText("cat <<<tag\na''b")).toBe("cat <<<tag\nab");
+  });
+});
+
+describe('#1276 selector trust', () => {
+  const count = (prefix: string) => credentialEgressForCommand(prefix + 'curl -H "$GITHUB_TOKEN" "$GITHUB_API_URL/user"').findings.length;
+  it.each(['OPENSSL_CONF', 'OPENSSL_MODULES', 'OPENSSL_ENGINES', 'DYLD_FALLBACK_LIBRARY_PATH', 'DYLD_FRAMEWORK_PATH'])('selector %s', key => {
+    expect(count(key + '=x ')).toBeGreaterThan(0);
+  });
+  it.each(['trap echo ERR; ', 'hash -p ./bin/c curl; ', 'command printf -v X a; '])('writer %s', prefix => expect(count(prefix)).toBeGreaterThan(0));
+  it.each(['trap -p; ', 'hash; ', 'command printf ok; '])('read-only %s', prefix => expect(count(prefix)).toBe(0));
+});

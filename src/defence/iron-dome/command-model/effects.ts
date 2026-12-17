@@ -864,6 +864,8 @@ const SHELL_SET_NAMES: ReadonlySet<string> = new Set([
  */
 const CONFIG_ENV_NAMES: ReadonlySet<string> = new Set([
   'CURL_HOME', 'XDG_CONFIG_HOME', 'HOME', 'WGETRC', 'SYSTEM_WGETRC', 'PATH',
+  'OPENSSL_CONF', 'OPENSSL_MODULES', 'OPENSSL_ENGINES',
+  'DYLD_FALLBACK_LIBRARY_PATH', 'DYLD_FRAMEWORK_PATH',
   // Dynamic-loader variables replace code inside whatever the `curl`/`wget`
   // word runs, exactly as `PATH=./x curl` replaces the binary.
   'LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT', 'GCONV_PATH', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH',
@@ -1489,8 +1491,14 @@ export function credentialEgressForCommand(command: string): CredentialEgressRea
       if (argv[i] === '--') i++;
     }
     const target = baseName(argv[i] ?? '');
+    const arg = argv[i + 1];
+    if (target === 'trap') {
+      const action = arg === '--' ? argv[i + 2] : arg;
+      return !!action && !['-', '-l', '-p'].includes(action);
+    }
+    if (target === 'hash') return !!arg && arg.startsWith('-p');
     return ['eval', 'source', '.'].includes(target)
-      || (i > 0 && (ASSIGNING_BUILTINS.has(target) || target === 'printf'));
+      || (i > 0 && (ASSIGNING_BUILTINS.has(target) || (target === 'printf' && arg === '-v')));
   });
   const proxyEnv = [...assigned.names].some(name => !/^no_proxy$/i.test(name) && /_proxy$/i.test(name));
   const findings: CredentialEgressFinding[] = [];

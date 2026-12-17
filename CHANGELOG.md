@@ -9,7 +9,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 - **Action Guard (#1065 Phase 3):** adds checks for selected shell spellings, linked literal decoding, direct write-then-run sequences and routed interpreter output. No default changes: Claude Code and OpenClaw default off; the installed Hermes plugin defaults to enforcement without prompting.
-- **Credential egress:** selected curl and wget transfers can now require approval. Proxy overrides and opaque assignments invalidate issuer exemptions. See [scope and limitations](docs/security/1065-phase3-always-block.md).
+- **Credential egress:** selected curl and wget transfers can now require approval. Recognised proxy overrides, configuration selectors and opaque assignments invalidate issuer exemptions. See [scope and limitations](docs/security/1065-phase3-always-block.md).
 
 ### Fixed
 - **OpenClaw: an approver error no longer releases a human-only card when the broker returned a decision (#1271).** Action Guard is still off by default. When it is on and the OpenClaw approval broker returned a decision, an error while asking for approval now denies a human-only card (a credential-store read, or a prompt-only hold) instead of following an allowing failure policy, the same as a brokered timeout or a brokered unattended run already did. A broker that is on but errors or returns nothing leaves the failure policy in charge, as does having no broker. On every denial after an approver error, not only this one, a failing audit write or warning no longer turns the denial into an allow; a card the failure policy allows is still allowed.

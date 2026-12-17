@@ -59,14 +59,21 @@ environment variable to a destination that is not that credential's issuer.
 - It is a door, never a block: a variable name never mints `secret-egress`.
 
 Mixed credential holds and holds combining distinct signals from derived
-surfaces require coverage of every signal for automatic approval. Proxy or connection overrides and opaque variable assignments
+surfaces require coverage of every signal for automatic approval. Recognised proxy or connection overrides and opaque variable assignments
 invalidate destination trust. The issuer check uses host, not tenant identity.
 A leading URL variable must end the operand or precede a path, query or
 fragment delimiter. Only the Actions OIDC request URL also accepts one
 literal audience parameter containing unreserved characters. This exception
 is in the shared destination helper, not specific to the enforcing path.
 
+The internal symbol marking new reasons from gate replays is carried in
+process, not in JSON. File substitution alone does not set this marker.
+
 ## Known residuals (not closed by this phase)
+
+- A PATH export before an otherwise legitimate GitHub API token request
+  can prompt for approval. Other same-shell hooks and selectors such as
+  `mapfile -C` callbacks and `enable -f` are not modelled.
 
 - Variable userinfo alone is covered by the query retry only with a bare
   question mark. That retry excludes uppercase schemes, newlines and extra
@@ -82,7 +89,7 @@ is in the shared destination helper, not specific to the enforcing path.
   route. Descriptor duplication from stdout to stderr is distinct from
   redirecting stdout away from the pipe. Only selected direct spellings are parsed.
 - Changing directory invalidates prior script writes even for absolute paths.
-- Ambient curl configuration is unknown; explicit configuration and binary
+- Ambient curl configuration is unknown; recognised configuration and binary
   selector assignments invalidate issuer trust. Azure `api://` audiences can
   still prompt for approval.
 - A direct decode pipeline must be the whole command.

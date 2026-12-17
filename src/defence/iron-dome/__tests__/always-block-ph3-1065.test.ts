@@ -271,3 +271,12 @@ it('#1276 r2 does not let repeated writes consume all classes', () => {
 it.each([0xe0020, 0xe0100, 0x1d173])('#1276 r2 astral %s', cp => {
   expectRootWipeBlock(DEL[0] + String.fromCodePoint(cp) + DEL[1] + ' -rf /');
 });
+
+it('#1276 r4 distinct reasons despite duplicates', async () => {
+  const { mergeGateReplays } = await import('../tool-action-guard.js');
+  const held = evaluateToolCall('Bash', { command: 'sudo true' });
+  const prior = { ...held, signals: ['one', 'one'] };
+  const mixed = mergeGateReplays(prior, [1], () => ({ ...held, signals: ['two'] }));
+  expect(mixed.signals).toEqual(['one', 'two']);
+  expect(Reflect.get(mixed, Symbol.for('shieldcortex.guard.derivedUnion'))).toBe(true);
+});

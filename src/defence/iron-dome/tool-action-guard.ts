@@ -83,6 +83,7 @@ export interface PersistenceLiftOrigin {
   matches?: ToolGuardVerdict['matches'];
 }
 
+/** @internal In-process marker; not a public signal or a serialised field. */
 const derivedUnion = Symbol.for('shieldcortex.guard.derivedUnion');
 export interface ToolGuardVerdict {
   /** @internal Enumerable for object spreads; never serialised into audit JSON. */
@@ -9818,7 +9819,15 @@ export function mergeGateReplays<T>(
   for (const s of surfaces.slice(0, BLOCK_SURFACE_MAX)) {
     let sv: ToolGuardVerdict;
     try { sv = evaluate(s); } catch { continue; }
-    if (sv.decision !== 'allow' && !outranks(out, sv)) out = mergeSurfaceVerdicts(out, sv);
+    if (sv.decision !== 'allow' && !outranks(out, sv)) {
+      const winner = outranks(sv, out) ? sv : out;
+      const original = new Set(winner.signals);
+      const merged = mergeSurfaceVerdicts(out, sv);
+      if (out[derivedUnion] || sv[derivedUnion] || merged.signals.some(s => !original.has(s))) {
+        merged[derivedUnion] = true;
+      }
+      out = merged;
+    }
     if (out.decision === 'block' && out.severity === 'catastrophic') break;
   }
   return out;
@@ -9952,7 +9961,6 @@ function mergeSurfaceVerdicts(typed: ToolGuardVerdict, expanded: ToolGuardVerdic
     : loser.signals.filter(s => OPAQUE_SIGNALS.has(s));
   const signals = [...new Set([...winner.signals, ...carried])];
   const out: ToolGuardVerdict = { ...winner, signals };
-  if (loser[derivedUnion] || signals.length > winner.signals.length) out[derivedUnion] = true;
   if (loser.severity === winner.severity && loser.matches && loser.matches.length > 0) {
     const seen = new Set((winner.matches ?? []).map(m => `${m.signal}\u0000${m.span}`));
     const extra = loser.matches.filter(m => !seen.has(`${m.signal}\u0000${m.span}`));

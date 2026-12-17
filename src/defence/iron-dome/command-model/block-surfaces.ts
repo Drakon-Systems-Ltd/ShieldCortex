@@ -321,8 +321,9 @@ export function writtenRuns(text: string): { command: string; writes: Map<string
   const runs: { command: string; writes: Map<string, ScriptWrite> }[] = [];
   for (const stmt of statementsOf(text)) {
     const parts = wordsOf(stmt.trim());
-    // A literal command prefix remains usable even with a dynamic directory.
-    const head = parts ?? wordsOf(stmt.trim().split(/[$\x60(<*?]/, 1)[0]!);
+    // Inspect complete command tokens only. A dynamic argument can start
+    // inside a quote; reparsing the text up to that expansion loses the head.
+    const head = parts ?? stmt.trim().split(/\s+/).map(text => ({ text: text.replace(/['"\\]/g, '') }));
     let k = 0;
     while (head?.[k]?.text === '{' || /^[A-Za-z_]\w*=/.test(head?.[k]?.text ?? '')) k++;
     while (head?.[k]?.text === 'command' || head?.[k]?.text === 'builtin') {
@@ -392,9 +393,10 @@ function pipedIntoNonFilter(text: string, from: number, capture = false): boolea
   let stageStart = -1;
   let input = true;
   let output = true;
-  const checkStage = (end: number): boolean => {
+  const checkStage = (end: number, final = true): boolean => {
     if (stageStart < 0) return capture && output;
     if (!input) return false;
+    if (capture && final) return output;
     const cmd = stageCommand(text.slice(stageStart, end));
     return !!cmd && !PURE_FILTERS.has(cmd);
   };
@@ -410,17 +412,27 @@ function pipedIntoNonFilter(text: string, from: number, capture = false): boolea
     if (c === '(') { depth++; continue; }
     if (c === ')') { if (depth === 0) return checkStage(i); depth--; continue; }
     if (depth > 0) continue;
+    if (c === '&' && text[i + 1] === '>') {
+      output = false;
+      i += text[i + 2] === '>' ? 2 : 1;
+      continue;
+    }
     // Finish the entire stage before deciding whether its input is connected.
     if ((c === '>' || c === '<') && text[i + 1] !== '(') {
       let start = i;
       while (start > from && /\d/.test(text[start - 1]!)) start--;
       const explicit = start < i && (start === from || /\s/.test(text[start - 1]!));
       const fd = explicit ? Number(text.slice(start, i)) : c === '>' ? 1 : 0;
-      const self = text[i + 1] === '&' && text[i + 2] === String(fd) && !/\d/.test(text[i + 3] ?? '');
+      const op = text.slice(i, i + 2);
+      if (op === '<>' || op === '>|' || op === '>>') i++;
+      else if (op === '<<') i += text[i + 2] === '<' ? 2 : 1;
+      const duplicate = op === '>&' || op === '<&';
+      if (duplicate) i++;
+      const self = duplicate
+        ? text[i + 1] === String(fd) && !/\d/.test(text[i + 2] ?? '')
+        : fd === 1 && c === '>' && /^[ \t]*\/dev\/(?:stdout|fd\/1)(?=$|[\s;|&<>)])/.test(text.slice(i + 1));
       if (fd === 0 && !self) input = false;
       if (fd === 1 && !self) output = false;
-      while (text[i + 1] === c) i++;
-      if (text[i + 1] === '&') i++;
       continue;
     }
     if (c === '\n' && stageStart >= 0 && !text.slice(stageStart, i).trim()) { stageStart = i + 1; continue; }
@@ -434,7 +446,7 @@ function pipedIntoNonFilter(text: string, from: number, capture = false): boolea
     if (c === '|') {
       if (text[i + 1] === '|') return checkStage(i);
       if (stageStart >= 0 && !input) return false;
-      if (stageStart >= 0 && checkStage(i)) return true;
+      if (stageStart >= 0 && checkStage(i, false)) return true;
       if (!output) return false;
       input = output = true;
       stageStart = i + (text[i + 1] === '&' ? 2 : 1);

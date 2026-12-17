@@ -177,6 +177,25 @@ describe('pre-tool hook — WS1 enforce-by-default on Claude Code', () => {
     expect((await runHook(bashCall(command))).stdout).toBe('');
   });
 
+  it('#1276 r4 duplicate prior signals require full hook coverage', async () => {
+    const root = path.join(tempHome, 'duplicate-fixture');
+    const dir = path.join(root, 'defence', 'iron-dome');
+    fs.mkdirSync(dir, { recursive: true });
+    const core = pathToFileURL(path.resolve(__dirname, '../../dist/defence/iron-dome/tool-action-guard.js')).href;
+    fs.writeFileSync(path.join(dir, 'tool-action-guard.js'), [
+      'import { mergeGateReplays, evaluateToolCall as evaluate } from ' + JSON.stringify(core) + ';',
+      'export function evaluateToolCall() {',
+      '  const v = evaluate("Bash", { command: "sudo true" });',
+      '  return mergeGateReplays({ ...v, signals: ["one", "one"] }, [1], () => ({ ...v, signals: ["two"] }));',
+      '}',
+    ].join('\n'));
+    const run = () => runHook(bashCall('sudo true'), { SHIELDCORTEX_DIST_ROOT: root });
+    writeActionGuardConfig({ autoApprove: ['two'] });
+    expect(decisionOf((await run()).stdout).permissionDecision).toBe('ask');
+    writeActionGuardConfig({ autoApprove: ['one', 'two'] });
+    expect((await run()).stdout).toBe('');
+  });
+
   it('autoApprove match defers to Claude Code permissions (no decision)', async () => {
     writeActionGuardConfig({ autoApprove: ['sudo_command'] });
     const result = await runHook(bashCall('sudo systemctl stop nginx'));
