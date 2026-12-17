@@ -1161,9 +1161,9 @@ function scanAssignments(statements: WordToken[][], names: string[]): Assignment
 // Rules:
 //   - NAMES ONLY. A credential is a credential-named reference
 //     (`isCredentialName`); no value is read.
-//   - UNRESOLVED KEEPS TODAY'S TREATMENT. A command the 1A lexer or the
-//     placeholder pre-pass cannot describe yields no finding (today: no
-//     signal). A statement led by a wrapper, a dynamic command word or an
+//   - Unresolved inputs have no finding. A second parse can resolve one
+//     direct curl URL query with credential evidence (queryCredential).
+//     A statement led by a wrapper, a dynamic command word or an
 //     unmodelled client yields no finding for that statement.
 //   - OWN ISSUER IS NORMAL USE. A credential sent only to its own issuer is
 //     not a finding: a literal host on the credential family's issuer list
@@ -1190,7 +1190,7 @@ export interface CredentialEgressFinding {
 }
 
 export interface CredentialEgressReading {
-  /** `resolved`: every statement lexed. `unresolved`: no finding is claimed (today's treatment). */
+  /** `resolved`: every statement lexed. `unresolved`: no finding is claimed. */
   outcome: 'resolved' | 'unresolved' | 'skipped';
   reason?: ShadowUnresolvedReason;
   findings: CredentialEgressFinding[];
@@ -1408,15 +1408,59 @@ function stdinCredential(words: WordToken[], names: string[]): { credential: str
 }
 
 /**
+ * Only recover a single unquoted query delimiter on a direct curl URL.
+ * Replace just the lexer's refusal span, keeping offsets stable. Any second
+ * refusal, other statement, extra operand or unrecognised option stops us.
+ * Never infer an operand from readSinkArgv's permissive option handling.
+ */
+function queryCredential(
+  text: string, names: string[], at: number,
+): boolean {
+  if (text[at] !== '?' || !names.length) return false;
+  const retry = lex(text.slice(0, at) + '_' + text.slice(at + 1));
+  if (retry.kind === 'unresolved') return false;
+  const tokens = retry.tokens.filter(t => t.kind !== 'blank');
+  const cmd = tokens[0];
+  if (cmd?.kind !== 'word' || cmd.role !== 'command' || wordText(cmd) !== 'curl') return false;
+  let i = 1;
+  for (const option of ['-s', '--url']) {
+    const t = tokens[i];
+    if (t?.kind === 'word' && t.role === 'argument' && wordText(t) === option) i++;
+  }
+  const arg = tokens[i];
+  if (tokens.length !== i + 1 || arg?.kind !== 'word' || arg.role !== 'argument'
+      || at <= arg.span.start || at >= arg.span.end) return false;
+  const raw = text.slice(arg.span.start, arg.span.end);
+  // Require an unambiguous bare operand. Quoting, escaping or fragments
+  // before the query could change the authority or delimiter interpretation.
+  if (raw.replace('?', '_') !== wordText(arg) || raw.indexOf('?') !== at - arg.span.start) return false;
+  const authority = /^https?:\/\/([^/?#]+)(?:\/[^?#]*)?\?/.exec(raw)?.[1];
+  if (!authority || authority.indexOf('@') !== authority.lastIndexOf('@')) return false;
+  const dest = destinationOf(raw, names);
+  if (dest.kind !== 'host' || LOOPBACK_HOST_RE.test(dest.host)) return false;
+  const userinfo = authority.split('@');
+  if (userinfo.length === 2 && namesIn(userinfo[0]!, names).some(n =>
+    !sentOnlyToIssuer(n, [dest], new Set<string>()))) return true;
+  return namesIn(raw, names).some(n => isCredentialName(n)
+    && !sentOnlyToIssuer(n, [dest], new Set<string>()));
+}
+
+/**
  * The enforcing env-credential-egress reading of one exec command. Pure,
- * synchronous, bounded (one pre-pass, one lex, then loops over tokens).
+ * synchronous, bounded (one pre-pass, at most two lexes, then loops over tokens).
  */
 export function credentialEgressForCommand(command: string): CredentialEgressReading {
   if (command.length > SHADOW_MAX_COMMAND_LENGTH) return { outcome: 'skipped', findings: [] };
   const pre = placeholderPrepass(command);
   if ('reason' in pre) return { outcome: 'unresolved', reason: pre.reason, findings: [] };
   const lexed = lex(pre.text);
-  if (lexed.kind === 'unresolved') return { outcome: 'unresolved', reason: lexed.reason, findings: [] };
+  if (lexed.kind === 'unresolved') {
+    const evidence = lexed.reason === 'expansion'
+      && queryCredential(pre.text, pre.names, lexed.span.start);
+    if (evidence) return { outcome: 'resolved',
+      findings: [{ kind: 'env-credential-egress', sink: 'curl', position: 'url' }] };
+    return { outcome: 'unresolved', reason: lexed.reason, findings: [] };
+  }
 
   const statements: WordToken[][] = [[]];
   /** `pipedFrom[i]`: statement i reads the stdout of statement i - 1. */

@@ -49,12 +49,20 @@ environment variable to a destination that is not that credential's issuer.
   variable for the same family that the command does not assign (for example
   `GITHUB_API_URL`, `CI_API_V4_URL`, `ACTIONS_ID_TOKEN_REQUEST_URL`), the
   same-prefix pair `FOO_TOKEN` / `FOO_URL`, or a loopback host.
-- No secret, no signal: a post with no credential-named reference never raises
+- A single bare HTTP(S) query that stops the lexer at its question mark
+  gets one bounded second parse. Only direct curl with optional silent and
+  explicit URL switches in that order, one literal host and no other arguments
+  qualifies. A credential name or variable in URL userinfo must occur in that
+  operand. Issuer and loopback exclusions apply. No shell expansion runs.
+- No secret, no signal: a post outside this userinfo case with no credential-named reference never raises
   it (DECISIONS 2026-11-26 10:16Z: no detector for unrequested posts).
 - It is a door, never a block: a variable name never mints `secret-egress`.
 
 ## Known residuals (not closed by this phase)
 
+- **Separate headers and substitutions.** The query recovery does not infer
+  credentials from another argument or interpret command substitutions.
+  Pinned unchanged decisions for these cases are residuals, not protection.
 - **Unresolved commands keep today's treatment.** The 1A lexer refuses
   substitutions, other expansions, descriptor duplication (`2>&1`), compound
   grammar and here-documents, so `env-credential-egress` does not fire on such
