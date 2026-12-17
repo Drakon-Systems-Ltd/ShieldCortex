@@ -92,7 +92,11 @@ process, not in JSON. File substitution alone does not set this marker.
   redirecting stdout away from the pipe. Only selected direct spellings are parsed.
 - Equivalent device aliases beyond `/dev/stdout` and `/dev/fd/1`, including
   escaped or rewritten spellings, are not modelled.
-- Changing directory invalidates prior script writes even for absolute paths.
+- Recognised directory changes invalidate tracked script writes, even for
+  absolute paths. Normalisation and incomplete quote tracking can make the guard
+  mistake a quoted or escaped assignment, or a rewritten brace, for the start of
+  a directory change. It can then miss a later script run even when the
+  directory never changed.
 - Ambient curl configuration is unknown; recognised configuration and binary
   selector assignments invalidate issuer trust. Azure `api://` audiences can
   still prompt for approval.
