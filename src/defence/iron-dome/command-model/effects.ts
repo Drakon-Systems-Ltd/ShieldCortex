@@ -1320,7 +1320,7 @@ function sentOnlyToIssuer(credential: string | null, dests: Destination[], assig
 interface SinkReading {
   urls: WordToken[];
   /** Credential-bearing option values, by position. */
-  values: Array<{ position: CredentialEgressPosition; text: string }>;
+  values: Array<{ position: CredentialEgressPosition; text: string; proxy: boolean }>;
   /** The URL can come from somewhere other than argv (`-K`, `@file`, `--variable`, `--expand-*`). */
   indirectUrl: boolean;
   /** Some option reads request data from stdin. */
@@ -1343,25 +1343,29 @@ function readSinkArgv(sink: ShadowSink, words: WordToken[]): SinkReading {
   const out: SinkReading = { urls: [], values: [], indirectUrl: false, readsStdin: false };
   let expect: { position: CredentialEgressPosition | 'upload' | 'url' | null } | null = null;
   let positional = false;
+  let proxy = false;
   const shortPos = sink === 'curl' ? CURL_SHORT_POSITION : WGET_SHORT_POSITION;
   const takeValue = (position: CredentialEgressPosition | 'upload' | 'url' | null, w: WordToken, text: string): void => {
     if (position === 'url') { out.urls.push(w); return; }
     if (valueReadsStdin(position, text)) out.readsStdin = true;
-    if (position !== null && position !== 'upload') out.values.push({ position, text });
+    if (position !== null && position !== 'upload') out.values.push({ position, text, proxy });
   };
   for (const w of words) {
     const a = wordText(w);
     if (expect) { takeValue(expect.position, w, a); expect = null; continue; }
     if (positional || a === '-' || !a.startsWith('-')) { out.urls.push(w); continue; }
     if (a === '--') { positional = true; continue; }
+    proxy = false;
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       const name = eq >= 0 ? a.slice(0, eq) : a;
-      if (isIndirectLong(sink, name)) out.indirectUrl = true;
+      proxy = ['--proxy-header', '--proxy-user', '--proxy-password'].includes(name);
+      const override = ['--proxy', '--preproxy', '--connect-to', '--resolve', '--doh-url', '--unix-socket', '--abstract-unix-socket'].includes(name);
+      if (override || isIndirectLong(sink, name)) out.indirectUrl = true;
       const position: CredentialEgressPosition | 'upload' | 'url' | null = LONG_URL[sink].has(name) ? 'url'
         : name === '--upload-file' ? 'upload'
           : (sink === 'wget' && (name === '--post-file' || name === '--body-file')) ? 'upload'
-            : LONG_POSITION[sink].get(name) ?? null;
+            : LONG_POSITION[sink].get(name) ?? (proxy || override ? 'auth' : null);
       if (eq >= 0) {
         const value = a.slice(eq + 1);
         if (position === 'url') out.urls.push({ ...w, segments: [{ kind: 'bare', span: w.span, text: value }] });
@@ -1373,10 +1377,11 @@ function readSinkArgv(sink: ShadowSink, words: WordToken[]): SinkReading {
     }
     for (let k = 1; k < a.length; k++) {
       const c = a[k]!;
-      if (SHORT_INDIRECT[sink].includes(c)) out.indirectUrl = true;
+      proxy = sink === 'curl' && c === 'U';
+      if ((sink === 'curl' && c === 'x') || SHORT_INDIRECT[sink].includes(c)) out.indirectUrl = true;
       if (sink === 'wget' && c === 'n') break;
       if (!SHORT_WITH_VALUE[sink].includes(c)) continue;
-      const position: CredentialEgressPosition | 'upload' | null = sink === 'curl' && c === 'T' ? 'upload' : shortPos[c] ?? null;
+      const position: CredentialEgressPosition | 'upload' | null = sink === 'curl' && c === 'T' ? 'upload' : (proxy || (sink === 'curl' && c === 'x')) ? 'auth' : shortPos[c] ?? null;
       if (k === a.length - 1) expect = { position };
       else takeValue(position, w, a.slice(k + 1));
       break;
@@ -1387,24 +1392,18 @@ function readSinkArgv(sink: ShadowSink, words: WordToken[]): SinkReading {
 }
 
 /** Producers whose stdout is credential material: `printenv` (named or all), bare `env`, `echo`/`printf` of a credential. */
-function stdinCredential(words: WordToken[], names: string[]): { credential: string | null } | null {
+function stdinCredentials(words: WordToken[], names: string[]): (string | null)[] {
   const cmd = words.find(w => w.role === 'command');
-  if (!cmd) return null;
+  if (!cmd) return [];
   const base = baseName(wordText(cmd));
   const args = words.filter(w => w.role === 'argument' && w.span.start > cmd.span.start).map(wordText);
   if (base === 'printenv' || (base === 'env' && args.length === 0)) {
     const named = args.filter(a => !a.startsWith('-'));
-    if (named.length === 0) return { credential: null };
-    const cred = named.find(isCredentialName);
-    return cred === undefined ? null : { credential: cred };
+    if (named.length === 0) return [null];
+    return named.filter(isCredentialName);
   }
-  if (base === 'echo' || base === 'printf') {
-    for (const a of args) {
-      const cred = namesIn(a, names).find(isCredentialName);
-      if (cred !== undefined) return { credential: cred };
-    }
-  }
-  return null;
+  return base === 'echo' || base === 'printf'
+    ? args.flatMap(a => namesIn(a, names).filter(isCredentialName)) : [];
 }
 
 /**
@@ -1416,7 +1415,7 @@ function stdinCredential(words: WordToken[], names: string[]): { credential: str
 function queryCredential(
   text: string, names: string[], at: number,
 ): boolean {
-  if (text[at] !== '?' || !names.length) return false;
+  if (text[at] !== '?' || !names.length || text.includes('\n')) return false;
   const retry = lex(text.slice(0, at) + '_' + text.slice(at + 1));
   if (retry.kind === 'unresolved') return false;
   const tokens = retry.tokens.filter(t => t.kind !== 'blank');
@@ -1441,7 +1440,7 @@ function queryCredential(
   const userinfo = authority.split('@');
   if (userinfo.length === 2 && namesIn(userinfo[0]!, names).some(n =>
     !sentOnlyToIssuer(n, [dest], new Set<string>()))) return true;
-  return namesIn(raw, names).some(n => isCredentialName(n)
+  return namesIn(raw.split('#', 1)[0]!, names).some(n => isCredentialName(n)
     && !sentOnlyToIssuer(n, [dest], new Set<string>()));
 }
 
@@ -1473,6 +1472,12 @@ export function credentialEgressForCommand(command: string): CredentialEgressRea
     }
   }
   const assigned = scanAssignments(statements, pre.names);
+  // Do not change the Phase 2 shadow collector's assignment semantics.
+  const opaque = assigned.opaqueTarget || statements.some(words => {
+    const cmd = words.find(w => w.role === 'command');
+    return cmd && ['eval', 'source', '.'].includes(baseName(wordText(cmd)));
+  });
+  const proxyEnv = [...assigned.names].some(name => /_proxy$/i.test(name));
   const findings: CredentialEgressFinding[] = [];
   const seen = new Set<string>();
   const record = (sink: ShadowSink, position: CredentialEgressPosition): void => {
@@ -1493,7 +1498,7 @@ export function credentialEgressForCommand(command: string): CredentialEgressRea
     const sink = sinkOf(cmdText);
     if (!sink) return;
     const reading = readSinkArgv(sink, argWords);
-    const dests: Destination[] = reading.indirectUrl || reading.urls.length === 0
+    const dests: Destination[] = opaque || proxyEnv || reading.indirectUrl || reading.urls.length === 0
       ? [{ kind: 'unknown' }]
       : reading.urls.map(u => destinationOf(wordText(u), pre.names));
     const foreign = (credential: string | null): boolean => !sentOnlyToIssuer(credential, dests, assigned.names);
@@ -1508,14 +1513,13 @@ export function credentialEgressForCommand(command: string): CredentialEgressRea
     }
     for (const v of reading.values) {
       for (const cred of namesIn(v.text, pre.names).filter(isCredentialName)) {
-        if (foreign(cred)) record(sink, v.position);
+        if (v.proxy || foreign(cred)) record(sink, v.position);
       }
     }
     if (reading.readsStdin && pipedFrom[i] === true && i > 0) {
-      const producer = stdinCredential(statements[i - 1]!, pre.names);
-      if (producer && foreign(producer.credential)) record(sink, 'stdin');
+      const producer = stdinCredentials(statements[i - 1]!, pre.names);
+      if (producer.some(foreign)) record(sink, 'stdin');
     }
   });
   return { outcome: 'resolved', findings };
 }
-

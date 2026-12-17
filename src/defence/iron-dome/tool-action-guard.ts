@@ -49,7 +49,7 @@ import {
   normaliseCommandText,
   overlayResolver,
   routedProgramSurfaces,
-  sameCommandScriptWrites,
+  writtenRuns,
   type ProgramRegion,
 } from './command-model/block-surfaces.js';
 import {
@@ -9715,7 +9715,7 @@ export function evaluateToolCall(
   // (#504 normalised spelling, literal decode-then-eval, same-command
   // write-then-run; #703 inline program output routed into a shell). Gate-only:
   // see `withBlockListSurfaces`.
-  v = withBlockListSurfaces(toolName, args, config, options, v);
+  try { v = withBlockListSurfaces(toolName, args, config, options, v); } catch { /* retain the original gate */ }
   // The evidence walk ran out of budget. Whichever verdict won the merge, the
   // bag was never read in full, so the reason codes that make it non-widenable
   // on every plane have to survive the merge — an equal-rank `core` answer
@@ -9786,22 +9786,21 @@ function withBlockListSurfaces(
   const surfaces: Array<{ command: string; options?: ToolGuardOptions }> = [];
   const normalised = normaliseCommandText(command);
   if (normalised !== command) surfaces.push({ command: normalised });
-  for (const decoded of decodedLiteralPrograms(normalised)) surfaces.push({ command: decoded });
+
   const regions: ProgramRegion[] = [
     ...inlineProgramRegions(normalised).map(r => ({ start: r.start, end: r.end, plane: 'inline' as const })),
     ...interpreterHeredocRegions(normalised).map(r => ({ start: r.start, end: r.end, plane: 'heredoc' as const })),
   ];
-  for (const routed of routedProgramSurfaces(normalised, regions)) surfaces.push({ command: routed });
-  const writes = sameCommandScriptWrites(normalised);
-  if (writes.size > 0) {
-    surfaces.push({
-      command: normalised,
-      options: { ...options, resolveScriptSource: overlayResolver(writes, options?.resolveScriptSource) },
-    });
+  for (const { command: run, writes } of writtenRuns(normalised)) {
+    surfaces.push({ command: run, options: { ...options, resolveScriptSource: overlayResolver(writes, options?.resolveScriptSource) } });
   }
+  const unique = new Set([...routedProgramSurfaces(normalised, regions), ...decodedLiteralPrograms(normalised)]);
+  for (const extra of unique) surfaces.push({ command: extra });
   let out = v;
   for (const s of surfaces.slice(0, BLOCK_SURFACE_MAX)) {
-    const sv = evaluateToolCallCore(toolName, { command: s.command }, config, s.options ?? options, true);
+    let sv: ToolGuardVerdict;
+    try { sv = evaluateToolCallCore(toolName, { command: s.command }, config, s.options ?? options, true); }
+    catch { continue; }
     if (sv.decision !== 'allow' && outranks(sv, out)) out = mergeSurfaceVerdicts(out, sv);
     if (out.decision === 'block' && out.severity === 'catastrophic') break;
   }
@@ -10634,7 +10633,10 @@ function evaluateToolCallCore(
   // token-to-own-issuer calls yield nothing (see `credentialEgressForCommand`).
   if (family === 'exec' && command.length <= OVERSIZED_COMMAND_LENGTH
       && !dangerSignals.includes('env-credential-egress')
-      && credentialEgressForCommand(command).findings.length > 0) {
+      && (() => {
+        try { return credentialEgressForCommand(command).findings.length > 0; }
+        catch { return false; } // preserve unrelated holds
+      })()) {
     const span = 'credential-named variable sent to a non-issuer URL';
     dangerSignals.push('env-credential-egress');
     dangerSpan = dangerSpan ?? span;

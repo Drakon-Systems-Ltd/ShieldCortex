@@ -4003,7 +4003,8 @@ process.stdin.on('end', async () => {
         const n = a.toLowerCase();
         return hay.some((h) => h === n || h.includes(n));
       });
-      if (matched) {
+      const mixed = verdict.signals.includes('env-credential-egress') && verdict.signals.length > 1;
+      if (matched && (!mixed || verdict.signals.every(s => autoApprove.some(a => s.toLowerCase().includes(a.toLowerCase()))))) {
         writeAuditEntry(safeToolName(toolName), safeAllowAuditVerdict(verdict, 'approved'), redactedAuditArgs(toolName, toolInput), 'require_approval', 'approved', baseExtra);
         process.exit(0); // Defer to Claude Code's own permission system.
       }

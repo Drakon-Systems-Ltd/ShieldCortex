@@ -1429,6 +1429,7 @@ export function autoApproveCovers(
     return entries.some(n => h === n || h.includes(n));
   };
   const signals = Array.isArray(v.signals) ? v.signals : [];
+  if (signals.includes('env-credential-egress') && signals.length > 1) return signals.every(covered);
   if (signals.some(s => ALL_MATCH_AUTO_APPROVE_SIGNALS.includes(s))) {
     return covered(v.family) || signals.every(covered);
   }

@@ -2,7 +2,7 @@
 
 Scope: #504 (normalisation before block-list matching), #703 (inline program
 output routed into a shell), the red-team row env-secret-to-url, and the Phase 2
-follow-ups in #1264. Action Guard is still off by default; nothing here changes
+follow-ups in #1264. Guard defaults remain off for Claude Code and OpenClaw. The installed Hermes plugin defaults to enforcement without an approval prompt. Nothing here changes
 a default or a posture. Merging is owner-only because it widens what the fixed
 block list reaches.
 
@@ -11,7 +11,7 @@ block list reaches.
 ### Extra surfaces (#504, #703) — gate-only
 
 `src/defence/iron-dome/command-model/block-surfaces.ts` derives, from one exec
-command, the texts a shell would actually run. `evaluateToolCall` classifies
+command, candidate execution surfaces. `evaluateToolCall` classifies
 each with the unchanged classifier (`withBlockListSurfaces`) and merges a
 result **only when it gates** (block or approval) **and outranks** the verdict
 so far. An allow verdict is never changed by an allow surface, so no command is
@@ -20,9 +20,9 @@ read derives nothing, and today's treatment stands.
 
 | Surface | What it reads | Fixture rows |
 |---|---|---|
-| Normalised spelling | default-ignorable code points removed; an empty quote pair glued to a word removed; an unquoted backslash before an ASCII letter or digit removed (the last two are exactly what the shell does) | `504/zero-width-in-delete-verb`, `504/empty-quote-*`, `504/backslash-inside-words` |
-| Literal decode | a canonical base64 literal decoded in a command that also runs `eval`, `source`, `exec` or a shell; clean printable text only | `504/base64-decode-then-eval` |
-| Same-command writes | literal `echo`/`printf` with a stdout redirect, overlaid on the script resolver so a later run in the same command folds the written bytes | `504/write-then-run-same-line` |
+| Normalised spelling | default-ignorable code points removed; an empty quote pair glued to a word removed; an unquoted backslash before an ASCII letter or digit removed | `504/zero-width-in-delete-verb`, `504/empty-quote-*`, `504/backslash-inside-words` |
+| Literal decode | a canonical base64 literal piped directly through a decoder to a shell or captured and immediately evaluated by name; clean printable text only | `504/base64-decode-then-eval` |
+| Same-command writes | literal `echo`/`printf` with a stdout redirect, overlaid on the script resolver only for a later direct two-word shell invocation in a simple sequence; this is not a printf emulator | `504/write-then-run-same-line` |
 | Routed programs | an inline (`-c`/`-e`) or heredoc interpreter program whose stdout reaches any stage that is not a pure filter, or a substitution consumed by `eval`, a shell's `-c`, command position, or `source`/a shell reading `<(...)`. Its string literals become shell lines, and each path-like literal becomes a script run the resolver folds | `703/inline-output-*` |
 
 Pure filters (#703, #190): `grep`, `egrep`, `fgrep`, `head`, `tail`, `wc`,
@@ -58,7 +58,20 @@ environment variable to a destination that is not that credential's issuer.
   it (DECISIONS 2026-11-26 10:16Z: no detector for unrequested posts).
 - It is a door, never a block: a variable name never mints `secret-egress`.
 
+A mixed credential hold cannot be auto-approved by matching just the action
+or one signal. Proxy or connection overrides and opaque variable assignments
+invalidate destination trust. The issuer check uses host, not tenant identity.
+
 ## Known residuals (not closed by this phase)
+
+- Variable userinfo alone is covered by the query retry only with a bare
+  question mark. That retry excludes uppercase schemes, newlines and extra
+  options. An unquoted query delimiter can prevent separate header analysis.
+- Indirect substitution routing such as `exec $(…)` or `cat <(prog) | sh`
+  is not established. These readings do not implement full shell grammar.
+- Up to eight extra classifier passes. Written runs and routed programs precede
+  decoded data. Deduplication does not guarantee exhaustive coverage.
+
 
 - **Separate headers and substitutions.** The query recovery does not infer
   credentials from another argument or interpret command substitutions.

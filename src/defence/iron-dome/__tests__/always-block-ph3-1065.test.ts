@@ -239,3 +239,9 @@ describe('#1276 — curl URL query recovery (decision only)', () => {
     expect(v.signals.includes('env-credential-egress')).toBe(expected === 'require_approval');
   });
 });
+
+it('#1276 unrelated decoder padding cannot displace routed programs', () => {
+  const padding = 'echo YWJjZGVm | base64 -d; '.repeat(8);
+  expectRootWipeBlock(padding + PY_PRINT_FILE + ' | sh', FILES);
+  expect(run(padding + PY_PRINT_FILE + ' | wc', FILES).decision).toBe('allow');
+});

@@ -11,6 +11,7 @@ import {
   overlayResolver,
   PURE_FILTERS,
   routedProgramSurfaces,
+  writtenRuns,
   sameCommandScriptWrites,
 } from '../block-surfaces.js';
 import { credentialEgressForCommand, shadowEffectsForCommand } from '../effects.js';
@@ -186,5 +187,36 @@ describe('#1276 r1', () => {
     const regions = [{ start: 11, end: src.length - 1, plane: 'inline' as const }];
     expect(routedProgramSurfaces(src + tail, regions)).toEqual(['ok']);
     expect(routedProgramSurfaces(src + tail.replace('sh', 'wc'), regions)).toEqual([]);
+  });
+});
+
+describe('#1276 ordered surfaces', () => {
+  it('bounds work on a non-oversized write with no matching run', () => {
+    const write = 'echo ' + 'a'.repeat(32000) + ' > item.sh';
+    expect(writtenRuns(write)).toHaveLength(0);
+    expect(writtenRuns('sh item.sh; ' + write)).toHaveLength(0);
+    expect(writtenRuns(write + '; sh other.sh')).toHaveLength(0);
+    expect(writtenRuns(write + '; sh item.sh')).toHaveLength(1);
+  });
+  it('keeps here-document data and ANSI-C quote contents out of word joining', () => {
+    const s = "cat <<'A B'\nx\u200by\nA B\necho $'a\\'b'";
+    expect(normaliseCommandText(s)).toBe(s);
+    expect(normaliseCommandText(s + "; x''y")).toBe(s + "; xy");
+  });
+  it('distinguishes shell code from later argv', () => {
+    for (const prefix of ['sh -c ', 'sh -c true ']) {
+      const s = prefix + '$(python -c \'print("ok")\')';
+      const start = s.indexOf('print');
+      const lines = routedProgramSurfaces(s, [{ plane: 'inline', start, end: s.lastIndexOf("'") }]);
+      expect(lines).toEqual(prefix.includes('true') ? [] : ['ok']);
+    }
+  });
+  it('follows heredoc redirects through continued pipelines', () => {
+    for (const filter of ['wc', 'sh']) {
+      const s = 'python <<END 2>&1 |\nprint("ok")\nEND\n' + filter;
+      const start = s.indexOf('print');
+      const lines = routedProgramSurfaces(s, [{ plane: 'heredoc', start, end: s.lastIndexOf('END') - 1 }]);
+      expect(lines).toEqual(filter === 'wc' ? [] : ['ok']);
+    }
   });
 });

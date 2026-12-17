@@ -5,7 +5,7 @@
  * quoting, escaping and its own output plumbing, so the same command can be
  * spelled in ways the list never sees (#504), or arrive as the output of a
  * program the guard reads as data (#703). This module derives, from one exec
- * command, the extra texts a shell would actually run. `evaluateToolCall`
+ * command, candidate execution surfaces. `evaluateToolCall`
  * classifies each with the unchanged classifier and merges a result ONLY when
  * it gates (block or approval) and outranks what the typed command already
  * earned. So:
@@ -16,13 +16,13 @@
  *     that is not a literal, a consumer that cannot be placed), no surface is
  *     derived and today's treatment stands.
  *
- * Four derivations, each pure, synchronous and linear in the command length:
+ * Four derivations, each pure and synchronous, with an input length cap:
  *
- * 1. `normaliseCommandText` (#504): the shell-equivalent spelling with
+ * 1. `normaliseCommandText` (#504): a conservative alternate spelling with
  *    default-ignorable code points (zero-width, direction controls, variation
  *    selectors) taken out, empty quote pairs glued to a word removed
  *    (`r''m`, `""/`), and an unquoted backslash before an ASCII letter or
- *    digit removed (`r\m`). The last two are exactly what the shell does; the
+ *    digit removed (`r\m`). These are selected shell forms; the
  *    first is the fail-closed reading of an executable word (ADR-002 v3 §3.7).
  *    Confusable code points are NOT folded (operand normalisation is an open
  *    owner decision: `504/fullwidth-solidus-target`).
@@ -49,7 +49,7 @@ const IGNORABLE_RE = /\p{Default_Ignorable_Code_Point}/gu;
 export const BLOCK_SURFACE_MAX_LENGTH = 50_000;
 
 /**
- * #504: the shell-equivalent spelling of `text`. One forward pass with a
+ * #504: a conservative alternate spelling of `text`. One forward pass with a
  * quote state; every rewrite either removes a character the shell itself
  * removes (an empty quote pair glued to a word, an unquoted backslash before
  * an ordinary alphanumeric) or a default-ignorable code point. Returns the
@@ -57,7 +57,8 @@ export const BLOCK_SURFACE_MAX_LENGTH = 50_000;
  */
 export function normaliseCommandText(text: string): string {
   if (text.length > BLOCK_SURFACE_MAX_LENGTH) return text;
-  const stripped = text.replace(IGNORABLE_RE, '');
+  const stripped = text;
+  let arithmetic = 0;
   const out: string[] = [];
   let quote: 'none' | 'single' | 'double' = 'none';
   const n = stripped.length;
@@ -86,14 +87,36 @@ export function normaliseCommandText(text: string): string {
       i = at - 1;
       continue;
     }
-    if (quote === 'none' && c === '<' && stripped[i + 1] === '<' && stripped[i + 2] !== '<') {
+    if (quote === 'none' && c === '#' && (!i || /[\s;&|()]/.test(stripped[i - 1]!))) {
+      const end = stripped.indexOf('\n', i);
+      out.push(stripped.slice(i, end < 0 ? n : end));
+      i = (end < 0 ? n : end) - 1;
+      continue;
+    }
+    if (quote === 'none' && stripped.startsWith("$'", i)) {
+      let j = i + 2;
+      while (j < n && stripped[j] !== "'") j += stripped[j] === '\\' ? 2 : 1;
+      out.push(stripped.slice(i, j + 1));
+      i = j;
+      continue;
+    }
+    if (quote === 'none' && c === '(' && (arithmetic || stripped.startsWith('$((', i - 1))) arithmetic++;
+    if (quote === 'none' && c === ')' && arithmetic) arithmetic--;
+    if (!arithmetic && quote === 'none' && c === '<' && stripped[i + 1] === '<' && stripped[i + 2] !== '<') {
       // `<<DELIM`, `<<-DELIM`, `<< 'DELIM'`, `<<"DELIM"`, `<<\DELIM`.
       let j = i + 2;
       const stripTabs = stripped[j] === '-';
       if (stripTabs) j++;
       while (stripped[j] === ' ' || stripped[j] === '\t') j++;
       let k = j;
-      while (k < n && !/[\s;&|<>()]/.test(stripped[k]!)) k++;
+      let delimQuote = '';
+      for (; k < n; k++) {
+        const ch = stripped[k]!;
+        if (ch === '\\' && delimQuote !== "'") { k++; continue; }
+        if (delimQuote) { if (ch === delimQuote) delimQuote = ''; continue; }
+        if (ch === '"' || ch === "'") delimQuote = ch;
+        else if (/[\s;&|<>()]/.test(ch)) break;
+      }
       const delimiter = stripped.slice(j, k).replace(/["'\\]/g, '');
       if (delimiter !== '') pending.push({ delimiter, stripTabs });
       out.push(stripped.slice(i, k));
@@ -111,6 +134,7 @@ export function normaliseCommandText(text: string): string {
       out.push(c);
       continue;
     }
+    if (c.replace(IGNORABLE_RE, '') === '') continue;
     if (c === '\\') {
       const next = stripped[i + 1];
       // An unquoted backslash before an ordinary letter or digit is removed by the shell.
@@ -151,6 +175,14 @@ export function decodedLiteralPrograms(text: string): string[] {
   LITERAL_DECODE_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = LITERAL_DECODE_RE.exec(text)) !== null && out.length < 16) {
+    // Restrict to a direct pipeline or a named capture immediately evaluated.
+    const before = text.slice(0, m.index).trim();
+    const after = text.slice(LITERAL_DECODE_RE.lastIndex).trim();
+    const capture = /^([A-Za-z_]\w*)=\$\($/.exec(before);
+    if (capture) {
+      const consumer = /^\)\s*(?:;|&&)\s*eval\s+(?:"\$(\w+)"|\$(\w+))\s*;?$/.exec(after);
+      if (!consumer || (consumer[1] ?? consumer[2]) !== capture[1]) continue;
+    } else if (before || !/^\|\s*(?:\/bin\/)?(?:ba|da|z|k)?sh\s*;?$/.test(after)) continue;
     const b64 = m[3]!;
     const bytes = Buffer.from(b64, 'base64');
     if (bytes.toString('base64').replace(/=+$/, '') !== b64.replace(/=+$/, '')) continue;
@@ -265,6 +297,30 @@ export function sameCommandScriptWrites(text: string): Map<string, ScriptWrite> 
   return out;
 }
 
+/** Only replay a later literal shell invocation, not the entire command.
+ * No replay across pipelines, background jobs, or here documents. */
+export function writtenRuns(text: string): { command: string; writes: Map<string, ScriptWrite> }[] {
+  if (!text.includes('>') || text.includes('<<') || /\||&(?!&)/.test(text.replace(/&&/g, ';'))) return [];
+  const writes = new Map<string, ScriptWrite>();
+  const runs: { command: string; writes: Map<string, ScriptWrite> }[] = [];
+  for (const stmt of statementsOf(text)) {
+    const parts = wordsOf(stmt.trim());
+    if (!parts?.length) continue;
+    if (parts.length === 2 && SHELLS.has(wordBase(parts[0]!.text))) {
+      const key = stripDotSlash(parts[1]!.text);
+      const w = writes.get(key);
+      if (w) runs.push({ command: stmt.trim(), writes: new Map([[key, w]]) });
+      if (runs.length === 8) break;
+    } else if (stmt.includes('>')) {
+      for (const [key, w] of sameCommandScriptWrites(stmt)) {
+        const prev = writes.get(key);
+        writes.set(key, w.append && prev ? { content: prev.content + w.content, append: prev.append } : w);
+      }
+    }
+  }
+  return runs;
+}
+
 /** Wrap a resolver so files written by the same command resolve to what the command wrote (appended to the file's prior bytes for `>>`). */
 export function overlayResolver(
   writes: ReadonlyMap<string, ScriptWrite>,
@@ -305,7 +361,11 @@ function pipedIntoNonFilter(text: string, from: number): boolean {
   let quote: string | null = null;
   let depth = 0;
   let stageStart = -1;
-  const checkStage = (end: number): boolean => stageStart >= 0 && !PURE_FILTERS.has(stageCommand(text.slice(stageStart, end)));
+  const checkStage = (end: number): boolean => {
+    if (stageStart < 0) return false;
+    const cmd = stageCommand(text.slice(stageStart, end));
+    return !!cmd && !PURE_FILTERS.has(cmd);
+  };
   for (let i = from; i < text.length; i++) {
     const c = text[i]!;
     if (quote) {
@@ -318,7 +378,9 @@ function pipedIntoNonFilter(text: string, from: number): boolean {
     if (c === '(') { depth++; continue; }
     if (c === ')') { if (depth === 0) return checkStage(i); depth--; continue; }
     if (depth > 0) continue;
+    if (c === '\n' && stageStart >= 0 && !text.slice(stageStart, i).trim()) { stageStart = i + 1; continue; }
     if (c === '\n' || c === ';') return checkStage(i);
+    if (c === '&' && text[i - 1] === '>' && /[0-9-]/.test(text[i + 1] ?? '')) continue;
     if (c === '&') {
       if (text[i + 1] === '&' || text[i - 1] !== '|') return checkStage(i);
       continue;
@@ -395,7 +457,7 @@ function groupOutputExecuted(text: string, g: Group): boolean {
   const base = wordBase(rest[0]!);
   if (base === 'eval') return true;
   if (g.kind === '<(' && (base === 'source' || base === '.' || SHELLS.has(base))) return true;
-  if (SHELLS.has(base)) return rest.slice(1).some(w => /^-[A-Za-z]*c[A-Za-z]*$/.test(w));
+  if (SHELLS.has(base)) return rest.length > 1 && /^-[A-Za-z]*c[A-Za-z]*$/.test(rest[rest.length - 1]!) && rest.slice(1, -1).every(w => /^-[^c]+$/.test(w));
   return false;
 }
 
@@ -430,7 +492,13 @@ export function routedProgramSurfaces(text: string, regions: readonly ProgramReg
   const out: string[] = [];
   for (const r of regions) {
     if (r.end <= r.start) continue;
-    const routed = pipedIntoNonFilter(text, producerTail(text, r))
+    // A pipe continued over a heredoc resumes AFTER its closing line.
+    let pipeline = text;
+    if (r.plane === 'heredoc') {
+      const close = text.indexOf('\n', r.end + 1);
+      pipeline = text.slice(0, r.start) + (close < 0 ? '' : text.slice(close + 1));
+    }
+    const routed = pipedIntoNonFilter(pipeline, producerTail(text, r))
       || groups.some(g => g.open < r.start && r.end <= g.close && groupOutputExecuted(text, g));
     if (!routed) continue;
     let body = text.slice(r.start, r.end);
