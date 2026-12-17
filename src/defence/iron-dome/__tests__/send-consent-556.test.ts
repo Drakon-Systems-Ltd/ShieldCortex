@@ -19,7 +19,7 @@
  */
 import vm from 'node:vm';
 
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 
 import {
   checkSendConsent,
@@ -460,9 +460,10 @@ describe('#556 send-consent — r3 fold', () => {
   });
 
   it('F2. a special URL the WHATWG parser rejects is unmatchable', () => {
-    // Dropped from the brief's list: `https://xn--a.invalid/hook`. Node 22's
-    // parser rejects it but Node 24+ accepts it (URL.canParse is true there),
-    // so its result depends on the CI matrix leg; see the module header.
+    // Dropped from the brief's list: `https://xn--a.invalid/hook`. The parser
+    // rejects it on Node 22.24 but accepts it on Node 24.24 and 26.12 (as
+    // measured; the exact boundary is not pinned), so its result depends on
+    // the CI matrix leg; see the module header.
     for (const d of ['https://1.2.3.999/hook', 'https://1.2.3.4.5/hook']) {
       expect([d, normaliseSendDestination(d)]).toEqual([d, null]);
       const r = checkSendConsent({ destination: d, action: 'post' }, [host(d, 'post')]);
@@ -505,6 +506,57 @@ describe('#556 send-consent — r3 fold', () => {
     const alone = countingProxy(host(HOOK, 'post'));
     const r = checkSendConsent(intent, [alone.proxy]);
     expect([r.consented, r.flag, alone.traps()]).toEqual([false, SEND_UNATTESTED, 0]);
+  });
+
+  it('G1. control: a cross-realm null-prototype entry is read like any plain record and consents', () => {
+    const a = vm.runInContext(
+      `Object.assign(Object.create(null), { attestedBy: 'host', destination: ${JSON.stringify(HOOK)}, action: 'post' })`,
+      vm.createContext({}));
+    expect(Object.getPrototypeOf(a)).toBeNull();
+    expect(checkSendConsent(intent, [a])).toEqual(
+      { consented: true, flag: null, reason: expect.any(String) });
+  });
+
+  it('G2. an entry whose property read throws refuses the whole check, order-dependent, never throws', () => {
+    // Deterministic on any Node flags: a spy stands in for an exotic host
+    // object whose descriptor read throws. The real module-namespace case is
+    // the next test.
+    const throwingEntry = { ...host(HOOK, 'post') };
+    const valid = host(HOOK, 'post');
+    const original = Object.getOwnPropertyDescriptor;
+    const spy = jest.spyOn(Object, 'getOwnPropertyDescriptor').mockImplementation((o: unknown, k: PropertyKey) => {
+      if (o === throwingEntry) throw new ReferenceError('uninitialised binding');
+      return original(o, k);
+    });
+    try {
+      let first: ReturnType<typeof checkSendConsent> | undefined;
+      expect(() => { first = checkSendConsent(intent, [throwingEntry, valid]); }).not.toThrow();
+      expect([first?.consented, first?.flag]).toEqual([false, SEND_UNATTESTED]);
+      let last: ReturnType<typeof checkSendConsent> | undefined;
+      expect(() => { last = checkSendConsent(intent, [valid, throwingEntry]); }).not.toThrow();
+      expect([last?.consented, last?.flag]).toEqual([true, null]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(Object.getOwnPropertyDescriptor).toBe(original);
+  });
+
+  // scripts/run-jest.mjs passes --experimental-vm-modules, so this runs under
+  // `npm test`; a bare jest invocation without the flag reports it as skipped.
+  const itWithVmModules = typeof vm.SourceTextModule === 'function' ? it : it.skip;
+  itWithVmModules('G2. real module namespace with uninitialised bindings: whole check refused, order-dependent', async () => {
+    const m = new vm.SourceTextModule(
+      `export let attestedBy = 'host'; export let destination = ${JSON.stringify(HOOK)}; export let action = 'post';`);
+    await m.link(() => { throw new Error('no imports'); });
+    const ns = m.namespace; // linked, never evaluated: every binding is in its TDZ
+    expect(() => Object.getOwnPropertyDescriptor(ns, 'attestedBy')).toThrow(ReferenceError);
+    const valid = host(HOOK, 'post');
+    let first: ReturnType<typeof checkSendConsent> | undefined;
+    expect(() => { first = checkSendConsent(intent, [ns, valid] as unknown as HostSendAttestation[]); }).not.toThrow();
+    expect([first?.consented, first?.flag]).toEqual([false, SEND_UNATTESTED]);
+    let last: ReturnType<typeof checkSendConsent> | undefined;
+    expect(() => { last = checkSendConsent(intent, [valid, ns] as unknown as HostSendAttestation[]); }).not.toThrow();
+    expect([last?.consented, last?.flag]).toEqual([true, null]);
   });
 });
 

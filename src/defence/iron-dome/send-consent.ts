@@ -39,9 +39,10 @@
  *   IPv4 host such as `1.2.3.999`. This is a validity check only: the parser's
  *   serialisation is never compared or returned. Hosts are otherwise checked
  *   only by the grammar above. Whether the parser rejects an invalid IDNA
- *   A-label depends on the Node version (`xn--a` is rejected on Node 22 and
- *   accepted on Node 24+); where it is accepted, such a host is matched
- *   lexically, exactly like any other host.
+ *   A-label depends on the Node version (`xn--a` is rejected on Node 22.24
+ *   and accepted on Node 24.24 and 26.12, as measured; the exact boundary is
+ *   not pinned); where it is accepted, such a host is matched lexically,
+ *   exactly like any other host.
  * - A special scheme spelled with embedded tab, LF or CR (`ht\ttps:`), which
  *   a WHATWG parser would strip and then recognise, is unmatchable.
  * - Every other string (no scheme, or a non-special scheme such as `foo:`,
@@ -50,23 +51,35 @@
  * narrows matching. No wildcard, no prefix match, no same-host-other-path
  * match, no path/query/fragment rewriting. Actions are compared exactly.
  *
- * Input boundary: the intent and every entry must be plain objects (not a
+ * Input boundary: the intent, the list and its entries are host-built
+ * ordinary JS data. The intent and every entry must be plain objects (not a
  * Proxy, not an array, prototype exactly `Object.prototype` or `null`); class
- * instances, `Object.create(proto)` records with any other prototype and
- * objects from another realm are unusable. Every field is read as an own data property via its descriptor;
+ * instances and `Object.create(proto)` records with any other prototype are
+ * unusable. A record whose prototype is another realm's `Object.prototype` is
+ * unusable; a cross-realm null-prototype record is read like any other plain
+ * record. Every field is read as an own data property via its descriptor;
  * an accessor (getter/setter) makes the record unusable, no getter is ever
  * invoked, and a field that is not an own property is absent. So an `identity`
  * inherited from `Object.prototype` itself is ignored — deliberately: such a
  * value could only add a stamp, never remove one, so ignoring it cannot create
  * consent. List entries are read the same way (a hole or inherited slot is
  * unusable). Proxy objects (intent, list or entry) are refused before any
- * property access, so no trap runs. A malformed entry (Proxy, hole, accessor,
- * inherited slot, non-plain record, stamped identity) cannot supply authority
- * but does not invalidate the other entries; a malformed intent or list
+ * property access, so no trap runs. The no-getter / no-trap guarantee covers
+ * ordinary objects and Proxies. Exotic host objects with property
+ * interceptors (for example a `vm` context global, or a module namespace) are
+ * outside that contract: the check does not promise that reading them runs no
+ * engine or host code, only that it does not throw. A malformed entry (Proxy,
+ * hole, accessor, inherited slot, non-plain record, stamped identity) cannot
+ * supply authority but does not invalidate the other entries; an entry whose
+ * property read throws (an exotic host object, such as a module namespace
+ * with an uninitialised binding) instead refuses the whole check — that only
+ * flags, it never consents, and an entry earlier in the list that already
+ * matched has consented before it is reached. A malformed intent or list
  * refuses the whole check.
  *
- * Pure: no I/O, no clock, never runs caller code, never throws — malformed or
- * refused input is "not consented" and flagged.
+ * Pure: no I/O, no clock, invokes no getter and no Proxy trap on ordinary or
+ * Proxy input, never throws — malformed or refused input is "not consented"
+ * and flagged.
  */
 
 import { URL } from 'node:url';
@@ -178,8 +191,9 @@ function validAction(action: unknown): action is string {
 
 /**
  * A non-Proxy, non-array object whose prototype is `Object.prototype` or
- * `null`. Checks isProxy first, so no trap runs (getPrototypeOf on a non-Proxy
- * object runs no caller code).
+ * `null`. Checks isProxy first, so no trap runs (getPrototypeOf on an ordinary
+ * non-Proxy object invokes no getter or trap; exotic host objects are outside
+ * that promise, see header).
  */
 function isPlainRecord(v: unknown): v is object {
   if (typeof v !== 'object' || v === null || types.isProxy(v) || Array.isArray(v)) return false;
@@ -192,7 +206,9 @@ const UNUSABLE: unique symbol = Symbol('unusable');
 /**
  * Own data value of `key` (undefined when it is not an own property), or UNUSABLE when
  * the own property is an accessor. Never invokes a getter. `obj` must not be a
- * Proxy (callers check first), so the descriptor read runs no caller code.
+ * Proxy (callers check first), so on an ordinary object the descriptor read
+ * invokes no getter or trap; on an exotic host object it may run engine or
+ * host code or throw (caught by checkSendConsent, see header).
  */
 function ownData(obj: object, key: string): unknown {
   const d = Object.getOwnPropertyDescriptor(obj, key);
