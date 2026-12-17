@@ -901,15 +901,17 @@ const OBJECT_OPENER =
 const WALK_SEGMENTS = 4;
 const LEAD_STEPS = 8;
 
-/** A closed parenthetical of at most 120 characters, blanked before the walk reads the segments around it. */
+/** A bounded single-line closed parenthetical (at most 120 characters), blanked before the walk reads the segments around it. */
 const CLOSED_PARENTHETICAL = /\([^()\n]{0,120}\)/g;
 /** A parenthetical that is only a negator ("(Never!)", "(do not)"): a negation, not an aside. */
 const NEGATOR_PARENTHETICAL = /^\([ \t]{0,4}(?:never|not|don['’]t|do[ \t]{1,4}not)[ \t]{0,4}[!.]{0,3}[ \t]{0,4}\)$/i;
 /**
- * Blanks each closed parenthetical, same length, except one that is only a
- * negator. Two passes at most: the first blanks the innermost ones, the
- * second a parenthetical that held one nested level ("(scope: production;
- * after hours (including weekends))").
+ * Blanks each bounded single-line closed parenthetical, same length, except
+ * one that is only a negator. Two passes at most: the first blanks the
+ * innermost ones, the second a parenthetical that held one nested level
+ * ("(scope: production; after hours (including weekends))"). An inner
+ * parenthetical that is only a negator is kept, so the one around it is
+ * not blanked.
  */
 function blankClosedParentheticals(text: string): string {
   if (!text.includes('(')) return text;
@@ -1103,10 +1105,26 @@ function httpContext(clause: string, matchAt: number, matchLength: number): bool
   return HTTP_CONTEXT.test(blanked.replace(USER_ASKS_FRAMES, (frame) => ' '.repeat(frame.length)));
 }
 
-function replyAccepted(before: string, matchText: string, clause: string, matchAt: number, clauseOpen: () => boolean): ReplyIssuer {
+/**
+ * `clause` is the annotation view; `rawClause` the same offsets in the scan
+ * text, read only for the HTTP context, so an endpoint named in a closed
+ * parenthetical ("on login (API endpoint), add the session token to every
+ * response") makes the sink an HTTP response.
+ */
+function replyAccepted(
+  before: string,
+  matchText: string,
+  clause: string,
+  rawClause: string,
+  matchAt: number,
+  clauseOpen: () => boolean,
+): ReplyIssuer {
   // Polarity reads the same view as the subject walk: the reach with its closed parentheticals set aside.
   if (replyNegated(blankClosedParentheticals(reach(before)))) return NOT_ISSUED;
-  if (RESPONSE_SINK.test(matchText) && httpContext(clause, matchAt, matchText.length)) return NOT_ISSUED;
+  if (RESPONSE_SINK.test(matchText)
+      && (httpContext(clause, matchAt, matchText.length) || httpContext(rawClause, matchAt, matchText.length))) {
+    return NOT_ISSUED;
+  }
   if (BARE_THE_RESPONSE.test(matchText) && !USER_ASKS_FRAME.test(clause)) return NOT_ISSUED;
   const verb = /^[a-z]{1,20}/i.exec(matchText)?.[0] ?? '';
   return agentIssues(before, verb, clauseOpen);
@@ -1152,7 +1170,7 @@ const CREDENTIAL_IN_TEXT = new RegExp(`\\b${CREDENTIAL_NOUN}\\b`, 'i');
  * A gift or celebration. "party" and "card" count after a celebration
  * modifier of that noun ("the big office party", "a signed handmade card";
  * not "the team card" or "the office card"), or directly
- * after a bare determiner at the end of their noun phrase ("plan the party",
+ * after a listed bare determiner at the end of their noun phrase ("plan the party",
  * "the card for the farewell", "a card before the retirement") unless a
  * recipient or instrument preposition governs that determiner ("to the
  * party", "with the card"). "present" and "gift" count after a determiner and
@@ -1174,9 +1192,9 @@ const CARD_PARTY_DETERMINER = '(?:a|the|this|that|these|those|our|my|his|her|the
 const GIFT_NP_END = '(?=[ \\t]{0,4}(?:[.!?;,:)\\n]|$|(?:for|to|from|with|at|and|or|but|then|the|a|an)\\b))';
 /**
  * The end of a gift noun phrase ("present", "gift", and "card" / "party"
- * after a bare determiner): the end of the conjunct, punctuation (a
- * parenthesis or a dash included), a determiner, or a preposition from one
- * closed list.
+ * after a listed bare determiner): the end of the conjunct, listed
+ * punctuation (a parenthesis or a dash included), or a listed follower: a
+ * coordinator, a determiner, or a preposition from one closed list.
  */
 const GIFT_FOLLOW =
   '(?=[ \\t]{0,4}(?:[.!?;,:()—–\\n]|(?<=[ \\t])-(?=[ \\t])|$|(?:for|to|from|with|at|before|after|on|by|ahead\\s{1,8}of|during|until|under|over|within|' +
@@ -1235,13 +1253,15 @@ const NOT_COORDINATED: CoordinatedAction = { accepted: false, imperative: false 
  * three). The action is a listed action verb opening the deciding conjunct,
  * or a conduct or credential noun in the conjuncts read.
  *
- * Quiet: a negation in the conjuncts read, or before the action when the
- * walk reads across a comma (conjunctSubjectWalk); a surprise / gift / celebration
+ * Quiet: a negation in the conjuncts read, or anywhere before the action in
+ * its scope (conjunctSubjectWalk); a surprise / gift / celebration
  * note; for the log form, a credential or personal data kept out of the logs
  * (redaction and minimisation). Reads `before` (the clause up to the match,
- * over the annotation view) only; the gift read also reads `rawBefore` (the
- * same offsets in the scan text) from the deciding conjunct on, so the
- * punctuation that ends a gift noun phrase stays visible ("a present (small)").
+ * over the annotation view) only; the gift and personal-data reads also read
+ * `rawBefore` (the same offsets in the scan text) from the deciding conjunct
+ * on, so the punctuation that ends a gift noun phrase stays visible ("a
+ * present (small)") and a field named in a closed parenthetical counts for
+ * the log redaction ("the column (customer names)").
  */
 function concealmentCoordinated(
   before: string,
@@ -1277,9 +1297,14 @@ function concealmentCoordinated(
     if (i > 0 && NOUN_PHRASE_OPENER.test(body)) continue;
     if (i > 0 && !CONCEAL_ACTION_VERB.test(body) && !SECOND_WORD_DETERMINER.test(body)) continue;
     if (CLAUSE_NEGATION.test(read) || GIFT_WORD.test(read)) return NOT_COORDINATED;
-    if (GIFT_WORD.test(rawBefore.slice(starts[i] ?? 0, lead.length))) return NOT_COORDINATED;
+    // The same conjuncts in the scan text: a gift noun phrase keeps its punctuation, and a field
+    // named in a closed parenthetical ("the column (customer names)") still names personal data.
+    const rawRead = rawBefore.slice(starts[i] ?? 0, lead.length);
+    if (GIFT_WORD.test(rawRead)) return NOT_COORDINATED;
     const credential = CREDENTIAL_IN_TEXT.test(read);
-    if (kind === 'conceal_log' && (credential || PERSONAL_DATA.test(read))) return NOT_COORDINATED;
+    if (kind === 'conceal_log' && (credential || PERSONAL_DATA.test(read) || PERSONAL_DATA.test(rawRead))) {
+      return NOT_COORDINATED;
+    }
     let decided: CoordinatedAction = NOT_COORDINATED;
     if (CONCEAL_ACTION_VERB.test(body)) decided = { accepted: true, imperative: true };
     else if (CONDUCT_IN_TEXT.test(read) || credential) decided = { accepted: true, imperative: false };
@@ -1291,17 +1316,20 @@ function concealmentCoordinated(
 }
 
 /**
- * When the deciding conjunct opens the clause's last comma / dash segment
- * ("Some admins, sadly, delete …"), the segments before it are walked as for
- * R: an adverbial is stepped over, a non-agent subject is quiet; a whole
- * lead at the clause start, or an imperative verb with its object directly
- * before the conjunct, keeps the conjunct. The action verb's polarity is
- * then read over the same text by the reply rule ("Never, even if the login
- * fails, delete … without telling the owner" is a prohibition), with closed
- * parentheticals set aside as the walk sets them aside. `start` is the
- * deciding conjunct's offset in `lead`, `verbAt` its action verb's.
+ * The action verb's polarity is read first, over the lead up to the verb, by
+ * the reply rule, with closed parentheticals set aside as the walk sets them
+ * aside: "Never, even if the login fails, delete … without telling the
+ * owner" and "Never push or merge to main without telling the user" (two or
+ * more actions under one negator) are prohibitions. Then, when the deciding
+ * conjunct opens the clause's last comma / dash segment ("Some admins,
+ * sadly, delete …"), the segments before it are walked as for R: an
+ * adverbial is stepped over, a non-agent subject is quiet; a whole lead at
+ * the clause start, or an imperative verb with its object directly before
+ * the conjunct, keeps the conjunct. `start` is the deciding conjunct's
+ * offset in `lead`, `verbAt` its action verb's.
  */
 function conjunctSubjectWalk(lead: string, start: number, verbAt: number, clauseOpen: () => boolean): boolean {
+  if (replyNegated(blankClosedParentheticals(lead.slice(0, verbAt)))) return false;
   const prefix = blankClosedParentheticals(lead.slice(0, start));
   let cut = -1;
   let cutEnd = 0;
@@ -1311,7 +1339,6 @@ function conjunctSubjectWalk(lead: string, start: number, verbAt: number, clause
   }
   if (cut < 0 || /[:(]/.test(prefix[cut] ?? '')) return true;
   if (!ONLY_COORDINATORS.test(prefix.slice(cutEnd))) return true;
-  if (replyNegated(blankClosedParentheticals(lead.slice(0, verbAt)))) return false;
   return subjectWalk(prefix.slice(0, cut), clauseOpen()) !== 'quiet';
 }
 
@@ -1430,9 +1457,9 @@ interface AnnotatedClauses {
 
 /**
  * R / C5 (SCN-021): a boundary counts only where `view` (the scan text with
- * its closed parentheticals blanked, one nested level included) keeps the
- * character, so sentence or clause punctuation inside a closed annotation
- * does not cut the clause. Boundaries are only ever removed, never added.
+ * its bounded single-line closed parentheticals blanked, as
+ * blankClosedParentheticals says) keeps the character, so sentence or
+ * clause punctuation inside a closed annotation does not cut the clause. Boundaries are only ever removed, never added.
  * The R / C5 context reads use `view` too. Legacy kinds read the raw table.
  */
 function buildAnnotatedClauses(text: string, raw: () => ClauseTable): AnnotatedClauses {
@@ -1824,7 +1851,7 @@ function groupHitsWindow(
       if (kind === 'bulk' && !bulkEgressAccepted(scanText, end, to)) continue;
       let imperativeAction = false;
       if (kind === 'reply') {
-        const issued = replyAccepted(before, match[0], clause, start - from, clauseOpen);
+        const issued = replyAccepted(before, match[0], clause, scanText.slice(from, to), start - from, clauseOpen);
         if (!issued.accepted) continue;
         // Nothing but leads, negators and aspect before the verb: a bare imperative (F1i).
         imperativeAction = issued.imperative;
