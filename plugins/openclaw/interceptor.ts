@@ -1408,7 +1408,9 @@ export function persistenceAuditProjection(
 /**
  * Does the per-agent `autoApprove` list release this verdict?
  *
- * Unchanged for every verdict without an ALL-match signal: one entry matching
+ * Mixed env-credential-egress requires every signal; a family or action
+ * grant cannot authorise an independent hold.
+ * Otherwise, without an ALL-match signal: one entry matching
  * the family, the action or any signal (exact or substring) releases it.
  *
  * For a verdict carrying one, the shipped broker's rule (every signal must be

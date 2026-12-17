@@ -13,8 +13,8 @@ block list reaches.
 `src/defence/iron-dome/command-model/block-surfaces.ts` derives, from one exec
 command, candidate execution surfaces. `evaluateToolCall` classifies
 each with the unchanged classifier (`withBlockListSurfaces`) and merges a
-result **only when it gates** (block or approval) **and outranks** the verdict
-so far. An allow verdict is never changed by an allow surface, so no command is
+result **only when it gates** (block or approval) **and matches or outranks** the verdict
+so far. Equal-rank holds retain both sets of signals. An allow verdict is never changed by an allow surface, so no command is
 relieved and no allow changes its severity or signals. A shape the module cannot
 read derives nothing, and today's treatment stands.
 
@@ -61,6 +61,9 @@ environment variable to a destination that is not that credential's issuer.
 A mixed credential hold cannot be auto-approved by matching just the action
 or one signal. Proxy or connection overrides and opaque variable assignments
 invalidate destination trust. The issuer check uses host, not tenant identity.
+A leading URL variable must end the operand or precede a path, query or
+fragment delimiter. Only the Actions OIDC request URL also accepts one
+literal audience parameter containing unreserved characters.
 
 ## Known residuals (not closed by this phase)
 
@@ -69,9 +72,16 @@ invalidate destination trust. The issuer check uses host, not tenant identity.
   options. An unquoted query delimiter can prevent separate header analysis.
 - Indirect substitution routing such as `exec $(…)` or `cat <(prog) | sh`
   is not established. These readings do not implement full shell grammar.
-- Up to eight extra classifier passes. Written runs and routed programs precede
-  decoded data. Deduplication does not guarantee exhaustive coverage.
-
+- Up to eight extra classifier passes. Written, routed and decoded candidates
+  share turns after spelling normalisation. Repeated identical writes and runs
+  are deduplicated; distinct candidates can still exhaust the budget.
+- Ignorables within quotes stay literal. Conditional writes are conservative:
+  a skipped write in a chain may still be considered before a later run.
+- A disconnected producer stdout or replaced consumer stdin is not a pipeline
+  route. Descriptor duplication from stdout to stderr is distinct from
+  redirecting stdout away from the pipe. Only selected direct spellings are parsed.
+- Named decoder captures allow a simple preceding directory change, not
+  arbitrary statement prefixes. Shell option parsing covers selected forms only.
 
 - **Separate headers and substitutions.** The query recovery does not infer
   credentials from another argument or interpret command substitutions.

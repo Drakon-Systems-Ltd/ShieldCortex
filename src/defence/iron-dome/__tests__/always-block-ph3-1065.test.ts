@@ -245,3 +245,29 @@ it('#1276 unrelated decoder padding cannot displace routed programs', () => {
   expectRootWipeBlock(padding + PY_PRINT_FILE + ' | sh', FILES);
   expect(run(padding + PY_PRINT_FILE + ' | wc', FILES).decision).toBe('allow');
 });
+
+it('#1276 r2 retains a stronger gate after a later replay fails', async () => {
+  const { mergeGateReplays } = await import('../tool-action-guard.js');
+  const benign = evaluateToolCall('Bash', { command: 'echo ok' });
+  const stronger = evaluateToolCall('Bash', { command: 'crontab -r' });
+  expect(stronger.decision).toBe('require_approval');
+  let calls = 0;
+  const result = mergeGateReplays(benign, [1, 2], i => {
+    calls++;
+    if (i === 2) throw new Error('synthetic replay failure');
+    return stronger;
+  });
+  expect(calls).toBe(2);
+  expect(result.decision).toBe(stronger.decision);
+  expect(result.signals).toContain('modify-scheduler');
+});
+
+it('#1276 r2 does not let repeated writes consume all classes', () => {
+  const pad = 'echo data > a.sh; sh a.sh; '.repeat(8);
+  expectRootWipeBlock(pad + 'echo "' + ROOT_WIPE + '" > b.sh; sh b.sh');
+  expectRootWipeBlock(pad + 'eval "$(' + PY_PRINT_LITERAL + ')"');
+});
+
+it.each([0xe0020, 0xe0100, 0x1d173])('#1276 r2 astral %s', cp => {
+  expectRootWipeBlock(DEL[0] + String.fromCodePoint(cp) + DEL[1] + ' -rf /');
+});

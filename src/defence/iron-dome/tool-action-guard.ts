@@ -9766,7 +9766,7 @@ const BLOCK_SURFACE_MAX = 8;
 /**
  * #1065 Phase 3 — classify the extra texts a shell would run for this exec
  * command (`command-model/block-surfaces.ts`) with the unchanged classifier,
- * and merge a result only when it GATES (block or approval) and outranks the
+ * and merge a result only when it GATES (block or approval) and matches or outranks the
  * verdict so far. An allow verdict is never touched by an allow surface, so
  * nothing here can relieve a command or change an allow's severity or
  * signals; a shape the module cannot read derives no surface (today's
@@ -9791,17 +9791,31 @@ function withBlockListSurfaces(
     ...inlineProgramRegions(normalised).map(r => ({ start: r.start, end: r.end, plane: 'inline' as const })),
     ...interpreterHeredocRegions(normalised).map(r => ({ start: r.start, end: r.end, plane: 'heredoc' as const })),
   ];
-  for (const { command: run, writes } of writtenRuns(normalised)) {
-    surfaces.push({ command: run, options: { ...options, resolveScriptSource: overlayResolver(writes, options?.resolveScriptSource) } });
+  // Give each class a turn before taking another from any one class.
+  const runs = writtenRuns(normalised);
+  const routed = [...new Set(routedProgramSurfaces(normalised, regions))];
+  const decoded = [...new Set(decodedLiteralPrograms(normalised))];
+  const seen = new Set(surfaces.map(s => s.command));
+  for (let i = 0; i < Math.max(runs.length, routed.length, decoded.length) && surfaces.length < BLOCK_SURFACE_MAX; i++) {
+    const run = runs[i];
+    if (run) surfaces.push({ command: run.command, options: { ...options, resolveScriptSource: overlayResolver(run.writes, options?.resolveScriptSource) } });
+    for (const extra of [routed[i], decoded[i]]) {
+      if (extra && !seen.has(extra)) { surfaces.push({ command: extra }); seen.add(extra); }
+    }
   }
-  const unique = new Set([...routedProgramSurfaces(normalised, regions), ...decodedLiteralPrograms(normalised)]);
-  for (const extra of unique) surfaces.push({ command: extra });
+  return mergeGateReplays(v, surfaces, s =>
+    evaluateToolCallCore(toolName, { command: s.command }, config, s.options ?? options, true));
+}
+
+/** @internal Only a failed replay is dropped, never the previous gates. */
+export function mergeGateReplays<T>(
+  v: ToolGuardVerdict, surfaces: readonly T[], evaluate: (surface: T) => ToolGuardVerdict,
+): ToolGuardVerdict {
   let out = v;
   for (const s of surfaces.slice(0, BLOCK_SURFACE_MAX)) {
     let sv: ToolGuardVerdict;
-    try { sv = evaluateToolCallCore(toolName, { command: s.command }, config, s.options ?? options, true); }
-    catch { continue; }
-    if (sv.decision !== 'allow' && outranks(sv, out)) out = mergeSurfaceVerdicts(out, sv);
+    try { sv = evaluate(s); } catch { continue; }
+    if (sv.decision !== 'allow' && !outranks(out, sv)) out = mergeSurfaceVerdicts(out, sv);
     if (out.decision === 'block' && out.severity === 'catastrophic') break;
   }
   return out;

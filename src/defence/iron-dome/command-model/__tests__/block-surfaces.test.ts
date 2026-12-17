@@ -267,3 +267,17 @@ describe('#1276 r2', () => {
     expect(decodedLiteralPrograms('cd /tmp; X=$(echo YWJjZGVm | base64 -d); eval "$X"')).toEqual(['abcdef']);
   });
 });
+
+it.each(['bash -o pipefail -c ', 'bash -O extglob -c ', 'bash -c -- '])('#1276 r2 shell options %s', prefix => {
+  const text = prefix + '"$(python -c \'print("ok")\')"';
+  const start = text.indexOf('print');
+  expect(routedProgramSurfaces(text, [{ plane: 'inline', start, end: text.lastIndexOf("'") }])).toEqual(['ok']);
+});
+
+it('#1276 r2 restricts the literal audience exception to Actions OIDC', () => {
+  const count = (suffix: string) => credentialEgressForCommand(
+    'curl -H "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL' + suffix + '"').findings.length;
+  expect(count('&audience=service-A')).toBe(0);
+  expect(count('&audience=service@other.invalid')).toBeGreaterThan(0);
+  expect(credentialEgressForCommand('curl -H "$FOO_TOKEN" "$FOO_URL&audience=service"').findings.length).toBeGreaterThan(0);
+});

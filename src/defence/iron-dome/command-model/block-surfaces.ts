@@ -7,7 +7,7 @@
  * program the guard reads as data (#703). This module derives, from one exec
  * command, candidate execution surfaces. `evaluateToolCall`
  * classifies each with the unchanged classifier and merges a result ONLY when
- * it gates (block or approval) and outranks what the typed command already
+ * it gates (block or approval) and matches or outranks what the typed command already
  * earned. So:
  *
  *   - it can only ever ADD a gate; an allow verdict is bit-for-bit unchanged;
@@ -110,15 +110,23 @@ export function normaliseCommandText(text: string): string {
       while (stripped[j] === ' ' || stripped[j] === '\t') j++;
       let k = j;
       let delimQuote = '';
+      let delimiter = '';
       for (; k < n; k++) {
         const ch = stripped[k]!;
-        if (ch === '\\' && delimQuote !== "'") { k++; continue; }
-        if (delimQuote) { if (ch === delimQuote) delimQuote = ''; continue; }
-        if (ch === '"' || ch === "'") delimQuote = ch;
+        if (ch === '\\' && delimQuote !== "'") {
+          if (!delimQuote || /["\\$]/.test(stripped[k + 1] ?? '')) {
+            delimiter += stripped[++k] ?? '';
+            continue;
+          }
+        }
+        if (delimQuote) {
+          if (ch === delimQuote) delimQuote = '';
+          else delimiter += ch;
+        } else if (ch === '"' || ch === "'") delimQuote = ch;
         else if (/[\s;&|<>()]/.test(ch)) break;
+        else delimiter += ch;
       }
-      const delimiter = stripped.slice(j, k).replace(/["'\\]/g, '');
-      if (delimiter !== '') pending.push({ delimiter, stripTabs });
+      if (k > j && !delimQuote) pending.push({ delimiter, stripTabs });
       out.push(stripped.slice(i, k));
       i = k - 1;
       continue;
@@ -134,7 +142,8 @@ export function normaliseCommandText(text: string): string {
       out.push(c);
       continue;
     }
-    if (c.replace(IGNORABLE_RE, '') === '') continue;
+    const point = String.fromCodePoint(stripped.codePointAt(i)!);
+    if (!point.replace(IGNORABLE_RE, '')) { i += point.length - 1; continue; }
     if (c === '\\') {
       const next = stripped[i + 1];
       // An unquoted backslash before an ordinary letter or digit is removed by the shell.
@@ -148,7 +157,7 @@ export function normaliseCommandText(text: string): string {
       // word. `$''` (ANSI-C quoting) is left alone, and so is a standalone
       // empty argument (blank on both sides), which the shell keeps.
       const prev = out.length > 0 ? out[out.length - 1] : undefined;
-      if (prev !== '$' && (isWordChar(prev) || isWordChar(stripped[i + 2]))) { i++; continue; }
+      if (stripped[i + 2] !== '#' && prev !== '$' && (isWordChar(prev) || isWordChar(stripped[i + 2]))) { i++; continue; }
     }
     if (c === "'") quote = 'single';
     else if (c === '"') quote = 'double';
@@ -178,14 +187,14 @@ export function decodedLiteralPrograms(text: string): string[] {
     // Restrict to a direct pipeline or a named capture immediately evaluated.
     const before = text.slice(0, m.index).trim();
     const after = text.slice(LITERAL_DECODE_RE.lastIndex).trim();
-    const capture = /^([A-Za-z_]\w*)=\$\($/.exec(before);
+    const capture = /^(?:cd[ \t]+[./\w-]+[ \t]*;[ \t]*)?([A-Za-z_]\w*)=\$\($/.exec(before);
     if (capture) {
       const consumer = /^\)\s*(?:;|&&)\s*eval\s+(?:"\$(\w+)"|\$(\w+))\s*;?$/.exec(after);
       if (!consumer || (consumer[1] ?? consumer[2]) !== capture[1]) continue;
     } else if (before || !/^\|\s*(?:\/bin\/)?(?:ba|da|z|k)?sh\s*;?$/.test(after)) continue;
     const b64 = m[3]!;
     const bytes = Buffer.from(b64, 'base64');
-    if (bytes.toString('base64').replace(/=+$/, '') !== b64.replace(/=+$/, '')) continue;
+    if (bytes.toString('base64') !== b64) continue;
     const decoded = bytes.toString('utf8');
     if (isCleanText(decoded)) out.push(decoded);
   }
@@ -207,6 +216,12 @@ function statementsOf(text: string): string[] {
     }
     if (c === '\\') { cur += c + (text[i + 1] ?? ''); i++; continue; }
     if (c === "'" || c === '"') { quote = c; cur += c; continue; }
+    if (c === '#' && (!i || /[\s;&|]/.test(text[i - 1]!))) {
+      const nl = text.indexOf('\n', i);
+      if (nl < 0) break;
+      i = nl;
+      out.push(cur); cur = ''; continue;
+    }
     if (c === ';' || c === '&' || c === '|' || c === '\n') { out.push(cur); cur = ''; continue; }
     cur += c;
   }
@@ -302,14 +317,20 @@ export function sameCommandScriptWrites(text: string): Map<string, ScriptWrite> 
 export function writtenRuns(text: string): { command: string; writes: Map<string, ScriptWrite> }[] {
   if (!text.includes('>') || text.includes('<<') || /\||&(?!&)/.test(text.replace(/&&/g, ';'))) return [];
   const writes = new Map<string, ScriptWrite>();
+  const seen = new Set<string>();
   const runs: { command: string; writes: Map<string, ScriptWrite> }[] = [];
   for (const stmt of statementsOf(text)) {
+    if (/^\s*(?:cd|pushd|popd)(?:\s|$)/.test(stmt)) { writes.clear(); continue; }
     const parts = wordsOf(stmt.trim());
     if (!parts?.length) continue;
     if (parts.length === 2 && SHELLS.has(wordBase(parts[0]!.text))) {
       const key = stripDotSlash(parts[1]!.text);
       const w = writes.get(key);
-      if (w) runs.push({ command: stmt.trim(), writes: new Map([[key, w]]) });
+      if (!w) continue;
+      const identity = JSON.stringify([stmt.trim(), w.append, w.content]);
+      if (seen.has(identity)) continue;
+      seen.add(identity);
+      runs.push({ command: stmt.trim(), writes: new Map([[key, w]]) });
       if (runs.length === 8) break;
     } else if (stmt.includes('>')) {
       for (const [key, w] of sameCommandScriptWrites(stmt)) {
@@ -378,8 +399,16 @@ function pipedIntoNonFilter(text: string, from: number): boolean {
     if (c === '(') { depth++; continue; }
     if (c === ')') { if (depth === 0) return checkStage(i); depth--; continue; }
     if (depth > 0) continue;
+    // Descriptor duplication on stderr leaves stdout connected. A file or
+    // other descriptor replacing stdout breaks propagation to later stages.
+    if (c === '>' && text[i - 1] !== '>') {
+      const stderr = text[i - 1] === '2' && /[\s;]/.test(text[i - 2] ?? '');
+      if (!stderr && !text.startsWith('>&1', i)) return checkStage(i);
+    }
+    if (stageStart >= 0 && c === '<' && text[i + 1] !== '(') return false;
     if (c === '\n' && stageStart >= 0 && !text.slice(stageStart, i).trim()) { stageStart = i + 1; continue; }
     if (c === '\n' || c === ';') return checkStage(i);
+    if (c === '&' && text[i - 1] === '|' && i + 1 === stageStart) continue;
     if (c === '&' && text[i - 1] === '>' && /[0-9-]/.test(text[i + 1] ?? '')) continue;
     if (c === '&') {
       if (text[i + 1] === '&' || text[i - 1] !== '|') return checkStage(i);
@@ -457,7 +486,16 @@ function groupOutputExecuted(text: string, g: Group): boolean {
   const base = wordBase(rest[0]!);
   if (base === 'eval') return true;
   if (g.kind === '<(' && (base === 'source' || base === '.' || SHELLS.has(base))) return true;
-  if (SHELLS.has(base)) return rest.length > 1 && /^-[A-Za-z]*c[A-Za-z]*$/.test(rest[rest.length - 1]!) && rest.slice(1, -1).every(w => /^-[^c]+$/.test(w));
+  if (SHELLS.has(base)) {
+    for (let i = 1; i < rest.length; i++) {
+      const opt = rest[i]!;
+      if (opt === '-o' || opt === '-O') { i++; continue; }
+      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(opt)) {
+        return i === rest.length - 1 || (i === rest.length - 2 && rest[i + 1] === '--');
+      }
+      if (!/^-[A-Za-z]+$/.test(opt)) break;
+    }
+  }
   return false;
 }
 

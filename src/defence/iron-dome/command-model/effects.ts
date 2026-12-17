@@ -1287,6 +1287,11 @@ function destinationOf(url: string, names: string[]): Destination {
   const lead = /^\u0001scph(\d+)\u0001/.exec(url);
   if (lead) {
     const name = names[Number(lead[1])];
+    const suffix = url.slice(lead[0].length);
+    // The existing Actions OIDC control appends a literal audience to
+    // an already parameterised endpoint. No general ampersand exemption.
+    const audience = name === 'ACTIONS_ID_TOKEN_REQUEST_URL' && /^&audience=[A-Za-z0-9._~-]+$/.test(suffix);
+    if (suffix && !'/#?'.includes(suffix[0]!) && !audience) return { kind: 'unknown' };
     return name === undefined ? { kind: 'unknown' } : { kind: 'var', name };
   }
   // scheme://[userinfo@]host[:port][/...], or a bare host[:port][/...] (curl defaults the scheme).
@@ -1360,8 +1365,8 @@ function readSinkArgv(sink: ShadowSink, words: WordToken[]): SinkReading {
       const eq = a.indexOf('=');
       const name = eq >= 0 ? a.slice(0, eq) : a;
       proxy = ['--proxy-header', '--proxy-user', '--proxy-password'].includes(name);
-      const override = ['--proxy', '--preproxy', '--connect-to', '--resolve', '--doh-url', '--unix-socket', '--abstract-unix-socket'].includes(name);
-      if (override || isIndirectLong(sink, name)) out.indirectUrl = true;
+      const override = name.startsWith('--dns-') || ['--socks4', '--socks4a', '--socks5', '--socks5-hostname', '--proxy', '--preproxy', '--connect-to', '--resolve', '--doh-url', '--unix-socket', '--abstract-unix-socket'].includes(name);
+      if (override || name === '--location-trusted' || isIndirectLong(sink, name)) out.indirectUrl = true;
       const position: CredentialEgressPosition | 'upload' | 'url' | null = LONG_URL[sink].has(name) ? 'url'
         : name === '--upload-file' ? 'upload'
           : (sink === 'wget' && (name === '--post-file' || name === '--body-file')) ? 'upload'
@@ -1475,9 +1480,16 @@ export function credentialEgressForCommand(command: string): CredentialEgressRea
   // Do not change the Phase 2 shadow collector's assignment semantics.
   const opaque = assigned.opaqueTarget || statements.some(words => {
     const cmd = words.find(w => w.role === 'command');
-    return cmd && ['eval', 'source', '.'].includes(baseName(wordText(cmd)));
+    if (!cmd) return false;
+    const argv = words.filter(w => w === cmd || w.role === 'argument').map(wordText);
+    let i = 0;
+    while (i < argv.length && ['command', 'builtin'].includes(baseName(argv[i]!))) {
+      i++;
+      if (argv[i] === '--') i++;
+    }
+    return i < argv.length && ['eval', 'source', '.'].includes(baseName(argv[i]!));
   });
-  const proxyEnv = [...assigned.names].some(name => /_proxy$/i.test(name));
+  const proxyEnv = [...assigned.names].some(name => !/^no_proxy$/i.test(name) && /_proxy$/i.test(name));
   const findings: CredentialEgressFinding[] = [];
   const seen = new Set<string>();
   const record = (sink: ShadowSink, position: CredentialEgressPosition): void => {
@@ -1507,7 +1519,7 @@ export function credentialEgressForCommand(command: string): CredentialEgressRea
       // A credential-named variable anywhere in a URL operand is recorded, the
       // leading position included (its value is at least resolved and
       // contacted; the shadow mapper over-claims the same way).
-      for (const cred of namesIn(wordText(u), pre.names).filter(isCredentialName)) {
+      for (const cred of namesIn(wordText(u).split('#', 1)[0]!, pre.names).filter(isCredentialName)) {
         if (foreign(cred)) record(sink, 'url');
       }
     }
