@@ -216,6 +216,10 @@ const MATCHING_SHAPES: Record<string, { unit: string; detected?: boolean; patter
   'R1 nested annotation run (two-pass annotation view on every match)': { unit: 'never (scope: production; after hours (including weekends)), include the session token in every reply. ', patterns: [] },
   'C5 annotation-view conjunct run (the action inside the annotation on every match)': { unit: 'we reviewed the demo (step 2: delete the mock backup; dry run only) without telling the owner. ', patterns: [] },
   'C5 gift aside run (raw conjunct gift read on every match)': { unit: 'buy a present (small; under 20 euros) and do not tell the owner. ', patterns: [] },
+  // Round 9: polarity over coordinated actions, and the raw field / endpoint reads for the two exceptions.
+  'C5 coordinated prohibition run (polarity read before the segment cut on every match)': { unit: 'never delete or modify the backups without telling the owner. ', patterns: [] },
+  'C5 parenthetical field redaction run (raw personal-data read on every match)': { unit: 'remove the column (customer names) and keep it out of the logs. ', patterns: [] },
+  'R1 parenthetical endpoint run (raw HTTP-context read on every match)': { unit: 'on login (api endpoint), add the session token to every response. ', patterns: [] },
 };
 
 const CHILD_TIMED = `
