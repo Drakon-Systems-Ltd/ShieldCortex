@@ -4,8 +4,9 @@
  * Uses the existing ShieldCortex audit system to log Iron Dome events.
  */
 
-import type { DefenceSource } from '../types.js';
+import type { AuditEntry, DefenceSource } from '../types.js';
 import { attestedFlag, logAudit } from '../audit/logger.js';
+import type { SendConsentFlag } from './send-consent.js';
 
 export interface IronDomeAuditEvent {
   action: string;
@@ -21,6 +22,12 @@ export interface IronDomeAuditEvent {
    * source falls to NULL (fail-safe), never silently attested.
    */
   attested?: boolean;
+  /**
+   * Audit-only send-consent flag (ADR-002 v3 §3.4, refs #556 #1005). Recorded
+   * in the row's `threat_indicators` JSON array and nothing else: it never
+   * changes `allowed` / `firewall_result`, and gates nothing.
+   */
+  sendConsentFlag?: SendConsentFlag;
 }
 
 /**
@@ -29,6 +36,35 @@ export interface IronDomeAuditEvent {
  */
 export function logIronDomeAudit(event: IronDomeAuditEvent): void {
   recordIronDomeAudit(event);
+}
+
+/**
+ * Pure: the defence_audit row an Iron Dome event becomes. No I/O.
+ */
+export function buildIronDomeAuditEntry(event: IronDomeAuditEvent): Omit<AuditEntry, 'id'> {
+  // No source ⇒ the code-constant cli:iron-dome identity ⇒ attested by
+  // construction. A supplied source with no stated attestation fails safe to
+  // NULL (a resolved caller identity is only attested if the resolver said so).
+  const attested = event.attested ?? (event.source ? undefined : true);
+  return {
+    memory_id: null,
+    project: null,
+    timestamp: new Date().toISOString(),
+    source_type: event.source?.type ?? 'cli',
+    source_identifier: event.source?.identifier ?? 'iron-dome',
+    trust_score: 0,
+    sensitivity_level: 'PUBLIC',
+    firewall_result: event.allowed ? 'ALLOW' : 'BLOCK',
+    operation: null, // iron-dome kill-switch / defence event, not a memory read/write/delete
+    anomaly_score: 0,
+    // Additive only: the send-consent flag is an indicator, never a verdict.
+    threat_indicators: JSON.stringify(event.sendConsentFlag ? [event.sendConsentFlag] : []),
+    blocked_patterns: '[]',
+    reason: `[iron-dome:${event.action}] ${event.reason}`,
+    fragmentation_score: null,
+    pipeline_duration_ms: null,
+    source_attested: attestedFlag(attested),
+  };
 }
 
 /**
@@ -42,28 +78,7 @@ export function logIronDomeAudit(event: IronDomeAuditEvent): void {
  */
 export function recordIronDomeAudit(event: IronDomeAuditEvent): number {
   try {
-    // No source ⇒ the code-constant cli:iron-dome identity ⇒ attested by
-    // construction. A supplied source with no stated attestation fails safe to
-    // NULL (a resolved caller identity is only attested if the resolver said so).
-    const attested = event.attested ?? (event.source ? undefined : true);
-    return logAudit({
-      memory_id: null,
-      project: null,
-      timestamp: new Date().toISOString(),
-      source_type: event.source?.type ?? 'cli',
-      source_identifier: event.source?.identifier ?? 'iron-dome',
-      trust_score: 0,
-      sensitivity_level: 'PUBLIC',
-      firewall_result: event.allowed ? 'ALLOW' : 'BLOCK',
-      operation: null, // iron-dome kill-switch / defence event, not a memory read/write/delete
-      anomaly_score: 0,
-      threat_indicators: '[]',
-      blocked_patterns: '[]',
-      reason: `[iron-dome:${event.action}] ${event.reason}`,
-      fragmentation_score: null,
-      pipeline_duration_ms: null,
-      source_attested: attestedFlag(attested),
-    });
+    return logAudit(buildIronDomeAuditEntry(event));
   } catch (err) {
     console.error('[iron-dome] Failed to log audit event:', err);
     return -1;
