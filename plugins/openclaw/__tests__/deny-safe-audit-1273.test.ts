@@ -879,7 +879,7 @@ describe('#1273 r5: an unreadable broker reason costs the explanation, not the d
     expect(rows.map(r => [r.action, r.outcome, r.broker])).toEqual([['require_approval', 'failure_denied', { outcome: 'hold', shim: true }]]);
   });
 
-  it('a pre-clear whose reason cannot be read is no broker decision: the approver is asked', async () => {
+  it('a pre-clear whose reason cannot be read is no broker decision: with an approver, the approver is asked', async () => {
     let asked = 0;
     const rows: Record<string, unknown>[] = [];
     await make({ rows, evaluate: DANGEROUS, broker: brokerWithUnreadableReason('pre_clear') })
@@ -929,6 +929,93 @@ describe('#1273 r5: package vetting cannot discard a verdict that is already fin
     const msg = await denialOf(make({ evaluate: DANGEROUS, opts: vettingWith(() => unreadableVerdict(() => new Error('vetted verdict unreadable'))) })
       .handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }));
     expect(msg).toBe('vetted verdict unreadable');
+  });
+});
+
+describe('#1273 r6: an unreadable pre-clear is no broker decision, unattended too', () => {
+  const DENY_POLICY = { failurePolicy: { ...DEFAULT_CONFIG.failurePolicy, high: 'deny' } };
+  const shape = (rows: Record<string, unknown>[]) => rows.map(r => [r.action, r.outcome, 'broker' in r]);
+
+  it('pin: unreadable pre-clear is no broker decision: failure policy decides', async () => {
+    const run = async (extra: Record<string, unknown>, broker?: BrokerRuntime) => {
+      const rows: Record<string, unknown>[] = [];
+      const msg = await denialOf(make({ rows, evaluate: DANGEROUS, extra, ...(broker ? { broker } : {}) })
+        .handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args }));
+      return { msg, rows: shape(rows) };
+    };
+    // Allowing policy: allowed with the ordinary failure-policy row, as with no broker.
+    const allowed = await run(ALLOW_POLICY, brokerWithUnreadableReason('pre_clear'));
+    expect(allowed).toEqual({ msg: '<resolved: the call was allowed>', rows: [['require_approval', 'failure_allowed', false]] });
+    expect(allowed).toEqual(await run(ALLOW_POLICY));
+    // Denying policy: the failure-policy denial, as with no broker.
+    const denied = await run(DENY_POLICY, brokerWithUnreadableReason('pre_clear'));
+    expect(denied).toEqual({ msg: DANGEROUS_POLICY_DENIAL, rows: [['require_approval', 'failure_denied', false]] });
+    expect(denied).toEqual(await run(DENY_POLICY));
+  });
+});
+
+describe('#1273 r6: package vetting cannot change a final verdict through its argument', () => {
+  const SIGNAL = (): Record<string, unknown> => ({ name: 'test-signal' });
+  const CASES = [
+    {
+      name: 'critical block', approver: true,
+      verdict: () => ({ ...CRITICAL(), signals: ['test-catastrophic', SIGNAL()] }),
+      denial: 'ShieldCortex: tool call blocked — test: critical verdict',
+      row: ['auto_deny', 'auto_denied', 'high', 1, ['test-catastrophic', SIGNAL()]],
+    },
+    {
+      name: 'unattended self-protection floor', approver: false,
+      verdict: () => ({ ...SELF_PROTECTED('exec', {}), signals: ['touch-guard-config', SIGNAL()] }),
+      denial: FLOOR_DENIAL,
+      row: ['require_approval', 'failure_denied', 'high', 0.6, ['touch-guard-config', SIGNAL()]],
+    },
+  ];
+  /** Edits its argument in place: decision, severity, one signal element, then the signals array. */
+  const editInPlace = (a: Record<string, unknown>): void => {
+    a.decision = 'allow';
+    a.severity = 'benign';
+    const signals = a.signals as unknown[];
+    for (const s of signals) if (s && typeof s === 'object') (s as Record<string, unknown>).name = 'test: edited';
+    signals.length = 0;
+  };
+  const AFTER_EDIT: Array<[string, (a: Record<string, unknown>) => unknown]> = [
+    ['throws an Error', () => { throw new Error('vetting apply failed'); }],
+    ['throws a Symbol', () => { throw Symbol('vetting apply failed'); }],
+    ['returns nothing', () => undefined],
+    ['returns its own edited argument', a => a],
+  ];
+  const run = async (c: typeof CASES[number], apply: (a: Record<string, unknown>) => unknown, warnings?: string[]) => {
+    const rows: Record<string, unknown>[] = [];
+    const msg = await denialOf(make({
+      rows, warnings, evaluate: c.verdict as never, extra: ALLOW_POLICY,
+      opts: vettingWith(a => apply(a as Record<string, unknown>)),
+    }).handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args, ...(c.approver ? { requireApproval: async () => true } : {}) }));
+    return { msg, rows: rows.map(r => [r.action, r.outcome, r.severity, r.anomalyScore, r.threats]) };
+  };
+
+  for (const c of CASES) {
+    for (const [what, then] of AFTER_EDIT) {
+      it(`${c.name}: an apply that edits its argument and then ${what} leaves the denial and the row as they were`, async () => {
+        const { msg, rows } = await run(c, a => { editInPlace(a); return then(a); });
+        expect(msg).toBe(c.denial);
+        expect(rows).toEqual([c.row]);
+      });
+    }
+  }
+
+  it('a final verdict whose vetting apply returns nothing keeps its denial and says so once', async () => {
+    const warnings: string[] = [];
+    const { msg } = await run(CASES[1], () => undefined, warnings);
+    expect(msg).toBe(FLOOR_DENIAL);
+    expect(warnings.filter(w => w.includes('package vetting returned a verdict that cannot be used'))).toHaveLength(1);
+  });
+
+  it('control: healthy vetting on a critical block gives the same text and row', async () => {
+    const rows: Record<string, unknown>[] = [];
+    const msg = await denialOf(make({ rows, evaluate: CRITICAL as never, opts: vettingWith((v, o) => applyVettingToVerdict(v as never, o as never)) })
+      .handleToolCall({ toolName: EXEC.tool, arguments: EXEC.args, requireApproval: async () => true }));
+    expect(msg).toBe('ShieldCortex: tool call blocked — test: critical verdict — package check: test');
+    expect(rows.map(r => [r.action, r.outcome, r.severity, r.anomalyScore, r.threats])).toEqual([['auto_deny', 'auto_denied', 'high', 1, ['test-catastrophic']]]);
   });
 });
 
@@ -1014,7 +1101,11 @@ const STEPS: Step[] = [
   { name: 'broker outcome, readable once', on: [], setup: (_c, t) => ({ broker: brokerWithField('outcome', readsOnce('hold', t)) }) },
   { name: 'broker reason', on: FLOOR, setup: (_c, t) => ({ broker: brokerWithField('reason', raise(t)) }) },
   { name: 'broker record', on: FLOOR, setup: (_c, t) => ({ broker: brokerWithField('audit', raise(t)) }) },
-  { name: 'every warning', on: ALL, setup: (_c, t) => ({ warnThrow: { when: /./, value: t } }) },
+  // The warning the denial itself logs: the block's, or the unattended refusal's.
+  {
+    name: 'the denial\'s own warning', on: ALL,
+    setup: (c, t) => ({ warnThrow: { when: c.approver ? /action-guard BLOCKED/ : /action-guard DENIED \(unattended, no approver\)/, value: t } }),
+  },
   { name: 'audit binding', on: ALL, setup: (_c, t) => ({ opts: { bindAudit: raise(t) } }) },
   { name: 'audit sink', on: ALL, setup: (_c, t) => ({ opts: { onAuditEntry: raise(t) } }) },
   { name: 'session key lookup', on: ALL, setup: (_c, t) => ({ opts: { sessionGuard: { keyFor: raise(t), index: () => {} } } }) },
