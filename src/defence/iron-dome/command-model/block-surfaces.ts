@@ -232,7 +232,7 @@ function statementsOf(text: string): string[] {
 interface Word { text: string; op: '>' | '>>' | null; quoted: boolean }
 
 /** Words of one statement with quoting removed; unquoted `>` / `>>` come back as operator words. */
-function wordsOf(stmt: string): Word[] | null {
+function wordsOf(stmt: string, prefixOnly = false): Word[] | null {
   const out: Word[] = [];
   let cur = '';
   let started = false;
@@ -243,28 +243,28 @@ function wordsOf(stmt: string): Word[] | null {
     const c = stmt[i]!;
     if (quote) {
       if (c === quote) { quote = null; continue; }
-      if (quote === '"' && (c === '$' || c === '`')) return null; // an expansion: not a literal
+      if (quote === '"' && (c === '$' || c === '`')) return prefixOnly ? out : null; // an expansion: not a literal
       if (quote === '"' && c === '\\' && '"\\$`'.includes(stmt[i + 1] ?? '')) { cur += stmt[++i]; continue; }
       cur += c;
       continue;
     }
     if (c === '\\') { cur += stmt[++i] ?? ''; started = true; continue; }
     if (c === "'" || c === '"') { quote = c; started = true; quoted = true; continue; }
-    if (c === '$' || c === '`' || c === '(' || c === ')' || c === '<' || c === '*' || c === '?') return null;
+    if (c === '$' || c === '`' || c === '(' || c === ')' || c === '<' || c === '*' || c === '?') return prefixOnly ? out : null;
     if (c === ' ' || c === '\t') { flush(); continue; }
     if (c === '>') {
-      if (started && !quoted && /^[0-9]+$/.test(cur)) return null; // `2>`: a descriptor, not stdout
+      if (started && !quoted && /^[0-9]+$/.test(cur)) return prefixOnly ? out : null; // `2>`: a descriptor, not stdout
       flush();
       const append = stmt[i + 1] === '>';
       if (append) i++;
-      if (stmt[i + 1] === '&' || stmt[i + 1] === '|') return null;
+      if (stmt[i + 1] === '&' || stmt[i + 1] === '|') return prefixOnly ? out : null;
       out.push({ text: append ? '>>' : '>', op: append ? '>>' : '>', quoted: false });
       continue;
     }
     cur += c;
     started = true;
   }
-  if (quote) return null;
+  if (quote) return prefixOnly ? out : null;
   flush();
   return out;
 }
@@ -323,7 +323,7 @@ export function writtenRuns(text: string): { command: string; writes: Map<string
     const parts = wordsOf(stmt.trim());
     // Inspect complete command tokens only. A dynamic argument can start
     // inside a quote; reparsing the text up to that expansion loses the head.
-    const head = parts ?? stmt.trim().split(/\s+/).map(text => ({ text: text.replace(/['"\\]/g, '') }));
+    const head = parts ?? wordsOf(stmt.trim(), true);
     let k = 0;
     while (head?.[k]?.text === '{' || /^[A-Za-z_]\w*=/.test(head?.[k]?.text ?? '')) k++;
     while (head?.[k]?.text === 'command' || head?.[k]?.text === 'builtin') {
@@ -381,6 +381,20 @@ function stageCommand(stage: string): string {
   return wordBase(words[k] ?? '');
 }
 
+/** Compare one complete literal operand, never a prefix or a dynamic target. */
+function selfRedirect(text: string, at: number, fd: number, duplicate: boolean): boolean {
+  while (text[at] === ' ' || text[at] === '\t') at++;
+  const quote = text[at] === '"' || text[at] === "'" ? text[at++] : '';
+  const matches = (name: string): boolean => {
+    if (!text.startsWith(name, at)) return false;
+    let end = at + name.length;
+    if (quote && text[end++] !== quote) return false;
+    return end === text.length || /[ \t\n;|&<>)]/.test(text[end]!);
+  };
+  return (duplicate && matches(String(fd))) ||
+    (fd === 1 && (matches('/dev/stdout') || matches('/dev/fd/1')));
+}
+
 /**
  * Starting at `from` (after the producer), is the producer's stdout piped
  * into any stage that is not a pure filter, before the statement ends?
@@ -413,8 +427,8 @@ function pipedIntoNonFilter(text: string, from: number, capture = false): boolea
     if (c === ')') { if (depth === 0) return checkStage(i); depth--; continue; }
     if (depth > 0) continue;
     if (c === '&' && text[i + 1] === '>') {
-      output = false;
       i += text[i + 2] === '>' ? 2 : 1;
+      if (!selfRedirect(text, i + 1, 1, false)) output = false;
       continue;
     }
     // Finish the entire stage before deciding whether its input is connected.
@@ -428,9 +442,7 @@ function pipedIntoNonFilter(text: string, from: number, capture = false): boolea
       else if (op === '<<') i += text[i + 2] === '<' ? 2 : 1;
       const duplicate = op === '>&' || op === '<&';
       if (duplicate) i++;
-      const self = duplicate
-        ? text[i + 1] === String(fd) && !/\d/.test(text[i + 2] ?? '')
-        : fd === 1 && c === '>' && /^[ \t]*\/dev\/(?:stdout|fd\/1)(?=$|[\s;|&<>)])/.test(text.slice(i + 1));
+      const self = selfRedirect(text, i + 1, fd, duplicate);
       if (fd === 0 && !self) input = false;
       if (fd === 1 && !self) output = false;
       continue;
