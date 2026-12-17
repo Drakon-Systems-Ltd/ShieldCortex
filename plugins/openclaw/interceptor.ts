@@ -2981,8 +2981,11 @@ export function createInterceptor(
         vetting = await vettingRuntime.vet(context.toolName, context.arguments || {}, actionGuardCfg.packageVetting);
         if (vetting) {
           // #1273: a verdict that is already final is handed to `apply` only
-          // as its own separate copy, so nothing `apply` does to its argument
-          // reaches the verdict that stands.
+          // as a separate shallow copy: its deciding fields (decision,
+          // severity, the signals array and its entries) are its own, so an
+          // edit to the argument cannot change the retained denial. Nested
+          // evidence objects (matches, records) are not deep-copied and feed
+          // only the audit row.
           const vetted = vettingRuntime.apply(final ? separateCopy(v) : v, vetting);
           if (!final) {
             v = vetted;
