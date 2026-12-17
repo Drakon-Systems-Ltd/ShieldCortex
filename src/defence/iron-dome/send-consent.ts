@@ -6,7 +6,7 @@
  * - it never holds, denies, drops or rewrites a send;
  * - it is not wired into any dispatch / tool-call / before_tool_call path;
  * - it changes no posture, config or default.
- * Its only output is a flag a caller MAY record on an audit row
+ * Its only audit output is a flag a caller MAY record on an audit row
  * (`IronDomeAuditEvent.sendConsentFlag` → `threat_indicators`), additively,
  * leaving `allowed` / `firewall_result` exactly as the caller decided them.
  * Promoting `send-unattested` to a HOLD is a later owner decision, taken on
@@ -33,23 +33,41 @@
  *   dot, at most 253 characters without it); the port is 1-65535 with no
  *   leading zero. Only the scheme and the host are lowercased; the rest is
  *   kept byte-for-byte. Any other special-scheme shape (ftp, file, userinfo,
- *   backslash, brackets, `https:x`, a bad host or port) is unmatchable.
+ *   a backslash in the authority, brackets, `https:x`, a bad host or port) is
+ *   unmatchable. A supported URL must also be accepted by the WHATWG URL
+ *   parser (`URL.canParse`), or it is unmatchable — for example an invalid
+ *   IPv4 host such as `1.2.3.999`. This is a validity check only: the parser's
+ *   serialisation is never compared or returned. Hosts are otherwise checked
+ *   only by the grammar above; the parser here does not reject every invalid
+ *   IDNA A-label (`xn--a` parses), so such a host is matched lexically.
+ * - A special scheme spelled with embedded tab, LF or CR (`ht\ttps:`), which
+ *   a WHATWG parser would strip and then recognise, is unmatchable.
  * - Every other string (no scheme, or a non-special scheme such as `foo:`,
  *   `mailto:`, `slack:`) is compared exactly, with no case folding at all.
  * Default ports, IPv4 spellings and a trailing dot are not folded; that only
  * narrows matching. No wildcard, no prefix match, no same-host-other-path
  * match, no path/query/fragment rewriting. Actions are compared exactly.
  *
- * Input boundary: every field is read as an own data property via its
- * descriptor; an accessor (getter/setter) or an inherited value makes the
- * record unusable, and no getter is ever invoked. List entries are read the
- * same way (a hole or inherited slot is unusable). Proxy objects (intent, list
- * or entry) are refused before any property access, so no trap runs.
+ * Input boundary: the intent and every entry must be plain objects (not a
+ * Proxy, not an array, prototype exactly `Object.prototype` or `null`); class
+ * instances, `Object.create(proto)` records with any other prototype and
+ * objects from another realm are unusable. Every field is read as an own data property via its descriptor;
+ * an accessor (getter/setter) makes the record unusable, no getter is ever
+ * invoked, and a field that is not an own property is absent. So an `identity`
+ * inherited from `Object.prototype` itself is ignored — deliberately: such a
+ * value could only add a stamp, never remove one, so ignoring it cannot create
+ * consent. List entries are read the same way (a hole or inherited slot is
+ * unusable). Proxy objects (intent, list or entry) are refused before any
+ * property access, so no trap runs. A malformed entry (Proxy, hole, accessor,
+ * inherited slot, non-plain record, stamped identity) cannot supply authority
+ * but does not invalidate the other entries; a malformed intent or list
+ * refuses the whole check.
  *
  * Pure: no I/O, no clock, never runs caller code, never throws — malformed or
  * refused input is "not consented" and flagged.
  */
 
+import { URL } from 'node:url';
 import { types } from 'node:util';
 
 import { isUnattestedIdentifier, isUnattestedSourceKey } from '../trust/attestation-stamp.js';
@@ -87,8 +105,20 @@ export interface SendConsentResult {
   reason: string;
 }
 
-/** Leading/trailing C0 control or space: exactly what WHATWG URL parsing trims. */
-const C0_OR_SPACE_EDGES = /^[\u0000-\u0020]+|[\u0000-\u0020]+$/g;
+/**
+ * Strip leading/trailing C0 control or space (U+0000-U+0020): exactly what
+ * WHATWG URL parsing trims. Two index scans and one slice, so linear time.
+ */
+function trimC0OrSpace(s: string): string {
+  let start = 0;
+  let end = s.length;
+  while (start < end && s.charCodeAt(start) <= 0x20) start++;
+  while (end > start && s.charCodeAt(end - 1) <= 0x20) end--;
+  return s.slice(start, end);
+}
+
+/** ASCII tab, LF and CR: removed anywhere by a WHATWG parser before parsing. */
+const TAB_OR_NEWLINE = /[\t\n\r]/g;
 
 /** A leading URL scheme, as WHATWG defines its characters. */
 const SCHEME = /^([A-Za-z][A-Za-z0-9+.-]*):/;
@@ -107,16 +137,24 @@ const MAX_HOST_LENGTH = 253;
 
 /**
  * Destination normalisation per the header contract. Returns null for a
- * non-string, an empty string after the C0/space trim, or any special-scheme
- * string outside the supported http/https/ws/wss host[:port] shape — such a
- * destination is never matched. Other strings are returned trimmed, unfolded.
+ * non-string, an empty string after the C0/space trim, any special-scheme
+ * string outside the supported http/https/ws/wss host[:port] shape or rejected
+ * by the WHATWG parser, or a special scheme spelled with embedded tab/LF/CR —
+ * such a destination is never matched. Other strings are returned trimmed,
+ * unfolded.
  */
 export function normaliseSendDestination(destination: unknown): string | null {
   if (typeof destination !== 'string') return null;
-  const trimmed = destination.replace(C0_OR_SPACE_EDGES, '');
+  const trimmed = trimC0OrSpace(destination);
   if (trimmed === '') return null;
   const s = SCHEME.exec(trimmed);
-  if (!s || !SPECIAL_SCHEMES.has(s[1].toLowerCase())) return trimmed; // exact comparison only
+  if (!s || !SPECIAL_SCHEMES.has(s[1].toLowerCase())) {
+    // A special scheme hidden by an embedded tab/LF/CR is unmatchable; the
+    // stripped copy is only inspected, never compared or returned.
+    const hidden = SCHEME.exec(trimmed.replace(TAB_OR_NEWLINE, ''));
+    if (hidden && SPECIAL_SCHEMES.has(hidden[1].toLowerCase())) return null;
+    return trimmed; // exact comparison only
+  }
   const scheme = s[1].toLowerCase();
   if (!SUPPORTED_SCHEMES.has(scheme)) return null;
   const m = SPECIAL_URL.exec(trimmed);
@@ -128,6 +166,7 @@ export function normaliseSendDestination(destination: unknown): string | null {
   const bareHost = host.endsWith('.') ? host.slice(0, -1) : host;
   if (bareHost.length > MAX_HOST_LENGTH) return null;
   if (port !== undefined && Number(port) > 65535) return null;
+  if (!URL.canParse(trimmed)) return null; // validity check only; key stays lexical
   return `${scheme}://${host.toLowerCase()}${port === undefined ? '' : `:${port}`}${rest}`;
 }
 
@@ -135,15 +174,21 @@ function validAction(action: unknown): action is string {
   return typeof action === 'string' && action.trim() !== '';
 }
 
-/** A non-Proxy, non-array object. Checks isProxy first, so no trap runs. */
+/**
+ * A non-Proxy, non-array object whose prototype is `Object.prototype` or
+ * `null`. Checks isProxy first, so no trap runs (getPrototypeOf on a non-Proxy
+ * object runs no caller code).
+ */
 function isPlainRecord(v: unknown): v is object {
-  return typeof v === 'object' && v !== null && !types.isProxy(v) && !Array.isArray(v);
+  if (typeof v !== 'object' || v === null || types.isProxy(v) || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
 }
 
 const UNUSABLE: unique symbol = Symbol('unusable');
 
 /**
- * Own data value of `key` (undefined when the key is absent), or UNUSABLE when
+ * Own data value of `key` (undefined when it is not an own property), or UNUSABLE when
  * the own property is an accessor. Never invokes a getter. `obj` must not be a
  * Proxy (callers check first), so the descriptor read runs no caller code.
  */
@@ -224,7 +269,8 @@ export function checkSendConsent(
     if (sawUnusable) return notConsented('only non-host, unattested or malformed permissions present');
     return notConsented('no host attestation for this destination');
   } catch {
-    // Defence in depth: nothing above should throw on non-Proxy input.
+    // Defence in depth: exotic inputs (for example a module namespace with an
+    // uninitialised binding) can throw; the result is then not consented.
     return notConsented('send-consent check failed on malformed input');
   }
 }

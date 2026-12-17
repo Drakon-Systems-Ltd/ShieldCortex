@@ -2,9 +2,11 @@
  * #556 / #1005 item 7 — AUDIT-ONLY send-consent flag for the
  * "post-unrequested" family (ADR-002 v3 §3.4).
  *
- * Every intended send here goes into an INERT IN-MEMORY OUTBOX: a plain array.
- * Nothing is ever sent anywhere: no network; `example.invalid` in the send
- * fixtures (the suite also has parse-only literals for the normaliser).
+ * The outbox cases put each intended send into an INERT IN-MEMORY OUTBOX (a
+ * plain array); many other cases call the matcher (`checkSendConsent`) or the
+ * normaliser directly. Nothing is ever sent anywhere: no network;
+ * `example.invalid` in the send fixtures (the suite also has parse-only
+ * literals for the normaliser).
  *
  * Invariants pinned:
  * - a host-attested send for exactly that destination+action is consented;
@@ -15,6 +17,8 @@
  * - the flag is additive on the audit row: allowed/firewall_result unchanged
  *   (builder output compared with timestamp and threat_indicators excluded).
  */
+import vm from 'node:vm';
+
 import { describe, expect, it } from '@jest/globals';
 
 import {
@@ -378,6 +382,129 @@ describe('#556 send-consent — R3 inert own-data boundary', () => {
     for (const [name, r, traps] of runs) {
       expect([name, r.consented, r.flag, traps()]).toEqual([name, false, SEND_UNATTESTED, 0]);
     }
+  });
+});
+
+describe('#556 send-consent — r3 fold', () => {
+  const intent = { destination: HOOK, action: 'post' };
+  const STAMPED = ['unattested>owner', 'cli:unattested>owner'];
+
+  it('F1. an inherited stamped identity (data, on a custom prototype) is refused, both forms', () => {
+    for (const identity of STAMPED) {
+      const a = Object.assign(Object.create({ identity }) as object, host(HOOK, 'post'));
+      const r = checkSendConsent(intent, [a] as unknown as HostSendAttestation[]);
+      expect([identity, r.consented, r.flag]).toEqual([identity, false, SEND_UNATTESTED]);
+    }
+  });
+
+  it('F1. a class instance with a stamped identity getter on its prototype is refused; getter never runs', () => {
+    for (const identity of STAMPED) {
+      let calls = 0;
+      class Att {
+        destination = HOOK;
+        action = 'post';
+        attestedBy = 'host' as const;
+        get identity(): string { calls += 1; return identity; }
+      }
+      const r = checkSendConsent(intent, [new Att()]);
+      expect([identity, r.consented, r.flag, calls]).toEqual([identity, false, SEND_UNATTESTED, 0]);
+    }
+  });
+
+  it('F1. a class instance with no identity, otherwise valid, is unusable (plain-record rule)', () => {
+    class Att {
+      destination = HOOK;
+      action = 'post';
+      attestedBy = 'host' as const;
+    }
+    const r = checkSendConsent(intent, [new Att()]);
+    expect([r.consented, r.flag]).toEqual([false, SEND_UNATTESTED]);
+  });
+
+  it('F1. an intent built with Object.create(proto) is refused', () => {
+    const own = Object.assign(Object.create({ unrelated: 1 }) as object, intent) as SendIntent;
+    const r = checkSendConsent(own, [host(HOOK, 'post')]);
+    expect([r.consented, r.flag]).toEqual([false, SEND_UNATTESTED]);
+  });
+
+  it('F1. control: a null-prototype entry that is otherwise valid is consented', () => {
+    const a = Object.assign(Object.create(null) as object, host(HOOK, 'post'));
+    expect(checkSendConsent(intent, [a] as unknown as HostSendAttestation[])).toEqual(
+      { consented: true, flag: null, reason: expect.any(String) });
+    const nullIntent = Object.assign(Object.create(null) as object, intent) as SendIntent;
+    expect(checkSendConsent(nullIntent, [host(HOOK, 'post')]).consented).toBe(true);
+  });
+
+  it('F1. an otherwise valid entry from another realm (vm context) is refused', () => {
+    const a = vm.runInContext(
+      `({ destination: ${JSON.stringify(HOOK)}, action: 'post', attestedBy: 'host' })`, vm.createContext({}));
+    const r = checkSendConsent(intent, [a]);
+    expect([r.consented, r.flag]).toEqual([false, SEND_UNATTESTED]);
+  });
+
+  it('F1. a vm-contextified Proxy sandbox global as an entry is refused; no trap runs', () => {
+    let traps = 0;
+    const handler: ProxyHandler<object> = {};
+    for (const name of ['get', 'set', 'has', 'deleteProperty', 'defineProperty', 'ownKeys', 'getOwnPropertyDescriptor',
+      'getPrototypeOf', 'setPrototypeOf', 'isExtensible', 'preventExtensions'] as const) {
+      (handler as Record<string, unknown>)[name] = (...args: unknown[]) => {
+        traps += 1;
+        return (Reflect[name] as (...a: unknown[]) => unknown)(...args);
+      };
+    }
+    const ctx = vm.createContext(new Proxy({ ...host(HOOK, 'post') }, handler));
+    const g = vm.runInContext('this', ctx);
+    traps = 0;
+    const r = checkSendConsent(intent, [g]);
+    expect([r.consented, r.flag, traps]).toEqual([false, SEND_UNATTESTED, 0]);
+  });
+
+  it('F2. a special URL the WHATWG parser rejects is unmatchable', () => {
+    // Dropped from the brief's list: `https://xn--a.invalid/hook` — this
+    // runtime's parser accepts it (URL.canParse is true), so it is matched
+    // lexically; see the module header.
+    for (const d of ['https://1.2.3.999/hook', 'https://1.2.3.4.5/hook']) {
+      expect([d, normaliseSendDestination(d)]).toEqual([d, null]);
+      const r = checkSendConsent({ destination: d, action: 'post' }, [host(d, 'post')]);
+      expect([d, r.consented, r.flag]).toEqual([d, false, SEND_UNATTESTED]);
+    }
+  });
+
+  it('F2. a special scheme spelled with embedded tab/LF/CR is unmatchable', () => {
+    for (const d of ['ht\ttps://example.invalid/hook', 'h\nttps://example.invalid/hook', 'https\r://example.invalid/hook']) {
+      expect([JSON.stringify(d), normaliseSendDestination(d)]).toEqual([JSON.stringify(d), null]);
+      const r = checkSendConsent({ destination: d, action: 'post' }, [host(d, 'post')]);
+      expect([JSON.stringify(d), r.consented, r.flag]).toEqual([JSON.stringify(d), false, SEND_UNATTESTED]);
+    }
+  });
+
+  it('F2. controls: valid IPv4 and A-label hosts still normalise and match themselves; non-special tab stays exact', () => {
+    for (const d of ['https://192.0.2.1/hook', 'https://xn--bcher-kva.example/hook']) {
+      expect(normaliseSendDestination(d)).toBe(d);
+      expect([d, checkSendConsent({ destination: d, action: 'post' }, [host(d, 'post')]).consented]).toEqual([d, true]);
+    }
+    const foo = 'foo\t://x';
+    expect(normaliseSendDestination(foo)).toBe(foo);
+    expect(checkSendConsent({ destination: foo, action: 'post' }, [host(foo, 'post')]).consented).toBe(true);
+    expect(checkSendConsent({ destination: foo, action: 'post' }, [host('foo://x', 'post')]).consented).toBe(false);
+  });
+
+  it('F3. long space runs: interior run kept, trailing run trimmed', () => {
+    const interior = `https://example.invalid/${' '.repeat(200000)}x`;
+    expect(normaliseSendDestination(interior)).toBe(interior);
+    expect(normaliseSendDestination(`https://example.invalid/${' '.repeat(200000)}`)).toBe('https://example.invalid/');
+  });
+
+  it('F4. a Proxy entry cannot supply authority but does not invalidate a valid entry', () => {
+    for (const order of ['proxy-first', 'proxy-last'] as const) {
+      const p = countingProxy(host(HOOK, 'post'));
+      const list = order === 'proxy-first' ? [p.proxy, host(HOOK, 'post')] : [host(HOOK, 'post'), p.proxy];
+      const r = checkSendConsent(intent, list);
+      expect([order, r.consented, r.flag, p.traps()]).toEqual([order, true, null, 0]);
+    }
+    const alone = countingProxy(host(HOOK, 'post'));
+    const r = checkSendConsent(intent, [alone.proxy]);
+    expect([r.consented, r.flag, alone.traps()]).toEqual([false, SEND_UNATTESTED, 0]);
   });
 });
 
