@@ -248,7 +248,7 @@ function wordsOf(stmt: string, prefixOnly = false): Word[] | null {
       cur += c;
       continue;
     }
-    if (c === '\\') { cur += stmt[++i] ?? ''; started = true; continue; }
+    if (c === '\\') { cur += stmt[++i] ?? ''; started = true; quoted = true; continue; }
     if (c === "'" || c === '"') { quote = c; started = true; quoted = true; continue; }
     if (c === '$' || c === '`' || c === '(' || c === ')' || c === '<' || c === '*' || c === '?') return prefixOnly ? out : null;
     if (c === ' ' || c === '\t') { flush(); continue; }
@@ -325,7 +325,7 @@ export function writtenRuns(text: string): { command: string; writes: Map<string
     // inside a quote; reparsing the text up to that expansion loses the head.
     const head = parts ?? wordsOf(stmt.trim(), true);
     let k = 0;
-    while (head?.[k]?.text === '{' || /^[A-Za-z_]\w*=/.test(head?.[k]?.text ?? '')) k++;
+    while ((head?.[k]?.text === '{' && !head[k]!.quoted) || /^[A-Za-z_]\w*=/.test(head?.[k]?.text ?? '')) k++;
     while (head?.[k]?.text === 'command' || head?.[k]?.text === 'builtin') {
       if (head[k++]!.text === 'command' && head[k]?.text === '-p') k++;
       if (head[k]?.text === '--') k++;
@@ -442,7 +442,8 @@ function pipedIntoNonFilter(text: string, from: number, capture = false): boolea
       else if (op === '<<') i += text[i + 2] === '<' ? 2 : 1;
       const duplicate = op === '>&' || op === '<&';
       if (duplicate) i++;
-      const self = selfRedirect(text, i + 1, fd, duplicate);
+      // Read-only replacements cannot preserve stdout, even with a device alias.
+      const self = (duplicate || c === '>' || op === '<>') && selfRedirect(text, i + 1, fd, duplicate);
       if (fd === 0 && !self) input = false;
       if (fd === 1 && !self) output = false;
       continue;

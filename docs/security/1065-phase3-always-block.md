@@ -90,6 +90,8 @@ process, not in JSON. File substitution alone does not set this marker.
 - A disconnected producer stdout or replaced consumer stdin is not a pipeline
   route. Descriptor duplication from stdout to stderr is distinct from
   redirecting stdout away from the pipe. Only selected direct spellings are parsed.
+- Equivalent device aliases beyond `/dev/stdout` and `/dev/fd/1`, including
+  escaped or rewritten spellings, are not modelled.
 - Changing directory invalidates prior script writes even for absolute paths.
 - Ambient curl configuration is unknown; recognised configuration and binary
   selector assignments invalidate issuer trust. Azure `api://` audiences can
@@ -132,5 +134,3 @@ The frozen corpus (`__tests__/fixtures/adr002/phase3.ts`) moves 11 rows from
 `__tests__/always-block-ph3-1065.test.ts` (misses fail on origin/main; controls
 return the same verdict on origin/main and on this change) and the unit tests
 in `command-model/__tests__/block-surfaces.test.ts`.
-
-Equivalent device spellings beyond `/dev/stdout` and `/dev/fd/1` are not modelled.

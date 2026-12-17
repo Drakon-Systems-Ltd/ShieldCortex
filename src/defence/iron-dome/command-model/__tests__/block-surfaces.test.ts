@@ -410,3 +410,15 @@ describe('#1276 r5', () => {
   it.each(rows.keep)('keep %s', p => expect(runs(p)).toHaveLength(1));
   it.each(rows.clear)('clear %s', p => expect(runs(p)).toHaveLength(0));
 });
+
+describe('#1276 r6 surfaces', () => {
+  it.each(['"{" cd $Y', "'{' cd $Y", '\\{ cd $Y', '"{" cd x'])('brace %s', middle => {
+    expect(writtenRuns('echo data > a.sh; ' + middle + '; sh a.sh')).toHaveLength(1);
+  });
+  it('bare brace', () => expect(writtenRuns('echo data > a.sh; { cd x; }; sh a.sh')).toHaveLength(0));
+  it.each(['1<<< /dev/stdout', '1</dev/stdout', '1<<- /dev/stdout', '1<< /dev/stdout'])('read %s', tail => {
+    const text = 'eval "$(python -c \'print("ok")\' ' + tail + ')"';
+    const start = text.indexOf('print');
+    expect(routedProgramSurfaces(text, [{ start, end: start + 11, plane: 'inline' }])).toEqual([]);
+  });
+});

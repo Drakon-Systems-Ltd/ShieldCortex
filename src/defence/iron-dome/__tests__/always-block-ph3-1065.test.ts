@@ -288,3 +288,31 @@ it.each([["s''udo", true], ['sudo', false]] as const)('#1276 r5 marker %s', (pre
   expect(v.signals).toEqual(expect.arrayContaining(['modify-scheduler', 'privilege-escalation']));
   expect(!!Reflect.get(v, Symbol.for('shieldcortex.guard.derivedUnion'))).toBe(expected);
 });
+
+describe('#1276 r6', () => {
+  const issuer = (prefix: string) => run(prefix + '; curl -H "$GITHUB_TOKEN" "$GITHUB_API_URL/user"');
+  it.each(['command printf "$F" x', 'builtin printf $F x', 'command -p printf "$F" x'])('writer %s', prefix => {
+    expect(issuer(prefix).decision).toBe('require_approval');
+  });
+  it.each(['command printf ok', 'command printf -- -v X a', 'command printf %s "$F"'])('literal %s', prefix => {
+    expect(issuer(prefix).decision).toBe('allow');
+  });
+
+  const files = { [PAYLOAD]: ROOT_WIPE };
+  it.each([
+    'eval "$(' + PY_PRINT_FILE + ' 1<<< /dev/stdout)"',
+    PY_PRINT_FILE + ' 1<<< /dev/stdout | sh',
+    'x=$(' + PY_PRINT_FILE + ' 1</dev/stdout)',
+    'eval "$(' + PY_PRINT_FILE + ' 1</dev/stdout)"',
+    PY_PRINT_FILE + ' 1<<-EOF | sh\ndata\nEOF',
+  ])('input %s', command => expect(run(command, files).decision).toBe('allow'));
+  it.each(['1<>/dev/stdout', '>|/dev/stdout', '>& 1', '<&0'])('connected %s', redirect => {
+    expect(run(PY_PRINT_FILE + ' ' + redirect + ' | sh', files).decision).toBe('block');
+  });
+
+  const replay = (middle: string) => run("echo '" + ROOT_WIPE + "' > a.sh; " + middle + '; sh a.sh');
+  it.each(['"{" cd $Y', "'{' cd $Y", '\\{ cd $Y', '"{" cd x'])('literal brace %s', middle => {
+    expect(replay(middle).decision).toBe('block');
+  });
+  it('bare group changes directory', () => expect(replay('{ cd x; }').decision).toBe('allow'));
+});
