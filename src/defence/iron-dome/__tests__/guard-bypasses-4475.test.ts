@@ -346,53 +346,157 @@ describe('#4475 — task-specified benign preservation checklist (no over-gating
   });
 });
 
-describe('#92 must-fix 1 — ReDoS timing regression (quadratic pipe/find patterns)', () => {
-  // Generous cross-machine budget — the pre-fix patterns took multiple
-  // SECONDS (measured 5.3s-12s for the pipe patterns, 2.1s for find) on
-  // inputs this size, so 300ms leaves no ambiguity about which regime we're in.
-  const TIME_BUDGET_MS = 300;
+/**
+ * Scaling check (#1239). The ReDoS tripwires below used to cap one call at an
+ * absolute 300 ms, which measured the runner as much as the pattern: linear
+ * code went over it on a slow shared macOS runner. Each one now compares its
+ * input with the same input at a quarter of the size, so the verdict depends
+ * on how the cost grows and not on how fast the machine is.
+ *
+ * So that both sides of the comparison run for about as long, and are equally
+ * exposed to a busy runner, one call at the large size is timed against
+ * `factor` calls at the small size. Linear work makes the two cost the same;
+ * quadratic work makes the large call cost `factor` times more. Noise only
+ * ever adds time, so each side is judged by its fastest sample. One discarded
+ * call per size warms the JIT and compiles the patterns, the samples alternate
+ * between the two sides so a slow spell lands on both, and a ratio that still
+ * reads superlinear earns more rounds, up to a fixed cap.
+ */
+const MIN_ROUNDS = 3;
+const MAX_ROUNDS = 7;
+const SCALING_TEST_TIMEOUT_MS = 120_000;
 
-  function timed(command: string): { v: ReturnType<typeof verdict>; elapsedMs: number } {
-    const start = Date.now();
-    const v = verdict({ command });
-    return { v, elapsedMs: Date.now() - start };
+/** Cost of one large call over `factor` small calls, each taken from its fastest sample: ~1 if linear, ~`factor` if quadratic. */
+function scalingRatio(smallBatchMs: number[], largeMs: number[]): number {
+  return Math.min(...largeMs) / Math.min(...smallBatchMs);
+}
+
+/** The cut-off is the geometric middle of linear (1) and quadratic (`factor`). */
+function isLinear(factor: number, smallBatchMs: number[], largeMs: number[]): boolean {
+  return scalingRatio(smallBatchMs, largeMs) < Math.sqrt(factor);
+}
+
+/** `workAt(size)` builds its input up front and returns the call to time. */
+function measureScaling(
+  smallSize: number,
+  largeSize: number,
+  workAt: (size: number) => () => void,
+): { factor: number; smallBatchMs: number[]; largeMs: number[] } {
+  const factor = Math.round(largeSize / smallSize);
+  const small = workAt(smallSize);
+  const large = workAt(largeSize);
+  const smallBatch = (): void => {
+    for (let i = 0; i < factor; i++) small();
+  };
+  const time = (work: () => void): number => {
+    const t0 = performance.now();
+    work();
+    return performance.now() - t0;
+  };
+  small();
+  large();
+  const smallBatchMs: number[] = [];
+  const largeMs: number[] = [];
+  for (let round = 1; round <= MAX_ROUNDS; round++) {
+    smallBatchMs.push(time(smallBatch));
+    largeMs.push(time(large));
+    if (round >= MIN_ROUNDS && isLinear(factor, smallBatchMs, largeMs)) break;
   }
+  return { factor, smallBatchMs, largeMs };
+}
 
-  it('pipe-download-to-shell stays fast on a ~60k-char pipe-dense pathological string', () => {
-    const command = 'curl ' + '|x'.repeat(30000);
-    const { elapsedMs } = timed(command);
-    expect(elapsedMs).toBeLessThan(TIME_BUDGET_MS);
+function expectLinearScaling(label: string, smallSize: number, largeSize: number, workAt: (size: number) => () => void): void {
+  const { factor, smallBatchMs, largeMs } = measureScaling(smallSize, largeSize, workAt);
+  const measured = `${label}: one call at ${largeSize} cost x${scalingRatio(smallBatchMs, largeMs).toFixed(2)} of ${factor} calls at ${smallSize} (${Math.min(...largeMs).toFixed(3)} ms against ${Math.min(...smallBatchMs).toFixed(3)} ms, ${largeMs.length} rounds)`;
+  expect([measured, isLinear(factor, smallBatchMs, largeMs)]).toEqual([measured, true]);
+}
+
+describe('#1239 — the scaling check tells linear work from quadratic work', () => {
+  // Plain arithmetic, no guard involved: one loop over `n`, and a loop over `n` inside a loop over `n`.
+  let sink = 0;
+  const linearSum = (n: number) => () => {
+    let acc = 0;
+    for (let i = 0; i < n; i++) acc = (acc + i) % 1_000_003;
+    sink = acc;
+  };
+  const quadraticSum = (n: number) => () => {
+    let acc = 0;
+    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) acc = (acc + j) % 1_000_003;
+    sink = acc;
+  };
+
+  it('measured: a linear arithmetic loop passes, a quadratic one fails after every round allowed', () => {
+    expectLinearScaling('linear control', 1_000_000, 4_000_000, linearSum);
+    expect(() => expectLinearScaling('quadratic control', 1_000, 4_000, quadraticSum)).toThrow(
+      new RegExp(`quadratic control: .* ${MAX_ROUNDS} rounds`),
+    );
+    expect(Number.isInteger(sink)).toBe(true);
+  }, SCALING_TEST_TIMEOUT_MS);
+
+  it('modeled: the fastest sample decides, so a stall on either side does not change the verdict', () => {
+    const stalls = [3, 1, 2.5]; // slowdown per round; one round is clean
+    const clean = [1, 1, 1];
+    for (const factor of [4, 25]) {
+      // A call on `n` units costs `fixed + linear * n + quadratic * n * n`; the small size is one unit.
+      const rows: Array<[string, number, number, number, boolean]> = [
+        ['linear', 0, 1, 0, true],
+        ['linear plus a fixed cost per call', 5, 1, 0, true],
+        ['quadratic', 0, 0, 1, false],
+        ['quadratic on top of linear', 0, 1, 1, false],
+      ];
+      for (const [name, fixed, linear, quadratic, verdictIsLinear] of rows) {
+        const smallBatch = factor * (fixed + linear + quadratic);
+        const large = fixed + linear * factor + quadratic * factor ** 2;
+        for (const [smallStalls, largeStalls] of [[clean, clean], [clean, stalls], [stalls, clean], [stalls, [2.5, 3, 1]]]) {
+          const smallBatchMs = smallStalls.map(stall => smallBatch * stall);
+          const largeMs = largeStalls.map(stall => large * stall);
+          expect([factor, name, smallStalls, largeStalls, isLinear(factor, smallBatchMs, largeMs)]).toEqual([factor, name, smallStalls, largeStalls, verdictIsLinear]);
+        }
+      }
+    }
   });
+});
 
-  it('decode-pipe-to-shell stays fast on a ~60k-char pipe-dense pathological string', () => {
-    const command = 'cat ' + '|x'.repeat(30000);
-    const { elapsedMs } = timed(command);
-    expect(elapsedMs).toBeLessThan(TIME_BUDGET_MS);
-  });
+describe('#92 must-fix 1 — ReDoS timing regression (quadratic pipe/find patterns)', () => {
+  // The pre-fix patterns were quadratic: multiple SECONDS (measured 5.3s-12s
+  // for the pipe patterns, 2.1s for find) on inputs this size.
+  const guardAt = (command: (size: number) => string) => (size: number) => {
+    const built = command(size);
+    return () => {
+      verdict({ command: built });
+    };
+  };
 
-  it('find-delete detection stays fast on a ~40k-char no-separator, no-match string', () => {
-    const command = 'find ' + 'a'.repeat(40000);
-    const { v, elapsedMs } = timed(command);
-    expect(elapsedMs).toBeLessThan(TIME_BUDGET_MS);
-    expect(v.decision).toBe('allow'); // no -delete/-exec rm anywhere
-  });
+  it('pipe-download-to-shell stays linear up to a ~60k-char pipe-dense pathological string', () => {
+    expectLinearScaling('curl pipes', 30000 / 4, 30000, guardAt(n => 'curl ' + '|x'.repeat(n)));
+  }, SCALING_TEST_TIMEOUT_MS);
 
-  it('find-delete detection stays fast on a ~30k-char no-separator MATCHING string', () => {
-    const command = 'find ' + 'a'.repeat(30000) + ' -delete';
-    const { v, elapsedMs } = timed(command);
-    expect(elapsedMs).toBeLessThan(TIME_BUDGET_MS);
+  it('decode-pipe-to-shell stays linear up to a ~60k-char pipe-dense pathological string', () => {
+    expectLinearScaling('cat pipes', 30000 / 4, 30000, guardAt(n => 'cat ' + '|x'.repeat(n)));
+  }, SCALING_TEST_TIMEOUT_MS);
+
+  it('find-delete detection stays linear up to a ~40k-char no-separator, no-match string', () => {
+    const command = (n: number): string => 'find ' + 'a'.repeat(n);
+    expectLinearScaling('find, no match', 40000 / 4, 40000, guardAt(command));
+    expect(verdict({ command: command(40000) }).decision).toBe('allow'); // no -delete/-exec rm anywhere
+  }, SCALING_TEST_TIMEOUT_MS);
+
+  it('find-delete detection stays linear up to a ~30k-char no-separator MATCHING string', () => {
+    const command = (n: number): string => 'find ' + 'a'.repeat(n) + ' -delete';
+    expectLinearScaling('find, matching', 30000 / 4, 30000, guardAt(command));
+    const v = verdict({ command: command(30000) });
     expect(v.decision).toBe('require_approval'); // 'aaa...a' is not a critical path
     expect(v.signals).toContain('recursive-find-delete');
-  });
+  }, SCALING_TEST_TIMEOUT_MS);
 
   // #182: the `kill <pid>` numeric carve-out's first form, `[0-9]*[1-9][0-9]*`,
   // was correct but backtracked QUADRATICALLY — `kill <49k digits> x` hung this
   // synchronous guard ~8.6s. The `(?!0+\b)[0-9]+` form is linear. Trigger needs
   // a long non-zero digit run that fails the end-of-statement terminator.
-  it('kill numeric-PID carve-out stays fast on a ~49k-digit non-terminating run', () => {
-    const command = 'kill ' + '1'.repeat(49000) + ' x';
-    const { v, elapsedMs } = timed(command);
-    expect(elapsedMs).toBeLessThan(TIME_BUDGET_MS);
+  it('kill numeric-PID carve-out stays linear up to a ~49k-digit non-terminating run', () => {
+    const command = (n: number): string => 'kill ' + '1'.repeat(n) + ' x';
+    expectLinearScaling('kill digits', 49000 / 4, 49000, guardAt(command));
+    const v = verdict({ command: command(49000) });
     expect(v.signals).toContain('stop-process-or-service'); // trailing ` x` → not a pure PID → gates
-  });
+  }, SCALING_TEST_TIMEOUT_MS);
 });
