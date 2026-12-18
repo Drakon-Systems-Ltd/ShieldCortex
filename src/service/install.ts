@@ -212,7 +212,14 @@ function isLaunchdServiceNotFound(err: unknown): boolean {
 
 const MACOS_SERVICE_LABEL = 'com.shieldcortex.dashboard';
 const LINUX_SERVICE_UNIT = 'shieldcortex-dashboard.service';
-const SERVICE_USAGE = 'Usage: shieldcortex service <install|repair|uninstall|status> [--dashboard|--api|--headless] [--clean-logs]';
+// One form per flag set: the mode flags are read on install/repair only and
+// --clean-logs on uninstall only (handleServiceCommand). Exported so the help
+// test can hold it equal to the usage block of SERVICE_HELP.
+export const SERVICE_USAGE = [
+  'Usage: shieldcortex service <install|repair> [--dashboard|--api|--headless]',
+  '       shieldcortex service uninstall [--clean-logs]',
+  '       shieldcortex service status',
+].join('\n');
 
 function macosGuiDomain(): string {
   const uid = process.getuid?.();

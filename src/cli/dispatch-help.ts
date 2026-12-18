@@ -79,7 +79,9 @@ export const CODEX_HELP = `Usage: shieldcortex codex <install|uninstall|status>
 Configures ShieldCortex in ~/.codex/config.toml for Codex CLI
 and the Codex VS Code extension.`;
 
-export const SERVICE_HELP = `Usage: shieldcortex service <install|repair|uninstall|status> [--dashboard|--api|--headless] [--clean-logs]
+export const SERVICE_HELP = `Usage: shieldcortex service <install|repair> [--dashboard|--api|--headless]
+       shieldcortex service uninstall [--clean-logs]
+       shieldcortex service status
 
   install    Install the persistent ShieldCortex service (--headless is recommended for always-on servers)
   repair     Rebuild the service with the current install path
@@ -371,7 +373,8 @@ archival candidates, contradictions). Opens the database, creating it if absent;
 takes no arguments.
   -h, --help   Show this help and exit (opens and changes nothing)`;
 
-export const XRAY_HELP = `Usage: shieldcortex xray <target> [--deep] [--json] [--markdown] [--sarif] [--ci] [--threshold=LEVEL] [--watch]
+export const XRAY_HELP = `Usage: shieldcortex xray <target> [--deep] [--json] [--markdown] [--sarif] [--ci] [--threshold=LEVEL]
+       shieldcortex xray <directory> --watch [--deep] [--json]
 
   target:     npm package name, local file path, or directory path
   --deep      Deep scan with full analysis
@@ -380,7 +383,7 @@ export const XRAY_HELP = `Usage: shieldcortex xray <target> [--deep] [--json] [-
   --sarif     Output SARIF 2.1.0 (GitHub Code Scanning)
   --ci        CI/CD mode: exit code 1 if risk >= threshold
   --threshold=LEVEL  Risk threshold for --ci (CRITICAL|HIGH|MEDIUM|LOW, default: HIGH)
-  --watch     Watch directory for changes and scan incrementally
+  --watch     Watch a directory for changes and scan incrementally (takes --deep and --json only)
 
 Examples:
   shieldcortex xray ./src/
