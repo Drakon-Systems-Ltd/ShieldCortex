@@ -11,6 +11,7 @@ import {
   applyVettingToVerdict,
   normalisePackageVettingConfig,
   pySatisfies,
+  UNRECOGNISED_OPTION,
   type FetchLike,
   type PackageRef,
 } from '../package-vetting.js';
@@ -483,9 +484,14 @@ describe('vetToolCall + applyVettingToVerdict', () => {
   });
 
   it('audit summary carries package names and finding kinds, not the command', async () => {
-    const out = await vetToolCall('Bash', { command: j('npm', 'install', 'hooky-lib', '--token=abc123') }, opts(fixtureWorld()));
+    const out = await vetToolCall('Bash', { command: j('npm', 'install', 'hooky-lib', '--otp=abc123') }, opts(fixtureWorld()));
     expect(out!.audit).toEqual([{ ecosystem: 'npm', name: 'hooky-lib', version: '1.0.0', status: 'checked', kinds: ['install-hook'], reasons: ['runs a postinstall script on install'] }]);
     expect(JSON.stringify(out)).not.toContain('abc123');
+    // An option npm does not define (`--token`) leaves the version unconfirmed; its text is never echoed.
+    const unknown = await vetToolCall('Bash', { command: j('npm', 'install', 'hooky-lib', '--token=abc123') }, opts(fixtureWorld()));
+    expect(unknown!.audit[0].status).toBe('unchecked');
+    expect(JSON.stringify(unknown)).not.toContain('abc123');
+    expect(JSON.stringify(unknown)).not.toContain('token');
   });
 
   it('vets an MCP server entry report-only', async () => {
@@ -1691,5 +1697,110 @@ describe('#1084 D1 — writer-compatible non-semver malicious cache records', ()
     const offTool = await vetToolCall('Bash', { command: ['npm', 'install', name].join(' ') }, { fetchImpl: offline, nowMs: NOW + 60_000, stateDir });
     expect(offTool?.malicious).toBe(true);
     expect(applyVettingToVerdict({ decision: 'allow' as const, severity: 'sensitive', reason: 'package check', signals: [] }, offTool!).decision).toBe('block');
+  });
+});
+
+// ── #1054 Part B, npm / npx only (split 3/5 of #1089): read npm's argv as npm does (npm-cli-args.ts) ──
+
+describe('#1054 B — npm / npx: version-selection options and npm\'s own argv reading', () => {
+  const TAGPKG = 'synth-tagpkg';
+  const TAG_MAL = 'MAL-2026-90003';
+  // `latest` (1.0.0) is clean; the beta tag and the pre-2020 release npm would select are malicious.
+  const tagWorld = (): World => {
+    const w = fixtureWorld();
+    w.npm[TAGPKG] = {
+      tags: { latest: '1.0.0', beta: '2.0.0-beta.1' },
+      versions: {
+        '0.9.0': { time: '2019-01-01T00:00:00Z' },
+        '1.0.0': { time: '2021-01-01T00:00:00Z' },
+        '2.0.0-beta.1': { time: hoursAgo(24 * 30) },
+      },
+    };
+    w.osv[`npm@${TAGPKG}@0.9.0`] = [TAG_MAL];
+    w.osv[`npm@${TAGPKG}@2.0.0-beta.1`] = [TAG_MAL];
+    return w;
+  };
+  const vet = (w: World, command: string) => vetToolCall('Bash', { command }, opts(w));
+  const custom = (...parts: string[]) => parseInstallCommands(j(...parts)).map((r) => [r.name, r.customIndex === true]);
+
+  it('marks the ref with the option that selects the version, in npm\'s spellings and positions', () => {
+    const cases: Array<[string, string]> = [
+      [j('npm', 'install', TAGPKG, '--tag', 'beta'), '--tag'],
+      [j('npm', 'install', '--tag=beta', TAGPKG), '--tag'],
+      [j('npm', '--tag', 'beta', 'install', TAGPKG), '--tag'],
+      [j('npm', 'install', TAGPKG, '--before', '2020-06-01'), '--before'],
+      [j('npm', 'install', TAGPKG, '--bef', '2020-06-01'), '--before'],
+      [j('npm', '--enjoy-by', '2020-06-01', 'install', TAGPKG), '--before'],
+      [j('npx', '--tag', 'beta', TAGPKG), '--tag'],
+      [j('npm', 'exec', '--before=2020-06-01', '--', TAGPKG), '--before'],
+    ];
+    for (const [command, option] of cases) {
+      const refs = parseInstallCommands(command);
+      expect({ command, names: refs.map((r) => r.name), option: refs[0]?.versionOption }).toEqual({ command, names: [TAGPKG], option });
+    }
+    expect(parseInstallCommands(j('npm', 'install', TAGPKG))[0].versionOption).toBeUndefined();
+    expect(parseInstallCommands(j('npm', 'install', TAGPKG, '--otp', '123456'))[0].versionOption).toBeUndefined();
+  });
+
+  it('an option npm does not define leaves the version unconfirmed', () => {
+    expect(parseInstallCommands(j('npm', 'install', TAGPKG, '--tag-note=x'))[0].versionOption).toBe(UNRECOGNISED_OPTION);
+    expect(parseInstallCommands(j('npx', '--tag-note=x', TAGPKG))[0].versionOption).toBe(UNRECOGNISED_OPTION);
+  });
+
+  it('npm install <pkg> --tag / --before: the selected (malicious) version is not hidden behind a clean latest', async () => {
+    for (const command of [
+      j('npm', 'install', TAGPKG, '--tag', 'beta'), j('npm', 'install', '--before=2020-06-01', TAGPKG),
+      j('npm', '--enjoy-by', '2020-06-01', 'install', TAGPKG), j('npx', '--tag', 'beta', TAGPKG),
+    ]) {
+      const out = await vet(tagWorld(), command);
+      expect({ command, malicious: out!.malicious }).toEqual({ command, malicious: true });
+      expect(out!.reasons.join(' ')).toMatch(/the version this install would fetch could not be checked/);
+      expect(out!.audit[0].version).toBeUndefined();
+    }
+  });
+
+  it('without a MAL- record the option makes the check unchecked, never clean; an exact pin stays exact', async () => {
+    const w = tagWorld();
+    delete w.osv[`npm@${TAGPKG}@0.9.0`];
+    delete w.osv[`npm@${TAGPKG}@2.0.0-beta.1`];
+    const out = await vet(w, j('npm', 'install', TAGPKG, '--tag', 'beta'));
+    expect(out!.malicious).toBe(false);
+    expect(out!.reasons).toEqual(['unchecked: the install chooses its version with --tag, which this check does not follow, so the version it would fetch could not be confirmed']);
+    const pinned = await vet(tagWorld(), j('npm', 'install', `${TAGPKG}@1.0.0`, '--tag', 'beta'));
+    expect(pinned!.audit[0]).toMatchObject({ status: 'checked', version: '1.0.0' });
+  });
+
+  it('npx reads its own options only up to the command; npm exec reads them anywhere before --', () => {
+    expect(parseInstallCommands(j('npx', 'evil-pkg', '-p', 'clean-pkg')).map(tuple)).toEqual([['npm', 'evil-pkg', null]]);
+    expect(parseInstallCommands(j('npx', 'evil-pkg', '--package=clean-pkg')).map(tuple)).toEqual([['npm', 'evil-pkg', null]]);
+    expect(parseInstallCommands(j('npx', 'evil-pkg', '--tag', 'next'))[0].versionOption).toBeUndefined();
+    expect(parseInstallCommands(j('npx', '-p', 'clean-pkg', 'run-it')).map(tuple)).toEqual([['npm', 'clean-pkg', null]]);
+    expect(parseInstallCommands(j('npm', 'exec', 'run-it', '--package=clean-pkg')).map(tuple)).toEqual([['npm', 'clean-pkg', null]]);
+    // For npm itself (not npx) `-p` is `--parseable`: npm exec installs the command it runs.
+    expect(parseInstallCommands(j('npm', 'exec', 'run-it', '-p', 'clean-pkg')).map(tuple)).toEqual([['npm', 'run-it', null]]);
+  });
+
+  it('end to end: npx <malicious> --registry=<x> is still checked and blocked', async () => {
+    const out = await vetToolCall('Bash', { command: j('npx', `${MAL_NAME}@1.0.3`, '--registry=https://private.example') }, opts(fixtureWorld()));
+    expect(out!.malicious).toBe(true);
+  });
+
+  it.each(['--registry', '--reg', '--regi'])('%s naming npm\'s public registry (any spelling) is looked up; a private host is custom', (flag) => {
+    for (const url of ['https://registry.npmjs.org', 'https://REGISTRY.npmjs.org/', 'registry.npmjs.org', 'https://registry.npmjs.org:8443']) {
+      expect(custom('npm', 'install', flag, url, 'some-pkg')).toEqual([['some-pkg', false]]);
+      expect(custom('npm', 'install', `${flag}=${url}`, 'some-pkg')).toEqual([['some-pkg', false]]);
+      expect(custom('npx', flag, url, 'some-pkg')).toEqual([['some-pkg', false]]);
+    }
+    expect(custom('npm', 'install', flag, 'https://npm.internal.example', 'some-pkg')).toEqual([['some-pkg', true]]);
+    expect(custom('npx', flag, 'https://npm.internal.example', 'some-pkg')).toEqual([['some-pkg', true]]);
+    expect(custom('npm', 'install', 'some-pkg', flag)).toEqual([['some-pkg', false]]);
+  });
+
+  it('the last registry option decides; pnpm and bun still read any --registry value as custom', () => {
+    const PRIVATE = 'https://npm.internal.example';
+    expect(custom('npm', 'install', '--registry', PRIVATE, '--reg', 'https://registry.npmjs.org', 'some-pkg')).toEqual([['some-pkg', false]]);
+    expect(custom('npm', 'install', '--reg', 'https://registry.npmjs.org', '--registry', PRIVATE, 'some-pkg')).toEqual([['some-pkg', true]]);
+    expect(custom('pnpm', 'add', '--registry', 'https://registry.npmjs.org', 'some-pkg')).toEqual([['some-pkg', true]]);
+    expect(custom('bun', 'add', '--registry=https://registry.npmjs.org', 'some-pkg')).toEqual([['some-pkg', true]]);
   });
 });
