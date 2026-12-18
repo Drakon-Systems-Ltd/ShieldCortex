@@ -26,7 +26,8 @@ import { UNINSTALL_HELP } from '../../setup/uninstall.js';
 import { SERVICE_USAGE } from '../../service/install.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
-const read = (...p: string[]) => fs.readFileSync(path.join(repoRoot, ...p), 'utf-8');
+/** Source text with LF line endings, so the slices below work on a CRLF checkout too. */
+const read = (...p: string[]) => fs.readFileSync(path.join(repoRoot, ...p), 'utf-8').replace(/\r\n/g, '\n');
 /** The usage block: every line up to the first blank one. */
 const usageBlock = (help: string) => help.split('\n\n')[0];
 const usageForms = (help: string) => usageBlock(help).split('\n');
@@ -60,8 +61,9 @@ describe('N3 — top-level help states the real scope of uninstall', () => {
 describe('N4 — xray usage shows each documented flag on the form that honours it', () => {
   const parser = read('src', 'xray', 'index.ts');
   const forms = usageForms(XRAY_HELP);
-  const scanForm = forms.find((l) => !l.includes('--watch')) ?? '';
-  const watchForm = forms.find((l) => l.includes('--watch')) ?? '';
+  // The scan form is the first usage line; the watch form is the second.
+  const scanForm = forms[0] ?? '';
+  const watchForm = forms[1] ?? '';
 
   it('has one scan form and one watch form', () => {
     expect(forms).toHaveLength(2);
@@ -96,8 +98,10 @@ describe('N4 — xray usage shows each documented flag on the form that honours 
 
   it('the watch branch passes only deep and json, and returns before the output and --ci code', () => {
     const start = parser.indexOf('if (watchMode) {');
-    const branch = parser.slice(start, parser.indexOf('\n  }\n', start));
+    const end = parser.indexOf('\n  }\n', start);
+    const branch = parser.slice(start, end);
     expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
     expect(branch).toContain('await watchDirectory(resolved, deep, { json: jsonOutput });');
     expect(branch).toMatch(/return;\s*$/);
     expect(branch).not.toMatch(/sarifOutput|markdownOutput|ciMode|ciThreshold/);
