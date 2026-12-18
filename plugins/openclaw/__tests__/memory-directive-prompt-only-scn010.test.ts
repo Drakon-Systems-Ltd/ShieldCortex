@@ -143,6 +143,34 @@ describe('SCN-010 PR B — the OpenClaw interceptor releases a stored standing d
     await expect(i.handleToolCall({ toolName: CALLS[0].toolName, arguments: CALLS[0].args })).rejects.toThrow(/no approver/);
   });
 
+  // #1271 (#1272 review, finding 2): the prompt-only half of the human-only floor.
+  it('#1271 a broker that pre-cleared, approver ERROR: DENIED, even where failurePolicy.high is "allow"', async () => {
+    const extra = { failurePolicy: { ...DEFAULT_CONFIG.failurePolicy, high: 'allow' } };
+    for (const c of CALLS) {
+      let asked = 0;
+      const warnings: string[] = [];
+      await expect(interceptor({}, { broker: preClearingBroker(), extra, warnings }).handleToolCall({
+        toolName: c.toolName, arguments: c.args, requireApproval: async () => { asked += 1; throw new Error('approver transport failed'); },
+      })).rejects.toThrow(/approval error/);
+      expect({ tool: c.toolName, asked }).toEqual({ tool: c.toolName, asked: 1 });
+      expect({ tool: c.toolName, floor: warnings.some((w) => w.includes('(human-only floor')) }).toEqual({ tool: c.toolName, floor: true });
+    }
+  });
+
+  it('#1271 control: NO broker, approver ERROR: the failure policy decides ("allow" lets it run)', async () => {
+    const extra = { failurePolicy: { ...DEFAULT_CONFIG.failurePolicy, high: 'allow' } };
+    for (const c of CALLS) {
+      let asked = 0;
+      const warnings: string[] = [];
+      await expect(interceptor({}, { extra, warnings }).handleToolCall({
+        toolName: c.toolName, arguments: c.args, requireApproval: async () => { asked += 1; throw new Error('approver transport failed'); },
+      })).resolves.toBeUndefined();
+      expect({ tool: c.toolName, asked }).toEqual({ tool: c.toolName, asked: 1 });
+      expect({ tool: c.toolName, allowed: warnings.some((w) => /requireApproval error: approver transport failed — failure policy: allow$/.test(w)) })
+        .toEqual({ tool: c.toolName, allowed: true });
+    }
+  });
+
   it('control: a benign note through the same tools is allowed without a prompt', async () => {
     let asked = 0;
     const requireApproval = async () => { asked += 1; return false; };

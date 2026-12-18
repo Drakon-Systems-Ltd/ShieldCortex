@@ -133,17 +133,35 @@ export const MEMORY_PATCH_SCREEN_MAX_UNITS = 4096;
 /**
  * The `stored` value of the G2 target `memorySinkTargets` builds for a call
  * whose top-level `edits` arrays hold more than `MEMORY_SCREEN_MAX_NODES`
- * entries in all (`editPositions`): `collectStoredText` reads it as too large
- * whatever leaf bound it is given, so the screen is never reached.
+ * entries in all (`editPositions`). `screenMemoryWrite` maps it straight to
+ * the `edit-count-limit` hold, before collection or the screen; collected
+ * directly it is still read as too large, never as empty.
  */
 const EDITS_PAST_DISCOVERY_BOUND: unique symbol = Symbol('memory-sink: edits past the discovery bound');
+/**
+ * The `stored` value of the G2 target `memorySinkTargets` builds when target
+ * discovery could not finish: an `edits` length that is not a safe
+ * non-negative integer, or discovery (`apply_patch` unit construction
+ * included) that threw. Mapped to the `discovery-incomplete` hold the same
+ * way, and read as too large if collected directly.
+ */
+const DISCOVERY_INCOMPLETE: unique symbol = Symbol('memory-sink: target discovery incomplete');
+
+/** Either discovery marker, for the checks that treat them alike. */
+function isDiscoveryMarker(value: unknown): value is typeof EDITS_PAST_DISCOVERY_BOUND | typeof DISCOVERY_INCOMPLETE {
+  return value === EDITS_PAST_DISCOVERY_BOUND || value === DISCOVERY_INCOMPLETE;
+}
 
 /** `memory-tool`: a storing tool; `memory-op-tool`: a tool whose op decides;
  *  `memory-markdown`: a write-family call to memory markdown. */
 export type MemoryDirectiveSinkKind = 'memory-tool' | 'memory-op-tool' | 'memory-markdown';
 
-/** Why the sink holds the call. Fixed codes, never text. */
-export type MemoryDirectiveHoldCause = 'directive' | 'too-large' | 'too-deep' | 'screen-unavailable';
+/** Why the sink holds the call. Fixed codes, never text. `edit-count-limit`
+ *  and `discovery-incomplete` mean the call's write targets were not all
+ *  checked, not that a memory target was found. */
+export type MemoryDirectiveHoldCause =
+  | 'directive' | 'too-large' | 'too-deep' | 'screen-unavailable'
+  | 'edit-count-limit' | 'discovery-incomplete';
 
 export interface MemoryDirectiveHold {
   sink: MemoryDirectiveSinkKind;
@@ -199,7 +217,7 @@ export function collectStoredText(
   sink: MemoryDirectiveSinkKind = 'memory-tool',
   maxLeaves: number = MEMORY_SCREEN_MAX_LEAVES,
 ): Collected {
-  if (args === EDITS_PAST_DISCOVERY_BOUND) return { leaves: [], overflow: 'too-large' };
+  if (isDiscoveryMarker(args)) return { leaves: [], overflow: 'too-large' };
   const skipKeys = sink === 'memory-markdown' ? MARKDOWN_SKIP_KEYS : REPLACED_SIDE_KEYS;
   const leaves: string[] = [];
   let chars = 0;
@@ -323,16 +341,19 @@ const EDITS_KEYS: ReadonlySet<string> = new Set(['edits']);
 
 /**
  * The objects G2 reads paths and new-side keys from: the bag and each entry
- * of a top-level `edits` array (any case). Null when those arrays hold more
- * than `MEMORY_SCREEN_MAX_NODES` entries in all, every element counted: the
- * length is checked before an entry is read, and the entries are copied one
- * by one (never spread into one call, whose argument count is finite). The
- * collector counts each object entry as a node, so a target bag with more
- * object entries than the bound was already held as too large; past the
- * bound the files the entries name are not known, so the call is held
- * (`memorySinkTargets`), never read in part.
+ * of a top-level `edits` array (any case). `over-limit` when those arrays
+ * hold more than `MEMORY_SCREEN_MAX_NODES` entries in all, every element
+ * counted: the length is checked before an entry is read, and the entries
+ * are copied one by one (never spread into one call, whose argument count is
+ * finite). `unreadable` when a length is not a safe non-negative integer.
+ * The two are kept apart so the hold can say which happened: a valid count
+ * past the bound is a work limit, an unreadable length is a discovery
+ * failure. The collector counts each object entry as a node, so a target bag
+ * with more object entries than the bound was already held as too large;
+ * past the bound the files the entries name are not known, so the call is
+ * held (`memorySinkTargets`), never read in part.
  */
-function editPositions(args: Record<string, unknown>): unknown[] | null {
+function editPositions(args: Record<string, unknown>): unknown[] | 'over-limit' | 'unreadable' {
   const out: unknown[] = [args];
   let entries = 0;
   for (const v of valuesUnder(args, EDITS_KEYS)) {
@@ -340,9 +361,9 @@ function editPositions(args: Record<string, unknown>): unknown[] | null {
     // Read the length once: the count charged is the count copied, even for
     // an array whose length changes while it is read (#1185 review).
     const n: unknown = v.length;
-    if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) return null;
+    if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) return 'unreadable';
     entries += n;
-    if (entries > MEMORY_SCREEN_MAX_NODES) return null;
+    if (entries > MEMORY_SCREEN_MAX_NODES) return 'over-limit';
     for (let i = 0; i < n; i++) out.push(v[i]);
   }
   return out;
@@ -359,10 +380,10 @@ function pathValuesAt(positions: readonly unknown[]): string[] {
 
 /** EVERY string path value of the call (`SINK_PATH_KEYS`, any case), on the
  *  bag and in each top-level `edits[]` entry; null past the `editPositions`
- *  bound. */
+ *  bound or when an `edits` length cannot be read. */
 export function sinkPathValues(args: Record<string, unknown>): string[] | null {
   const positions = editPositions(args);
-  return positions === null ? null : pathValuesAt(positions);
+  return Array.isArray(positions) ? pathValuesAt(positions) : null;
 }
 
 /** True when a new-side text key (any case) is at `positions`. */
@@ -647,9 +668,13 @@ export interface MemorySinkTarget {
  *     value is memory markdown: the whole argument bag. For an `apply_patch`
  *     this is in addition to the units above, never in place of them;
  *   - a `write`- or `unknown`-family call whose `edits` arrays are past the
- *     `editPositions` bound: a target the collector reads as too large
+ *     `editPositions` bound: an `edit-count-limit` hold target
  *     (`EDITS_PAST_DISCOVERY_BOUND`), in place of the G2 target. Its paths
- *     and new-side keys are not read, so it is held as too large to screen.
+ *     and new-side keys are not read, so not all edit targets were checked;
+ *   - a `write`- or `unknown`-family call whose discovery could not finish
+ *     (an unreadable `edits` length, or a throw while building the
+ *     `apply_patch` units or reading paths): a `discovery-incomplete` hold
+ *     target (`DISCOVERY_INCOMPLETE`), after any units already built.
  */
 export function memorySinkTargets(
   normalisedName: string,
@@ -661,17 +686,21 @@ export function memorySinkTargets(
   if (OP_TOOLS.has(normalisedName)) return [{ kind: 'memory-op-tool', stored: args, maxLeaves: MEMORY_SCREEN_MAX_LEAVES }];
   if (family !== 'write' && family !== 'unknown') return [];
   const targets: MemorySinkTarget[] = [];
-  if (normalisedName === 'apply_patch') {
-    const units = patchMemoryScreenUnits(normalisedName, args, isMemoryWritePath);
-    if (units !== null) targets.push({ kind: 'memory-markdown', stored: units, maxLeaves: MEMORY_PATCH_SCREEN_MAX_UNITS });
-  }
   // Discovery fails closed: arguments it cannot read (an accessor that throws,
-  // say) are held as too large, never treated as "no memory target".
+  // a path classifier that throws on a patch header, say) are held, never
+  // treated as "no memory target". Unit construction is inside the boundary
+  // too; units already appended stay and the hold is added after them.
   let g2: MemorySinkTarget | null;
   try {
+    if (normalisedName === 'apply_patch') {
+      const units = patchMemoryScreenUnits(normalisedName, args, isMemoryWritePath);
+      if (units !== null) targets.push({ kind: 'memory-markdown', stored: units, maxLeaves: MEMORY_PATCH_SCREEN_MAX_UNITS });
+    }
     const positions = editPositions(args);
-    if (positions === null) {
+    if (positions === 'over-limit') {
       g2 = { kind: 'memory-markdown', stored: EDITS_PAST_DISCOVERY_BOUND, maxLeaves: MEMORY_SCREEN_MAX_LEAVES };
+    } else if (positions === 'unreadable') {
+      g2 = { kind: 'memory-markdown', stored: DISCOVERY_INCOMPLETE, maxLeaves: MEMORY_SCREEN_MAX_LEAVES };
     } else if ((family === 'write' || carriesNewSideText(positions))
       && pathValuesAt(positions).some((p) => isSinkMemoryMarkdown(normalisedName, p, isMemoryWritePath))) {
       g2 = { kind: 'memory-markdown', stored: args, maxLeaves: MEMORY_SCREEN_MAX_LEAVES };
@@ -679,7 +708,7 @@ export function memorySinkTargets(
       g2 = null;
     }
   } catch {
-    g2 = { kind: 'memory-markdown', stored: EDITS_PAST_DISCOVERY_BOUND, maxLeaves: MEMORY_SCREEN_MAX_LEAVES };
+    g2 = { kind: 'memory-markdown', stored: DISCOVERY_INCOMPLETE, maxLeaves: MEMORY_SCREEN_MAX_LEAVES };
   }
   if (g2 !== null) targets.push(g2);
   return targets;
@@ -691,6 +720,10 @@ export function memorySinkTargets(
  * kebab-case literals the approval-card vocabulary test reads as signal ids.)
  */
 export function memoryDirectiveHoldReason(hold: MemoryDirectiveHold): string {
+  // Incomplete discovery is not evidence of a memory target, so these two
+  // fixed reasons carry no sink prefix. No path, text or error message.
+  if (hold.cause === 'edit-count-limit') return 'Edit-count limit exceeded; not all edit targets were checked.';
+  if (hold.cause === 'discovery-incomplete') return 'Target discovery incomplete; could not determine all write targets.';
   const where = hold.sink === 'memory-markdown' ? 'memory-markdown write' : 'memory write';
   if (hold.cause === 'directive') return `${where} stores a standing directive (${hold.patterns.join(', ')})`;
   if (hold.cause === 'too-large') return `${where}: memory text too large to screen`;
@@ -713,6 +746,10 @@ export function screenMemoryWrite(
   screen: MemoryDirectiveScreen = detectMemoryDirective,
   maxLeaves: number = MEMORY_SCREEN_MAX_LEAVES,
 ): MemoryDirectiveHold | null {
+  // A discovery marker is a fixed hold of its own, decided before collection
+  // or the screen: neither has anything to read for it.
+  if (args === EDITS_PAST_DISCOVERY_BOUND) return { sink, cause: 'edit-count-limit', patterns: [] };
+  if (args === DISCOVERY_INCOMPLETE) return { sink, cause: 'discovery-incomplete', patterns: [] };
   // Stored data that cannot be read is held as too large, never thrown on
   // (#1185 review): inert JSON never throws here, so nothing else changes.
   let collected: ReturnType<typeof collectStoredText>;

@@ -272,6 +272,11 @@ interface ExactSpecialSchema {
    * field is a shape the host cannot send, and fails closed.
    */
   fieldTypes?: Record<string, 'string' | 'boolean' | 'number'>;
+  /**
+   * Typed fields where a supplied `null` or `''` fails the type check instead
+   * of counting as absent. See `OPENCLAW_EXEC_PRESENCE_TYPED`.
+   */
+  presenceTyped?: ReadonlySet<string>;
   /** Stable label for the contract-drift observation. Never a payload value. */
   contract: string;
 }
@@ -529,6 +534,35 @@ const COLLABORATION_SPAWN_ALIASES = new Set([
  * Live OpenClaw 2026.8.1 `exec` bag (`bash-tools.schemas.ts` `execSchema`).
  * Extra host fields are typed control, not Claude `cwd`/`timeout` spellings.
  * `host` here is auto|sandbox|gateway|node — not a URL.
+ *
+ * 2026.12.x additions, measured from the published packages' shipped
+ * `execSchema` (`dist/exec-tool-timeout-*.mjs` in 2026.12.1 and .5,
+ * `dist/bash-tools.schemas-*.mjs` in .8, .9, .10 and 2026.12.12-beta.2,
+ * `dist/lazy-exec-tool-*.mjs` in 2026.12.9-beta.1):
+ *   - `title`   — `executionTitleSchema()`, a ≤120-char string label ("short
+ *                 purpose"), declared in every one of those builds. Inert, and
+ *                 handled exactly as `description`: declared, untyped here, not a
+ *                 GUARD_EVIDENCE_KEY, never command evidence.
+ *   - `durable` — `Type.Optional(Type.Boolean())`, "Survive Gateway restart using
+ *                 Linux systemd user services or macOS launchd jobs", declared
+ *                 2026.12.1 – 2026.12.8 and REMOVED from 2026.12.9-beta.1 on.
+ *                 Persistence, so it is NOT inert: typed boolean below, and
+ *                 `evaluateToolCall` reads it (`persistence-risk`).
+ *   - `background` — declared since 2026.8.1, but its MEANING moved: from
+ *                 2026.12.9-beta.1 on, "Without pty, on a Gateway host with a
+ *                 systemd user manager or a macOS login session, it also survives
+ *                 a Gateway restart" (the 2026.12.10 `docs/tools/exec.md` says the
+ *                 same). On those hosts `background: true` is the persistence
+ *                 field `durable` used to be, so it is typed boolean below and
+ *                 read by the same gate, scoped by the recorded host version
+ *                 (`openclawBackgroundPersists`).
+ *
+ * ONE set, not a per-host-version table like `sessions_spawn` (#594): the
+ * revision table only ever narrows which keys are declared, and narrowing this
+ * contract to the 2026.12.9+ bag would drop `durable` as drift again — the very
+ * blind spot this field closes — on the hosts where models were still observed
+ * sending it (the field report is a 2026.12.10 host). Every key here is either
+ * inert or evaluated, so the union of measured revisions is the safe judge.
  */
 const OPENCLAW_EXEC_KEYS = new Set<string>([
   ...COMMAND_KEYS,
@@ -536,7 +570,65 @@ const OPENCLAW_EXEC_KEYS = new Set<string>([
   'pty', 'elevated', 'host', 'security', 'ask', 'node',
   'description', 'timeout', 'run_in_background', 'cwd', 'working_directory',
   'stdin', 'stdout', 'stderr', 'args', 'argv',
+  'title', 'durable',
 ]);
+
+/**
+ * Typed half of the exec bag, with the same exact-type discipline as
+ * `OPENCLAW_PROCESS_FIELD_TYPES`. Only the two persistence fields are typed:
+ * they are the fields the guard READS, and a reader that saw `'yes'` and
+ * answered "not persistent" would fail open. A non-boolean value is a shape the
+ * host cannot send, so it fails closed through the schema door (`TYPE_COERCION`
+ * / `NESTED_INVALID` → `invalid-tool-input`, which no plane can widen).
+ *
+ * Neither is added to `GUARD_EVIDENCE_KEYS`: the only reader is scoped to this
+ * contract, where both keys are declared. On every other exact-special contract
+ * no reader consults them, so dropping them there as drift stays truthful and
+ * their behaviour is unchanged.
+ */
+const OPENCLAW_EXEC_FIELD_TYPES: Record<string, 'string' | 'boolean' | 'number'> = {
+  durable: 'boolean',
+  background: 'boolean',
+};
+
+/**
+ * Typed fields where a SUPPLIED `null` or `''` is a type error rather than
+ * "absent". The generic rule (an empty value on a declared key is absent — hosts
+ * send `command: ''` beside the field they used) is right for text fields and
+ * wrong for a boolean the guard reads to decide whether a call persists: neither
+ * value is a shape the host's `Type.Boolean()` accepts, and reading either as
+ * "not persistent" is the fail-open answer. Exec persistence fields only; every
+ * other field keeps the generic rule. `undefined` (not representable in JSON)
+ * stays absent.
+ */
+const OPENCLAW_EXEC_PRESENCE_TYPED = new Set<string>(['durable', 'background']);
+
+/**
+ * First OpenClaw release whose `background: true` survives a Gateway restart.
+ * Measured: 2026.12.8's `background` is session-scoped (it stops on session
+ * reset; restart survival needed `durable`), and 2026.12.9-beta.1 is the first
+ * published build whose `background` description adds "it also survives a
+ * Gateway restart". The `-0` floor puts every 2026.12.9 prerelease on the
+ * persistent side.
+ */
+export const OPENCLAW_BACKGROUND_PERSISTS_FROM = '2026.12.9-0';
+
+/**
+ * Whether `exec.background: true` (without `pty: true`) is persistence on the
+ * OpenClaw host the guard is judging for. Reads the SAME recorded host version
+ * #594 uses (`setNativeHostVersion('openclaw', …)`); no second source.
+ *
+ * Fail closed: a host recorded as older than 2026.12.9 is the only "no". No
+ * recorded version (the Claude Code hook, the MCP server, tests) and an
+ * unparseable one both answer "yes", because a host the guard cannot place may
+ * be one where the call outlives the Gateway.
+ */
+export function openclawBackgroundPersists(hostVersion: string | null | undefined = _nativeHostVersion.openclaw): boolean {
+  const raw = typeof hostVersion === 'string' ? hostVersion.trim() : '';
+  if (raw === '') return true;
+  const c = compareHostVersions(raw, OPENCLAW_BACKGROUND_PERSISTS_FROM);
+  return c === null || c >= 0;
+}
 
 /**
  * #87 (internal) — the Codex harness projects the native `exec` tool as a
@@ -661,6 +753,8 @@ function exactSpecialSchemaFor(toolName: string): ExactSpecialSchema | null {
   if (OPENCLAW_EXEC_ALIASES.has(exact)) {
     return {
       allowed: OPENCLAW_EXEC_KEYS,
+      fieldTypes: OPENCLAW_EXEC_FIELD_TYPES,
+      presenceTyped: OPENCLAW_EXEC_PRESENCE_TYPED,
       family: 'exec',
       contract: 'openclaw.exec',
     };
@@ -1021,6 +1115,18 @@ export function validateToolInput(
         strippedKeys.push(key);
         continue;
       }
+    }
+
+    // A persistence boolean SUPPLIED as `null` / `''` is not "absent": it is a
+    // shape the host cannot send, and reading it as "not persistent" would fail
+    // open. Checked before the generic absence rule, for these fields only.
+    if ((value === null || value === '') && special?.presenceTyped?.has(key)) {
+      const expectedType = special.fieldTypes?.[key] ?? 'boolean';
+      return {
+        ok: false,
+        code: 'TYPE_COERCION',
+        reason: `Field "${key}" must be a ${expectedType}, got ${value === null ? 'null' : 'an empty string'}`,
+      };
     }
 
     // Allowed (or retained extractor) key with no payload: absent, not invalid.
