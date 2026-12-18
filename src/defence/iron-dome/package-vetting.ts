@@ -41,6 +41,7 @@ import os from 'os';
 import path from 'path';
 import semver from 'semver';
 import { extractCommand } from './tool-action-guard.js';
+import { npmCommand, npxArgv, parseNpmArgv, type NpmArgv } from './npm-cli-args.js';
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
@@ -55,6 +56,12 @@ export interface PackageRef {
   installer: string;
   /** A non-default index/registry flag was present: public metadata would not describe it. */
   customIndex?: boolean;
+  /**
+   * An option on the command that changes WHICH version the installer picks
+   * (`--tag`, `--before`, …). This check does not model those rules, so unless
+   * the spec pins an exact version the version this install would fetch is unconfirmed.
+   */
+  versionOption?: string;
 }
 
 export type FindingKind = 'malicious' | 'advisory' | 'new-version' | 'install-hook' | 'sdist-only' | 'unchecked';
@@ -224,6 +231,13 @@ const VALUE_FLAGS_PIP = new Set([
   '--project', '--directory', '--package', '--constraints', '--overrides',
 ]);
 const INDEX_FLAGS_NPM = new Set(['--registry']);
+/** npm config keys (as {@link parseNpmArgv} canonicalises them) that select the version: `--tag`, `--before` (and its aliases), … */
+const NPM_VERSION_KEYS = new Set(['tag', 'before', 'include-staged', 'resolution-mode', 'userconfig', 'globalconfig']);
+/**
+ * The {@link PackageRef.versionOption} of an option this check does not recognise: installers
+ * accept aliases and abbreviations and add options over time, so it may select the version.
+ */
+export const UNRECOGNISED_OPTION = 'an option this check does not recognise';
 const INDEX_FLAGS_PIP = new Set(['-i', '--index-url', '--extra-index-url', '--default-index', '--index', '-f', '--find-links']);
 
 interface Positionals {
@@ -358,7 +372,9 @@ export function parseInstallCommands(command: string, depth = 0): PackageRef[] {
       if (ci >= 0 && rest[ci + 1]) stmtRefs.push(...parseInstallCommands(rest[ci + 1], depth + 1));
     } else if (NPM_FAMILY.has(bin)) {
       stmtRefs.push(...parseNpmFamily(bin, rest));
-    } else if (bin === 'npx' || bin === 'bunx') {
+    } else if (bin === 'npx') {
+      stmtRefs.push(...parseNpxCli(rest));
+    } else if (bin === 'bunx') {
       stmtRefs.push(...parseNpx(bin, rest));
     } else if (/^pip\d*(?:\.\d+)?$/.test(bin)) {
       stmtRefs.push(...parsePip(bin, rest));
@@ -378,11 +394,15 @@ export function parseInstallCommands(command: string, depth = 0): PackageRef[] {
   return refs;
 }
 
-function npmRefs(installer: string, tokens: readonly string[], customIndex: boolean): PackageRef[] {
+/** What the options around a package name say about where and how it is resolved. */
+interface RefContext { customIndex: boolean; versionOption?: string }
+
+function npmRefs(installer: string, tokens: readonly string[], ctx: boolean | RefContext): PackageRef[] {
+  const { customIndex, versionOption } = typeof ctx === 'boolean' ? { customIndex: ctx, versionOption: undefined } : ctx;
   const out: PackageRef[] = [];
   for (const t of tokens) {
     const p = parseNpmSpecifier(t);
-    if (p) out.push({ ecosystem: 'npm', name: p.name, spec: p.spec, installer, ...(customIndex ? { customIndex } : {}) });
+    if (p) out.push({ ecosystem: 'npm', name: p.name, spec: p.spec, installer, ...(customIndex ? { customIndex } : {}), ...(versionOption ? { versionOption } : {}) });
   }
   return out;
 }
@@ -396,7 +416,78 @@ function pyRefs(installer: string, tokens: readonly string[], customIndex: boole
   return out;
 }
 
+/**
+ * Whether a registry value replaces the public registry with another host: a URL whose host is not
+ * `registry.npmjs.org`. Any spelling of the public host (scheme, case, port, user, trailing dot or
+ * slashes) and any value that is not a URL (npm rejects it) leaves the install on the public path.
+ */
+function replacesPublicRegistry(value: string): boolean {
+  let host: string;
+  try { host = new URL(value.trim()).hostname.toLowerCase().replace(/\.+$/, ''); } catch { return false; }
+  return host !== 'registry.npmjs.org';
+}
+
+/**
+ * Registry / version options on npm's own command line, and its `--package` values. The registry
+ * option (any spelling {@link parseNpmArgv} resolves to `registry`: `--reg`, a unique prefix) makes
+ * the install a custom-index one only when the value the LAST one took is a URL on another host.
+ */
+function npmContext(p: NpmArgv): RefContext & { packages: string[] } {
+  let customIndex = false;
+  let selected: string | undefined;
+  let unknown = false;
+  const packages: string[] = [];
+  for (const o of p.options) {
+    if (!o.known) { unknown = true; continue; }
+    if (o.key === 'registry' && !o.negated) customIndex = !!o.value && replacesPublicRegistry(o.value);
+    if (NPM_VERSION_KEYS.has(o.key)) selected ??= `--${o.key}`;
+    if (o.key === 'package' && o.value) packages.push(o.value);
+  }
+  return { customIndex, versionOption: selected ?? (unknown ? UNRECOGNISED_OPTION : undefined), packages };
+}
+
+/**
+ * The word(s) `npm exec` / `npx` may run as the command, from `remain[from]`. npm 10 reads an option
+ * it does not define as a switch, so the word after it is the command; an npm that defines it might
+ * read that word as its value, and then the next word is. Every such reading is returned and vetted.
+ */
+function commandCandidates(p: NpmArgv, from: number): string[] {
+  const out: string[] = [];
+  for (let i = from; i < p.remain.length; i++) {
+    out.push(p.remain[i]);
+    if (!p.afterUnknown.has(i)) break;
+  }
+  return out;
+}
+
+const NPM_RUNS = (cmd: string | undefined) => cmd === 'install' || cmd === 'install-test' || cmd === 'exec';
+
+/** `npm …`, read as npm reads it ({@link parseNpmArgv}): options anywhere before `--`, the command by npm's own aliases and prefixes. */
+function parseNpm(rest: readonly string[]): PackageRef[] {
+  const p = parseNpmArgv(rest);
+  let at = 0;
+  let cmd = npmCommand(p.remain[0]);
+  // An option npm does not define is a switch to npm 10 (the next word is the command); a newer npm might give it that word as a value.
+  if (!NPM_RUNS(cmd) && p.afterUnknown.has(0) && NPM_RUNS(npmCommand(p.remain[1]))) {
+    at = 1;
+    cmd = npmCommand(p.remain[1]);
+  }
+  if (!NPM_RUNS(cmd)) return [];
+  const ctx = npmContext(p);
+  // `npm exec` installs its --package values, else the command it is given.
+  if (cmd === 'exec') return npmRefs('npm exec', ctx.packages.length ? ctx.packages : commandCandidates(p, at + 1), ctx);
+  return npmRefs(`npm ${p.remain[at]}`, p.remain.slice(at + 1), ctx);
+}
+
+/** `npx …`: npx-cli puts `--` before the first positional, then npm exec reads the rest (see {@link npxArgv}). */
+function parseNpxCli(rest: readonly string[]): PackageRef[] {
+  const p = parseNpmArgv(['exec', ...npxArgv(rest)]);
+  const ctx = npmContext(p);
+  return npmRefs('npx', ctx.packages.length ? ctx.packages : commandCandidates(p, 1), ctx);
+}
+
 function parseNpmFamily(bin: string, rest: string[]): PackageRef[] {
+  if (bin === 'npm') return parseNpm(rest);
   // Find the subcommand: first non-flag word (yarn/pnpm `global add` tolerated).
   let i = 0;
   let preIndex = false;
@@ -411,7 +502,6 @@ function parseNpmFamily(bin: string, rest: string[]): PackageRef[] {
   if (verb === 'dlx') {
     return parseNpx(`${bin} dlx`, after, preIndex);
   }
-  if (bin === 'npm' && (verb === 'exec' || verb === 'x')) return parseNpx('npm exec', after, preIndex);
   if (!NPM_ADD_VERBS.has(verb)) return [];
   // `yarn install` / `pnpm install` / `npm ci` take no packages; `yarn add` does.
   if (bin === 'yarn' && verb !== 'add') return [];
@@ -1287,6 +1377,14 @@ async function vetOne(ref: PackageRef, ctx: {
   if (ref.customIndex) {
     return { vet: uncheckedVet(ref, 'installs from a custom package index, which public records do not describe', minAgeDays, nowMs), exact: false };
   }
+  if (ref.versionOption && !pinnedVersion(ref)) {
+    // The installer picks the version by a rule this check does not follow, so resolving the spec
+    // here would vet a different version. No version-specific answer: a name-only MAL- hit stays in force.
+    const why = ref.versionOption === UNRECOGNISED_OPTION
+      ? `the install has ${UNRECOGNISED_OPTION}, which may choose the version it fetches, so that version could not be confirmed`
+      : `the install chooses its version with ${ref.versionOption}, which this check does not follow, so the version it would fetch could not be confirmed`;
+    return { vet: uncheckedVet(ref, why, minAgeDays, nowMs), exact: false };
+  }
   let facts: Facts;
   try {
     facts = ref.ecosystem === 'npm' ? await resolveNpm(ref, fetchImpl, regSignal, ctx.npmFullMetadata, minAgeDays > 0) : await resolvePyPI(ref, fetchImpl, regSignal);
@@ -1341,7 +1439,7 @@ function withMalicious(v: PackageVet, extra: string[], minAgeDays: number, nowMs
 
 /** Dedup / lookup key. A custom-index ref and a public ref for the same package are different installs. */
 function refKey(r: PackageRef): string {
-  return `${r.ecosystem}@${r.name}@${r.spec ?? ''}@${r.customIndex ? 'custom' : 'public'}`;
+  return `${r.ecosystem}@${r.name}@${r.spec ?? ''}@${r.customIndex ? 'custom' : 'public'}@${r.versionOption ?? ''}`;
 }
 
 /**
