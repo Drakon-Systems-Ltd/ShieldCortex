@@ -17,12 +17,15 @@
  *   - `resolveRememberContent` isolates the stdin/TTY decision so the anti-hang
  *     behaviour can be asserted without a real terminal.
  *   - `handleRememberCommand` is the thin CLI wrapper: parse argv, resolve
- *     content, run, print, drain cloud sync, close DB, exit.
+ *     content, run, print, drain cloud sync and the write's embedding (both
+ *     bounded), dispose the embedding worker, close DB, exit.
  */
 
 import { REMEMBER_HELP } from './dispatch-help.js';
 import { executeRemember, type RememberInput } from '../tools/remember.js';
 import { closeDatabase, initDatabase } from '../database/init.js';
+import { awaitPendingEmbeddings } from '../memory/store.js';
+import { hasWorkingModel } from '../embeddings/generator.js';
 import { stringifyJsonTerminalSafe } from './term-ui.js';
 
 type Importance = 'low' | 'medium' | 'high';
@@ -122,6 +125,48 @@ function readPipedStdin(): Promise<string> {
   });
 }
 
+/**
+ * How long the exit will wait for the write's own embedding (#1204).
+ *
+ * With the model loaded an embed takes tens of milliseconds, so this is a
+ * ceiling for a stuck worker, not a typical delay. It sits well under the
+ * generator's 30 s inference timeout and under the cloud-sync drain it runs
+ * alongside.
+ */
+const EMBEDDING_WAIT_MS = 5000;
+
+/**
+ * Give the embedding this write scheduled a bounded chance to reach the row
+ * before the worker is disposed (#1204).
+ *
+ * The write returns before its embedding does, and disposing the worker (#633)
+ * cancels whatever is still in flight, so without this the row was always left
+ * with no vector. Resolves when every pending embedding write has settled or
+ * `maxWaitMs` has passed, whichever is first. The timer is cleared either way,
+ * and this never rejects: the exit must not depend on it.
+ *
+ * Only when this process's worker has already produced a vector, which the
+ * dedupe search before the write does when the model works. With no model,
+ * embeddings disabled, or no worker at all there is nothing worth waiting for,
+ * and the command exits exactly as it did before.
+ */
+async function settleEmbeddings(maxWaitMs: number): Promise<void> {
+  if (!hasWorkingModel()) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      awaitPendingEmbeddings(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, maxWaitMs);
+      }),
+    ]);
+  } catch {
+    // Best-effort, like the cloud-sync drain below.
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 function parseFlag(args: string[], name: string): string | undefined {
   const idx = args.indexOf(name);
   if (idx === -1 || idx === args.length - 1) return undefined;
@@ -135,7 +180,9 @@ function printUsage(): void {
 /**
  * CLI entry point. Parses argv, resolves content (flag or piped stdin, never a
  * TTY block), runs the write, prints a concise human or --json result, drains
- * any in-flight cloud sync, closes the DB to release handles, and exits.
+ * any in-flight cloud sync, gives the write's embedding a bounded chance to
+ * land, disposes the embedding worker, closes the DB to release handles, and
+ * exits.
  */
 export async function handleRememberCommand(args: string[]): Promise<void> {
   const json = args.includes('--json');
@@ -213,12 +260,16 @@ export async function handleRememberCommand(args: string[]): Promise<void> {
     exitCode = result.success ? 0 : 1;
   } finally {
     // Clean exit — release any open handles so the process does not linger.
+    // #1204: started before the cloud-sync drain and awaited after it, so the
+    // two bounded waits overlap instead of adding up.
+    const embeddingsSettled = settleEmbeddings(EMBEDDING_WAIT_MS);
     try {
       const { flushPendingCloudSync } = await import('../cloud/sync.js');
       await flushPendingCloudSync(8000);
     } catch {
       // Cloud sync drain is best-effort; never block exit on it.
     }
+    await embeddingsSettled;
     // #633: the write schedules a background embed, so with a warm model cache
     // the worker thread holds a live ONNX session by now. process.exit() with
     // that thread still up aborts in onnxruntime's native teardown
