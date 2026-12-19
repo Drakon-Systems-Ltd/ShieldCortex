@@ -39,6 +39,7 @@ import fs from 'fs';
 import { randomUUID } from 'crypto';
 import os from 'os';
 import path from 'path';
+import { parse as legacyUrlParse } from 'url';
 import semver from 'semver';
 import { extractCommand } from './tool-action-guard.js';
 import { npmCommand, npxArgv, parseNpmArgv, type NpmArgv } from './npm-cli-args.js';
@@ -422,8 +423,13 @@ function pyRefs(installer: string, tokens: readonly string[], customIndex: boole
  * slashes) and any value that is not a URL (npm rejects it) leaves the install on the public path.
  */
 function replacesPublicRegistry(value: string): boolean {
-  let host: string;
-  try { host = new URL(value.trim()).hostname.toLowerCase().replace(/\.+$/, ''); } catch { return false; }
+  // npm accepts a --registry value only when the legacy parser finds a host (else it drops the value and
+  // uses the public registry); the request then goes to that href. Custom only when BOTH parsers agree on
+  // a non-empty, non-public host; any disagreement or parse failure stays on the (stricter) public path.
+  const hostOf = (get: () => string | null | undefined): string => { try { return (get() ?? '').toLowerCase().replace(/\.+$/, ''); } catch { return ''; } };
+  const trimmed = value.trim();
+  if (!hostOf(() => legacyUrlParse(trimmed).host)) return false;
+  const host = hostOf(() => new URL(trimmed).hostname);
   // A hostless URL (`file:///x`) names no other host: it stays on the public path, which is looked up.
   return host !== '' && host !== 'registry.npmjs.org';
 }
@@ -1336,7 +1342,7 @@ function buildFindings(v: Omit<PackageVet, 'findings'>, minAgeDays: number, nowM
   }
   const advisories = v.osvIds.filter((id) => !id.startsWith('MAL-'));
   if (advisories.length) {
-    out.push({ kind: 'advisory', severity: 'advisory', reason: `OSV: ${listIds(advisories)} ${advisories.length === 1 ? 'affects' : 'affect'} this version` });
+    out.push({ kind: 'advisory', severity: 'advisory', reason: `OSV: ${listIds(advisories)} ${advisories.length === 1 ? 'affects' : 'affect'} ${v.status === 'unchecked' ? 'the default version' : 'this version'}` });
   }
   if (v.publishedAt) {
     const t = Date.parse(v.publishedAt);
@@ -1346,7 +1352,7 @@ function buildFindings(v: Omit<PackageVet, 'findings'>, minAgeDays: number, nowM
     }
   }
   if (v.hooks.length) {
-    out.push({ kind: 'install-hook', severity: 'advisory', reason: `runs ${v.hooks.length === 1 ? 'a ' : ''}${v.hooks.join(' and ')} script${v.hooks.length === 1 ? '' : 's'} on install` });
+    out.push({ kind: 'install-hook', severity: 'advisory', reason: `${v.status === 'unchecked' ? 'the default version ' : ''}runs ${v.hooks.length === 1 ? 'a ' : ''}${v.hooks.join(' and ')} script${v.hooks.length === 1 ? '' : 's'} on install` });
   }
   if (v.sdistOnly) {
     out.push({ kind: 'sdist-only', severity: 'advisory', reason: 'ships source only (no prebuilt wheel), so setup code runs on install' });
@@ -1433,9 +1439,10 @@ function rememberMalicious(cache: CacheFile, changes: CacheChanges, ref: Package
 
 /** Vet with the malicious-package gate applied: extra `MAL-` ids found by the batch query or the cache. */
 function withMalicious(v: PackageVet, extra: string[], minAgeDays: number, nowMs: number, cached = false, unconfirmed = false): PackageVet {
-  const mal = extra.filter((id) => id.startsWith('MAL-') && !v.osvIds.includes(id));
+  // An unconfirmed install keeps its wording (the id may also be the default version's own) whatever the ids' overlap.
+  const mal = extra.filter((id) => id.startsWith('MAL-') && (unconfirmed || !v.osvIds.includes(id)));
   if (!mal.length) return v;
-  const base = { ...v, osvIds: [...v.osvIds, ...mal], malicious: [...v.malicious, ...mal], ...(cached ? { cached: true } : {}), ...(unconfirmed ? { unconfirmedVersion: true } : {}) } as Omit<PackageVet, 'findings'> & { findings?: VettingFinding[] };
+  const base = { ...v, osvIds: [...new Set([...v.osvIds, ...mal])], malicious: [...new Set([...v.malicious, ...mal])], ...(cached ? { cached: true } : {}), ...(unconfirmed ? { unconfirmedVersion: true } : {}) } as Omit<PackageVet, 'findings'> & { findings?: VettingFinding[] };
   delete base.findings;
   return { ...base, findings: buildFindings(base, minAgeDays, nowMs) };
 }
@@ -1518,9 +1525,20 @@ export async function vetPackages(refs: readonly PackageRef[], opts: VetOptions 
         // No version-specific answer AND this ref's batch chunk failed or did not line up: the
         // malicious-package check did not happen for it. Say so next to the lookup's own reason
         // (as the refs past the cap do); the cached-MAL check below stays in force.
-        const base = !r.exact && !ref.customIndex && batchAnswer(ref) === null
-          ? uncheckedVet(ref, `${r.vet.uncheckedReason ?? 'lookup failed'}, and the malicious-package check was unavailable`, minAgeDays, nowMs)
-          : r.vet;
+        const unavailable = `${r.vet.uncheckedReason ?? 'lookup failed'}, and the malicious-package check was unavailable`;
+        // Only the batch is down: keep the default-version hook / age / advisory findings (and so the
+        // package-vetting signal) and add the note. Replace with a bare unchecked only when nothing substantive was found.
+        const substantive = r.vet.findings.some((f) => f.kind !== 'unchecked');
+        let base = r.vet;
+        if (!r.exact && !ref.customIndex && batchAnswer(ref) === null) {
+          if (substantive) {
+            const noted = { ...r.vet, status: 'unchecked' as const, uncheckedReason: unavailable } as Omit<PackageVet, 'findings'> & { findings?: VettingFinding[] };
+            delete noted.findings;
+            base = { ...noted, findings: buildFindings(noted, minAgeDays, nowMs) };
+          } else {
+            base = uncheckedVet(ref, unavailable, minAgeDays, nowMs);
+          }
+        }
         vet = withMalicious(base, malIds, minAgeDays, nowMs, false, !pinned && malIds.length > 0);
         if (malIds.length && pinned && !r.exact) {
           rememberMalicious(cache, changes, ref, { version: pinned, hooks: [], sdistOnly: false }, malIds, nowMs);
