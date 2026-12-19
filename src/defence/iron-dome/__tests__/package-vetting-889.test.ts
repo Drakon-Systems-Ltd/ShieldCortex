@@ -1834,6 +1834,23 @@ describe('#1054 B — an option that leaves the version unconfirmed keeps the ve
     expect(out!.audit[0].kinds.length).toBeGreaterThan(1);
   });
 
+  // Split failure: the default-version lookups are healthy and only the independent name-only OSV batch is down.
+  it.each([
+    ['a postinstall hook', 'hooky-lib', '--foo'],
+    ['a 11 h old release', 'fresh-lib', '--tag latest'],
+    ['an OSV advisory', 'legacy-lib', '--xyz'],
+  ])('%s + only the OSV batch unavailable: the findings and the signal stay, with an unavailable note', async (_label, pkg, flags) => {
+    const w = advWorld();
+    const inner = fetchFor(w);
+    const batch503: FetchLike = async (url, init) => (url.endsWith('/querybatch') ? { ok: false, status: 503, json: async () => ({}) } : inner(url, init));
+    const out = await vetToolCall('Bash', { command: j('npm', 'install', pkg, flags) }, { fetchImpl: batch503, nowMs: NOW, stateDir });
+    const v = applyVettingToVerdict(verdict, out);
+    expect(v.signals).toEqual(['local-package-install', 'package-vetting']);
+    expect(isPreClearable(v.signals)).toBe(false);
+    expect(out!.audit[0].kinds.length).toBeGreaterThan(1);
+    expect(JSON.stringify(out)).toContain('the malicious-package check was unavailable');
+  });
+
   it('a clean package with an unknown option stays signal-free, and a lookup failure fails open', async () => {
     const clean = await run(fixtureWorld(), j('npm', 'install', 'clean-lib', '--foo'));
     expect(clean.v.signals).toEqual(['local-package-install']);
@@ -1862,6 +1879,10 @@ describe('#1054 B — the registry option classifies by its FINAL occurrence and
     ['npm install pkg --registry=https://registry.npmjs.org@evil.example', true],
     ['npm install pkg --registry=https://registry.npmjs.org:pw@evil.example/', true],
     ['npm install pkg --registry=https://registry.npmjs.org', false],
+    ['npm install pkg --registry=http:///evil.example', false],
+    ['npm install pkg --registry=https:evil.example', false],
+    ['npm install pkg --registry=https:x//registry.npmjs.org/', false],
+    ['npm install pkg --registry=https://other.invalid --registry=http:///x', false],
     ['npx --registry=https://other.invalid --no-registry pkg', false],
   ])('%s -> custom=%s', (command, expected) => {
     expect(custom(command)).toEqual([expected]);
