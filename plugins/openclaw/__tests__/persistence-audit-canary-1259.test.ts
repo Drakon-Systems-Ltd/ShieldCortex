@@ -328,6 +328,12 @@ describe('persistenceAuditProjection: decided from the pre-lift verdict, auditAl
   });
 });
 
+// `--otp` is an npm option; `--tag-note` is one npm does not define (the original #1259 input). Both must keep the finding.
+const OPTS = ['--otp', '--tag-note'];
+// An option npm does not define leaves the version unconfirmed, so the audit summary also carries the honest `unchecked` marker
+// next to the findings (the signal, threats and every other field are identical to main's).
+const kindsWith = (opt: string, kinds: string[]) => (opt === '--tag-note' ? ['unchecked', ...kinds] : kinds);
+
 describe.each(SHAPES)('%s + a non-malicious package-vetting finding from the REAL vetter', (shape) => {
   it('benign npx call: watch-only and enforce rows are value-free; the vetting signal stays on the verdict', async () => {
     const args = argsFor(shape, `npx ${FRESH} --label=${CANARY}`);
@@ -359,8 +365,8 @@ describe.each(SHAPES)('%s + a non-malicious package-vetting finding from the REA
     expectNoCanary(r2.lines, e);
   });
 
-  it('sensitive install, auditAllows:false (main wrote no row): value-free', async () => {
-    const args = argsFor(shape, `npm install ${FRESH} --tag-note=${CANARY}`);
+  it.each(OPTS)('sensitive install, auditAllows:false (main wrote no row): value-free (%s)', async (opt) => {
+    const args = argsFor(shape, `npm install ${FRESH} ${opt}=${CANARY}`);
     const b = bound(false, [], { vetting: true, auditAllows: false });
     const before = durableLines().length;
     expect(await settle(b.i.handleToolCall({ toolName: 'exec', arguments: args, sessionId: SESSION }))).toBe('resolved');
@@ -369,15 +375,15 @@ describe.each(SHAPES)('%s + a non-malicious package-vetting finding from the REA
     expectNoCanary(lines, b);
   });
 
-  it('sensitive install, auditAllows on (main wrote the #95 row): the normal evidence is kept', async () => {
-    const args = argsFor(shape, `npm install ${FRESH} --tag-note=${CANARY}`);
+  it.each(OPTS)('sensitive install, auditAllows on (main wrote the #95 row): the normal evidence is kept (%s)', async (opt) => {
+    const args = argsFor(shape, `npm install ${FRESH} ${opt}=${CANARY}`);
     const b = bound(false, [], { vetting: true });
     const before = durableLines().length;
     expect(await settle(b.i.handleToolCall({ toolName: 'exec', arguments: args, sessionId: SESSION }))).toBe('resolved');
     const warn = rowsSince(before, b).rows.find((r) => r.outcome === 'warned')!;
     expect(warn.preview).toContain(CANARY);
     expect(warn.threats).toEqual(expect.arrayContaining(['persistence-risk', 'package-vetting', 'local-package-install']));
-    expect(warn.packageVetting?.[0]).toMatchObject({ name: FRESH, kinds: ['new-version'] });
+    expect(warn.packageVetting?.[0]).toMatchObject({ name: FRESH, kinds: kindsWith(opt, ['new-version']) });
   });
 });
 
@@ -565,8 +571,8 @@ describe.each(SHAPES)('%s + a sensitive verdict that carries evidence spans', (s
 // (here the REAL vetter finding a known-malicious package) is `'normal'`; its
 // terminal row must still carry the pre-lift evidence main's row had.
 describe.each(SHAPES)('%s + a sensitive install of a known-malicious package (REAL vetter)', (shape) => {
-  it('the denial row keeps `local-package-install` and the spans main wrote; the block is unchanged', async () => {
-    const withField = argsFor(shape, `npm install ${MAL} --tag-note=${CANARY}`);
+  it.each(OPTS)('the denial row keeps `local-package-install` and the spans main wrote; the block is unchanged (%s)', async (opt) => {
+    const withField = argsFor(shape, `npm install ${MAL} ${opt}=${CANARY}`);
     const plain: Record<string, unknown> = { ...withField }; delete plain.durable; delete plain.background;
     expect(evaluateToolCall('exec', plain)).toMatchObject({ decision: 'allow', severity: 'sensitive', signals: ['local-package-install'] });
 
@@ -590,7 +596,7 @@ describe.each(SHAPES)('%s + a sensitive install of a known-malicious package (RE
     for (const row of [mainRow, liftedRow]) {
       expect(row.severity).toBe('critical');
       expect(row.threats).toEqual(expect.arrayContaining(['local-package-install', 'package-vetting', 'known-malicious-package']));
-      expect(row.packageVetting?.[0]).toMatchObject({ name: MAL, kinds: ['malicious'] });
+      expect(row.packageVetting?.[0]).toMatchObject({ name: MAL, kinds: kindsWith(opt, ['malicious']) });
     }
     expect(liftedRow.threats).toContain('persistence-risk');
     expect(liftedRow.matches).toEqual(mainRow.matches);
