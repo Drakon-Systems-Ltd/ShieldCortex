@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from '@jest/glo
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { isPreClearable } from '../approval-broker.js';
 import {
   parseInstallCommands,
   parseMcpServerEntry,
@@ -1802,5 +1803,67 @@ describe('#1054 B — npm / npx: version-selection options and npm\'s own argv r
     expect(custom('npm', 'install', '--reg', 'https://registry.npmjs.org', '--registry', PRIVATE, 'some-pkg')).toEqual([['some-pkg', true]]);
     expect(custom('pnpm', 'add', '--registry', 'https://registry.npmjs.org', 'some-pkg')).toEqual([['some-pkg', true]]);
     expect(custom('bun', 'add', '--registry=https://registry.npmjs.org', 'some-pkg')).toEqual([['some-pkg', true]]);
+  });
+});
+
+// ── Round 2 (#1286): an argv-caused "version unconfirmed" must not drop the package-vetting signal ──
+
+describe('#1054 B — an option that leaves the version unconfirmed keeps the vetting signal (as main did)', () => {
+  const verdict = { decision: 'allow' as const, severity: 'sensitive', family: 'exec', action: 'execute_command', reason: 'Workspace package install', signals: ['local-package-install'] };
+  const run = async (w: World, command: string) => {
+    const out = await vetToolCall('Bash', { command }, opts(w));
+    const v = applyVettingToVerdict(verdict, out);
+    return { v, preClearable: isPreClearable(v.signals), out };
+  };
+  const advWorld = (): World => {
+    const w = fixtureWorld();
+    w.osv['npm@legacy-lib@2.1.0'] = ['GHSA-abcd-1234-wxyz'];
+    return w;
+  };
+
+  it.each([
+    ['a postinstall hook + an unknown option', 'hooky-lib', '--foo'],
+    ['a 11 h old release + --tag latest', 'fresh-lib', '--tag latest'],
+    ['an OSV advisory + an unknown option', 'legacy-lib', '--xyz'],
+    ['a 11 h old release + --before <future date>', 'fresh-lib', '--before 2099-01-01'],
+  ])('%s: package-vetting stays and the call is not pre-clearable', async (_label, pkg, flags) => {
+    const { v, preClearable, out } = await run(advWorld(), j('npm', 'install', pkg, flags));
+    expect(v.signals).toEqual(['local-package-install', 'package-vetting']);
+    expect(preClearable).toBe(false);
+    expect(out!.audit[0].kinds).toContain('unchecked'); // still marked: the version could not be confirmed
+    expect(out!.audit[0].kinds.length).toBeGreaterThan(1);
+  });
+
+  it('a clean package with an unknown option stays signal-free, and a lookup failure fails open', async () => {
+    const clean = await run(fixtureWorld(), j('npm', 'install', 'clean-lib', '--foo'));
+    expect(clean.v.signals).toEqual(['local-package-install']);
+    expect(clean.preClearable).toBe(true);
+    const out = await vetToolCall('Bash', { command: j('npm', 'install', 'hooky-lib', '--foo') }, { fetchImpl: offline, nowMs: NOW, stateDir });
+    expect(applyVettingToVerdict(verdict, out).signals).toEqual(['local-package-install']);
+  });
+
+  it.each(['--foo', '--tag beta', '--before 2020-06-01'])('known malicious name + %s still blocks', async (flags) => {
+    const { v } = await run(fixtureWorld(), j('npm', 'install', MAL_NAME, flags));
+    expect(v.decision).toBe('block');
+    expect(v.signals).toEqual(expect.arrayContaining(['package-vetting', 'known-malicious-package']));
+  });
+});
+
+describe('#1054 B — the registry option classifies by its FINAL occurrence and a non-empty host', () => {
+  const custom = (...parts: string[]) => parseInstallCommands(j(...parts)).map((r) => r.customIndex === true);
+  it.each([
+    ['npm install pkg --registry=file:///x', false],
+    ['npm install pkg --registry file:///x', false],
+    ['npm install pkg --registry=https://other.invalid --no-registry', false],
+    ['npm install pkg --registry=https://other.invalid --registry=', false],
+    ['npm install pkg --no-registry --registry=https://other.invalid', true],
+    ['npm install pkg --registry=https://other.invalid', true],
+    ['npm install pkg --registry=https://registry.npmjs.org.evil.example', true],
+    ['npm install pkg --registry=https://registry.npmjs.org@evil.example', true],
+    ['npm install pkg --registry=https://registry.npmjs.org:pw@evil.example/', true],
+    ['npm install pkg --registry=https://registry.npmjs.org', false],
+    ['npx --registry=https://other.invalid --no-registry pkg', false],
+  ])('%s -> custom=%s', (command, expected) => {
+    expect(custom(command)).toEqual([expected]);
   });
 });
