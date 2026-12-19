@@ -360,7 +360,7 @@ describe.each(SHAPES)('%s + a non-malicious package-vetting finding from the REA
   });
 
   it('sensitive install, auditAllows:false (main wrote no row): value-free', async () => {
-    const args = argsFor(shape, `npm install ${FRESH} --tag-note=${CANARY}`);
+    const args = argsFor(shape, `npm install ${FRESH} --otp=${CANARY}`);
     const b = bound(false, [], { vetting: true, auditAllows: false });
     const before = durableLines().length;
     expect(await settle(b.i.handleToolCall({ toolName: 'exec', arguments: args, sessionId: SESSION }))).toBe('resolved');
@@ -370,7 +370,7 @@ describe.each(SHAPES)('%s + a non-malicious package-vetting finding from the REA
   });
 
   it('sensitive install, auditAllows on (main wrote the #95 row): the normal evidence is kept', async () => {
-    const args = argsFor(shape, `npm install ${FRESH} --tag-note=${CANARY}`);
+    const args = argsFor(shape, `npm install ${FRESH} --otp=${CANARY}`);
     const b = bound(false, [], { vetting: true });
     const before = durableLines().length;
     expect(await settle(b.i.handleToolCall({ toolName: 'exec', arguments: args, sessionId: SESSION }))).toBe('resolved');
@@ -566,7 +566,7 @@ describe.each(SHAPES)('%s + a sensitive verdict that carries evidence spans', (s
 // terminal row must still carry the pre-lift evidence main's row had.
 describe.each(SHAPES)('%s + a sensitive install of a known-malicious package (REAL vetter)', (shape) => {
   it('the denial row keeps `local-package-install` and the spans main wrote; the block is unchanged', async () => {
-    const withField = argsFor(shape, `npm install ${MAL} --tag-note=${CANARY}`);
+    const withField = argsFor(shape, `npm install ${MAL} --otp=${CANARY}`);
     const plain: Record<string, unknown> = { ...withField }; delete plain.durable; delete plain.background;
     expect(evaluateToolCall('exec', plain)).toMatchObject({ decision: 'allow', severity: 'sensitive', signals: ['local-package-install'] });
 
