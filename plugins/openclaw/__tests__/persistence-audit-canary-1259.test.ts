@@ -330,6 +330,9 @@ describe('persistenceAuditProjection: decided from the pre-lift verdict, auditAl
 
 // `--otp` is an npm option; `--tag-note` is one npm does not define (the original #1259 input). Both must keep the finding.
 const OPTS = ['--otp', '--tag-note'];
+// An option npm does not define leaves the version unconfirmed, so the audit summary also carries the honest `unchecked` marker
+// next to the findings (the signal, threats and every other field are identical to main's).
+const kindsWith = (opt: string, kinds: string[]) => (opt === '--tag-note' ? ['unchecked', ...kinds] : kinds);
 
 describe.each(SHAPES)('%s + a non-malicious package-vetting finding from the REAL vetter', (shape) => {
   it('benign npx call: watch-only and enforce rows are value-free; the vetting signal stays on the verdict', async () => {
@@ -380,7 +383,7 @@ describe.each(SHAPES)('%s + a non-malicious package-vetting finding from the REA
     const warn = rowsSince(before, b).rows.find((r) => r.outcome === 'warned')!;
     expect(warn.preview).toContain(CANARY);
     expect(warn.threats).toEqual(expect.arrayContaining(['persistence-risk', 'package-vetting', 'local-package-install']));
-    expect(warn.packageVetting?.[0]).toMatchObject({ name: FRESH, kinds: ['new-version'] });
+    expect(warn.packageVetting?.[0]).toMatchObject({ name: FRESH, kinds: kindsWith(opt, ['new-version']) });
   });
 });
 
@@ -593,7 +596,7 @@ describe.each(SHAPES)('%s + a sensitive install of a known-malicious package (RE
     for (const row of [mainRow, liftedRow]) {
       expect(row.severity).toBe('critical');
       expect(row.threats).toEqual(expect.arrayContaining(['local-package-install', 'package-vetting', 'known-malicious-package']));
-      expect(row.packageVetting?.[0]).toMatchObject({ name: MAL, kinds: ['malicious'] });
+      expect(row.packageVetting?.[0]).toMatchObject({ name: MAL, kinds: kindsWith(opt, ['malicious']) });
     }
     expect(liftedRow.threats).toContain('persistence-risk');
     expect(liftedRow.matches).toEqual(mainRow.matches);

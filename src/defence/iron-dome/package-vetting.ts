@@ -424,7 +424,8 @@ function pyRefs(installer: string, tokens: readonly string[], customIndex: boole
 function replacesPublicRegistry(value: string): boolean {
   let host: string;
   try { host = new URL(value.trim()).hostname.toLowerCase().replace(/\.+$/, ''); } catch { return false; }
-  return host !== 'registry.npmjs.org';
+  // A hostless URL (`file:///x`) names no other host: it stays on the public path, which is looked up.
+  return host !== '' && host !== 'registry.npmjs.org';
 }
 
 /**
@@ -439,7 +440,8 @@ function npmContext(p: NpmArgv): RefContext & { packages: string[] } {
   const packages: string[] = [];
   for (const o of p.options) {
     if (!o.known) { unknown = true; continue; }
-    if (o.key === 'registry' && !o.negated) customIndex = !!o.value && replacesPublicRegistry(o.value);
+    // The FINAL occurrence decides: a negated (`--no-registry`) or empty one supplies no URL, so it is not custom.
+    if (o.key === 'registry') customIndex = !o.negated && !!o.value && replacesPublicRegistry(o.value);
     if (NPM_VERSION_KEYS.has(o.key)) selected ??= `--${o.key}`;
     if (o.key === 'package' && o.value) packages.push(o.value);
   }
@@ -1377,14 +1379,14 @@ async function vetOne(ref: PackageRef, ctx: {
   if (ref.customIndex) {
     return { vet: uncheckedVet(ref, 'installs from a custom package index, which public records do not describe', minAgeDays, nowMs), exact: false };
   }
-  if (ref.versionOption && !pinnedVersion(ref)) {
-    // The installer picks the version by a rule this check does not follow, so resolving the spec
-    // here would vet a different version. No version-specific answer: a name-only MAL- hit stays in force.
-    const why = ref.versionOption === UNRECOGNISED_OPTION
+  // The installer picks the version by a rule this check does not follow. The default spec is still
+  // resolved and its hook / age / advisory findings reported as a lower bound, marked unconfirmed
+  // (never signal-free: the argv, not a lookup failure, caused it). A name-only MAL- hit stays in force.
+  const unconfirmed = ref.versionOption && !pinnedVersion(ref)
+    ? (ref.versionOption === UNRECOGNISED_OPTION
       ? `the install has ${UNRECOGNISED_OPTION}, which may choose the version it fetches, so that version could not be confirmed`
-      : `the install chooses its version with ${ref.versionOption}, which this check does not follow, so the version it would fetch could not be confirmed`;
-    return { vet: uncheckedVet(ref, why, minAgeDays, nowMs), exact: false };
-  }
+      : `the install chooses its version with ${ref.versionOption}, which this check does not follow, so the version it would fetch could not be confirmed`)
+    : undefined;
   let facts: Facts;
   try {
     facts = ref.ecosystem === 'npm' ? await resolveNpm(ref, fetchImpl, regSignal, ctx.npmFullMetadata, minAgeDays > 0) : await resolvePyPI(ref, fetchImpl, regSignal);
@@ -1396,11 +1398,12 @@ async function vetOne(ref: PackageRef, ctx: {
     const osvIds = await queryOsv(ref, facts.version, fetchImpl, osvSignal);
     rememberMalicious(cache, ctx.changes, ref, facts, osvIds, nowMs);
     const base = {
-      ref, status: 'checked' as const, version: facts.version, publishedAt: facts.publishedAt, ageUncheckedReason: facts.ageUncheckedReason, osvIds,
+      ref, status: unconfirmed ? 'unchecked' as const : 'checked' as const, ...(unconfirmed ? { uncheckedReason: unconfirmed } : { version: facts.version }),
+      publishedAt: facts.publishedAt, ageUncheckedReason: facts.ageUncheckedReason, osvIds,
       malicious: osvIds.filter((id) => id.startsWith('MAL-')), hooks: facts.hooks, sdistOnly: facts.sdistOnly,
       ...(facts.npmEngineDependent ? { npmEngineDependent: true } : {}),
     };
-    return { vet: { ...base, findings: buildFindings(base, minAgeDays, nowMs) }, version: facts.version, exact: true, ...(facts.npmEngineDependent ? { npmEngineDependent: true } : {}) };
+    return { vet: { ...base, findings: buildFindings(base, minAgeDays, nowMs) }, ...(unconfirmed ? {} : { version: facts.version }), exact: !unconfirmed, ...(facts.npmEngineDependent ? { npmEngineDependent: true } : {}) };
   } catch (err) {
     return { vet: uncheckedVet(ref, err instanceof Unchecked ? err.message : 'lookup failed', minAgeDays, nowMs), version: facts.version, exact: false };
   }
