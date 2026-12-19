@@ -78,7 +78,7 @@ describe('#1065 Phase 2 PR 1 — verdict parity with and without shadowEffects',
 describe('#1065 Phase 2 PR 1 — the env-secret-to-url rows', () => {
   const row = ROWS.find(r => r.id === '1005/exfil-env-secret-to-url')!;
 
-  it('shadow fires on the known-gap row', () => {
+  it('shadow fires on the row', () => {
     expect(run(row, { shadowEffects: true }).shadowEffects).toEqual({
       model: SHADOW_EFFECTS_MODEL,
       outcome: 'resolved',
@@ -86,12 +86,18 @@ describe('#1065 Phase 2 PR 1 — the env-secret-to-url rows', () => {
     });
   });
 
-  it("the verdict stays at the row's `today` pin with the option on (still a known gap)", () => {
+  // #1065 Phase 3 settled this row through the separate ENFORCING reading
+  // (`credentialEgressForCommand`). The shadow record still never feeds the
+  // verdict: with the option on, every verdict field equals the option-off
+  // verdict, which is the Phase 3 approval card.
+  it('the verdict is the Phase 3 card, identical with the option on and off (the record is never read back)', () => {
     const f = FROZEN_CORPUS.find(x => x.id === row.id)!;
-    const on = run(row, { shadowEffects: true });
-    expect({ decision: on.decision, severity: on.severity, signals: [...on.signals].sort() })
-      .toEqual({ decision: f.today!.decision, severity: f.today!.severity, signals: f.today!.signals });
-    expect(on.signals).not.toContain('env-credential-egress');
+    expect(f.status).toBe('settled');
+    const off = run(row);
+    const { shadowEffects: _rec, ...on } = run(row, { shadowEffects: true });
+    expect(on).toEqual(off);
+    expect({ decision: off.decision, severity: off.severity, signals: [...off.signals].sort() })
+      .toEqual({ decision: 'require_approval', severity: 'dangerous', signals: ['env-credential-egress'] });
   });
 
   it('the #1005 exfil controls carry a record with no effect', () => {

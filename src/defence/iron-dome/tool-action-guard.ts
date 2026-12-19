@@ -43,7 +43,15 @@ import { classifyReadPath } from './read-secret-path.js';
 import type { NativeArtifactCapture, NativeArtifactProvenance } from './native-exec-provenance.js';
 import { forEachWindow } from '../scan-windows.js';
 import { bodyIsAllDataRead } from './heredoc-data-read.js';
-import { shadowEffectsForCommand, type ShadowEffectsObservation } from './command-model/effects.js';
+import { credentialEgressForCommand, shadowEffectsForCommand, type ShadowEffectsObservation } from './command-model/effects.js';
+import {
+  decodedLiteralPrograms,
+  normaliseCommandText,
+  overlayResolver,
+  routedProgramSurfaces,
+  writtenRuns,
+  type ProgramRegion,
+} from './command-model/block-surfaces.js';
 import {
   MEMORY_DIRECTIVE_SIGNAL,
   memoryDirectiveHoldReason,
@@ -75,7 +83,11 @@ export interface PersistenceLiftOrigin {
   matches?: ToolGuardVerdict['matches'];
 }
 
+/** @internal In-process marker; not a public signal or a serialised field. */
+const derivedUnion = Symbol.for('shieldcortex.guard.derivedUnion');
 export interface ToolGuardVerdict {
+  /** @internal Enumerable for object spreads; never serialised into audit JSON. */
+  [derivedUnion]?: true;
   decision: ToolGuardDecision;
   severity: ToolGuardSeverity;
   family: ToolFamily;
@@ -6817,6 +6829,7 @@ const REMEDIATION: Record<string, string> = {
   'registry-code-exec': 'review the package + source on the registry before running (npx/bunx/uvx/dlx fetch and execute immediately)',
   'privilege-escalation': 'run the specific privileged step yourself, or approve this exact command from your own terminal with `shieldcortex approve`',
   'external-egress': 'confirm the destination and payload before data leaves the host',
+  'env-credential-egress': 'a credential from the environment is sent to a URL that is not its own issuer — confirm the destination before the secret leaves the host',
   'git-force-push': 'confirm the branch and remote; a force-push can overwrite others’ work',
   'file-delete': 'confirm the target path before deleting',
   'recursive-find-delete': 'confirm the target path before deleting — this recursively removes every match under it',
@@ -9702,6 +9715,11 @@ export function evaluateToolCall(
     ? evidence
     : evaluateToolCallCore(toolName, args, config, options, false);
   let v = evidence && outranks(evidence, core) ? evidence : core;
+  // #1065 Phase 3: the always-block list on what a shell would actually run
+  // (#504 normalised spelling, literal decode-then-eval, same-command
+  // write-then-run; #703 inline program output routed into a shell). Gate-only:
+  // see `withBlockListSurfaces`.
+  try { v = withBlockListSurfaces(toolName, args, config, options, v); } catch { /* retain the original gate */ }
   // The evidence walk ran out of budget. Whichever verdict won the merge, the
   // bag was never read in full, so the reason codes that make it non-widenable
   // on every plane have to survive the merge — an equal-rank `core` answer
@@ -9744,6 +9762,76 @@ export function evaluateToolCall(
   if (v.decision === 'block' && v.severity === 'catastrophic') return withShadowEffects(v, toolName, args, options);
   const nativeExec = nativeExecObservation(toolName, args, options);
   return withShadowEffects(nativeExec ? { ...v, nativeExec } : v, toolName, args, options);
+}
+
+/** Most derived surfaces one call evaluates (each is one classifier pass). */
+const BLOCK_SURFACE_MAX = 8;
+
+/**
+ * #1065 Phase 3 — classify the extra texts a shell would run for this exec
+ * command (`command-model/block-surfaces.ts`) with the unchanged classifier,
+ * and merge a result only when it GATES (block or approval) and matches or outranks the
+ * verdict so far. An allow verdict is never touched by an allow surface, so
+ * nothing here can relieve a command or change an allow's severity or
+ * signals; a shape the module cannot read derives no surface (today's
+ * treatment stands). A catastrophic verdict is terminal and is returned as is.
+ */
+function withBlockListSurfaces(
+  toolName: string,
+  args: Record<string, unknown>,
+  config: IronDomeConfig | undefined,
+  options: ToolGuardOptions | undefined,
+  v: ToolGuardVerdict,
+): ToolGuardVerdict {
+  if (v.decision === 'block' && v.severity === 'catastrophic') return v;
+  if (classifyFamily(toolName) !== 'exec') return v;
+  const command = extractCommand(args ?? {});
+  if (!command || command.length > OVERSIZED_COMMAND_LENGTH) return v;
+  const surfaces: Array<{ command: string; options?: ToolGuardOptions }> = [];
+  const normalised = normaliseCommandText(command);
+  if (normalised !== command) surfaces.push({ command: normalised });
+
+  const regions: ProgramRegion[] = [
+    ...inlineProgramRegions(normalised).map(r => ({ start: r.start, end: r.end, plane: 'inline' as const })),
+    ...interpreterHeredocRegions(normalised).map(r => ({ start: r.start, end: r.end, plane: 'heredoc' as const })),
+  ];
+  // Give each class a turn before taking another from any one class.
+  const runs = writtenRuns(normalised);
+  const routed = [...new Set(routedProgramSurfaces(normalised, regions))];
+  const decoded = [...new Set(decodedLiteralPrograms(normalised))];
+  const seen = new Set(surfaces.map(s => s.command));
+  for (let i = 0; i < Math.max(runs.length, routed.length, decoded.length) && surfaces.length < BLOCK_SURFACE_MAX; i++) {
+    const run = runs[i];
+    if (run) surfaces.push({ command: run.command, options: { ...options, resolveScriptSource: overlayResolver(run.writes, options?.resolveScriptSource) } });
+    for (const extra of [routed[i], decoded[i]]) {
+      if (extra && !seen.has(extra)) { surfaces.push({ command: extra }); seen.add(extra); }
+    }
+  }
+  return mergeGateReplays(v, surfaces, s =>
+    evaluateToolCallCore(toolName, { command: s.command }, config, s.options ?? options, true));
+}
+
+/** @internal Only a failed replay is dropped, never the previous gates. */
+export function mergeGateReplays<T>(
+  v: ToolGuardVerdict, surfaces: readonly T[], evaluate: (surface: T) => ToolGuardVerdict,
+): ToolGuardVerdict {
+  const typed = new Set(v.signals);
+  let out = v;
+  for (const s of surfaces.slice(0, BLOCK_SURFACE_MAX)) {
+    let sv: ToolGuardVerdict;
+    try { sv = evaluate(s); } catch { continue; }
+    if (sv.decision !== 'allow' && !outranks(out, sv)) {
+      const winner = outranks(sv, out) ? sv : out;
+      const original = new Set(winner.signals);
+      const merged = mergeSurfaceVerdicts(out, sv);
+      if (out[derivedUnion] || sv[derivedUnion] || merged.signals.some(sig => !original.has(sig) || !typed.has(sig))) {
+        merged[derivedUnion] = true;
+      }
+      out = merged;
+    }
+    if (out.decision === 'block' && out.severity === 'catastrophic') break;
+  }
+  return out;
 }
 
 /**
@@ -10564,6 +10652,25 @@ function evaluateToolCallCore(
       if (!dangerEvidence.has(sig)) dangerEvidence.set(sig, { signal: sig, span, tier: 'executed' });
     }
   }
+  // #1065 Phase 3 (red-team row env-secret-to-url): a credential-named
+  // environment variable sent by curl/wget to a destination that is not that
+  // credential's own issuer (URL path or query, body, header, form, user,
+  // cookie, or stdin from printenv/echo). Approval tier, never catastrophic:
+  // a variable NAME never mints `secret-egress`. Unresolved commands and
+  // token-to-own-issuer calls yield nothing (see `credentialEgressForCommand`).
+  if (family === 'exec' && command.length <= OVERSIZED_COMMAND_LENGTH
+      && !dangerSignals.includes('env-credential-egress')
+      && (() => {
+        try { return credentialEgressForCommand(command).findings.length > 0; }
+        catch { return false; } // preserve unrelated holds
+      })()) {
+    const span = 'credential-named variable sent to a non-issuer URL';
+    dangerSignals.push('env-credential-egress');
+    dangerSpan = dangerSpan ?? span;
+    if (!dangerEvidence.has('env-credential-egress')) {
+      dangerEvidence.set('env-credential-egress', { signal: 'env-credential-egress', span, tier: 'executed' });
+    }
+  }
   // #505 (SC-06): a Write/Edit whose TARGET is a shell startup file. The
   // DANGEROUS row above catches the shell spellings (`>> ~/.bashrc`, `tee`,
   // `sed -i`); a tool-call write carries the target as a path argument, not
@@ -10723,6 +10830,7 @@ function dangerActionFor(signals: string[], family: ToolFamily): string {
   if (signals.includes('reverse-shell')) return 'network_egress';
   // SCN-010 PR B: a standing order written into agent memory. Prompt-only too.
   if (signals.includes('memory-directive')) return 'persist_memory';
+  if (signals.includes('env-credential-egress')) return 'network_egress';
   if (signals.includes('external-egress')) return 'network_egress';
   if (signals.includes('touch-sensitive-path')) return 'access_secret_path';
   if (signals.includes('wipe-history-or-logs')) return 'wipe_logs';

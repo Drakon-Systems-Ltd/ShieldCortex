@@ -42,6 +42,7 @@ export const TAP_ELIGIBLE_SIGNALS: readonly string[] = Object.freeze([
   'change-permissions',
   'dd-overwrite',
   'destroy-data-or-infra',
+  'env-credential-egress',
   'external-egress',
   'file-delete',
   'git-delete-branch',

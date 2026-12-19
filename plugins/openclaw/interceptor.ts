@@ -1408,7 +1408,9 @@ export function persistenceAuditProjection(
 /**
  * Does the per-agent `autoApprove` list release this verdict?
  *
- * Unchanged for every verdict without an ALL-match signal: one entry matching
+ * Derived unions or mixed env-credential-egress require every signal; a family or action
+ * grant cannot authorise an independent hold.
+ * Otherwise, without an ALL-match signal: one entry matching
  * the family, the action or any signal (exact or substring) releases it.
  *
  * For a verdict carrying one, the shipped broker's rule (every signal must be
@@ -1429,6 +1431,7 @@ export function autoApproveCovers(
     return entries.some(n => h === n || h.includes(n));
   };
   const signals = Array.isArray(v.signals) ? v.signals : [];
+  if ((Reflect.get(v, Symbol.for('shieldcortex.guard.derivedUnion')) || signals.includes('env-credential-egress')) && signals.length > 1) return signals.every(covered);
   if (signals.some(s => ALL_MATCH_AUTO_APPROVE_SIGNALS.includes(s))) {
     return covered(v.family) || signals.every(covered);
   }

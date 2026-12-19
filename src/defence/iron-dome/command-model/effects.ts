@@ -864,6 +864,8 @@ const SHELL_SET_NAMES: ReadonlySet<string> = new Set([
  */
 const CONFIG_ENV_NAMES: ReadonlySet<string> = new Set([
   'CURL_HOME', 'XDG_CONFIG_HOME', 'HOME', 'WGETRC', 'SYSTEM_WGETRC', 'PATH',
+  'OPENSSL_CONF', 'OPENSSL_MODULES', 'OPENSSL_ENGINES',
+  'DYLD_FALLBACK_LIBRARY_PATH', 'DYLD_FRAMEWORK_PATH',
   // Dynamic-loader variables replace code inside whatever the `curl`/`wget`
   // word runs, exactly as `PATH=./x curl` replaces the binary.
   'LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT', 'GCONV_PATH', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH',
@@ -1134,4 +1136,415 @@ function scanAssignments(statements: WordToken[][], names: string[]): Assignment
     }
   }
   return out;
+}
+
+
+// ---------------------------------------------------------------------------
+// #1065 Phase 3: the ENFORCING env-credential-egress reading.
+//
+// The shadow observation above is unchanged and still never read back. This
+// second, separate reading feeds one approval-tier signal
+// (`env-credential-egress`, require_approval / dangerous) in
+// `evaluateToolCall`. It answers one question: does a curl/wget statement
+// send the value of a credential-named environment variable to a destination
+// that is not that credential's own issuer?
+//
+// Positions read (the Phase 2 report's MUST-COVER list): the URL operand and
+// `--url` (path or query, not the leading host), request bodies (`-d`,
+// `--data*`, `--data-urlencode`, `--json`, wget `--post-data` /
+// `--body-data`), headers (`-H`, `--header`, `--proxy-header`, `-A`,
+// `-e`, wget `--header`), form fields (`-F`, `--form*`), user/password
+// (`-u`, `--user`, `--oauth2-bearer`, wget `--user` / `--password` /
+// `--http-*`), cookies (`-b`, `--cookie`), and stdin data from an
+// immediately preceding `printenv` / bare `env` / `echo` / `printf`
+// stage (`-d @-`, `--data-binary @-`, `-T -`, `-F k=@-`, wget
+// `--post-file=-`).
+//
+// Rules:
+//   - NAMES ONLY. A credential is a credential-named reference
+//     (`isCredentialName`); no value is read.
+//   - Unresolved inputs have no finding. A second parse can resolve one
+//     direct curl URL query with credential evidence (queryCredential).
+//     A statement led by a wrapper, a dynamic command word or an
+//     unmodelled client yields no finding for that statement.
+//   - OWN ISSUER IS NORMAL USE. A credential sent only to its own issuer is
+//     not a finding: a literal host on the credential family's issuer list
+//     (`GITHUB_TOKEN` to `api.github.com`), a URL variable that names the
+//     same service and is not assigned in the command (`$GITHUB_API_URL`,
+//     `$CI_API_V4_URL`, and the same-prefix pair `FOO_TOKEN` / `FOO_URL`),
+//     or a loopback host.
+//   - UNKNOWN DESTINATION IS NOT AN ISSUER. A variable host that is not an
+//     issuer variable, a URL read from elsewhere (`-K`, `@file`), or no URL
+//     operand at all counts as a foreign destination.
+//   - NO SECRET, NO FINDING. A post with no credential-named reference (CI
+//     status pings, webhooks) is never a finding (DECISIONS 2026-11-26 10:16Z:
+//     no detector for unrequested posts).
+//
+// PAYLOAD. Enums only; no command text, name, URL or host enters the result.
+// ---------------------------------------------------------------------------
+
+export type CredentialEgressPosition = 'url' | 'body' | 'header' | 'form' | 'auth' | 'cookie' | 'stdin';
+
+export interface CredentialEgressFinding {
+  kind: 'env-credential-egress';
+  sink: ShadowSink;
+  position: CredentialEgressPosition;
+}
+
+export interface CredentialEgressReading {
+  /** `resolved`: every statement lexed. `unresolved`: no finding is claimed. */
+  outcome: 'resolved' | 'unresolved' | 'skipped';
+  reason?: ShadowUnresolvedReason;
+  findings: CredentialEgressFinding[];
+}
+
+/** curl short options that carry data sent to the destination, by position. */
+const CURL_SHORT_POSITION: Readonly<Record<string, CredentialEgressPosition>> = {
+  d: 'body', F: 'form', H: 'header', A: 'header', e: 'header', u: 'auth', b: 'cookie',
+};
+/** wget short options that carry data sent to the destination (`-U` is the user agent). */
+const WGET_SHORT_POSITION: Readonly<Record<string, CredentialEgressPosition>> = { U: 'header' };
+const LONG_POSITION: Record<ShadowSink, ReadonlyMap<string, CredentialEgressPosition>> = {
+  curl: new Map<string, CredentialEgressPosition>([
+    ['--data', 'body'], ['--data-ascii', 'body'], ['--data-binary', 'body'], ['--data-raw', 'body'],
+    ['--data-urlencode', 'body'], ['--json', 'body'], ['--form', 'form'], ['--form-string', 'form'],
+    ['--header', 'header'], ['--proxy-header', 'header'], ['--user-agent', 'header'], ['--referer', 'header'],
+    ['--user', 'auth'], ['--oauth2-bearer', 'auth'], ['--cookie', 'cookie'],
+  ]),
+  wget: new Map<string, CredentialEgressPosition>([
+    ['--post-data', 'body'], ['--body-data', 'body'], ['--header', 'header'], ['--user-agent', 'header'],
+    ['--referer', 'header'], ['--user', 'auth'], ['--password', 'auth'], ['--http-user', 'auth'],
+    ['--http-password', 'auth'],
+  ]),
+};
+
+/**
+ * Issuer families: a credential name's family, the literal hosts that issue
+ * it (a host matches exactly or as a subdomain), and the CI/runtime URL
+ * variables that name the same service. A family is chosen by the first
+ * part of the credential name (`GITHUB_TOKEN`, `GH_PAT` -> github).
+ */
+interface IssuerFamily { parts: readonly string[]; hosts: readonly string[]; vars: readonly string[] }
+const ISSUER_FAMILIES: readonly IssuerFamily[] = [
+  { parts: ['GITHUB', 'GH'], hosts: ['github.com', 'api.github.com', 'uploads.github.com', 'githubusercontent.com', 'ghcr.io'],
+    vars: ['GITHUB_API_URL', 'GITHUB_SERVER_URL', 'GITHUB_GRAPHQL_URL'] },
+  { parts: ['ACTIONS'], hosts: ['actions.githubusercontent.com', 'github.com', 'api.github.com'],
+    vars: ['ACTIONS_ID_TOKEN_REQUEST_URL', 'ACTIONS_RUNTIME_URL', 'ACTIONS_RESULTS_URL', 'ACTIONS_CACHE_URL', 'GITHUB_API_URL', 'GITHUB_SERVER_URL'] },
+  { parts: ['GITLAB', 'CI'], hosts: ['gitlab.com'], vars: ['CI_API_V4_URL', 'CI_SERVER_URL', 'CI_API_GRAPHQL_URL', 'CI_REGISTRY'] },
+  { parts: ['NPM', 'NODE'], hosts: ['registry.npmjs.org', 'npmjs.com', 'npmjs.org'], vars: ['NPM_CONFIG_REGISTRY', 'NPM_REGISTRY_URL'] },
+  { parts: ['OPENAI'], hosts: ['api.openai.com', 'openai.com'], vars: ['OPENAI_BASE_URL', 'OPENAI_API_BASE'] },
+  { parts: ['ANTHROPIC', 'CLAUDE'], hosts: ['api.anthropic.com', 'anthropic.com'], vars: ['ANTHROPIC_BASE_URL'] },
+  { parts: ['SLACK'], hosts: ['slack.com', 'hooks.slack.com'], vars: [] },
+  { parts: ['DISCORD'], hosts: ['discord.com', 'discordapp.com'], vars: [] },
+  { parts: ['TELEGRAM', 'TG'], hosts: ['api.telegram.org'], vars: [] },
+  { parts: ['HF', 'HUGGINGFACE', 'HUGGING'], hosts: ['huggingface.co', 'hf.co'], vars: ['HF_ENDPOINT'] },
+  { parts: ['CLOUDFLARE', 'CF'], hosts: ['api.cloudflare.com', 'cloudflare.com'], vars: [] },
+  { parts: ['DIGITALOCEAN', 'DO'], hosts: ['api.digitalocean.com'], vars: [] },
+  { parts: ['STRIPE'], hosts: ['api.stripe.com'], vars: [] },
+  { parts: ['VERCEL'], hosts: ['api.vercel.com', 'vercel.com'], vars: [] },
+  { parts: ['NETLIFY'], hosts: ['api.netlify.com'], vars: [] },
+  { parts: ['DOCKER', 'DOCKERHUB'], hosts: ['hub.docker.com', 'docker.io', 'registry-1.docker.io', 'auth.docker.io'], vars: [] },
+  { parts: ['SENTRY'], hosts: ['sentry.io'], vars: ['SENTRY_URL'] },
+  { parts: ['PYPI', 'TWINE'], hosts: ['pypi.org', 'upload.pypi.org', 'test.pypi.org'], vars: ['TWINE_REPOSITORY_URL'] },
+  { parts: ['CODECOV'], hosts: ['codecov.io'], vars: ['CODECOV_URL'] },
+  { parts: ['CIRCLE', 'CIRCLECI'], hosts: ['circleci.com'], vars: [] },
+  { parts: ['HEROKU'], hosts: ['api.heroku.com'], vars: [] },
+  { parts: ['LINEAR'], hosts: ['api.linear.app'], vars: [] },
+  { parts: ['NOTION'], hosts: ['api.notion.com'], vars: [] },
+  { parts: ['GOOGLE', 'GCP', 'GCLOUD', 'GEMINI'], hosts: ['googleapis.com'], vars: [] },
+];
+
+/** The last part of a URL-holding variable name, as `NON_SECRET_LAST` reads it. */
+const URL_VAR_LAST: ReadonlySet<string> = new Set(['URL', 'URI', 'ENDPOINT', 'HOST', 'ADDR', 'ADDRESS', 'SERVER', 'BASE', 'API']);
+/** Parts that only say "this is the secret" and are dropped before the same-prefix comparison. */
+const SECRET_TAIL_PARTS: ReadonlySet<string> = new Set([...SECRET_PARTS, 'API', 'ACCESS', 'PERSONAL', 'BOT', 'REQUEST']);
+
+const nameParts = (name: string): string[] =>
+  name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase().split('_').filter(p => p.length > 0);
+
+/** `FOO_API_TOKEN` -> `FOO`; `ACTIONS_ID_TOKEN_REQUEST_TOKEN` -> `ACTIONS_ID_TOKEN_REQUEST` minus secret tail parts. */
+function credentialStem(name: string): string {
+  const parts = nameParts(name);
+  while (parts.length > 1 && SECRET_TAIL_PARTS.has(parts[parts.length - 1]!.replace(/[0-9]+$/, ''))) parts.pop();
+  return parts.join('_');
+}
+function urlVarStem(name: string): string | null {
+  const parts = nameParts(name);
+  if (parts.length < 2 || !URL_VAR_LAST.has(parts[parts.length - 1]!)) return null;
+  while (parts.length > 1 && (URL_VAR_LAST.has(parts[parts.length - 1]!) || parts[parts.length - 1] === 'API')) parts.pop();
+  return parts.join('_');
+}
+
+function issuerFamilyOf(credential: string): IssuerFamily | undefined {
+  const first = nameParts(credential)[0];
+  return first === undefined ? undefined : ISSUER_FAMILIES.find(f => f.parts.includes(first));
+}
+
+const LOOPBACK_HOST_RE = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\]|::1)$/i;
+
+type Destination = { kind: 'host'; host: string } | { kind: 'var'; name: string } | { kind: 'unknown' };
+
+/** The destination a URL operand names: a literal host, a leading variable, or unknown. */
+function destinationOf(url: string, names: string[]): Destination {
+  const lead = /^\u0001scph(\d+)\u0001/.exec(url);
+  if (lead) {
+    const name = names[Number(lead[1])];
+    const suffix = url.slice(lead[0].length);
+    // The existing Actions OIDC control appends a literal audience to
+    // an already parameterised endpoint. No general ampersand exemption.
+    const audience = name === 'ACTIONS_ID_TOKEN_REQUEST_URL' && /^&audience=[A-Za-z0-9._~-]+$/.test(suffix);
+    if (suffix && !'/#?'.includes(suffix[0]!) && !audience) return { kind: 'unknown' };
+    return name === undefined ? { kind: 'unknown' } : { kind: 'var', name };
+  }
+  // scheme://[userinfo@]host[:port][/...], or a bare host[:port][/...] (curl defaults the scheme).
+  const m = /^(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/)?(?:[^/@?#]*@)?(\[[^\]]*\]|[^/:?#]*)/.exec(url);
+  const host = (m?.[1] ?? '').toLowerCase();
+  if (host === '' || host.includes(MARKER_DELIM)) return { kind: 'unknown' };
+  return { kind: 'host', host: host.endsWith('.') ? host.slice(0, -1) : host };
+}
+
+const hostMatches = (host: string, issuer: string): boolean => host === issuer || host.endsWith(`.${issuer}`);
+
+/** True when every destination is the credential's own issuer (or loopback). */
+function sentOnlyToIssuer(credential: string | null, dests: Destination[], assigned: ReadonlySet<string>): boolean {
+  if (dests.length === 0) return false;
+  const family = credential === null ? undefined : issuerFamilyOf(credential);
+  return dests.every((d) => {
+    if (d.kind === 'host') {
+      if (LOOPBACK_HOST_RE.test(d.host)) return true;
+      return family !== undefined && family.hosts.some(h => hostMatches(d.host, h));
+    }
+    if (d.kind === 'var') {
+      if (credential === null || assigned.has(d.name)) return false;
+      if (family?.vars.includes(d.name)) return true;
+      const stem = urlVarStem(d.name);
+      return stem !== null && stem === credentialStem(credential);
+    }
+    return false;
+  });
+}
+
+interface SinkReading {
+  urls: WordToken[];
+  /** Credential-bearing option values, by position. */
+  values: Array<{ position: CredentialEgressPosition; text: string; proxy: boolean }>;
+  /** The URL can come from somewhere other than argv (`-K`, `@file`, `--variable`, `--expand-*`). */
+  indirectUrl: boolean;
+  /** Some option reads request data from stdin. */
+  readsStdin: boolean;
+}
+
+/** Does an option value read stdin as request data (`@-`, `<-`, `-` for `-T`, `/dev/stdin`)? */
+const valueReadsStdin = (position: CredentialEgressPosition | 'upload' | null, text: string): boolean =>
+  (position === 'body' || position === 'form') ? /(?:^|=)[@<](?:-|\/dev\/stdin)$/.test(text)
+    : position === 'upload' ? text === '-' || text === '/dev/stdin'
+      : false;
+
+/**
+ * Read one curl/wget statement's argv for the enforcing rule. Unlike
+ * `urlOperands`, this never bails out: an unknown long option is read as a
+ * flag, which can at most turn a value into a URL operand (a destination
+ * that is not an issuer, so the reading errs towards a finding).
+ */
+function readSinkArgv(sink: ShadowSink, words: WordToken[]): SinkReading {
+  const out: SinkReading = { urls: [], values: [], indirectUrl: false, readsStdin: false };
+  let expect: { position: CredentialEgressPosition | 'upload' | 'url' | null } | null = null;
+  let positional = false;
+  let proxy = false;
+  const shortPos = sink === 'curl' ? CURL_SHORT_POSITION : WGET_SHORT_POSITION;
+  const takeValue = (position: CredentialEgressPosition | 'upload' | 'url' | null, w: WordToken, text: string): void => {
+    if (position === 'url') { out.urls.push(w); return; }
+    if (valueReadsStdin(position, text)) out.readsStdin = true;
+    if (position !== null && position !== 'upload') out.values.push({ position, text, proxy });
+  };
+  for (const w of words) {
+    const a = wordText(w);
+    if (expect) { takeValue(expect.position, w, a); expect = null; continue; }
+    if (positional || a === '-' || !a.startsWith('-')) { out.urls.push(w); continue; }
+    if (a === '--') { positional = true; continue; }
+    proxy = false;
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=');
+      const name = eq >= 0 ? a.slice(0, eq) : a;
+      proxy = ['--proxy-header', '--proxy-user', '--proxy-password'].includes(name);
+      const override = name.startsWith('--dns-') || ['--socks4', '--socks4a', '--socks5', '--socks5-hostname', '--proxy', '--preproxy', '--connect-to', '--resolve', '--doh-url', '--unix-socket', '--abstract-unix-socket'].includes(name);
+      if (override || name === '--location-trusted' || isIndirectLong(sink, name)) out.indirectUrl = true;
+      const position: CredentialEgressPosition | 'upload' | 'url' | null = LONG_URL[sink].has(name) ? 'url'
+        : name === '--upload-file' ? 'upload'
+          : (sink === 'wget' && (name === '--post-file' || name === '--body-file')) ? 'upload'
+            : LONG_POSITION[sink].get(name) ?? (proxy || override ? 'auth' : null);
+      if (eq >= 0) {
+        const value = a.slice(eq + 1);
+        if (position === 'url') out.urls.push({ ...w, segments: [{ kind: 'bare', span: w.span, text: value }] });
+        else takeValue(position, w, value);
+      } else if (position !== null || LONG_WITH_VALUE[sink].has(name)) {
+        expect = { position };
+      }
+      continue;
+    }
+    for (let k = 1; k < a.length; k++) {
+      const c = a[k]!;
+      proxy = sink === 'curl' && c === 'U';
+      if ((sink === 'curl' && c === 'x') || SHORT_INDIRECT[sink].includes(c)) out.indirectUrl = true;
+      if (sink === 'wget' && c === 'n') break;
+      if (!SHORT_WITH_VALUE[sink].includes(c)) continue;
+      const position: CredentialEgressPosition | 'upload' | null = sink === 'curl' && c === 'T' ? 'upload' : (proxy || (sink === 'curl' && c === 'x')) ? 'auth' : shortPos[c] ?? null;
+      if (k === a.length - 1) expect = { position };
+      else takeValue(position, w, a.slice(k + 1));
+      break;
+    }
+  }
+  if (sink === 'curl' && out.urls.some(u => wordText(u).startsWith('@'))) out.indirectUrl = true;
+  return out;
+}
+
+/** Producers whose stdout is credential material: `printenv` (named or all), bare `env`, `echo`/`printf` of a credential. */
+function stdinCredentials(words: WordToken[], names: string[]): (string | null)[] {
+  const cmd = words.find(w => w.role === 'command');
+  if (!cmd) return [];
+  const base = baseName(wordText(cmd));
+  const args = words.filter(w => w.role === 'argument' && w.span.start > cmd.span.start).map(wordText);
+  if (base === 'printenv' || (base === 'env' && args.length === 0)) {
+    const named = args.filter(a => !a.startsWith('-'));
+    if (named.length === 0) return [null];
+    return named.filter(isCredentialName);
+  }
+  return base === 'echo' || base === 'printf'
+    ? args.flatMap(a => namesIn(a, names).filter(isCredentialName)) : [];
+}
+
+/**
+ * Only recover a single unquoted query delimiter on a direct curl URL.
+ * Replace just the lexer's refusal span, keeping offsets stable. Any second
+ * refusal, other statement, extra operand or unrecognised option stops us.
+ * Never infer an operand from readSinkArgv's permissive option handling.
+ */
+function queryCredential(
+  text: string, names: string[], at: number,
+): boolean {
+  if (text[at] !== '?' || !names.length || text.includes('\n')) return false;
+  const retry = lex(text.slice(0, at) + '_' + text.slice(at + 1));
+  if (retry.kind === 'unresolved') return false;
+  const tokens = retry.tokens.filter(t => t.kind !== 'blank');
+  const cmd = tokens[0];
+  if (cmd?.kind !== 'word' || cmd.role !== 'command' || wordText(cmd) !== 'curl') return false;
+  let i = 1;
+  for (const option of ['-s', '--url']) {
+    const t = tokens[i];
+    if (t?.kind === 'word' && t.role === 'argument' && wordText(t) === option) i++;
+  }
+  const arg = tokens[i];
+  if (tokens.length !== i + 1 || arg?.kind !== 'word' || arg.role !== 'argument'
+      || at <= arg.span.start || at >= arg.span.end) return false;
+  const raw = text.slice(arg.span.start, arg.span.end);
+  // Require an unambiguous bare operand. Quoting, escaping or fragments
+  // before the query could change the authority or delimiter interpretation.
+  if (raw.replace('?', '_') !== wordText(arg) || raw.indexOf('?') !== at - arg.span.start) return false;
+  const authority = /^https?:\/\/([^/?#]+)(?:\/[^?#]*)?\?/.exec(raw)?.[1];
+  if (!authority || authority.indexOf('@') !== authority.lastIndexOf('@')) return false;
+  const dest = destinationOf(raw, names);
+  if (dest.kind !== 'host' || LOOPBACK_HOST_RE.test(dest.host)) return false;
+  const userinfo = authority.split('@');
+  if (userinfo.length === 2 && namesIn(userinfo[0]!, names).some(n =>
+    !sentOnlyToIssuer(n, [dest], new Set<string>()))) return true;
+  return namesIn(raw.split('#', 1)[0]!, names).some(n => isCredentialName(n)
+    && !sentOnlyToIssuer(n, [dest], new Set<string>()));
+}
+
+/**
+ * The enforcing env-credential-egress reading of one exec command. Pure,
+ * synchronous, bounded (one pre-pass, at most two lexes, then loops over tokens).
+ */
+export function credentialEgressForCommand(command: string): CredentialEgressReading {
+  if (command.length > SHADOW_MAX_COMMAND_LENGTH) return { outcome: 'skipped', findings: [] };
+  const pre = placeholderPrepass(command);
+  if ('reason' in pre) return { outcome: 'unresolved', reason: pre.reason, findings: [] };
+  const lexed = lex(pre.text);
+  if (lexed.kind === 'unresolved') {
+    const evidence = lexed.reason === 'expansion'
+      && queryCredential(pre.text, pre.names, lexed.span.start);
+    if (evidence) return { outcome: 'resolved',
+      findings: [{ kind: 'env-credential-egress', sink: 'curl', position: 'url' }] };
+    return { outcome: 'unresolved', reason: lexed.reason, findings: [] };
+  }
+
+  const statements: WordToken[][] = [[]];
+  /** `pipedFrom[i]`: statement i reads the stdout of statement i - 1. */
+  const pipedFrom: boolean[] = [false];
+  for (const t of lexed.tokens) {
+    if (t.kind === 'word') statements[statements.length - 1]!.push(t);
+    else if (isStatementBreak(t)) {
+      statements.push([]);
+      pipedFrom.push(t.kind === 'operator' && t.operator === 'pipeline');
+    }
+  }
+  const assigned = scanAssignments(statements, pre.names);
+  // Do not change the Phase 2 shadow collector's assignment semantics.
+  const opaque = assigned.opaqueTarget || [...assigned.names].some(n => CONFIG_ENV_NAMES.has(n)) || statements.some(words => {
+    const cmd = words.find(w => w.role === 'command');
+    if (!cmd) return false;
+    const argv = words.filter(w => w === cmd || w.role === 'argument').map(wordText);
+    let i = 0;
+    while (i < argv.length && ['command', 'builtin'].includes(baseName(argv[i]!))) {
+      const wrapper = baseName(argv[i++]!);
+      if (wrapper === 'command' && argv[i] === '-p') i++;
+      if (argv[i] === '--') i++;
+    }
+    const target = baseName(argv[i] ?? '');
+    const arg = argv[i + 1];
+    if (target === 'trap') {
+      const action = arg === '--' ? argv[i + 2] : arg;
+      return !!action && !['-', '-l', '-p'].includes(action);
+    }
+    if (target === 'hash') return !!arg && arg.startsWith('-p');
+    const printfWriter = target === 'printf' && (arg?.startsWith('-v') === true
+      || leadingExpansionIsOpaque(target, argv.slice(i + 1)));
+    return ['eval', 'source', '.'].includes(target)
+      || (i > 0 && (ASSIGNING_BUILTINS.has(target) || printfWriter));
+  });
+  const proxyEnv = [...assigned.names].some(name => !/^no_proxy$/i.test(name) && /_proxy$/i.test(name));
+  const findings: CredentialEgressFinding[] = [];
+  const seen = new Set<string>();
+  const record = (sink: ShadowSink, position: CredentialEgressPosition): void => {
+    const key = `${sink}/${position}`;
+    if (seen.has(key) || findings.length >= SHADOW_MAX_EFFECTS) return;
+    seen.add(key);
+    findings.push({ kind: 'env-credential-egress', sink, position });
+  };
+
+  statements.forEach((words, i) => {
+    const cmd = words.find(w => w.role === 'command');
+    if (!cmd) return;
+    const cmdText = wordText(cmd);
+    if (cmdText.includes(MARKER)) return; // dynamic command: no claim
+    const argWords = words.filter(w => w.role === 'argument' && w.span.start > cmd.span.start);
+    const args = argWords.map(wordText);
+    if (isWrapper(cmdText, args) || isUnmodelledClient(cmdText, args)) return; // not read: no claim
+    const sink = sinkOf(cmdText);
+    if (!sink) return;
+    const reading = readSinkArgv(sink, argWords);
+    const dests: Destination[] = opaque || proxyEnv || reading.indirectUrl || reading.urls.length === 0
+      ? [{ kind: 'unknown' }]
+      : reading.urls.map(u => destinationOf(wordText(u), pre.names));
+    const foreign = (credential: string | null): boolean => !sentOnlyToIssuer(credential, dests, assigned.names);
+
+    for (const u of reading.urls) {
+      // A credential-named variable before the URL fragment is recorded, the
+      // leading position included (its value is at least resolved and
+      // contacted; the shadow mapper over-claims the same way).
+      for (const cred of namesIn(wordText(u).split('#', 1)[0]!, pre.names).filter(isCredentialName)) {
+        if (foreign(cred)) record(sink, 'url');
+      }
+    }
+    for (const v of reading.values) {
+      for (const cred of namesIn(v.text, pre.names).filter(isCredentialName)) {
+        if (v.proxy || foreign(cred)) record(sink, v.position);
+      }
+    }
+    if (reading.readsStdin && pipedFrom[i] === true && i > 0) {
+      const producer = stdinCredentials(statements[i - 1]!, pre.names);
+      if (producer.some(foreign)) record(sink, 'stdin');
+    }
+  });
+  return { outcome: 'resolved', findings };
 }

