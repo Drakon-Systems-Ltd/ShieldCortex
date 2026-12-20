@@ -2033,3 +2033,160 @@ it.each([
 ] as const)('#1054 — keeps each candidate and its index: %s', (command, expected) => {
   expect(parseInstallCommands(command).map(r => [r.name, !!r.customIndex])).toEqual(expected);
 });
+
+describe('#1054 — MCP entry environment', () => {
+  it('an MCP entry env that sets a custom registry/index makes the package unchecked, with no lookups', async () => {
+    expect(parseMcpServerEntry({ command: 'npx', args: ['-y', 'some-mcp'], env: { npm_config_registry: 'https://npm.internal.example' } })[0].customIndex).toBe(true);
+    expect(parseMcpServerEntry({ command: 'uvx', args: ['some-tool'], env: { UV_INDEX_URL: 'https://pypi.internal.example/simple' } })[0].customIndex).toBe(true);
+    const w = fixtureWorld();
+    const out = await vetMcpServers([{ name: 'internal', entry: { command: 'npx', args: ['-y', 'clean-lib'], env: { NPM_CONFIG_REGISTRY: 'https://npm.internal.example' } } }], opts(w));
+    expect(out).toEqual([{ name: 'internal', malicious: false, reasons: [expect.stringMatching(/^unchecked: installs from a custom package index/)] }]);
+    expect(w.calls).toEqual([]);
+  });
+
+  it('an MCP entry env that sets a version-selection variable is carried; unrelated env (secrets included) is ignored', () => {
+    expect(parseMcpServerEntry({ command: 'npx', args: ['-y', 'some-mcp'], env: { npm_config_tag: 'beta' } })[0].versionOption).toBe('npm_config_tag');
+    const [plain] = parseMcpServerEntry({ command: 'npx', args: ['-y', 'some-mcp'], env: { API_TOKEN: "x' ; npm i other-pkg '", HOME: '/tmp' } });
+    expect(plain).toMatchObject({ name: 'some-mcp' });
+    expect(plain.customIndex).toBeUndefined();
+    expect(plain.versionOption).toBeUndefined();
+    expect(parseMcpServerEntry({ command: 'npx', args: ['-y', 'some-mcp'], env: { API_TOKEN: "x' ; npm i other-pkg '" } })).toHaveLength(1);
+  });
+
+  it('pins: an MCP entry env counts with a value, not when empty, and only for its own family', () => {
+    expect(parseMcpServerEntry({ command: 'npx', args: ['-y', 'some-mcp'], env: { npm_config_registry: 'https://npm.internal.example' } })[0].customIndex).toBe(true);
+    expect(parseMcpServerEntry({ command: 'npx', args: ['-y', 'some-mcp'], env: { npm_config_registry: '' } })[0].customIndex).toBeUndefined();
+    expect(parseMcpServerEntry({ command: 'npx', args: ['-y', 'some-mcp'], env: { PIP_INDEX_URL: 'https://pypi.internal.example/simple' } })[0].customIndex).toBeUndefined();
+    expect(parseMcpServerEntry({ command: 'uvx', args: ['some-tool'], env: { npm_config_registry: 'https://npm.internal.example' } })[0].customIndex).toBeUndefined();
+  });
+});
+
+const MAL_PY = 'mal-py';
+const pyMalWorld = (): World => {
+  const w = fixtureWorld();
+  w.pypi[MAL_PY] = { latest: '1.0.0', releases: { '1.0.0': [{ packagetype: 'bdist_wheel', upload_time_iso_8601: hoursAgo(24 * 90) }] } };
+  w.osv[`PyPI@${MAL_PY}@1.0.0`] = [MAL_ID];
+  return w;
+};
+
+describe('#1054 — a package named by an option value is vetted as well as the package asked for (uv --with, pipx --preinstall)', () => {
+  const names = (...parts: string[]) => parseInstallCommands(j(...parts)).map((r) => r.name);
+
+  it.each(['--with', '-w', '--with-executables-from'])('uv tool install %s <pkg>: both the tool and the extra package', (flag) => {
+    expect(names('uv', 'tool', 'install', 'some-tool', flag, 'evil-pkg')).toEqual(['some-tool', 'evil-pkg']);
+    expect(names('uv', 'tool', 'install', flag, 'evil-pkg', 'some-tool')).toEqual(['some-tool', 'evil-pkg']);
+    expect(parseInstallCommands(j('uv', 'tool', 'install', flag, 'evil-pkg', 'some-tool')).map((r) => r.installer)).toEqual(['uv tool install', 'uv tool install']);
+  });
+
+  it.each(['uvx', 'uv tool run'])('%s: --with, -w and --with-executables-from before the command', (runner) => {
+    expect(names(runner, '--with', 'evil-pkg', 'some-tool', 'arg')).toEqual(['some-tool', 'evil-pkg']);
+    expect(names(runner, '-w', 'evil-pkg', 'some-tool', 'arg')).toEqual(['some-tool', 'evil-pkg']);
+    expect(names(runner, '--with-executables-from', 'evil-pkg', 'some-tool')).toEqual(['some-tool', 'evil-pkg']);
+    // In addition to `--from`, never instead of it.
+    expect(names(runner, '--from', 'some-pkg', '--with', 'evil-pkg', 'cmd')).toEqual(['some-pkg', 'evil-pkg']);
+    expect(names(runner, '--with', 'evil-pkg', '--from', 'some-pkg', 'cmd')).toEqual(['some-pkg', 'evil-pkg']);
+  });
+
+  it('the = form, the attached short form, a short cluster, and repeated options', () => {
+    expect(names('uvx', '--with=evil-pkg', 'some-tool')).toEqual(['some-tool', 'evil-pkg']);
+    expect(names('uvx', '-w=evil-pkg', 'some-tool')).toEqual(['some-tool', 'evil-pkg']);
+    expect(names('uvx', '-wevil-pkg', 'some-tool')).toEqual(['some-tool', 'evil-pkg']);
+    expect(names('uvx', '-qw', 'evil-pkg', 'some-tool')).toEqual(['some-tool', 'evil-pkg']);
+    expect(names('uvx', '-qwevil-pkg', 'some-tool')).toEqual(['some-tool', 'evil-pkg']);
+    expect(names('uv', 'tool', 'install', '--with-executables-from=evil-pkg', 'some-tool')).toEqual(['some-tool', 'evil-pkg']);
+    expect(names('uvx', '--with', 'a-pkg', '-w', 'evil-pkg', 'some-tool')).toEqual(['some-tool', 'a-pkg', 'evil-pkg']);
+  });
+
+  it('a comma-separated value names one package each; a comma inside one requirement does not split it', () => {
+    expect(names('uvx', '--with', 'a-pkg,evil-pkg', 'some-tool')).toEqual(['some-tool', 'a-pkg', 'evil-pkg']);
+    expect(names('uv', 'tool', 'install', 'some-tool', '--with=a-pkg,evil-pkg')).toEqual(['some-tool', 'a-pkg', 'evil-pkg']);
+    expect(parseInstallCommands(j('uvx', '--with', '"a-pkg>=1,<2,evil-pkg==1.0"', 'some-tool')).map(tuple))
+      .toEqual([['PyPI', 'some-tool', null], ['PyPI', 'a-pkg', '>=1,<2'], ['PyPI', 'evil-pkg', '==1.0']]);
+  });
+
+  it('the extra package carries the same index and version context as the tool', () => {
+    const refs = parseInstallCommands(j('uvx', '--index-url', 'https://private.example/simple', '--with', 'evil-pkg', 'some-tool'));
+    expect(refs.map((r) => [r.name, r.customIndex])).toEqual([['some-tool', true], ['evil-pkg', true]]);
+    expect(parseInstallCommands(j('uvx', '--prerelease', 'allow', '--with', 'evil-pkg', 'some-tool')).map((r) => [r.name, r.versionOption]))
+      .toEqual([['some-tool', '--prerelease'], ['evil-pkg', '--prerelease']]);
+  });
+
+  it('an MCP server entry launched through uvx --with is read the same way', () => {
+    expect(parseMcpServerEntry({ command: 'uvx', args: ['--with', 'evil-pkg', 'some-tool'] }).map((r) => r.name)).toEqual(['some-tool', 'evil-pkg']);
+  });
+
+  it('pipx install --preinstall <pkg>: both the package and the preinstalled one, in every spelling pipx accepts', () => {
+    expect(names('pipx', 'install', '--preinstall', 'evil-pkg', 'some-tool')).toEqual(['some-tool', 'evil-pkg']);
+    expect(names('pipx', 'install', 'some-tool', '--preinstall', 'evil-pkg')).toEqual(['some-tool', 'evil-pkg']);
+    expect(names('pipx', 'install', '--preinstall=evil-pkg', 'some-tool')).toEqual(['some-tool', 'evil-pkg']);
+    expect(names('pipx', 'install', '--preinst', 'evil-pkg', 'some-tool')).toEqual(['some-tool', 'evil-pkg']);
+    expect(names('pipx', 'install', '--pr', 'evil-pkg', 'some-tool')).toEqual(['some-tool', 'evil-pkg']);
+    expect(names('pipx', 'install', '--preinstall', 'a-pkg', '--preinstall', 'evil-pkg', 'some-tool')).toEqual(['some-tool', 'a-pkg', 'evil-pkg']);
+  });
+
+  it('controls (unchanged): a path, URL or file value yields no ref, and words after a runner command are the program\'s', () => {
+    expect(names('uvx', '--with', './local-dir', 'some-tool')).toEqual(['some-tool']);
+    expect(names('uvx', '--with', 'https://example.com/x.whl', 'some-tool')).toEqual(['some-tool']);
+    expect(names('uvx', '--with-editable', './local-dir', 'some-tool')).toEqual(['some-tool']);
+    expect(names('uvx', '--with-requirements', 'requirements.txt', 'some-tool')).toEqual(['some-tool']);
+    expect(names('uv', 'tool', 'install', '--with-editable', './local-dir', 'some-tool')).toEqual(['some-tool']);
+    expect(names('uvx', 'some-tool', '--with', 'not-an-install')).toEqual(['some-tool']);
+    expect(names('uv', 'tool', 'run', 'some-tool', '-w', 'not-an-install')).toEqual(['some-tool']);
+    // `--from` and `--spec` still select the runner package; the command word is vetted when no package option precedes it.
+    expect(names('uvx', '--from', 'some-pkg==2.0', 'cmd')).toEqual(['some-pkg']);
+    expect(names('pipx', 'run', '--spec', 'some-pkg', 'cmd')).toEqual(['some-pkg']);
+    expect(names('uvx', 'some-tool')).toEqual(['some-tool']);
+    expect(names('pipx', 'run', 'some-tool')).toEqual(['some-tool']);
+    expect(names('pipx', 'install', 'some-tool')).toEqual(['some-tool']);
+    expect(names('uvx', '-p', '3.11', 'some-tool', 'arg')).toEqual(['some-tool']);
+  });
+
+  it('end to end: a known-malicious package named by the option is looked up and blocked', async () => {
+    for (const command of [
+      j('uv', 'tool', 'install', 'wheel-lib', '--with', `${MAL_PY}==1.0.0`),
+      j('uv', 'tool', 'install', 'wheel-lib', '-w', `${MAL_PY}==1.0.0`),
+      j('uv', 'tool', 'install', 'wheel-lib', '--with-executables-from', `${MAL_PY}==1.0.0`),
+      j('uvx', '--with', `${MAL_PY}==1.0.0`, 'wheel-lib'),
+      j('uvx', '-w', `wheel-lib,${MAL_PY}==1.0.0`, 'wheel-lib'),
+      j('uv', 'tool', 'run', '--with', `${MAL_PY}==1.0.0`, 'wheel-lib'),
+      j('pipx', 'install', '--preinstall', `${MAL_PY}==1.0.0`, 'wheel-lib'),
+    ]) {
+      const out = await vetToolCall('Bash', { command }, opts(pyMalWorld()));
+      expect({ command, malicious: out!.malicious }).toEqual({ command, malicious: true });
+    }
+  });
+
+  it('end to end control: the same commands without the malicious package are not blocked', async () => {
+    const out = await vetToolCall('Bash', { command: j('uvx', '--with', 'wheel-lib', 'wheel-lib') }, opts(pyMalWorld()));
+    expect(out!.malicious).toBe(false);
+  });
+});
+
+describe('#1054 — extra packages and index boundaries', () => {
+  it('keeps extras before a possible command public as well as checking the later index reading', () => {
+    const refs = parseInstallCommands(j('uvx', '-qwone-pkg==1', '--unknown', 'candidate', '--index-url', 'https://private.example', '--with=two-pkg', 'tool'));
+    expect(refs.filter(r => r.name === 'one-pkg').map(r => [r.spec, !!r.customIndex])).toEqual([['==1', false], ['==1', true]]);
+    expect(refs.filter(r => r.name === 'two-pkg').map(r => !!r.customIndex)).toEqual([true]);
+  });
+
+  it('keeps public defaults, invalid values and supplementary sources on the public path', () => {
+    for (const env of [
+      { UV_DEFAULT_INDEX: 'https://PyPI.org.:443/simple' }, { UV_INDEX_URL: 'invalid' },
+      { UV_EXTRA_INDEX_URL: 'https://private.example' }, { UV_FIND_LINKS: 'https://private.example' },
+    ]) {
+      const refs = parseMcpServerEntry({ command: 'uvx', args: ['--with=extra', 'tool'], env });
+      expect(refs.map(r => [r.name, r.customIndex])).toEqual([['tool', undefined], ['extra', undefined]]);
+    }
+  });
+
+  it('applies MCP index and version context to the matching tool and extras, not unrelated indexes', () => {
+    const refs = parseMcpServerEntry({ command: 'uvx', args: ['--with=extra', 'tool'],
+      env: { UV_DEFAULT_INDEX: 'https://private.example', UV_PRERELEASE: 'allow' } });
+    expect(refs.map(r => [r.name, r.customIndex, r.versionOption])).toEqual([
+      ['tool', true, 'uv_prerelease'], ['extra', true, 'uv_prerelease'],
+    ]);
+    const pip = parseMcpServerEntry({ command: 'pipx', args: ['run', '--spec', 'tool', '--preinstall=extra', 'cmd'],
+      env: { PIP_INDEX_URL: 'https://private.example' } });
+    expect(pip.map(r => [r.name, r.customIndex])).toEqual([['tool', true], ['extra', true]]);
+  });
+});
