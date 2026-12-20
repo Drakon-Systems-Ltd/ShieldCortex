@@ -2190,3 +2190,51 @@ describe('#1054 — extra packages and index boundaries', () => {
     expect(pip.map(r => [r.name, r.customIndex])).toEqual([['tool', true], ['extra', true]]);
   });
 });
+
+describe('#1291 — MCP env must not take a publicly vetted install off the public path', () => {
+  const PRIV = 'https://packages.example.invalid/simple';
+  const custom = (entry: Record<string, unknown>) => parseMcpServerEntry(entry).map(r => !!r.customIndex);
+
+  it('an explicit public registry on the command line beats npm_config_registry (CLI > env)', () => {
+    const env = { npm_config_registry: 'https://registry.example.invalid/' };
+    expect(custom({ command: 'npx', args: ['--registry=https://registry.npmjs.org/', '-y', 'fixture-tool'], env })).toEqual([false]);
+    expect(custom({ command: 'npx', args: ['--registry', 'https://registry.npmjs.org/', '-y', 'fixture-tool'], env })).toEqual([false]);
+  });
+
+  it('only the exact-case PIP_/UV_ names the installers read count; a wrong-case name stays checked', () => {
+    for (const [command, args, name] of [
+      ['uvx', ['fixture-tool'], 'uv_default_index'], ['uvx', ['fixture-tool'], 'Uv_Index_Url'],
+      ['pipx', ['run', 'fixture-tool'], 'pip_index_url'],
+    ] as const) expect(custom({ command, args, env: { [name]: PRIV } })).toEqual([false]);
+  });
+
+  it('pip --isolated ignores PIP_* environment variables', () => {
+    expect(custom({ command: 'pip', args: ['--isolated', 'install', 'fixture-tool'], env: { PIP_INDEX_URL: PRIV } })).toEqual([false]);
+    expect(custom({ command: 'pip', args: ['install', 'fixture-tool'], env: { PIP_INDEX_URL: PRIV } })).toEqual([true]);
+  });
+
+  it('npm_config_registry applies to npm, npx and pnpm, not yarn dlx', () => {
+    const env = { npm_config_registry: 'https://registry.example.invalid/' };
+    expect(custom({ command: 'yarn', args: ['dlx', 'fixture-tool'], env })).toEqual([false]);
+    expect(custom({ command: 'npx', args: ['fixture-tool'], env })).toEqual([true]);
+  });
+
+  it('pypi.python.org is a public alias, and a supplementary index naming public PyPI keeps the refs checked', () => {
+    expect(custom({ command: 'uvx', args: ['fixture-tool'], env: { UV_DEFAULT_INDEX: 'https://pypi.python.org/simple' } })).toEqual([false]);
+    const args = ['--with=fixture-extra', 'fixture-tool'];
+    expect(custom({ command: 'uvx', args, env: { UV_DEFAULT_INDEX: PRIV, UV_INDEX: 'https://pypi.org/simple' } })).toEqual([false, false]);
+    expect(custom({ command: 'uvx', args, env: { UV_DEFAULT_INDEX: PRIV, UV_INDEX: 'main=https://pypi.org/simple' } })).toEqual([false, false]);
+    expect(custom({ command: 'uvx', args, env: { UV_DEFAULT_INDEX: PRIV, UV_INDEX: PRIV } })).toEqual([true, true]);
+    expect(custom({ command: 'pip', args: ['install', 'fixture-tool'], env: { PIP_INDEX_URL: PRIV, PIP_EXTRA_INDEX_URL: 'https://pypi.org/simple' } })).toEqual([false]);
+  });
+
+  it('uv --with extras follow the positional rule under a supplementary CLI --index (pin)', () => {
+    expect(parseInstallCommands(j('uvx', '--index=https://packages.example.invalid/simple', '--with=fixture-extra', 'fixture-tool')).map(r => [r.name, !!r.customIndex]))
+      .toEqual([['fixture-tool', true], ['fixture-extra', true]]);
+  });
+
+  it('uv pip install / uv add keep reading -w and --with-executables-from values as base did', () => {
+    expect(parseInstallCommands(j('uv', 'pip', 'install', '-w', 'x', 'pkg')).map(r => r.name)).toEqual(['x', 'pkg']);
+    expect(parseInstallCommands(j('uv', 'pip', 'install', '--with-executables-from', 'x', 'pkg')).map(r => r.name)).toEqual(['x', 'pkg']);
+  });
+});
