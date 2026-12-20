@@ -231,7 +231,8 @@ const VALUE_FLAGS_PIP = new Set([
   '--config-settings', '-C', '--default-index', '--index', '--index-strategy', '--resolution', '--with',
   '--project', '--directory', '--package', '--constraints', '--overrides',
 ]);
-const VALUE_FLAGS_UV = new Set([...VALUE_FLAGS_PIP,
+const UV_EXTRA_PACKAGE_FLAGS = new Set(['--with', '-w', '--with-executables-from']);
+const VALUE_FLAGS_UV = new Set([...VALUE_FLAGS_PIP, ...UV_EXTRA_PACKAGE_FLAGS,
   // uv: `-p` is `--python`; selection options that take a value.
   '-p', '--prerelease', '--exclude-newer',
   // More value-taking options from pip 24 and uv 0.11 (`--help` of `pip install`,
@@ -249,8 +250,10 @@ const VALUE_FLAGS_UV = new Set([...VALUE_FLAGS_PIP,
 ]);
 // --in is ambiguous with --include-deps; --ind and longer are unique.
 const INDEX_FLAGS_PIPX = new Set(['-i', '--ind', '--inde', '--index', '--index-', '--index-u', '--index-ur', '--index-url']);
+// pipx accepts every unique prefix from --pr through --preinstall.
+const PIPX_EXTRA_PACKAGE_FLAGS = new Set(Array.from({ length: '--preinstall'.length - 3 }, (_, n) => '--preinstall'.slice(0, n + 4)));
 /** pipx's own value-taking options (its `-f` is `--force` and its `-e` is `--editable`, both switches). */
-const VALUE_FLAGS_PIPX = new Set(['--suffix', '--python', ...INDEX_FLAGS_PIPX, '--pip-args', '--spec', '--backend']);
+const VALUE_FLAGS_PIPX = new Set(['--suffix', '--python', ...INDEX_FLAGS_PIPX, ...PIPX_EXTRA_PACKAGE_FLAGS, '--pip-args', '--spec', '--backend']);
 /** uv reads `--with a,b` as two packages; a comma inside one requirement (`a>=1,<2`) is followed by a version operator. */
 export const splitPackageList = (value: string): string[] => {
   // A comma separates two packages only outside an extras list (`requests[security,socks]`) and when
@@ -311,6 +314,7 @@ interface OptionClass {
   unknown?: boolean;
   maybeValue?: boolean;
   clusterFlag?: string;
+  clusterValueAt?: number;
 }
 type Classify = (word: string) => OptionClass;
 
@@ -323,7 +327,7 @@ function shortCluster(word: string, known: ReadonlySet<string>, valueFlags: Read
   for (let n = 1; n < word.length; n++) {
     const f = `-${word[n]}`;
     if (!known.has(f)) return { unknown: true };
-    if (valueFlags.has(f)) return { clusterFlag: f, maybeValue: n === word.length - 1 };
+    if (valueFlags.has(f)) return { clusterFlag: f, clusterValueAt: n + 1, maybeValue: n === word.length - 1 };
   }
   return {};
 }
@@ -350,6 +354,9 @@ interface Positionals {
   positionals: string[];
   /** Values given to -p/--package style flags. */
   packageFlags: string[];
+  /** Additive requirements, unlike --from/--spec which replace the command as the package. */
+  extras: string[];
+  publicExtraCount?: number;
   customIndex: boolean;
   publicCount?: number;
   /** `-r file` style inputs the vetting cannot resolve. */
@@ -363,10 +370,11 @@ interface CollectOptions {
   classify?: Classify;
   /** A runner stops at the first unambiguous command word. */
   stopAtFirstPositional?: boolean;
+  extraPackageFlags?: ReadonlySet<string>;
 }
 
 function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, indexFlags: ReadonlySet<string>, pkgFlags: ReadonlySet<string>, opts: CollectOptions = {}): Positionals {
-  const out: Positionals = { positionals: [], packageFlags: [], customIndex: false, fileInputs: false };
+  const out: Positionals = { positionals: [], packageFlags: [], extras: [], customIndex: false, fileInputs: false };
   /** The previous word was an option that may or may not have taken this word as its value. */
   let mayBeValue = false;
   for (let i = 0; i < args.length; i++) {
@@ -388,6 +396,13 @@ function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, i
       if (cls?.version) out.versionOption ??= cls.version;
       else if (cls?.unknown) out.versionOption ??= UNRECOGNISED_OPTION;
       if (flag === '-r' || flag === '--requirement' || flag === '-e' || flag === '--editable') out.fileInputs = true;
+      if (opts.extraPackageFlags?.has(cls?.clusterFlag ?? flag)) {
+        // Keep the original suffix (including version operators) in -qwfoo==1 and -wfoo>=2.
+        const attached = cls?.clusterValueAt === undefined ? undefined : a.slice(cls.clusterValueAt).replace(/^=/, '') || undefined;
+        const value = attached ?? inlineValue ?? args[++i];
+        if (value !== undefined) out.extras.push(value);
+        continue;
+      }
       if (pkgFlags.has(flag)) {
         const v = inlineValue ?? args[i + 1];
         if (v !== undefined) out.packageFlags.push(v);
@@ -406,7 +421,10 @@ function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, i
     if (!opts.stopAtFirstPositional || !out.packageFlags.length) out.positionals.push(a);
     if (opts.stopAtFirstPositional && !followsAmbiguous) break;
     // This word may be the command even when a selector supplied its package.
-    if (opts.stopAtFirstPositional && !out.customIndex) out.publicCount = out.positionals.length + out.packageFlags.length;
+    if (opts.stopAtFirstPositional && !out.customIndex) {
+      out.publicCount = out.positionals.length + out.packageFlags.length;
+      out.publicExtraCount = out.extras.length;
+    }
   }
   return out;
 }
@@ -593,7 +611,7 @@ function ctxOf(a: Positionals, ...pre: PreVerb[]): RefContext {
  * `registry.npmjs.org`. Any spelling of the public host (scheme, case, port, user, trailing dot or
  * slashes) and any value that is not a URL (npm rejects it) leaves the install on the public path.
  */
-function replacesPublicRegistry(value: string): boolean {
+function replacesPublicRegistry(value: string, publicHost = 'registry.npmjs.org'): boolean {
   // npm accepts a --registry value only when the legacy parser finds a host (else it drops the value and
   // uses the public registry); the request then goes to that href. Custom only when BOTH parsers agree on
   // a non-empty, non-public host; any disagreement or parse failure stays on the (stricter) public path.
@@ -602,7 +620,7 @@ function replacesPublicRegistry(value: string): boolean {
   if (!hostOf(() => legacyUrlParse(trimmed).host)) return false;
   const host = hostOf(() => new URL(trimmed).hostname);
   // A hostless URL (`file:///x`) names no other host: it stays on the public path, which is looked up.
-  return host !== '' && host !== 'registry.npmjs.org';
+  return host !== '' && host !== publicHost;
 }
 
 /**
@@ -739,8 +757,10 @@ function parseUv(rest: string[]): PackageRef[] {
     const sec = firstWord(after, UV_SUB_VERBS);
     if (sec.at >= 0 && after[sec.at] === 'run') return parseUvx('uv tool run', after.slice(sec.at + 1), [first, sec]);
     if (sec.at >= 0 && after[sec.at] === 'install') {
-      const a = pyCollect(after.slice(sec.at + 1));
-      return pyRefs('uv tool install', a.positionals, ctxOf(a, first, sec), true);
+      const a = collectArgs(after.slice(sec.at + 1), VALUE_FLAGS_UV, INDEX_FLAGS_PIP, new Set(), {
+        classify: classifyPython, extraPackageFlags: UV_EXTRA_PACKAGE_FLAGS,
+      });
+      return pyRefs('uv tool install', [...a.positionals, ...a.extras.flatMap(splitPackageList)], ctxOf(a, first, sec), true);
     }
   }
   return [];
@@ -751,11 +771,20 @@ function runnerRefs(installer: string, a: Positionals, pre: PreVerb[], uvStyle =
   const tokens = [...a.positionals, ...a.packageFlags];
   // If the possible command was an option value, its selectors also use the later index.
   if (ctx.customIndex && ctx.publicCount) tokens.push(...tokens.slice(a.positionals.length, ctx.publicCount));
-  return pyRefs(installer, tokens, ctx, uvStyle);
+  const expand = (values: string[]) => uvStyle ? values.flatMap(splitPackageList) : values;
+  const refs = pyRefs(installer, tokens, ctx, uvStyle);
+  // A later index flag may be an argument of an earlier command. In that case its
+  // extras, like its selectors above, also need a public check.
+  if (ctx.customIndex && ctx.publicCount && a.publicExtraCount) {
+    refs.push(...pyRefs(installer, expand(a.extras.slice(0, a.publicExtraCount)), { ...ctx, customIndex: false }, uvStyle));
+  }
+  return refs.concat(pyRefs(installer, expand(a.extras), { ...ctx, publicCount: 0 }, uvStyle));
 }
 
 function parseUvx(installer: string, rest: string[], pre: PreVerb[] = []): PackageRef[] {
-  const a = collectArgs(rest, VALUE_FLAGS_UV, INDEX_FLAGS_PIP, new Set(['--from']), { classify: classifyPython, stopAtFirstPositional: true });
+  const a = collectArgs(rest, VALUE_FLAGS_UV, INDEX_FLAGS_PIP, new Set(['--from']), {
+    classify: classifyPython, stopAtFirstPositional: true, extraPackageFlags: UV_EXTRA_PACKAGE_FLAGS,
+  });
   return runnerRefs(installer, a, pre, true);
 }
 
@@ -767,14 +796,34 @@ function parsePipx(rest: string[]): PackageRef[] {
   const verb = rest[f.at];
   const after = rest.slice(f.at + 1);
   if (verb === 'install') {
-    const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(), { classify: classifyPipx });
-    return pyRefs('pipx install', a.positionals, ctxOf(a, f));
+    const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(), {
+      classify: classifyPipx, extraPackageFlags: PIPX_EXTRA_PACKAGE_FLAGS,
+    });
+    return pyRefs('pipx install', [...a.positionals, ...a.extras], ctxOf(a, f));
   }
   if (verb === 'run') {
-    const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(['--spec']), { classify: classifyPipx, stopAtFirstPositional: true });
+    const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(['--spec']), {
+      classify: classifyPipx, stopAtFirstPositional: true, extraPackageFlags: PIPX_EXTRA_PACKAGE_FLAGS,
+    });
     return runnerRefs('pipx run', a, [f]);
   }
   return [];
+}
+
+const MCP_VERSION_ENV = /^(npm_config_(?:tag|before|include[_-]staged|resolution[_-]mode|userconfig|globalconfig)|PIP_(?:PRE|ONLY_BINARY|PREFER_BINARY|PYTHON_VERSION|PLATFORM|ABI|IMPLEMENTATION)|UV_(?:PRERELEASE|EXCLUDE_NEWER|RESOLUTION))$/i;
+
+function indexVariableApplies(name: string, ref: PackageRef): boolean {
+  if (/^npm_config_/i.test(name)) return ref.ecosystem === 'npm';
+  if (/^PIP_/i.test(name)) return ref.ecosystem === 'PyPI' && /^pip/.test(ref.installer);
+  if (/^UV_/i.test(name)) return ref.ecosystem === 'PyPI' && /^uv/.test(ref.installer);
+  return false;
+}
+
+// Only a replacement default index can take an MCP package off the public path.
+// Supplementary sources, links and scoped registries leave the public lookup in place.
+function mcpEnvReplacesIndex(name: string, value: string): boolean {
+  if (/^npm_config_registry$/i.test(name)) return replacesPublicRegistry(value);
+  return /^(?:PIP_INDEX_URL|UV_DEFAULT_INDEX|UV_INDEX_URL)$/i.test(name) && replacesPublicRegistry(value, 'pypi.org');
 }
 
 /**
@@ -788,7 +837,19 @@ export function parseMcpServerEntry(entry: unknown): PackageRef[] {
   if (typeof e.command !== 'string') return [];
   const args = Array.isArray(e.args) ? e.args.filter((a): a is string => typeof a === 'string') : [];
   const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-  return parseInstallCommands([e.command, ...args].map(quote).join(' '));
+  const refs = parseInstallCommands([e.command, ...args].map(quote).join(' '));
+  // Never interpolate environment values into the command or expose them on a ref.
+  if (e.env && typeof e.env === 'object' && !Array.isArray(e.env)) {
+    for (const [name, value] of Object.entries(e.env)) {
+      if (typeof value !== 'string') continue;
+      if (MCP_VERSION_ENV.test(name)) {
+        for (const ref of refs) ref.versionOption ??= name.toLowerCase();
+      } else if (mcpEnvReplacesIndex(name, value)) {
+        for (const ref of refs) if (indexVariableApplies(name, ref)) ref.customIndex = true;
+      }
+    }
+  }
+  return refs;
 }
 
 // ── Cache ───────────────────────────────────────────────────────────────────
