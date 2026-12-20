@@ -493,16 +493,20 @@ export function parseNpmSpecifier(token: string): { name: string; spec: string |
 const PY_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 
 /** PEP 508-ish requirement: `name[extras]<op>version[,<op>version]`, env markers dropped. */
-export function parsePythonRequirement(token: string): { name: string; spec: string | null } | null {
+export function parsePythonRequirement(token: string, uv = false): { name: string; spec: string | null } | null {
   if (!token) return null;
   // Classify on the requirement portion only: an environment marker (after the first `;`) may carry
   // quoted literals such as `extra == "a@b"` that are not a direct reference.
   const noMarker = token.split(';')[0].trim();
   if (!noMarker || noMarker.includes('@')) return null;
-  // uv treats an archive-looking token as a path only when it has no version specifier, and the
-  // suffix check is case-sensitive; `pkg==1.0+a.zip` is a registry pin with a local version.
-  const hasSpecifier = /(?:===|==|~=|!=|<=|>=|<|>)/.test(noMarker);
-  if (isNonRegistrySpec(noMarker, false) || (!hasSpecifier && /\.(?:tgz|tar\.gz|zip|whl|tar)$/.test(noMarker))) return null;
+  if (!uv) {
+    if (isNonRegistrySpec(noMarker)) return null; // pip/pipx: any-case archive suffix is a local file
+  } else {
+    // uv treats an archive-looking token as a path only when it has no version specifier, and the
+    // suffix check is case-sensitive; `pkg==1.0+a.zip` is a registry pin with a local version.
+    const hasSpecifier = /(?:===|==|~=|!=|<=|>=|<|>)/.test(noMarker);
+    if (isNonRegistrySpec(noMarker, false) || (!hasSpecifier && /\.(?:tgz|tar\.gz|zip|whl|tar)$/.test(noMarker))) return null;
+  }
   const m = /^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(.*)$/.exec(noMarker);
   if (!m || !PY_NAME.test(m[1])) return null;
   const rest = m[2].replace(/\s+/g, '');
@@ -515,12 +519,12 @@ function parseUvxSpecifier(token: string): { name: string; spec: string | null }
   if (!token || isNonRegistrySpec(token)) return null;
   const at = token.indexOf('@');
   if (at > 0) {
-    const base = parsePythonRequirement(token.slice(0, at));
+    const base = parsePythonRequirement(token.slice(0, at), true);
     const ver = token.slice(at + 1);
     if (!base || !ver) return null;
     return { name: base.name, spec: ver === 'latest' ? null : `==${ver}` };
   }
-  return parsePythonRequirement(token);
+  return parsePythonRequirement(token, true);
 }
 
 const MAX_DEPTH = 3;
@@ -621,10 +625,10 @@ function npmRefs(installer: string, tokens: readonly string[], ctx: boolean | Re
   return out;
 }
 
-function pyRefs(installer: string, tokens: readonly string[], ctx: RefContext, uvStyle = false): PackageRef[] {
+function pyRefs(installer: string, tokens: readonly string[], ctx: RefContext, uvStyle = false, uv = uvStyle): PackageRef[] {
   const out: PackageRef[] = [];
   for (const [i, t] of tokens.entries()) {
-    const p = uvStyle ? parseUvxSpecifier(t) : parsePythonRequirement(t);
+    const p = uvStyle ? parseUvxSpecifier(t) : parsePythonRequirement(t, uv);
     if (p) out.push({ ecosystem: 'PyPI', name: p.name, spec: p.spec, installer, ...refFlags(ctx, i) });
   }
   return out;
@@ -786,13 +790,13 @@ function parseUv(rest: string[]): PackageRef[] {
   const pyCollect = (args: readonly string[]) => collectArgs(args, VALUE_FLAGS_UV, INDEX_FLAGS_PIP, new Set(), { classify: classifyPython });
   if (verb === 'add') {
     const a = pyCollect(after);
-    return pyRefs('uv add', a.positionals, ctxOf(a, first));
+    return pyRefs('uv add', a.positionals, ctxOf(a, first), false, true);
   }
   if (verb === 'pip') {
     const sec = firstWord(after, UV_SUB_VERBS);
     if (sec.at >= 0 && after[sec.at] === 'install') {
       const a = pyCollect(after.slice(sec.at + 1));
-      return pyRefs('uv pip install', a.positionals, ctxOf(a, first, sec));
+      return pyRefs('uv pip install', a.positionals, ctxOf(a, first, sec), false, true);
     }
     return [];
   }
@@ -804,7 +808,7 @@ function parseUv(rest: string[]): PackageRef[] {
         classify: classifyUvTool, extraPackageFlags: UV_EXTRA_PACKAGE_FLAGS,
       });
       const ctx = ctxOf(a, first, sec);
-      return pyRefs('uv tool install', a.positionals, ctx, true).concat(pyRefs('uv tool install', a.extras.flatMap(splitPackageList), ctx));
+      return pyRefs('uv tool install', a.positionals, ctx, true).concat(pyRefs('uv tool install', a.extras.flatMap(splitPackageList), ctx, false, true));
     }
   }
   return [];
@@ -824,9 +828,9 @@ function runnerRefs(installer: string, a: Positionals, pre: PreVerb[], uvStyle =
   // A later index flag may be an argument of an earlier command. In that case its
   // extras, like its selectors above, also need a public check.
   if (ctx.customIndex && ctx.publicCount && a.publicExtraCount) {
-    refs.push(...pyRefs(installer, expand(a.extras.slice(0, a.publicExtraCount)), { ...ctx, customIndex: false }));
+    refs.push(...pyRefs(installer, expand(a.extras.slice(0, a.publicExtraCount)), { ...ctx, customIndex: false }, false, true));
   }
-  return refs.concat(pyRefs(installer, expand(a.extras), { ...ctx, publicCount: 0 }));
+  return refs.concat(pyRefs(installer, expand(a.extras), { ...ctx, publicCount: 0 }, false, true));
 }
 
 function parseUvx(installer: string, rest: string[], pre: PreVerb[] = []): PackageRef[] {
