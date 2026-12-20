@@ -519,6 +519,16 @@ const CTRL = /[\x00-\x1f\x7f]/;
 describe('review item 1 — the MAL- check does not depend on the cap or the registry', () => {
   const decoys = ['a1', 'b2', 'c3', 'd4', 'e5', 'f6', 'g7', 'h8'];
 
+  it('keeps a custom selector twin without charging it against the eight public lookups', async () => {
+    const refs = parseInstallCommands(j('uvx', '--from=wheel-lib', '--future', 'app', '-i', 'https://private.example/simple', 'cmd'));
+    const rest = [...decoys.slice(0, 6), 'fresh-lib'].map(name => npmRef(name));
+    const { packages } = await vetPackages([...refs, ...rest], opts(fixtureWorld()));
+    expect(packages).toHaveLength(9);
+    expect(packages[1]).toMatchObject({ ref: { name: 'wheel-lib', customIndex: true }, status: 'unchecked' });
+    expect(packages[8]).toMatchObject({ ref: { name: 'fresh-lib' }, status: 'checked' });
+    expect(packages[8].findings.map(f => f.kind)).toContain('new-version');
+  });
+
   it('a MAL- package listed ninth is still malicious', async () => {
     const w = fixtureWorld();
     const cmd = j('npm', 'i', ...decoys, `${MAL_NAME}@1.0.3`);
@@ -2000,6 +2010,7 @@ describe('#1054 — runner boundaries and option families', () => {
 });
 
 it.each([
+  [j('uvx', '--from', 'wheel-lib==2.2.0', '-qp', '3.11', '--index-url', 'https://private.example/simple', 'cmd'), [['wheel-lib', true]]],
   [j('pipx', 'run', '--spec', 'evil-pkg', '-e', 'x', '--index-url', 'https://evil.example/simple', 'cmd'), [['evil-pkg', false], ['evil-pkg', true]]],
   [j('uvx', '--from', 'evil-pkg', '--zzz', 'x', '--index-url', 'https://evil.example/simple', 'run'), [['evil-pkg', false], ['evil-pkg', true]]],
   [j('pipx', 'run', '--spec=evil-pkg', '--future', 'one', '--index', 'https://evil.example/simple', 'cmd'), [['evil-pkg', false], ['evil-pkg', true]]],
