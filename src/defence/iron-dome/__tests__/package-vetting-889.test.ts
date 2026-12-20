@@ -519,6 +519,16 @@ const CTRL = /[\x00-\x1f\x7f]/;
 describe('review item 1 — the MAL- check does not depend on the cap or the registry', () => {
   const decoys = ['a1', 'b2', 'c3', 'd4', 'e5', 'f6', 'g7', 'h8'];
 
+  it('keeps a custom selector twin without charging it against the eight public lookups', async () => {
+    const refs = parseInstallCommands(j('uvx', '--from=wheel-lib', '--future', 'app', '-i', 'https://private.example/simple', 'cmd'));
+    const rest = [...decoys.slice(0, 6), 'fresh-lib'].map(name => npmRef(name));
+    const { packages } = await vetPackages([...refs, ...rest], opts(fixtureWorld()));
+    expect(packages).toHaveLength(9);
+    expect(packages[1]).toMatchObject({ ref: { name: 'wheel-lib', customIndex: true }, status: 'unchecked' });
+    expect(packages[8]).toMatchObject({ ref: { name: 'fresh-lib' }, status: 'checked' });
+    expect(packages[8].findings.map(f => f.kind)).toContain('new-version');
+  });
+
   it('a MAL- package listed ninth is still malicious', async () => {
     const w = fixtureWorld();
     const cmd = j('npm', 'i', ...decoys, `${MAL_NAME}@1.0.3`);
@@ -1887,4 +1897,139 @@ describe('#1054 B — the registry option classifies by its FINAL occurrence and
   ])('%s -> custom=%s', (command, expected) => {
     expect(custom(command)).toEqual([expected]);
   });
+});
+
+describe('#1054 — uv and pipx option and runner handling', () => {
+  const names = (command: string) => parseInstallCommands(command).map((r) => r.name);
+  it('parses version options without treating values as packages', () => {
+    const cases: Array<[string, string]> = [
+      [j('uv', 'pip', 'install', '--prerelease', 'allow', 'some-pkg'), '--prerelease'],
+      [j('uvx', '--exclude-newer', '2020-01-01', 'some-tool'), '--exclude-newer'],
+    ];
+    for (const [command, option] of cases) {
+      const refs = parseInstallCommands(command);
+      expect(refs).toHaveLength(1);
+      expect(refs[0].versionOption).toBe(option);
+    }
+    expect(parseInstallCommands(j('uv', 'pip', 'install', '--prerelease', 'allow', 'some-pkg')).map((r) => r.name)).toEqual(['some-pkg']);
+  });
+
+  it('runner options apply only before the command', () => {
+    expect(parseInstallCommands(j('uvx', 'evil-tool', '--from', 'clean-pkg')).map(tuple)).toEqual([['PyPI', 'evil-tool', null]]);
+    expect(parseInstallCommands(j('pipx', 'run', 'evil-tool', '--spec', 'clean-pkg')).map(tuple)).toEqual([['PyPI', 'evil-tool', null]]);
+    expect(parseInstallCommands(j('uvx', '--from', 'some-pkg==2.0', 'cmd')).map(tuple)).toEqual([['PyPI', 'some-pkg', '==2.0']]);
+  });
+
+  it('uv\'s -p (python) takes a value, so the package after it is the one vetted', () => {
+    expect(parseInstallCommands(j('uvx', '-p', '3.11', 'evil-tool')).map(tuple)).toEqual([['PyPI', 'evil-tool', null]]);
+  });
+
+  it('uv and pipx identify version options and ordinary switches', () => {
+    expect(parseInstallCommands(j('uv', 'pip', 'install', '--exclude-newer-package', 'some-pkg=2020-01-01', 'some-pkg')).map((r) => [r.name, r.versionOption])).toEqual([['some-pkg', '--exclude-newer-package']]);
+    expect(parseInstallCommands(j('pipx', 'install', '--pip-args=--pre', 'some-tool')).map((r) => [r.name, r.versionOption])).toEqual([['some-tool', '--pip-args']]);
+    // Controls: everyday options are recognised; short clusters too.
+    for (const command of [j('uv', 'pip', 'install', '--system', 'some-pkg'), j('uv', 'add', '--dev', 'some-pkg'), j('pipx', 'install', '-f', 'some-tool')]) {
+      expect({ command, refs: parseInstallCommands(command).map((r) => r.versionOption) }).toEqual({ command, refs: [undefined] });
+    }
+    // pipx -f is --force, not pip's --find-links: the package after it is vetted, on the public index.
+    expect(parseInstallCommands(j('pipx', 'install', '-f', 'some-tool'))[0].customIndex).toBeUndefined();
+  });
+  it('every runner form yields both candidates, each with the version unconfirmed', () => {
+    for (const [command, eco] of [
+      [j('uvx', '--future-option', 'VALUE', 'evil-pkg'), 'PyPI'],
+      [j('uv', 'tool', 'run', '--future-option', 'VALUE', 'evil-pkg'), 'PyPI'],
+      [j('pipx', 'run', '--future-option', 'VALUE', 'evil-pkg'), 'PyPI'],
+    ] as const) {
+      const refs = parseInstallCommands(command);
+      expect({ command, refs: refs.map((r) => [r.ecosystem, r.name, r.versionOption]) }).toEqual({
+        command, refs: [[eco, 'value', UNRECOGNISED_OPTION], [eco, 'evil-pkg', UNRECOGNISED_OPTION]],
+      });
+    }
+  });
+
+  it('an option after the ambiguous word cannot take the first candidate off the public path or drop it', () => {
+    expect(names(j('uvx', '--future-option', 'evil-pkg', '--from', 'clean-pkg', 'cmd'))).toEqual(['evil-pkg', 'clean-pkg']);
+    expect(names(j('uvx', '-p', '3.11', 'evil-tool', 'arg'))).toEqual(['evil-tool']);
+  });
+
+  it('uv: each value-taking version option before the verb, space form (already consumed; pinned)', () => {
+    for (const [flag, value] of [
+      ['--python-version', '3.8'], ['--only-binary', ':all:'], ['--platform', 'manylinux2014_x86_64'], ['--abi', 'cp38'],
+      ['--implementation', 'cp'], ['--prerelease', 'allow'], ['--exclude-newer', '2020-01-01'], ['--resolution', 'lowest'],
+      ['--fork-strategy', 'fewest'], ['--python-platform', 'linux'], ['--exclude-newer-package', 'a=2020-01-01'],
+    ]) {
+      for (const command of [
+        j('uv', 'pip', flag, value, 'install', 'evil-pkg'),
+        j('uv', flag, value, 'pip', 'install', 'evil-pkg'),
+        j('uv', flag, value, 'add', 'evil-pkg'),
+      ]) {
+        expect({ command, refs: parseInstallCommands(command).map((r) => [r.name, r.versionOption]) }).toEqual({ command, refs: [['evil-pkg', flag]] });
+      }
+    }
+  });
+
+});
+
+describe('#1054 — every runner candidate read before a later package option is kept', () => {
+  const names = (...parts: string[]) => parseInstallCommands(j(...parts)).map((r) => r.name);
+
+  it('the middle candidate is vetted too', () => {
+    expect(names('uvx', '--u1', 'v1', '--u2', 'evil-pkg', '--from', 'clean-pkg', 'cmd')).toEqual(['v1', 'evil-pkg', 'clean-pkg']);
+    expect(names('pipx', 'run', '--u1', 'v1', '--u2', 'evil-pkg', '--spec', 'clean-pkg', 'cmd')).toEqual(['v1', 'evil-pkg', 'clean-pkg']);
+  });
+
+  it('uv: --python-preference takes its value, and a short cluster ending in a value-taking letter is read both ways', () => {
+    expect(names('uvx', '--python-preference', 'system', '--from', 'evil-pkg', 'cmd')).toEqual(['evil-pkg']);
+    expect(names('uvx', '--python-preference', 'system', 'evil-pkg')).toEqual(['evil-pkg']);
+    expect(names('uvx', '-qp', '3.11', '--from', 'evil-pkg', 'cmd')).toContain('evil-pkg');
+    expect(names('uvx', '-qp', '3.11', 'evil-pkg', 'arg')).toContain('evil-pkg');
+  });
+});
+
+describe('#1054 — runner boundaries and option families', () => {
+  it('keeps the first candidate public and ignores options after the command or separator', () => {
+    for (const cmd of [j('uvx', '--future', 'one', '--index-url', 'https://private.example', 'two'),
+      j('pipx', 'run', '--', 'one', '--spec=two'), j('uv', 'tool', 'run', 'one', '--index-url', 'https://private.example')]) {
+      expect(parseInstallCommands(cmd)[0]).toMatchObject({ name: 'one' });
+      expect(parseInstallCommands(cmd)[0].customIndex).toBeUndefined();
+    }
+  });
+
+  it('pipx uses its own options and preserves version context across the verb', () => {
+    expect(parseInstallCommands(j('pipx', '--pip-args=--pre', 'run', '--spec=one==2', 'cmd'))[0])
+      .toMatchObject({ name: 'one', spec: '==2', versionOption: '--pip-args' });
+    expect(parseInstallCommands(j('pipx', 'install', '--platform', 'one', 'two')).map(r => [r.name, r.versionOption]))
+      .toEqual([['one', UNRECOGNISED_OPTION], ['two', UNRECOGNISED_OPTION]]);
+  });
+
+  it('splits uv --with lists outside extras and version ranges', async () => {
+    const { splitPackageList } = await import('../package-vetting.js');
+    expect(splitPackageList('a-pkg,evil-pkg')).toEqual(['a-pkg', 'evil-pkg']);
+    expect(splitPackageList(' a[security,socks]>=1, <2, b==1.0, ')).toEqual(['a[security,socks]>=1, <2', 'b==1.0']);
+  });
+});
+
+it.each([
+  [j('uvx', '--from', 'wheel-lib==2.2.0', '-qp', '3.11', '--index-url', 'https://private.example/simple', 'cmd'), [['wheel-lib', true]]],
+  [j('pipx', 'run', '--spec', 'evil-pkg', '-e', 'x', '--index-url', 'https://evil.example/simple', 'cmd'), [['evil-pkg', false], ['evil-pkg', true]]],
+  [j('uvx', '--from', 'evil-pkg', '--zzz', 'x', '--index-url', 'https://evil.example/simple', 'run'), [['evil-pkg', false], ['evil-pkg', true]]],
+  [j('pipx', 'run', '--spec=evil-pkg', '--future', 'one', '--index', 'https://evil.example/simple', 'cmd'), [['evil-pkg', false], ['evil-pkg', true]]],
+  [j('uvx', '--from=evil-pkg', '--future', 'app', '-i', 'https://evil.example/simple', 'cmd'), [['evil-pkg', false], ['evil-pkg', true]]],
+  [j('pipx', 'run', '--spec', 'evil-pkg', '--zzz', 'app', '-i', 'https://evil.example/simple', 'cmd'), [['evil-pkg', false], ['evil-pkg', true]]],
+  [j('uvx', '--from=evil-pkg', '--index-url', 'https://evil.example/simple', 'app'), [['evil-pkg', true]]],
+  [j('pipx', 'run', '--spec=evil-pkg', 'app', '--index-url', 'https://evil.example/simple'), [['evil-pkg', false]]],
+  [j('uvx', '--future', 'one', '--from=evil-pkg', '--index-url', 'https://evil.example/simple', 'app'), [['one', false], ['evil-pkg', true]]],
+  [j('uv', '--cache-dir', 'pip', 'pip', 'install', 'evil-pkg'), [['evil-pkg', false]]],
+  [j('uv', 'tool', '--cache-dir', 'run', 'run', 'evil-pkg'), [['evil-pkg', false]]],
+  [j('uv', '--directory', 'tool', 'tool', 'run', 'evil-pkg'), [['evil-pkg', false]]],
+  [j('uvx', '-qp', '3.11', '--index-url', 'https://evil.example/simple', 'black'), [['3-11', false], ['black', true]]],
+  [j('pipx', 'run', '--future', 'one', '--index', 'https://evil.example/simple', '--spec=black', 'cmd'), [['one', false], ['black', true]]],
+  [j('pipx', 'install', '--index', 'https://evil.example/simple', 'black'), [['black', true]]],
+  [j('pipx', 'install', '--ind=https://evil.example/simple', 'black'), [['black', true]]],
+  [j('pipx', 'install', '-fi', 'https://evil.example/simple', 'black'), [['black', true]]],
+  [j('uv', 'pip', 'install', '-qi', 'https://evil.example/simple', 'black'), [['black', true]]],
+  [j('uvx', '-qf', './links', 'black'), [['black', true]]],
+  [j('uv', '-qi', 'https://evil.example/simple', 'add', 'black'), [['black', true]]],
+] as const)('#1054 — keeps each candidate and its index: %s', (command, expected) => {
+  expect(parseInstallCommands(command).map(r => [r.name, !!r.customIndex])).toEqual(expected);
 });
