@@ -231,6 +231,40 @@ const VALUE_FLAGS_PIP = new Set([
   '--config-settings', '-C', '--default-index', '--index', '--index-strategy', '--resolution', '--with',
   '--project', '--directory', '--package', '--constraints', '--overrides',
 ]);
+const VALUE_FLAGS_UV = new Set([...VALUE_FLAGS_PIP,
+  // uv: `-p` is `--python`; selection options that take a value.
+  '-p', '--prerelease', '--exclude-newer',
+  // More value-taking options from pip 24 and uv 0.11 (`--help` of `pip install`,
+  // `uv pip install`, `uv add`, `uv tool run|install`, `uvx`), so their values are not read as packages.
+  ...('--allow-insecure-host --bounds --branch --build-constraints --color --config-file --config-setting '
+    + '--config-settings-package --default-timeout --env-file --exclude-newer-package --excludes --extra --fork-strategy '
+    + '--global-option --group --keyring-provider --link-mode --local-log --log-file --marker --no-binary-package '
+    + '--no-build-isolation-package --no-build-package --no-editable-package --no-install-package --no-sources-package '
+    + '--optional --pypi-url --python-platform --refresh-package --reinstall-package --report --requirements --rev '
+    + '--root-user-action --script --source --source-dir --source-directory --tag --torch-backend --upgrade-group '
+    + '--upgrade-package --use-deprecated --use-feature --with-editable --with-requirements '
+    + '-P -b -m').split(' '),
+  // uv's global `--python-preference <only-managed|managed|system|only-system>`.
+  '--python-preference',
+]);
+/** pipx's own value-taking options (its `-f` is `--force` and its `-e` is `--editable`, both switches). */
+const VALUE_FLAGS_PIPX = new Set(['--suffix', '--python', '--index-url', '-i', '--pip-args', '--spec', '--backend']);
+/** uv reads `--with a,b` as two packages; a comma inside one requirement (`a>=1,<2`) is followed by a version operator. */
+export const splitPackageList = (value: string): string[] => {
+  // A comma separates two packages only outside an extras list (`requests[security,socks]`) and when
+  // no version operator follows it (`a>=1,<2`, also `a >= 1, < 2`).
+  const out: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < value.length; i++) {
+    const c = value[i];
+    if (c === '[') depth++;
+    else if (c === ']') depth = Math.max(0, depth - 1);
+    else if (c === ',' && depth === 0 && !/^\s*[<>=!~]/.test(value.slice(i + 1))) { out.push(value.slice(start, i)); start = i + 1; }
+  }
+  out.push(value.slice(start));
+  return out.map((x) => x.trim()).filter(Boolean);
+};
 const INDEX_FLAGS_NPM = new Set(['--registry']);
 /** npm config keys (as {@link parseNpmArgv} canonicalises them) that select the version: `--tag`, `--before` (and its aliases), … */
 const NPM_VERSION_KEYS = new Set(['tag', 'before', 'include-staged', 'resolution-mode', 'userconfig', 'globalconfig']);
@@ -241,6 +275,74 @@ const NPM_VERSION_KEYS = new Set(['tag', 'before', 'include-staged', 'resolution
 export const UNRECOGNISED_OPTION = 'an option this check does not recognise';
 const INDEX_FLAGS_PIP = new Set(['-i', '--index-url', '--extra-index-url', '--default-index', '--index', '-f', '--find-links']);
 
+const VERSION_FLAGS_PIP = new Set([
+  '--pre', '--prerelease', '--exclude-newer', '--exclude-newer-package', '--resolution', '--fork-strategy', '--only-binary',
+  '--prefer-binary', '--python-version', '--platform', '--abi', '--implementation', '--python-platform', '--pip-args',
+]);
+
+// uv uses pip-style options as well as its own; pipx only accepts its own switches.
+const PY_KNOWN = new Set([
+  ...VALUE_FLAGS_UV, ...VERSION_FLAGS_PIP,
+  ...('--active --all-extras --break-system-packages --check-build-dependencies --compile --compile-bytecode '
+    + '--debug --dev --disable-pip-version-check --dry-run --exact --force --force-reinstall --from --frozen '
+    + '--help --ignore-installed --ignore-requires-python --isolated --lfs --locked --managed-python '
+    + '--no-break-system-packages --no-build --no-build-isolation --no-cache --no-cache-dir --no-clean --no-color '
+    + '--no-compile --no-config --no-dependencies --no-deps --no-editable --no-env-file --no-index --no-input '
+    + '--no-install-local --no-install-project --no-install-workspace --no-managed-python --no-progress '
+    + '--no-python-downloads --no-python-version-warning --no-sources --no-sync --no-use-pep517 --no-user '
+    + '--no-verify-hashes --no-warn-conflicts --no-warn-script-location --no-workspace --offline --quiet '
+    + '--raw --refresh --reinstall --require-hashes --require-venv --require-virtualenv --strict --system '
+    + '--system-certs --upgrade --use-pep517 --user --verbose --version --workspace --preview --no-preview '
+    + '--native-tls -I -U -V -h -n -q -v').split(' '),
+]);
+
+const PIPX_KNOWN = new Set([
+  ...VALUE_FLAGS_PIPX,
+  ...('--include-deps --fetch-missing-python --editable '
+    + '--system-site-packages --global --path --pypackages --force --verbose --quiet --help --version '
+    + '--no-cache --install-deps').split(' '),
+  ...'-f -e -v -q -h'.split(' '),
+]);
+
+interface OptionClass {
+  version?: string;
+  unknown?: boolean;
+  maybeValue?: boolean;
+}
+type Classify = (word: string) => OptionClass;
+
+/**
+ * A `-abc` cluster of single-letter options is known when each letter is (up to a value-taking one).
+ * When the value-taking letter is the LAST one (`-qp 3.12`) its value may be the next word: read
+ * both ways to avoid losing a command candidate. An attached value ends the cluster.
+ */
+function shortCluster(word: string, known: ReadonlySet<string>, valueFlags: ReadonlySet<string>): OptionClass {
+  for (let n = 1; n < word.length; n++) {
+    const f = `-${word[n]}`;
+    if (!known.has(f)) return { unknown: true };
+    if (valueFlags.has(f)) return n === word.length - 1 ? { maybeValue: true } : {};
+  }
+  return {};
+}
+
+function classifyPipx(word: string): OptionClass {
+  const flag = word.split('=')[0];
+  // `--editable` / `-e` is a switch on `pipx install`, but its path is what the project is: the word after it is read both ways.
+  if (flag === '--editable' || flag === '-e') return { maybeValue: true };
+  if (VERSION_FLAGS_PIP.has(flag) && PIPX_KNOWN.has(flag)) return { version: flag };
+  if (PIPX_KNOWN.has(flag)) return {};
+  if (/^-[^-]/.test(flag)) return shortCluster(flag, PIPX_KNOWN, VALUE_FLAGS_PIPX);
+  return { unknown: true };
+}
+
+function classifyPython(word: string): OptionClass {
+  const flag = word.split('=')[0];
+  if (VERSION_FLAGS_PIP.has(flag)) return { version: flag };
+  if (PY_KNOWN.has(flag)) return {};
+  if (/^-[^-]/.test(flag)) return shortCluster(flag, PY_KNOWN, VALUE_FLAGS_UV);
+  return { unknown: true };
+}
+
 interface Positionals {
   positionals: string[];
   /** Values given to -p/--package style flags. */
@@ -248,18 +350,42 @@ interface Positionals {
   customIndex: boolean;
   /** `-r file` style inputs the vetting cannot resolve. */
   fileInputs: boolean;
+  /** The first version-selection option seen (see {@link PackageRef.versionOption}). */
+  versionOption?: string;
 }
 
-function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, indexFlags: ReadonlySet<string>, pkgFlags: ReadonlySet<string>): Positionals {
+interface CollectOptions {
+  /** How an option word bears on version selection (see {@link PackageRef.versionOption}). */
+  classify?: Classify;
+  /** A runner stops at the first unambiguous command word. */
+  stopAtFirstPositional?: boolean;
+}
+
+function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, indexFlags: ReadonlySet<string>, pkgFlags: ReadonlySet<string>, opts: CollectOptions = {}): Positionals {
   const out: Positionals = { positionals: [], packageFlags: [], customIndex: false, fileInputs: false };
+  /** The previous word was an option that may or may not have taken this word as its value. */
+  let mayBeValue = false;
+  let sawPossibleCommand = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '--') { out.positionals.push(...args.slice(i + 1)); break; }
+    if (a === '--') {
+      // Runner form: only the word after `--` is the command; the rest are its arguments.
+      if (!opts.stopAtFirstPositional) out.positionals.push(...args.slice(i + 1));
+      else if (!out.packageFlags.length && i + 1 < args.length) out.positionals.push(args[i + 1]);
+      break;
+    }
+    const followsAmbiguous = mayBeValue;
+    mayBeValue = false;
     if (a.startsWith('-') && a !== '-') {
       const eq = a.indexOf('=');
       const flag = eq > 0 ? a.slice(0, eq) : a;
       const inlineValue = eq > 0 ? a.slice(eq + 1) : undefined;
-      if (indexFlags.has(flag)) out.customIndex = true;
+      // Runner form, past an ambiguous command word: in the reading where that word IS the command
+      // this option belongs to the program it runs, so it may not move that package off the public path.
+      if (indexFlags.has(flag) && !sawPossibleCommand) out.customIndex = true;
+      const cls = opts.classify?.(a);
+      if (cls?.version) out.versionOption ??= cls.version;
+      else if (cls?.unknown) out.versionOption ??= UNRECOGNISED_OPTION;
       if (flag === '-r' || flag === '--requirement' || flag === '-e' || flag === '--editable') out.fileInputs = true;
       if (pkgFlags.has(flag)) {
         const v = inlineValue ?? args[i + 1];
@@ -269,10 +395,39 @@ function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, i
       }
       // Short flag with attached value: -wfoo / -rreq.txt (only for the value-taking shorts).
       if (inlineValue === undefined && valueFlags.has(flag)) i++;
+      else if (inlineValue === undefined && (cls?.unknown || cls?.maybeValue)) mayBeValue = true;
       continue;
     }
-    out.positionals.push(a);
+    // A runner's --from/--spec makes subsequent positionals program names, not packages.
+    // Keep earlier ambiguous candidates: the selector could be an argument to that program.
+    if (!opts.stopAtFirstPositional || !out.packageFlags.length) out.positionals.push(a);
+    if (opts.stopAtFirstPositional) {
+      if (!followsAmbiguous) break;
+      sawPossibleCommand = true;
+    }
   }
+  return out;
+}
+
+/** Skip option values before each verb, retaining index and version context. */
+interface PreVerb { at: number; preIndex: boolean; versionOption?: string }
+function scanPreVerb(args: readonly string[], valueFlags: ReadonlySet<string>, indexFlags: ReadonlySet<string>, classify: Classify, verbs: ReadonlySet<string>): PreVerb {
+  let i = 0;
+  const out: PreVerb = { at: -1, preIndex: false };
+  while (i < args.length && args[i].startsWith('-')) {
+    const flag = args[i].split('=')[0];
+    if (indexFlags.has(flag)) out.preIndex = true;
+    const cls = classify(args[i]);
+    if (cls.version) out.versionOption ??= cls.version;
+    else if (cls.unknown) out.versionOption ??= UNRECOGNISED_OPTION;
+    // Before the verb no option takes a verb word as its value: an option read as a value-taker
+    // that is followed by the verb is read as a switch, so the install after it is still seen.
+    const takesNext = !args[i].includes('=') && i + 1 < args.length && !verbs.has(args[i + 1])
+      && (valueFlags.has(args[i])
+        || ((cls.unknown === true || cls.maybeValue === true) && !args[i + 1].startsWith('-')));
+    i += takesNext ? 2 : 1;
+  }
+  out.at = i < args.length ? i : -1;
   return out;
 }
 
@@ -408,13 +563,25 @@ function npmRefs(installer: string, tokens: readonly string[], ctx: boolean | Re
   return out;
 }
 
-function pyRefs(installer: string, tokens: readonly string[], customIndex: boolean, uvStyle = false): PackageRef[] {
+function pyRefs(installer: string, tokens: readonly string[], ctx: RefContext, uvStyle = false): PackageRef[] {
   const out: PackageRef[] = [];
   for (const t of tokens) {
     const p = uvStyle ? parseUvxSpecifier(t) : parsePythonRequirement(t);
-    if (p) out.push({ ecosystem: 'PyPI', name: p.name, spec: p.spec, installer, ...(customIndex ? { customIndex } : {}) });
+    if (p) out.push({ ecosystem: 'PyPI', name: p.name, spec: p.spec, installer, ...refFlags(ctx) });
   }
   return out;
+}
+
+function refFlags(ctx: RefContext): Pick<PackageRef, 'customIndex' | 'versionOption'> {
+  return { ...(ctx.customIndex ? { customIndex: true } : {}), ...(ctx.versionOption ? { versionOption: ctx.versionOption } : {}) };
+}
+
+/** Merge what was seen before the verb(s) with what the argument list itself carries. */
+function ctxOf(a: Positionals, ...pre: PreVerb[]): RefContext {
+  return {
+    customIndex: a.customIndex || pre.some((p) => p.preIndex),
+    versionOption: pre.map((p) => p.versionOption).find(Boolean) ?? a.versionOption,
+  };
 }
 
 /**
@@ -535,70 +702,67 @@ function parsePip(bin: string, rest: string[]): PackageRef[] {
   }
   if (!PIP_VERBS.has(rest[i] ?? '')) return [];
   const a = collectArgs(rest.slice(i + 1), VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set());
-  return pyRefs(`${bin} install`, a.positionals, a.customIndex || preIndex);
+  return pyRefs(`${bin} install`, a.positionals, { customIndex: a.customIndex || preIndex });
 }
 
-/** Index of the first non-flag word, skipping the values of value-taking flags; also reports an index flag seen before it. */
-function firstWord(args: readonly string[], valueFlags: ReadonlySet<string>, indexFlags: ReadonlySet<string>): { at: number; preIndex: boolean } {
-  let i = 0;
-  let preIndex = false;
-  while (i < args.length && args[i].startsWith('-')) {
-    if (indexFlags.has(args[i].split('=')[0])) preIndex = true;
-    i += valueFlags.has(args[i]) && !args[i].includes('=') ? 2 : 1;
-  }
-  return { at: i < args.length ? i : -1, preIndex };
+/** Index of the first non-flag word, skipping the values of value-taking flags; also reports index / version options seen before it. */
+function firstWord(args: readonly string[], verbs: ReadonlySet<string>): PreVerb {
+  return scanPreVerb(args, VALUE_FLAGS_UV, INDEX_FLAGS_PIP, classifyPython, verbs);
 }
+
+const UV_VERBS = new Set(['add', 'pip', 'tool']);
+const UV_SUB_VERBS = new Set(['install', 'run']);
 
 function parseUv(rest: string[]): PackageRef[] {
-  const first = firstWord(rest, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP);
+  const first = firstWord(rest, UV_VERBS);
   if (first.at < 0) return [];
   const verb = rest[first.at];
   const after = rest.slice(first.at + 1);
+  const pyCollect = (args: readonly string[]) => collectArgs(args, VALUE_FLAGS_UV, INDEX_FLAGS_PIP, new Set(), { classify: classifyPython });
   if (verb === 'add') {
-    const a = collectArgs(after, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set());
-    return pyRefs('uv add', a.positionals, a.customIndex || first.preIndex);
+    const a = pyCollect(after);
+    return pyRefs('uv add', a.positionals, ctxOf(a, first));
   }
   if (verb === 'pip') {
-    const sec = firstWord(after, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP);
+    const sec = firstWord(after, UV_SUB_VERBS);
     if (sec.at >= 0 && after[sec.at] === 'install') {
-      const a = collectArgs(after.slice(sec.at + 1), VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set());
-      return pyRefs('uv pip install', a.positionals, a.customIndex || first.preIndex || sec.preIndex);
+      const a = pyCollect(after.slice(sec.at + 1));
+      return pyRefs('uv pip install', a.positionals, ctxOf(a, first, sec));
     }
     return [];
   }
   if (verb === 'tool') {
-    const sec = firstWord(after, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP);
-    const pre = first.preIndex || sec.preIndex;
-    if (sec.at >= 0 && after[sec.at] === 'run') return parseUvx('uv tool run', after.slice(sec.at + 1), pre);
+    const sec = firstWord(after, UV_SUB_VERBS);
+    if (sec.at >= 0 && after[sec.at] === 'run') return parseUvx('uv tool run', after.slice(sec.at + 1), [first, sec]);
     if (sec.at >= 0 && after[sec.at] === 'install') {
-      const a = collectArgs(after.slice(sec.at + 1), VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set());
-      return pyRefs('uv tool install', a.positionals, a.customIndex || pre, true);
+      const a = pyCollect(after.slice(sec.at + 1));
+      return pyRefs('uv tool install', a.positionals, ctxOf(a, first, sec), true);
     }
   }
   return [];
 }
 
-function parseUvx(installer: string, rest: string[], preIndex = false): PackageRef[] {
-  const a = collectArgs(rest, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set(['--from']));
-  const custom = a.customIndex || preIndex;
-  if (a.packageFlags.length) return pyRefs(installer, a.packageFlags, custom, true);
-  return a.positionals.length ? pyRefs(installer, [a.positionals[0]], custom, true) : [];
+function parseUvx(installer: string, rest: string[], pre: PreVerb[] = []): PackageRef[] {
+  const a = collectArgs(rest, VALUE_FLAGS_UV, INDEX_FLAGS_PIP, new Set(['--from']), { classify: classifyPython, stopAtFirstPositional: true });
+  return pyRefs(installer, [...a.positionals, ...a.packageFlags], ctxOf(a, ...pre), true);
 }
 
+const PIPX_VERBS = new Set(['install', 'run']);
+const INDEX_FLAGS_PIPX = new Set(['-i', '--index-url']);
+
 function parsePipx(rest: string[]): PackageRef[] {
-  const f = firstWord(rest, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP);
+  const f = scanPreVerb(rest, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, classifyPipx, PIPX_VERBS);
   if (f.at < 0) return [];
   const verb = rest[f.at];
   const after = rest.slice(f.at + 1);
   if (verb === 'install') {
-    const a = collectArgs(after, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set());
-    return pyRefs('pipx install', a.positionals.slice(0, 1), a.customIndex || f.preIndex);
+    const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(), { classify: classifyPipx });
+    return pyRefs('pipx install', a.positionals, ctxOf(a, f));
   }
   if (verb === 'run') {
-    const a = collectArgs(after, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set(['--spec']));
-    const custom = a.customIndex || f.preIndex;
-    if (a.packageFlags.length) return pyRefs('pipx run', a.packageFlags, custom);
-    return a.positionals.length ? pyRefs('pipx run', [a.positionals[0]], custom) : [];
+    const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(['--spec']), { classify: classifyPipx, stopAtFirstPositional: true });
+    const ctx = ctxOf(a, f);
+    return pyRefs('pipx run', [...a.positionals, ...a.packageFlags], ctx);
   }
   return [];
 }
