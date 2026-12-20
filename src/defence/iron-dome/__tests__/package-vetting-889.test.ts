@@ -2152,3 +2152,30 @@ describe('#1054 — uv pip install / uv add keep the tool-only flags unrecognise
     }
   });
 });
+
+describe('#1054 — option values are Python requirements, and pipx --preinstall has its own pip context', () => {
+  const GIT = 'named-git-dep @ git+https://example.com/org/repo.git';
+  const refsOf = (...parts: string[]) => parseInstallCommands(j(...parts)).map((r) => [r.name, r.spec, !!r.customIndex]);
+
+  it('a named direct reference in an extra yields no ref (runner and install paths)', () => {
+    expect(refsOf('uvx', '--with', `"${GIT}"`, 'some-tool')).toEqual([['some-tool', null, false]]);
+    expect(refsOf('uv', 'tool', 'install', 'some-tool', '--with', `"${GIT}"`)).toEqual([['some-tool', null, false]]);
+    expect(refsOf('uv', 'tool', 'install', 'some-tool', '--with', `"${GIT},evil-pkg==1.0"`).map((r) => r[0])).not.toContain('named-git-dep');
+  });
+
+  it('pipx --preinstall: a default-index preinstall is not marked custom by the main install index flag', () => {
+    expect(refsOf('pipx', 'install', '--index-url', 'https://private.example/simple', '--preinstall', 'evil-pkg', 'some-tool'))
+      .toEqual([['some-tool', null, true], ['evil-pkg', null, false]]);
+    expect(refsOf('pipx', 'install', '-i', 'https://private.example/simple', 'some-tool', '--preinstall', 'evil-pkg'))
+      .toEqual([['some-tool', null, true], ['evil-pkg', null, false]]);
+  });
+
+  it('pipx --preinstall: an environment index override still applies', () => {
+    expect(parseInstallCommands('PIP_INDEX_URL=https://private.example/simple pipx install --preinstall evil-pkg some-tool').map((r) => !!r.customIndex))
+      .toEqual([true, true]);
+  });
+
+  it('pipx --pre (abbreviation of --preinstall) is not read as pip --pre', () => {
+    expect(parseInstallCommands(j('pipx', 'install', '--pre', 'evil-pkg', 'some-tool')).map((r) => r.versionOption)).toEqual([undefined, undefined]);
+  });
+});
