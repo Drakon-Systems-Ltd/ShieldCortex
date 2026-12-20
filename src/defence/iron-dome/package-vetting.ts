@@ -552,14 +552,34 @@ export function parseInstallCommands(command: string, depth = 0): PackageRef[] {
 }
 
 /** What the options around a package name say about where and how it is resolved. */
-interface RefContext { customIndex: boolean; publicCount?: number; versionOption?: string }
+interface RefContext {
+  customIndex: boolean;
+  publicCount?: number;
+  versionOption?: string;
+  /** A registry option appeared on this invocation (any value, any spelling the installer's own parser reads). */
+  registryOption?: boolean;
+}
+
+/**
+ * Refs whose invocation carried a registry option, as the installer parser read it (not a second scan
+ * of the raw words). Kept off {@link PackageRef} so the exported shape is unchanged; refs are never copied.
+ */
+const REGISTRY_OPTION_REFS = new WeakSet<PackageRef>();
+
+/** Whether the invocation that produced `ref` carried a registry option, read by its own parser. Parsed refs only. */
+export function registryOptionSeen(ref: PackageRef): boolean {
+  return REGISTRY_OPTION_REFS.has(ref);
+}
 
 function npmRefs(installer: string, tokens: readonly string[], ctx: boolean | RefContext): PackageRef[] {
-  const { customIndex, versionOption } = typeof ctx === 'boolean' ? { customIndex: ctx, versionOption: undefined } : ctx;
+  const { customIndex, versionOption, registryOption } = typeof ctx === 'boolean' ? { customIndex: ctx, versionOption: undefined, registryOption: ctx } : ctx;
   const out: PackageRef[] = [];
   for (const t of tokens) {
     const p = parseNpmSpecifier(t);
-    if (p) out.push({ ecosystem: 'npm', name: p.name, spec: p.spec, installer, ...(customIndex ? { customIndex } : {}), ...(versionOption ? { versionOption } : {}) });
+    if (!p) continue;
+    const ref: PackageRef = { ecosystem: 'npm', name: p.name, spec: p.spec, installer, ...(customIndex ? { customIndex } : {}), ...(versionOption ? { versionOption } : {}) };
+    if (registryOption) REGISTRY_OPTION_REFS.add(ref);
+    out.push(ref);
   }
   return out;
 }
@@ -612,17 +632,19 @@ function replacesPublicRegistry(value: string): boolean {
  */
 function npmContext(p: NpmArgv): RefContext & { packages: string[] } {
   let customIndex = false;
+  let registryOption = false;
   let selected: string | undefined;
   let unknown = false;
   const packages: string[] = [];
   for (const o of p.options) {
     if (!o.known) { unknown = true; continue; }
+    if (o.key === 'registry') registryOption = true;
     // The FINAL occurrence decides: a negated (`--no-registry`) or empty one supplies no URL, so it is not custom.
     if (o.key === 'registry') customIndex = !o.negated && !!o.value && replacesPublicRegistry(o.value);
     if (NPM_VERSION_KEYS.has(o.key)) selected ??= `--${o.key}`;
     if (o.key === 'package' && o.value) packages.push(o.value);
   }
-  return { customIndex, versionOption: selected ?? (unknown ? UNRECOGNISED_OPTION : undefined), packages };
+  return { customIndex, registryOption, versionOption: selected ?? (unknown ? UNRECOGNISED_OPTION : undefined), packages };
 }
 
 /**
@@ -685,16 +707,18 @@ function parseNpmFamily(bin: string, rest: string[]): PackageRef[] {
   // `yarn install` / `pnpm install` / `npm ci` take no packages; `yarn add` does.
   if (bin === 'yarn' && verb !== 'add') return [];
   const a = collectArgs(after, VALUE_FLAGS_NPM, INDEX_FLAGS_NPM, new Set());
-  return npmRefs(`${bin} ${verb}`, a.positionals, a.customIndex || preIndex);
+  const seen = a.customIndex || preIndex; // the flag scan above and collectArgs record presence, not the value
+  return npmRefs(`${bin} ${verb}`, a.positionals, { customIndex: seen, registryOption: seen });
 }
 
 function parseNpx(installer: string, rest: string[], preIndex = false): PackageRef[] {
   const a = collectArgs(rest, VALUE_FLAGS_NPM, INDEX_FLAGS_NPM, new Set(['-p', '--package']));
-  const custom = a.customIndex || preIndex;
+  const seen = a.customIndex || preIndex;
+  const ctx = { customIndex: seen, registryOption: seen };
   // With -p/--package the positionals are the command to run, not packages.
-  if (a.packageFlags.length) return npmRefs(installer, a.packageFlags, custom);
+  if (a.packageFlags.length) return npmRefs(installer, a.packageFlags, ctx);
   // Everything after the first positional belongs to the executed command.
-  return a.positionals.length ? npmRefs(installer, [a.positionals[0]], custom) : [];
+  return a.positionals.length ? npmRefs(installer, [a.positionals[0]], ctx) : [];
 }
 
 function parsePip(bin: string, rest: string[]): PackageRef[] {
