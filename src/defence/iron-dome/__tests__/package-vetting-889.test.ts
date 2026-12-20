@@ -2003,7 +2003,7 @@ it.each([
   [j('uv', '--cache-dir', 'pip', 'pip', 'install', 'evil-pkg'), [['evil-pkg', false]]],
   [j('uv', 'tool', '--cache-dir', 'run', 'run', 'evil-pkg'), [['evil-pkg', false]]],
   [j('uv', '--directory', 'tool', 'tool', 'run', 'evil-pkg'), [['evil-pkg', false]]],
-  [j('uvx', '-qp', '3.11', '--index-url', 'https://evil.example/simple', 'black'), [['3.11', false], ['black', true]]],
+  [j('uvx', '-qp', '3.11', '--index-url', 'https://evil.example/simple', 'black'), [['3-11', false], ['black', true]]],
   [j('pipx', 'run', '--future', 'one', '--index', 'https://evil.example/simple', '--spec=black', 'cmd'), [['one', false], ['black', true]]],
   [j('pipx', 'install', '--index', 'https://evil.example/simple', 'black'), [['black', true]]],
   [j('pipx', 'install', '--ind=https://evil.example/simple', 'black'), [['black', true]]],
