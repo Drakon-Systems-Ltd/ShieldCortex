@@ -463,11 +463,11 @@ function scanPreVerb(args: readonly string[], valueFlags: ReadonlySet<string>, i
 }
 
 /** A positional that is not a registry name: path, URL, git, tarball, workspace/alias protocol. */
-function isNonRegistrySpec(s: string): boolean {
+function isNonRegistrySpec(s: string, archiveSuffix = true): boolean {
   return (
     s === '.' || s === '..' || s.startsWith('./') || s.startsWith('../') || s.startsWith('/') || s.startsWith('~')
     || /^[a-z][a-z0-9+.-]*:/i.test(s) // file:, git+https:, github:, http(s):, npm:, workspace:, link:
-    || /\.(?:tgz|tar\.gz|zip|whl|tar)$/i.test(s)
+    || (archiveSuffix && /\.(?:tgz|tar\.gz|zip|whl|tar)$/i.test(s))
     || (/^[^@][^/]*\/[^/]+$/.test(s) && !s.startsWith('@')) // user/repo github shorthand
   );
 }
@@ -498,7 +498,11 @@ export function parsePythonRequirement(token: string): { name: string; spec: str
   // Classify on the requirement portion only: an environment marker (after the first `;`) may carry
   // quoted literals such as `extra == "a@b"` that are not a direct reference.
   const noMarker = token.split(';')[0].trim();
-  if (!noMarker || isNonRegistrySpec(noMarker) || noMarker.includes('@')) return null;
+  if (!noMarker || noMarker.includes('@')) return null;
+  // uv treats an archive-looking token as a path only when it has no version specifier, and the
+  // suffix check is case-sensitive; `pkg==1.0+a.zip` is a registry pin with a local version.
+  const hasSpecifier = /(?:===|==|~=|!=|<=|>=|<|>)/.test(noMarker);
+  if (isNonRegistrySpec(noMarker, false) || (!hasSpecifier && /\.(?:tgz|tar\.gz|zip|whl|tar)$/.test(noMarker))) return null;
   const m = /^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(.*)$/.exec(noMarker);
   if (!m || !PY_NAME.test(m[1])) return null;
   const rest = m[2].replace(/\s+/g, '');
