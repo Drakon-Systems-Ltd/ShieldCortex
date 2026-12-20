@@ -2259,4 +2259,35 @@ describe('#1291 — MCP env must not take a publicly vetted install off the publ
     expect(custom({ command: 'bash', args: ['-c', 'npx --registry=https://registry.example.invalid/ -y fixture-tool@1.0.0'], env: { npm_config_registry: pub } })).toEqual([true]);
     expect(custom({ command: 'npx', args: ['-y', 'fixture-tool'], env })).toEqual([true]);
   });
+
+  it('fix round 3: a quoted or escaped registry option inside a shell string is read like the parser reads it', async () => {
+    const env = { npm_config_registry: 'https://registry.example.invalid/' };
+    const pub = 'https://registry.npmjs.org/';
+    const pkg = `${MAL_NAME}@1.0.3`;
+    const spellings = [
+      `npx '--registry=${pub}' -y ${pkg}`,
+      `npx "--registry=${pub}" -y ${pkg}`,
+      `npx "--registry" ${pub} -y ${pkg}`,
+      `npx \\--registry=${pub} -y ${pkg}`,
+      `npx --'registry'=${pub} -y ${pkg}`,
+      `npx --re""gistry=${pub} -y ${pkg}`,
+    ];
+    for (const sh of ['bash', 'sh']) {
+      for (const s of spellings) {
+        expect(custom({ command: sh, args: ['-c', s], env })).toEqual([false]);
+        const out = await vetMcpServers([{ name: 'x', entry: { command: sh, args: ['-c', s], env } }], { ...opts(fixtureWorld()), minAgeDays: 0 });
+        expect(out).toHaveLength(1);
+        expect(out[0]).toMatchObject({ name: 'x', malicious: true });
+      }
+    }
+    const lc = await vetMcpServers([{ name: 'x', entry: { command: 'bash', args: ['-lc', `npx "--registry=${pub}" -y ${pkg}`], env } }], { ...opts(fixtureWorld()), minAgeDays: 0 });
+    expect(lc[0]).toMatchObject({ malicious: true });
+    // controls: a quoted private CLI registry, env alone and the plain forms behave as before
+    const priv = 'https://registry.example.invalid/';
+    expect(custom({ command: 'bash', args: ['-c', `npx '--registry=${priv}' -y ${pkg}`], env: { npm_config_registry: pub } })).toEqual([true]);
+    expect(custom({ command: 'bash', args: ['-c', `npx --'registry'=${priv} -y ${pkg}`], env: { npm_config_registry: pub } })).toEqual([true]);
+    expect(custom({ command: 'bash', args: ['-c', `npx -y ${pkg}`], env })).toEqual([true]);
+    expect(custom({ command: 'bash', args: ['-c', `npx --registry=${pub} -y ${pkg}`], env })).toEqual([false]);
+    expect(custom({ command: 'npx', args: [`--registry=${pub}`, '-y', pkg], env })).toEqual([false]);
+  });
 });
