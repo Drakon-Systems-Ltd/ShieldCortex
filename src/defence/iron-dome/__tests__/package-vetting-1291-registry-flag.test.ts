@@ -21,8 +21,11 @@ describe('#1291 s1 — parser-owned registry-option flag', () => {
     expect(seen(parseMcpServerEntry({ command: 'npx', args: ['--NO-registry', '-y', pkg] }))).toEqual([true]);
   });
 
-  it('--no-no-registry: asserts whatever the parser yields (no refs, so nothing carries a flag)', () => {
-    expect(parseInstallCommands(`npx --no-no-registry -y ${pkg}`)).toEqual([]);
+  it('--no-no-registry: the parser still resolves it to the registry option (negated), so the flag is set', () => {
+    // Observed: one ref is produced (not zero) and parseNpmArgv reads the key as `registry`, negated.
+    const refs = parseInstallCommands(`npx --no-no-registry -y ${pkg}`);
+    expect(refs).toHaveLength(1);
+    expect(seen(refs)).toEqual([true]);
   });
 
   it('is set through npm exec and npm install', () => {
