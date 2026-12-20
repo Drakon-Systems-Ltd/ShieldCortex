@@ -232,7 +232,9 @@ const VALUE_FLAGS_PIP = new Set([
   '--project', '--directory', '--package', '--constraints', '--overrides',
 ]);
 const UV_EXTRA_PACKAGE_FLAGS = new Set(['--with', '-w', '--with-executables-from']);
-const VALUE_FLAGS_UV = new Set([...VALUE_FLAGS_PIP, ...UV_EXTRA_PACKAGE_FLAGS,
+// Only `uv tool install|run` / `uvx` define these; on `uv pip install` / `uv add` they stay unrecognised, as before.
+const UV_TOOL_ONLY_FLAGS = ['-w', '--with-executables-from'];
+const VALUE_FLAGS_UV = new Set([...VALUE_FLAGS_PIP,
   // uv: `-p` is `--python`; selection options that take a value.
   '-p', '--prerelease', '--exclude-newer',
   // More value-taking options from pip 24 and uv 0.11 (`--help` of `pip install`,
@@ -301,6 +303,9 @@ const PY_KNOWN = new Set([
     + '--native-tls -I -U -V -h -n -q -v').split(' '),
 ]);
 
+const VALUE_FLAGS_UV_TOOL = new Set([...VALUE_FLAGS_UV, ...UV_TOOL_ONLY_FLAGS]);
+const PY_KNOWN_TOOL = new Set([...PY_KNOWN, ...UV_TOOL_ONLY_FLAGS]);
+
 const PIPX_KNOWN = new Set([
   ...VALUE_FLAGS_PIPX,
   ...('--include-deps --fetch-missing-python --editable '
@@ -342,13 +347,17 @@ function classifyPipx(word: string): OptionClass {
   return { unknown: true };
 }
 
-function classifyPython(word: string): OptionClass {
-  const flag = word.split('=')[0];
-  if (VERSION_FLAGS_PIP.has(flag)) return { version: flag };
-  if (PY_KNOWN.has(flag)) return {};
-  if (/^-[^-]/.test(flag)) return shortCluster(flag, PY_KNOWN, VALUE_FLAGS_UV);
-  return { unknown: true };
+function classifyWith(known: ReadonlySet<string>, valueFlags: ReadonlySet<string>): Classify {
+  return (word) => {
+    const flag = word.split('=')[0];
+    if (VERSION_FLAGS_PIP.has(flag)) return { version: flag };
+    if (known.has(flag)) return {};
+    if (/^-[^-]/.test(flag)) return shortCluster(flag, known, valueFlags);
+    return { unknown: true };
+  };
 }
+const classifyPython = classifyWith(PY_KNOWN, VALUE_FLAGS_UV);
+const classifyUvTool = classifyWith(PY_KNOWN_TOOL, VALUE_FLAGS_UV_TOOL);
 
 interface Positionals {
   positionals: string[];
@@ -611,7 +620,7 @@ function ctxOf(a: Positionals, ...pre: PreVerb[]): RefContext {
  * `registry.npmjs.org`. Any spelling of the public host (scheme, case, port, user, trailing dot or
  * slashes) and any value that is not a URL (npm rejects it) leaves the install on the public path.
  */
-function replacesPublicRegistry(value: string, publicHost = 'registry.npmjs.org'): boolean {
+function replacesPublicRegistry(value: string, publicHosts: readonly string[] = ['registry.npmjs.org']): boolean {
   // npm accepts a --registry value only when the legacy parser finds a host (else it drops the value and
   // uses the public registry); the request then goes to that href. Custom only when BOTH parsers agree on
   // a non-empty, non-public host; any disagreement or parse failure stays on the (stricter) public path.
@@ -620,7 +629,7 @@ function replacesPublicRegistry(value: string, publicHost = 'registry.npmjs.org'
   if (!hostOf(() => legacyUrlParse(trimmed).host)) return false;
   const host = hostOf(() => new URL(trimmed).hostname);
   // A hostless URL (`file:///x`) names no other host: it stays on the public path, which is looked up.
-  return host !== '' && host !== publicHost;
+  return host !== '' && !publicHosts.includes(host);
 }
 
 /**
@@ -757,8 +766,8 @@ function parseUv(rest: string[]): PackageRef[] {
     const sec = firstWord(after, UV_SUB_VERBS);
     if (sec.at >= 0 && after[sec.at] === 'run') return parseUvx('uv tool run', after.slice(sec.at + 1), [first, sec]);
     if (sec.at >= 0 && after[sec.at] === 'install') {
-      const a = collectArgs(after.slice(sec.at + 1), VALUE_FLAGS_UV, INDEX_FLAGS_PIP, new Set(), {
-        classify: classifyPython, extraPackageFlags: UV_EXTRA_PACKAGE_FLAGS,
+      const a = collectArgs(after.slice(sec.at + 1), VALUE_FLAGS_UV_TOOL, INDEX_FLAGS_PIP, new Set(), {
+        classify: classifyUvTool, extraPackageFlags: UV_EXTRA_PACKAGE_FLAGS,
       });
       return pyRefs('uv tool install', [...a.positionals, ...a.extras.flatMap(splitPackageList)], ctxOf(a, first, sec), true);
     }
@@ -782,8 +791,8 @@ function runnerRefs(installer: string, a: Positionals, pre: PreVerb[], uvStyle =
 }
 
 function parseUvx(installer: string, rest: string[], pre: PreVerb[] = []): PackageRef[] {
-  const a = collectArgs(rest, VALUE_FLAGS_UV, INDEX_FLAGS_PIP, new Set(['--from']), {
-    classify: classifyPython, stopAtFirstPositional: true, extraPackageFlags: UV_EXTRA_PACKAGE_FLAGS,
+  const a = collectArgs(rest, VALUE_FLAGS_UV_TOOL, INDEX_FLAGS_PIP, new Set(['--from']), {
+    classify: classifyUvTool, stopAtFirstPositional: true, extraPackageFlags: UV_EXTRA_PACKAGE_FLAGS,
   });
   return runnerRefs(installer, a, pre, true);
 }
@@ -812,18 +821,33 @@ function parsePipx(rest: string[]): PackageRef[] {
 
 const MCP_VERSION_ENV = /^(npm_config_(?:tag|before|include[_-]staged|resolution[_-]mode|userconfig|globalconfig)|PIP_(?:PRE|ONLY_BINARY|PREFER_BINARY|PYTHON_VERSION|PLATFORM|ABI|IMPLEMENTATION)|UV_(?:PRERELEASE|EXCLUDE_NEWER|RESOLUTION))$/i;
 
-function indexVariableApplies(name: string, ref: PackageRef): boolean {
-  if (/^npm_config_/i.test(name)) return ref.ecosystem === 'npm';
-  if (/^PIP_/i.test(name)) return ref.ecosystem === 'PyPI' && /^pip/.test(ref.installer);
-  if (/^UV_/i.test(name)) return ref.ecosystem === 'PyPI' && /^uv/.test(ref.installer);
-  return false;
+const PYPI_HOSTS = ['pypi.org', 'pypi.python.org'];
+
+/** What the entry's own arguments and environment already say about where the install comes from. */
+interface McpEnvContext { cliRegistry: boolean; pipIsolated: boolean; publicSupplement: boolean }
+
+// A supplementary source naming public PyPI keeps the install on a path that is looked up.
+function namesPublicPyPI(value: string): boolean {
+  return value.split(/[\s,]+/).some((tok) => {
+    try { return PYPI_HOSTS.includes(new URL(tok.replace(/^[^=/:]+=/, '').trim()).hostname.toLowerCase().replace(/\.+$/, '')); } catch { return false; }
+  });
+}
+
+function indexVariableApplies(name: string, ref: PackageRef, c: McpEnvContext): boolean {
+  // npm precedence is command line > environment; yarn dlx does not read npm_config_registry.
+  if (/^npm_config_/i.test(name)) return ref.ecosystem === 'npm' && !c.cliRegistry && /^(?:npm|npx|pnpm)(?: |$)/.test(ref.installer);
+  if (ref.ecosystem !== 'PyPI' || c.publicSupplement) return false;
+  // pip documents that --isolated ignores environment variables.
+  if (name.startsWith('PIP_')) return /^pip/.test(ref.installer) && !c.pipIsolated;
+  return name.startsWith('UV_') && /^uv/.test(ref.installer);
 }
 
 // Only a replacement default index can take an MCP package off the public path.
 // Supplementary sources, links and scoped registries leave the public lookup in place.
+// pip and uv read their variables by exact name, so a wrong-case name changes nothing.
 function mcpEnvReplacesIndex(name: string, value: string): boolean {
   if (/^npm_config_registry$/i.test(name)) return replacesPublicRegistry(value);
-  return /^(?:PIP_INDEX_URL|UV_DEFAULT_INDEX|UV_INDEX_URL)$/i.test(name) && replacesPublicRegistry(value, 'pypi.org');
+  return /^(?:PIP_INDEX_URL|UV_DEFAULT_INDEX|UV_INDEX_URL)$/.test(name) && replacesPublicRegistry(value, PYPI_HOSTS);
 }
 
 /**
@@ -840,12 +864,18 @@ export function parseMcpServerEntry(entry: unknown): PackageRef[] {
   const refs = parseInstallCommands([e.command, ...args].map(quote).join(' '));
   // Never interpolate environment values into the command or expose them on a ref.
   if (e.env && typeof e.env === 'object' && !Array.isArray(e.env)) {
-    for (const [name, value] of Object.entries(e.env)) {
-      if (typeof value !== 'string') continue;
+    const env = Object.entries(e.env).filter((kv): kv is [string, string] => typeof kv[1] === 'string');
+    const ctx: McpEnvContext = {
+      // Any spelling of a registry option on the line (even as another program's argument) skips the env: checking more is safe.
+      cliRegistry: args.some((a) => /^--(?:no-)?reg/.test(a)),
+      pipIsolated: args.some((a) => /(?:^|[\s=])--isolated(?:\s|$)/.test(a)),
+      publicSupplement: env.some(([n, v]) => /^(?:UV_INDEX|PIP_EXTRA_INDEX_URL)$/.test(n) && namesPublicPyPI(v)),
+    };
+    for (const [name, value] of env) {
       if (MCP_VERSION_ENV.test(name)) {
         for (const ref of refs) ref.versionOption ??= name.toLowerCase();
       } else if (mcpEnvReplacesIndex(name, value)) {
-        for (const ref of refs) if (indexVariableApplies(name, ref)) ref.customIndex = true;
+        for (const ref of refs) if (indexVariableApplies(name, ref, ctx)) ref.customIndex = true;
       }
     }
   }
