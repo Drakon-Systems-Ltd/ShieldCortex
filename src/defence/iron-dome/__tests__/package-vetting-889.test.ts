@@ -2237,4 +2237,26 @@ describe('#1291 — MCP env must not take a publicly vetted install off the publ
     expect(parseInstallCommands(j('uv', 'pip', 'install', '-w', 'x', 'pkg')).map(r => r.name)).toEqual(['x', 'pkg']);
     expect(parseInstallCommands(j('uv', 'pip', 'install', '--with-executables-from', 'x', 'pkg')).map(r => r.name)).toEqual(['x', 'pkg']);
   });
+
+  it('fix round 2: UV_EXTRA_INDEX_URL naming public PyPI keeps the install vetted; a private CLI registry stays custom', async () => {
+    const pub = 'https://pypi.org/simple';
+    const vet = async (entry: Record<string, unknown>) => vetMcpServers([{ name: 'x', entry }], { ...opts(pyMalWorld()), minAgeDays: 0 });
+    for (const priv of ['UV_DEFAULT_INDEX', 'UV_INDEX_URL']) {
+      expect(custom({ command: 'uvx', args: [`${MAL_PY}==1.0.0`], env: { [priv]: PRIV, UV_EXTRA_INDEX_URL: pub } })).toEqual([false]);
+      expect(await vet({ command: 'uvx', args: [`${MAL_PY}==1.0.0`], env: { [priv]: PRIV, UV_EXTRA_INDEX_URL: pub } })).toHaveLength(1);
+    }
+    expect(custom({ command: 'uvx', args: ['fixture-tool'], env: { UV_DEFAULT_INDEX: PRIV, UV_EXTRA_INDEX_URL: PRIV } })).toEqual([true]);
+    expect(custom({ command: 'uvx', args: ['fixture-tool'], env: { UV_DEFAULT_INDEX: PRIV, uv_extra_index_url: pub } })).toEqual([true]);
+  });
+
+  it('fix round 2: a public registry option beats private env however it is spelled; a private one stays custom', () => {
+    const env = { npm_config_registry: 'https://registry.example.invalid/' };
+    const pub = 'https://registry.npmjs.org/';
+    expect(custom({ command: 'bash', args: ['-c', `npx --registry=${pub} -y fixture-tool@1.0.0`], env })).toEqual([false]);
+    expect(custom({ command: 'sh', args: ['-c', `npm exec --registry ${pub} --yes -- fixture-tool@1.0.0`], env })).toEqual([false]);
+    expect(custom({ command: 'npx', args: [`-registry=${pub}`, '-y', 'fixture-tool'], env })).toEqual([false]);
+    expect(custom({ command: 'npx', args: ['--registry=https://registry.example.invalid/', '-y', 'fixture-tool'], env: { npm_config_registry: pub } })).toEqual([true]);
+    expect(custom({ command: 'bash', args: ['-c', 'npx --registry=https://registry.example.invalid/ -y fixture-tool@1.0.0'], env: { npm_config_registry: pub } })).toEqual([true]);
+    expect(custom({ command: 'npx', args: ['-y', 'fixture-tool'], env })).toEqual([true]);
+  });
 });
