@@ -231,6 +231,9 @@ const VALUE_FLAGS_PIP = new Set([
   '--config-settings', '-C', '--default-index', '--index', '--index-strategy', '--resolution', '--with',
   '--project', '--directory', '--package', '--constraints', '--overrides',
 ]);
+const UV_EXTRA_PACKAGE_FLAGS = new Set(['--with', '-w', '--with-executables-from']);
+// Only `uv tool install|run` / `uvx` define these; on `uv pip install` / `uv add` they stay unrecognised, as before.
+const UV_TOOL_ONLY_FLAGS = ['-w', '--with-executables-from'];
 const VALUE_FLAGS_UV = new Set([...VALUE_FLAGS_PIP,
   // uv: `-p` is `--python`; selection options that take a value.
   '-p', '--prerelease', '--exclude-newer',
@@ -249,8 +252,10 @@ const VALUE_FLAGS_UV = new Set([...VALUE_FLAGS_PIP,
 ]);
 // --in is ambiguous with --include-deps; --ind and longer are unique.
 const INDEX_FLAGS_PIPX = new Set(['-i', '--ind', '--inde', '--index', '--index-', '--index-u', '--index-ur', '--index-url']);
+// pipx accepts every unique prefix from --pr through --preinstall.
+const PIPX_EXTRA_PACKAGE_FLAGS = new Set(Array.from({ length: '--preinstall'.length - 3 }, (_, n) => '--preinstall'.slice(0, n + 4)));
 /** pipx's own value-taking options (its `-f` is `--force` and its `-e` is `--editable`, both switches). */
-const VALUE_FLAGS_PIPX = new Set(['--suffix', '--python', ...INDEX_FLAGS_PIPX, '--pip-args', '--spec', '--backend']);
+const VALUE_FLAGS_PIPX = new Set(['--suffix', '--python', ...INDEX_FLAGS_PIPX, ...PIPX_EXTRA_PACKAGE_FLAGS, '--pip-args', '--spec', '--backend']);
 /** uv reads `--with a,b` as two packages; a comma inside one requirement (`a>=1,<2`) is followed by a version operator. */
 export const splitPackageList = (value: string): string[] => {
   // A comma separates two packages only outside an extras list (`requests[security,socks]`) and when
@@ -298,6 +303,9 @@ const PY_KNOWN = new Set([
     + '--native-tls -I -U -V -h -n -q -v').split(' '),
 ]);
 
+const VALUE_FLAGS_UV_TOOL = new Set([...VALUE_FLAGS_UV, ...UV_TOOL_ONLY_FLAGS]);
+const PY_KNOWN_TOOL = new Set([...PY_KNOWN, ...UV_TOOL_ONLY_FLAGS]);
+
 const PIPX_KNOWN = new Set([
   ...VALUE_FLAGS_PIPX,
   ...('--include-deps --fetch-missing-python --editable '
@@ -311,6 +319,7 @@ interface OptionClass {
   unknown?: boolean;
   maybeValue?: boolean;
   clusterFlag?: string;
+  clusterValueAt?: number;
 }
 type Classify = (word: string) => OptionClass;
 
@@ -323,7 +332,7 @@ function shortCluster(word: string, known: ReadonlySet<string>, valueFlags: Read
   for (let n = 1; n < word.length; n++) {
     const f = `-${word[n]}`;
     if (!known.has(f)) return { unknown: true };
-    if (valueFlags.has(f)) return { clusterFlag: f, maybeValue: n === word.length - 1 };
+    if (valueFlags.has(f)) return { clusterFlag: f, clusterValueAt: n + 1, maybeValue: n === word.length - 1 };
   }
   return {};
 }
@@ -338,18 +347,25 @@ function classifyPipx(word: string): OptionClass {
   return { unknown: true };
 }
 
-function classifyPython(word: string): OptionClass {
-  const flag = word.split('=')[0];
-  if (VERSION_FLAGS_PIP.has(flag)) return { version: flag };
-  if (PY_KNOWN.has(flag)) return {};
-  if (/^-[^-]/.test(flag)) return shortCluster(flag, PY_KNOWN, VALUE_FLAGS_UV);
-  return { unknown: true };
+function classifyWith(known: ReadonlySet<string>, valueFlags: ReadonlySet<string>): Classify {
+  return (word) => {
+    const flag = word.split('=')[0];
+    if (VERSION_FLAGS_PIP.has(flag)) return { version: flag };
+    if (known.has(flag)) return {};
+    if (/^-[^-]/.test(flag)) return shortCluster(flag, known, valueFlags);
+    return { unknown: true };
+  };
 }
+const classifyPython = classifyWith(PY_KNOWN, VALUE_FLAGS_UV);
+const classifyUvTool = classifyWith(PY_KNOWN_TOOL, VALUE_FLAGS_UV_TOOL);
 
 interface Positionals {
   positionals: string[];
   /** Values given to -p/--package style flags. */
   packageFlags: string[];
+  /** Additive requirements, unlike --from/--spec which replace the command as the package. */
+  extras: string[];
+  publicExtraCount?: number;
   customIndex: boolean;
   publicCount?: number;
   /** `-r file` style inputs the vetting cannot resolve. */
@@ -363,10 +379,11 @@ interface CollectOptions {
   classify?: Classify;
   /** A runner stops at the first unambiguous command word. */
   stopAtFirstPositional?: boolean;
+  extraPackageFlags?: ReadonlySet<string>;
 }
 
 function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, indexFlags: ReadonlySet<string>, pkgFlags: ReadonlySet<string>, opts: CollectOptions = {}): Positionals {
-  const out: Positionals = { positionals: [], packageFlags: [], customIndex: false, fileInputs: false };
+  const out: Positionals = { positionals: [], packageFlags: [], extras: [], customIndex: false, fileInputs: false };
   /** The previous word was an option that may or may not have taken this word as its value. */
   let mayBeValue = false;
   for (let i = 0; i < args.length; i++) {
@@ -388,6 +405,13 @@ function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, i
       if (cls?.version) out.versionOption ??= cls.version;
       else if (cls?.unknown) out.versionOption ??= UNRECOGNISED_OPTION;
       if (flag === '-r' || flag === '--requirement' || flag === '-e' || flag === '--editable') out.fileInputs = true;
+      if (opts.extraPackageFlags?.has(cls?.clusterFlag ?? flag)) {
+        // Keep the original suffix (including version operators) in -qwfoo==1 and -wfoo>=2.
+        const attached = cls?.clusterValueAt === undefined ? undefined : a.slice(cls.clusterValueAt).replace(/^=/, '') || undefined;
+        const value = attached ?? inlineValue ?? args[++i];
+        if (value !== undefined) out.extras.push(value);
+        continue;
+      }
       if (pkgFlags.has(flag)) {
         const v = inlineValue ?? args[i + 1];
         if (v !== undefined) out.packageFlags.push(v);
@@ -406,7 +430,10 @@ function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, i
     if (!opts.stopAtFirstPositional || !out.packageFlags.length) out.positionals.push(a);
     if (opts.stopAtFirstPositional && !followsAmbiguous) break;
     // This word may be the command even when a selector supplied its package.
-    if (opts.stopAtFirstPositional && !out.customIndex) out.publicCount = out.positionals.length + out.packageFlags.length;
+    if (opts.stopAtFirstPositional && !out.customIndex) {
+      out.publicCount = out.positionals.length + out.packageFlags.length;
+      out.publicExtraCount = out.extras.length;
+    }
   }
   return out;
 }
@@ -763,8 +790,10 @@ function parseUv(rest: string[]): PackageRef[] {
     const sec = firstWord(after, UV_SUB_VERBS);
     if (sec.at >= 0 && after[sec.at] === 'run') return parseUvx('uv tool run', after.slice(sec.at + 1), [first, sec]);
     if (sec.at >= 0 && after[sec.at] === 'install') {
-      const a = pyCollect(after.slice(sec.at + 1));
-      return pyRefs('uv tool install', a.positionals, ctxOf(a, first, sec), true);
+      const a = collectArgs(after.slice(sec.at + 1), VALUE_FLAGS_UV_TOOL, INDEX_FLAGS_PIP, new Set(), {
+        classify: classifyUvTool, extraPackageFlags: UV_EXTRA_PACKAGE_FLAGS,
+      });
+      return pyRefs('uv tool install', [...a.positionals, ...a.extras.flatMap(splitPackageList)], ctxOf(a, first, sec), true);
     }
   }
   return [];
@@ -775,11 +804,20 @@ function runnerRefs(installer: string, a: Positionals, pre: PreVerb[], uvStyle =
   const tokens = [...a.positionals, ...a.packageFlags];
   // If the possible command was an option value, its selectors also use the later index.
   if (ctx.customIndex && ctx.publicCount) tokens.push(...tokens.slice(a.positionals.length, ctx.publicCount));
-  return pyRefs(installer, tokens, ctx, uvStyle);
+  const expand = (values: string[]) => uvStyle ? values.flatMap(splitPackageList) : values;
+  const refs = pyRefs(installer, tokens, ctx, uvStyle);
+  // A later index flag may be an argument of an earlier command. In that case its
+  // extras, like its selectors above, also need a public check.
+  if (ctx.customIndex && ctx.publicCount && a.publicExtraCount) {
+    refs.push(...pyRefs(installer, expand(a.extras.slice(0, a.publicExtraCount)), { ...ctx, customIndex: false }, uvStyle));
+  }
+  return refs.concat(pyRefs(installer, expand(a.extras), { ...ctx, publicCount: 0 }, uvStyle));
 }
 
 function parseUvx(installer: string, rest: string[], pre: PreVerb[] = []): PackageRef[] {
-  const a = collectArgs(rest, VALUE_FLAGS_UV, INDEX_FLAGS_PIP, new Set(['--from']), { classify: classifyPython, stopAtFirstPositional: true });
+  const a = collectArgs(rest, VALUE_FLAGS_UV_TOOL, INDEX_FLAGS_PIP, new Set(['--from']), {
+    classify: classifyUvTool, stopAtFirstPositional: true, extraPackageFlags: UV_EXTRA_PACKAGE_FLAGS,
+  });
   return runnerRefs(installer, a, pre, true);
 }
 
@@ -791,11 +829,15 @@ function parsePipx(rest: string[]): PackageRef[] {
   const verb = rest[f.at];
   const after = rest.slice(f.at + 1);
   if (verb === 'install') {
-    const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(), { classify: classifyPipx });
-    return pyRefs('pipx install', a.positionals, ctxOf(a, f));
+    const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(), {
+      classify: classifyPipx, extraPackageFlags: PIPX_EXTRA_PACKAGE_FLAGS,
+    });
+    return pyRefs('pipx install', [...a.positionals, ...a.extras], ctxOf(a, f));
   }
   if (verb === 'run') {
-    const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(['--spec']), { classify: classifyPipx, stopAtFirstPositional: true });
+    const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(['--spec']), {
+      classify: classifyPipx, stopAtFirstPositional: true, extraPackageFlags: PIPX_EXTRA_PACKAGE_FLAGS,
+    });
     return runnerRefs('pipx run', a, [f]);
   }
   return [];
