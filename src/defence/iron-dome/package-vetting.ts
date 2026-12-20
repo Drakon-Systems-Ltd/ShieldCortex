@@ -494,8 +494,11 @@ const PY_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 
 /** PEP 508-ish requirement: `name[extras]<op>version[,<op>version]`, env markers dropped. */
 export function parsePythonRequirement(token: string): { name: string; spec: string | null } | null {
-  if (!token || isNonRegistrySpec(token) || token.includes('@')) return null;
+  if (!token) return null;
+  // Classify on the requirement portion only: an environment marker (after the first `;`) may carry
+  // quoted literals such as `extra == "a@b"` that are not a direct reference.
   const noMarker = token.split(';')[0].trim();
+  if (!noMarker || isNonRegistrySpec(noMarker) || noMarker.includes('@')) return null;
   const m = /^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(.*)$/.exec(noMarker);
   if (!m || !PY_NAME.test(m[1])) return null;
   const rest = m[2].replace(/\s+/g, '');
