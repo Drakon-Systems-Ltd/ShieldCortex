@@ -2163,6 +2163,22 @@ describe('#1054 — option values are Python requirements, and pipx --preinstall
     expect(refsOf('uv', 'tool', 'install', 'some-tool', '--with', `"${GIT},evil-pkg==1.0"`).map((r) => r[0])).not.toContain('named-git-dep');
   });
 
+  it('an at-sign inside a quoted environment marker does not hide a registry requirement (runner and install paths)', () => {
+    const MARKED = 'evil-pkg==1.0; extra == "a@b"';
+    expect(refsOf('uvx', '--with', `'${MARKED}'`, 'some-tool')).toEqual([['some-tool', null, false], ['evil-pkg', '==1.0', false]]);
+    expect(refsOf('uv', 'tool', 'install', 'some-tool', '--with', `'${MARKED}'`)).toEqual([['some-tool', null, false], ['evil-pkg', '==1.0', false]]);
+  });
+
+  it('a named direct reference carrying a marker still yields no ref', () => {
+    const DIRECT = 'named-git-dep @ git+https://example.com/org/repo.git ; extra == "a@b"';
+    expect(refsOf('uvx', '--with', `'${DIRECT}'`, 'some-tool')).toEqual([['some-tool', null, false]]);
+    expect(refsOf('uv', 'tool', 'install', 'some-tool', '--with', `'${DIRECT}'`)).toEqual([['some-tool', null, false]]);
+  });
+
+  it('--with evil@1.0 yields no ref (uv reads it as a path, not name@version)', () => {
+    expect(refsOf('uvx', '--with', 'evil@1.0', 'some-tool')).toEqual([['some-tool', null, false]]);
+  });
+
   it('pipx --preinstall: a default-index preinstall is not marked custom by the main install index flag', () => {
     expect(refsOf('pipx', 'install', '--index-url', 'https://private.example/simple', '--preinstall', 'evil-pkg', 'some-tool'))
       .toEqual([['some-tool', null, true], ['evil-pkg', null, false]]);
