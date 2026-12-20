@@ -384,11 +384,7 @@ function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, i
       const flag = eq > 0 ? a.slice(0, eq) : a;
       const inlineValue = eq > 0 ? a.slice(eq + 1) : undefined;
       const cls = opts.classify?.(a);
-      if (indexFlags.has(cls?.clusterFlag ?? flag)) {
-        // Earlier runner candidates may already be commands: this flag would be a program argument.
-        if (opts.stopAtFirstPositional) out.publicCount ??= out.positionals.length;
-        out.customIndex = true;
-      }
+      if (indexFlags.has(cls?.clusterFlag ?? flag)) out.customIndex = true;
       if (cls?.version) out.versionOption ??= cls.version;
       else if (cls?.unknown) out.versionOption ??= UNRECOGNISED_OPTION;
       if (flag === '-r' || flag === '--requirement' || flag === '-e' || flag === '--editable') out.fileInputs = true;
@@ -407,6 +403,8 @@ function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, i
     // Keep earlier ambiguous candidates: the selector could be an argument to that program.
     if (!opts.stopAtFirstPositional || !out.packageFlags.length) out.positionals.push(a);
     if (opts.stopAtFirstPositional && !followsAmbiguous) break;
+    // This word may be the command even when a selector supplied its package.
+    if (opts.stopAtFirstPositional && !out.customIndex) out.publicCount = out.positionals.length + out.packageFlags.length;
   }
   return out;
 }
@@ -746,9 +744,17 @@ function parseUv(rest: string[]): PackageRef[] {
   return [];
 }
 
+function runnerRefs(installer: string, a: Positionals, pre: PreVerb[], uvStyle = false): PackageRef[] {
+  const ctx = ctxOf(a, ...pre);
+  const tokens = [...a.positionals, ...a.packageFlags];
+  // If the possible command was an option value, its selectors also use the later index.
+  if (ctx.customIndex && ctx.publicCount) tokens.push(...tokens.slice(a.positionals.length, ctx.publicCount));
+  return pyRefs(installer, tokens, ctx, uvStyle);
+}
+
 function parseUvx(installer: string, rest: string[], pre: PreVerb[] = []): PackageRef[] {
   const a = collectArgs(rest, VALUE_FLAGS_UV, INDEX_FLAGS_PIP, new Set(['--from']), { classify: classifyPython, stopAtFirstPositional: true });
-  return pyRefs(installer, [...a.positionals, ...a.packageFlags], ctxOf(a, ...pre), true);
+  return runnerRefs(installer, a, pre, true);
 }
 
 const PIPX_VERBS = new Set(['install', 'run']);
@@ -764,8 +770,7 @@ function parsePipx(rest: string[]): PackageRef[] {
   }
   if (verb === 'run') {
     const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(['--spec']), { classify: classifyPipx, stopAtFirstPositional: true });
-    const ctx = ctxOf(a, f);
-    return pyRefs('pipx run', [...a.positionals, ...a.packageFlags], ctx);
+    return runnerRefs('pipx run', a, [f]);
   }
   return [];
 }
