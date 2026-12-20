@@ -394,8 +394,10 @@ function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, i
         if (inlineValue === undefined) i++;
         continue;
       }
-      // Short flag with attached value: -wfoo / -rreq.txt (only for the value-taking shorts).
-      if (inlineValue === undefined && valueFlags.has(flag)) i++;
+      // Without a selector keep conservative positional candidates. With one, the
+      // required value of a trailing cluster flag (e.g. -qp 3.11) cannot start the app.
+      const selectorValue = out.packageFlags.length && cls?.clusterFlag && cls.maybeValue;
+      if (inlineValue === undefined && (valueFlags.has(flag) || selectorValue)) i++;
       else if (inlineValue === undefined && (cls?.unknown || cls?.maybeValue)) mayBeValue = true;
       continue;
     }
@@ -1554,9 +1556,6 @@ async function vetOne(ref: PackageRef, ctx: {
   cache: CacheFile; changes: CacheChanges; npmFullMetadata: { remaining: number };
 }): Promise<OneResult> {
   const { fetchImpl, regSignal, osvSignal, minAgeDays, nowMs, cache } = ctx;
-  if (ref.customIndex) {
-    return { vet: uncheckedVet(ref, 'installs from a custom package index, which public records do not describe', minAgeDays, nowMs), exact: false };
-  }
   // The installer picks the version by a rule this check does not follow. The default spec is still
   // resolved and its hook / age / advisory findings reported as a lower bound, marked unconfirmed
   // (never signal-free: the argv, not a lookup failure, caused it). A name-only MAL- hit stays in force.
@@ -1665,9 +1664,9 @@ export async function vetPackages(refs: readonly PackageRef[], opts: VetOptions 
   const npmFullMetadata = { remaining: MAX_NPM_FULL_METADATA_REQUESTS };
   const packages: PackageVet[] = [];
   try {
-    const head = unique.slice(0, MAX_PACKAGES_PER_COMMAND);
-    // The malicious-package batch covers EVERY package (custom-index installs excepted: public records do not describe them).
+    // The batch covers all public refs. Only those refs spend metadata lookup slots.
     const batchRefs = unique.filter((r) => !r.customIndex);
+    const head = batchRefs.slice(0, MAX_PACKAGES_PER_COMMAND);
     const batchP = queryOsvBatch(batchRefs.map((ref) => ({ ref, version: pinnedVersion(ref) })), fetchImpl, osvCtl.signal);
     const headP = Promise.all(head.map((ref) => vetOne(ref, { fetchImpl, regSignal: regCtl.signal, osvSignal: osvCtl.signal, minAgeDays, nowMs, cache, changes, npmFullMetadata })
       .catch((): OneResult => ({ vet: uncheckedVet(ref, 'lookup failed', minAgeDays, nowMs), exact: false }))));
@@ -1678,17 +1677,20 @@ export async function vetPackages(refs: readonly PackageRef[], opts: VetOptions 
     };
     const batchFor = (ref: PackageRef): string[] => (batchAnswer(ref) ?? []).filter((id) => id.startsWith('MAL-'));
     // Refs past the cap with a name-only MAL- hit get the same registry + version lookup as the first eight.
-    const extraRefs = unique.slice(head.length)
-      .filter((r) => !r.customIndex && !pinnedVersion(r) && batchFor(r).length > 0)
+    const extraRefs = batchRefs.slice(head.length)
+      .filter((r) => !pinnedVersion(r) && batchFor(r).length > 0)
       .slice(0, MAX_EXTRA_LOOKUPS);
     const extraResults = await Promise.all(extraRefs.map((ref) => vetOne(ref, { fetchImpl, regSignal: regCtl.signal, osvSignal: osvCtl.signal, minAgeDays, nowMs, cache, changes, npmFullMetadata })
       .catch((): OneResult => ({ vet: uncheckedVet(ref, 'lookup failed', minAgeDays, nowMs), exact: false }))));
-    const extraByRef = new Map(extraRefs.map((ref, i) => [ref, extraResults[i]] as const));
-    unique.forEach((ref, idx) => {
+    const byRef = new Map(head.map((ref, i) => [ref, results[i]] as const));
+    extraRefs.forEach((ref, i) => byRef.set(ref, extraResults[i]));
+    unique.forEach((ref) => {
       const pinned = pinnedVersion(ref);
-      const r = idx < head.length ? results[idx] : extraByRef.get(ref);
+      const r = byRef.get(ref);
       let vet: PackageVet;
-      if (r) {
+      if (ref.customIndex) {
+        vet = uncheckedVet(ref, 'installs from a custom package index, which public records do not describe', minAgeDays, nowMs);
+      } else if (r) {
         // A version-specific OSV answer is final for this ref, pinned or not: no name-only ids are merged,
         // unless npm's own pick depends on the installing npm (engines.npm). Then the checked version's
         // facts stand and a name-only MAL- hit is kept too, without a second registry or OSV lookup.
@@ -1716,7 +1718,7 @@ export async function vetPackages(refs: readonly PackageRef[], opts: VetOptions 
           rememberMalicious(cache, changes, ref, { version: pinned, hooks: [], sdistOnly: false }, malIds, nowMs);
         }
       } else {
-        const reason = batchAnswer(ref) !== null || ref.customIndex
+        const reason = batchAnswer(ref) !== null
           ? `more than ${MAX_PACKAGES_PER_COMMAND} packages in one command`
           : `more than ${MAX_PACKAGES_PER_COMMAND} packages in one command, and the malicious-package check was unavailable`;
         const hits = batchFor(ref);
