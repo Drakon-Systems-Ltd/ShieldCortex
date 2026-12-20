@@ -232,7 +232,8 @@ const VALUE_FLAGS_PIP = new Set([
   '--project', '--directory', '--package', '--constraints', '--overrides',
 ]);
 const UV_EXTRA_PACKAGE_FLAGS = new Set(['--with', '-w', '--with-executables-from']);
-// Only `uv tool install|run` / `uvx` define these; on `uv pip install` / `uv add` they stay unrecognised, as before.
+// `-w` is defined by `uv tool install|run` / `uvx`; `--with-executables-from` by `uv tool install` only. On
+// `uv pip install` / `uv add` neither is recognised, as before.
 const UV_TOOL_ONLY_FLAGS = ['-w', '--with-executables-from'];
 const VALUE_FLAGS_UV = new Set([...VALUE_FLAGS_PIP,
   // uv: `-p` is `--python`; selection options that take a value.
@@ -341,6 +342,8 @@ function classifyPipx(word: string): OptionClass {
   const flag = word.split('=')[0];
   // `--editable` / `-e` is a switch on `pipx install`, but its path is what the project is: the word after it is read both ways.
   if (flag === '--editable' || flag === '-e') return { maybeValue: true };
+  // `--pre` is an abbreviation of --preinstall for pipx, not pip's --pre.
+  if (PIPX_EXTRA_PACKAGE_FLAGS.has(flag)) return {};
   if (VERSION_FLAGS_PIP.has(flag) && PIPX_KNOWN.has(flag)) return { version: flag };
   if (PIPX_KNOWN.has(flag)) return {};
   if (/^-[^-]/.test(flag)) return shortCluster(flag, PIPX_KNOWN, VALUE_FLAGS_PIPX);
@@ -793,7 +796,8 @@ function parseUv(rest: string[]): PackageRef[] {
       const a = collectArgs(after.slice(sec.at + 1), VALUE_FLAGS_UV_TOOL, INDEX_FLAGS_PIP, new Set(), {
         classify: classifyUvTool, extraPackageFlags: UV_EXTRA_PACKAGE_FLAGS,
       });
-      return pyRefs('uv tool install', [...a.positionals, ...a.extras.flatMap(splitPackageList)], ctxOf(a, first, sec), true);
+      const ctx = ctxOf(a, first, sec);
+      return pyRefs('uv tool install', a.positionals, ctx, true).concat(pyRefs('uv tool install', a.extras.flatMap(splitPackageList), ctx));
     }
   }
   return [];
@@ -804,14 +808,18 @@ function runnerRefs(installer: string, a: Positionals, pre: PreVerb[], uvStyle =
   const tokens = [...a.positionals, ...a.packageFlags];
   // If the possible command was an option value, its selectors also use the later index.
   if (ctx.customIndex && ctx.publicCount) tokens.push(...tokens.slice(a.positionals.length, ctx.publicCount));
-  const expand = (values: string[]) => uvStyle ? values.flatMap(splitPackageList) : values;
   const refs = pyRefs(installer, tokens, ctx, uvStyle);
+  // pipx runs a preinstall as a separate pip invocation with no CLI index or version options of its own.
+  if (!uvStyle) return refs.concat(pyRefs(installer, a.extras, { customIndex: false }));
+  // Option values are Python requirements (PEP 508), not runner shorthand: no `name@version`, and a
+  // named direct reference (`name @ url`) yields no ref.
+  const expand = (values: string[]) => values.flatMap(splitPackageList);
   // A later index flag may be an argument of an earlier command. In that case its
   // extras, like its selectors above, also need a public check.
   if (ctx.customIndex && ctx.publicCount && a.publicExtraCount) {
-    refs.push(...pyRefs(installer, expand(a.extras.slice(0, a.publicExtraCount)), { ...ctx, customIndex: false }, uvStyle));
+    refs.push(...pyRefs(installer, expand(a.extras.slice(0, a.publicExtraCount)), { ...ctx, customIndex: false }));
   }
-  return refs.concat(pyRefs(installer, expand(a.extras), { ...ctx, publicCount: 0 }, uvStyle));
+  return refs.concat(pyRefs(installer, expand(a.extras), { ...ctx, publicCount: 0 }));
 }
 
 function parseUvx(installer: string, rest: string[], pre: PreVerb[] = []): PackageRef[] {
@@ -832,7 +840,7 @@ function parsePipx(rest: string[]): PackageRef[] {
     const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(), {
       classify: classifyPipx, extraPackageFlags: PIPX_EXTRA_PACKAGE_FLAGS,
     });
-    return pyRefs('pipx install', [...a.positionals, ...a.extras], ctxOf(a, f));
+    return pyRefs('pipx install', a.positionals, ctxOf(a, f)).concat(pyRefs('pipx install', a.extras, { customIndex: false }));
   }
   if (verb === 'run') {
     const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(['--spec']), {
