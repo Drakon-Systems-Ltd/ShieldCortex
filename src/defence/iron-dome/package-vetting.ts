@@ -183,6 +183,15 @@ function splitStatements(cmd: string): string[] {
   return out.map((s) => s.trim()).filter(Boolean);
 }
 
+/**
+ * Word break matching a shell's default IFS: space, tab and newline only.
+ * Other ASCII and Unicode whitespace stays inside the word, because the
+ * shell does not split on it either.
+ */
+function isDefaultIfsBreak(c: string): boolean {
+  return c === ' ' || c === '\t' || c === '\n';
+}
+
 /** Shell-ish word split: quotes removed, backslash escapes honoured. */
 function words(stmt: string): string[] {
   const out: string[] = [];
@@ -199,7 +208,7 @@ function words(stmt: string): string[] {
     }
     if (c === '"' || c === "'") { q = c; has = true; continue; }
     if (c === '\\' && i + 1 < stmt.length) { cur += stmt[++i]; has = true; continue; }
-    if (/\s/.test(c)) {
+    if (isDefaultIfsBreak(c)) {
       if (has) { out.push(cur); cur = ''; has = false; }
       continue;
     }
