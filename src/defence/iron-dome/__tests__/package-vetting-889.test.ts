@@ -2175,6 +2175,26 @@ describe('#1054 — option values are Python requirements, and pipx --preinstall
     expect(refsOf('uv', 'tool', 'install', 'some-tool', '--with', `'${DIRECT}'`)).toEqual([['some-tool', null, false]]);
   });
 
+  it.each([
+    ['evil-pkg==1.0+a.zip; python_version > "3"'],
+    ['evil-pkg==1.0+a.zip'],
+    ['evil-pkg==1.0; extra == "a/b"'],
+  ])('a registry pin whose version or marker looks like an archive/path is still vetted: %s', (req) => {
+    const want = [['some-tool', null, false], ['evil-pkg', req.includes('+a.zip') ? '==1.0+a.zip' : '==1.0', false]];
+    expect(refsOf('uvx', '--with', `'${req}'`, 'some-tool')).toEqual(want);
+    expect(refsOf('uv', 'tool', 'install', 'some-tool', '--with', `'${req}'`)).toEqual(want);
+  });
+
+  it.each(['pkg.whl', './pkg.tar.gz', 'dist/pkg.zip', 'pkg.zip', 'pkg.tgz'])('a bare archive/path %s with no specifier still yields no ref', (p) => {
+    expect(refsOf('uvx', '--with', p, 'some-tool')).toEqual([['some-tool', null, false]]);
+    expect(refsOf('uv', 'tool', 'install', 'some-tool', '--with', p)).toEqual([['some-tool', null, false]]);
+  });
+
+  it('an unpinned dotted name ending in an upper-case archive-like suffix is vetted (uv archive check is case-sensitive)', () => {
+    expect(refsOf('uvx', '--with', 'evil.ZIP', 'some-tool').map((r) => r[0])).toEqual(['some-tool', 'evil-zip']);
+    expect(refsOf('uv', 'tool', 'install', 'some-tool', '--with', 'evil.ZIP').map((r) => r[0])).toEqual(['some-tool', 'evil-zip']);
+  });
+
   it('--with evil@1.0 yields no ref (uv reads it as a path, not name@version)', () => {
     expect(refsOf('uvx', '--with', 'evil@1.0', 'some-tool')).toEqual([['some-tool', null, false]]);
   });
