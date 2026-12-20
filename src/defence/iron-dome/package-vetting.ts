@@ -867,9 +867,9 @@ export function parseMcpServerEntry(entry: unknown): PackageRef[] {
     const env = Object.entries(e.env).filter((kv): kv is [string, string] => typeof kv[1] === 'string');
     const ctx: McpEnvContext = {
       // Any spelling of a registry option on the line (even as another program's argument) skips the env: checking more is safe.
-      cliRegistry: args.some((a) => /^--(?:no-)?reg/.test(a)),
+      cliRegistry: args.some((a) => /(?:^|[\s=])-{1,2}(?:no-)?reg/.test(a)),
       pipIsolated: args.some((a) => /(?:^|[\s=])--isolated(?:\s|$)/.test(a)),
-      publicSupplement: env.some(([n, v]) => /^(?:UV_INDEX|PIP_EXTRA_INDEX_URL)$/.test(n) && namesPublicPyPI(v)),
+      publicSupplement: env.some(([n, v]) => /^(?:UV_INDEX|UV_EXTRA_INDEX_URL|PIP_EXTRA_INDEX_URL)$/.test(n) && namesPublicPyPI(v)),
     };
     for (const [name, value] of env) {
       if (MCP_VERSION_ENV.test(name)) {
