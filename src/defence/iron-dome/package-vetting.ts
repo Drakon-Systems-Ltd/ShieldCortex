@@ -247,8 +247,10 @@ const VALUE_FLAGS_UV = new Set([...VALUE_FLAGS_PIP,
   // uv's global `--python-preference <only-managed|managed|system|only-system>`.
   '--python-preference',
 ]);
+// --in is ambiguous with --include-deps; --ind and longer are unique.
+const INDEX_FLAGS_PIPX = new Set(['-i', '--ind', '--inde', '--index', '--index-', '--index-u', '--index-ur', '--index-url']);
 /** pipx's own value-taking options (its `-f` is `--force` and its `-e` is `--editable`, both switches). */
-const VALUE_FLAGS_PIPX = new Set(['--suffix', '--python', '--index-url', '-i', '--pip-args', '--spec', '--backend']);
+const VALUE_FLAGS_PIPX = new Set(['--suffix', '--python', ...INDEX_FLAGS_PIPX, '--pip-args', '--spec', '--backend']);
 /** uv reads `--with a,b` as two packages; a comma inside one requirement (`a>=1,<2`) is followed by a version operator. */
 export const splitPackageList = (value: string): string[] => {
   // A comma separates two packages only outside an extras list (`requests[security,socks]`) and when
@@ -308,6 +310,7 @@ interface OptionClass {
   version?: string;
   unknown?: boolean;
   maybeValue?: boolean;
+  clusterFlag?: string;
 }
 type Classify = (word: string) => OptionClass;
 
@@ -320,7 +323,7 @@ function shortCluster(word: string, known: ReadonlySet<string>, valueFlags: Read
   for (let n = 1; n < word.length; n++) {
     const f = `-${word[n]}`;
     if (!known.has(f)) return { unknown: true };
-    if (valueFlags.has(f)) return n === word.length - 1 ? { maybeValue: true } : {};
+    if (valueFlags.has(f)) return { clusterFlag: f, maybeValue: n === word.length - 1 };
   }
   return {};
 }
@@ -348,6 +351,7 @@ interface Positionals {
   /** Values given to -p/--package style flags. */
   packageFlags: string[];
   customIndex: boolean;
+  publicCount?: number;
   /** `-r file` style inputs the vetting cannot resolve. */
   fileInputs: boolean;
   /** The first version-selection option seen (see {@link PackageRef.versionOption}). */
@@ -365,7 +369,6 @@ function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, i
   const out: Positionals = { positionals: [], packageFlags: [], customIndex: false, fileInputs: false };
   /** The previous word was an option that may or may not have taken this word as its value. */
   let mayBeValue = false;
-  let sawPossibleCommand = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--') {
@@ -380,10 +383,12 @@ function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, i
       const eq = a.indexOf('=');
       const flag = eq > 0 ? a.slice(0, eq) : a;
       const inlineValue = eq > 0 ? a.slice(eq + 1) : undefined;
-      // Runner form, past an ambiguous command word: in the reading where that word IS the command
-      // this option belongs to the program it runs, so it may not move that package off the public path.
-      if (indexFlags.has(flag) && !sawPossibleCommand) out.customIndex = true;
       const cls = opts.classify?.(a);
+      if (indexFlags.has(cls?.clusterFlag ?? flag)) {
+        // Earlier runner candidates may already be commands: this flag would be a program argument.
+        if (opts.stopAtFirstPositional) out.publicCount ??= out.positionals.length;
+        out.customIndex = true;
+      }
       if (cls?.version) out.versionOption ??= cls.version;
       else if (cls?.unknown) out.versionOption ??= UNRECOGNISED_OPTION;
       if (flag === '-r' || flag === '--requirement' || flag === '-e' || flag === '--editable') out.fileInputs = true;
@@ -401,10 +406,7 @@ function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, i
     // A runner's --from/--spec makes subsequent positionals program names, not packages.
     // Keep earlier ambiguous candidates: the selector could be an argument to that program.
     if (!opts.stopAtFirstPositional || !out.packageFlags.length) out.positionals.push(a);
-    if (opts.stopAtFirstPositional) {
-      if (!followsAmbiguous) break;
-      sawPossibleCommand = true;
-    }
+    if (opts.stopAtFirstPositional && !followsAmbiguous) break;
   }
   return out;
 }
@@ -416,15 +418,14 @@ function scanPreVerb(args: readonly string[], valueFlags: ReadonlySet<string>, i
   const out: PreVerb = { at: -1, preIndex: false };
   while (i < args.length && args[i].startsWith('-')) {
     const flag = args[i].split('=')[0];
-    if (indexFlags.has(flag)) out.preIndex = true;
     const cls = classify(args[i]);
+    if (indexFlags.has(cls.clusterFlag ?? flag)) out.preIndex = true;
     if (cls.version) out.versionOption ??= cls.version;
     else if (cls.unknown) out.versionOption ??= UNRECOGNISED_OPTION;
-    // Before the verb no option takes a verb word as its value: an option read as a value-taker
-    // that is followed by the verb is read as a switch, so the install after it is still seen.
-    const takesNext = !args[i].includes('=') && i + 1 < args.length && !verbs.has(args[i + 1])
-      && (valueFlags.has(args[i])
-        || ((cls.unknown === true || cls.maybeValue === true) && !args[i + 1].startsWith('-')));
+    // Only ambiguous options defer to a possible verb. A known value may itself spell a verb.
+    const next = args[i + 1];
+    const takesNext = !args[i].includes('=') && next !== undefined && (valueFlags.has(flag)
+      || ((cls.unknown || cls.maybeValue) && !verbs.has(next) && !next.startsWith('-')));
     i += takesNext ? 2 : 1;
   }
   out.at = i < args.length ? i : -1;
@@ -551,7 +552,7 @@ export function parseInstallCommands(command: string, depth = 0): PackageRef[] {
 }
 
 /** What the options around a package name say about where and how it is resolved. */
-interface RefContext { customIndex: boolean; versionOption?: string }
+interface RefContext { customIndex: boolean; publicCount?: number; versionOption?: string }
 
 function npmRefs(installer: string, tokens: readonly string[], ctx: boolean | RefContext): PackageRef[] {
   const { customIndex, versionOption } = typeof ctx === 'boolean' ? { customIndex: ctx, versionOption: undefined } : ctx;
@@ -565,21 +566,24 @@ function npmRefs(installer: string, tokens: readonly string[], ctx: boolean | Re
 
 function pyRefs(installer: string, tokens: readonly string[], ctx: RefContext, uvStyle = false): PackageRef[] {
   const out: PackageRef[] = [];
-  for (const t of tokens) {
+  for (const [i, t] of tokens.entries()) {
     const p = uvStyle ? parseUvxSpecifier(t) : parsePythonRequirement(t);
-    if (p) out.push({ ecosystem: 'PyPI', name: p.name, spec: p.spec, installer, ...refFlags(ctx) });
+    if (p) out.push({ ecosystem: 'PyPI', name: p.name, spec: p.spec, installer, ...refFlags(ctx, i) });
   }
   return out;
 }
 
-function refFlags(ctx: RefContext): Pick<PackageRef, 'customIndex' | 'versionOption'> {
-  return { ...(ctx.customIndex ? { customIndex: true } : {}), ...(ctx.versionOption ? { versionOption: ctx.versionOption } : {}) };
+function refFlags(ctx: RefContext, position: number): Pick<PackageRef, 'customIndex' | 'versionOption'> {
+  const customIndex = ctx.customIndex && position >= (ctx.publicCount ?? 0);
+  return { ...(customIndex ? { customIndex } : {}), ...(ctx.versionOption ? { versionOption: ctx.versionOption } : {}) };
 }
 
 /** Merge what was seen before the verb(s) with what the argument list itself carries. */
 function ctxOf(a: Positionals, ...pre: PreVerb[]): RefContext {
+  const preIndex = pre.some((p) => p.preIndex);
   return {
-    customIndex: a.customIndex || pre.some((p) => p.preIndex),
+    customIndex: a.customIndex || preIndex,
+    publicCount: preIndex ? 0 : a.publicCount,
     versionOption: pre.map((p) => p.versionOption).find(Boolean) ?? a.versionOption,
   };
 }
@@ -748,7 +752,6 @@ function parseUvx(installer: string, rest: string[], pre: PreVerb[] = []): Packa
 }
 
 const PIPX_VERBS = new Set(['install', 'run']);
-const INDEX_FLAGS_PIPX = new Set(['-i', '--index-url']);
 
 function parsePipx(rest: string[]): PackageRef[] {
   const f = scanPreVerb(rest, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, classifyPipx, PIPX_VERBS);
