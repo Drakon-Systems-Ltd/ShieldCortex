@@ -9,8 +9,9 @@
  *
  * Slice 1A ships the lexer only (`lexer.ts`). No parser builds a `Program`
  * yet, so the tree types below are a declared shape, not produced values.
- * There is no normalise step, no decision, no severity and no effect mapping
- * anywhere in this folder.
+ * There is no decision and no severity anywhere in this folder. The one
+ * effect mapper (`effects.ts`, Phase 2 PR 1) is shadow-only: its record rides
+ * beside a final verdict and is never read back.
  *
  * A role is syntactic. It says where a word sits in a statement. It is never
  * a statement that running the command is safe.

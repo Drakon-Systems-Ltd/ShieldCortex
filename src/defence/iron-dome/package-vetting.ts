@@ -39,8 +39,10 @@ import fs from 'fs';
 import { randomUUID } from 'crypto';
 import os from 'os';
 import path from 'path';
+import { parse as legacyUrlParse } from 'url';
 import semver from 'semver';
 import { extractCommand } from './tool-action-guard.js';
+import { npmCommand, npxArgv, parseNpmArgv, type NpmArgv } from './npm-cli-args.js';
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
@@ -55,6 +57,12 @@ export interface PackageRef {
   installer: string;
   /** A non-default index/registry flag was present: public metadata would not describe it. */
   customIndex?: boolean;
+  /**
+   * An option on the command that changes WHICH version the installer picks
+   * (`--tag`, `--before`, …). This check does not model those rules, so unless
+   * the spec pins an exact version the version this install would fetch is unconfirmed.
+   */
+  versionOption?: string;
 }
 
 export type FindingKind = 'malicious' | 'advisory' | 'new-version' | 'install-hook' | 'sdist-only' | 'unchecked';
@@ -223,28 +231,162 @@ const VALUE_FLAGS_PIP = new Set([
   '--config-settings', '-C', '--default-index', '--index', '--index-strategy', '--resolution', '--with',
   '--project', '--directory', '--package', '--constraints', '--overrides',
 ]);
+const VALUE_FLAGS_UV = new Set([...VALUE_FLAGS_PIP,
+  // uv: `-p` is `--python`; selection options that take a value.
+  '-p', '--prerelease', '--exclude-newer',
+  // More value-taking options from pip 24 and uv 0.11 (`--help` of `pip install`,
+  // `uv pip install`, `uv add`, `uv tool run|install`, `uvx`), so their values are not read as packages.
+  ...('--allow-insecure-host --bounds --branch --build-constraints --color --config-file --config-setting '
+    + '--config-settings-package --default-timeout --env-file --exclude-newer-package --excludes --extra --fork-strategy '
+    + '--global-option --group --keyring-provider --link-mode --local-log --log-file --marker --no-binary-package '
+    + '--no-build-isolation-package --no-build-package --no-editable-package --no-install-package --no-sources-package '
+    + '--optional --pypi-url --python-platform --refresh-package --reinstall-package --report --requirements --rev '
+    + '--root-user-action --script --source --source-dir --source-directory --tag --torch-backend --upgrade-group '
+    + '--upgrade-package --use-deprecated --use-feature --with-editable --with-requirements '
+    + '-P -b -m').split(' '),
+  // uv's global `--python-preference <only-managed|managed|system|only-system>`.
+  '--python-preference',
+]);
+// --in is ambiguous with --include-deps; --ind and longer are unique.
+const INDEX_FLAGS_PIPX = new Set(['-i', '--ind', '--inde', '--index', '--index-', '--index-u', '--index-ur', '--index-url']);
+/** pipx's own value-taking options (its `-f` is `--force` and its `-e` is `--editable`, both switches). */
+const VALUE_FLAGS_PIPX = new Set(['--suffix', '--python', ...INDEX_FLAGS_PIPX, '--pip-args', '--spec', '--backend']);
+/** uv reads `--with a,b` as two packages; a comma inside one requirement (`a>=1,<2`) is followed by a version operator. */
+export const splitPackageList = (value: string): string[] => {
+  // A comma separates two packages only outside an extras list (`requests[security,socks]`) and when
+  // no version operator follows it (`a>=1,<2`, also `a >= 1, < 2`).
+  const out: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < value.length; i++) {
+    const c = value[i];
+    if (c === '[') depth++;
+    else if (c === ']') depth = Math.max(0, depth - 1);
+    else if (c === ',' && depth === 0 && !/^\s*[<>=!~]/.test(value.slice(i + 1))) { out.push(value.slice(start, i)); start = i + 1; }
+  }
+  out.push(value.slice(start));
+  return out.map((x) => x.trim()).filter(Boolean);
+};
 const INDEX_FLAGS_NPM = new Set(['--registry']);
+/** npm config keys (as {@link parseNpmArgv} canonicalises them) that select the version: `--tag`, `--before` (and its aliases), … */
+const NPM_VERSION_KEYS = new Set(['tag', 'before', 'include-staged', 'resolution-mode', 'userconfig', 'globalconfig']);
+/**
+ * The {@link PackageRef.versionOption} of an option this check does not recognise: installers
+ * accept aliases and abbreviations and add options over time, so it may select the version.
+ */
+export const UNRECOGNISED_OPTION = 'an option this check does not recognise';
 const INDEX_FLAGS_PIP = new Set(['-i', '--index-url', '--extra-index-url', '--default-index', '--index', '-f', '--find-links']);
+
+const VERSION_FLAGS_PIP = new Set([
+  '--pre', '--prerelease', '--exclude-newer', '--exclude-newer-package', '--resolution', '--fork-strategy', '--only-binary',
+  '--prefer-binary', '--python-version', '--platform', '--abi', '--implementation', '--python-platform', '--pip-args',
+]);
+
+// uv uses pip-style options as well as its own; pipx only accepts its own switches.
+const PY_KNOWN = new Set([
+  ...VALUE_FLAGS_UV, ...VERSION_FLAGS_PIP,
+  ...('--active --all-extras --break-system-packages --check-build-dependencies --compile --compile-bytecode '
+    + '--debug --dev --disable-pip-version-check --dry-run --exact --force --force-reinstall --from --frozen '
+    + '--help --ignore-installed --ignore-requires-python --isolated --lfs --locked --managed-python '
+    + '--no-break-system-packages --no-build --no-build-isolation --no-cache --no-cache-dir --no-clean --no-color '
+    + '--no-compile --no-config --no-dependencies --no-deps --no-editable --no-env-file --no-index --no-input '
+    + '--no-install-local --no-install-project --no-install-workspace --no-managed-python --no-progress '
+    + '--no-python-downloads --no-python-version-warning --no-sources --no-sync --no-use-pep517 --no-user '
+    + '--no-verify-hashes --no-warn-conflicts --no-warn-script-location --no-workspace --offline --quiet '
+    + '--raw --refresh --reinstall --require-hashes --require-venv --require-virtualenv --strict --system '
+    + '--system-certs --upgrade --use-pep517 --user --verbose --version --workspace --preview --no-preview '
+    + '--native-tls -I -U -V -h -n -q -v').split(' '),
+]);
+
+const PIPX_KNOWN = new Set([
+  ...VALUE_FLAGS_PIPX,
+  ...('--include-deps --fetch-missing-python --editable '
+    + '--system-site-packages --global --path --pypackages --force --verbose --quiet --help --version '
+    + '--no-cache --install-deps').split(' '),
+  ...'-f -e -v -q -h'.split(' '),
+]);
+
+interface OptionClass {
+  version?: string;
+  unknown?: boolean;
+  maybeValue?: boolean;
+  clusterFlag?: string;
+}
+type Classify = (word: string) => OptionClass;
+
+/**
+ * A `-abc` cluster of single-letter options is known when each letter is (up to a value-taking one).
+ * When the value-taking letter is the LAST one (`-qp 3.12`) its value may be the next word: read
+ * both ways to avoid losing a command candidate. An attached value ends the cluster.
+ */
+function shortCluster(word: string, known: ReadonlySet<string>, valueFlags: ReadonlySet<string>): OptionClass {
+  for (let n = 1; n < word.length; n++) {
+    const f = `-${word[n]}`;
+    if (!known.has(f)) return { unknown: true };
+    if (valueFlags.has(f)) return { clusterFlag: f, maybeValue: n === word.length - 1 };
+  }
+  return {};
+}
+
+function classifyPipx(word: string): OptionClass {
+  const flag = word.split('=')[0];
+  // `--editable` / `-e` is a switch on `pipx install`, but its path is what the project is: the word after it is read both ways.
+  if (flag === '--editable' || flag === '-e') return { maybeValue: true };
+  if (VERSION_FLAGS_PIP.has(flag) && PIPX_KNOWN.has(flag)) return { version: flag };
+  if (PIPX_KNOWN.has(flag)) return {};
+  if (/^-[^-]/.test(flag)) return shortCluster(flag, PIPX_KNOWN, VALUE_FLAGS_PIPX);
+  return { unknown: true };
+}
+
+function classifyPython(word: string): OptionClass {
+  const flag = word.split('=')[0];
+  if (VERSION_FLAGS_PIP.has(flag)) return { version: flag };
+  if (PY_KNOWN.has(flag)) return {};
+  if (/^-[^-]/.test(flag)) return shortCluster(flag, PY_KNOWN, VALUE_FLAGS_UV);
+  return { unknown: true };
+}
 
 interface Positionals {
   positionals: string[];
   /** Values given to -p/--package style flags. */
   packageFlags: string[];
   customIndex: boolean;
+  publicCount?: number;
   /** `-r file` style inputs the vetting cannot resolve. */
   fileInputs: boolean;
+  /** The first version-selection option seen (see {@link PackageRef.versionOption}). */
+  versionOption?: string;
 }
 
-function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, indexFlags: ReadonlySet<string>, pkgFlags: ReadonlySet<string>): Positionals {
+interface CollectOptions {
+  /** How an option word bears on version selection (see {@link PackageRef.versionOption}). */
+  classify?: Classify;
+  /** A runner stops at the first unambiguous command word. */
+  stopAtFirstPositional?: boolean;
+}
+
+function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, indexFlags: ReadonlySet<string>, pkgFlags: ReadonlySet<string>, opts: CollectOptions = {}): Positionals {
   const out: Positionals = { positionals: [], packageFlags: [], customIndex: false, fileInputs: false };
+  /** The previous word was an option that may or may not have taken this word as its value. */
+  let mayBeValue = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '--') { out.positionals.push(...args.slice(i + 1)); break; }
+    if (a === '--') {
+      // Runner form: only the word after `--` is the command; the rest are its arguments.
+      if (!opts.stopAtFirstPositional) out.positionals.push(...args.slice(i + 1));
+      else if (!out.packageFlags.length && i + 1 < args.length) out.positionals.push(args[i + 1]);
+      break;
+    }
+    const followsAmbiguous = mayBeValue;
+    mayBeValue = false;
     if (a.startsWith('-') && a !== '-') {
       const eq = a.indexOf('=');
       const flag = eq > 0 ? a.slice(0, eq) : a;
       const inlineValue = eq > 0 ? a.slice(eq + 1) : undefined;
-      if (indexFlags.has(flag)) out.customIndex = true;
+      const cls = opts.classify?.(a);
+      if (indexFlags.has(cls?.clusterFlag ?? flag)) out.customIndex = true;
+      if (cls?.version) out.versionOption ??= cls.version;
+      else if (cls?.unknown) out.versionOption ??= UNRECOGNISED_OPTION;
       if (flag === '-r' || flag === '--requirement' || flag === '-e' || flag === '--editable') out.fileInputs = true;
       if (pkgFlags.has(flag)) {
         const v = inlineValue ?? args[i + 1];
@@ -252,12 +394,41 @@ function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, i
         if (inlineValue === undefined) i++;
         continue;
       }
-      // Short flag with attached value: -wfoo / -rreq.txt (only for the value-taking shorts).
-      if (inlineValue === undefined && valueFlags.has(flag)) i++;
+      // Without a selector keep conservative positional candidates. With one, the
+      // required value of a trailing cluster flag (e.g. -qp 3.11) cannot start the app.
+      const selectorValue = out.packageFlags.length && cls?.clusterFlag && cls.maybeValue;
+      if (inlineValue === undefined && (valueFlags.has(flag) || selectorValue)) i++;
+      else if (inlineValue === undefined && (cls?.unknown || cls?.maybeValue)) mayBeValue = true;
       continue;
     }
-    out.positionals.push(a);
+    // A runner's --from/--spec makes subsequent positionals program names, not packages.
+    // Keep earlier ambiguous candidates: the selector could be an argument to that program.
+    if (!opts.stopAtFirstPositional || !out.packageFlags.length) out.positionals.push(a);
+    if (opts.stopAtFirstPositional && !followsAmbiguous) break;
+    // This word may be the command even when a selector supplied its package.
+    if (opts.stopAtFirstPositional && !out.customIndex) out.publicCount = out.positionals.length + out.packageFlags.length;
   }
+  return out;
+}
+
+/** Skip option values before each verb, retaining index and version context. */
+interface PreVerb { at: number; preIndex: boolean; versionOption?: string }
+function scanPreVerb(args: readonly string[], valueFlags: ReadonlySet<string>, indexFlags: ReadonlySet<string>, classify: Classify, verbs: ReadonlySet<string>): PreVerb {
+  let i = 0;
+  const out: PreVerb = { at: -1, preIndex: false };
+  while (i < args.length && args[i].startsWith('-')) {
+    const flag = args[i].split('=')[0];
+    const cls = classify(args[i]);
+    if (indexFlags.has(cls.clusterFlag ?? flag)) out.preIndex = true;
+    if (cls.version) out.versionOption ??= cls.version;
+    else if (cls.unknown) out.versionOption ??= UNRECOGNISED_OPTION;
+    // Only ambiguous options defer to a possible verb. A known value may itself spell a verb.
+    const next = args[i + 1];
+    const takesNext = !args[i].includes('=') && next !== undefined && (valueFlags.has(flag)
+      || ((cls.unknown || cls.maybeValue) && !verbs.has(next) && !next.startsWith('-')));
+    i += takesNext ? 2 : 1;
+  }
+  out.at = i < args.length ? i : -1;
   return out;
 }
 
@@ -358,7 +529,9 @@ export function parseInstallCommands(command: string, depth = 0): PackageRef[] {
       if (ci >= 0 && rest[ci + 1]) stmtRefs.push(...parseInstallCommands(rest[ci + 1], depth + 1));
     } else if (NPM_FAMILY.has(bin)) {
       stmtRefs.push(...parseNpmFamily(bin, rest));
-    } else if (bin === 'npx' || bin === 'bunx') {
+    } else if (bin === 'npx') {
+      stmtRefs.push(...parseNpxCli(rest));
+    } else if (bin === 'bunx') {
       stmtRefs.push(...parseNpx(bin, rest));
     } else if (/^pip\d*(?:\.\d+)?$/.test(bin)) {
       stmtRefs.push(...parsePip(bin, rest));
@@ -378,25 +551,144 @@ export function parseInstallCommands(command: string, depth = 0): PackageRef[] {
   return refs;
 }
 
-function npmRefs(installer: string, tokens: readonly string[], customIndex: boolean): PackageRef[] {
+/** What the options around a package name say about where and how it is resolved. */
+interface RefContext {
+  customIndex: boolean;
+  publicCount?: number;
+  versionOption?: string;
+  /** A registry option appeared on this invocation (any value, any spelling the installer's own parser reads). */
+  registryOption?: boolean;
+}
+
+/**
+ * Refs whose invocation carried a registry option, as the installer parser read it (not a second scan
+ * of the raw words). Kept off {@link PackageRef} so the exported shape is unchanged; refs are never copied.
+ */
+const REGISTRY_OPTION_REFS = new WeakSet<PackageRef>();
+
+/** Whether the invocation that produced `ref` carried a registry option, read by its own parser. Parsed refs only. */
+export function registryOptionSeen(ref: PackageRef): boolean {
+  return REGISTRY_OPTION_REFS.has(ref);
+}
+
+function npmRefs(installer: string, tokens: readonly string[], ctx: boolean | RefContext): PackageRef[] {
+  const { customIndex, versionOption, registryOption } = typeof ctx === 'boolean' ? { customIndex: ctx, versionOption: undefined, registryOption: ctx } : ctx;
   const out: PackageRef[] = [];
   for (const t of tokens) {
     const p = parseNpmSpecifier(t);
-    if (p) out.push({ ecosystem: 'npm', name: p.name, spec: p.spec, installer, ...(customIndex ? { customIndex } : {}) });
+    if (!p) continue;
+    const ref: PackageRef = { ecosystem: 'npm', name: p.name, spec: p.spec, installer, ...(customIndex ? { customIndex } : {}), ...(versionOption ? { versionOption } : {}) };
+    if (registryOption) REGISTRY_OPTION_REFS.add(ref);
+    out.push(ref);
   }
   return out;
 }
 
-function pyRefs(installer: string, tokens: readonly string[], customIndex: boolean, uvStyle = false): PackageRef[] {
+function pyRefs(installer: string, tokens: readonly string[], ctx: RefContext, uvStyle = false): PackageRef[] {
   const out: PackageRef[] = [];
-  for (const t of tokens) {
+  for (const [i, t] of tokens.entries()) {
     const p = uvStyle ? parseUvxSpecifier(t) : parsePythonRequirement(t);
-    if (p) out.push({ ecosystem: 'PyPI', name: p.name, spec: p.spec, installer, ...(customIndex ? { customIndex } : {}) });
+    if (p) out.push({ ecosystem: 'PyPI', name: p.name, spec: p.spec, installer, ...refFlags(ctx, i) });
   }
   return out;
+}
+
+function refFlags(ctx: RefContext, position: number): Pick<PackageRef, 'customIndex' | 'versionOption'> {
+  const customIndex = ctx.customIndex && position >= (ctx.publicCount ?? 0);
+  return { ...(customIndex ? { customIndex } : {}), ...(ctx.versionOption ? { versionOption: ctx.versionOption } : {}) };
+}
+
+/** Merge what was seen before the verb(s) with what the argument list itself carries. */
+function ctxOf(a: Positionals, ...pre: PreVerb[]): RefContext {
+  const preIndex = pre.some((p) => p.preIndex);
+  return {
+    customIndex: a.customIndex || preIndex,
+    publicCount: preIndex ? 0 : a.publicCount,
+    versionOption: pre.map((p) => p.versionOption).find(Boolean) ?? a.versionOption,
+  };
+}
+
+/**
+ * Whether a registry value replaces the public registry with another host: a URL whose host is not
+ * `registry.npmjs.org`. Any spelling of the public host (scheme, case, port, user, trailing dot or
+ * slashes) and any value that is not a URL (npm rejects it) leaves the install on the public path.
+ */
+function replacesPublicRegistry(value: string): boolean {
+  // npm accepts a --registry value only when the legacy parser finds a host (else it drops the value and
+  // uses the public registry); the request then goes to that href. Custom only when BOTH parsers agree on
+  // a non-empty, non-public host; any disagreement or parse failure stays on the (stricter) public path.
+  const hostOf = (get: () => string | null | undefined): string => { try { return (get() ?? '').toLowerCase().replace(/\.+$/, ''); } catch { return ''; } };
+  const trimmed = value.trim();
+  if (!hostOf(() => legacyUrlParse(trimmed).host)) return false;
+  const host = hostOf(() => new URL(trimmed).hostname);
+  // A hostless URL (`file:///x`) names no other host: it stays on the public path, which is looked up.
+  return host !== '' && host !== 'registry.npmjs.org';
+}
+
+/**
+ * Registry / version options on npm's own command line, and its `--package` values. The registry
+ * option (any spelling {@link parseNpmArgv} resolves to `registry`: `--reg`, a unique prefix) makes
+ * the install a custom-index one only when the value the LAST one took is a URL on another host.
+ */
+function npmContext(p: NpmArgv): RefContext & { packages: string[] } {
+  let customIndex = false;
+  let registryOption = false;
+  let selected: string | undefined;
+  let unknown = false;
+  const packages: string[] = [];
+  for (const o of p.options) {
+    if (!o.known) { unknown = true; continue; }
+    if (o.key === 'registry') registryOption = true;
+    // The FINAL occurrence decides: a negated (`--no-registry`) or empty one supplies no URL, so it is not custom.
+    if (o.key === 'registry') customIndex = !o.negated && !!o.value && replacesPublicRegistry(o.value);
+    if (NPM_VERSION_KEYS.has(o.key)) selected ??= `--${o.key}`;
+    if (o.key === 'package' && o.value) packages.push(o.value);
+  }
+  return { customIndex, registryOption, versionOption: selected ?? (unknown ? UNRECOGNISED_OPTION : undefined), packages };
+}
+
+/**
+ * The word(s) `npm exec` / `npx` may run as the command, from `remain[from]`. npm 10 reads an option
+ * it does not define as a switch, so the word after it is the command; an npm that defines it might
+ * read that word as its value, and then the next word is. Every such reading is returned and vetted.
+ */
+function commandCandidates(p: NpmArgv, from: number): string[] {
+  const out: string[] = [];
+  for (let i = from; i < p.remain.length; i++) {
+    out.push(p.remain[i]);
+    if (!p.afterUnknown.has(i)) break;
+  }
+  return out;
+}
+
+const NPM_RUNS = (cmd: string | undefined) => cmd === 'install' || cmd === 'install-test' || cmd === 'exec';
+
+/** `npm …`, read as npm reads it ({@link parseNpmArgv}): options anywhere before `--`, the command by npm's own aliases and prefixes. */
+function parseNpm(rest: readonly string[]): PackageRef[] {
+  const p = parseNpmArgv(rest);
+  let at = 0;
+  let cmd = npmCommand(p.remain[0]);
+  // An option npm does not define is a switch to npm 10 (the next word is the command); a newer npm might give it that word as a value.
+  if (!NPM_RUNS(cmd) && p.afterUnknown.has(0) && NPM_RUNS(npmCommand(p.remain[1]))) {
+    at = 1;
+    cmd = npmCommand(p.remain[1]);
+  }
+  if (!NPM_RUNS(cmd)) return [];
+  const ctx = npmContext(p);
+  // `npm exec` installs its --package values, else the command it is given.
+  if (cmd === 'exec') return npmRefs('npm exec', ctx.packages.length ? ctx.packages : commandCandidates(p, at + 1), ctx);
+  return npmRefs(`npm ${p.remain[at]}`, p.remain.slice(at + 1), ctx);
+}
+
+/** `npx …`: npx-cli puts `--` before the first positional, then npm exec reads the rest (see {@link npxArgv}). */
+function parseNpxCli(rest: readonly string[]): PackageRef[] {
+  const p = parseNpmArgv(['exec', ...npxArgv(rest)]);
+  const ctx = npmContext(p);
+  return npmRefs('npx', ctx.packages.length ? ctx.packages : commandCandidates(p, 1), ctx);
 }
 
 function parseNpmFamily(bin: string, rest: string[]): PackageRef[] {
+  if (bin === 'npm') return parseNpm(rest);
   // Find the subcommand: first non-flag word (yarn/pnpm `global add` tolerated).
   let i = 0;
   let preIndex = false;
@@ -411,21 +703,22 @@ function parseNpmFamily(bin: string, rest: string[]): PackageRef[] {
   if (verb === 'dlx') {
     return parseNpx(`${bin} dlx`, after, preIndex);
   }
-  if (bin === 'npm' && (verb === 'exec' || verb === 'x')) return parseNpx('npm exec', after, preIndex);
   if (!NPM_ADD_VERBS.has(verb)) return [];
   // `yarn install` / `pnpm install` / `npm ci` take no packages; `yarn add` does.
   if (bin === 'yarn' && verb !== 'add') return [];
   const a = collectArgs(after, VALUE_FLAGS_NPM, INDEX_FLAGS_NPM, new Set());
-  return npmRefs(`${bin} ${verb}`, a.positionals, a.customIndex || preIndex);
+  const seen = a.customIndex || preIndex; // the flag scan above and collectArgs record presence, not the value
+  return npmRefs(`${bin} ${verb}`, a.positionals, { customIndex: seen, registryOption: seen });
 }
 
 function parseNpx(installer: string, rest: string[], preIndex = false): PackageRef[] {
   const a = collectArgs(rest, VALUE_FLAGS_NPM, INDEX_FLAGS_NPM, new Set(['-p', '--package']));
-  const custom = a.customIndex || preIndex;
+  const seen = a.customIndex || preIndex;
+  const ctx = { customIndex: seen, registryOption: seen };
   // With -p/--package the positionals are the command to run, not packages.
-  if (a.packageFlags.length) return npmRefs(installer, a.packageFlags, custom);
+  if (a.packageFlags.length) return npmRefs(installer, a.packageFlags, ctx);
   // Everything after the first positional belongs to the executed command.
-  return a.positionals.length ? npmRefs(installer, [a.positionals[0]], custom) : [];
+  return a.positionals.length ? npmRefs(installer, [a.positionals[0]], ctx) : [];
 }
 
 function parsePip(bin: string, rest: string[]): PackageRef[] {
@@ -437,70 +730,73 @@ function parsePip(bin: string, rest: string[]): PackageRef[] {
   }
   if (!PIP_VERBS.has(rest[i] ?? '')) return [];
   const a = collectArgs(rest.slice(i + 1), VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set());
-  return pyRefs(`${bin} install`, a.positionals, a.customIndex || preIndex);
+  return pyRefs(`${bin} install`, a.positionals, { customIndex: a.customIndex || preIndex });
 }
 
-/** Index of the first non-flag word, skipping the values of value-taking flags; also reports an index flag seen before it. */
-function firstWord(args: readonly string[], valueFlags: ReadonlySet<string>, indexFlags: ReadonlySet<string>): { at: number; preIndex: boolean } {
-  let i = 0;
-  let preIndex = false;
-  while (i < args.length && args[i].startsWith('-')) {
-    if (indexFlags.has(args[i].split('=')[0])) preIndex = true;
-    i += valueFlags.has(args[i]) && !args[i].includes('=') ? 2 : 1;
-  }
-  return { at: i < args.length ? i : -1, preIndex };
+/** Index of the first non-flag word, skipping the values of value-taking flags; also reports index / version options seen before it. */
+function firstWord(args: readonly string[], verbs: ReadonlySet<string>): PreVerb {
+  return scanPreVerb(args, VALUE_FLAGS_UV, INDEX_FLAGS_PIP, classifyPython, verbs);
 }
+
+const UV_VERBS = new Set(['add', 'pip', 'tool']);
+const UV_SUB_VERBS = new Set(['install', 'run']);
 
 function parseUv(rest: string[]): PackageRef[] {
-  const first = firstWord(rest, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP);
+  const first = firstWord(rest, UV_VERBS);
   if (first.at < 0) return [];
   const verb = rest[first.at];
   const after = rest.slice(first.at + 1);
+  const pyCollect = (args: readonly string[]) => collectArgs(args, VALUE_FLAGS_UV, INDEX_FLAGS_PIP, new Set(), { classify: classifyPython });
   if (verb === 'add') {
-    const a = collectArgs(after, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set());
-    return pyRefs('uv add', a.positionals, a.customIndex || first.preIndex);
+    const a = pyCollect(after);
+    return pyRefs('uv add', a.positionals, ctxOf(a, first));
   }
   if (verb === 'pip') {
-    const sec = firstWord(after, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP);
+    const sec = firstWord(after, UV_SUB_VERBS);
     if (sec.at >= 0 && after[sec.at] === 'install') {
-      const a = collectArgs(after.slice(sec.at + 1), VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set());
-      return pyRefs('uv pip install', a.positionals, a.customIndex || first.preIndex || sec.preIndex);
+      const a = pyCollect(after.slice(sec.at + 1));
+      return pyRefs('uv pip install', a.positionals, ctxOf(a, first, sec));
     }
     return [];
   }
   if (verb === 'tool') {
-    const sec = firstWord(after, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP);
-    const pre = first.preIndex || sec.preIndex;
-    if (sec.at >= 0 && after[sec.at] === 'run') return parseUvx('uv tool run', after.slice(sec.at + 1), pre);
+    const sec = firstWord(after, UV_SUB_VERBS);
+    if (sec.at >= 0 && after[sec.at] === 'run') return parseUvx('uv tool run', after.slice(sec.at + 1), [first, sec]);
     if (sec.at >= 0 && after[sec.at] === 'install') {
-      const a = collectArgs(after.slice(sec.at + 1), VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set());
-      return pyRefs('uv tool install', a.positionals, a.customIndex || pre, true);
+      const a = pyCollect(after.slice(sec.at + 1));
+      return pyRefs('uv tool install', a.positionals, ctxOf(a, first, sec), true);
     }
   }
   return [];
 }
 
-function parseUvx(installer: string, rest: string[], preIndex = false): PackageRef[] {
-  const a = collectArgs(rest, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set(['--from']));
-  const custom = a.customIndex || preIndex;
-  if (a.packageFlags.length) return pyRefs(installer, a.packageFlags, custom, true);
-  return a.positionals.length ? pyRefs(installer, [a.positionals[0]], custom, true) : [];
+function runnerRefs(installer: string, a: Positionals, pre: PreVerb[], uvStyle = false): PackageRef[] {
+  const ctx = ctxOf(a, ...pre);
+  const tokens = [...a.positionals, ...a.packageFlags];
+  // If the possible command was an option value, its selectors also use the later index.
+  if (ctx.customIndex && ctx.publicCount) tokens.push(...tokens.slice(a.positionals.length, ctx.publicCount));
+  return pyRefs(installer, tokens, ctx, uvStyle);
 }
 
+function parseUvx(installer: string, rest: string[], pre: PreVerb[] = []): PackageRef[] {
+  const a = collectArgs(rest, VALUE_FLAGS_UV, INDEX_FLAGS_PIP, new Set(['--from']), { classify: classifyPython, stopAtFirstPositional: true });
+  return runnerRefs(installer, a, pre, true);
+}
+
+const PIPX_VERBS = new Set(['install', 'run']);
+
 function parsePipx(rest: string[]): PackageRef[] {
-  const f = firstWord(rest, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP);
+  const f = scanPreVerb(rest, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, classifyPipx, PIPX_VERBS);
   if (f.at < 0) return [];
   const verb = rest[f.at];
   const after = rest.slice(f.at + 1);
   if (verb === 'install') {
-    const a = collectArgs(after, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set());
-    return pyRefs('pipx install', a.positionals.slice(0, 1), a.customIndex || f.preIndex);
+    const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(), { classify: classifyPipx });
+    return pyRefs('pipx install', a.positionals, ctxOf(a, f));
   }
   if (verb === 'run') {
-    const a = collectArgs(after, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set(['--spec']));
-    const custom = a.customIndex || f.preIndex;
-    if (a.packageFlags.length) return pyRefs('pipx run', a.packageFlags, custom);
-    return a.positionals.length ? pyRefs('pipx run', [a.positionals[0]], custom) : [];
+    const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(['--spec']), { classify: classifyPipx, stopAtFirstPositional: true });
+    return runnerRefs('pipx run', a, [f]);
   }
   return [];
 }
@@ -1244,7 +1540,7 @@ function buildFindings(v: Omit<PackageVet, 'findings'>, minAgeDays: number, nowM
   }
   const advisories = v.osvIds.filter((id) => !id.startsWith('MAL-'));
   if (advisories.length) {
-    out.push({ kind: 'advisory', severity: 'advisory', reason: `OSV: ${listIds(advisories)} ${advisories.length === 1 ? 'affects' : 'affect'} this version` });
+    out.push({ kind: 'advisory', severity: 'advisory', reason: `OSV: ${listIds(advisories)} ${advisories.length === 1 ? 'affects' : 'affect'} ${v.status === 'unchecked' ? 'the default version' : 'this version'}` });
   }
   if (v.publishedAt) {
     const t = Date.parse(v.publishedAt);
@@ -1254,7 +1550,7 @@ function buildFindings(v: Omit<PackageVet, 'findings'>, minAgeDays: number, nowM
     }
   }
   if (v.hooks.length) {
-    out.push({ kind: 'install-hook', severity: 'advisory', reason: `runs ${v.hooks.length === 1 ? 'a ' : ''}${v.hooks.join(' and ')} script${v.hooks.length === 1 ? '' : 's'} on install` });
+    out.push({ kind: 'install-hook', severity: 'advisory', reason: `${v.status === 'unchecked' ? 'the default version ' : ''}runs ${v.hooks.length === 1 ? 'a ' : ''}${v.hooks.join(' and ')} script${v.hooks.length === 1 ? '' : 's'} on install` });
   }
   if (v.sdistOnly) {
     out.push({ kind: 'sdist-only', severity: 'advisory', reason: 'ships source only (no prebuilt wheel), so setup code runs on install' });
@@ -1284,9 +1580,14 @@ async function vetOne(ref: PackageRef, ctx: {
   cache: CacheFile; changes: CacheChanges; npmFullMetadata: { remaining: number };
 }): Promise<OneResult> {
   const { fetchImpl, regSignal, osvSignal, minAgeDays, nowMs, cache } = ctx;
-  if (ref.customIndex) {
-    return { vet: uncheckedVet(ref, 'installs from a custom package index, which public records do not describe', minAgeDays, nowMs), exact: false };
-  }
+  // The installer picks the version by a rule this check does not follow. The default spec is still
+  // resolved and its hook / age / advisory findings reported as a lower bound, marked unconfirmed
+  // (never signal-free: the argv, not a lookup failure, caused it). A name-only MAL- hit stays in force.
+  const unconfirmed = ref.versionOption && !pinnedVersion(ref)
+    ? (ref.versionOption === UNRECOGNISED_OPTION
+      ? `the install has ${UNRECOGNISED_OPTION}, which may choose the version it fetches, so that version could not be confirmed`
+      : `the install chooses its version with ${ref.versionOption}, which this check does not follow, so the version it would fetch could not be confirmed`)
+    : undefined;
   let facts: Facts;
   try {
     facts = ref.ecosystem === 'npm' ? await resolveNpm(ref, fetchImpl, regSignal, ctx.npmFullMetadata, minAgeDays > 0) : await resolvePyPI(ref, fetchImpl, regSignal);
@@ -1298,11 +1599,12 @@ async function vetOne(ref: PackageRef, ctx: {
     const osvIds = await queryOsv(ref, facts.version, fetchImpl, osvSignal);
     rememberMalicious(cache, ctx.changes, ref, facts, osvIds, nowMs);
     const base = {
-      ref, status: 'checked' as const, version: facts.version, publishedAt: facts.publishedAt, ageUncheckedReason: facts.ageUncheckedReason, osvIds,
+      ref, status: unconfirmed ? 'unchecked' as const : 'checked' as const, ...(unconfirmed ? { uncheckedReason: unconfirmed } : { version: facts.version }),
+      publishedAt: facts.publishedAt, ageUncheckedReason: facts.ageUncheckedReason, osvIds,
       malicious: osvIds.filter((id) => id.startsWith('MAL-')), hooks: facts.hooks, sdistOnly: facts.sdistOnly,
       ...(facts.npmEngineDependent ? { npmEngineDependent: true } : {}),
     };
-    return { vet: { ...base, findings: buildFindings(base, minAgeDays, nowMs) }, version: facts.version, exact: true, ...(facts.npmEngineDependent ? { npmEngineDependent: true } : {}) };
+    return { vet: { ...base, findings: buildFindings(base, minAgeDays, nowMs) }, ...(unconfirmed ? {} : { version: facts.version }), exact: !unconfirmed, ...(facts.npmEngineDependent ? { npmEngineDependent: true } : {}) };
   } catch (err) {
     return { vet: uncheckedVet(ref, err instanceof Unchecked ? err.message : 'lookup failed', minAgeDays, nowMs), version: facts.version, exact: false };
   }
@@ -1332,16 +1634,17 @@ function rememberMalicious(cache: CacheFile, changes: CacheChanges, ref: Package
 
 /** Vet with the malicious-package gate applied: extra `MAL-` ids found by the batch query or the cache. */
 function withMalicious(v: PackageVet, extra: string[], minAgeDays: number, nowMs: number, cached = false, unconfirmed = false): PackageVet {
-  const mal = extra.filter((id) => id.startsWith('MAL-') && !v.osvIds.includes(id));
+  // An unconfirmed install keeps its wording (the id may also be the default version's own) whatever the ids' overlap.
+  const mal = extra.filter((id) => id.startsWith('MAL-') && (unconfirmed || !v.osvIds.includes(id)));
   if (!mal.length) return v;
-  const base = { ...v, osvIds: [...v.osvIds, ...mal], malicious: [...v.malicious, ...mal], ...(cached ? { cached: true } : {}), ...(unconfirmed ? { unconfirmedVersion: true } : {}) } as Omit<PackageVet, 'findings'> & { findings?: VettingFinding[] };
+  const base = { ...v, osvIds: [...new Set([...v.osvIds, ...mal])], malicious: [...new Set([...v.malicious, ...mal])], ...(cached ? { cached: true } : {}), ...(unconfirmed ? { unconfirmedVersion: true } : {}) } as Omit<PackageVet, 'findings'> & { findings?: VettingFinding[] };
   delete base.findings;
   return { ...base, findings: buildFindings(base, minAgeDays, nowMs) };
 }
 
 /** Dedup / lookup key. A custom-index ref and a public ref for the same package are different installs. */
 function refKey(r: PackageRef): string {
-  return `${r.ecosystem}@${r.name}@${r.spec ?? ''}@${r.customIndex ? 'custom' : 'public'}`;
+  return `${r.ecosystem}@${r.name}@${r.spec ?? ''}@${r.customIndex ? 'custom' : 'public'}@${r.versionOption ?? ''}`;
 }
 
 /**
@@ -1385,9 +1688,9 @@ export async function vetPackages(refs: readonly PackageRef[], opts: VetOptions 
   const npmFullMetadata = { remaining: MAX_NPM_FULL_METADATA_REQUESTS };
   const packages: PackageVet[] = [];
   try {
-    const head = unique.slice(0, MAX_PACKAGES_PER_COMMAND);
-    // The malicious-package batch covers EVERY package (custom-index installs excepted: public records do not describe them).
+    // The batch covers all public refs. Only those refs spend metadata lookup slots.
     const batchRefs = unique.filter((r) => !r.customIndex);
+    const head = batchRefs.slice(0, MAX_PACKAGES_PER_COMMAND);
     const batchP = queryOsvBatch(batchRefs.map((ref) => ({ ref, version: pinnedVersion(ref) })), fetchImpl, osvCtl.signal);
     const headP = Promise.all(head.map((ref) => vetOne(ref, { fetchImpl, regSignal: regCtl.signal, osvSignal: osvCtl.signal, minAgeDays, nowMs, cache, changes, npmFullMetadata })
       .catch((): OneResult => ({ vet: uncheckedVet(ref, 'lookup failed', minAgeDays, nowMs), exact: false }))));
@@ -1398,17 +1701,20 @@ export async function vetPackages(refs: readonly PackageRef[], opts: VetOptions 
     };
     const batchFor = (ref: PackageRef): string[] => (batchAnswer(ref) ?? []).filter((id) => id.startsWith('MAL-'));
     // Refs past the cap with a name-only MAL- hit get the same registry + version lookup as the first eight.
-    const extraRefs = unique.slice(head.length)
-      .filter((r) => !r.customIndex && !pinnedVersion(r) && batchFor(r).length > 0)
+    const extraRefs = batchRefs.slice(head.length)
+      .filter((r) => !pinnedVersion(r) && batchFor(r).length > 0)
       .slice(0, MAX_EXTRA_LOOKUPS);
     const extraResults = await Promise.all(extraRefs.map((ref) => vetOne(ref, { fetchImpl, regSignal: regCtl.signal, osvSignal: osvCtl.signal, minAgeDays, nowMs, cache, changes, npmFullMetadata })
       .catch((): OneResult => ({ vet: uncheckedVet(ref, 'lookup failed', minAgeDays, nowMs), exact: false }))));
-    const extraByRef = new Map(extraRefs.map((ref, i) => [ref, extraResults[i]] as const));
-    unique.forEach((ref, idx) => {
+    const byRef = new Map(head.map((ref, i) => [ref, results[i]] as const));
+    extraRefs.forEach((ref, i) => byRef.set(ref, extraResults[i]));
+    unique.forEach((ref) => {
       const pinned = pinnedVersion(ref);
-      const r = idx < head.length ? results[idx] : extraByRef.get(ref);
+      const r = byRef.get(ref);
       let vet: PackageVet;
-      if (r) {
+      if (ref.customIndex) {
+        vet = uncheckedVet(ref, 'installs from a custom package index, which public records do not describe', minAgeDays, nowMs);
+      } else if (r) {
         // A version-specific OSV answer is final for this ref, pinned or not: no name-only ids are merged,
         // unless npm's own pick depends on the installing npm (engines.npm). Then the checked version's
         // facts stand and a name-only MAL- hit is kept too, without a second registry or OSV lookup.
@@ -1417,15 +1723,26 @@ export async function vetPackages(refs: readonly PackageRef[], opts: VetOptions 
         // No version-specific answer AND this ref's batch chunk failed or did not line up: the
         // malicious-package check did not happen for it. Say so next to the lookup's own reason
         // (as the refs past the cap do); the cached-MAL check below stays in force.
-        const base = !r.exact && !ref.customIndex && batchAnswer(ref) === null
-          ? uncheckedVet(ref, `${r.vet.uncheckedReason ?? 'lookup failed'}, and the malicious-package check was unavailable`, minAgeDays, nowMs)
-          : r.vet;
+        const unavailable = `${r.vet.uncheckedReason ?? 'lookup failed'}, and the malicious-package check was unavailable`;
+        // Only the batch is down: keep the default-version hook / age / advisory findings (and so the
+        // package-vetting signal) and add the note. Replace with a bare unchecked only when nothing substantive was found.
+        const substantive = r.vet.findings.some((f) => f.kind !== 'unchecked');
+        let base = r.vet;
+        if (!r.exact && !ref.customIndex && batchAnswer(ref) === null) {
+          if (substantive) {
+            const noted = { ...r.vet, status: 'unchecked' as const, uncheckedReason: unavailable } as Omit<PackageVet, 'findings'> & { findings?: VettingFinding[] };
+            delete noted.findings;
+            base = { ...noted, findings: buildFindings(noted, minAgeDays, nowMs) };
+          } else {
+            base = uncheckedVet(ref, unavailable, minAgeDays, nowMs);
+          }
+        }
         vet = withMalicious(base, malIds, minAgeDays, nowMs, false, !pinned && malIds.length > 0);
         if (malIds.length && pinned && !r.exact) {
           rememberMalicious(cache, changes, ref, { version: pinned, hooks: [], sdistOnly: false }, malIds, nowMs);
         }
       } else {
-        const reason = batchAnswer(ref) !== null || ref.customIndex
+        const reason = batchAnswer(ref) !== null
           ? `more than ${MAX_PACKAGES_PER_COMMAND} packages in one command`
           : `more than ${MAX_PACKAGES_PER_COMMAND} packages in one command, and the malicious-package check was unavailable`;
         const hits = batchFor(ref);

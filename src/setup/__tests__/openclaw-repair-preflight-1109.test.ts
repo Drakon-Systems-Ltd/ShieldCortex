@@ -10,16 +10,52 @@
  *  - Astra P2 (managed pins): a failed managed-pin heal makes the command exit
  *    non-zero, even when nothing else in the repair has work to do.
  *
- * Nothing here spawns `openclaw` or `npm`: every refusal below happens before
- * the first child, and the publication check is answered through its seam.
+ * Nothing here can run a native process (#1179 r1). Both layers of
+ * support/openclaw-host-isolation are in place: every repair gets a recording
+ * no-op launcher for the managed-pin heal, and `child_process` /
+ * `node:child_process` are mocked BEFORE the repair is imported, so a real
+ * launcher throws and is recorded — a lost forwarding of the fake fails in
+ * teardown instead of reaching the host's `openclaw`. The publication check is
+ * answered through its seam. The environment is scrubbed of OpenClaw /
+ * ShieldCortex / multi-clawd / Claude variables (and restored after each test)
+ * and HOME and OPENCLAW_HOME are a temp dir. runQuiet's real-`node` case lives
+ * in run-quiet-signal-1109.test.ts, without the tripwire.
  */
+import Database from 'better-sqlite3';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import type { SpawnSyncReturns } from 'child_process';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { repairOpenClawPlugin, __setRealtimePublishCheckForTest, confirmRealtimePluginPublishedSync } from '../openclaw.js';
-import { __runQuietForTest } from '../../cli/update.js';
-import { parseNpmViewVersion } from '../openclaw-plugin-spec.js';
+import { expectNoLaunch, installLaunchTripwire, isolateHostEnv } from '../../__tests__/support/openclaw-host-isolation.js';
+import { nativeIndex } from '../../__tests__/support/openclaw-index-fixture.js';
+import { pluginManifestText, pluginPackageText } from '../../__tests__/support/openclaw-plugin-metadata-fixture.js';
+
+const tripwire = installLaunchTripwire();
+
+const { repairOpenClawPlugin, __setRealtimePublishCheckForTest, confirmRealtimePluginPublishedSync } = await import('../openclaw.js');
+const { parseNpmViewVersion } = await import('../openclaw-plugin-spec.js');
+const { __setManagedPinHomeProbeForTest } = await import('../../integrations/openclaw-plugin-state.js');
+
+// PR A r8 (Opus NIT-4): the managed-pin home decision reads an agreeing probe
+// (the OS and invoking-user homes are this suite's home), so the healable
+// fixtures do not depend on the host — run as root, the real lookup scans
+// /home. Tests that exercise the real lookup restore it (null).
+const agreeingHomeProbe = {
+  osHome: (): string => os.homedir(),
+  invokingHome: (): string => os.homedir(),
+  hasOpenClaw: (h: string): boolean | 'unknown' => {
+    try {
+      fs.statSync(path.join(h, '.openclaw'));
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      return code === 'ENOENT' || code === 'ENOTDIR' ? false : 'unknown';
+    }
+  },
+};
+beforeEach(() => __setManagedPinHomeProbeForTest(agreeingHomeProbe));
+afterEach(() => __setManagedPinHomeProbeForTest(null));
 
 const ID = 'shieldcortex-realtime';
 const PKG = '@drakon-systems/shieldcortex-realtime';
@@ -27,16 +63,45 @@ const SELF = (): string => JSON.parse(
   fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), '..', '..', '..', 'package.json'), 'utf-8'),
 ).version;
 
+/**
+ * #1179: what the managed-pin heal launches, for every repair here: a recording
+ * fake with no `openclaw` (`resolveOpenClawBin` → null), never the real
+ * `which openclaw` and runner. A heal that gets past its refusals stops at
+ * "`openclaw` is not on PATH", after its manifest writes.
+ */
+const launch = {
+  lookups: 0,
+  runs: [] as string[][],
+  deps: {
+    resolveOpenClawBin: (): string | null => {
+      launch.lookups += 1;
+      return null;
+    },
+    runOpenClaw: (_bin: string, args: string[]): SpawnSyncReturns<string> => {
+      launch.runs.push(args);
+      return { pid: 0, output: [], stdout: '', stderr: '', status: 1, signal: null };
+    },
+  },
+};
+
 let home: string;
-let prevHome: string | undefined;
+let restoreEnv: () => void;
 let prevExit: typeof process.exitCode;
 let out: string[];
 
 beforeEach(() => {
   home = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-1109-repair-'));
   fs.mkdirSync(path.join(home, '.openclaw', 'plugins'), { recursive: true });
-  prevHome = process.env.OPENCLAW_HOME;
+  restoreEnv = isolateHostEnv(home);
+  // After the scrub (which clears OPENCLAW_*): the fixture is OpenClaw's home.
   process.env.OPENCLAW_HOME = home;
+  tripwire.reset();
+  launch.lookups = 0;
+  launch.runs = [];
+  // PR A r7: the OS home is a candidate in the one home decision; under Jest
+  // os.homedir() would read the runner's real env, so it reads HOME (POSIX;
+  // isolateHostEnv has set HOME to this test's home).
+  jest.spyOn(os, 'homedir').mockImplementation(() => process.env.HOME ?? '');
   prevExit = process.exitCode;
   process.exitCode = undefined;
   out = [];
@@ -49,12 +114,17 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  __setRealtimePublishCheckForTest(null);
-  jest.restoreAllMocks();
-  if (prevHome === undefined) delete process.env.OPENCLAW_HOME;
-  else process.env.OPENCLAW_HOME = prevHome;
-  process.exitCode = prevExit;
-  fs.rmSync(home, { recursive: true, force: true });
+  try {
+    // No real launcher at all (not even `which openclaw`), and the fake ran nothing.
+    expectNoLaunch(tripwire);
+    expect(launch.runs).toEqual([]);
+  } finally {
+    __setRealtimePublishCheckForTest(null);
+    jest.restoreAllMocks();
+    restoreEnv();
+    process.exitCode = prevExit;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 const writeJson = (rel: string, v: unknown): void => {
@@ -67,20 +137,53 @@ const extensionCopy = (version: string): string => {
   const dir = path.join(home, '.openclaw', 'extensions', ID);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'index.js'), '');
-  fs.writeFileSync(path.join(dir, 'openclaw.plugin.json'), JSON.stringify({ id: ID, version }));
+  fs.writeFileSync(path.join(dir, 'openclaw.plugin.json'), pluginManifestText(version));
   return dir;
 };
-/** An npm project install OpenClaw records (installs.json) at `version`. */
+/**
+ * An npm project install OpenClaw records at `version`: its install index row
+ * (PR A r6, envelope d: the managed-pin step selects only from that row), the
+ * retired installs.json record, and (r7) a config that enables it.
+ */
 const recordedNpmInstall = (version: string, extra: Record<string, unknown> = {}): string => {
   const root = path.join(home, '.openclaw', 'npm', 'projects', 'drakon-systems-shieldcortex-realtime-abc');
   const dir = path.join(root, 'node_modules', '@drakon-systems', 'shieldcortex-realtime');
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: PKG, version }));
+  fs.writeFileSync(path.join(dir, 'package.json'), pluginPackageText(version));
+  // PR A r22 (Sol r20 B1): a realistic copy carries its plugin manifest, whose id names this plugin.
+  fs.writeFileSync(path.join(dir, 'openclaw.plugin.json'), pluginManifestText(version));
   fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'project', dependencies: { [PKG]: version }, ...extra }));
   writeJson('plugins/installs.json', { installRecords: { [ID]: { source: 'npm', installPath: dir } } });
+  // PR A r7 (Sol B2): the managed-pin step certifies only with a config file.
+  writeJson('openclaw.json', { plugins: { allow: [ID], entries: { [ID]: { enabled: true } } } });
+  const dbPath = path.join(home, '.openclaw', 'state', 'openclaw.sqlite');
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new Database(dbPath);
+  try {
+    db.prepare('CREATE TABLE config_machine_state (state_key TEXT PRIMARY KEY, value_json TEXT, updated_at_ms INTEGER)').run();
+    db.prepare('INSERT INTO config_machine_state VALUES (?, ?, 1)').run('plugins.installedIndex', JSON.stringify({
+      revision: 1,
+      index: nativeIndex({ generatedAtMs: 1, installRecords: { [ID]: { source: 'npm', version, installPath: dir } }, plugins: [{ pluginId: ID, enabled: true, rootDir: dir }] }),
+    }));
+  } finally {
+    db.close();
+  }
   return dir;
 };
 const said = (): string => out.join('\n');
+
+describe('#1179 r1: this suite runs behind the launch tripwire', () => {
+  it('both child_process specifiers resolve to the recording fakes (nothing is called)', async () => {
+    const mods = [await import('child_process'), await import('node:child_process')] as unknown as
+      (Record<string, unknown> & { default: Record<string, unknown> })[];
+    for (const cp of mods) {
+      for (const name of ['execSync', 'spawnSync', 'spawn'] as const) {
+        expect(cp[name]).toBe(tripwire.launchers[name]);
+        expect(cp.default[name]).toBe(tripwire.launchers[name]);
+      }
+    }
+  });
+});
 
 describe('duplicate repair — extension-only branch is preflighted too', () => {
   it('the extension copy IS the only install (no record names another): nothing deleted, exit 1', async () => {
@@ -88,7 +191,7 @@ describe('duplicate repair — extension-only branch is preflighted too', () => 
     let asked = false;
     __setRealtimePublishCheckForTest(() => { asked = true; return { ok: true }; });
 
-    await repairOpenClawPlugin();
+    await repairOpenClawPlugin(launch.deps);
 
     expect(fs.existsSync(ext)).toBe(true);
     expect(said()).toMatch(/Not repairing: .*Nothing was changed/);
@@ -102,7 +205,7 @@ describe('duplicate repair — extension-only branch is preflighted too', () => 
     const ext = extensionCopy('999.0.0');
     __setRealtimePublishCheckForTest(() => ({ ok: true }));
 
-    await repairOpenClawPlugin();
+    await repairOpenClawPlugin(launch.deps);
 
     expect(fs.existsSync(ext)).toBe(true);
     expect(said()).toMatch(/holds v999\.0\.0, newer than this CLI/);
@@ -115,7 +218,7 @@ describe('duplicate repair — extension-only branch is preflighted too', () => 
     writeJson('openclaw.json', { plugins: { load: { paths: [ext] } } });
     __setRealtimePublishCheckForTest(() => ({ ok: true }));
 
-    await repairOpenClawPlugin();
+    await repairOpenClawPlugin(launch.deps);
 
     expect(fs.existsSync(ext)).toBe(true);
     expect(said()).toMatch(/Not repairing: the plugin is a linked install/);
@@ -128,7 +231,7 @@ describe('duplicate repair — extension-only branch is preflighted too', () => 
     fs.writeFileSync(path.join(home, '.openclaw', 'openclaw.json'), '{ json5: true, }');
     __setRealtimePublishCheckForTest(() => ({ ok: true }));
 
-    await repairOpenClawPlugin();
+    await repairOpenClawPlugin(launch.deps);
 
     expect(fs.existsSync(ext)).toBe(true);
     expect(said()).toMatch(/could not tell whether the plugin is a linked install/);
@@ -140,7 +243,7 @@ describe('duplicate repair — extension-only branch is preflighted too', () => 
     const ext = extensionCopy(SELF());
     __setRealtimePublishCheckForTest((pin) => ({ ok: false, reason: `npm has no ${PKG}@${pin} yet` }));
 
-    await repairOpenClawPlugin();
+    await repairOpenClawPlugin(launch.deps);
 
     expect(fs.existsSync(ext)).toBe(true);
     expect(said()).toMatch(/Not repairing: npm has no .* yet\. Nothing was changed/);
@@ -152,7 +255,7 @@ describe('duplicate repair — extension-only branch is preflighted too', () => 
     const ext = extensionCopy(SELF());
     __setRealtimePublishCheckForTest(() => ({ ok: true }));
 
-    await repairOpenClawPlugin();
+    await repairOpenClawPlugin(launch.deps);
 
     expect(fs.existsSync(ext)).toBe(false);
     expect(fs.existsSync(live)).toBe(true);
@@ -165,7 +268,7 @@ describe('duplicate repair — extension-only branch is preflighted too', () => 
     const ext = extensionCopy('0.0.1');
     __setRealtimePublishCheckForTest(() => ({ ok: true }));
 
-    await repairOpenClawPlugin();
+    await repairOpenClawPlugin(launch.deps);
 
     expect(fs.existsSync(ext)).toBe(false);
     expect(said()).not.toMatch(/Repair complete\./);
@@ -182,7 +285,7 @@ describe('duplicate repair — extension-only branch is preflighted too', () => 
     __setRealtimePublishCheckForTest(() => ({ ok: true }));
     fs.chmodSync(extensions, 0o555);
     try {
-      await repairOpenClawPlugin();
+      await repairOpenClawPlugin(launch.deps);
     } finally {
       fs.chmodSync(extensions, 0o755);
     }
@@ -200,7 +303,7 @@ describe('duplicate repair — extension-only branch is preflighted too', () => 
     fs.writeFileSync(path.join(ext, 'openclaw.plugin.json'), '{ not json');
     __setRealtimePublishCheckForTest(() => ({ ok: true }));
 
-    await repairOpenClawPlugin();
+    await repairOpenClawPlugin(launch.deps);
 
     expect(fs.existsSync(ext)).toBe(true);
     expect(said()).toMatch(/Not repairing: could not read the copy at .* that the install would remove/);
@@ -215,20 +318,42 @@ describe('managed-pin heal — a failure reaches the exit code', () => {
     // …but the plugin is a linked checkout, so the heal refuses to reinstall over it.
     const checkout = path.join(home, 'src', 'ShieldCortex', 'plugins', 'openclaw');
     fs.mkdirSync(checkout, { recursive: true });
-    fs.writeFileSync(path.join(checkout, 'package.json'), JSON.stringify({ name: PKG, version: SELF() }));
+    fs.writeFileSync(path.join(checkout, 'package.json'), pluginPackageText(SELF()));
     writeJson('openclaw.json', { plugins: { load: { paths: [checkout] } } });
 
-    await repairOpenClawPlugin();
+    await repairOpenClawPlugin(launch.deps);
 
-    expect(said()).toMatch(/✗ Realtime plugin left alone — the plugin is a linked install/);
+    // PR A r6 (envelope c): the checkout is reached through plugins.load.paths,
+    // and any configured load path makes the managed-pin selection unknown —
+    // still refused before any change, and still exit 1. PR A r25 (Sol r23
+    // B2): no stand-in manifest is re-read for an unknown selection, so it is
+    // "could not be checked" rather than the replacement preflight's refusal.
+    expect(said()).toMatch(/✗ The managed pins could not be checked: could not tell which copy OpenClaw selected: ~\/\.openclaw\/openclaw\.json sets plugins\.load\.paths; OpenClaw loads plugins from configured paths ahead of installed copies, and this check does not follow them, so nothing was changed\./);
     expect(said()).toMatch(/No duplicate shieldcortex-realtime installs detected/);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('#1179: a heal that gets past every refusal asks the INJECTED lookup for `openclaw`, never the real one', async () => {
+    // A recorded, unlinked install at this CLI's version whose managed project
+    // has a drifted peer pin: nothing refuses, so the heal rewrites the
+    // manifest and then looks for `openclaw` to reinstall.
+    const live = recordedNpmInstall(SELF(), { dependencies: { [PKG]: SELF(), hono: '4.12.18' }, overrides: { hono: '4.12.21' } });
+    const projectRoot = path.resolve(live, '..', '..', '..');
+
+    await repairOpenClawPlugin(launch.deps);
+
+    expect(launch.lookups).toBe(1);
+    expect(launch.runs).toEqual([]);
+    expect(said()).toMatch(/✗ Manifest reconciled, but `openclaw` is not on PATH/);
+    expect((JSON.parse(fs.readFileSync(path.join(projectRoot, 'package.json'), 'utf-8')) as { dependencies: unknown }).dependencies)
+      .toEqual({ [PKG]: SELF() });
     expect(process.exitCode).toBe(1);
   });
 
   it('control: a clean host with nothing to heal and no duplicates exits 0', async () => {
     recordedNpmInstall(SELF());
 
-    await repairOpenClawPlugin();
+    await repairOpenClawPlugin(launch.deps);
 
     expect(said()).toMatch(/No duplicate shieldcortex-realtime installs detected/);
     expect(process.exitCode).not.toBe(1);
@@ -266,13 +391,6 @@ describe('npm view publication check — strict JSON, normal exit 0 only (nit)',
     const res = confirmRealtimePluginPublishedSync('5.20.2', {}, answer(r as Partial<R>));
     expect(res.ok).toBe(false);
     expect((res as { reason: string }).reason).toMatch(why);
-  });
-
-  it('runQuiet REJECTS a child killed by a signal (it used to resolve like exit 0)', async () => {
-    await expect(__runQuietForTest(process.execPath, ['-e', 'process.kill(process.pid, "SIGTERM")'], { timeout: 20000 }))
-      .rejects.toMatchObject({ exitCode: null, signal: 'SIGTERM' });
-    await expect(__runQuietForTest(process.execPath, ['-e', 'process.stdout.write("ok")'], { timeout: 20000 }))
-      .resolves.toEqual({ stdout: 'ok', stderr: '' });
   });
 });
 
