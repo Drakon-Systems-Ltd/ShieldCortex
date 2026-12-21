@@ -7,7 +7,7 @@ import {
   gatherReconcileInput,
   reconcilePluginState,
   planReconcileActions,
-  canonicalProjectDirFromIndex,
+  assessDuplicateProjectDirs,
   REALTIME_PLUGIN_ID,
   type ReconcileVerdict,
   type ReconcileStep,
@@ -19,6 +19,17 @@ import { resolveRepairConsent } from './repair-consent.js';
 import { resolveConversationAccessConsent } from './conversation-access-consent.js';
 import { summariseCommandOutput } from '../integrations/child-output.js';
 import { gatewayBootLogAdvice, gatewayRestartCommand } from './gateway-restart-command.js';
+import {
+  BareRetryBudget,
+  REALTIME_PLUGIN_PACKAGE,
+  assessRealtimeReplacement,
+  exactPluginPin,
+  landedVersionVerdict,
+  realtimePluginInstallCommand,
+  runWithNpmSourceFallbackSync,
+  type ExistingRealtimeInstall,
+} from './openclaw-plugin-spec.js';
+import { readRealtimeReplacementEvidence, readSelectedRealtimePluginVersion } from '../integrations/openclaw-realtime-install.js';
 import { nextCausalSeq } from './causal-seq.js';
 
 /**
@@ -54,6 +65,13 @@ export interface StepResult {
    * outcome (`timed-out` / `unconfirmed`), where the restart is kept.
    */
   changesUnloaded?: boolean;
+  /**
+   * #260 Sol r2: `self-check` steps only — this run changed the host, and no
+   * gateway restart PROVEN back up (a new process started after the request)
+   * followed the change. Whatever the self-check saw, it saw the gateway as
+   * it was before the change, so it cannot certify the repair.
+   */
+  preChangeEvidence?: boolean;
 }
 
 /**
@@ -129,8 +147,27 @@ export interface ReconcileOptions {
    * and we are not under a Jest worker — so tests and headless runs dry-run.
    */
   apply?: boolean;
-  /** Injectable openclaw executor (defaults to a guarded spawnSync). */
-  runCommand?: (argv: string[]) => { status: number; output: string };
+  /**
+   * Injectable openclaw executor (defaults to a guarded spawnSync). `stderr` /
+   * `stdout` are the child's own streams when the executor has them; only a
+   * refusal on `stderr` can earn the one bare-spec retry (#1109 review), so an
+   * executor that reports `output` alone never gets one.
+   */
+  runCommand?: (argv: string[]) => { status: number; output: string; stderr?: string; stdout?: string };
+  /**
+   * The ONE bare-spec retry this whole reconcile run may spend (#1109 review):
+   * created by the first pass and handed to every later pass, so the
+   * operation as a whole — not each pass — gets at most one.
+   */
+  bareRetryBudget?: BareRetryBudget;
+  /** What realtime install is there now, for the never-clobber check (defaults to OpenClaw's own files under `home`). */
+  readExistingInstall?: (home: string) => ExistingRealtimeInstall;
+  /**
+   * After a realtime install step exits 0: the version of the copy OpenClaw
+   * SELECTED, or why it could not be told (#1109 round 2). Defaults to
+   * OpenClaw's own install records under `home`.
+   */
+  readLandedVersion?: (home: string) => { version: string } | { version: null; reason: string };
   /** Injectable gateway reload (defaults to the guarded restartOpenClawGateway). */
   reloadGateway?: () => Promise<GatewayReloadResult>;
   /** Injectable self-check (defaults to runPluginSelfCheck). */
@@ -178,6 +215,12 @@ export interface ReconcileOptions {
    * is older did not load it, even if this pass changes nothing itself.
    */
   lastChangeSeq?: number;
+  /**
+   * Internal (#260 Sol r2): the causal ticket of the latest gateway restart
+   * PROVEN back up (readiness saw a process started after it was requested)
+   * in an earlier pass. Changes with a later ticket are not loaded by it.
+   */
+  loadedThroughSeq?: number;
 }
 
 function defaultApply(): boolean {
@@ -217,7 +260,10 @@ export interface RawSpawnResult {
  * unconditionally hostile under Jest by design (repair-consent.ts). This
  * seam is pure and needs neither.
  */
-export function describeSpawnOutcome(command: string, r: RawSpawnResult): { status: number; output: string } {
+export function describeSpawnOutcome(
+  command: string,
+  r: RawSpawnResult,
+): { status: number; output: string; stderr?: string; stdout?: string } {
   if (r.error) {
     const code = r.error.code;
     if (code === 'ENOENT') return { status: 1, output: `openclaw binary not found (ENOENT): ${command}` };
@@ -227,7 +273,12 @@ export function describeSpawnOutcome(command: string, r: RawSpawnResult): { stat
   if (r.signal) {
     return { status: 1, output: `openclaw command killed by signal ${r.signal}: ${command}` };
   }
-  return { status: r.status ?? 1, output: `${r.stdout ?? ''}${r.stderr ?? ''}` };
+  return {
+    status: r.status ?? 1,
+    output: `${r.stdout ?? ''}${r.stderr ?? ''}`,
+    stderr: typeof r.stderr === 'string' ? r.stderr : '',
+    stdout: typeof r.stdout === 'string' ? r.stdout : '',
+  };
 }
 
 /**
@@ -236,7 +287,7 @@ export function describeSpawnOutcome(command: string, r: RawSpawnResult): { stat
  * gate. Returns a non-zero status with an explanatory line when skipped so the
  * caller does not mistake a skip for a success.
  */
-export function defaultRunCommand(argv: string[]): { status: number; output: string } {
+export function defaultRunCommand(argv: string[]): { status: number; output: string; stderr?: string; stdout?: string } {
   if (process.env.JEST_WORKER_ID !== undefined) {
     return { status: 1, output: 'skipped under test runner' };
   }
@@ -301,6 +352,12 @@ export async function reconcileOpenClawPluginState(options: ReconcileOptions): P
   const pluginId = options.pluginId ?? REALTIME_PLUGIN_ID;
   const apply = options.apply ?? defaultApply();
   const runCommand = options.runCommand ?? defaultRunCommand;
+  const bareRetryBudget = options.bareRetryBudget ?? new BareRetryBudget();
+  // #1109 round 3: the copy OpenClaw SELECTED and its link state — not the
+  // highest version on disk.
+  const readExistingInstall = options.readExistingInstall
+    ?? ((h: string): ExistingRealtimeInstall => readRealtimeReplacementEvidence(h));
+  const readLandedVersion = options.readLandedVersion ?? ((h: string) => readSelectedRealtimePluginVersion(h));
   const reloadGateway = options.reloadGateway ?? defaultReloadGateway;
   const selfCheck = options.selfCheck
     ?? ((h: string, p: string) => runPluginSelfCheck(h, { pluginId: p, expectedVersion: options.expectedVersion }));
@@ -328,8 +385,10 @@ export async function reconcileOpenClawPluginState(options: ReconcileOptions): P
   // state points at the STALE dir) so a prune can NEVER delete the live install
   // (#74 finding 4). enabled-not-loaded is included because aiquant hit the
   // silent drop WITH a leftover duplicate dir — the drop's precondition — and
-  // the old code never pruned it (#74 finding 5). When the index cannot name a
-  // live dir we REFUSE to prune and say so, rather than guess by name length.
+  // the old code never pruned it (#74 finding 5). #260 Sol r2: a dir the index
+  // NAMES is not enough — the kept copy must be a verified build, named
+  // unambiguously, and every removed dir an older or equal copy (or none);
+  // otherwise nothing is pruned and the refusal says why.
   const mayHaveDuplicateDirs =
     verdict.state === 'duplicate-install' ||
     verdict.state === 'conflicted-metadata' ||
@@ -339,8 +398,7 @@ export async function reconcileOpenClawPluginState(options: ReconcileOptions): P
     (verdict.state === 'load-unproven' && verdict.recommendedAction !== 'none');
   let dupDirs: string[] = [];
   if (mayHaveDuplicateDirs) {
-    const liveDir = canonicalProjectDirFromIndex(input.index, pluginId);
-    const scan = scanPrunableDirs(home, pluginId, liveDir);
+    const scan = assessDuplicateProjectDirs(home, input.index, pluginId, PACKAGE_NAME);
     dupDirs = scan.prune;
     if (scan.refused) messages.push(scan.refused);
   }
@@ -363,6 +421,11 @@ export async function reconcileOpenClawPluginState(options: ReconcileOptions): P
   let lastChangeSeq: number | undefined = options.lastChangeSeq;
   const noteChange = (): void => { lastChangeSeq = nextCausalSeq(); };
   let restartPending = false;
+  // #260 Sol r2: the latest restart PROVEN back up, by causal ticket. A
+  // self-check only certifies this run's changes when one of those came after
+  // the last change; otherwise it read the pre-change gateway.
+  let loadedThroughSeq: number | undefined = options.loadedThroughSeq;
+  let preChangeEvidence = false;
 
   if (!apply) {
     messages.push('dry-run: computed plan without executing (pass apply:true / SHIELDCORTEX_ALLOW_GATEWAY_RECONCILE=1 to remediate)');
@@ -372,11 +435,26 @@ export async function reconcileOpenClawPluginState(options: ReconcileOptions): P
   for (const step of plan) {
     if (step.kind === 'self-check') {
       selfCheckResult = await selfCheck(home, pluginId);
-      stepResults.push({ kind: step.kind, ok: selfCheckResult.ok, detail: selfCheckResult.reasons.join('; ') });
+      // #260 Sol r2: evidence from a gateway that has not been PROVEN
+      // restarted since this run's last change describes the host before the
+      // repair. It may still be reported; it may not certify the repair.
+      preChangeEvidence = lastChangeSeq !== undefined
+        && (loadedThroughSeq === undefined || loadedThroughSeq < lastChangeSeq);
+      stepResults.push({
+        kind: step.kind,
+        ok: selfCheckResult.ok && !preChangeEvidence,
+        detail: preChangeEvidence
+          ? `${selfCheckResult.reasons.join('; ')} — read from the gateway as it was BEFORE this run's changes (no restart proven back up since), so it does not confirm the repair`
+          : selfCheckResult.reasons.join('; '),
+        ...(preChangeEvidence ? { preChangeEvidence: true } : {}),
+      });
       continue;
     }
     if (step.kind === 'gateway-reload') {
       const reloadRequestedAt = Date.now();
+      // A fresh restart is requested after this ticket, so after every change
+      // this run has made so far; a reused one carries its own (#977).
+      const reloadRequestSeq = nextCausalSeq();
       const r = await reloadGateway();
       // #156: WAIT for the gateway to actually come back before anything reads
       // the world again. `restartOpenClawGateway()` returns when the service
@@ -441,6 +519,13 @@ export async function reconcileOpenClawPluginState(options: ReconcileOptions): P
           'gateway restart not confirmed back up, and changes made after it are not loaded yet: protection is NOT confirmed — run shieldcortex doctor to check the gateway before restarting it',
         );
       }
+      // #260 Sol r2: only a restart PROVEN back up (a process started after
+      // the request) loads what preceded it. Failed, skipped, timed-out and
+      // unconfirmed restarts load nothing this report may rely on.
+      if (restart === 'completed') {
+        const seq = r.reused ? r.requestedSeq : (r.requestedSeq ?? reloadRequestSeq);
+        if (seq !== undefined && (loadedThroughSeq === undefined || seq > loadedThroughSeq)) loadedThroughSeq = seq;
+      }
       stepResults.push({
         kind: step.kind,
         ok: r.restarted && !predatesChange,
@@ -474,25 +559,66 @@ export async function reconcileOpenClawPluginState(options: ReconcileOptions): P
       continue;
     }
     if (step.kind === 'prune-duplicate-dirs') {
-      let ok = true;
-      let pruned = 0;
-      for (const d of step.dirs ?? []) {
+      const planned = step.dirs ?? [];
+      const removed: string[] = [];
+      const left: string[] = [];
+      for (const d of planned) {
         try {
           pruneDir(home, d);
-          pruned += 1;
+          removed.push(d);
         } catch (err) {
-          ok = false;
+          left.push(d);
           messages.push(`prune failed for ${d}: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
       // A partial prune still changed the world the running gateway booted from.
-      if (pruned > 0) noteChange();
-      stepResults.push({ kind: step.kind, ok, detail: `pruned ${(step.dirs ?? []).length} dir(s)` });
+      if (removed.length > 0) noteChange();
+      // #260 Sol r2: say what was actually removed, not what was planned.
+      const ok = left.length === 0;
+      const detail = ok
+        ? `pruned ${removed.length} dir(s)`
+        : `pruned ${removed.length} of ${planned.length} dir(s); still on disk: ${left.join(', ')}`;
+      if (!ok) {
+        messages.push(`prune incomplete: removed ${removed.length} of ${planned.length} duplicate project dir(s) — ${left.join(', ')} still on disk, so a toggle can still re-resolve to it`);
+      }
+      stepResults.push({ kind: step.kind, ok, detail });
       continue;
     }
-    // openclaw-* command steps.
-    const r = runCommand(step.command ?? []);
-    const ok = r.status === 0;
+    // #1109 review: a realtime install is forced (`--force`), so before it
+    // runs: it must carry an exact pin (the planner leaves the command empty
+    // when there is none), and it must not replace a linked/path install or
+    // one newer than the pin. Refused here, the step fails with the command —
+    // nothing is run.
+    const cmd = step.command ?? [];
+    const realtimeInstall = (step.kind === 'openclaw-install' || step.kind === 'openclaw-install-pinned')
+      && (cmd.length === 0 || cmd.some((a) => a.includes(REALTIME_PLUGIN_PACKAGE)));
+    if (realtimeInstall) {
+      const pin = exactPluginPin(options.expectedVersion);
+      const refusal = !pin || cmd.length === 0
+        ? `not installed — no exact plugin version to pin to (expected ${JSON.stringify(options.expectedVersion)}); run \`${realtimePluginInstallCommand(null)}\``
+        : (() => {
+          const keep = assessRealtimeReplacement(readExistingInstall(home), pin);
+          return keep.replace ? null : `${keep.summary}; to replace it with v${pin}: \`${realtimePluginInstallCommand(pin)}\``;
+        })();
+      if (refusal) {
+        stepResults.push({ kind: step.kind, ok: false, detail: refusal });
+        messages.push(`plugin install skipped: ${refusal}`);
+        continue;
+      }
+    }
+    // openclaw-* command steps. An `npm:` install refused by a host that
+    // predates the prefix (an anchored stderr line, nothing else wrong) is
+    // retried with the bare, still pinned spec — once for this whole run,
+    // across every pass; no other failure is retried.
+    const { result: r, args: ranArgs } = runWithNpmSourceFallbackSync(
+      step.command ?? [],
+      runCommand,
+      // `describeSpawnOutcome` drops both streams for a timeout, a signal or a
+      // spawn failure, so those can never match the refusal allowlist.
+      (out) => (out.status === 0 ? null : { stderr: out.stderr ?? '', stdout: out.stdout ?? '', exitCode: out.status }),
+      bareRetryBudget,
+    );
+    let ok = r.status === 0;
     // #221: was `split('\n').slice(-1)[0]` — the LAST line. When OpenClaw
     // refuses because its config is invalid, its last line is the reassurance
     // "Audit, status, health, logs, tasks list/audit, and doctor commands still
@@ -515,10 +641,25 @@ export async function reconcileOpenClawPluginState(options: ReconcileOptions): P
       mode: ok ? 'plain' : 'failure',
       neverEmpty: true,
     });
-    const summary = summarised.lines[0] ?? '';
+    let summary = summarised.lines[0] ?? '';
+    // #1109 round 2: a realtime install that exited 0 is checked here, on its
+    // own step, against the pin — the copy OpenClaw selected, not just the
+    // exit code. The later self-check still runs; this does not wait for it.
+    let landedMismatch: string | null = null;
+    if (ok && realtimeInstall) {
+      const pin = exactPluginPin(options.expectedVersion)!;
+      const landed = landedVersionVerdict(readLandedVersion(home), pin);
+      if (!landed.ok) {
+        ok = false;
+        landedMismatch = `install exited 0, but ${landed.summary}; run \`${realtimePluginInstallCommand(pin)}\``;
+        summary = landedMismatch;
+      }
+    }
     stepResults.push({ kind: step.kind, ok, detail: summary });
-    if (ok) noteChange();
-    if (!ok) messages.push(`command failed (openclaw ${(step.command ?? []).join(' ')}): ${summary}`);
+    // The install changed the host even when it left the wrong build.
+    if (ok || landedMismatch) noteChange();
+    if (landedMismatch) messages.push(`plugin install not finished: ${landedMismatch}`);
+    else if (!ok) messages.push(`command failed (openclaw ${ranArgs.join(' ')}): ${summary}`);
   }
 
   // #145: re-read the state AFTER remediation. The pre-remediation snapshot is
@@ -532,15 +673,29 @@ export async function reconcileOpenClawPluginState(options: ReconcileOptions): P
   // `restore-registration` counts as a remediation command: it is the whole
   // remediation for the #222 state, and a plan whose only action failed must
   // never come back ok just because it shells out to nothing.
+  // #260 Sol r2: a prune that left a duplicate behind did not do its job
+  // either — it counts like any other remediation step.
   const commandsOk = stepResults
-    .filter((s) => s.kind.startsWith('openclaw') || s.kind === 'restore-registration')
+    .filter((s) => s.kind.startsWith('openclaw') || s.kind === 'restore-registration' || s.kind === 'prune-duplicate-dirs')
     .every((s) => s.ok);
   // #977 review: a self-check run against a gateway that has not loaded this
-  // run's changes proves the OLD state. Never call that reconciled.
-  const ok = selfCheckOk && commandsOk && !restartPending;
+  // run's changes proves the OLD state. Never call that reconciled. #260 Sol
+  // r2: the same holds when the restart after them failed, was skipped, or
+  // was not proven back up — not only when a reused restart predates them.
+  const ok = selfCheckOk && commandsOk && !restartPending && !preChangeEvidence;
   if (!ok) {
     if (restartPending) {
       // The pending-restart message above already says what to do.
+    } else if (preChangeEvidence) {
+      const outcome = gatewayRestartOutcomeFromSteps(stepResults);
+      const why = outcome === 'failed'
+        ? 'the gateway restart after them failed'
+        : outcome === 'skipped'
+          ? 'the gateway was not restarted after them'
+          : 'the gateway restart after them was not confirmed back up';
+      messages.push(
+        `this run's changes are not confirmed loaded: ${why}, so the self-check read the gateway as it was before the repair — protection by the repaired install is NOT confirmed`,
+      );
     } else if (!selfCheckResult) {
       messages.push('self-check did not run — cannot confirm the plugin loaded; treating as FAILED');
     } else if (selfCheckResult.rosterProof && selfCheckResult.versionProof !== false && !selfCheckResult.canaryProof) {
@@ -560,8 +715,10 @@ export async function reconcileOpenClawPluginState(options: ReconcileOptions): P
     messages.push(`state still ${postVerdict.state} after pass ${pass} — running another detect→remediate pass (#156)`);
     const retry = await reconcileOpenClawPluginState({
       ...options,
+      bareRetryBudget,
       pass: pass + 1,
       ...(lastChangeSeq !== undefined ? { lastChangeSeq } : {}),
+      ...(loadedThroughSeq !== undefined ? { loadedThroughSeq } : {}),
     });
     return {
       verdict,
@@ -612,8 +769,9 @@ function shortProofChips(result: ReconcileExecResult): string {
     else if (sc.rosterState === 'absent') bits.push('roster absent');
     else bits.push('roster unread');
   }
-  const pruned = result.stepResults.find((s) => s.kind === 'prune-duplicate-dirs' && s.ok);
-  if (pruned) bits.push('pruned dups');
+  const prunes = result.stepResults.filter((s) => s.kind === 'prune-duplicate-dirs');
+  if (prunes.some((s) => !s.ok)) bits.push('prune incomplete');
+  else if (prunes.length > 0) bits.push('pruned dups');
   const reload = result.stepResults.find((s) => s.kind === 'gateway-reload' && s.ok);
   const restartOutcome = gatewayRestartOutcomeFromSteps(result.stepResults);
   const changesUnloaded = result.stepResults.some((s) => s.kind === 'gateway-reload' && s.changesUnloaded === true);
@@ -788,14 +946,26 @@ function restartVerdictInputs(stepResults: StepResult[]): {
   readinessUnproven: boolean;
   restartPending?: true;
   restartCommand?: string;
+  changesNotLoaded?: 'failed' | 'skipped' | 'unconfirmed';
 } {
   const outcome = gatewayRestartOutcomeFromSteps(stepResults);
   const readinessUnproven = outcome === 'timed-out' || outcome === 'unconfirmed';
   const owed = stepResults.some((s) => s.kind === 'gateway-reload' && (s.restart === 'pending' || s.changesUnloaded === true));
+  // #260 Sol r2: the LAST self-check read a gateway not proven restarted
+  // since this run's changes. Owed restarts (#977) are reported as such.
+  const selfChecks = stepResults.filter((s) => s.kind === 'self-check');
+  const lastPreChange = selfChecks[selfChecks.length - 1]?.preChangeEvidence === true;
+  const changesNotLoaded = !owed && lastPreChange
+    ? (outcome === 'failed' ? 'failed' : outcome === 'skipped' ? 'skipped' : 'unconfirmed')
+    : undefined;
   return {
     readinessUnproven,
     ...(owed ? { restartPending: true as const } : {}),
     ...(owed && outcome === 'pending' ? { restartCommand: manualGatewayRestartCommand() } : {}),
+    // Nothing restarted (failed / skipped): a manual restart is safe. An
+    // unconfirmed one may still be starting: doctor, never a restart.
+    ...(changesNotLoaded && changesNotLoaded !== 'unconfirmed' ? { restartCommand: manualGatewayRestartCommand() } : {}),
+    ...(changesNotLoaded ? { changesNotLoaded } : {}),
   };
 }
 
@@ -873,47 +1043,4 @@ export function protectionLedgerFromReconcile(result: ReconcileExecResult): {
     };
   }
   return { status: 'unproven', summary: 'protection unproven', detail, outcome: summary.outcome, facts };
-}
-
-/**
- * Compute which duplicate project dirs are safe to prune. HOST-SAFETY CRITICAL
- * (#74 finding 4): the keep-dir (`liveDir`) is the dir the AUTHORITATIVE SQLite
- * index resolves into — the one the loaded gateway actually runs from. We prune
- * every OTHER matching dir and NEVER the live one.
- *
- * We REFUSE (prune nothing, return a reason) rather than guess when:
- *   - the index cannot name a live dir (`liveDir == null`) — ambiguous, so a
- *     prune could delete the real install; or
- *   - the named live dir is not present on disk — we cannot confirm which of
- *     the on-disk dirs is real, so pruning any is unsafe.
- * The old shortest-name heuristic could drop the longer `__openclaw-generation__`
- * dir even when that was the registered/live one — that path is gone.
- */
-function scanPrunableDirs(
-  home: string,
-  pluginId: string,
-  liveDir: string | null,
-): { prune: string[]; refused?: string } {
-  let dirs: string[];
-  try {
-    dirs = fs
-      .readdirSync(path.join(home, '.openclaw', 'npm', 'projects'))
-      .filter((d) => d.includes(pluginId));
-  } catch {
-    return { prune: [] };
-  }
-  if (dirs.length <= 1) return { prune: [] };
-  if (!liveDir) {
-    return {
-      prune: [],
-      refused: `refusing to prune ${dirs.length} duplicate project dir(s): the authoritative SQLite index does not resolve a live install dir — cannot safely tell which to keep. Resolve manually.`,
-    };
-  }
-  if (!dirs.includes(liveDir)) {
-    return {
-      prune: [],
-      refused: `refusing to prune duplicate project dir(s): the index's live install dir (${liveDir}) is not present on disk — cannot safely tell which to keep. Resolve manually.`,
-    };
-  }
-  return { prune: dirs.filter((d) => d !== liveDir) };
 }

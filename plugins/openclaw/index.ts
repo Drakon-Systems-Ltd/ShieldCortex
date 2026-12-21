@@ -40,7 +40,7 @@ import type { PluginProvenanceLabel } from './provenance.js';
 import { classifyConversationOrigin } from './conversation-trust.js';
 import type { ConversationTrustDecision } from './conversation-trust.js';
 import { createInterceptor, DEFAULT_CONFIG as DEFAULT_INTERCEPTOR_CONFIG, flattenPromptField } from './interceptor.js';
-import type { ApprovalPromptDetail, ApprovalDecisionAudit, ApprovalDecisionOutcome, InterceptorConfig, BrokerRuntime, ReadinessRuntime, ResolvedReadinessLike } from './interceptor.js';
+import type { ApprovalPromptDetail, ApprovalDecisionAudit, ApprovalDecisionOutcome, InterceptorConfig, BrokerRuntime, ReadinessRuntime, ResolvedReadinessLike, ActionLeaseGateResult } from './interceptor.js';
 import { syncInterceptEvent } from './intercept-ingest.js';
 import { cloudSync } from './cloud-sync.js';
 import { injectionPatternIds } from './audit-entry.js';
@@ -88,6 +88,9 @@ type DefenceModule = {
     content: string,
     sourceType: string,
   ) => { detected: boolean; patterns: string[] };
+  /** SCN-010 memory-directive screen. Optional for the same reason: an older
+   *  dist without it keeps the L2 candidate screen alone. */
+  detectMemoryDirective?: (text: string) => { detected: boolean; patterns: string[] };
   /** #225 sink: the notify transport shared with the Action Guard (#143).
    *  Every member is optional — an older installed dist won't have them, and
    *  the guard must degrade to a loud log rather than fail. The field names
@@ -145,6 +148,23 @@ type DefenceModule = {
   /** #854 — the lease identity both planes act as. Optional: an older dist
    *  falls back to sessionKeyFor, which is the same formula. */
   leaseIdentityFor?: (rawSessionId: string | null | undefined, opts?: { home?: string; salt?: string }) => string | null;
+  /** #854 — proves, from host state only, that a hold on the other plane is
+   *  this same session's. Optional: an older dist never re-enters cross-plane. */
+  proveCrossPlaneHolder?: (input: {
+    held: {
+      holder: string; pid?: number | null; pidNs?: string | null; timeNs?: string | null; pidStart?: number | null;
+    } | null | undefined;
+    host: { sessionId?: string; sessionKey?: string; agentId?: string };
+    store: unknown;
+    keyFor: (id: string) => string | null | undefined;
+    gatewayPid?: number;
+  }) => Promise<{ verdict: 'same'; holder: string } | { verdict: 'other' } | { verdict: 'unproven'; why: string }>;
+  /** #854 relay — resolves this gateway's OpenClaw install root ONCE and
+   *  keeps it for the process lifetime, only when `frames[0]` (V8's file
+   *  name for register()'s immediate host caller) is canonical and directly
+   *  in that root's dist/; the relay proof reads only that captured value.
+   *  Optional: an older dist has no relay exception. */
+  captureOpenClawInstallRoot?: (frames: readonly string[]) => string | null;
   appendSessionGuardIndex?: (opts: { home?: string; entry: Record<string, unknown> }) => boolean;
   recordActionGuardDegraded?: (
     rawSessionId: string | undefined,
@@ -417,6 +437,147 @@ function summariseGuardSession(sessionId: string | null, origin: string): void {
   }
   void getDefenceModule().then(run).catch(() => {});
 }
+/** Test seam: how a V8 call site's file name is read (jest only). */
+let _callSiteFileOverride: ((site: NodeJS.CallSite) => unknown) | undefined;
+
+export function __setCallSiteFileReaderForTest(read: ((site: NodeJS.CallSite) => unknown) | undefined): void {
+  _callSiteFileOverride = read;
+}
+
+/** A call site's file name as a filesystem path: `file://` URLs converted, other absolute paths kept; anything else (node: internals, eval, none) is null. */
+function frameFilePath(name: unknown): string | null {
+  if (typeof name !== 'string' || name === '') return null;
+  if (name.startsWith('file://')) {
+    try { return fileURLToPath(name); } catch { return null; }
+  }
+  return path.isAbsolute(name) ? name : null;
+}
+
+type StackProperty = 'stackTraceLimit' | 'prepareStackTrace';
+type StackHost = Record<StackProperty, unknown>;
+
+/**
+ * Whether `Error[key]` may be set for one read. Exactly two cases are
+ * allowed: an OWN writable data property of `Error`, or an absent own
+ * property while `Error` is extensible. An own accessor (it may ignore the
+ * assignment, or run code) and an own read-only property are refused.
+ *
+ * Only `Error`'s own descriptor is inspected. An inherited accessor put on
+ * the prototype chain by code already inside the gateway process, or
+ * descriptors that such code changes during the read, are inside the
+ * same-process trust: restoration is not promised in that case, and the
+ * callback-ran check in readCallSiteFiles still keeps any output but this
+ * read's own from being used.
+ */
+function stackPropertySettable(key: StackProperty): { ok: boolean; had: boolean; saved: unknown } {
+  const desc = Object.getOwnPropertyDescriptor(Error, key);
+  if (desc === undefined) return { ok: Object.isExtensible(Error), had: false, saved: undefined };
+  const data = !('get' in desc) && !('set' in desc);
+  return { ok: data && desc.writable === true, had: true, saved: desc.value };
+}
+
+/** Put back one property this read changed. Never throws. */
+function restoreStackProperty(key: StackProperty, state: { had: boolean; saved: unknown }): void {
+  try {
+    if (state.had) (Error as unknown as StackHost)[key] = state.saved;
+    else Reflect.deleteProperty(Error, key);
+  } catch { /* leave it: a failed restore must not break register() */ }
+}
+
+/**
+ * The V8 call-site file names of this read, in stack order (null where a
+ * frame has no file path), or null when the structured read is not
+ * possible. Error.stackTraceLimit and Error.prepareStackTrace are set only
+ * when each is an own writable data property of Error or an absent own
+ * property on an extensible Error (stackPropertySettable); each change is
+ * guarded on its own and only what was changed is restored. The result
+ * counts only if THIS read's prepareStackTrace callback actually ran, so
+ * an ambient formatter's output is never taken.
+ */
+function readCallSiteFiles(): (string | null)[] | null {
+  const limit = stackPropertySettable('stackTraceLimit');
+  const prepare = stackPropertySettable('prepareStackTrace');
+  if (!limit.ok || !prepare.ok) return null;
+  const host = Error as unknown as StackHost;
+  const fileOf = _callSiteFileOverride ?? ((site: NodeJS.CallSite) => site.getFileName());
+  let limitSet = false;
+  let prepareSet = false;
+  let ran = false;
+  try {
+    try { host.stackTraceLimit = 64; limitSet = true; } catch { return null; }
+    const callback = (_err: Error, sites: NodeJS.CallSite[]) => { ran = true; return sites.map((site) => fileOf(site)); };
+    try { host.prepareStackTrace = callback; prepareSet = true; } catch { return null; }
+    if (host.prepareStackTrace !== callback) return null;
+    const stack: unknown = new Error().stack;
+    if (!ran || !Array.isArray(stack)) return null;
+    return stack.map(frameFilePath);
+  } catch {
+    return null;
+  } finally {
+    if (prepareSet) restoreStackProperty('prepareStackTrace', prepare);
+    if (limitSet) restoreStackProperty('stackTraceLimit', limit);
+  }
+}
+
+/**
+ * #854 relay: V8's reported file name of the IMMEDIATE host caller of
+ * register() — the first frame after this plugin's own frames (this
+ * module's directory and below), in stack order — as a one-element list,
+ * or the empty list. Later frames are never passed on. On OpenClaw
+ * 2026.12.2 that frame is the registration dispatcher (runPluginRegistration
+ * in dist/setup-registry-*.mjs, which calls the plugin's register function
+ * directly). A file name is what V8 reports for the frame, not an
+ * attestation of where the code came from; other in-process code is already
+ * fully trusted (the same-process residual). Never throws: any failure, or
+ * stack properties that cannot be set and restored safely (a frozen Error,
+ * `--frozen-intrinsics`, an accessor), gives the empty list. That only
+ * leaves the relay unrecognised (the capture is null); the plugin registers
+ * exactly as before.
+ */
+function collectRegisterCallerFrames(): string[] {
+  try {
+    const files = readCallSiteFiles();
+    if (!files || files.length === 0) return [];
+    const own = files[0]; // this module's own frame
+    if (typeof own !== 'string') return [];
+    const ownDir = path.dirname(own) + path.sep;
+    let i = 0;
+    while (i < files.length) {
+      const f = files[i];
+      if (typeof f !== 'string' || (f !== own && !f.startsWith(ownDir))) break;
+      i += 1;
+    }
+    const caller = files[i];
+    return typeof caller === 'string' ? [caller] : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * #854 relay: hand register()'s immediate host caller (collected
+ * synchronously in register(), collectRegisterCallerFrames) to the defence
+ * module's capture, once. The defence module keeps the entry's install root
+ * only when that caller's V8-reported file name is canonical and directly in
+ * `<root>/dist/` of that same OpenClaw package. The defence module is loaded
+ * asynchronously, so the root itself is resolved once it has loaded; this
+ * reaction is attached first, so it runs before any proof that waits on the
+ * same load. Never throws, never blocks register(). Not captured (an older
+ * dist, a module that failed to load, no caller frame): the relay is not
+ * recognised and the direct rule's result stands; the plugin itself is
+ * unaffected.
+ */
+function captureRelayInstallRoot(frames: readonly string[]): void {
+  const run = (mod: DefenceModule | null) => {
+    try { mod?.captureOpenClawInstallRoot?.(frames); } catch { /* never wedge register() */ }
+  };
+  if (_defenceModOverride !== undefined) {
+    run(_defenceModOverride);
+    return;
+  }
+  void getDefenceModule().then(run).catch(() => {});
+}
+
 export function __setRuntimeForTest(runtime: OpenClawRuntime | null): void {
   _runtimeOverride = runtime;
   if (runtime) runtimePromise = null;
@@ -428,15 +589,20 @@ export function __setRuntimeForTest(runtime: OpenClawRuntime | null): void {
 export function __loadConfigForTest(): Promise<SCConfig> {
   return loadConfig();
 }
+export function __isDefenceModuleDistrustedForTest(): boolean {
+  return _defenceModuleDistrusted;
+}
 export function __resetConfigStateForTest(): void {
   _mergedConfig = null;
   _configOverride = null;
   _lastShieldConfigRef = null;
   _provenanceUndeclared = 0;
   _l2Degraded = 0;
+  _memoryDirectiveUnavailable = 0;
   // Re-arm the once-per-load config-failure warning (#226).
   _shieldConfigLoadFailureLogged = false;
   _l2DegradedLogged = false;
+  _memoryDirectiveUnavailableLogged = false;
   _registered = false;
   _beforeToolCallRegistered = false;
   _registrationError = null;
@@ -2007,6 +2173,65 @@ function noteL2Degraded(reason: string): void {
   );
 }
 
+/**
+ * SCN-010: auto-memory candidates screened WITHOUT the memory-directive screen
+ * (`memory_directive_screen_unavailable`). Same plane and same rules as the L2
+ * counter above: fail open (the L2 screen still runs), count it, say it once.
+ */
+let _memoryDirectiveUnavailable = 0;
+let _memoryDirectiveUnavailableLogged = false;
+
+/** Test seam: the memory-directive-unavailable count for this plugin load. */
+export function __getMemoryDirectiveUnavailableCountForTest(): number {
+  return _memoryDirectiveUnavailable;
+}
+
+function noteMemoryDirectiveUnavailable(reason: string): void {
+  _memoryDirectiveUnavailable += 1;
+  if (_memoryDirectiveUnavailableLogged) return;
+  _memoryDirectiveUnavailableLogged = true;
+  console.warn(
+    `[shieldcortex] ⚠️ memory_directive_screen_unavailable — ${reason}. Auto-memory candidates were ` +
+    'screened by the L2 provenance floor alone; nothing is blocked by this. (Logged once per plugin ' +
+    'load; the count is in shieldcortex-status.)',
+  );
+}
+
+/**
+ * Pattern names from the memory-directive screen, `[]` when it ran clean, and
+ * `null` when it could not run (no module, no export, a throw) — which the
+ * caller must treat as "S absent", never as "S clean".
+ */
+function applyMemoryDirectiveScreen(mod: DefenceModule | null, text: string): string[] | null {
+  if (!mod || typeof mod.detectMemoryDirective !== 'function') {
+    noteMemoryDirectiveUnavailable('the installed shieldcortex package has no detectMemoryDirective export');
+    return null;
+  }
+  try {
+    const result = mod.detectMemoryDirective(text);
+    return result?.detected && Array.isArray(result.patterns) ? [...result.patterns] : [];
+  } catch {
+    noteMemoryDirectiveUnavailable('the memory-directive screen threw');
+    return null;
+  }
+}
+
+/**
+ * The refusal decision for one auto-memory candidate (SCN-010 M2).
+ * S hit -> refuse under `memory_directive`. L2 hit -> refuse, exactly as before
+ * SCN-010 (persistence wording included). S only adds refusals.
+ */
+function autoMemoryRefusal(
+  directive: string[] | null,
+  provenance: string[],
+): { indicator: string; patterns: string[] } | null {
+  if (directive && directive.length > 0) {
+    return { indicator: 'memory_directive', patterns: [...directive, ...provenance] };
+  }
+  if (provenance.length === 0) return null;
+  return { indicator: 'non_authoritative_instruction', patterns: provenance };
+}
+
 // ==================== POLICY LOCK (#501) ====================
 
 /**
@@ -2189,7 +2414,10 @@ async function applyPolicyLockToPluginConfig(config: SCConfig): Promise<SCConfig
     // to a plugin load. Shaped as a raw config view so the ONE precedence
     // implementation in dist does the work.
     const view = { actionGuard: { ...(config.interceptor?.actionGuard ?? {}) } } as Record<string, unknown>;
-    const verdict = mod.readPolicyLock({ audit: false }) as { status?: string } | undefined;
+    const verdict = mod.readPolicyLock({ audit: false }) as {
+      status?: string;
+      policy?: { actionGuard?: { enabled?: boolean; enforce?: boolean; broker?: { enabled?: boolean }; autoApprove?: unknown; reviewedScripts?: unknown } };
+    } | undefined;
     // #501 review BLOCK-1, mirrored from the hook: a reader that LOADS and lies
     // is treated exactly like one that could not be loaded at all. The hook's
     // copy of this closed a real `SHIELDCORTEX_DIST_ROOT` bypass; this copy
@@ -2199,13 +2427,44 @@ async function applyPolicyLockToPluginConfig(config: SCConfig): Promise<SCConfig
     if ((status === undefined || status === 'absent' || status === 'unsupported') && inlinePolicyLockPresent()) {
       return failClosed();
     }
+    // Capture only primitive evidence before either the applier or its result
+    // accessor can change the input view or the reader's verdict.
+    const isBlock = (value: unknown): value is Record<string, unknown> =>
+      value !== null && typeof value === 'object' && !Array.isArray(value);
+    const policy: unknown = verdict?.policy;
+    const pin = isBlock(policy) ? policy.actionGuard : undefined;
+    const broker = isBlock(pin) ? pin.broker : undefined;
+    const validPins = isBlock(policy)
+      && (pin === undefined || (isBlock(pin)
+        && (pin.enabled === undefined || typeof pin.enabled === 'boolean')
+        && (pin.enforce === undefined || typeof pin.enforce === 'boolean')
+        && (pin.broker === undefined || (isBlock(broker)
+          && (broker.enabled === undefined || typeof broker.enabled === 'boolean')))));
+    // The input-key predicate must stay aligned with the applier's
+    // `readinessGate` removal rule (#509): under a locked verdict the real
+    // applier always deletes that key, so a readiness-only input legitimately
+    // comes back as `{}`. A dishonest applier that returns `{}` in the
+    // readiness-only case cannot be told apart from the real one here.
+    const emptyGuardExpected = status === 'locked' && validPins
+      && Object.keys(view.actionGuard as Record<string, unknown>).every((key) => key === 'readinessGate')
+      && (!isBlock(pin) || (pin.enabled !== true && pin.enforce !== true
+        && (!isBlock(broker) || broker.enabled !== false)
+        && pin.autoApprove === undefined && pin.reviewedScripts === undefined));
     const locked = mod.applyPolicyLock(view, verdict);
-    // The reader answered, and it agreed with the inline probe. Trust
-    // restored (a `repair` mid-process must not stay latched into the
-    // degraded path).
-    _defenceModuleDistrusted = false;
     const guard = locked.actionGuard;
-    if (!guard || typeof guard !== 'object' || Array.isArray(guard)) return config;
+    // A partial lock can leave an empty input guard untouched. Only accept an
+    // empty result when the reported policy has no pin that would add a guard
+    // key; a missing policy or a nonempty input still requires a guard result.
+    if (!guard || typeof guard !== 'object' || Array.isArray(guard)
+      || (Object.keys(guard).length === 0 && !emptyGuardExpected)) {
+      if (inlinePolicyLockPresent()) return failClosed();
+      _defenceModuleDistrusted = false;
+      return config;
+    }
+    // The reader answered, and it agreed with the inline probe. Trust
+    // restored only after the lock result includes a usable guard (a `repair`
+    // mid-process must not stay latched into the degraded path).
+    _defenceModuleDistrusted = false;
     return withGuardPosture(config, guard as Record<string, unknown>);
   } catch {
     // A reader that throws is treated exactly like a lock that cannot be
@@ -2854,7 +3113,7 @@ export function isInternalContent(text: string, sessionId?: string | null): bool
 }
 
 type InterceptorRuntimeOptions = NonNullable<Parameters<typeof createInterceptor>[2]>;
-type ActionLeaseGate = NonNullable<ReturnType<NonNullable<InterceptorRuntimeOptions['checkActionLease']>>>;
+type ActionLeaseGate = ActionLeaseGateResult;
 
 /**
  * #1025 — the audit-only native-exec provenance adapter, built from the
@@ -2928,14 +3187,59 @@ export function nativeProvenanceAdapter(defenceMod: unknown): InterceptorRuntime
  * lease was taken, so a salt lost or changed in between can never point the
  * release at a different holder. Without a captured identity it re-derives,
  * and does nothing when that fails.
+ *
+ * #854 (bridged ids): a Claude Code CLI this gateway launched leases on the
+ * hook plane as sc-HMAC(Claude's id), which this plane — keyed by OpenClaw's
+ * id — can never equal. When a NAMED session meets a `held` verdict, the hold
+ * is checked against host state (proveCrossPlaneHolder: the hold's pid is
+ * in this gateway's pid namespace and time namespace, read through a procfs
+ * authenticated as this namespace's, and still the process instance that
+ * took the hold; the process path from the holder to this gateway — the
+ * holder directly, or through one shim — CURRENTLY shows, on every hop, a
+ * recognised Claude CLI shape whose whole argv is the backend's generated
+ * grammar with exactly one session option, the holder's Claude session (a
+ * sampled observation, not launch provenance), OR the holder (passing the
+ * same per-hop checks) runs under OpenClaw's own process relay, identified
+ * exactly — its anchor, optionally behind the spawn broker, running this
+ * gateway's executable from the install root captured at registration (kept
+ * only when register()'s immediate host caller has a canonical file name
+ * directly in that root's dist/; see relayLaunchChain and
+ * captureRelayInstallRoot); AND the caller's own store
+ * entry binds this session to it, with no other row the caller's AGENT
+ * store returns naming it — per-agent uniqueness over returned, validated
+ * rows, not a complete or global listing):
+ *   - proven  → re-enter the hold, never take it over — and only through a
+ *     second, STRICT evaluation (`crossPlaneHold`) that confirms the record
+ *     on disk is still exactly the proven generation (holder, pid instance,
+ *     namespaces, write token) and its pid still that live process. A freeze
+ *     seen there wins; ANY other outcome of that retry (a changed or
+ *     replaced hold, an unreadable lease file, null, a throw) and any
+ *     failure of the proof itself returns the ORIGINAL refusal unchanged;
+ *   - unproven (the evidence cannot be read, changed while it was read, or
+ *     does not settle it, e.g. the first run of a new CLI session) → still
+ *     refused, but as `unknown`, saying so, instead of blaming "another
+ *     session". Only this outcome gets that wording;
+ *   - `other`, or a proof whose strict retry fails → the ordinary "held by
+ *     another session" refusal stands, unchanged.
+ * Only a call that is already refused is examined, so this never touches the
+ * unscoped or free-scope hot path.
  */
 export function actionLeaseAdapters(
   defenceMod: DefenceModule | null | undefined,
+  hostRuntime: {
+    /** The host's plugin session runtime (`api.runtime.agent.session`), read lazily. */
+    sessionStore?: () => unknown;
+    gatewayPid?: number;
+  } = {},
 ): Pick<InterceptorRuntimeOptions, 'checkActionLease' | 'releaseActionLease'> {
   const mod = defenceMod as (DefenceModule & Record<string, unknown>) | null | undefined;
   const evaluate = mod?.evaluateToolCallLease as
-    | ((toolName: string, args: Record<string, unknown>, opts: { self: string }) => ActionLeaseGate | null)
+    | ((
+        toolName: string, args: Record<string, unknown>, opts: { self: string; crossPlaneHold?: NonNullable<ActionLeaseGate['held']> },
+      ) => ActionLeaseGate | null)
     | undefined;
+  const prove = mod?.proveCrossPlaneHolder;
+  const keyFor = mod?.sessionKeyFor;
   const release = mod?.releaseToolCallLease as
     | ((toolName: string, args: Record<string, unknown>, opts: { self: string }) => void)
     | undefined;
@@ -2956,7 +3260,7 @@ export function actionLeaseAdapters(
   const acquiredAs = new WeakMap<object, string>();
   return {
     checkActionLease: typeof evaluate === 'function'
-      ? (toolName, args, sessionId) => {
+      ? (toolName, args, sessionId, host) => {
           const self = identity(sessionId);
           if (self === null) {
             // Unscoped calls stay lease-free. Without a scope classifier there
@@ -2975,7 +3279,89 @@ export function actionLeaseAdapters(
           }
           const gate = evaluate(toolName, args, { self });
           if (gate?.acquired) acquiredAs.set(gate, self);
-          return gate;
+          if (
+            !gate || gate.decision.verdict !== 'held' || !gate.held || !self
+            || typeof prove !== 'function' || typeof keyFor !== 'function'
+          ) {
+            return gate;
+          }
+          const held = gate.held;
+          return (async (): Promise<ActionLeaseGate | null> => {
+            try {
+              let store: unknown;
+              try { store = hostRuntime.sessionStore?.(); } catch { store = undefined; }
+              const proof = await prove({
+                held,
+                host: { sessionId, sessionKey: host?.sessionKey, agentId: host?.agentId },
+                store,
+                keyFor: (id) => keyFor(id),
+                gatewayPid: hostRuntime.gatewayPid,
+              });
+              if (proof?.verdict === 'same' && proof.holder === held.holder) {
+                // The second gate: re-enter only the exact generation proven.
+                const again = evaluate(toolName, args, { self, crossPlaneHold: held });
+                // Tamper evidence (DECISIONS.md changed) seen by EITHER gate
+                // travels with whatever is returned: the first gate already
+                // recorded the new hash, so nothing later would report it.
+                // Seen by BOTH (two edits inside one proof): when the retry's
+                // baseline is exactly the first gate's new hash, the whole
+                // trail, first old hash -> the hash in between -> the retry's
+                // new one, so neither transition is dropped — not even a
+                // round trip back to the first hash (h0 -> h1 -> h0). When it
+                // is not (another gate recorded a hash in between: A -> B,
+                // then C -> D), the two observations are NOT joined into a
+                // trail that never happened: both are kept as seen.
+                const first = gate.ledgerChanged;
+                const second = again?.ledgerChanged;
+                const evidence = first && second
+                  ? (first.toHash === second.fromHash
+                    ? { fromHash: first.fromHash, viaHash: first.toHash, toHash: second.toHash }
+                    : { fromHash: first.fromHash, toHash: first.toHash, later: { fromHash: second.fromHash, toHash: second.toHash } })
+                  : second ?? first;
+                const withEvidence = (g: ActionLeaseGate): ActionLeaseGate =>
+                  (evidence ? { ...g, ledgerChanged: evidence } : g);
+                if (again?.decision.verdict === 'frozen') return withEvidence(again);
+                if (again?.decision.verdict === 'allow' && again.crossPlaneReentered === true && again.acquired !== true) {
+                  return withEvidence(again);
+                }
+                // Anything else (null, a changed hold, an unreadable file, or
+                // a dist that ignored crossPlaneHold): the original refusal.
+                // A lease the retry took anyway is handed back.
+                if (again?.acquired) {
+                  try { release?.(toolName, args, { self }); } catch { /* best-effort; self-heals at TTL */ }
+                }
+                return withEvidence(gate);
+              }
+              if (proof?.verdict === 'unproven') {
+                return {
+                  scope: gate.scope,
+                  ...(gate.ledgerChanged ? { ledgerChanged: gate.ledgerChanged } : {}),
+                  decision: {
+                    verdict: 'unknown',
+                    reason:
+                      `${gate.scope} is held (${held.holder}` +
+                      // An unverified hold's pid (an interim writer's) is
+                      // not evidence: never printed.
+                      (held.pid != null && held.pidNs !== 'unverified' ? `, pid ${held.pid}` : '') +
+                      `), and ShieldCortex cannot prove whether that hold is this session's own Claude CLI child: ${proof.why}. ` +
+                      `Refusing rather than guessing (#854) — it may be this session's own hold. ` +
+                      // A hold recorded without a pid (the store's
+                      // PID_UNVERIFIED marker) is never freed when a run
+                      // ends: only its expiry clears it.
+                      (held.pidNs === 'unverified'
+                        ? `It binds until the hold expires; do not force it.`
+                        : `It clears when that run ends or the hold expires; do not force it.`),
+                  },
+                };
+              }
+              return gate;
+            } catch {
+              // A proof or retry that fails in any way keeps the refusal it
+              // was examining — never "no lease" (the interceptor would read
+              // a rejection as a broken lease layer and let the call run).
+              return gate;
+            }
+          })();
         }
       : undefined,
     releaseActionLease: typeof release === 'function'
@@ -4327,19 +4713,36 @@ export async function captureLlmOutput(event: LlmOutputEvent, ctx: AgentCtx): Pr
       // than new coverage -- but the rule is the same at every capture site,
       // so a later change to extractMemories cannot quietly open a gap the
       // other sites do not have.
-      const patterns = applyProvenanceFloor(
-        defenceMod,
-        `${mem.title}\n${mem.content}`,
-        'memory_candidate',
+      const candidate = `${mem.title}\n${mem.content}`;
+      // SCN-010 M2: the memory-directive screen beside L2, on the same string.
+      const refusal = autoMemoryRefusal(
+        applyMemoryDirectiveScreen(defenceMod, candidate),
+        applyProvenanceFloor(defenceMod, candidate, 'memory_candidate'),
       );
-      if (patterns.length > 0) {
+      if (refusal) {
         refused++;
-        // Names and a title, never the refused text — it is the part nobody
-        // wanted persisted. No new sink: the plugin's existing console.
-        console.warn(
-          `[shieldcortex] ⚠️ auto-memory candidate refused (non_authoritative_instruction: ` +
-          `${patterns.join(', ')}): "${mem.title.slice(0, 80)}"`,
-        );
+        if (refusal.indicator === 'memory_directive') {
+          // SCN-010: pattern names only. The title here is the candidate's own
+          // first 80 characters, i.e. the refused text, so it is not printed.
+          console.warn(
+            `[shieldcortex] ⚠️ auto-memory candidate refused under memory_candidate ` +
+            `(${refusal.indicator}: ${refusal.patterns.join(', ')})`,
+          );
+        } else {
+          // Pre-existing L2 refusal line, unchanged: names and the title.
+          console.warn(
+            `[shieldcortex] ⚠️ auto-memory candidate refused (${refusal.indicator}: ` +
+            `${refusal.patterns.join(', ')}): "${mem.title.slice(0, 80)}"`,
+          );
+        }
+        // One durable record per refused candidate, attributed to
+        // memory_candidate, carrying the indicator and pattern names — never the
+        // title or the text. The count-only aggregate below is kept as it was.
+        await auditLog({
+          type: "memory_refusal", hook: "llm_output", provenance: "memory_candidate",
+          indicator: refusal.indicator, patterns: refusal.patterns,
+          sessionId: event.sessionId, ts: new Date().toISOString(),
+        });
         continue;
       }
 
@@ -4503,6 +4906,7 @@ async function handleTypedBeforeToolCall(
       toolName: event.toolName,
       arguments: event.params ?? {},
       sessionId,
+      ...(typeof ctx?.sessionKey === "string" && ctx.sessionKey.trim() ? { sessionKey: ctx.sessionKey.trim() } : {}),
       ...(typeof ctx?.agentId === "string" ? { agentId: ctx.agentId } : {}),
       ...(attended
         ? {
@@ -4674,6 +5078,15 @@ export default {
     if (_registered) return;
     _registered = true;
 
+    // #854 relay: the immediate host caller's file name is read here,
+    // synchronously, before any await (OpenClaw calls register() directly
+    // from its dist dispatcher). Missing stack evidence only leaves the relay
+    // unrecognised; it never stops registration (see
+    // collectRegisterCallerFrames and captureRelayInstallRoot).
+    let relayCallerFrames: string[] = [];
+    try { relayCallerFrames = collectRegisterCallerFrames(); } catch { relayCallerFrames = []; }
+    captureRelayInstallRoot(relayCallerFrames);
+
     // #226: the host runtime's own version, before anything can throw. It is
     // the primary version evidence for the conversation-gate check — the
     // gateway stating its own version beats inferring one from whichever
@@ -4809,6 +5222,8 @@ export default {
               // "available" while the floor is absent is the silent-clean bug
               // this product already fixed once, one layer down.
               `  Provenance floor (L2): ${_l2Degraded === 0 ? 'applied' : `DEGRADED — ${_l2Degraded} text(s) scanned without it`}\n` +
+              // SCN-010: the auto-memory memory-directive screen, its own line.
+              `  Memory-directive screen: ${_memoryDirectiveUnavailable === 0 ? 'applied' : `UNAVAILABLE — memory_directive_screen_unavailable: ${_memoryDirectiveUnavailable} candidate(s) screened without it`}\n` +
               `  Auto memory: ${autoMemory} | Dedupe: ${dedupe}\n` +
               `  Cloud sync: ${cloud}`,
           };
@@ -4960,7 +5375,12 @@ export default {
           // undefined (no lease plane — the capability-honesty surface says so).
           // #854: both adapters act as the SAME identity the Claude Code hook
           // leases as — see actionLeaseAdapters.
-          ...actionLeaseAdapters(defenceMod),
+          // #854: the host's session runtime lets a refused call prove that a
+          // hold on the Claude CLI plane is this same session's (read lazily:
+          // the getter throws in metadata load modes, #602).
+          ...actionLeaseAdapters(defenceMod, {
+            sessionStore: () => (api as { runtime?: { agent?: { session?: unknown } } }).runtime?.agent?.session,
+          }),
           // #1025: audit-only native-exec provenance. Same host-owned keying
           // as the session-guard index and the hook.
           nativeProvenance: nativeProvenanceAdapter(defenceMod),

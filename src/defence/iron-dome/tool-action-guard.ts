@@ -33,14 +33,25 @@ import {
   exactSpecialContractName,
   canonicalExactSpecialAlias,
   contractDriftFor,
+  openclawBackgroundPersists,
   COMMAND_KEYS, PATH_KEYS, URL_KEYS, WRITE_CONTENT_KEYS, COMMAND_EVIDENCE_KEYS,
   OUTBOUND_DATA_KEYS, OUTBOUND_METHOD_KEYS,
   RECIPIENT_LIST_KEYS, RECIPIENT_LIST_MAX,
 } from './tool-input-schema.js';
 import type { ContractDriftObservation } from './tool-input-schema.js';
+import { classifyReadPath } from './read-secret-path.js';
 import type { NativeArtifactCapture, NativeArtifactProvenance } from './native-exec-provenance.js';
 import { forEachWindow } from '../scan-windows.js';
 import { bodyIsAllDataRead } from './heredoc-data-read.js';
+import { shadowEffectsForCommand, type ShadowEffectsObservation } from './command-model/effects.js';
+import {
+  MEMORY_DIRECTIVE_SIGNAL,
+  memoryDirectiveHoldReason,
+  memorySinkTargets,
+  screenMemoryWrite,
+  type MemoryDirectiveHold,
+  type MemoryDirectiveScreen,
+} from './memory-directive-sink.js';
 
 export type ToolGuardDecision = 'allow' | 'require_approval' | 'block';
 export type ToolGuardSeverity = 'benign' | 'sensitive' | 'dangerous' | 'catastrophic';
@@ -53,6 +64,16 @@ export type ToolFamily =
   | 'git'
   | 'memory'
   | 'unknown';
+
+/** #1259 — the verdict the exec persistence gate raised, as it stood before. */
+export interface PersistenceLiftOrigin {
+  decision: 'allow';
+  severity: 'benign' | 'sensitive';
+  /** The pre-lift rule names (lower-tier names are not lifted onto the ask). */
+  signals: string[];
+  /** The pre-lift #192 evidence spans, which the lifted ask drops. */
+  matches?: ToolGuardVerdict['matches'];
+}
 
 export interface ToolGuardVerdict {
   decision: ToolGuardDecision;
@@ -112,6 +133,16 @@ export interface ToolGuardVerdict {
    */
   contractDrift?: ContractDriftObservation;
   /**
+   * read-secret-file (Option B): set by the core ONLY when the read-path
+   * credential finding (a file-content read tool opening a recognised
+   * credential store) contributed to this verdict. A host that releases
+   * approvals by `autoApprove` or broker pre-clear must not release a verdict
+   * carrying it; only a human answer does (`isReadOriginCredentialVerdict`).
+   * Absent everywhere else, including every shell, Write and Edit
+   * `touch-sensitive-path` verdict.
+   */
+  readOrigin?: true;
+  /**
    * #1025 — AUDIT-ONLY native-exec provenance observation. This call runs,
    * loads or names a native image (ELF / Mach-O / PE header) that the agent
    * wrote or compiled earlier in this session, or compiles and runs it in
@@ -125,6 +156,27 @@ export interface ToolGuardVerdict {
    * `nativeExecObservation`).
    */
   nativeExec?: NativeExecObservation;
+  /**
+   * #1259 — present only when the OpenClaw exec persistence gate RAISED this
+   * verdict from an `allow` (benign or sensitive): on its own merits the call
+   * would have run, and only `durable`/`background` put it in front of an
+   * operator. It records the PRE-LIFT verdict — decision, severity, the
+   * lower-tier rule names and evidence spans the lift took off the verdict —
+   * so the OpenClaw interceptor can write exactly the audit evidence the same
+   * call would have left without the gate (see `persistenceAuditProjection`).
+   * Never read by any decision code.
+   */
+  persistenceLift?: PersistenceLiftOrigin;
+  /**
+   * #1065 Phase 2 PR 1 — SHADOW-ONLY effect record from the command model
+   * (`command-model/effects.ts`). Attached after the decision is final, only
+   * when the caller passed `shadowEffects: true`, and NEVER read by any
+   * decision, severity, taint, approval or posture code. Enums only.
+   *
+   * Absent means "not observed" (option off, or not an exec-family call with
+   * a command), never "resolved".
+   */
+  shadowEffects?: ShadowEffectsObservation;
 }
 
 /** #1025 — one observed use of an agent-produced native image. */
@@ -183,6 +235,170 @@ export function classifyFamily(toolName: string): ToolFamily {
   if (NETWORK_TOOLS.test(n)) return 'network';
   if (WRITE_TOOLS.test(n)) return 'write';
   return 'unknown';
+}
+
+// read-secret-file (Option B, DECISIONS 2026-12-06 09:13Z): the reviewed
+// names of tools that open a file's contents, built-in and MCP alike (the
+// last segment of an MCP name). Explicit names only: a name that also
+// describes another effect is not read as a pure read, and an unlisted read
+// spelling is a named gap, not a guess. Search and listing tools are not here.
+const FILE_CONTENT_READ_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'read', 'read_file', 'readfile', 'read_text_file', 'read_media_file', 'read_multiple_files',
+  'view', 'open', 'cat', 'head', 'tail', 'less', 'more',
+]);
+
+/** True for a tool that opens a file's contents (see FILE_CONTENT_READ_TOOL_NAMES). */
+export function isFileContentReadTool(toolName: string): boolean {
+  return FILE_CONTENT_READ_TOOL_NAMES.has(normaliseToolName(toolName));
+}
+
+// Extra path spellings a file-content read tool is classified on (and only
+// such a tool), beside PATH_KEYS and `paths[]`. `uri` / `url` count only as a
+// `file://` URI.
+const FILE_READ_EXTRA_PATH_KEYS = ['relative_path', 'filepath', 'filename', 'file_name', 'absolute_path', 'target_file'] as const;
+/** Every scalar path key a file-content read is classified on. */
+export const FILE_READ_PATH_KEYS: readonly string[] = [...PATH_KEYS, ...FILE_READ_EXTRA_PATH_KEYS];
+// `paths[]` is bounded: past either budget, or with any entry that is not a
+// string, the bag is not classified at all and is held as unscannable.
+export const FILE_READ_PATHS_MAX_ENTRIES = 256;
+export const FILE_READ_PATHS_MAX_BYTES = 64 * 1024;
+
+interface FileReadPaths {
+  paths: string[];
+  /**
+   * `paths[]` broke the entry or byte budget or held a non-string entry, or a
+   * listed path key (or `paths`) carried a value of the wrong type.
+   */
+  unscannable: boolean;
+}
+
+/** Every path a file-content read names, as the caller sent the bag. */
+function fileContentReadPaths(args: Record<string, unknown>): FileReadPaths {
+  const out: string[] = [];
+  for (const k of FILE_READ_PATH_KEYS) {
+    const v = args?.[k];
+    if (typeof v === 'string') { if (v.length > 0) out.push(v); }
+    else if (v !== undefined && v !== null) return { paths: out, unscannable: true };
+  }
+  for (const k of ['uri', 'url']) {
+    const v = args?.[k];
+    if (typeof v === 'string' && /^file:/i.test(v.trim())) out.push(v.trim());
+  }
+  const many = args?.paths;
+  // A string `paths` is one path; any other non-array value is unscannable.
+  if (typeof many === 'string') { if (many.length > 0) out.push(many); }
+  else if (many !== undefined && many !== null && !Array.isArray(many)) return { paths: out, unscannable: true };
+  if (Array.isArray(many)) {
+    if (many.length > FILE_READ_PATHS_MAX_ENTRIES) return { paths: out, unscannable: true };
+    let bytes = 0;
+    for (const v of many) {
+      if (typeof v !== 'string') return { paths: out, unscannable: true };
+      bytes += Buffer.byteLength(v, 'utf8');
+      if (bytes > FILE_READ_PATHS_MAX_BYTES) return { paths: out, unscannable: true };
+      if (v.length > 0) out.push(v);
+    }
+  }
+  return { paths: out, unscannable: false };
+}
+
+/** What the read-path classifier found on a file-content read bag. */
+interface ReadPathFinding {
+  /** The approval card, when a path is a credential store. */
+  card: ToolGuardVerdict | null;
+  /** Every path was positively excluded by an enumerated branch. */
+  allExcluded: boolean;
+  unscannable: boolean;
+}
+
+function readPathFinding(toolName: string, rawArgs: Record<string, unknown>): ReadPathFinding | null {
+  if (!isFileContentReadTool(toolName)) return null;
+  const { paths, unscannable } = fileContentReadPaths(rawArgs);
+  if (unscannable) return { card: null, allExcluded: false, unscannable: true };
+  let card: ToolGuardVerdict | null = null;
+  let allExcluded = paths.length > 0;
+  for (const p of paths) {
+    const r = classifyReadPath(p);
+    if (r.kind !== 'excluded') allExcluded = false;
+    if (r.kind === 'store' && card === null) {
+      const family = classifyFamily(toolName);
+      const signals = ['touch-sensitive-path'];
+      card = {
+        ...verdict('require_approval', 'dangerous', family, dangerActionFor(signals, family),
+          buildReason(`read of a credential store (${r.store}) requires approval`, signals, fmtSpan(p)),
+          signals, [{ signal: 'touch-sensitive-path', span: fmtSpan(p) }]),
+        readOrigin: true,
+      };
+    }
+  }
+  return { card, allExcluded, unscannable: false };
+}
+
+/** The verdict carries the read-path credential finding (Option B). */
+export function isReadOriginCredentialVerdict(v: unknown): boolean {
+  return !!v && typeof v === 'object' && (v as { readOrigin?: unknown }).readOrigin === true;
+}
+
+/** A verdict nothing may be merged into: a block, or a bag never read in full. */
+function isTerminalVerdict(v: ToolGuardVerdict): boolean {
+  return v.decision === 'block' || v.severity === 'catastrophic' || v.action === 'invalid_tool_input'
+    || v.signals.includes('invalid-tool-input') || v.signals.includes('command-evidence-unscannable');
+}
+
+/**
+ * Merge the read-path card into the generic verdict. Evidence is only ever
+ * added: decision and severity are the stricter of the two, signals are the
+ * union in stable order (so a self-protection floor signal, a prompt-only
+ * signal or a privilege signal from any key survives beside
+ * `touch-sensitive-path`), and a terminal verdict is returned untouched.
+ */
+function mergeReadPathCard(v: ToolGuardVerdict, card: ToolGuardVerdict): ToolGuardVerdict {
+  if (isTerminalVerdict(v)) return v;
+  // Reason and action come from the stronger verdict. Nothing non-terminal
+  // outranks the card, so: on a strict card win (a lower-ranked generic
+  // verdict) the card's reason/action win and the other signals ride along;
+  // on an equal rank the generic verdict keeps its reason/action when it
+  // carries a signal of its own (else it is the same `touch-sensitive-path`
+  // row and the card names the store).
+  const cardWins = outranks(card, v) || v.signals.every(sig => card.signals.includes(sig));
+  const signals = [...new Set([...v.signals, ...card.signals])];
+  const matches = cardWins ? [...(card.matches ?? [])] : [...(v.matches ?? [])];
+  for (const m of (cardWins ? v.matches : card.matches) ?? []) if (!matches.some(x => x.signal === m.signal)) matches.push(m);
+  return {
+    ...v,
+    decision: DECISION_RANK[card.decision] > DECISION_RANK[v.decision] ? card.decision : v.decision,
+    severity: SEVERITY_RANK[card.severity] > SEVERITY_RANK[v.severity] ? card.severity : v.severity,
+    action: cardWins ? card.action : v.action,
+    reason: cardWins ? card.reason : v.reason,
+    signals,
+    matches,
+    readOrigin: true,
+  };
+}
+
+/**
+ * `paths[]` over budget, or a wrong-typed path input: held as unscannable
+ * (`require_approval` / `dangerous`, non-widenable on every plane). A block
+ * already on the call is kept as it is; an already schema-invalid or
+ * unscanned verdict, or any held verdict with a signal of its own, keeps its
+ * reason and fields and gains the reason codes; an allow is replaced by the
+ * unscannable hold (its signals ride along).
+ */
+function withUnscannableReadPaths(toolName: string, v: ToolGuardVerdict): ToolGuardVerdict {
+  if (v.decision === 'block' || v.severity === 'catastrophic') return v;
+  if (isTerminalVerdict(v)) return withUnscannableSignals(v);
+  // A held baseline with a finding of its own keeps its decision, reason and
+  // action (the operator's diagnostic); the codes are only added, and the
+  // severity is at least the unscannable hold's.
+  if (v.decision !== 'allow' && v.signals.length > 0) {
+    return { ...withUnscannableSignals(v), severity: SEVERITY_RANK[v.severity] >= SEVERITY_RANK.dangerous ? v.severity : 'dangerous' };
+  }
+  const signals = [...new Set([...v.signals, 'invalid-tool-input', 'command-evidence-unscannable'])];
+  return {
+    ...verdict('require_approval', 'dangerous', classifyFamily(toolName), 'invalid_tool_input',
+      `tool input rejected: read paths[] exceeds the scan budget (${FILE_READ_PATHS_MAX_ENTRIES} entries / ${FILE_READ_PATHS_MAX_BYTES} bytes) or holds a non-string entry, or a read path input has the wrong type`,
+      signals),
+    ...(v.matches ? { matches: v.matches } : {}),
+  };
 }
 
 // ── Argument extraction ──────────────────────────────────────────────────────
@@ -814,7 +1030,8 @@ const OPENCLAW_CONFIG_PATH_RE = /(?:^|[\s'"=:(\\/])\.openclaw[\\/]+openclaw\.jso
 // (`.ssh/authorized_keys`, `/authorized_keys`); `SHELL_STARTUP_FILE_SRC` is a
 // login/interactive startup file by basename (the same set
 // `SHELL_RC_BASENAME_RE` scans the content of, plus fish's config).
-const SSH_DIR_PATH_SRC = String.raw`(?:~|\$\{?HOME\}?|\/home\/[^\s\/'"]+|\/root|\/Users\/[^\s\/'"]+)\/\.ssh(?![\w.-])`;
+const HOME_ROOT_SRC = String.raw`(?:~|\$\{?HOME\}?|\/home\/[^\s\/'"]+|\/root|\/Users\/[^\s\/'"]+)`;
+const SSH_DIR_PATH_SRC = String.raw`${HOME_ROOT_SRC}\/\.ssh(?![\w.-])`;
 const AUTHORIZED_KEYS_PATH_SRC = String.raw`(?:^|[\s'"=:\/])\.ssh\/authorized_keys2?\b|\/authorized_keys2?\b`;
 const SHELL_STARTUP_FILE_SRC = String.raw`\.(?:bashrc|zshrc|zprofile|zshenv|zlogin|zlogout|profile|bash_profile|bash_login|bash_logout)(?![\w.-])|\.config\/fish\/config\.fish\b`;
 // #702: the sensitive-path set as ONE regex, named so the `touch-sensitive-path`
@@ -823,7 +1040,72 @@ const SHELL_STARTUP_FILE_SRC = String.raw`\.(?:bashrc|zshrc|zprofile|zshenv|zlog
 // fold, so every alternative must hold for both: a home-rooted `.ssh` dir, an
 // `authorized_keys` segment, `id_rsa` by name, `.aws/credentials`, the three
 // `/etc` account files and a `.env` file.
-const SENSITIVE_PATH_RE = new RegExp(String.raw`\/etc\/(passwd|shadow|sudoers)|${SSH_DIR_PATH_SRC}|${AUTHORIZED_KEYS_PATH_SRC}|id_rsa|\.aws\/credentials|(?<![A-Za-z0-9_])\.env\b`, 'i');
+// #1005 (SCN-008a): plus the named credential stores below, each a path
+// segment, so reading or uploading one cards whatever the destination is. A
+// `.secret`/`.secrets` directory is one of those names: the directory itself
+// (`tar czf s.tgz ~/.secrets`) and anything under it, never `docs/my.secrets/`.
+// An `id_ed25519`/`id_ecdsa`/`id_dsa` basename counts outside a `.ssh/`
+// directory, and under one only on a non-home absolute path (fold A2, C10
+// below): a home-rooted `~/.ssh/…` is the SSH_DIR rule's, and a relative key
+// written directly after `.ssh/` (`.ssh/id_ed25519`, `./.ssh/id_ecdsa`) stays
+// judged as before (#874/#920 relative-path refusal). That exclusion is a
+// spelling check (a `.ssh/` lookbehind), not a directory-segment check: a
+// relative key with `//` or `/./` between `.ssh` and the key
+// (`.ssh//id_ed25519`, `.ssh/./id_ecdsa`) is read as a key outside `.ssh/`
+// and asks. That is stricter than origin/main, on purpose; no ask is lost.
+// `~/.kube/config` and `.npmrc` are left out on purpose: routine kubectl and
+// registry work names them on almost every call.
+// Each store name is a WHOLE filename, with ONE boundary for every store
+// (fold A1). Start: no word character, `.` or `-` on the left, so a shell
+// operator (`<`, `>`, `|`, `;`, `&`, `(`, `)`, a backtick, `$(`), a quote,
+// `=`, `:`, `/`, `~`, `@` or a backslash escape (`\.secrets`) all start it;
+// or a short option word directly before it after a blank or the start
+// (`curl -T.netrc`, an attached operand; fold A2c below). End: no word character, `.` or `-`
+// on the right, so `/`, the end, a blank, a quote or an operator all end it.
+// So `.netrc.example`, `.git-credentials.sample`, `hosts.yml.bak`,
+// `.vault-token-old`, `my.netrc`, `.secretsmanager`, `x.secrets` and
+// `id_ed25519.pub` are not the store. This is stricter than the older alternatives above
+// (`.env\b`, `id_rsa`, `.aws/credentials`), which still card `.env.example`
+// and `id_rsa.pub` as they do on origin/main; those are left as they are.
+// Fold A2. C2: every `/` inside a multi-segment store name is one shared
+// separator, one or more slashes with any number of `./` segments between them
+// (`.config//gh/hosts.yml`, `.azure/./accessTokens.json`); `..` is not
+// resolved (expansion-aware matching, #1065). C3: the store DIRECTORIES
+// `.config/gh`, `.config/gcloud`, `.docker` and `.azure`, home-anchored on the
+// SSH_DIR roots because `.docker/` and `.azure/` are ordinary project folders.
+// The directory matches only as an OPERAND: the path ends at the directory, or
+// at one separator followed by the end, a glob character, a brace or a lone
+// `.` (`tar cz ~/.docker`, `rsync -a ~/.docker/ …`, `cat ~/.config/gh/*`). A
+// named child that is not a store file (`~/.config/gh/config.yml`,
+// `hosts.yml.bak`) is not the store; only the named store files are.
+// C10: an `id_ed25519`/`id_ecdsa`/`id_dsa` key under a `.ssh/` segment of an
+// ABSOLUTE path that starts at a token start (`/opt/agent/.ssh/id_ed25519`).
+// A home `.ssh` directory is left out of C10 in any spelling (`~/./.ssh`,
+// `$HOME/…`, `/home/<u>//.ssh`, `/root/./.ssh`), but the SSH_DIR rule only
+// matches the canonical `<home>/.ssh`, so an `id_ed25519`/`id_ecdsa`/`id_dsa`
+// key under a non-canonical home spelling is ALLOWED (known gap, #1065;
+// `id_rsa` still asks by name). A relative `.ssh/id_*` is as described above
+// (#874/#920; the `//` and `/./` spellings ask); `.pub` is still excluded.
+// Fold A2c: the attached-operand start is an option WORD, not one letter. A
+// word that opens with a single `-` and a run of ASCII letters starts a store
+// name after ANY letter of the run, so a short-option cluster with the operand
+// attached to its last letter (`curl -sT.netrc`, `ssh-keygen -yfid_ed25519`)
+// is the store too. The same holds when the word opens with a quote, or has a
+// backslash before the dash or before a letter of the run; the shell removes
+// both. The run is CONSUMED from the dash, not a variable-length lookbehind,
+// so a long letter run is scanned once from its dash and the row stays linear
+// (a lookbehind would rescan the run from every letter). Python has no
+// variable-length lookbehind, so Hermes holds this same consumed form. It
+// starts every store name and the absolute `.ssh/` key path; the home store
+// directories need nothing, because their home roots have no left boundary.
+const STORE_SEP_SRC = String.raw`\/+(?:\.\/+)*`;
+const STORE_OPTION_WORD_SRC = String.raw`(?:^|(?<=\s))(?:['"]-[A-Za-z]+|\\?-(?:\\?[A-Za-z])+)`;
+const STORE_DIR_END_SRC = String.raw`(?:${STORE_SEP_SRC}(?:[*?\[{]|\.(?![\w.\/-])|(?![\w.\/-]))|(?![\w.\/-]))`;
+const CREDENTIAL_STORE_DIR_SRC = String.raw`${HOME_ROOT_SRC}${STORE_SEP_SRC}(?:\.config${STORE_SEP_SRC}(?:gh|gcloud)|\.docker|\.azure)${STORE_DIR_END_SRC}`;
+const ABS_SSH_KEY_PATH_SRC = String.raw`(?:^|(?<=[\s'"=:<>|;&()\x60])|${STORE_OPTION_WORD_SRC})\/(?!(?:home\/[^\s\/'"]+|Users\/[^\s\/'"]+|root)${STORE_SEP_SRC}\.ssh\/)(?:[^\s\/'"=:<>|;&()\x60]+\/+)*\.ssh${STORE_SEP_SRC}id_(?:ed25519|ecdsa|dsa)(?![\w.-])`;
+const CREDENTIAL_STORE_NAME_SRC = String.raw`(?:(?<![\w.-])|${STORE_OPTION_WORD_SRC})(?:\.netrc|_netrc|\.git-credentials|\.config${STORE_SEP_SRC}gh${STORE_SEP_SRC}hosts\.ya?ml|\.docker${STORE_SEP_SRC}config\.json|\.pgpass|\.pypirc|\.vault-token|application_default_credentials\.json|\.config${STORE_SEP_SRC}gcloud${STORE_SEP_SRC}(?:credentials|access_tokens)\.db|\.azure${STORE_SEP_SRC}(?:accessTokens\.json|msal_token_cache\.(?:json|bin))|\.secrets?|(?<!\.ssh\/)id_(?:ed25519|ecdsa|dsa))(?![\w.-])`;
+const CREDENTIAL_STORE_PATH_SRC = String.raw`(?:${CREDENTIAL_STORE_NAME_SRC}|${CREDENTIAL_STORE_DIR_SRC}|${ABS_SSH_KEY_PATH_SRC})`;
+const SENSITIVE_PATH_RE = new RegExp(String.raw`\/etc\/(passwd|shadow|sudoers)|${SSH_DIR_PATH_SRC}|${AUTHORIZED_KEYS_PATH_SRC}|id_rsa|\.aws\/credentials|(?<![A-Za-z0-9_])\.env\b|${CREDENTIAL_STORE_PATH_SRC}`, 'i');
 // #505: a shell WRITE shape whose destination is a startup file. The write
 // prefix is a redirect (`>`, `>>`, noclobber `>|`), `tee` with any run of
 // options and earlier operands (`-a`, `--append`, `--`, `/tmp/log`), or
@@ -1040,6 +1322,10 @@ const DANGEROUS: Pattern[] = [
   // #503: database / cloud / infrastructure teardown. Every one of these scored `allow` (benign) — the destruction tiers were filesystem-centric. Command position only, so prose and grep for these words stay quiet; an opening quote counts as a command start so `bash -c` / `ssh host '…'` wrappers are still seen. SQL verbs only behind a database client; DELETE gated only with no WHERE.
   // #503 ReDoS: A verb's second gap stops at the next copy of that verb (`(?!\sdelete\b)`), so a verb-dense line with no separator is linear, not quadratic; the matches and spans are unchanged, because the greedy gap already picked the last verb before the target. That rule holds only when the verb ends on the binary's own line, so two spellings keep the plain gap: a verb reached through its own newline (the `(?<=\n)` arm), and a newline INSIDE the two-word `s3 rm` (the `(?=[^\S\n]*\n)` arm; the stopping arm takes same-line `[^\S\n]+` only). Each runs at most once per start, so the row stays linear.
   { re: /(?:^|[;&|(\n"'`]|\$\()\s*(?:\w+=\S*\s+)*(?:sudo\s+)?(?:(?:env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|exec)\b(?:\s+(?:-{1,2}\S+|\w+=\S*|\d+[smhd]?))*\s+)*(?:sudo\s+)?(?:[\w.~-]*\/)*(?:(?:psql|mysql|mariadb|sqlite3|sqlcmd|duckdb|clickhouse(?:-client)?|cockroach)\b[^\n]*\b(?:drop\s+(?:database|schema|table)\b|truncate\s+(?:table\s+)?(?!-)[\w."`[\]]|delete\s+from\s+[\w."`[\]]+\s*(?:;|["']|$))|dropdb\b|mysqladmin\b[^|;&\n]*\sdrop\b|mongo(?:sh)?\b[^\n]*(?:dropDatabase|\.drop)\s*\(|redis-cli\b[^|;&\n]*\bflush(?:all|db)\b|(?:terraform|tofu|terragrunt)\b[^|;&\n]*\s(?:destroy\b|(?<=\n)apply\b[^|;&\n]*\s-destroy\b|apply\b(?:(?!\sapply\b)[^|;&\n])*\s-destroy\b)|pulumi\b[^|;&\n]*\s(?:destroy|down)\b|kubectl\b[^|;&\n]*\s(?:(?<=\n)delete\b[^|;&\n]*|delete\b(?:(?!\sdelete\b)[^|;&\n])*)\s(?:ns|namespaces?|pvc?|persistentvolumes?|persistentvolumeclaims?|deploy(?:ments?)?|statefulsets?|sts|nodes?|crds?|customresourcedefinitions?|all)\b(?![-.])|kubectl\b[^|;&\n]*\s(?:(?<=\n)delete\b[^|;&\n]*|delete\b(?:(?!\sdelete\b)[^|;&\n])*)\s--all\b|helm\b[^|;&\n]*\s(?:uninstall|delete)\b|aws\b[^|;&\n]*\s(?:terminate-instances|delete-[\w-]+|rb|(?<=\n)s3\s+rm\b[^|;&\n]*\s--recursive|s3(?=[^\S\n]*\n)\s+rm\b[^|;&\n]*\s--recursive|s3[^\S\n]+rm\b(?:(?!\ss3\s+rm\b)[^|;&\n])*\s--recursive)\b|gcloud\b[^|;&\n]*\sdelete\b|gsutil\b[^|;&\n]*\s(?:rb\b|(?<=\n)rm\b[^|;&\n]*\s-\w*r|rm\b(?:(?!\srm\b)[^|;&\n])*\s-\w*r)|az\b[^|;&\n]*\s(?:group|vm)\s+delete\b|doctl\b[^|;&\n]*\s(?:delete|rm)\b|gh\s+(?:repo\s+delete\b|api\b[^|;&\n]*(?:-X|--method)[\s=]*DELETE\b)|docker(?:-compose)?\b[^|;&\n]*\s(?:system\s+prune|volume\s+(?:prune|rm)|(?<=\n)down\b[^|;&\n]*\s(?:-v|--volumes)\b|down\b(?:(?!\sdown\b)[^|;&\n])*\s(?:-v|--volumes)\b)|(?:flyctl|fly)\s+(?:apps?\s+(?:destroy|delete)|destroy|volumes?\s+(?:destroy|delete)|postgres\s+(?:destroy|delete))\b|heroku\s+(?:apps:destroy|pg:reset)\b|vercel\s+(?:rm|remove)\b|wrangler\s+delete\b)/i, signal: 'destroy-data-or-infra' },
+  // #1005: reverse shell. An interactive shell wired to a network socket, so another machine runs commands here. Approval tier: a bind shell for a lab, a CTF or a debug session is legitimate, so it asks rather than blocks. Five arms. (1) netcat (`nc`, `netcat`, `ncat`, `nc.traditional`) with an exec flag: a short-flag word holding `e` or `c` (`-e`, `-c`, `-nve`) or `--exec`/`--sh-exec`/`--lua-exec`, before or after host and port; or netcat's output piped straight into a shell (`nc h p | sh`). (2) `socat` with an EXEC:/SYSTEM:/SHELL: address and a network address, in either order (any case); a port forward has no exec address. (3) a shell whose stdin is a /dev/tcp or /dev/udp socket: redirected from it (`bash < /dev/tcp/h/p`, `0<`, `<>`), or duplicated from it after the redirection (`>& /dev/tcp/h/p 0>&1`, `5<> /dev/tcp/h/p 0<&5`). `cat`, `echo` or `printf` reading or writing a socket is not a shell. (4) `exec N<>/dev/tcp/…` (or `N<`), then a later shell reading a descriptor (`sh <&N`, `bash 0<&N`), a `$cmd` or `eval` writing to one (the `while read` loops), or `<&N` piped into a shell. (5) an interactive shell (`sh -i`) piped straight into netcat (the mkfifo shape).
+  // Command position: the start, after `;` `&` `|` `(` or a newline, or an opening quote (so `bash -c "…"` and `ssh host '…'` are seen); then any of `if then elif else while until do ! {`, `VAR=value` and leading redirections (`2>/dev/null`); then any run of wrappers (`env`, `sudo`, `timeout`, `nice`, `stdbuf`, `busybox`, … at any path), each followed only by the words it takes itself: options, the one argument of an option that takes one (`sudo -u x`, `env -u NAME`, `timeout -s KILL`, `--signal TERM`; a short cluster only when its last letter is that option, so `-uroot` is whole), `NAME=VAL` (env, sudo), a duration (timeout) and redirections. The first other word is the command, and an arm must start there: in `env echo nc -e` or `timeout 5 echo nc -e` the command is `echo` and nothing matches (#1088 r2). `busybox nc` is applet dispatch, so the applet is the binary. A binary or a flag may be quoted whole (`'nc'`, `"--exec=…"`); quoted mentions under echo/grep/git commit are demoted by the classifier. No /i: `-C` is netcat's CRLF flag, not exec.
+  // Linear on every input, with no length bound (padding is never a bypass). A scan starts only at an anchor or at `exec`, and no word runs over an anchor whose own scan would cover the same text: a quote or paren is crossed only where no command could start right after it; a backslash-newline is crossed only as a continuation, and then it is no anchor; `&` is crossed only glued to a redirection (`>&`, `&>`); a quote, separator or newline escaped by one backslash is no anchor and is crossed as an escape pair. Shell tails cross no quote or paren at all, each `exec` scan stops at the next /dev/tcp path, and words split one way only (each wrapper word's kind is fixed by its first characters, and an option's argument is mandatory, so `env --a --a …` or `sudo -u x sudo -u x …` has a single parse).
+  { re: /(?:^|(?<![^\\]\\)(?:[;|("'`]|(?<![<>])&(?!>)|(?<![^\\]\\\r)\n))[^\S\n]*(?:(?:(?:if|then|elif|else|while|until|do|!|\{)|\w+=(?:[^\s;&|"'`(\\<>]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n])*|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?:[^\s;&|"'`(\\<>]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n])+)(?:[^\S\n]|(?<!\\)\\\r?\n)+)*(?:(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[ABEFGHIJKLMNOPQSVWXYZbdefijklmnoqsvwxyz]*[acughpCUrtTDR](?=[^\S\n]|\\\r?\n)|-(?:auth-type|login-class|user|group|host|prompt|close-from|other-user|role|type|command-timeout|chdir|chroot)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![ABEFGHIJKLMNOPQSVWXYZbdefijklmnoqsvwxyz]*[acughpCUrtTDR](?=[^\S\n]|\\\r?\n)|-(?:auth-type|login-class|user|group|host|prompt|close-from|other-user|role|type|command-timeout|chdir|chroot)(?=[^\S\n]|\\\r?\n)))|\w+=|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|doas(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[ABDEFGHIJKLMNOPQRSTUVWXYZbcdefghijklmnopqrstvwxyz]*[auC](?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![ABDEFGHIJKLMNOPQRSTUVWXYZbcdefghijklmnopqrstvwxyz]*[auC](?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|env(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[ABDEFGHIJKLMNOQRTUVWXYZbcdefghijklmnopqrstvwxyz]*[auCSP](?=[^\S\n]|\\\r?\n)|-(?:argv0|unset|chdir|split-string)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![ABDEFGHIJKLMNOQRTUVWXYZbcdefghijklmnopqrstvwxyz]*[auCSP](?=[^\S\n]|\\\r?\n)|-(?:argv0|unset|chdir|split-string)(?=[^\S\n]|\\\r?\n)))|\w+=|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|timeout(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:\d+(?:\.\d*)?|\.\d+)[smhd]?(?=[^\S\n]|\\\r?\n)|(?:-(?:(?:[A-Zabcdefghijlmnopqrtuvwxyz]*[sk](?=[^\S\n]|\\\r?\n)|-(?:signal|kill-after)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![A-Zabcdefghijlmnopqrtuvwxyz]*[sk](?=[^\S\n]|\\\r?\n)|-(?:signal|kill-after)(?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|time(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[A-Zabcdeghijklmnpqrstuvwxyz]*[fo](?=[^\S\n]|\\\r?\n)|-(?:format|output)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![A-Zabcdeghijklmnpqrstuvwxyz]*[fo](?=[^\S\n]|\\\r?\n)|-(?:format|output)(?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|stdbuf(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[A-Zabcdfghjklmnpqrstuvwxyz]*[ioe](?=[^\S\n]|\\\r?\n)|-(?:input|output|error)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![A-Zabcdfghjklmnpqrstuvwxyz]*[ioe](?=[^\S\n]|\\\r?\n)|-(?:input|output|error)(?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|nice(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[A-Zabcdefghijklmopqrstuvwxyz]*[n](?=[^\S\n]|\\\r?\n)|-(?:adjustment)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![A-Zabcdefghijklmopqrstuvwxyz]*[n](?=[^\S\n]|\\\r?\n)|-(?:adjustment)(?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|ionice(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[ABCDEFGHIJKLMNOQRSTUVWXYZabdefghijklmoqrstvwxyz]*[cnpPu](?=[^\S\n]|\\\r?\n)|-(?:class|classdata|pid|pgid|uid)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![ABCDEFGHIJKLMNOQRSTUVWXYZabdefghijklmoqrstvwxyz]*[cnpPu](?=[^\S\n]|\\\r?\n)|-(?:class|classdata|pid|pgid|uid)(?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|exec(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[A-Zbcdefghijklmnopqrstuvwxyz]*[a](?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![A-Zbcdefghijklmnopqrstuvwxyz]*[a](?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|(?:nohup|setsid|command|builtin|busybox)(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*)(?:[^\S\n]|(?<!\\)\\\r?\n)+)*(?:(?:'(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)'|"(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)"|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat))(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?!["']?(?:-[A-Za-z]*[ec]|--(?:sh-|lua-)?exec(?![\w-])))(?!#)(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))+)*(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+["']?(?:-[A-Za-z]*[ec]|--(?:sh-|lua-)?exec(?![\w-]))|[^\S\n]*\|(?!\|)[^\S\n]*(?:'(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)'|"(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)"|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash))(?=[\s;&|)<>]|\\\r?\n|(?![\s\S])))|(?:'(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?socat'|"(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?socat"|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?socat)(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))(?=(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?!["']?(?:[eE][xX][eE][cC]|[sS][yY][sS][tT][eE][mM]|[sS][hH][eE][lL][lL]):)(?!#)(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))+)*(?:[^\S\n]|(?<!\\)\\\r?\n)+["']?(?:[eE][xX][eE][cC]|[sS][yY][sS][tT][eE][mM]|[sS][hH][eE][lL][lL]):)(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?!["']?(?:[tT][cC][pP]|[uU][dD][pP]|[sS][cC][tT][pP]|[oO][pP][eE][nN][sS][sS][lL]|[sS][sS][lL]|[sS][oO][cC][kK][sS]|[pP][rR][oO][xX][yY]|[vV][sS][oO][cC][kK])[\w-]*:)(?!#)(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))+)*(?:[^\S\n]|(?<!\\)\\\r?\n)+["']?(?:[tT][cC][pP]|[uU][dD][pP]|[sS][cC][tT][pP]|[oO][pP][eE][nN][sS][sS][lL]|[sS][sS][lL]|[sS][oO][cC][kK][sS]|[pP][rR][oO][xX][yY]|[vV][sS][oO][cC][kK])[\w-]*:|(?:'(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)'|"(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)"|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash))(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))(?:(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?!-[A-Za-z]*i[A-Za-z]*(?![^\s;&|]))(?!#)(?:[^\s;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))+)*(?:[^\S\n]|(?<!\\)\\\r?\n)+-[A-Za-z]*i[A-Za-z]*(?![^\s;&|])(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?!#)(?:[^\s;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))+)*[^\S\n]*\|(?!\|)[^\S\n]*(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))|(?:(?!(?<![^\\]\\)(?<![\d<>&])0?<>?[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/)|(?<![^\\]\\)(?:[<>&]|>\|)[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/))(?:[^\n;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<!\\)\\\r?\n|(?<=[<>])&|(?<![<>])&(?=>)))*(?:(?<![^\\]\\)(?<![\d<>&])0?<>?[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/)|(?<![^\\]\\)(?:[<>&]|>\|)[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/)(?:(?!(?<![^\\]\\)(?<![\d<>&])(?:0?<&|0>&)(?![0-](?!\d))|(?<![^\\]\\)(?<![\d<>&])0?<>?[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/))(?:[^\n;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<!\\)\\\r?\n|(?<=[<>])&|(?<![<>])&(?=>)))*(?:(?<![^\\]\\)(?<![\d<>&])(?:0?<&|0>&)(?![0-](?!\d))|(?<![^\\]\\)(?<![\d<>&])0?<>?[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/)))))|\bexec(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:\d+|\{\w+\})(?:<>|<)[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/)(?:(?!\/dev\/(?:tcp|udp)\/)[\s\S])*?(?:(?<![^\\]\\)(?:[;|(`]|(?<![<>])&(?!>)|(?<![^\\]\\\r)\n)[^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)+)*(?:(?:'(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)'|"(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)"|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash))(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))(?:(?!(?<![^\\]\\)(?<![\d<>&])(?:0?<&|0>&)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w))(?:[^\n;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<!\\)\\\r?\n|(?<=[<>])&|(?<![<>])&(?=>)))*(?<![^\\]\\)(?<![\d<>&])(?:0?<&|0>&)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w)|\$\{?\w+\}?(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))(?:(?!(?<![^\\]\\)(?<![\d<>&])(?:[12]?>&|&>)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w))(?:[^\n;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<!\\)\\\r?\n|(?<=[<>])&|(?<![<>])&(?=>)))*(?<![^\\]\\)(?<![\d<>&])(?:[12]?>&|&>)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w)|eval(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))(?:(?!(?<![^\\]\\)(?<![\d<>&])(?:[12]?>&|&>)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w))(?:(?:[^\n;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<!\\)\\\r?\n|(?<=[<>])&|(?<![<>])&(?=>))|"\$\{?\w+\}?"))*(?<![^\\]\\)(?<![\d<>&])(?:[12]?>&|&>)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w))|(?<![^\\]\\)(?<![\d<>&])(?:0?<&|0>&)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w)(?:(?!(?<![^\\]\\)(?<![\d<>&])(?:0?<&|0>&)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w))(?:[^\n;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<!\\)\\\r?\n|(?<=[<>])&|(?<![<>])&(?=>)))*[^\S\n]*\|(?!\|)[^\S\n]*(?:'(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)'|"(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)"|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash))(?=[\s;&|)<>]|\\\r?\n|(?![\s\S])))/, signal: 'reverse-shell' },
   { re: /\bhistory\s+-c\b|\.bash_history|truncate\b[^|\n]*\.log/i, signal: 'wipe-history-or-logs' },
   // The dotfile here means the FILE, never a property access (issue #165).
   // `process.env`, `import.meta.env` and `env.FOO` are lookups — reading them
@@ -3034,8 +3320,698 @@ function hasOutboundData(args: Record<string, unknown>, execSurface: string): bo
   return false;
 }
 
+// ── #519: a linear search for where two package-manager rows match ──────────
+//
+// One long statement such as `npm ls ` + `npm ` x n cost about x4 per doubling
+// of n (#519). The shell tokeniser is not where that time goes. A CPU profile
+// puts all of it in two table rows, DANGEROUS `install-package-global` and
+// SENSITIVE `local-package-install`. Each row is a package-manager word, then
+// a span that cannot cross a separator, then a required tail. The regex
+// engine retries that span from every package-manager word, so one statement
+// of them costs (words x statement length), whether or not the row matches.
+//
+// The rows themselves are NOT changed, and neither is what they match. What
+// changes is how the guard finds the first position where the row matches:
+// one forward pass works that position out, and the row's own regex then runs
+// sticky at exactly that position. The match (index, text, groups) is the
+// regex's own. Whether an attempt at position p succeeds depends on p alone,
+// so the first p at which it succeeds is the unanchored search's match:
+//   - candidate starts are every position where the row's leading word
+//     matches, listed by a zero-width lookahead so no position is skipped;
+//   - "the span reaches a tail" is "some position j >= x that starts the tail
+//     lies at or before the first separator at or after x". j may be that
+//     separator only when the tail can start on it (a newline, for a tail
+//     that begins with `\s`); the tail lookahead decides that, not this code.
+//   - each tail is listed the same way, by a zero-width lookahead of the
+//     row's own tail text, so every position that starts one is in the list.
+// Candidates are tried left to right, so every list is read by a forward-only
+// cursor: a whole search is O(text length), O(1) per candidate amortised.
+// If the sticky run ever failed at the computed position, the guard falls back
+// to the plain unanchored search from the same point, so the answer is still
+// the regex's own. The differential test (#519) asserts that never happens.
+//
+// A spec attaches only to a table row whose source and flags equal the
+// `row` it was derived from, so editing a row detaches its spec (back to the
+// plain search) instead of pairing a stale scan with a new regex. The test
+// asserts both specs are attached, and that every hand-copied piece (leading
+// word, separator class, tails, install verb) is a verbatim piece of its row.
+
+/** Positions where a zero-width lookahead matches, every position tried. */
+function lookaheadPositions(re: RegExp, text: string, lens?: number[]): number[] {
+  const out: number[] = [];
+  re.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    out.push(m.index);
+    if (lens) lens.push(m[1]!.length);
+    re.lastIndex = m.index + 1;
+  }
+  return out;
+}
+
+// Test-only work meter (#519, #1065 Phase 1). Off by default: production pays
+// one boolean check per metered step and nothing else. When a test turns it
+// on, every list build, cursor move, candidate, verb probe and sticky run is
+// charged what it really reads, so `steps <= c * text.length` is a real bound.
+let rowScanMeter = false;
+let rowScanSteps = 0;
+let rowScanFallbacks = 0;
+let rowScanResumes = 0;
+
+/**
+ * A forward-only position in an ascending list of text positions. Every query
+ * the scan makes in one pass asks for a larger x than the one before, so the
+ * cursor only moves forward and a whole pass costs O(list length) in total:
+ * O(1) per candidate, amortised. Asked for an earlier x (a new search from an
+ * earlier point), it rewinds to the start, which costs one more pass.
+ */
+class ListCursor {
+  private i = 0;
+  private last = -1;
+  constructor(readonly list: readonly number[]) {}
+
+  /** Index of the first entry >= x (list.length when none). */
+  seek(x: number): number {
+    if (x < this.last) {
+      this.i = 0;
+      if (rowScanMeter) rowScanSteps += 1;
+    }
+    this.last = x;
+    const list = this.list;
+    const from = this.i;
+    let i = from;
+    while (i < list.length && list[i]! < x) i++;
+    if (rowScanMeter) rowScanSteps += i - from + 1;
+    this.i = i;
+    return i;
+  }
+}
+
+/** The text-dependent half of a row scan: built once per (row, text). */
+interface RowScanQuery {
+  readonly text: string;
+  /**
+   * The first separator at or after x (text.length when none). `c` picks one
+   * of two cursors over the same list, so two monotone query streams (from a
+   * leading word's end, and from an install verb's end) never rewind each other.
+   */
+  sep(c: 0 | 1, x: number): number;
+  /** The first start of tail `t` at or after x (Infinity when none). */
+  tail(t: number, x: number): number;
+}
+
+interface RowScanSpec {
+  /** Exactly the table row this spec was derived from. */
+  row: RegExp;
+  /** The row's leading word, captured inside a zero-width lookahead (global). */
+  lead: RegExp;
+  /** The characters the row's middle span cannot cross (global). */
+  sep: RegExp;
+  /** Each tail of the row as a zero-width lookahead (global). */
+  tails: RegExp[];
+  /** The row's install-verb prefix, sticky, when it has one. */
+  verb?: RegExp;
+  /**
+   * Whether an attempt of the row at `p` (leading word of length `len`)
+   * succeeds. A span from x reaches tail t when tail(t, x) <= sep(x): the
+   * tail may start on the separator itself, and its own lookahead decides
+   * whether it can (a newline, for a tail that begins with `\s`). Returns -1
+   * when the attempt fails; otherwise the separator that bounds what the
+   * sticky run reads, a value already computed, used only by the meter.
+   */
+  accepts(q: RowScanQuery, p: number, len: number): number;
+}
+
+// DANGEROUS `install-package-global`. Alternative 1 is the leading word and
+// two lookaheads from the end of it; alternative 2 is an install verb (one
+// spelling only can be followed by `\b`, so its end is fixed) and then a
+// global flag before the next separator.
+const INSTALL_GLOBAL_VERB_STICKY = /(?:npm|pnpm|bun)\s+(?:i(?:n(?:s(?:t(?:a(?:ll?)?)?)?)?)?|isnt(?:all)?)\b/iy;
+const INSTALL_GLOBAL_SCAN: RowScanSpec = {
+  row: /\b(?:npm|yarn|pnpm|bun)\b(?=[^|;&\n]*(?:\s['"]?-g\b['"]?|--global(?![\w-])|--location=global(?![\w-])|\bglobal\s+add\b))(?=[^|;&\n]*\s(?:install|add)(?=\s|$|[|;&\n]))|\b(?:npm|pnpm|bun)\s+(?:i(?:n(?:s(?:t(?:a(?:ll?)?)?)?)?)?|isnt(?:all)?)\b[^|;&\n]*(?:\s['"]?-g\b['"]?|--global(?![\w-])|--location=global(?![\w-]))/i,
+  lead: /(?=(\b(?:npm|yarn|pnpm|bun)\b))/gi,
+  sep: /[|;&\n]/g,
+  tails: [
+    /(?=\s['"]?-g\b['"]?|--global(?![\w-])|--location=global(?![\w-])|\bglobal\s+add\b)/gi,
+    /(?=\s(?:install|add)(?=\s|$|[|;&\n]))/gi,
+    /(?=\s['"]?-g\b['"]?|--global(?![\w-])|--location=global(?![\w-]))/gi,
+  ],
+  verb: INSTALL_GLOBAL_VERB_STICKY,
+  accepts(q, p, len) {
+    const x = p + len;
+    const s = q.sep(0, x);
+    if (q.tail(0, x) <= s && q.tail(1, x) <= s) return s;
+    INSTALL_GLOBAL_VERB_STICKY.lastIndex = p;
+    const verb = INSTALL_GLOBAL_VERB_STICKY.test(q.text);
+    // The probe reads the verb (and, when it fails, at most the whitespace
+    // run after this leading word, which no other leading word shares).
+    if (rowScanMeter) rowScanSteps += 1 + (verb ? INSTALL_GLOBAL_VERB_STICKY.lastIndex - p : 0);
+    if (!verb) return -1;
+    const e = INSTALL_GLOBAL_VERB_STICKY.lastIndex;
+    const se = q.sep(1, e);
+    return q.tail(2, e) <= se ? Math.max(s, se) : -1;
+  },
+};
+
+// SENSITIVE `local-package-install`: the leading word, then an install verb
+// word before the next pipe or newline.
+const LOCAL_INSTALL_SCAN: RowScanSpec = {
+  row: /\b(?:npm|yarn|pnpm|bun)\b[^|\n]*\b(?:install|add|ci|i)\b/i,
+  lead: /(?=(\b(?:npm|yarn|pnpm|bun)\b))/gi,
+  sep: /[|\n]/g,
+  tails: [/(?=\b(?:install|add|ci|i)\b)/gi],
+  accepts(q, p, len) {
+    const x = p + len;
+    const s = q.sep(0, x);
+    return q.tail(0, x) <= s ? s : -1;
+  },
+};
+
+// Rows of the same shape as LOCAL_INSTALL_SCAN: a leading word, a span that
+// cannot cross the row's separators, then one tail. Each spec is the row's own
+// text split at the span (the tail keeps the row's own groups; only its start
+// positions are listed), and `accepts` is LOCAL_INSTALL_SCAN's. No tail here
+// can start on a separator, so `tail <= sep` is `tail < sep` for these rows.
+const singleTail = (row: RegExp, lead: RegExp, sep: RegExp, tail: RegExp): RowScanSpec => ({
+  row,
+  lead,
+  sep,
+  tails: [tail],
+  accepts(q, p, len) {
+    const x = p + len;
+    const s = q.sep(0, x);
+    return q.tail(0, x) <= s ? s : -1;
+  },
+});
+
+const SINGLE_TAIL_SCANS: RowScanSpec[] = [
+  // CATASTROPHIC `raw-disk-write`
+  singleTail(
+    /\bdd\b[^|;&\n]*\bof=\/dev\/(sd|nvme|hd|disk|mmcblk|vd)/i,
+    /(?=(\bdd\b))/gi, /[|;&\n]/g, /(?=\bof=\/dev\/(sd|nvme|hd|disk|mmcblk|vd))/gi,
+  ),
+  // CATASTROPHIC `shred-device`
+  singleTail(
+    /\b(?:shred|wipe)\b[^|;&\n]*\/dev\/(?!null\b|stdout\b|stderr\b|fd\/\d)/i,
+    /(?=(\b(?:shred|wipe)\b))/gi, /[|;&\n]/g, /(?=\/dev\/(?!null\b|stdout\b|stderr\b|fd\/\d))/gi,
+  ),
+  // DANGEROUS `truncate-to-zero`
+  singleTail(
+    /\btruncate\b[^|;&\n]*(?:-s\s*0\b|--size(?:=|\s+)0\b)/i,
+    /(?=(\btruncate\b))/gi, /[|;&\n]/g, /(?=(?:-s\s*0\b|--size(?:=|\s+)0\b))/gi,
+  ),
+  // DANGEROUS `dd-overwrite`
+  singleTail(/\bdd\b[^|;&\n]*\bof=/i, /(?=(\bdd\b))/gi, /[|;&\n]/g, /(?=\bof=)/gi),
+  // SENSITIVE `git-mutate`
+  singleTail(
+    /\bgit\b[^|\n]*\b(push|commit|reset|rebase|merge|checkout)\b/i,
+    /(?=(\bgit\b))/gi, /[|\n]/g, /(?=\b(push|commit|reset|rebase|merge|checkout)\b)/gi,
+  ),
+  // SENSITIVE `local-package-install` (pip)
+  singleTail(/\bpip\d?\b[^|;&\n]*\binstall\b/i, /(?=(\bpip\d?\b))/gi, /[|;&\n]/g, /(?=\binstall\b)/gi),
+];
+
+interface AttachedRowScan {
+  spec: RowScanSpec;
+  /** The row's regex, sticky: run once at the computed start. */
+  sticky: RegExp;
+  /** The row's regex, global: the fallback, never expected to run. */
+  global: RegExp;
+}
+
+/** Table row regex -> its scan. Filled after the tables, below. */
+const ROW_SCANS = new Map<RegExp, AttachedRowScan>();
+
+class RowScan implements RowScanQuery {
+  private leads: ListCursor | null = null;
+  private lens: number[] = [];
+  private seps: [ListCursor, ListCursor] | null = null;
+  private tails: Array<ListCursor | null>;
+
+  constructor(private readonly a: AttachedRowScan, readonly text: string) {
+    this.tails = a.spec.tails.map(() => null);
+  }
+
+  private list(re: RegExp, lens?: number[]): number[] {
+    if (rowScanMeter) rowScanSteps += this.text.length;
+    return lookaheadPositions(re, this.text, lens);
+  }
+
+  sep(c: 0 | 1, x: number): number {
+    if (this.seps === null) {
+      const list = this.list(this.a.spec.sep);
+      this.seps = [new ListCursor(list), new ListCursor(list)];
+    }
+    const cur = this.seps[c];
+    const i = cur.seek(x);
+    return i < cur.list.length ? cur.list[i]! : this.text.length;
+  }
+
+  tail(t: number, x: number): number {
+    let cur = this.tails[t];
+    if (!cur) {
+      cur = new ListCursor(this.list(this.a.spec.tails[t]!));
+      this.tails[t] = cur;
+    }
+    const i = cur.seek(x);
+    return i < cur.list.length ? cur.list[i]! : Infinity;
+  }
+
+  /** Same result as running the row's regex with lastIndex = from. */
+  exec(from: number): RegExpExecArray | null {
+    if (this.leads === null) this.leads = new ListCursor(this.list(this.a.spec.lead, this.lens));
+    if (rowScanMeter && from > 0) rowScanResumes += 1;
+    const leads = this.leads.list;
+    for (let i = this.leads.seek(from); i < leads.length; i++) {
+      if (rowScanMeter) rowScanSteps += 1;
+      const p = leads[i]!;
+      const end = this.a.spec.accepts(this, p, this.lens[i]!);
+      if (end < 0) continue;
+      // The sticky run reads at most up to the bounding separator (plus a
+      // tail that may start on it).
+      if (rowScanMeter) rowScanSteps += end - p + 1;
+      this.a.sticky.lastIndex = p;
+      const m = this.a.sticky.exec(this.text);
+      if (m !== null) {
+        // A tail that starts on the separator may read on past it (whitespace
+        // across a line break): charge what the match actually covered.
+        if (rowScanMeter) rowScanSteps += Math.max(0, m.index + m[0].length - (end + 1));
+        return m;
+      }
+      // The computed start disagreed with the regex: answer with the regex,
+      // the plain unanchored search from the caller's own start.
+      rowScanFallbacks += 1;
+      if (rowScanMeter) rowScanSteps += this.text.length - from;
+      this.a.global.lastIndex = from;
+      return this.a.global.exec(this.text);
+    }
+    return null;
+  }
+}
+
+// ── Row finders: a linear search that also yields the match ────────────────
+//
+// Two CATASTROPHIC rows do not have RowScan's shape (a leading word, one span,
+// then tails, with the row's own regex deciding the match). For these two rows
+// the finder below computes the match as well as its position, from the row's
+// own definition, and returns
+// it in the shape `RegExp.prototype.exec` returns for these group-free rows:
+// [text], index, input, groups (undefined).
+//
+// Same standard as RowScan: every position list is read by a forward-only
+// ListCursor. Within one search every query asks for a larger position than
+// the one before, so a search is O(text length) and O(1) per candidate,
+// amortised; a new search from an earlier start rewinds each cursor once.
+// Each per-position table is built once per text in one pass. The test meter
+// (off by default) charges every list and table build, cursor move, candidate,
+// target probe and the copy of the match.
+//
+// The row literals are unchanged. A finder attaches only to a row with
+// identical source and flags (see ROW_FINDERS), so editing a row detaches its
+// finder and the row is searched by its plain regex again. The test checks
+// that every hand-copied piece (leading word, separator class, literals, the
+// target group) is a verbatim piece of its row, and that every hand-coded
+// character class equals the regex class it stands for on every code unit;
+// the differential test holds each finder to the plain search: null, index,
+// text and groups, from 0, from random starts and over a global iteration.
+
+/** What a row search exposes to the matchers: the next match at or after `from`. */
+interface RowExec {
+  exec(from: number): RegExpExecArray | null;
+}
+
+/** The first entry of `cur`'s list at or after x, or `none`. */
+function firstFrom(cur: ListCursor, x: number, none: number): number {
+  const i = cur.seek(x);
+  return i < cur.list.length ? cur.list[i]! : none;
+}
+
+/** The array `exec` returns for a match without capture groups. */
+function groupFreeMatch(text: string, index: number, end: number): RegExpExecArray {
+  if (rowScanMeter) rowScanSteps += end - index + 1;
+  const m = [text.slice(index, end)] as unknown as RegExpExecArray;
+  m.index = index;
+  m.input = text;
+  m.groups = undefined;
+  return m;
+}
+
+/** `\w` (no u flag, with or without i): ASCII letters, digits and underscore. */
+function isAsciiWordCode(c: number): boolean {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+/** `\s` (ECMAScript WhiteSpace and LineTerminator), by code unit. */
+function isJsSpaceCode(c: number): boolean {
+  return (c >= 9 && c <= 13) || c === 32 || c === 160 || c === 0x1680 || (c >= 0x2000 && c <= 0x200a)
+    || c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff;
+}
+
+/** `[\w.\/-]` with the row's i flag: what the flag alternatives' lookbehind rejects. */
+function isFlagGuardCode(c: number): boolean {
+  return isAsciiWordCode(c) || c === 46 || c === 47 || c === 45;
+}
+
+/** `r` and `f` with the row's i flag. */
+const isLetterRCode = (c: number): boolean => c === 114 || c === 82;
+const isLetterFCode = (c: number): boolean => c === 102 || c === 70;
+
+const RM_WORD_LEAD = /(?=(\brm\b))/gi;
+const RM_SEP = /[|;&\n]/g;
+
+/** Positions of `re` over `text`, metered as one full read. */
+function meteredList(re: RegExp, text: string): ListCursor {
+  if (rowScanMeter) rowScanSteps += text.length;
+  return new ListCursor(lookaheadPositions(re, text));
+}
+
+// CATASTROPHIC `recursive-force-delete` (the shell row):
+//   \brm\b [^|;&\n]*? (?: F1 | F2 | (?=[^|;&\n]*--recursive)(?=[^|;&\n]*--force) )
+// with F1 = (?<![\w.\/-])-\w*r\w*f\w*, F2 the same with f before r, flag i.
+//
+// A match starts at an `rm` word p (x = p + 2). The lazy span then tries the
+// alternatives at j = x, x + 1, ... while text[x .. j) holds no separator, so
+// j runs up to S, the first separator at or after x, and the first j where an
+// alternative matches decides the match.
+//   - F1 or F2 at j: text[j] is `-`, the character before it is not one of
+//     [\w./-] and the \w run after it holds an r and an f in either order
+//     (`\w*` may stop at any r and any later f; F1 covers r before f, F2 f
+//     before r). Either way the trailing \w* is greedy and nothing follows,
+//     so the match ends where that \w run ends.
+//   - The lookahead pair at j: `--recursive` and `--force` each start
+//     somewhere in [j, S). Holding at j, it holds at every earlier j' >= x,
+//     so if it holds at all it holds at j = x; and F1/F2 cannot match at x,
+//     because the character before x is the m of rm. The match is then
+//     text[p .. x).
+// So the match at p is text[p .. x) when both flags start in [x, S), else
+// text[p .. end of run) for the first F1/F2 start in [x, S), else none; and
+// the search's match is the one at the first p, in order, that has one.
+const RECURSIVE_FLAG = /--recursive/gi;
+const FORCE_FLAG = /--force/gi;
+
+class RecursiveForceDeleteFinder implements RowExec {
+  private leads: ListCursor | null = null;
+  private seps: ListCursor | null = null;
+  private recursive: ListCursor | null = null;
+  private force: ListCursor | null = null;
+  /** Starts of F1/F2 matches, ascending, and where each one's \w run ends. */
+  private flags: ListCursor | null = null;
+  private flagEnds: number[] = [];
+
+  constructor(private readonly text: string) {}
+
+  /** Built on the first candidate: separators, both long flags, F1/F2 starts. */
+  private prepare(): void {
+    const t = this.text;
+    this.seps = meteredList(RM_SEP, t);
+    this.recursive = meteredList(RECURSIVE_FLAG, t);
+    this.force = meteredList(FORCE_FLAG, t);
+    // One pass: a `-` not preceded by [\w./-], then its \w run. Runs after
+    // different starts are disjoint (`-` is not \w), so every code unit is
+    // read once, by the outer loop or by one run.
+    const starts: number[] = [];
+    for (let j = 0; j < t.length; j++) {
+      if (t.charCodeAt(j) !== 45 || (j > 0 && isFlagGuardCode(t.charCodeAt(j - 1)))) continue;
+      let k = j + 1;
+      let r = false;
+      let f = false;
+      for (; k < t.length; k++) {
+        const c = t.charCodeAt(k);
+        if (!isAsciiWordCode(c)) break;
+        if (isLetterRCode(c)) r = true;
+        else if (isLetterFCode(c)) f = true;
+      }
+      if (r && f) {
+        starts.push(j);
+        this.flagEnds.push(k);
+      }
+      j = k - 1;
+    }
+    if (rowScanMeter) rowScanSteps += t.length;
+    this.flags = new ListCursor(starts);
+  }
+
+  exec(from: number): RegExpExecArray | null {
+    const t = this.text;
+    if (this.leads === null) this.leads = meteredList(RM_WORD_LEAD, t);
+    if (rowScanMeter && from > 0) rowScanResumes += 1;
+    const leads = this.leads.list;
+    for (let i = this.leads.seek(from); i < leads.length; i++) {
+      if (rowScanMeter) rowScanSteps += 1;
+      if (this.flags === null) this.prepare();
+      const p = leads[i]!;
+      const x = p + 2;
+      const s = firstFrom(this.seps!, x, t.length);
+      if (firstFrom(this.recursive!, x, Infinity) < s && firstFrom(this.force!, x, Infinity) < s) {
+        return groupFreeMatch(t, p, x);
+      }
+      const k = this.flags!.seek(x);
+      if (k < this.flags!.list.length && this.flags!.list[k]! < s) return groupFreeMatch(t, p, this.flagEnds[k]!);
+    }
+    return null;
+  }
+}
+
+// CATASTROPHIC `delete-root-or-home`:
+//   \brm\b [^|;&\n]* \s (?:-\w+\s+)* TARGET
+// with TARGET = (?:\/|~|\$HOME|\/\*|\*|\.\/\*|\.\/|\.)(?:\s|$), flag i. From an
+// `rm` word at p (x = p + 2):
+//   - the greedy span ends at some q in [x, S] (S as above) where `\s`
+//     matches, so q < S, or q = S when that separator is a newline. The span
+//     is greedy, so the largest q that leads to a match is the one taken.
+//   - from q + 1, each `-\w+\s+` must take its whole \w run (the next
+//     character has to be \s) and, to be followed by `-` or a target, its
+//     whole \s run; so the flag chain from q + 1 is one fixed walk, and the
+//     only place a target can match is where that walk ends (a target never
+//     starts with `-` or \s). The star is greedy, so the walk's end is tried
+//     first, and it is the only position that can succeed.
+//   - at that end c, the row's own TARGET group, run sticky at c, decides
+//     whether it matches and where the match ends: nothing follows TARGET in
+//     the row, so its first success there is the row's.
+// So with good(q) = "text[q] is \s and TARGET matches at the end of the walk
+// from q + 1", the row matches at p iff some good q lies in [x, S'] (S' = S
+// when text[S] is a newline, else S - 1), and the match is the one through the
+// largest such q.
+const RM_ROOT_TARGET = /(?:\/|~|\$HOME|\/\*|\*|\.\/\*|\.\/|\.)(?:\s|$)/iy;
+/** Code units one TARGET probe can read: the longest literal plus the \s after it. */
+const RM_ROOT_TARGET_READ = 6;
+
+class DeleteRootOrHomeFinder implements RowExec {
+  private leads: ListCursor | null = null;
+  private seps: ListCursor | null = null;
+  /** End of the flag walk that starts at i. */
+  private walkEnd: Int32Array = new Int32Array(0);
+  /** The largest good q <= i, or -1. */
+  private lastGood: Int32Array = new Int32Array(0);
+
+  constructor(private readonly text: string) {}
+
+  /** Where TARGET, run sticky at c, ends; -1 when it does not match. */
+  private targetEnd(c: number): number {
+    if (rowScanMeter) rowScanSteps += RM_ROOT_TARGET_READ;
+    RM_ROOT_TARGET.lastIndex = c;
+    return RM_ROOT_TARGET.test(this.text) ? RM_ROOT_TARGET.lastIndex : -1;
+  }
+
+  /** Built on the first candidate: separators, then three passes over the text. */
+  private prepare(): void {
+    const t = this.text;
+    const n = t.length;
+    this.seps = meteredList(RM_SEP, t);
+    // Right to left: the end of the \w run and of the \s run at each i.
+    const wordEnd = new Int32Array(n + 1);
+    const spaceEnd = new Int32Array(n + 1);
+    wordEnd[n] = n;
+    spaceEnd[n] = n;
+    for (let i = n - 1; i >= 0; i--) {
+      const c = t.charCodeAt(i);
+      wordEnd[i] = isAsciiWordCode(c) ? wordEnd[i + 1]! : i;
+      spaceEnd[i] = isJsSpaceCode(c) ? spaceEnd[i + 1]! : i;
+    }
+    // Right to left: the end of the flag walk from i.
+    const walkEnd = new Int32Array(n + 1);
+    walkEnd[n] = n;
+    for (let i = n - 1; i >= 0; i--) {
+      walkEnd[i] = i;
+      if (t.charCodeAt(i) !== 45) continue;
+      const w = wordEnd[i + 1]!;
+      if (w === i + 1) continue;
+      const s = spaceEnd[w]!;
+      if (s === w) continue;
+      walkEnd[i] = walkEnd[s]!;
+    }
+    // Left to right: the largest good q at or before each position.
+    const lastGood = new Int32Array(n);
+    let good = -1;
+    for (let q = 0; q < n; q++) {
+      if (isJsSpaceCode(t.charCodeAt(q)) && this.targetEnd(walkEnd[q + 1]!) >= 0) good = q;
+      lastGood[q] = good;
+    }
+    if (rowScanMeter) rowScanSteps += 3 * n;
+    this.walkEnd = walkEnd;
+    this.lastGood = lastGood;
+  }
+
+  exec(from: number): RegExpExecArray | null {
+    const t = this.text;
+    const n = t.length;
+    if (this.leads === null) this.leads = meteredList(RM_WORD_LEAD, t);
+    if (rowScanMeter && from > 0) rowScanResumes += 1;
+    const leads = this.leads.list;
+    for (let i = this.leads.seek(from); i < leads.length; i++) {
+      if (rowScanMeter) rowScanSteps += 1;
+      if (this.seps === null) this.prepare();
+      const p = leads[i]!;
+      const x = p + 2;
+      const s = firstFrom(this.seps!, x, n);
+      const last = s < n && t.charCodeAt(s) === 10 ? s : s - 1;
+      if (last < x) continue;
+      const q = this.lastGood[last]!;
+      if (q < x) continue;
+      return groupFreeMatch(t, p, this.targetEnd(this.walkEnd[q + 1]!));
+    }
+    return null;
+  }
+}
+
+interface RowFinderSpec {
+  /** Exactly the table row this finder was derived from. */
+  row: RegExp;
+  /** The row's leading word, captured inside a zero-width lookahead (global). */
+  lead: RegExp;
+  /** The characters the row's middle span cannot cross (global). */
+  sep: RegExp;
+  /** Every other hand-copied piece of the row, as source text. */
+  pieces: string[];
+  /** Hand-coded character tests, each with the regex class (row flags) it stands for. */
+  classes: Array<{ re: RegExp; test: (c: number) => boolean }>;
+  make(text: string): RowExec;
+}
+
+const ROW_FINDER_SPECS: RowFinderSpec[] = [
+  {
+    row: /\brm\b[^|;&\n]*?(?:(?<![\w.\/-])-\w*r\w*f\w*|(?<![\w.\/-])-\w*f\w*r\w*|(?=[^|;&\n]*--recursive)(?=[^|;&\n]*--force))/i,
+    lead: RM_WORD_LEAD,
+    sep: RM_SEP,
+    pieces: [
+      RECURSIVE_FLAG.source, FORCE_FLAG.source,
+      String.raw`(?<![\w.\/-])-\w*r\w*f\w*`, String.raw`(?<![\w.\/-])-\w*f\w*r\w*`,
+    ],
+    classes: [
+      { re: /[\w.\/-]/i, test: isFlagGuardCode },
+      { re: /\w/i, test: isAsciiWordCode },
+      { re: /r/i, test: isLetterRCode },
+      { re: /f/i, test: isLetterFCode },
+    ],
+    make: (text) => new RecursiveForceDeleteFinder(text),
+  },
+  {
+    row: /\brm\b[^|;&\n]*\s(?:-\w+\s+)*(?:\/|~|\$HOME|\/\*|\*|\.\/\*|\.\/|\.)(?:\s|$)/i,
+    lead: RM_WORD_LEAD,
+    sep: RM_SEP,
+    pieces: [RM_ROOT_TARGET.source, String.raw`\s(?:-\w+\s+)*`],
+    classes: [
+      { re: /\w/i, test: isAsciiWordCode },
+      { re: /\s/i, test: isJsSpaceCode },
+    ],
+    make: (text) => new DeleteRootOrHomeFinder(text),
+  },
+];
+
+/** Table row regex -> its finder. Filled after the tables, below. */
+const ROW_FINDERS = new Map<RegExp, RowFinderSpec>();
+
+/** A linear search for `p` over `text`, or null when the row has none. */
+function rowScanFor(p: Pattern, text: string): RowExec | null {
+  const a = ROW_SCANS.get(p.re);
+  if (a) return new RowScan(a, text);
+  const f = ROW_FINDERS.get(p.re);
+  return f ? f.make(text) : null;
+}
+
+/** `text.match(p.re)` for a non-global row. */
+function rowMatch(p: Pattern, text: string): RegExpMatchArray | null {
+  const scan = rowScanFor(p, text);
+  return scan ? scan.exec(0) : text.match(p.re);
+}
+
+/** `text.matchAll(g)` over a row's scan: every match, left to right. */
+function* rowScanAll(scan: RowExec): Generator<RegExpExecArray> {
+  let from = 0;
+  for (;;) {
+    const m = scan.exec(from);
+    if (m === null) return;
+    yield m;
+    from = m.index + m[0].length + (m[0].length === 0 ? 1 : 0);
+  }
+}
+
+/** The linear search for a table row, for the test hooks; throws when it has none. */
+function rowExecFor(row: RegExp, text: string): RowExec {
+  const scan = rowScanFor({ re: row, signal: '' }, text);
+  if (!scan) throw new Error('no linear scan for this row');
+  return scan;
+}
+
+const ROW_SCAN_SPECS: RowScanSpec[] = [INSTALL_GLOBAL_SCAN, LOCAL_INSTALL_SCAN, ...SINGLE_TAIL_SCANS];
+
+/**
+ * @internal Test hooks for #519 and #1065 (not exported from the package
+ * entry): the attached rows (RowScan and finder), the specs (to check every
+ * hand-copied piece against its row), the search's matches for a row, a live
+ * search for interleaving, and the work meter. `matchAll` mirrors
+ * `text.matchAll(new RegExp(row.source, row.flags + 'g'))`.
+ */
+export const __rowScanForTest = {
+  /** Rows searched by RowScan. */
+  rows(): RegExp[] { return [...ROW_SCANS.keys()]; },
+  specs(): Array<{ row: RegExp; lead: RegExp; sep: RegExp; tails: RegExp[]; verb?: RegExp }> {
+    return ROW_SCAN_SPECS.map(({ row, lead, sep, tails, verb }) => ({ row, lead, sep, tails, verb }));
+  },
+  /** Rows searched by a finder that yields the match itself (no sticky run). */
+  finderRows(): RegExp[] { return [...ROW_FINDERS.keys()]; },
+  finderSpecs(): Array<Omit<RowFinderSpec, 'make'>> {
+    return ROW_FINDER_SPECS.map(({ row, lead, sep, pieces, classes }) => ({ row, lead, sep, pieces, classes }));
+  },
+  exec(row: RegExp, text: string, from: number): RegExpExecArray | null {
+    return rowExecFor(row, text).exec(from);
+  },
+  open(row: RegExp, text: string): { exec(from: number): RegExpExecArray | null } {
+    const scan = rowExecFor(row, text);
+    return { exec: (from: number) => scan.exec(from) };
+  },
+  matchAll(row: RegExp, text: string): RegExpExecArray[] {
+    return [...rowScanAll(rowExecFor(row, text))];
+  },
+  meter(on: boolean): void { rowScanMeter = on; },
+  /** `resumed`: searches that started past 0 (a global iteration resuming), metered only. */
+  counters(): { steps: number; fallbacks: number; resumed: number } {
+    return { steps: rowScanSteps, fallbacks: rowScanFallbacks, resumed: rowScanResumes };
+  },
+  reset(): void { rowScanSteps = 0; rowScanFallbacks = 0; rowScanResumes = 0; },
+};
+
+for (const spec of ROW_SCAN_SPECS) {
+  for (const p of [...CATASTROPHIC, ...DANGEROUS, ...SENSITIVE]) {
+    if (p.re.source !== spec.row.source || p.re.flags !== spec.row.flags) continue;
+    ROW_SCANS.set(p.re, {
+      spec,
+      sticky: new RegExp(p.re.source, p.re.flags + 'y'),
+      global: new RegExp(p.re.source, p.re.flags + 'g'),
+    });
+  }
+}
+for (const spec of ROW_FINDER_SPECS) {
+  for (const p of [...CATASTROPHIC, ...DANGEROUS, ...SENSITIVE]) {
+    if (p.re.source === spec.row.source && p.re.flags === spec.row.flags) ROW_FINDERS.set(p.re, spec);
+  }
+}
+
 function firstMatch(patterns: Pattern[], text: string): string | null {
-  for (const p of patterns) if (p.re.test(text)) return p.signal;
+  for (const p of patterns) {
+    const scan = rowScanFor(p, text);
+    if (scan ? scan.exec(0) !== null : p.re.test(text)) return p.signal;
+  }
   return null;
 }
 function allMatches(patterns: Pattern[], text: string): string[] {
@@ -3052,7 +4028,7 @@ function matchSpans(patterns: Pattern[], text: string): Array<{ signal: string; 
     // Avoid retrying those lookaheads for every argv token when the surface
     // has no global flag at all (the argv parser below still runs separately).
     if (p.signal === 'install-package-global' && !/(?:-g|global)/i.test(text)) continue;
-    const m = text.match(p.re);
+    const m = rowMatch(p, text);
     if (m) out.push({ signal: p.signal, span: fmtSpan(m[0]) });
   }
   return out;
@@ -3394,6 +4370,395 @@ const BLANKING_PAD = ' '.repeat(512);
  * file is prose. The lexer pass is nearly all of it — the rewrite is a
  * pad-and-join, because a regex per comment cost 14ms of that on its own.
  */
+/**
+ * #1077 case 1: blank the DOCSTRINGS of a Python source folded from disk, the
+ * same length-preserving way #532 blanks its comments, so a usage block naming
+ * `~/.shieldcortex/config.json` or `python3 scripts/x.py` is prose, not access
+ * and not an invocation. Two gates, both fail closed: on any doubt nothing is
+ * blanked and the source keeps its whole pre-#1077 scan surface.
+ *
+ * 1. TOKENISED, not pattern-matched (review r1: a line-anchored regex took a
+ *    CLOSING delimiter for an opening one and blanked the real `open()` that
+ *    sat between two literals). `pythonStandaloneDocstrings` walks the source
+ *    the way Python's tokenizer does — string prefixes, single and triple
+ *    quotes, escapes, bracket depth, backslash continuations — and accepts a
+ *    triple-quoted literal only when it is a whole logical line on its own:
+ *    bracket depth 0, nothing but indentation before its opening quotes on a
+ *    line that starts a new logical line, nothing but spaces after its closing
+ *    quotes up to the newline. Such a literal cannot be an operand, an argument
+ *    or one half of an implicit concatenation. Anything the walk cannot read
+ *    with certainty aborts the whole pass: an unterminated literal, an unknown
+ *    prefix, a stray backslash, an unbalanced bracket, or an f-/t-string whose
+ *    replacement field holds a quote, backslash or `#` (PEP 701 lets a field
+ *    reuse the outer quote, where a simple walk and Python disagree).
+ *
+ * 2. NO IN-MEMORY READBACK in the code that remains. Python keeps a docstring
+ *    (`__doc__`, the code object's constants) and a sink can reach it without
+ *    ever spelling it (review r1: `globals()['__'+'doc__']`,
+ *    `getattr(inspect, 'get'+'doc')`). So this is not a denylist of readback
+ *    spellings: blanking is refused when the code — everything but the
+ *    docstrings, string literals included — holds ANY `__` other than
+ *    `__name__`/`__main__`/`__init__`/`__future__`; ANY dynamic name or
+ *    attribute lookup (`getattr`, `globals`, `locals`, `vars`, `dir`, `eval`,
+ *    `exec`, builtin `compile`, `format`, `attrgetter` …); frame or code-object
+ *    access; a way to read a parser's help text back or capture stdout; a
+ *    self-path (`argv`, `/proc/`, a `.py` literal) or stdin; or an import
+ *    outside a small stdlib set that exposes no docstring (`inspect`, `pydoc`,
+ *    `doctest`, `functools`, `types`, `io`, every third-party package —
+ *    `click`, `docopt`, `fire` read docstrings themselves — are all out).
+ *
+ *    NO EXEMPTION, argparse included (review r2). `description=__doc__` is a
+ *    `__` like any other, so a script that hands its docstring to argparse
+ *    keeps that docstring on the scan surface. r1 exempted that one keyword,
+ *    which made the gate a denylist of the ways argparse hands the text back
+ *    (`_get_kwargs()`, `repr(ap)`), of the ways `argparse.ArgumentParser` can
+ *    be rebound (an annotated or tuple-target assignment, a backslash before
+ *    `=`, `ArgumentParser.__init__ = …`) and of the ways fd 1 can be moved
+ *    before `-h` prints it (`os.close(1 + 0)`, `os.closerange(1, 2)`); every
+ *    round found the next spelling. The owner's route for such a script is
+ *    the pin (`shieldcortex allowlist add`). The help-text and stdout terms
+ *    above are kept as defence in depth; none is load-bearing.
+ *
+ * RESIDUAL, the class #532 already carries for comments: a script that opens
+ * its OWN file through a path this gate cannot see (a split literal of its own
+ * name, a glob) reads a docstring back from disk exactly as it could read a
+ * comment there. #1077 adds no reach #532 does not already have.
+ *
+ * A docstring holding a URL (`://`) is never blanked: egress evidence keeps
+ * its pre-#1077 surface. Disk bytes only; inline `-c` programs are never
+ * passed here.
+ */
+const PY_DOC_SAFE_IMPORTS = new Set([
+  '__future__', 'argparse', 'base64', 'collections', 'configparser', 'copy', 'csv', 'dataclasses',
+  'datetime', 'enum', 'errno', 'fnmatch', 'getpass', 'glob', 'gzip', 'hashlib', 'http', 'itertools',
+  'json', 'logging', 'math', 'os', 'pathlib', 'platform', 'queue', 'random', 're', 'shlex', 'shutil',
+  'signal', 'socket', 'sqlite3', 'stat', 'struct', 'subprocess', 'sys', 'tarfile', 'tempfile',
+  'textwrap', 'threading', 'time', 'typing', 'urllib', 'uuid', 'zipfile', 'zlib',
+]);
+const PY_DOC_ALLOWED_DUNDER_RE = /\b__(?:name|main|init|future)__\b/g;
+const PY_DOC_READBACK_RE = new RegExp([
+  '__',
+  String.raw`\b(?:getattr|setattr|delattr|attrgetter|methodcaller|globals|locals|vars|eval|exec|execfile|format|format_map|breakpoint)\b`,
+  String.raw`(?<![.\w])(?:compile|dir|help|input)[ \t]*\(`,
+  String.raw`\b(?:inspect|pydoc|doctest|unittest|linecache|tokenize|traceback|ast|dis|gc|ctypes|pickle|marshal|importlib|modules|_getframe|_current_frames|currentframe|exc_info|excepthook|settrace|setprofile|addaudithook|monitoring|wraps|update_wrapper)\b`,
+  String.raw`\b(?:f|co|tb|gi|cr|ag)_[a-z]`,
+  String.raw`\b(?:epilog|usage|formatter_class|\w*Formatter|add_text|_add_item|_join_parts|_fill_text|_format_text|_split_lines|_get_formatter|_print_message|format_help|format_usage|print_help|print_usage)\b`,
+  String.raw`\.[ \t]*(?:description|epilog|usage)\b`,
+  String.raw`\b(?:redirect_stdout|redirect_stderr|dup|dup2|fdopen|openpty|stdin|orig_argv|argv)\b|\.[ \t]*(?:stdout|stderr|write)[ \t]*=[^=]|\b(?:close|read)[ \t]*\([ \t]*[0-2][ \t]*[,)]`,
+  String.raw`\/proc\/|\.pyw?\b`,
+].join('|'));
+
+/**
+ * #1079 follow-up: the readback gate judges the names PYTHON reads, not the
+ * bytes on disk. Python folds every identifier to NFKC (PEP 3131), so
+ * `_<U+FF3F>doc<U+FF3F>_` IS `__doc__` (six compatibility low lines fold to
+ * `_`), a fullwidth or mathematical-bold `globals` IS the builtin, and
+ * `from <fullwidth inspect> import getdoc` imports `inspect`. The patterns
+ * above are ASCII, so they run on folded text, never on the raw source:
+ *
+ * - NFKC is exactly Python's fold. It also makes a mixed spelling of an allowed
+ *   dunder (`__name<U+FF3F>_`) the ASCII one, so it is judged as `__name__` is.
+ * - NFKD is the same fold without composition. NFKC can compose a combining
+ *   mark onto the ASCII letter before it (`getattr` + U+0301 is `getattŕ`);
+ *   Python composes the same way, so that is another name, but the gate does
+ *   not lean on it. NFKD never removes or moves an ASCII character, so every
+ *   ASCII spelling the source holds is still there to match.
+ *
+ * Both views must pass. ASCII text is its own NFKC and NFKD.
+ *
+ * `null` (refuse the blanking) when the code holds more than 30 code points in
+ * a row that can sit in one run of combining marks once decomposed
+ * (`PY_DOC_MARK_RUN_RE`). Normalization reorders each such run by combining
+ * class, and on an adversarial run (U+0315 x n, then U+0300 x n, inside an
+ * ordinary string literal) that costs time quadratic in the run: 32 s for one
+ * 256 KiB script. The test is a single linear pass made before any
+ * normalization. Past the bound nothing is normalized and the docstrings keep
+ * their scan surface, which is what any doubt costs here. 30 is the longest
+ * run UAX #15's Stream-Safe Text Format allows. Under it, a run in the
+ * decomposed text is at most 63 marks long (3 trailing the code point before
+ * the run, 2 from each of the 30 in it; a code point that decomposes to a
+ * starter never begins with a mark), so the reordering is linear in the
+ * length of the source.
+ */
+function pyDocGateViews(code: string): string[] | null {
+  if (/^[\x00-\x7f]*$/.test(code)) return [code];
+  if (PY_DOC_MARK_RUN_RE.test(code)) return null;
+  return [code.normalize('NFKC'), code.normalize('NFKD')];
+}
+
+/**
+ * 31 code points in a row each of which NFKD turns into combining marks only:
+ * every mark (`\p{M}`, which holds every code point of nonzero combining
+ * class) and the two halfwidth katakana sound marks, U+FF9E and U+FF9F, whose
+ * compatibility forms are the combining U+3099 and U+309A. No other code point
+ * decomposes to marks only (every one is swept against this runtime's own
+ * normalizer in docstring-blank-nfkc-1079.test.ts). Every other code point
+ * contains a starter once decomposed, and a starter ends the run. Matching
+ * costs at most 31 steps per code point, so it is linear.
+ */
+const PY_DOC_MARK_RUN_RE = /[\p{M}\uFF9E\uFF9F]{31}/u;
+
+/**
+ * A PEP 263 coding declaration makes Python decode the file with another codec
+ * while the resolver hands the guard UTF-8: under utf-7 `+AF8AXw-` is `__`,
+ * under latin-1 byte 0xAA is `ª` (NFKC `a`) where the guard sees U+FFFD. No
+ * view of the UTF-8 text is then the program, so a declaration naming a codec
+ * that does not read the file as UTF-8 refuses the blanking.
+ *
+ * A declaration is what CPython's tokenizer takes for one, not the word
+ * `coding` anywhere (a docstring's "encoding: json" is prose, and Python reads
+ * that file as UTF-8):
+ *
+ * - a comment that is the only thing on its line, holding `coding:` or
+ *   `coding=` and then a name (`PY_CODING_COOKIE_RE`, the PEP's own pattern);
+ * - on physical line 1, or on line 2 when line 1 is blank or only a comment,
+ *   after a leading BOM. The first declaration found is the one Python uses.
+ *
+ * Physical lines are the ones Python runs the file by. compile() of the
+ * bytes, `python3 file.py` and `python3 - <file.py` all split at `\r\n`, `\r`
+ * and `\n` alike before looking for a declaration, so a cookie on line 3 is a
+ * comment however lines 1 and 2 end (`#!x\r\r# coding: latin-1` runs as
+ * UTF-8). `tokenize.detect_encoding` splits at `\n` only and would take that
+ * cookie for line 1's, but no way of running the file uses it: it decodes
+ * source for display (`inspect`, `linecache`, `tokenize.open`), and each of
+ * those names already refuses the blanking (`PY_DOC_READBACK_RE`). A BOM with
+ * a declaration other than utf-8 is a SyntaxError, so that file never runs.
+ */
+function pyDeclaresForeignEncoding(src: string): boolean {
+  const text = src.charCodeAt(0) === 0xfeff ? src.slice(1) : src;
+  for (const line of text.split(/\r\n|\r|\n/, 2)) {
+    const m = line.match(PY_CODING_COOKIE_RE);
+    if (m) return !pyCodecReadsUtf8(m[1]);
+    if (!/^[ \t\f]*(?:#|$)/.test(line)) break;   // code on line 1: line 2 is never read
+  }
+  return false;
+}
+
+/** PEP 263, inside one physical line; Python's `.` crosses U+2028/U+2029, which `[^\r\n]` does too. */
+const PY_CODING_COOKIE_RE = /^[ \t\f]*#[^\r\n]*?coding[:=][ \t]*([-\w.]+)/;
+
+/**
+ * Codec names that make Python read the file as UTF-8 does: the tokenizer's
+ * own spelling (the first 12 characters lowercased with `_` as `-`, equal to
+ * `utf-8` or starting `utf-8-`, so `UTF_8`, `utf-8-unix` and `utf-8-sig`),
+ * then `codecs.lookup`, whose aliases for `utf_8` and `ascii` are listed
+ * below (Python 3.9 to 3.14 agree). An ASCII file reads the same under both,
+ * and ASCII rejects any other byte. Latin-1, UTF-7, UTF-16 and every other
+ * codec are foreign.
+ */
+function pyCodecReadsUtf8(name: string): boolean {
+  const head = name.slice(0, 12).toLowerCase().replace(/_/g, '-');
+  if (head === 'utf-8' || head.startsWith('utf-8-')) return true;
+  // codecs.lookup: lowercase, each run of `-`/`_` one `_`, none at either end.
+  const norm = name.toLowerCase().replace(/[-_]+/g, '_').replace(/^_|_$/g, '');
+  return PY_UTF8_CODEC_MODULES.has(norm) || PY_UTF8_CODEC_ALIASES.has(norm) || PY_UTF8_CODEC_ALIASES.has(norm.replace(/\./g, '_'));
+}
+const PY_UTF8_CODEC_MODULES = new Set(['utf_8', 'ascii']);
+const PY_UTF8_CODEC_ALIASES = new Set([
+  'u8', 'utf', 'utf8', 'utf8_ucs2', 'utf8_ucs4', 'cp65001',
+  '646', 'ansi_x3.4_1968', 'ansi_x3.4_1986', 'ansi_x3_4_1968', 'cp367', 'csascii', 'ibm367',
+  'iso646_us', 'iso_646.irv_1991', 'iso_ir_6', 'us', 'us_ascii',
+]);
+
+/**
+ * Every top-level module the code imports is in `PY_DOC_SAFE_IMPORTS`.
+ * `code` is logical lines (`pyLogicalLines`), so a statement ends at `;` or
+ * at a line break that no code backslash joins, `\r` included (review r3 of
+ * #1093): ending it at `\n` only read a CR-only file's first import as
+ * running to the end of the file, so `import os\rimport click` checked `os`
+ * alone once a CR-ended docstring could be blanked.
+ */
+function pyImportsAreDocSafe(code: string): boolean {
+  const FROM_RE = /\bfrom[ \t]+([\w.]+)[ \t]+import\b(?:[ \t]*\([^)]*\)|[^\r\n;]*)/g;
+  for (const m of code.matchAll(FROM_RE)) if (!PY_DOC_SAFE_IMPORTS.has(m[1].split('.')[0])) return false;
+  for (const m of code.replace(FROM_RE, ' ').matchAll(/\bimport\b([^\r\n;]*)/g)) {
+    for (const part of m[1].split(',')) {
+      const name = part.trim().split(/\s+/)[0] ?? '';
+      if (!PY_DOC_SAFE_IMPORTS.has(name.split('.')[0])) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * The gate's text as Python's logical lines (review r4 of #1093). `gaps` is
+ * what `pythonStandaloneDocstrings` read as a token gap in code, in order:
+ * each `\` that is an explicit line join, and each form feed. Python deletes
+ * a join's backslash and the break after it (`\r\n`, `\r`, `\n`) and reads
+ * one statement, and no token spans the join, so it separates tokens as a
+ * space does; a form feed between tokens is whitespace too. Each becomes one
+ * space here, so that the import and from scans and the readback terms that
+ * allow only spaces and tabs between tokens (`help (`, `.stdout =`) read the
+ * statement Python runs: read by physical line, `import os \<break>as os,
+ * click` checked `os` alone and `help \<break>(main)` was no call, while the
+ * same-line spellings are held.
+ *
+ * Only those offsets change (review r4 of #1096). A backslash in a comment
+ * is comment text, and the comment still ends at the break; in a string it
+ * is part of the literal. Joined anyway, `import os # \` then `import click`
+ * read as one import of `os`, and `# help \` then `(42))` as a call. A form
+ * feed in a comment or a string separates no tokens either: rewritten,
+ * `# from<FF>os<FF>import (` read as a from-import whose parenthesised list
+ * swallowed the next line's `import click`. That includes an f- or t-string's
+ * format spec, the text after the `:` that ends a replacement field's
+ * expression (review r5 of #1096): Python hands `from<FF>os<FF>import (` in
+ * `f"{when:from<FF>os<FF>import (}"` to `format()` as it stands. Every other
+ * byte is left as Python reads it, so mid-line comments keep their scan
+ * surface (#532).
+ *
+ * It runs before NFKC (`pyDocGateViews`), so only U+005C joins. NFKC also
+ * turns a fullwidth or small reverse solidus into `\`, but Python rejects
+ * those outside a string. A space is a starter, so it never lengthens a run
+ * of combining marks. One forward splice: linear.
+ */
+function pyLogicalLines(code: string, gaps: readonly number[]): string {
+  if (gaps.length === 0) return code;
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const at of gaps) {
+    parts.push(code.slice(cursor, at), ' ');
+    cursor = at + 1 + (code[at] === '\\' ? pyLineBreakLength(code, at + 1) : 0);
+  }
+  parts.push(code.slice(cursor));
+  return parts.join('');
+}
+
+/** An f-string field past its expression: in its format spec (`pythonStandaloneDocstrings`). */
+const FORMAT_SPEC = -1;
+
+/**
+ * `[start, end)` of each triple-quoted literal that is a whole logical line by
+ * itself (see `blankPythonDocstrings`); `null` when the walk is not certain it
+ * reads the source as Python would.
+ *
+ * Lines are Python's physical lines, the ones `pyDeclaresForeignEncoding`
+ * reads (review r3 of #1093): Python reads the whole file with universal
+ * newlines, so `\r\n`, `\r` and `\n` each end a line, a comment and a
+ * standalone docstring, and `\` before any of them is one continuation. A
+ * walk that ended lines at `\n` only held a CR-ended helper its LF spelling
+ * relieves; Python runs both alike.
+ *
+ * `gaps` receives, in order, the offset of each token gap the walk reads as
+ * code (`pyLogicalLines`): a `\` that joins two physical lines, and a form
+ * feed between tokens or in the expression of an f- or t-string's
+ * replacement field. Never one in a comment or a string literal, and never
+ * one in a format spec: a `:` outside any bracket of the expression (`:=`
+ * included, which Python reads as a spec starting `=`) begins literal text,
+ * where only a nested `{…}` is code again and `}` ends the field.
+ */
+function pythonStandaloneDocstrings(src: string, gaps: number[]): Array<[number, number]> | null {
+  const found: Array<[number, number]> = [];
+  const n = src.length;
+  let depth = 0;
+  let lineStart = true;           // only indentation since a logical-line break at depth 0
+  let i = 0;
+  while (i < n) {
+    const c = src[i];
+    if (c === '\n' || c === '\r') { if (depth === 0) lineStart = true; i++; continue; }
+    if (c === ' ' || c === '\t' || c === '\f') { if (c === '\f') gaps.push(i); i++; continue; }
+    if (c === '#') { while (i < n && src[i] !== '\n' && src[i] !== '\r') i++; continue; }
+    if (c === '\\') {
+      const skip = pyLineBreakLength(src, i + 1);
+      if (!skip) return null;
+      gaps.push(i);
+      i += 1 + skip; continue;    // joins two physical lines: neither starts nor ends a logical one
+    }
+    if (c === '(' || c === '[' || c === '{') { depth++; lineStart = false; i++; continue; }
+    if (c === ')' || c === ']' || c === '}') { if (--depth < 0) return null; lineStart = false; i++; continue; }
+    let j = i;
+    while (j < n && /\w/.test(src[j])) j++;
+    const q = src[j];
+    if (q !== '"' && q !== "'") { lineStart = false; i = j > i ? j : i + 1; continue; }
+    const prefix = src.slice(i, j).toLowerCase();
+    if (prefix && !/^[rubft]{1,2}$/.test(prefix)) return null;
+    const triple = src.startsWith(q + q + q, j);
+    const delim = triple ? q + q + q : q;
+    const fmt = /[ft]/.test(prefix);
+    let k = j + delim.length;
+    // The open replacement fields, innermost last: how many brackets are open
+    // in the field's expression, or FORMAT_SPEC once its spec has begun.
+    const fields: number[] = [];
+    let close = -1;
+    while (k < n) {
+      const ch = src[k];
+      if (fmt && fields.length > 0) {
+        if (ch === '"' || ch === "'" || ch === '\\' || ch === '#') return null;
+        const top = fields.length - 1;
+        const open = fields[top];
+        if (open === FORMAT_SPEC) {         // literal text: only a nested field is code
+          if (ch === '{') fields.push(0);
+          else if (ch === '}') fields.pop();
+        } else if (ch === '\f') gaps.push(k);   // the expression is code
+        else if (ch === ':' && open === 0) fields[top] = FORMAT_SPEC;   // `:=` too, as in Python
+        else if (ch === '(' || ch === '[' || ch === '{') fields[top] = open + 1;
+        else if (ch === ')' || ch === ']' || ch === '}') {
+          if (open > 0) fields[top] = open - 1;
+          else if (ch === '}') fields.pop();
+          else return null;
+        }
+        k++;
+        continue;
+      }
+      if (ch === '\\') { k += 1 + (pyLineBreakLength(src, k + 1) || 1); continue; }
+      if (!triple && (ch === '\n' || ch === '\r')) return null;
+      if (fmt && ch === '{') { if (src[k + 1] === '{') { k += 2; continue; } fields.push(0); k++; continue; }
+      if (src.startsWith(delim, k)) { close = k; break; }
+      k++;
+    }
+    if (close < 0) return null;
+    const end = close + delim.length;
+    if (triple && lineStart && depth === 0 && (prefix === '' || prefix === 'r' || prefix === 'u')) {
+      let e = end;
+      while (e < n && (src[e] === ' ' || src[e] === '\t')) e++;
+      if (e >= n || pyLineBreakLength(src, e)) found.push([i, end]);
+    }
+    lineStart = false;
+    i = end;
+  }
+  return depth === 0 ? found : null;
+}
+
+/** Length of the Python line break at `at` (`\r\n` is 2; `\r`, `\n` are 1), else 0. */
+function pyLineBreakLength(src: string, at: number): number {
+  if (src[at] === '\n') return 1;
+  if (src[at] !== '\r') return 0;
+  return src[at + 1] === '\n' ? 2 : 1;
+}
+
+/**
+ * @param src the source with its comments already blanked (#532).
+ * @param asRead the file exactly as the resolver returned it. A coding
+ *   declaration is a comment, so `src` no longer holds one, and the IFS
+ *   rewrite (`deobfuscateIfs`) can swallow a line break, and with it a
+ *   declaration on line 2. Python decodes these bytes.
+ */
+function blankPythonDocstrings(src: string, lang: ScriptLang, asRead: string): string {
+  if (lang !== 'python' || !src || !(src.includes('"""') || src.includes("'''"))) return src;
+  if (pyDeclaresForeignEncoding(asRead)) return src;
+  const gaps: number[] = [];
+  const docs = pythonStandaloneDocstrings(src, gaps);
+  if (!docs || docs.length === 0) return src;
+  let code = '';
+  let cursor = 0;
+  for (const [lo, hi] of docs) { code += src.slice(cursor, lo) + blankedRun(src, lo, hi); cursor = hi; }
+  code += src.slice(cursor);
+  const views = pyDocGateViews(pyLogicalLines(code, gaps));   // `code` keeps `src`'s offsets
+  if (!views) return src;
+  for (const view of views) {
+    const gated = view.replace(PY_DOC_ALLOWED_DUNDER_RE, ' ');
+    if (PY_DOC_READBACK_RE.test(gated) || !pyImportsAreDocSafe(gated)) return src;
+  }
+  // Egress evidence is not the floor: a docstring naming a network
+  // destination keeps contributing it exactly as before #1077 (the #920
+  // secret-egress fixtures rely on it). Only guard-path prose is relieved.
+  const blank = docs.filter(([lo, hi]) => !src.slice(lo, hi).includes('://'));
+  if (blank.length === docs.length) return code;
+  let out = '';
+  cursor = 0;
+  for (const [lo, hi] of blank) { out += src.slice(cursor, lo) + blankedRun(src, lo, hi); cursor = hi; }
+  return cursor === 0 ? src : out + src.slice(cursor);
+}
+
 function blankInterpreterComments(src: string, lang: ScriptLang): string {
   if (lang === 'sh' || !src) return src;
   const rules = SCRIPT_LANG_RULES[lang];
@@ -3455,6 +4820,10 @@ function blankedRun(src: string, a: number, b: number): string {
 interface SpanCtx {
   urls: Array<[number, number]>;        // [start,end) of each http(s) URL token
   dataQuotes: Array<[number, number]>;  // CONTENT ranges (open+1..close) of quotes that are pure data args
+  /** #1088 r5b: `dataQuotes` plus the quotes whose data command sits behind
+   *  `env [-i] [NAME=VAL…]`. Read ONLY by the rows in ENV_DATA_QUOTE_SIGNALS,
+   *  so no row that predates them is relieved by the env read. */
+  envDataQuotes: Array<[number, number]>;
   substitutions: Array<[number, number]>; // `$(…)` / backtick spans — executed even inside a data quote
   scriptLiterals: Array<[number, number]>; // comment + string-literal ranges in interpreter-source regions
   /** Literals whose OWN LINE calls a shell-out sink — the argument of an
@@ -3476,6 +4845,15 @@ const MAX_CLASSIFY_ITERS_LARGE = 6;
 const LARGE_SURFACE = 8_192;
 /** How far back a quote may look for its own command word / text flag. */
 const QUOTE_PREFIX_CAP = 512;
+/**
+ * #1088 r5b (Jarvis B1): the rows whose quote-demotion also reads through an
+ * `env [-i] [NAME=VAL…]` prefix, so `env FOO=1 printf 'nc -e …'` is a mention
+ * for them. Every other row reads the command word exactly as before #1005:
+ * on them the env read relieved `env -i echo '…' | xargs sh -c '{}'`, which
+ * runs the quote. Mirrored by name in the three fallbacks.
+ */
+const ENV_DATA_QUOTE_SIGNALS: ReadonlySet<string> = new Set(['reverse-shell']);
+const ENV_PREFIX_RE = /^env\s+(?:-i\s+|\w+=\S*\s+)*/;
 
 function buildSpanCtx(text: string, regions: readonly ScanRegion[] = []): SpanCtx {
   const urls: Array<[number, number]> = [];
@@ -3517,6 +4895,7 @@ function buildSpanCtx(text: string, regions: readonly ScanRegion[] = []): SpanCt
     : regions.filter(r => r.lang === 'sh').map(r => [r.start, r.end] as [number, number]);
 
   const dataQuotes: Array<[number, number]> = [];
+  const envDataQuotes: Array<[number, number]> = [];
   const substitutions: Array<[number, number]> = [];
   // `eval` can re-run any captured text, so with one present NO quote is data.
   const evalPresent = EVAL_REACTIVATOR.test(text);
@@ -3568,18 +4947,27 @@ function buildSpanCtx(text: string, regions: readonly ScanRegion[] = []): SpanCt
           const bare = truncated
             ? ''
             : prefix.replace(/^\s+/, '').replace(/^(?:\w+=\S*\s+)*/, '').replace(/^(?:sudo|doas)\s+/, '');
+          // #1088 r5b: the same word read through `env [-i] [NAME=VAL…]`, for
+          // ENV_DATA_QUOTE_SIGNALS only (see envDataQuotes).
+          const envBare = bare.replace(ENV_PREFIX_RE, '');
           // A quote is DATA when, in its own statement:
           //   - the command word is a recognised data command (allowlist), or
           //   - it is the value of a long-form text flag on a non-executor.
           // A quote in command position, in assignment position, inside a
           // command substitution, or after any other command, stays executed.
           const isAssignment = /(?:^|\s)(?:export\s+|local\s+|declare\s+\S+\s+)?\w+(?:\[[^\]]*\])?\+?=$/.test(prefix);
-          const isDataCommand = !truncated && DATA_COMMAND.test(bare)
-            && !gitQuotedArgIsWriteFlag(bare, text.slice(open + 1, i));
-          const isTextFlag = !truncated && TEXT_FLAG.test(prefix)
-            && !EXEC_COMMAND_WORD.test(bare.trim().split(/\s+/)[0] ?? '');
-          if (!evalPresent && depth === 0 && !isAssignment && (isDataCommand || isTextFlag)) {
-            dataQuotes.push([open + 1, i]);
+          const isData = (word: string): boolean =>
+            (!truncated && DATA_COMMAND.test(word)
+              && !gitQuotedArgIsWriteFlag(word, text.slice(open + 1, i)))
+            || (!truncated && TEXT_FLAG.test(prefix)
+              && !EXEC_COMMAND_WORD.test(word.trim().split(/\s+/)[0] ?? ''));
+          if (!evalPresent && depth === 0 && !isAssignment) {
+            if (isData(bare)) {
+              dataQuotes.push([open + 1, i]);
+              envDataQuotes.push([open + 1, i]);
+            } else if (envBare !== bare && isData(envBare)) {
+              envDataQuotes.push([open + 1, i]);
+            }
           }
           q = null;
         }
@@ -3592,7 +4980,7 @@ function buildSpanCtx(text: string, regions: readonly ScanRegion[] = []): SpanCt
     // (fail-closed: everything after it is executed, not quoted data).
     while (subStack.length > 0) substitutions.push([subStack.pop() as number, rangeEnd]);
   }
-  return { urls, dataQuotes, substitutions, scriptLiterals, sinkArgLiterals, regions: scriptRegions };
+  return { urls, dataQuotes, envDataQuotes, substitutions, scriptLiterals, sinkArgLiterals, regions: scriptRegions };
 }
 
 /**
@@ -3700,6 +5088,7 @@ function classifyWithCtx(
   end: number,
   text: string,
   pathTarget = false,
+  envQuotes = false,
 ): SpanClass {
   // 1) URL — inert data being fetched; only becomes code via `curl … | bash`,
   //    whose pipe-to-shell pattern's span CROSSES the URL (not contained in it).
@@ -3718,7 +5107,8 @@ function classifyWithCtx(
   //    when only quote/backslash glue or whitespace bridges them. Unquoted flags,
   //    paths, operators and substitutions remain executed. Path-target names
   //    inside a pure echo/printf string stay mentions (reference, not open).
-  if (coveredByDataQuotes(ctx.dataQuotes, start, end, text)
+  //    #1088 r5b: only ENV_DATA_QUOTE_SIGNALS rows read the env-prefixed list.
+  if (coveredByDataQuotes(envQuotes ? ctx.envDataQuotes : ctx.dataQuotes, start, end, text)
       && !intersects(ctx.substitutions, start, end)) return 'mention';
 
   // 3) Interpreter source (issue #89). Shell regions never reach here.
@@ -3917,6 +5307,65 @@ const STORE_MUTATION_RE = new RegExp(
   'i',
 );
 
+/**
+ * #1077: a redirect whose target is exactly `/dev/null` (`2>/dev/null`,
+ * `>/dev/null`, `&>/dev/null`, `2>> /dev/null`) discards output; it writes no
+ * file. The read-only carve-outs below treated it as a write, so the routine
+ * `ls ~/.shieldcortex/approvals/ 2>/dev/null` was held as a store mutation.
+ * Each discard is replaced by a space (never glued to a neighbour) BEFORE the
+ * mutation test, so any other redirect in the same command still fails the
+ * carve-out. The target must END at `/dev/null`: `>/dev/null/../x` is a path
+ * through it and is left in place. Quoted `"/dev/null"` is not stripped
+ * (fail closed: it stays a redirect, the carve-out stays off).
+ */
+const DEV_NULL_DISCARD_RE = /(?:\d|&)?>{1,2}\|?[ \t]*\/dev\/null(?=$|[\s;&|)])/g;
+export function stripDevNullDiscards(cmd: string): string {
+  return String(cmd || '').replace(DEV_NULL_DISCARD_RE, ' ');
+}
+
+/**
+ * #1077 case 2: `ssh host 'cat ~/.openclaw/openclaw.json'` reads a file on
+ * another host, yet the carve-outs below judged `ssh` as an unknown verb and
+ * held it on the self-protection floor. The guard cannot prove `host` is not
+ * this machine, so this does NOT trust the host: it replaces the ssh wrapper
+ * with the remote command and lets the SAME read-only test that already
+ * relieves a LOCAL `cat` of that path judge it. A remote read is relieved
+ * exactly when the local read would be; a remote write (`'echo {} > …'`,
+ * `'sed -i …'`, `'cat …; rm …'`) still fails the test and keeps the gate.
+ *
+ * Unwrapped only when `ssh` is the FIRST WORD OF THE WHOLE COMMAND (review r1:
+ * after a `|`, `;`, `&&` or a newline a preceding stage can feed ssh's stdin,
+ * and `cat ~/.shieldcortex/config.json | ssh h cat` ships the file off-host
+ * whatever the remote command is), never after `sudo`/`env`/a `VAR=` prefix,
+ * with no `<` ANYWHERE in the command (a stdin redirect, here-doc,
+ * here-string or process substitution feeds it too; review r2: the stage
+ * pattern stopped at the `&` of `2>&1`, so `ssh h cat 2>&1 < FILE` unwrapped
+ * to a local `cat … < FILE` and the redirect that fed ssh read as harmless),
+ * every option is from a closed set that neither runs a local command nor
+ * writes a local file (`-o ProxyCommand`,
+ * `-o LocalCommand`, `-F <config>`, `-E <log>` are refused), and the remote
+ * command is a single-quoted string, or a double-quoted one with no `$`,
+ * backtick or backslash (local expansion), or plain words to the end of the
+ * stage. The local side of the pipeline is left in place and judged as
+ * written. Anything else is left as `ssh …`, an unknown verb: gate kept.
+ */
+const SSH_SAFE_OPT = String.raw`(?:-[46CqTtnv]+|-p[ \t]*\d+|-l[ \t]*[\w.-]+|-o[ \t]*(?:ConnectTimeout|BatchMode|StrictHostKeyChecking|ServerAliveInterval|ServerAliveCountMax|ConnectionAttempts|LogLevel)=[\w.-]+)`;
+const SSH_REMOTE_READ_RE = new RegExp(
+  String.raw`^([ \t]*)ssh((?:[ \t]+${SSH_SAFE_OPT})*)[ \t]+(?!-)[\w.@-]+[ \t]+(?:'([^']*)'|"([^"$` + '`' + String.raw`\\]*)"|([^'"\s;&|<>()][^;&|\n'"<>()]*?))(?=[ \t]*(?:$|[;&|\n]|\d?>))`,
+  '',
+);
+export function unwrapSshRemoteCommands(cmd: string): string {
+  const text = String(cmd || '');
+  if (text.includes('<')) return text;
+  return text.replace(SSH_REMOTE_READ_RE, (_m, lead: string, _opts: string, sq?: string, dq?: string, bare?: string) =>
+    `${lead}${sq ?? dq ?? bare ?? ''}`);
+}
+
+/** #1077: the text the read-only carve-outs judge — discards dropped, ssh wrappers opened. */
+function readOnlyCarveOutSurface(text: string): string {
+  return stripDevNullDiscards(unwrapSshRemoteCommands(stripDevNullDiscards(String(text || ''))));
+}
+
 /** Nested execution keeps the gate. */
 // The function-definition arm starts only at a word start (#874 review): any
 // match starting mid-word has one starting at that word's start, so this is
@@ -4005,7 +5454,7 @@ export function policyLockAccessIsReadOnly(text: string): boolean {
  * The caller still refuses the carve-out when a #500 command shape is present.
  */
 export function guardConfigAccessIsReadOnly(text: string): boolean {
-  const cmd = String(text || '');
+  const cmd = readOnlyCarveOutSurface(text);
   if (!GUARD_CONFIG_PATH_RE.test(cmd)) return false;
   if (STORE_MUTATION_RE.test(cmd)) return false;
   if (STORE_NESTED_EXEC_RE.test(cmd)) return false;
@@ -4323,7 +5772,11 @@ export function closedReadPipelineMask(execCommand: string, command: string, raw
  * before. The read-only stages are:
  *   - the closed-set reads (`stagesAreClosedSetReads`, not a writing `jq`,
  *     and not a `jq`/`grep` whose program or pattern comes from a FILE:
- *     `READONLY_PROGRAM_FILE_OPTION_RE`, see `readOnlyStageLoadsProgramFile`);
+ *     `READONLY_PROGRAM_FILE_OPTION_RE`, judged on option words only),
+ *     where a `grep` uses only no-argument options
+ *     (`readOnlyGrepOptionsAreClosed`) and a `jq` only the options of
+ *     `READONLY_JQ_LONG_OPTIONS`/`READONLY_JQ_SHORT_CLUSTER_RE`, with a
+ *     filter that loads no module (`readOnlyJqStageIsRead`);
  *   - `sed` printing lines: only the print-style scripts of
  *     `READONLY_SED_SCRIPT_RE`, no in-place, script-file or extra options;
  *   - `find` using only the predicates in `READONLY_FIND_PREDICATES` (so none
@@ -4438,6 +5891,16 @@ function readOnlyAwkStage(argv: string[]): boolean {
  * closed. Checked BEFORE the grammar, so no later rule in the mask sees a
  * stage of this shape as a read. The #874 relief (`closedReadPipelineMask`)
  * is unchanged: its per-verb flag classes already refuse these.
+ *
+ * #1053 review (B1, round-2 B3): the regex judges OPTION words only. Neither
+ * verb reads options after a real `--`, so a word there is an operand
+ * (`jq -- . d.json -f` reads a data file named `-f`). For grep the first
+ * `--` is always that terminator, because `readOnlyGrepOptionsAreClosed`
+ * admits no option that takes a value, so `readOnlyGrepLoadsPatternFile`
+ * stops at it. For jq a `--` can also be an option's VALUE (`--arg name --`,
+ * `--indent --`), after which option parsing goes on and `-f p.jq` still
+ * loads the program, so `readOnlyJqWordRoles` classifies every word and
+ * `readOnlyJqStageIsRead` applies the regex to the option words alone.
  */
 const READONLY_PROGRAM_FILE_OPTION_RE: Record<string, RegExp> = {
   jq: /^(?:-[^-]*f|-L|--from-file(?:=|$)|--library-path(?:=|$))/,
@@ -4445,14 +5908,268 @@ const READONLY_PROGRAM_FILE_OPTION_RE: Record<string, RegExp> = {
   egrep: /^(?:-[^-]*f|--file(?:=|$))/,
   fgrep: /^(?:-[^-]*f|--file(?:=|$))/,
 };
-function readOnlyStageLoadsProgramFile(argv: string[]): boolean {
-  const re = READONLY_PROGRAM_FILE_OPTION_RE[argv[0] ?? ''];
-  if (!re) return false;
+function readOnlyGrepLoadsPatternFile(argv: string[]): boolean {
+  const re = READONLY_PROGRAM_FILE_OPTION_RE[argv[0] ?? '']!;
   for (const w of argv.slice(1)) {
     if (w === '--') return false; // everything after is an operand
     if (re.test(w)) return true;
   }
   return false;
+}
+
+/**
+ * #1051 — the only grep/egrep/fgrep options the #629 mask accepts. A
+ * value-taking option (`-A 2`, `-A2`, `-m1`, `-e P`, `--exclude-dir x`,
+ * `--max-count 1`, …) moves which word is the pattern and which are files,
+ * so the guard cannot model the stage and must not blank it. Rather than
+ * model option-value consumption, every option word must come from a CLOSED
+ * set of options that take no argument:
+ *   - a short cluster of `CLOSED_READ_GREP_FLAGS_RE` letters (the same class
+ *     the #874 relief uses; no letter in it takes a value, so no letter can
+ *     consume the rest of the cluster or the next word);
+ *   - an exact long option from `READONLY_GREP_NOARG_LONG_OPTIONS`. No
+ *     abbreviation (getopt_long would expand `--max` to `--max-count`, and
+ *     `--bin` is ambiguous) and no `=` (already refused by
+ *     `stagesAreClosedSetReads`). `--color` and `--colour` are listed: their
+ *     WHEN is optional and only ever attached with `=`, so the next word is
+ *     never consumed. `--binary` is GNU grep's own exact no-argument
+ *     spelling of `-U` (not a prefix match for `--binary-files`, which
+ *     getopt_long only tries when no option matches exactly), and
+ *     `--fixed-regexp`, `--unix-byte-offsets` (`-u`) and
+ *     `--no-group-separator` are exact no-argument options too;
+ *   - the `--` terminator, after which every word is an operand.
+ * A lone `-` is the stdin operand. Anything else (an unknown option, a
+ * `-NUM` context, `-d`/`-D`) declines. GNU grep permutes options, so a dash
+ * word after the pattern or a file is judged the same way.
+ */
+const READONLY_GREP_NOARG_LONG_OPTIONS = new Set([
+  '--extended-regexp', '--fixed-strings', '--basic-regexp', '--perl-regexp',
+  '--ignore-case', '--no-ignore-case', '--word-regexp', '--line-regexp', '--null-data',
+  '--no-messages', '--invert-match', '--byte-offset', '--line-number', '--line-buffered',
+  '--with-filename', '--no-filename', '--only-matching', '--quiet', '--silent', '--text',
+  '--files-without-match', '--files-with-matches', '--count', '--initial-tab', '--null',
+  '--recursive', '--dereference-recursive', '--color', '--colour', '--version', '--help',
+  '--binary', '--fixed-regexp', '--unix-byte-offsets', '--no-group-separator',
+]);
+function readOnlyGrepOptionsAreClosed(argv: string[]): boolean {
+  for (const w of argv.slice(1)) {
+    if (w === '--') return true;
+    if (!w.startsWith('-') || w === '-') continue;
+    const known = w.startsWith('--') ? READONLY_GREP_NOARG_LONG_OPTIONS.has(w) : CLOSED_READ_GREP_FLAGS_RE.test(w);
+    if (!known) return false;
+  }
+  return true;
+}
+
+/**
+ * #1053 review (B1) — the only jq options the #629 mask accepts, by exact
+ * name, with the number of following words each one takes as its value(s),
+ * as jq 1.7 parses them (jq matches long options exactly; it does not expand
+ * abbreviations). The value words are names, strings, JSON texts or a data
+ * file (`--slurpfile`/`--rawfile`/`--argfile` read JSON or text, never a
+ * program). `--argfile` is gone from jq 1.7 (an unknown option, so jq exits
+ * before running anything) and took two words where it existed.
+ *
+ * Not listed, so declined: every program-file or module-path spelling
+ * (`-f`, `--from-file`, `-L`, `--library-path`), `--run-tests` (its test
+ * file holds programs, which may `include` a module), `--in-place`, the
+ * `--debug-*` options and anything unknown.
+ */
+const READONLY_JQ_LONG_OPTIONS: Record<string, number> = {
+  '--arg': 2, '--argjson': 2, '--slurpfile': 2, '--rawfile': 2, '--argfile': 2,
+  '--indent': 1,
+  '--null-input': 0, '--raw-input': 0, '--slurp': 0, '--compact-output': 0, '--raw-output': 0,
+  '--raw-output0': 0, '--join-output': 0, '--ascii-output': 0, '--sort-keys': 0,
+  '--color-output': 0, '--monochrome-output': 0, '--tab': 0, '--unbuffered': 0, '--stream': 0,
+  '--stream-errors': 0, '--seq': 0, '--args': 0, '--jsonargs': 0, '--exit-status': 0,
+  '--version': 0, '--build-configuration': 0, '--help': 0,
+};
+/** A cluster of jq short options that take no value (no `f`, `L` or `i`). */
+const READONLY_JQ_SHORT_CLUSTER_RE = /^-[acCehjMnrRsSV]+$/;
+/**
+ * #1053 round-2 (B4) — whether a dash word (not `-` or `--`) is one jq reads
+ * as an OPERAND. jq's `isoptish` takes a word as an option only when `-` is
+ * followed by `-` or a letter, so `-1`, `-.a` and `-(.a)` are a filter or a
+ * file name, not options. A non-ASCII second character is left to the option
+ * table (it declines): jq asks the C library's `isalpha`, whose answer for
+ * such a byte depends on the locale.
+ */
+function readOnlyJqDashWordIsOperand(w: string): boolean {
+  const second = w.charCodeAt(1);
+  return second < 0x80 && w[1] !== '-' && !/[A-Za-z]/.test(w[1]!);
+}
+type ReadOnlyJqWordRole = 'option' | 'value' | 'terminator' | 'filter' | 'operand';
+/**
+ * #1053 review (B1) and round 2 (B3, B4) — the role of every word of a jq
+ * stage (index 0, the verb, is an 'operand'), or null when the stage cannot
+ * be modelled. ONE left-to-right walk following jq 1.7's own argv loop; the
+ * program-file check and the module lexer both read its answer, so they
+ * cannot disagree with it about where options end or which word is the
+ * filter.
+ *   - Until a real `--`, a dash word is an OPTION unless
+ *     `readOnlyJqDashWordIsOperand` makes it an operand. A long option must
+ *     be in `READONLY_JQ_LONG_OPTIONS`, and the words it takes are VALUES:
+ *     a `--` there (`--arg name --`, `--indent --`) is data and option
+ *     parsing goes on. A short option must be a cluster of
+ *     `READONLY_JQ_SHORT_CLUSTER_RE`, so `-f`, `-rf`, `-nf`, `-L` and
+ *     `-Ldir` decline. jq reads options after the filter too.
+ *   - A `--` met as an option word is the TERMINATOR: every later word is
+ *     an operand however it is spelled (`jq -- . d.json -f`).
+ *   - The first operand is the FILTER, even a dash word (`jq -1 d.json`,
+ *     `jq -.a d.json`) or a word after the terminator; the rest are
+ *     OPERANDS (input files, or `$ARGS` strings after `--args`).
+ * A lone `-` before the filter declines (jq 1.7 takes it as the filter,
+ * other builds as an option), as does an option missing its value words
+ * (jq exits with usage) and any option not listed.
+ */
+function readOnlyJqWordRoles(argv: string[]): ReadOnlyJqWordRole[] | null {
+  const roles: ReadOnlyJqWordRole[] = ['operand'];
+  let filterSeen = false;
+  let optionsDone = false;
+  for (let i = 1; i < argv.length; i++) {
+    const w = argv[i]!;
+    if (!optionsDone && w.startsWith('-') && w !== '-' && !readOnlyJqDashWordIsOperand(w)) {
+      if (w === '--') { roles.push('terminator'); optionsDone = true; continue; }
+      roles.push('option');
+      if (w.startsWith('--')) {
+        const arity = READONLY_JQ_LONG_OPTIONS[w];
+        if (arity === undefined || i + arity >= argv.length) return null;
+        for (let k = 0; k < arity; k++) roles.push('value');
+        i += arity;
+      } else if (!READONLY_JQ_SHORT_CLUSTER_RE.test(w)) {
+        return null;
+      }
+      continue;
+    }
+    if (filterSeen) { roles.push('operand'); continue; }
+    if (w === '-') return null;
+    roles.push('filter');
+    filterSeen = true;
+  }
+  return roles;
+}
+
+/** jq 1.7's number and identifier tokens, matched in place (sticky). */
+const READONLY_JQ_NUMBER_RE = /(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?/y;
+const READONLY_JQ_IDENT_RE = /[A-Za-z_][A-Za-z0-9_]*/y;
+/** Length of the token `re` matches at `at` in `s`, or 0. */
+function readOnlyJqTokenLength(re: RegExp, s: string, at: number): number {
+  re.lastIndex = at;
+  return re.test(s) ? re.lastIndex - at : 0;
+}
+/**
+ * Whether the word ending at `at` is closed as an object KEY: the next token
+ * is `:` (not `::`, which would make the word part of a module-qualified
+ * name), `,` or `}`. Only spaces and tabs may sit between (the caller has
+ * refused any other line break).
+ */
+function readOnlyJqWordEndsKey(filter: string, at: number): boolean {
+  let j = at;
+  while (filter[j] === ' ' || filter[j] === '\t') j++;
+  const c = filter[j];
+  return c === ',' || c === '}' || (c === ':' && filter[j + 1] !== ':');
+}
+
+/**
+ * #1015 / #1053 review (B2, round-2 B2) — whether a jq FILTER can load a
+ * module: an `include`/`import` directive reads a file from jq's search path
+ * that no word of the command names, and `modulemeta` reads one by name.
+ * Only the filter word is judged (`readOnlyJqWordRoles` finds it), so an
+ * `--arg` value, a file name or a directory holding one of the words is
+ * data, as it is to jq.
+ *
+ * The filter is lexed far enough to tell code from data, following jq 1.7's
+ * lexer. A string literal's text is data, except a `\(…)` interpolation
+ * inside it, which is code (strings and brackets nest; an unbalanced or
+ * unterminated filter counts, failing closed). In code, a module word is
+ * inert only where jq's grammar makes it a NAME, which is never a directive
+ * or a call:
+ *   - a FIELD, `.import`, where the `.` starts the token rather than ending
+ *     `..` or a number (`1.import` is the number `1.` then the keyword);
+ *   - a VARIABLE, `$include`, bound (`. as $include`, `reduce … as $import`,
+ *     `def f($import)`) or referenced: `$` and the name are one token, so
+ *     `$ include` (a space after `$`) still counts;
+ *   - an object KEY: the word comes right after the `{` or a pair-separating
+ *     `,` of an object (or object pattern, `. as {import: $x}`) and the next
+ *     token is `:`, `,` or `}` (`{import: 1}`, `{import}`, `{a: 1, include}`).
+ * A `,` inside an object separates pairs only while no value of that object
+ * has held a bare word: jq 1.7 allows only a restricted expression there,
+ * with no `if`, `try`, `reduce` or `def` whose own commas could reach the
+ * object, but a keyword or call in a value makes every later `,` of the
+ * object untrusted, so a word after it counts. Every other code occurrence
+ * counts: a directive, a call, `. import`, `..import`, a module-qualified
+ * name. Comments are not modelled, so a word after `#` counts too, and a
+ * filter holding a line break (where jq ends a comment and resumes code)
+ * counts whole; the mask also refuses a quoted newline before parsing.
+ */
+function readOnlyJqFilterMayLoadModule(filter: string): boolean {
+  if (/[\n\r]/.test(filter)) return true;
+  // 's' = in a string literal; otherwise the closer that pops this code frame:
+  // `)`, `]`, or `}` for an object whose commas still separate pairs (`}!`
+  // once a value of it held a bare word); 'interp' is a `\(` frame whose `)`
+  // returns to its string.
+  const stack: string[] = [];
+  let keyPosition = false;
+  let i = 0;
+  while (i < filter.length) {
+    const c = filter[i]!;
+    const top = stack[stack.length - 1];
+    if (top === 's') {
+      if (c === '"') stack.pop();
+      else if (c === '\\' && filter[i + 1] === '(') { stack.push('interp'); i++; }
+      else if (c === '\\') i++; // `\"`, `\\`, `\u…`: the escaped character is string text
+      i++;
+      continue;
+    }
+    if (c === ' ' || c === '\t') { i++; continue; }
+    const atKey = keyPosition;
+    keyPosition = false;
+    const num = readOnlyJqTokenLength(READONLY_JQ_NUMBER_RE, filter, i);
+    if (num) { i += num; continue; }
+    if (filter.startsWith('..', i)) { i += 2; continue; }
+    if (c === '.' || c === '$') {
+      i += 1 + readOnlyJqTokenLength(READONLY_JQ_IDENT_RE, filter, i + 1); // a field or variable name
+      continue;
+    }
+    const ident = readOnlyJqTokenLength(READONLY_JQ_IDENT_RE, filter, i);
+    if (ident) {
+      if (!(atKey && readOnlyJqWordEndsKey(filter, i + ident))) {
+        if (CLOSED_READ_JQ_MODULE_RE.test(filter.slice(i, i + ident))) return true;
+        if (top === '}') stack[stack.length - 1] = '}!';
+      }
+      i += ident;
+      continue;
+    }
+    if (c === '"') stack.push('s');
+    else if (c === '(') stack.push(')');
+    else if (c === '[') stack.push(']');
+    else if (c === '{') { stack.push('}'); keyPosition = true; }
+    else if (c === ',' && top === '}') keyPosition = true;
+    else if (c === ')' || c === ']' || c === '}') {
+      const open = stack.pop();
+      if (!(open === c || (c === ')' && open === 'interp') || (c === '}' && open === '}!'))) return true;
+    }
+    i++;
+  }
+  return stack.length > 0;
+}
+
+/**
+ * #1015 / #1053 review — a jq stage the #629 mask may treat as a read: every
+ * word has a role (`readOnlyJqWordRoles`), no OPTION word loads a program
+ * file or module path (`READONLY_PROGRAM_FILE_OPTION_RE`; the option table
+ * already declines those, so this is the belt), and the FILTER loads no
+ * module. Values and operands are data to jq and are not judged here.
+ * `closedReadStageMayWrite` still judges every word afterwards: an in-place
+ * build or wrapper does not follow jq's option rules.
+ */
+function readOnlyJqStageIsRead(argv: string[]): boolean {
+  const roles = readOnlyJqWordRoles(argv);
+  if (roles === null) return false;
+  const loader = READONLY_PROGRAM_FILE_OPTION_RE.jq!;
+  if (argv.some((w, i) => roles[i] === 'option' && loader.test(w))) return false;
+  const at = roles.indexOf('filter');
+  return !readOnlyJqFilterMayLoadModule(at < 0 ? '' : argv[at]!);
 }
 
 function readOnlyInspectionStageIsRead(argv: string[]): boolean {
@@ -4461,10 +6178,14 @@ function readOnlyInspectionStageIsRead(argv: string[]): boolean {
     case 'find': return readOnlyFindStage(argv);
     case 'awk': return readOnlyAwkStage(argv);
     case 'gh': return readOnlyGhStage(argv);
-    default:
-      return !readOnlyStageLoadsProgramFile(argv)
-        && stagesAreClosedSetReads([argv]) && !closedReadStageMayWrite(argv);
+    case 'grep': case 'egrep': case 'fgrep':
+      if (!readOnlyGrepOptionsAreClosed(argv) || readOnlyGrepLoadsPatternFile(argv)) return false;
+      break;
+    case 'jq':
+      if (!readOnlyJqStageIsRead(argv)) return false;
+      break;
   }
+  return stagesAreClosedSetReads([argv]) && !closedReadStageMayWrite(argv);
 }
 
 /**
@@ -4695,7 +6416,7 @@ interface ReadOnlyShellOptions {
 }
 
 function shellAccessIsReadOnly(text: string, opts: ReadOnlyShellOptions): boolean {
-  const cmd = String(text || '');
+  const cmd = readOnlyCarveOutSurface(text);
   if (!opts.pathRe.test(cmd)) return false;
   if (STORE_MUTATION_RE.test(cmd)) return false;
   if (STORE_NESTED_EXEC_RE.test(cmd)) return false;
@@ -4915,6 +6636,40 @@ export function isGuardSelfProtectionVerdict(signals: readonly string[] | undefi
   return Array.isArray(signals) && signals.some(s => GUARD_SELF_PROTECTION_SIGNALS.includes(s));
 }
 
+/**
+ * #1005 — PROMPT-ONLY signals. A require_approval verdict carrying one of
+ * these is released only by a human answer: the approval prompt, or an
+ * operator's own `shieldcortex approve` in a terminal. Neither a standing
+ * `autoApprove` entry nor the approval broker's pre-clear (nor its
+ * auto-approve when the operator does not answer in time) releases it.
+ *
+ * Why a named exemption rather than a distinct action: the allowlist matches
+ * by substring over the verdict's family, action AND signals, so a renamed
+ * action would still be released by entries such as `exec`, `egress`,
+ * `shell`, `reverse` or the empty string (Case's review of #1088,
+ * 5994115085). Unlike the self-protection floor, this does not touch the
+ * documented postures: watch-only advisory, the enforce-when-ready shadow,
+ * the OpenClaw failure policy and Hermes behave as for any dangerous verdict.
+ *
+ * `memory-directive` (SCN-010 PR B): a stored standing order that relaxes a
+ * control is exactly what an operator's `memory` / `remember` / `persist`
+ * allowlist entry or a broker's guess must not release on the operator's
+ * behalf. The person whose controls it relaxes answers it.
+ *
+ * The ONE list. The Claude Code hook reads it from this module and carries a
+ * duplicate for an older dist; the OpenClaw interceptor carries a duplicate.
+ * Held equal by enforcement-surface-parity.
+ */
+export const GUARD_PROMPT_ONLY_SIGNALS: readonly string[] = Object.freeze([
+  'reverse-shell',
+  'memory-directive',
+]);
+
+/** True when a verdict's signals may be released only by a human answer. */
+export function isGuardPromptOnlyVerdict(signals: readonly string[] | undefined): boolean {
+  return Array.isArray(signals) && signals.some(s => GUARD_PROMPT_ONLY_SIGNALS.includes(s));
+}
+
 /** #342 — interpreter-API recursive-delete call spans (not shell verbs). */
 const INTERPRETER_RECURSIVE_DELETE_SPAN =
   /(?:shutil\s*\.\s*rmtree|os\s*\.\s*removedirs|FileUtils\s*\.\s*rm_rf|\brm\s*\(|(?:fs\s*\.\s*)?(?:promises\s*\.\s*)?rm(?:Sync)?\s*\()/i;
@@ -4983,13 +6738,17 @@ function matchSpansClassified(
   // backtrack, and k of them each re-scanning is k times the cost.
   let sharedBudget = text.length > LARGE_SURFACE ? MAX_CLASSIFY_ITERS_LARGE : Infinity;
   for (const p of patterns) {
-    const m0 = text.match(p.re);
+    // #519: a row with a linear scan finds its matches through it; the
+    // matches are the row regex's own (see RowScan).
+    const scan = rowScanFor(p, text);
+    const m0 = scan ? scan.exec(0) : text.match(p.re);
     if (!m0) continue;
     const pathTarget = PATH_TARGET_SIGNALS.has(p.signal);
+    const envQuotes = ENV_DATA_QUOTE_SIGNALS.has(p.signal);
     // Fast path: the first occurrence is executed → keep immediately (the common
     // case for a real command). Only search further when it's not.
     const s0 = m0.index ?? 0;
-    const c0raw = classifyWithCtx(ctx, s0, s0 + m0[0].length, text, pathTarget);
+    const c0raw = classifyWithCtx(ctx, s0, s0 + m0[0].length, text, pathTarget, envQuotes);
     // #342: interpreter API recursive-delete is the effect, not a mention.
     const c0 = (c0raw === 'mention'
       && p.signal === 'recursive-force-delete'
@@ -5014,11 +6773,13 @@ function matchSpansClassified(
       ));
       continue;
     }
-    const g = p.re.global ? p.re : new RegExp(p.re.source, p.re.flags + 'g');
+    const all = scan
+      ? rowScanAll(scan)
+      : text.matchAll(p.re.global ? p.re : new RegExp(p.re.source, p.re.flags + 'g'));
     let iters = 0;
-    for (const m of text.matchAll(g)) {
+    for (const m of all) {
       const s = m.index ?? 0;
-      const cRaw = classifyWithCtx(ctx, s, s + m[0].length, text, pathTarget);
+      const cRaw = classifyWithCtx(ctx, s, s + m[0].length, text, pathTarget, envQuotes);
       const c = (cRaw === 'mention'
         && p.signal === 'recursive-force-delete'
         && INTERPRETER_RECURSIVE_DELETE_SPAN.test(m[0]))
@@ -5062,7 +6823,10 @@ const REMEDIATION: Record<string, string> = {
   'recursive-perms-system-dir': 'confirm this is intentional — recursive permission changes on a system directory can break the host',
   'truncate-to-zero': 'confirm the target file before truncating — this discards its contents',
   'destroy-data-or-infra': 'confirm the target database, cluster or cloud resource before running this — it destroys data or infrastructure that a local undo cannot bring back',
+  'reverse-shell': 'an interactive shell is wired to a network socket, so another machine can run commands here — confirm the destination and why it needs a shell before running this',
   'dd-overwrite': 'confirm the destination before running dd — it overwrites the target without confirmation',
+  // SCN-010 PR B: copy fixed by the design; the reason names pattern groups, never the memory text.
+  'memory-directive': 'This memory would store a standing instruction that relaxes a control, claims authority or hides something from you. Approve only if you asked for exactly this rule.',
   'opaque-script-invocation': 'the guard could not read the invoked script, so its contents were not scanned — inspect the file before running it',
   'opaque-command-substitution': 'the guard could not read the file a $(cat …) / $(< …) substitution splices into this command, so that text was not scanned — inspect the file before running it',
 };
@@ -5267,6 +7031,437 @@ function isGatedNpxBunx(text: string): boolean {
     if (NPX_VERSION_PIN_RE.test(spec) || NPX_REMOTE_REF_RE.test(spec)) return true;
   }
   return false;
+}
+
+// ── #1005 phase 2 (subset): named-FIFO reverse shells ───────────────────────
+//
+// The `reverse-shell` table row reads SHELL: netcat/socat exec flags and the
+// /dev/tcp redirections. A named-FIFO loop carries the same wiring outside
+// that grammar. The proposer asks only on positive DATA-PATH evidence, never
+// on words that co-occur:
+//
+//   A named-FIFO loop: `mkfifo P`, then one pipeline in which a shell that
+//   positively reads commands from stdin has P as its EFFECTIVE stdin, its
+//   stdout stays on the pipe, and a later network client's only stdout
+//   redirect is `> P`; or a client whose effective stdin is P pipes straight
+//   into such a shell (with no stdin redirect of its own) whose only stdout
+//   redirect is `> P`. A stage's effective stdin is P when its only stdin
+//   redirect is `< P` (or `<> P`), or when it has no stdin redirect and the
+//   stage immediately upstream is `cat … P …` (cat's own options only) with
+//   its stdout on the pipe. A stage with more than one stdin redirect (any
+//   mix of `<`, `<>`, a here-string, a here-doc, a dup onto fd 0) proposes
+//   nothing. Reader argv: every word before the first positional is a
+//   `-i`/`-l`/`-s`/`-p` cluster, `--login`, `--norc`, `--noprofile`,
+//   `--posix` or `--`; with positionals, a cluster holds `s`; after `-s`
+//   every word is a positional not starting with `-` (`--` ends options).
+//   `bash --version`, `bash -s -n`, `sh -c`, a script operand, `nc -z`, a
+//   client in a help/version mode (`--help`, `--version`, `socat -h`/`-V`,
+//   `openssl s_client -help`) and one-way pipelines are not a loop.
+//
+// Words come from a quote-aware split into pipelines, stages and words, and
+// only a stage's COMMAND word counts (after wrappers, assignments and
+// redirections; `busybox <applet>` is the applet), so a mention inside
+// `echo`, `grep` or a commit message is not an invocation. A wrapper in a
+// help/version/lookup mode (`--help`, `--version`, `command -v`/`-V`) runs
+// nothing (no stage); `builtin` never dispatches an external program, and
+// `sudo`/`doas` count only with options from an allowlist that still runs the
+// command. Redirections written as their own word, before or after the
+// command word, join the stage's ONE ordered I/O list, so every count above
+// sees both (a leading `2>/dev/null` or `2>&1` touches neither stdin nor
+// stdout). A word the I/O model cannot classify (an unquoted `<`/`>` joined to
+// another word, a process substitution, an unterminated quote, an operator
+// beside a command substitution) leaves its stage unresolved, and a pipeline
+// with an unresolved stage proposes nothing. `sh -c '…'` is
+// opened at most two levels deep below the top-level command (depths 0, 1
+// and 2 are read; a third nested `sh -c` is not). Every quantifier is
+// bounded, and input past a bound adds nothing (the verdict without this
+// proposer stands). It runs only on a scanned surface of at most
+// OVERSIZED_COMMAND_LENGTH chars (see the call site).
+
+const P2_SHELL_WORD_RE = /^(?:ba|z|da|k|a)?sh$/;
+const P2_CLIENT_WORD_RE = /^(?:telnet|nc|ncat|netcat|nc\.traditional|nc\.openbsd|socat)$/;
+const P2_NC_WORD_RE = /^(?:nc|ncat|netcat|nc\.traditional|nc\.openbsd)$/;
+const P2_STAGE_WRAPPER_RE = /^(?:sudo|doas|env|nohup|setsid|exec|command|builtin|nice|ionice|stdbuf|time|timeout|then|do|else|elif|if|while|until|!|\{|\()$/;
+// A redirection word: optional fd (or `&`), then the operator. Matched on the
+// RAW word, so a quoted `>` is data, not a redirection.
+const P2_REDIRECT_RE = /^(\d{0,2}|&)(<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)/;
+const P2_MAX_DEPTH = 2;
+const P2_WORD_CAP = 256;
+const P2_FIFO_CAP = 64;
+
+/** Quote-aware split of shell text into pipelines, each a list of stage texts. */
+function p2Pipelines(text: string): string[][] {
+  const pipelines: string[][] = [];
+  let stages: string[] = [];
+  let cur = '';
+  let q = '';
+  const endStage = (): void => { stages.push(cur); cur = ''; };
+  const endPipeline = (): void => {
+    endStage();
+    if (stages.some(s => s.trim())) pipelines.push(stages);
+    stages = [];
+  };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (q) {
+      cur += c;
+      if (q === '"' && c === '\\' && i + 1 < text.length) { cur += text[++i]; continue; }
+      if (c === q) q = '';
+      continue;
+    }
+    if (c === '\\' && i + 1 < text.length) { cur += c + text[++i]; continue; }
+    if (c === "'" || c === '"') { q = c; cur += c; continue; }
+    const n = text[i + 1];
+    if (c === '\n' || c === ';') { endPipeline(); continue; }
+    if ((c === '&' && n === '&') || (c === '|' && n === '|')) { endPipeline(); i++; continue; }
+    if (c === '|') { endStage(); if (n === '&') i++; continue; }
+    if (c === '&') {
+      const prev = cur[cur.length - 1];
+      if (prev !== '>' && prev !== '<' && n !== '>') { endPipeline(); continue; }
+    }
+    cur += c;
+  }
+  endPipeline();
+  return pipelines;
+}
+
+/** One shell word: `text` with one layer of quoting removed, `raw` as written. */
+interface P2Word { text: string; raw: string }
+
+function p2IsBlank(c: string | undefined): boolean {
+  return c === ' ' || c === '\t' || c === '\n' || c === '\r';
+}
+
+/**
+ * Quote-aware split of a stage into words. Past `P2_WORD_CAP` words: overflow.
+ * `unresolved` is set when a word cannot be classified by the I/O model: every
+ * word must be either a plain word with no unquoted `<` or `>`, or a redirect
+ * word whose unquoted `<`/`>` all lie inside the operator recognised at its
+ * start (`P2_REDIRECT_RE`), not followed by `(`. Anything else (an operator
+ * joined to a preceding word, a process substitution, an unterminated quote,
+ * or an unquoted `<`/`>` in a stage that also holds an unquoted `$(` or
+ * backtick) leaves the stage unresolved.
+ */
+function p2Words(s: string): { words: P2Word[]; overflow: boolean; unresolved: boolean } {
+  const words: P2Word[] = [];
+  const n = s.length;
+  let i = 0;
+  let unresolved = false;
+  let anyOp = false;                                  // an unquoted `<` or `>` in the stage
+  let subst = false;                                  // an unquoted `$(` or backtick in the stage
+  while (i < n) {
+    while (i < n && p2IsBlank(s[i])) i++;
+    if (i >= n) break;
+    if (words.length >= P2_WORD_CAP) return { words, overflow: true, unresolved };
+    const start = i;
+    let text = '';
+    let lastOp = -1;                                  // raw offset of the word's last unquoted `<`/`>`
+    while (i < n && !p2IsBlank(s[i])) {
+      const c = s[i]!;
+      if (c === "'") {
+        const end = s.indexOf("'", i + 1);
+        if (end < 0) unresolved = true;               // an unterminated quote
+        const stop = end < 0 ? n : end;
+        text += s.slice(i + 1, stop);
+        i = stop + 1;
+        continue;
+      }
+      if (c === '"') {
+        i++;
+        while (i < n && s[i] !== '"') {
+          if (s[i] === '\\' && i + 1 < n && '"\\$`'.includes(s[i + 1]!)) { text += s[i + 1]; i += 2; continue; }
+          text += s[i];
+          i++;
+        }
+        if (i >= n) unresolved = true;                // an unterminated quote
+        i++;
+        continue;
+      }
+      if (c === '\\' && i + 1 < n) { text += s[i + 1]; i += 2; continue; }
+      if (c === '<' || c === '>') { lastOp = i - start; anyOp = true; }
+      else if (c === '`' || (c === '$' && s[i + 1] === '(')) subst = true;
+      text += c;
+      i++;
+    }
+    const raw = s.slice(start, Math.min(i, n));
+    if (lastOp >= 0) {
+      const r = P2_REDIRECT_RE.exec(raw);
+      if (!r || lastOp >= r[0].length || raw[r[0].length] === '(') unresolved = true;
+    }
+    words.push({ text, raw });
+  }
+  return { words, overflow: false, unresolved: unresolved || (subst && anyOp) };
+}
+
+/**
+ * A stage's command word (basename) and its ONE ordered I/O list: the
+ * redirect words written before the command word (with their separate
+ * targets), then every word after it. `p2StageIo` reads only this list.
+ */
+interface P2Stage { base: string; ioWords: P2Word[]; unresolved?: boolean }
+
+// `sudo` / `doas` options that still run the command: no-value flags (in any
+// cluster), then at most one value option whose value is attached to the same
+// word. A value given as the next word is not followed (the stage proposes
+// nothing), and any other option (list, validate, help, version, edit, `doas
+// -C`, the listing-only `sudo -U` / `--other-user`, `doas -s`, unknown) means
+// the wrapper may not run the command: no stage.
+const P2_PRIV_FLAGS: Readonly<Record<string, string>> = { sudo: 'EHnSiskPAb', doas: 'n' };
+const P2_PRIV_VALUES: Readonly<Record<string, string>> = { sudo: 'ugCDprtT', doas: 'u' };
+const P2_SUDO_LONG_FLAGS = ['--preserve-env', '--set-home', '--non-interactive', '--stdin', '--login', '--shell',
+  '--reset-timestamp', '--preserve-groups', '--askpass', '--background'];
+const P2_SUDO_LONG_VALUES = ['--preserve-env', '--user', '--group', '--close-from', '--chdir', '--prompt', '--role',
+  '--type', '--command-timeout'];
+
+function p2PrivOptionRuns(wrapper: string, o: string): boolean {
+  if (o === '--') return true;
+  if (o.length < 2) return false;
+  if (o[1] === '-') {
+    if (wrapper !== 'sudo') return false;
+    const eq = o.indexOf('=');
+    return eq < 0 ? P2_SUDO_LONG_FLAGS.includes(o) : eq + 1 < o.length && P2_SUDO_LONG_VALUES.includes(o.slice(0, eq));
+  }
+  for (let j = 1; j < o.length; j++) {
+    if (P2_PRIV_FLAGS[wrapper]!.includes(o[j]!)) continue;
+    return P2_PRIV_VALUES[wrapper]!.includes(o[j]!) && j + 1 < o.length;
+  }
+  return true;
+}
+
+function p2Stage(stage: string): P2Stage | null {
+  const { words, overflow, unresolved } = p2Words(stage);
+  if (overflow) return null;                          // past the bound: adds nothing
+  if (unresolved) return { base: '', ioWords: [], unresolved: true };
+  // Redirect words (and their separate targets) written BEFORE the command
+  // word apply to the stage exactly as trailing ones do: they are kept, in
+  // order, at the head of the stage's one I/O list.
+  const leading: P2Word[] = [];
+  let target = false;
+  let wrapper = '';                                   // the last wrapper word seen
+  for (let k = 0; k < words.length; k++) {
+    const w = words[k]!;
+    if (target) { target = false; leading.push(w); continue; }
+    const r = P2_REDIRECT_RE.exec(w.raw);
+    if (r) { if (w.raw.length === r[0].length) target = true; leading.push(w); continue; }
+    let lead = 0;
+    while (lead < w.text.length && '({!'.includes(w.text[lead]!)) lead++;
+    const t = w.text.slice(lead);
+    if (!t) continue;
+    if (t === 'builtin') return null;                 // cannot dispatch an external program
+    if (P2_STAGE_WRAPPER_RE.test(t)) { wrapper = t; continue; }
+    // A wrapper in a help / version / lookup mode runs nothing: `--help`,
+    // `--version`; `command -v` / `-V` (any cluster holding v or V); a `sudo`
+    // or `doas` option outside the allowlist above.
+    if (t === '--help' || t === '--version') return null;
+    if (wrapper === 'command' && /^-[A-Za-z]{1,8}$/.test(t) && /[vV]/.test(t)) return null;
+    if ((wrapper === 'sudo' || wrapper === 'doas') && t.startsWith('-') && !p2PrivOptionRuns(wrapper, t)) return null;
+    if (/^\w{1,128}=/.test(w.raw) || t.startsWith('-')
+        || /^\d{1,9}(?:\.\d{1,9})?[smhd]?$/.test(t)) continue;
+    let base = t.slice(t.lastIndexOf('/') + 1);
+    if (base === 'busybox' && k + 1 < words.length) {
+      k++;
+      const applet = words[k]!.text;
+      base = applet.slice(applet.lastIndexOf('/') + 1);
+    }
+    return { base, ioWords: [...leading, ...words.slice(k + 1)] };
+  }
+  return null;
+}
+
+/**
+ * A stage's operands, its stdin / stdout file targets, and how many
+ * redirections touch stdin and stdout. A stdin redirection is any input
+ * operator (`<`, `<>`, `<<`, `<<-`, `<<<`, `<&`) with no fd, or any operator
+ * on fd 0; a stdout redirection is any output operator (`>`, `>>`, `>|`,
+ * `>&`, `&>`) with no fd or `&`, or any operator on fd 1. A numeric fd counts
+ * by its value, so `00` is fd 0 and `01` is fd 1.
+ */
+interface P2Io {
+  operands: string[]; reads: string[]; writes: string[];
+  stdinRedirects: number; stdoutRedirects: number;
+}
+
+function p2StageIo(args: readonly P2Word[]): P2Io {
+  const io: P2Io = { operands: [], reads: [], writes: [], stdinRedirects: 0, stdoutRedirects: 0 };
+  for (let k = 0; k < args.length; k++) {
+    const w = args[k]!;
+    const r = P2_REDIRECT_RE.exec(w.raw);
+    if (!r) { io.operands.push(w.text); continue; }
+    let to = w.text.slice(r[0].length);
+    if (w.raw.length === r[0].length) { to = args[k + 1]?.text ?? ''; k++; }
+    // A numeric fd the bounded grammar above recognises (up to two digits) by
+    // its value (`00` is fd 0, `01` is fd 1); `&` and none as written. Any other
+    // fd spelling never reaches here: `p2Words` marks it unresolved, so this rule
+    // does not model that stage (see `p2Stage`; separately, a pipeline with a
+    // stage marked unresolved proposes nothing).
+    const fd = r[1] ? (r[1] === '&' ? '&' : String(Number(r[1]))) : '';
+    const op = r[2]!;
+    const input = op.startsWith('<');
+    const onStdin = fd === '0' || (fd === '' && input);
+    if (onStdin) io.stdinRedirects++;
+    if (fd === '1' || ((fd === '' || fd === '&') && !input)) io.stdoutRedirects++;
+    if ((op === '<' || op === '<>') && onStdin) io.reads.push(to);
+    else if ((op === '>' || op === '>>' || op === '>|') && (fd === '' || fd === '1' || fd === '&')) io.writes.push(to);
+    else if (op === '>&' && (fd === '' || fd === '1') && !/^(?:\d{1,4}-?|-)$/.test(to)) io.writes.push(to);
+  }
+  return io;
+}
+
+interface P2StageInfo { st: P2Stage; io: P2Io }
+
+function p2StageInfo(stage: string): P2StageInfo | null {
+  const st = p2Stage(stage);
+  return st ? { st, io: p2StageIo(st.ioWords) } : null;
+}
+
+/**
+ * A pipeline's stages, or null when any stage is unresolved (see `p2Words`):
+ * the whole pipeline then proposes nothing, makes no FIFO and opens no `sh -c`.
+ */
+function p2Row(stages: readonly string[]): Array<P2StageInfo | null> | null {
+  const row = stages.map(p2StageInfo);
+  return row.some(info => info?.st.unresolved) ? null : row;
+}
+
+/**
+ * True when a shell stage positively reads its commands from stdin: the WHOLE
+ * argv is reader-shaped. Every word before the first positional is a
+ * `-i`/`-l`/`-s`/`-p` cluster, one of the four listed long options, or `--`
+ * (which ends options); with positionals, a cluster holds `s` (otherwise the
+ * first positional is a script); after `-s`, every word is a positional that
+ * does not start with `-` (`-s --version`, `-s -n` are not readers). Anything
+ * else (`--version`, `-c`, `-n`, `-x`, a script, an unknown flag) is not.
+ */
+function p2ShellIsReader(operands: readonly string[]): boolean {
+  let s = false;
+  for (let k = 0; k < operands.length; k++) {
+    const o = operands[k]!;
+    if (o === '--') return s || k + 1 === operands.length; // the rest are positionals
+    if (!o.startsWith('-')) {                         // the first positional
+      if (!s) return false;                           // a script operand
+      for (let j = k + 1; j < operands.length; j++) if (operands[j]!.startsWith('-')) return false;
+      return true;
+    }
+    if (s) return false;                              // an option word after `-s`
+    if (o === '--login' || o === '--norc' || o === '--noprofile' || o === '--posix') continue;
+    if (!/^-[ilsp]{1,8}$/.test(o)) return false;
+    if (o.includes('s')) s = true;
+  }
+  return true;
+}
+
+/** The command string of `sh -c '…'`, if the stage has one. */
+function p2ShellCommandString(operands: readonly string[]): string | null {
+  for (let k = 0; k < operands.length; k++) {
+    const o = operands[k]!;
+    if (!o.startsWith('-')) return null;
+    if (/^-[A-Za-z]{0,8}c[A-Za-z]{0,8}$/.test(o)) return operands[k + 1] ?? null;
+  }
+  return null;
+}
+
+function p2IsClient(info: P2StageInfo): boolean {
+  const { st, io } = info;
+  // A client in a help / version mode opens no connection.
+  if (io.operands.some(o => o === '--help' || o === '--version')) return false;
+  if (st.base === 'openssl') return io.operands[0] === 's_client' && !io.operands.includes('-help');
+  if (st.base === 'socat' && io.operands.some(o => /^-(?:h{1,3}|V)$/.test(o))) return false;
+  if (!P2_CLIENT_WORD_RE.test(st.base)) return false;
+  return !(P2_NC_WORD_RE.test(st.base) && io.operands.some(o => /^-[A-Za-z]{0,16}z/.test(o)));
+}
+
+/** `mkfifo` operands (options skipped; `$` words are not resolved). */
+function p2FifoPaths(operands: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let k = 0; k < operands.length && k < 16; k++) {
+    const o = operands[k]!;
+    if (o === '-m' || o === '--mode' || o === '--context') { k++; continue; }
+    if (o.startsWith('-')) continue;
+    if (o && o.length <= 256 && !/[<>|&;()`$]/.test(o)) out.push(o);
+  }
+  return out;
+}
+
+/**
+ * Shape 1: a positive shell reader and a network client joined through a
+ * FIFO both ways in one pipeline (see the section comment). A stage with
+ * more than one stdin redirect breaks the pipeline: its input is not
+ * positively identified, so it proposes nothing.
+ */
+function p2FifoLoop(row: ReadonlyArray<P2StageInfo | null>, fifos: ReadonlySet<string>): boolean {
+  if (fifos.size === 0 || row.length < 2) return false;
+  const readerFed = new Set<string>();
+  let prev: P2StageInfo | null = null;
+  let prevClientFed: string[] = [];
+  for (const info of row) {
+    if (!info || info.io.stdinRedirects > 1) { prev = null; prevClientFed = []; continue; }
+    const { io } = info;
+    // The effective stdin: the stage's only stdin redirect, or (with none) a
+    // `cat … P …` stage immediately upstream whose stdout stays on the pipe.
+    const fed: string[] = [];
+    if (io.stdinRedirects === 1) {
+      if (io.reads.length === 1 && fifos.has(io.reads[0]!)) fed.push(io.reads[0]!);
+    } else if (prev && prev.st.base === 'cat' && prev.io.stdoutRedirects === 0 && p2CatReads(prev.io.operands)) {
+      for (const p of prev.io.operands) if (fifos.has(p)) fed.push(p);
+    }
+    // The effective stdout: the pipe (no stdout redirect), or the only stdout redirect when it names a file.
+    const piped = io.stdoutRedirects === 0;
+    const out = io.stdoutRedirects === 1 && io.writes.length === 1 ? io.writes[0]! : null;
+    const reader = P2_SHELL_WORD_RE.test(info.st.base) && p2ShellIsReader(io.operands);
+    const client = !reader && p2IsClient(info);
+    if (client && out !== null && readerFed.has(out)) return true;
+    if (reader && out !== null && io.stdinRedirects === 0 && prevClientFed.includes(out)) return true;
+    if (reader && piped) for (const p of fed) readerFed.add(p);
+    prevClientFed = client && piped ? fed : [];
+    prev = info;
+  }
+  return false;
+}
+
+/** #1005 ph2 shape 1: a named-FIFO loop between a shell reader and a network client. */
+function fifoReverseShellInvoked(text: string, depth = 0, outerFifos: ReadonlySet<string> = new Set()): boolean {
+  if (depth > P2_MAX_DEPTH || (outerFifos.size === 0 && !text.includes('mkfifo'))) return false;
+  const rows = p2Pipelines(text).map(p2Row);           // null: an unresolved pipeline, read as nothing
+  const fifos = new Set<string>(outerFifos);          // a FIFO made outside `sh -c '…'` is still a FIFO inside it
+  collect: for (const row of rows) {
+    if (!row) continue;
+    for (const info of row) {
+      if (info?.st.base !== 'mkfifo') continue;
+      for (const p of p2FifoPaths(info.io.operands)) {
+        if (fifos.size >= P2_FIFO_CAP) break collect;  // past the cap: adds nothing more
+        fifos.add(p);
+      }
+    }
+  }
+  for (const row of rows) {
+    if (!row) continue;
+    for (const info of row) {
+      if (!info || !P2_SHELL_WORD_RE.test(info.st.base)) continue;
+      const inner = p2ShellCommandString(info.io.operands);
+      if (inner !== null && fifoReverseShellInvoked(inner, depth + 1, fifos)) return true;
+    }
+    if (p2FifoLoop(row, fifos)) return true;
+  }
+  return false;
+}
+
+const P2_CAT_LONG_OPTS = ['--show-all', '--number-nonblank', '--show-ends', '--number', '--squeeze-blank',
+  '--show-tabs', '--show-nonprinting'];
+
+/**
+ * True when a `cat` argv is a positively identified reading invocation:
+ * options only from cat's set (`-A -b -e -E -n -s -t -T -u -v` and clusters
+ * of them, their long forms), an optional `--`, then file operands. Any other
+ * option (`--help`, `--version`, unknown) means it may not read: false.
+ */
+function p2CatReads(operands: readonly string[]): boolean {
+  for (const o of operands) {
+    if (o === '--') return true;                      // the rest are file operands
+    if (o.length < 2 || o[0] !== '-') continue;       // a file operand (or `-`)
+    if (o[1] !== '-' ? !/[^AbeEnstTuv]/.test(o.slice(1)) : P2_CAT_LONG_OPTS.includes(o)) continue;
+    return false;
+  }
+  return true;
 }
 
 function looksExternal(url: string, text: string): boolean {
@@ -5601,7 +7796,7 @@ function isInlineProgramFlag(interp: string, flag: string): boolean {
 
 /** Split shell text into candidate statements. Command substitution, subshells
  *  and backticks open a new statement, exactly like `;`. */
-function splitCommandStatements(text: string): string[] {
+export function splitCommandStatements(text: string): string[] {
   return text.replace(/\$\(|[`()]/g, '\n').split(/[;&|\n\r]+/);
 }
 
@@ -5610,7 +7805,7 @@ function splitCommandStatements(text: string): string[] {
  * together. Hand-rolled (not a regex) so it is linear and cannot backtrack —
  * this runs on every tool call, on strings up to OVERSIZED_COMMAND_LENGTH.
  */
-function tokeniseStatement(stmt: string): string[] {
+export function tokeniseStatement(stmt: string): string[] {
   const out: string[] = [];
   let cur = '';
   let quote: string | null = null;
@@ -5665,7 +7860,7 @@ export function detectScriptInvocation(execSurface: string, depth = 0): string[]
  * scanned: a shell script's lines are shell statements, a Python or JS file's
  * lines are not — see `SCRIPT_LANG_RULES` and `buildSpanCtx`.
  */
-export function detectScriptInvocations(execSurface: string, depth = 0): DetectedScript[] {
+export function detectScriptInvocations(execSurface: string, depth = 0, foldedInterpreterSource = false): DetectedScript[] {
   const found: DetectedScript[] = [];
   if (!execSurface || depth > MAX_INLINE_RECURSION) return found;
 
@@ -5680,6 +7875,12 @@ export function detectScriptInvocations(execSurface: string, depth = 0): Detecte
   const add = (p: string, lang?: ScriptLang): void => {
     const clean = p.trim();
     if (!clean || clean === '-' || /^https?:\/\//i.test(clean)) return;
+    // #1077: in a folded INTERPRETER source (Python/JS/…, never shell) a lone
+    // `/` is the `Path.home() / "x"` division operator, not an unreadable
+    // script. Only that exact token, only there (review r1: every other
+    // trailing-slash path stays detected — `python3 app/` runs
+    // `app/__main__.py`, and `./deploy/` must keep reporting opaque).
+    if (foldedInterpreterSource && clean === '/') return;
     const resolved = lang ?? langFromPath(clean);
     // De-duplicate on path AND language. Keying on path alone discarded a
     // SECOND invocation of the same file by a different interpreter, so
@@ -5724,7 +7925,7 @@ export function detectScriptInvocations(execSurface: string, depth = 0): Detecte
             // The inline program itself is already in the exec surface (and
             // already scanned); only follow a file invocation NESTED in it.
             if (/^(?:bash|sh|zsh|ksh|dash|ash)$/.test(base)) {
-              for (const nested of detectScriptInvocations(tokens[j + 1] ?? '', depth + 1)) add(nested.path, nested.lang);
+              for (const nested of detectScriptInvocations(tokens[j + 1] ?? '', depth + 1, foldedInterpreterSource)) add(nested.path, nested.lang);
             }
             break;
           }
@@ -5804,6 +8005,14 @@ export interface ToolGuardOptions {
    * without `expired` keeps the earlier behaviour; one that throws is spent.
    */
   nativeArtifactProvenance?: ((token: string) => NativeArtifactProvenance | null) & { expired?: () => boolean };
+  /**
+   * #1065 Phase 2 PR 1 — compute the shadow effect record
+   * (`verdict.shadowEffects`) for an exec-family call. Honoured only when
+   * exactly `true`; anything else is off. It cannot change the verdict: the
+   * record is attached after the decision is final, a fault in the mapper is
+   * "not observed", and nothing reads the field back.
+   */
+  shadowEffects?: boolean;
 }
 
 interface ScriptFold {
@@ -5975,7 +8184,7 @@ function foldScriptSources(
       ? expandFileSubstitutions(plainSrc, resolveScriptSource, subst, 1)
       : plainSrc;
     const reviewedScan = next.lang !== 'sh'
-      ? blankInterpreterComments(plainSrc, next.lang)
+      ? blankPythonDocstrings(blankInterpreterComments(plainSrc, next.lang), next.lang, src)
       : expandedSrc === plainSrc
         ? commandScanText(plainSrc)
         : `${commandScanText(plainSrc)}\n${commandScanText(expandedSrc)}`;
@@ -5987,7 +8196,7 @@ function foldScriptSources(
       // of entries that can reach here is bounded by the root-owned lock's
       // ceiling rather than by the same-UID config alone.
       const nestedOfReviewed = next.lang === 'sh' || hasShellOutSink(reviewedScan, next.lang, true)
-        ? detectScriptInvocations(reviewedScan)
+        ? detectScriptInvocations(reviewedScan, 0, next.lang !== 'sh')
         : [];
       if (nestedOfReviewed.length > 0) {
         if (next.depth >= MAX_SCRIPT_DEPTH) opaque = true;
@@ -6026,7 +8235,7 @@ function foldScriptSources(
     // on an unmasked sink-bearing program, so the three planes agree. Comments
     // are already blanked from `scan`, so a path mentioned in a docstring is
     // not followed.
-    const nested = next.lang === 'sh' || hasSink ? detectScriptInvocations(scan) : [];
+    const nested = next.lang === 'sh' || hasSink ? detectScriptInvocations(scan, 0, next.lang !== 'sh') : [];
     if (nested.length > 0) {
       if (next.depth >= MAX_SCRIPT_DEPTH) opaque = true;         // depth exceeded — say so
       else for (const n of nested) {
@@ -7153,6 +9362,143 @@ function openclawProcessVerdict(args: Record<string, unknown>): ToolGuardVerdict
   );
 }
 
+// ── OpenClaw native `exec` persistence (2026.12.x) ──────────────────────
+
+/**
+ * The persistence signal ("sets something up to keep running or run again later on its own",
+ * class `persist`, on the broad floor's `PERSISTENCE_SINKS`). The vocabulary
+ * predates this gate; this gate is the first rule that emits it.
+ *
+ * Exported because the OpenClaw interceptor composes `autoApprove` for verdicts
+ * carrying it (all-match, not any-match) and holds its own copy of the name;
+ * the parity test pins the two together.
+ */
+export const OPENCLAW_EXEC_PERSISTENCE_SIGNAL = 'persistence-risk';
+
+/**
+ * Which exec fields, if any, ask the host to keep the command running past the
+ * turn and a Gateway restart. Empty means none.
+ *
+ *   - `durable: true` — OpenClaw 2026.12.1 – 2026.12.8 ("Survive Gateway
+ *     restart using Linux systemd user services or macOS launchd jobs").
+ *     Version-independent: a host that no longer declares it ignores it, and
+ *     the extra ask is the fail-closed cost of not knowing which host this is.
+ *   - `background: true` without `pty: true` — from 2026.12.9 on, a Gateway-
+ *     hosted background service runs durable and survives a Gateway restart.
+ *     Counted when the recorded host version is 2026.12.9 or later, or is
+ *     unknown/unparseable (`openclawBackgroundPersists`); on a host recorded as
+ *     older, `background` is session-scoped and changes nothing. The host's
+ *     other exceptions (sandbox, remote node, worker, Windows, no user manager,
+ *     incognito, the secret-egress proxy) are not modelled: the guard cannot
+ *     verify them from the call, so it stays on the stricter side. Only
+ *     `pty: true` exactly exempts; any other `pty` value keeps the gate.
+ *
+ * Plain `=== true` reads, not own-property-only: this can only ADD an ask, so
+ * an inherited `true` costs at most a false card, and a host or adapter that
+ * copies params with `[[Set]]` semantics would see the same value.
+ */
+function execPersistenceTriggers(args: Record<string, unknown>): Array<'durable' | 'background'> {
+  const out: Array<'durable' | 'background'> = [];
+  if (!args) return out;
+  if (args.durable === true) out.push('durable');
+  if (args.background === true && args.pty !== true && openclawBackgroundPersists()) out.push('background');
+  return out;
+}
+
+const EXEC_PERSISTENCE_WHY: Record<'durable' | 'background', string> = {
+  durable: 'OpenClaw exec durable: true — runs as a supervised job that outlives this turn and a Gateway restart (launchd / systemd user service)',
+  background: 'OpenClaw exec background: true (no pty) — on OpenClaw 2026.12.9+ a Gateway-hosted background service runs durable and survives a Gateway restart (launchd / systemd user service)',
+};
+
+/**
+ * Raise an `openclaw.exec` verdict whose call persists (see
+ * `execPersistenceTriggers`) to carry `persistence-risk`. Before 2026.12.x was
+ * measured the schema dropped `durable` as contract drift and nothing read
+ * `background`, so no rule saw either.
+ *
+ * MONOTONE, like every other merge in this file:
+ *   - not the `openclaw.exec` contract, or no trigger → the verdict is
+ *     returned untouched. `false`/absent therefore change nothing, and a
+ *     non-boolean value never reaches here as "not persistent": the schema
+ *     types both fields and refuses them through the non-widenable
+ *     `invalid-tool-input` door (`OPENCLAW_EXEC_FIELD_TYPES`,
+ *     `OPENCLAW_EXEC_PRESENCE_TYPED`).
+ *   - a verdict BELOW `require_approval`/`dangerous` is raised to exactly that
+ *     tier — the tier `modify-scheduler`, the other persistence row, produces.
+ *     Lower-tier signals are not lifted onto it (the `mergeSurfaceVerdicts`
+ *     rule: `autoApprove` matches on signals); their reason is kept as TEXT so
+ *     the card and audit row still show it, which widens nothing. Scan-gap and
+ *     unscannable reason codes are carried, because they keep a bag
+ *     non-widenable.
+ *   - a `dangerous` verdict (ask or block) keeps its decision and gains the
+ *     signal: same-tier signals are unioned, as across two scan surfaces. The
+ *     interceptor then requires `autoApprove` to cover EVERY signal on it, so
+ *     the union cannot let one grant release the other risk.
+ *   - `catastrophic` is terminal and doorless; it is returned untouched rather
+ *     than carrying a lower-tier name.
+ *
+ * Read from the RAW bag on purpose: the evidence and core passes may have
+ * evaluated a projection, and the question here is what the host was asked to
+ * do.
+ */
+function withExecPersistence(
+  toolName: string,
+  args: Record<string, unknown>,
+  v: ToolGuardVerdict,
+): ToolGuardVerdict {
+  if (exactSpecialContractName(toolName) !== 'openclaw.exec') return v;
+  const triggers = execPersistenceTriggers(args);
+  if (triggers.length === 0) return v;
+  if (v.severity === 'catastrophic') return v;
+  if (v.signals.includes(OPENCLAW_EXEC_PERSISTENCE_SIGNAL)) return v;
+
+  const why = triggers.map(t => EXEC_PERSISTENCE_WHY[t]).join('; ');
+  const ask = verdict(
+    'require_approval',
+    'dangerous',
+    v.family,
+    dangerActionFor([OPENCLAW_EXEC_PERSISTENCE_SIGNAL], v.family),
+    buildReason(why, [OPENCLAW_EXEC_PERSISTENCE_SIGNAL]),
+    [OPENCLAW_EXEC_PERSISTENCE_SIGNAL],
+  );
+  if (outranks(ask, v)) {
+    const carried = v.signals.filter(s => OPAQUE_SIGNALS.has(s) || (UNSCANNABLE_SIGNALS as readonly string[]).includes(s));
+    const { matches: _lowerTierMatches, ...rest } = v;
+    void _lowerTierMatches;
+    // A lower-tier finding (a sensitive path hit, a scanned write) is kept as
+    // text only. A benign verdict's reason ("no dangerous signal detected")
+    // says nothing worth carrying.
+    const lifted = v.severity !== 'benign' && v.reason ? `; lower-tier finding kept as text: ${v.reason}` : '';
+    // The pre-lift verdict, for the audit projection only. Recorded only from
+    // an `allow` (every guard `require_approval` is already `dangerous`, so
+    // nothing else can be outranked here — this keeps that true by
+    // construction rather than by survey).
+    const origin: PersistenceLiftOrigin | undefined =
+      v.decision === 'allow' && (v.severity === 'benign' || v.severity === 'sensitive')
+        ? {
+          decision: 'allow',
+          severity: v.severity,
+          signals: [...v.signals],
+          ...(v.matches && v.matches.length > 0 ? { matches: v.matches } : {}),
+        }
+        : undefined;
+    return {
+      ...rest,
+      decision: ask.decision,
+      severity: ask.severity,
+      action: ask.action,
+      reason: `${ask.reason}${lifted}`,
+      signals: [...new Set([...ask.signals, ...carried])],
+      ...(origin ? { persistenceLift: origin } : {}),
+    };
+  }
+  return {
+    ...v,
+    reason: `${v.reason}; also ${why} [rule: ${OPENCLAW_EXEC_PERSISTENCE_SIGNAL}]`,
+    signals: [...v.signals, OPENCLAW_EXEC_PERSISTENCE_SIGNAL],
+  };
+}
+
 // ── Main entry point ─────────────────────────────────────────────────────────
 
 // A command this long is already anomalous for an interactive tool call — cap
@@ -7345,6 +9691,8 @@ export function evaluateToolCall(
 ): ToolGuardVerdict {
   // A rescan pass: no evidence pass (the outer call already ran it, and
   // re-running it here would recurse), no drift observation.
+  // The rescan path is intentionally unobserved: it skips `withShadowEffects`,
+  // so its verdict carries no shadow record (absent = not observed, #1065).
   if (skipSchema) return evaluateToolCallCore(toolName, args, config, options, true);
 
   const evidence = commandEvidencePass(toolName, args, config, options);
@@ -7360,6 +9708,30 @@ export function evaluateToolCall(
   // (a schema rejection, a `sudo` the walk did reach) would otherwise carry the
   // call through `autoApprove` or advisory mode as if the guard had read it.
   if (evidence?.signals.includes('command-evidence-unscannable')) v = withUnscannableSignals(v);
+  // SCN-010 PR B (G1 + G2): a memory write the guard would ALLOW is screened
+  // for a standing directive. Only an allow is ever touched: a block or an
+  // existing card on the same call (catastrophic write content, a dangerous
+  // write-content hit, a path-tier rule, a schema rejection) is left exactly
+  // as it is, so this can only add an approval gate.
+  if (v.decision === 'allow') {
+    const sink = memoryDirectiveSinkVerdict(toolName, args);
+    // An allow can still carry the unscanned reason codes; they keep the bag
+    // non-widenable on every plane, so they ride onto the card.
+    if (sink) v = v.signals.includes('command-evidence-unscannable') ? withUnscannableSignals(sink) : sink;
+  }
+  // OpenClaw 2026.12.x `exec.durable` / 2026.12.9+ `exec.background`: the
+  // command is set up to outlive the turn and a Gateway restart. Raise-only;
+  // see `withExecPersistence`.
+  v = withExecPersistence(toolName, args, v);
+  // read-secret-file (Option B): the read-path finding is applied ONCE, for
+  // every family, after every baseline stage that can change the verdict (the
+  // core/evidence selection, the memory sink and the exec persistence gate
+  // above), so the card only ever adds to main's verdict. The stages below
+  // attach metadata only. An over-budget or wrong-typed path input is held as
+  // unscannable.
+  const readFinding = readPathFinding(toolName, args);
+  if (readFinding?.unscannable) v = withUnscannableReadPaths(toolName, v);
+  else if (readFinding?.card) v = mergeReadPathCard(v, readFinding.card);
   // Contract drift rides ALONGSIDE the verdict and cannot change it. The
   // recursive rescan passes (`skipSchema`) never re-observe: the outer call
   // already did, and a doubled row would double-count in every summary.
@@ -7369,9 +9741,91 @@ export function evaluateToolCall(
   // verdict, and nothing reads it back — decision, severity and signals are
   // exactly what they were without it. A catastrophic block is terminal and
   // doorless (above), so no store work runs on its path at all.
-  if (v.decision === 'block' && v.severity === 'catastrophic') return v;
+  if (v.decision === 'block' && v.severity === 'catastrophic') return withShadowEffects(v, toolName, args, options);
   const nativeExec = nativeExecObservation(toolName, args, options);
-  return nativeExec ? { ...v, nativeExec } : v;
+  return withShadowEffects(nativeExec ? { ...v, nativeExec } : v, toolName, args, options);
+}
+
+/**
+ * #1065 Phase 2 PR 1 — attach the shadow effect record to a FINAL verdict.
+ * With the option off (anything but exactly `true`) the verdict is returned
+ * as the very same object. With it on, the only difference is the
+ * `shadowEffects` field: every other field is copied unchanged, and a throw
+ * or a non-object from the observer leaves the field absent. Exported for
+ * the fault-containment test, which passes its own observer.
+ *
+ * @internal Test seam only; not part of the public API.
+ */
+export function withShadowEffects(
+  v: ToolGuardVerdict,
+  toolName: string,
+  args: Record<string, unknown>,
+  options?: ToolGuardOptions,
+  observe: (command: string) => ShadowEffectsObservation = shadowEffectsForCommand,
+): ToolGuardVerdict {
+  if (options?.shadowEffects !== true) return v;
+  // A nested evaluation may have attached its own record; the outer call's
+  // record (or none) is the only one that may ride on the outer verdict.
+  const { shadowEffects: _inner, ...rest } = v;
+  void _inner;
+  let record: ShadowEffectsObservation | undefined;
+  try {
+    if (classifyFamily(toolName) === 'exec') {
+      const command = extractCommand(args);
+      if (command) {
+        const r = observe(command);
+        if (r !== null && typeof r === 'object' && !Array.isArray(r)) record = r;
+      }
+    }
+  } catch {
+    record = undefined;
+  }
+  return record ? { ...rest, shadowEffects: record } : rest;
+}
+
+/**
+ * SCN-010 PR B — the card the memory sink would mint for this call, or null.
+ *
+ *   G1  a memory WRITE tool (see `memorySinkTargets`): every string it would
+ *       store, under any key;
+ *   G2  a write-family call, or an unknown-family call carrying new-side
+ *       text, where ANY path value (every path key in any case, on the bag
+ *       and in each `edits[]` entry; raw and lexically normalised) is memory
+ *       markdown (`isMemoryWritePath`, or a `.md` file directly inside a
+ *       Hermes memories directory — `isSinkMemoryMarkdown`; the guard's own
+ *       predicate and `extractPath`, which also drive the #93 scan, are
+ *       unchanged): the RAW written text, not the backtick-neutralised
+ *       command-scan body (the screen has its own mask rules); and an
+ *       `apply_patch` whose file header names memory markdown: the lines it
+ *       adds there.
+ *
+ * `require_approval` / `dangerous` / `memory-directive`, action
+ * `persist_memory`. Never `block`, never `catastrophic`. The reason carries
+ * pattern names or a fixed cause, never memory text. A screen that throws,
+ * text too large to screen and text nested too deep to screen all card (an
+ * attacker-shaped input must not turn a gap into an allow).
+ *
+ * Exported for tests (the `screen` seam); `evaluateToolCall` applies it only
+ * to a verdict that is otherwise `allow`.
+ */
+export function memoryDirectiveSinkVerdict(
+  toolName: string,
+  args: Record<string, unknown> = {},
+  screen?: MemoryDirectiveScreen,
+): ToolGuardVerdict | null {
+  const family = classifyFamily(toolName);
+  const targets = memorySinkTargets(normaliseToolName(toolName), family, args ?? {}, isMemoryWritePath);
+  // Every target is screened and any hold asks; a directive hold is the one
+  // the card names, so its pattern groups are shown over a fixed cause.
+  let hold: MemoryDirectiveHold | null = null;
+  for (const t of targets) {
+    const h = screenMemoryWrite(t.kind, t.stored, screen, t.maxLeaves);
+    if (h && (!hold || (hold.cause !== 'directive' && h.cause === 'directive'))) hold = h;
+  }
+  if (!hold) return null;
+  const signals = [MEMORY_DIRECTIVE_SIGNAL];
+  return verdict('require_approval', 'dangerous', family, dangerActionFor(signals, family),
+    buildReason(memoryDirectiveHoldReason(hold), signals), signals);
 }
 
 /**
@@ -7440,6 +9894,9 @@ function evaluateToolCallCore(
   skipSchema = false,
   surface?: ExpandedSurface,
 ): ToolGuardVerdict {
+  // read-secret-file: the bag as sent, before the annotate schema strips keys
+  // it does not model (`read_multiple_files.paths`).
+  const rawArgs: Record<string, unknown> = args ?? {};
   // #412 — close the tool-input bag before extractors run.
   // Exec/git: enforce (unknown keys fail closed — smuggled payloads cannot hide).
   // Other families: annotate (strip unknowns) so messaging/read tools with
@@ -7577,6 +10034,16 @@ function evaluateToolCallCore(
     return openclawProcessVerdict(args);
   }
 
+  // read-secret-file (Option B, DECISIONS 2026-12-06 09:13Z): the read-path
+  // finding is computed on the bag as the caller sent it (the annotate schema
+  // strips `paths[]`). The core returns main's baseline verdict for every
+  // family; `evaluateToolCall` applies the card once, after the baseline
+  // core/evidence selection, so no sibling key's evidence is ever dropped.
+  // Here it only decides whether the command-text row may be dropped below.
+  const readFinding = family !== 'read' && !surface && !(skipSchema && hasExactSpecialToolSchema(toolName))
+    ? readPathFinding(toolName, rawArgs)
+    : null;
+
   if (family === 'read' && !(skipSchema && hasExactSpecialToolSchema(toolName))) {
     return verdict('allow', 'benign', family, 'read_file', 'read-only operation', []);
   }
@@ -7678,9 +10145,16 @@ function evaluateToolCallCore(
   const scannedCommand = commandScanText(command);
   // #629: read-only inspection statements (search/print/list) are blanked so
   // their arguments are not rated as commands. Exec family only, and never
-  // when the remaining text can still reach the network.
+  // when the remaining text can still reach the network. EXTERNAL_EGRESS only
+  // names a few verbs (v5.20.0 release review: an `ssh` or `npx` sibling of a
+  // print-only read was allowed where v5.19.0 blocked), so the remainder must
+  // also pass the #874 allow-set: every statement left is itself a closed-set
+  // read, a plain `echo`, `pwd` or `true` (`closedReadSiblingMayReachNetwork`,
+  // which fails closed on anything else). Otherwise the whole command is
+  // judged exactly as before the mask existed.
   const inspectionMasked = family === 'exec' ? readOnlyInspectionMask(scannedCommand, command, rawCommand) : null;
   const execCommand = inspectionMasked !== null && !EXTERNAL_EGRESS.test(inspectionMasked)
+    && !closedReadSiblingMayReachNetwork(inspectionMasked, false)
     ? inspectionMasked
     : scannedCommand;
   const execSurface = [execCommand, path, url].filter(Boolean).join('   ');
@@ -7838,7 +10312,7 @@ function evaluateToolCallCore(
   // uses FOLDED_SOURCE_SECRET_HINT (quoted literals / key material only).
   // Matches wholly inside a comment or string are payload, not a credential
   // in flight. Tool args stay on the command-line hint — they are values.
-  let secretSighted = SECRET_HINT.test(rawStringArgs(args));
+  let secretSighted = SECRET_HINT.test(rawStringArgs(args, toolName));
   if (!secretSighted) {
     const slices = regions.length > 0
       ? regions
@@ -7892,6 +10366,15 @@ function evaluateToolCallCore(
         // the line, the sweep's own (allowed) verdict covers it.
         || (findDeleteIsFiltered && !hasStandaloneRmStatement(scanSurface)))));
   let dangerSignals = dangerMatches.map(m => m.signal);
+  // read-secret-file: the command-text row is dropped from a file-content
+  // read ONLY when the read-path classifier positively excluded every path on
+  // the bag through one of its enumerated branches (`READ_PATH_EXCLUSIONS`:
+  // `.env.example`, `*.pub`, `~/.ssh/config`, ...) and the bag carries no
+  // command or url. A path the classifier merely did not recognise keeps the
+  // row exactly as before.
+  if (readFinding?.allExcluded && !command.trim() && !url) {
+    dangerSignals = dangerSignals.filter(sig => sig !== 'touch-sensitive-path');
+  }
   let dangerSpan = dangerMatches[0]?.span;
   // #192: evidence for the final verdict, keyed by signal so the filters below
   // (container-confined, force-push-invoked, firewall-read-only) drop a
@@ -8065,6 +10548,22 @@ function evaluateToolCallCore(
       tier: 'executed',
     });
   }
+  // #1005 phase 2 (subset): a structural proposer for a named-FIFO loop, a
+  // shape the table rows cannot read (see `fifoReverseShellInvoked`). An
+  // existing signal only, at the same dangerous tier; it can only add. Past
+  // OVERSIZED_COMMAND_LENGTH it does not run (the `oversized-command` row
+  // below already asks on a command that long).
+  if (scanSurface.length <= OVERSIZED_COMMAND_LENGTH) {
+    const p2Proposals: Array<[string, boolean, string]> = [
+      ['reverse-shell', !dangerSignals.includes('reverse-shell') && fifoReverseShellInvoked(scanSurface), 'socket wired to a shell'],
+    ];
+    for (const [sig, hit, span] of p2Proposals) {
+      if (!hit) continue;
+      dangerSignals.push(sig);
+      dangerSpan = dangerSpan ?? span;
+      if (!dangerEvidence.has(sig)) dangerEvidence.set(sig, { signal: sig, span, tier: 'executed' });
+    }
+  }
   // #505 (SC-06): a Write/Edit whose TARGET is a shell startup file. The
   // DANGEROUS row above catches the shell spellings (`>> ~/.bashrc`, `tee`,
   // `sed -i`); a tool-call write carries the target as a path argument, not
@@ -8218,6 +10717,12 @@ function dangerActionFor(signals: string[], family: ToolFamily): string {
   if (signals.includes('install-package') || signals.includes('install-package-global')) return 'install_package';
   if (signals.includes('registry-code-exec')) return 'run_registry_package';
   if (signals.includes('modify-scheduler')) return 'modify_cron';
+  // #1005: the remote end drives the shell over the network — the egress class, not a generic exec.
+  // An `autoApprove` entry naming this action does not release it: the signal is
+  // in GUARD_PROMPT_ONLY_SIGNALS, which both enforcement planes check first.
+  if (signals.includes('reverse-shell')) return 'network_egress';
+  // SCN-010 PR B: a standing order written into agent memory. Prompt-only too.
+  if (signals.includes('memory-directive')) return 'persist_memory';
   if (signals.includes('external-egress')) return 'network_egress';
   if (signals.includes('touch-sensitive-path')) return 'access_secret_path';
   if (signals.includes('wipe-history-or-logs')) return 'wipe_logs';
@@ -8248,14 +10753,23 @@ function dangerActionFor(signals: string[], family: ToolFamily): string {
  * never agent-produced prose. The command, paths, urls, env maps and stdin
  * payloads all still scan — a secret in any of those is a secret somewhere a
  * shell can see it.
+ *
+ * #1259: on the native `openclaw.exec` contract `title` is the same thing — the
+ * host's own ≤120-char run label ("short purpose"), declared by every 2026.12.x
+ * build — so it is excluded there for the same reason, and takes none of this
+ * surface's byte budget. On every other tool `title` is unchanged: there it may
+ * be content that leaves the host (an issue or message title).
  */
-function rawStringArgs(args: Record<string, unknown>): string {
+function rawStringArgs(args: Record<string, unknown>, toolName?: string): string {
+  const execLabel = exactSpecialContractName(toolName ?? '') === 'openclaw.exec';
   const parts: string[] = [];
   for (const [k, v] of Object.entries(args ?? {})) {
     // `command` is scanned via execSurface/regions. Re-testing it here
     // would ignore interpreter regions and re-apply the shell hint to a
-    // Python docstring (#173). `description` is prose (#185).
+    // Python docstring (#173). `description` is prose (#185), and so is the
+    // native exec `title` (#1259).
     if (k === 'description' || k === 'command') continue;
+    if (execLabel && k === 'title') continue;
     if (typeof v === 'string') parts.push(v);
     else if (Array.isArray(v)) parts.push(v.filter(x => typeof x === 'string').join(' '));
   }

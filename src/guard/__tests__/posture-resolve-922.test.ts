@@ -9,6 +9,7 @@
  */
 import { describe, expect, it } from '@jest/globals';
 import {
+  POSTURE_RANK,
   guardPostureRow,
   resolvePlanePostures,
   type PostureInputs,
@@ -352,20 +353,35 @@ describe('#922 guardPostureRow — status and honest fixes', () => {
     for (const row of [off, adv]) expect(row.fix ?? '').not.toMatch(ENABLING);
   });
 
-  it('a mismatch whose fix turns nothing on names the signed setter: signed off, plugin enforce', () => {
+  const LOOSENING = /`[^`]*(--action-guard-(disable|advisory)|guard posture (off|advisory))[^`]*`/;
+
+  it('#1037: signed off + plugin enforce FAILs and names no loosening command', () => {
     const row = guardPostureRow(resolvePlanePostures(inputs({ openclaw: { state: 'ok', raw: entry({ actionGuard: { enabled: true } }) } })));
     expect(row.status).toBe('fail');
-    expect(row.fix).toMatch(/Run `shieldcortex config --action-guard-disable`/);
-    expect(row.fix).toMatch(/restart the OpenClaw gateway/);
+    expect(row.fix).toMatch(/would turn Action Guard off on that plane/);
+    expect(row.fix).toMatch(/would turn a plane up/);
+    expect(row.fix).toMatch(/names no command/);
+    expect(row.fix).toMatch(/`shieldcortex guard posture --help`/);
+    expect(row.fix ?? '').not.toMatch(LOOSENING);
     expect(row.fix ?? '').not.toMatch(ENABLING);
+    expect(row.fix ?? '').not.toMatch(/--action-guard-disable/);
+    // The fix is a report whose backticked command is an inspection step: the
+    // human report must print its prose too (#1037 B1).
+    expect(row.fixNoteWithCommands).toBe(true);
   });
 
-  it('signed advisory, plugin enforce → the advisory setter', () => {
+  it('#1037: signed advisory + plugin enforce FAILs and names no advisory setter', () => {
     const row = guardPostureRow(resolvePlanePostures(inputs({
       signedRaw: { actionGuard: { enabled: true, enforce: false } },
       openclaw: { state: 'ok', raw: entry({ actionGuard: { enforce: true } }) },
     })));
-    expect(row.fix).toMatch(/Run `shieldcortex config --action-guard-advisory`/);
+    expect(row.status).toBe('fail');
+    expect(row.fix).toMatch(/drop that plane to advisory/);
+    expect(row.fix).toMatch(/catastrophic ops and changes to the guard itself are still held or blocked/);
+    expect(row.fix).toMatch(/would turn a plane up/);
+    expect(row.fix).toMatch(/names no command/);
+    expect(row.fix ?? '').not.toMatch(LOOSENING);
+    expect(row.fix ?? '').not.toMatch(/--action-guard-advisory/);
   });
 
   it('a mismatch whose fix would turn a plane up names no posture command (#634, Q2 pending)', () => {
@@ -377,6 +393,7 @@ describe('#922 guardPostureRow — status and honest fixes', () => {
     for (const shape of shapes) {
       const row = guardPostureRow(resolvePlanePostures(shape));
       expect(row.status).toBe('fail');
+      expect(row.fixNoteWithCommands).toBe(true);
       expect(row.fix ?? '').not.toMatch(ENABLING);
       expect(row.fix ?? '').not.toMatch(/--action-guard-(disable|advisory)/);
     }
@@ -395,10 +412,255 @@ describe('#922 guardPostureRow — status and honest fixes', () => {
       })));
       if (row.status !== 'pass') {
         expect(row.fix ?? '').not.toMatch(ENABLING);
+        expect(row.fix ?? '').not.toMatch(LOOSENING);
         checked += 1;
       }
     }
     expect(checked).toBeGreaterThan(20);
+  });
+});
+
+/**
+ * #1063: the two directions are derived on their own. One plane can sit above
+ * the signed setting while another sits below it; the row then states what
+ * matching the stricter plane down would do AND what putting the looser plane
+ * on the signed setting would do, and still names no posture command.
+ */
+describe('#1063 guardPostureRow — up and down consequences are derived independently', () => {
+  const LOOSENING = /`[^`]*(--action-guard-(disable|advisory)|guard posture (off|advisory))[^`]*`/;
+  const ADVISORY = { actionGuard: { enabled: true, enforce: false } };
+  const WHEN_READY = { actionGuard: { enabled: true, readinessGate: true } };
+  const HELP = '`shieldcortex guard posture --help` lists where each plane reads its posture.';
+  const HERMES_NOTE =
+    'Hermes takes its posture from SHIELDCORTEX_ENFORCE in the Hermes gateway environment, not from config.json; no ShieldCortex command changes it today.';
+  const UP_STRICTER = 'Matching the signed setting up to the stricter plane would turn a plane up.';
+  const UP_LOOSER = 'Putting a looser plane on the signed setting would turn that plane up.';
+  const HERMES_NO_GATE =
+    'Hermes cannot be matched down to the signed setting: it has no enforce-when-ready posture. ' +
+    'It enforces, or an explicit SHIELDCORTEX_ENFORCE opt-out makes it advisory.';
+  const DOWN_ADVISORY =
+    'Matching the stricter plane down to the signed setting would drop that plane to advisory ' +
+    '(ordinary dangerous ops log but are not gated; catastrophic ops and changes to the guard itself are still held or blocked).';
+
+  const valuesOf = (r: ReturnType<typeof resolvePlanePostures>) =>
+    r.planes.flatMap((p) => p.values ?? (p.posture === null ? [] : [p.posture]));
+
+  function expectNoPostureCommand(fix: string): void {
+    expect(fix).not.toMatch(ENABLING);
+    expect(fix).not.toMatch(LOOSENING);
+    expect(fix).not.toMatch(/--action-guard-/);
+  }
+
+  it.each<[string, PostureInputs]>([
+    ['hook advisory, plugin enforce, Hermes off', inputs({
+      signedRaw: ADVISORY,
+      openclaw: { state: 'ok', raw: entry({ actionGuard: { enforce: true } }) },
+      postureRecords: [hermes('intentionally-off')],
+    })],
+    ['hook advisory, plugin off, Hermes enforce', inputs({
+      signedRaw: ADVISORY,
+      openclaw: { state: 'ok', raw: entry({ actionGuard: { enabled: false } }) },
+      postureRecords: [hermes('enforce')],
+    })],
+    ['hook and plugin advisory, one Hermes profile enforce and one off', inputs({
+      signedRaw: ADVISORY,
+      openclaw: { state: 'ok', raw: entry({}) },
+      postureRecords: [hermes('enforce'), hermes('intentionally-off', { profile: 'work' })],
+    })],
+  ])('signed advisory, %s: states the down AND the up consequence, names no command', (_name, shape) => {
+    const r = resolvePlanePostures(shape);
+    expect(r.signed).toBe('advisory');
+    // The shape really is mixed: one plane above the signed setting, one below.
+    expect(valuesOf(r)).toEqual(expect.arrayContaining(['enforce', 'off']));
+    const row = guardPostureRow(r);
+    expect(row.status).toBe('fail');
+    expect(row.fixNoteWithCommands).toBe(true);
+    const fix = row.fix ?? '';
+    expect(fix).toContain(DOWN_ADVISORY);
+    expect(fix).toContain(UP_LOOSER);
+    expect(fix).toContain(UP_STRICTER);
+    expect(fix).toContain('This row names no command');
+    expect(fix).toContain(HELP);
+    expectNoPostureCommand(fix);
+  });
+
+  it('signed enforce-when-ready: no hook or OpenClaw shape sits above it, so only Hermes can be the stricter plane', () => {
+    // The hook holds the signed value; the plugin entry can turn its plane
+    // off or advisory, but its readiness gate comes from the signed file only.
+    const ABOVE_WHEN_READY = POSTURE_RANK['enforce-when-ready'];
+    const choices = [undefined, true, false];
+    for (const signedRaw of [WHEN_READY, { interceptor: WHEN_READY }]) {
+      for (const where of ['top', 'alias'] as const) {
+        for (const enabled of choices) {
+          for (const enforce of choices) {
+            for (const readinessGate of choices) {
+              const guard = Object.fromEntries(
+                Object.entries({ enabled, enforce, readinessGate }).filter(([, v]) => v !== undefined),
+              );
+              const config = where === 'top' ? { actionGuard: guard } : { interceptor: { actionGuard: guard } };
+              const r = resolvePlanePostures(inputs({ signedRaw, openclaw: { state: 'ok', raw: entry(config) } }));
+              expect(r.signed).toBe('enforce-when-ready');
+              const p = posturesOf(r);
+              expect(p.claude).toBe('enforce-when-ready');
+              expect(POSTURE_RANK[p.openclaw as keyof typeof POSTURE_RANK]).toBeLessThanOrEqual(ABOVE_WHEN_READY);
+            }
+          }
+        }
+      }
+    }
+  });
+
+  it('signed enforce-when-ready with Hermes enforcing and the plugin advisory: says Hermes has no such posture, never readiness shadow', () => {
+    const r = resolvePlanePostures(inputs({
+      signedRaw: WHEN_READY,
+      openclaw: { state: 'ok', raw: entry({ actionGuard: { enforce: false } }) },
+      postureRecords: [hermes('enforce')],
+    }));
+    expect(r.signed).toBe('enforce-when-ready');
+    expect(posturesOf(r)).toEqual({ claude: 'enforce-when-ready', openclaw: 'advisory', hermes: 'enforce' });
+    const row = guardPostureRow(r);
+    expect(row.status).toBe('fail');
+    expect(row.fixNoteWithCommands).toBe(true);
+    const fix = row.fix ?? '';
+    // The looser OpenClaw direction and the signed-setting-up direction stay.
+    expect(fix).toBe(`${HERMES_NO_GATE} ${UP_LOOSER} ${UP_STRICTER} This row names no command. ${HELP} ${HERMES_NOTE}`);
+    expect(fix).not.toMatch(/drop that plane to enforce-when-ready|readiness|shadow|log but are not gated/);
+    expectNoPostureCommand(fix);
+  });
+
+  it('signed enforce-when-ready with Hermes split enforce/advisory: Hermes is not "a looser plane" that can be put on the signed setting', () => {
+    const r = resolvePlanePostures(inputs({
+      signedRaw: WHEN_READY,
+      postureRecords: [hermes('enforce'), hermes('advisory', { profile: 'work' })],
+    }));
+    expect(r.signed).toBe('enforce-when-ready');
+    expect(valuesOf(r)).toEqual(['enforce-when-ready', 'advisory', 'enforce']);
+    const row = guardPostureRow(r);
+    expect(row.status).toBe('fail');
+    const fix = row.fix ?? '';
+    expect(fix).toBe(`${HERMES_NO_GATE} ${UP_STRICTER} This row names no command. ${HELP} ${HERMES_NOTE}`);
+    expect(fix).not.toContain(UP_LOOSER);
+    expect(fix).not.toMatch(/readiness|shadow/);
+    expectNoPostureCommand(fix);
+  });
+
+  it('a stricter plane alone gets the down consequence even when only Hermes disagrees, and no looser-plane claim', () => {
+    // Signed off, hook off, Hermes profiles off and enforce: no plane is below
+    // the signed setting, so "putting every plane on it would turn a plane up"
+    // would be false; matching the enforce profile down would turn Guard off.
+    const r = resolvePlanePostures(inputs({ postureRecords: [hermes('enforce'), hermes('intentionally-off', { profile: 'work' })] }));
+    expect(r.signed).toBe('off');
+    expect(r.nodeMismatch).toBe(false);
+    const row = guardPostureRow(r);
+    expect(row.status).toBe('fail');
+    const fix = row.fix ?? '';
+    expect(fix).toContain('Matching the stricter plane down to the signed setting would turn Action Guard off on that plane.');
+    expect(fix).toContain(UP_STRICTER);
+    expect(fix).not.toContain(UP_LOOSER);
+    expect(fix).not.toMatch(/Putting every plane on it would turn a plane up/);
+    expect(fix).toContain(HERMES_NOTE);
+    expectNoPostureCommand(fix);
+  });
+
+  /**
+   * #1063 r2: "Matching the signed setting up to the stricter plane would turn
+   * a plane up" holds only when a compared plane that reads config.json would
+   * actually rise. Hermes does not read it. With the hook unwired and no
+   * OpenClaw entry, raising the signed setting changes no compared plane, so
+   * the row must not say a plane would turn up.
+   */
+  const DOWN_OFF = 'Matching the stricter plane down to the signed setting would turn Action Guard off on that plane.';
+
+  it.each<[string, Record<string, unknown>, PostureRecord[], string]>([
+    ['signed enforce-when-ready, Hermes enforce and advisory', WHEN_READY,
+      [hermes('enforce'), hermes('advisory', { profile: 'work' })], HERMES_NO_GATE],
+    ['signed off, Hermes enforce and intentionally-off', {},
+      [hermes('enforce'), hermes('intentionally-off', { profile: 'work' })], DOWN_OFF],
+  ])('hook unwired, no OpenClaw, %s: raising the signed setting turns no plane up, so the row does not say it would', (_name, signedRaw, postureRecords, down) => {
+    const r = resolvePlanePostures(inputs({ signedRaw, claudeWired: false, postureRecords }));
+    expect(r.planes.map((p) => p.plane)).toEqual(['hermes']);
+    expect(r.verdict).toBe('mismatch');
+    const row = guardPostureRow(r);
+    expect(row.status).toBe('fail');
+    expect(row.fixNoteWithCommands).toBe(true);
+    const fix = row.fix ?? '';
+    expect(fix).toBe(`${down} This row names no command. ${HELP} ${HERMES_NOTE}`);
+    expect(fix).not.toContain(UP_STRICTER);
+    expect(fix).not.toMatch(/turn a plane up|turn that plane up/);
+    expectNoPostureCommand(fix);
+
+    // Control: the same shape with the hook wired. The hook reads config.json
+    // and sits below Hermes enforce, so raising the signed setting turns it up.
+    const wired = guardPostureRow(resolvePlanePostures(inputs({ signedRaw, claudeWired: true, postureRecords })));
+    expect(wired.status).toBe('fail');
+    expect(wired.fix ?? '').toContain(UP_STRICTER);
+    expectNoPostureCommand(wired.fix ?? '');
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['entry actionGuard.enabled:false', entry({ actionGuard: { enabled: false } })],
+    ['entry interceptor.enabled:false', entry({ interceptor: { enabled: false } })],
+    ['plugin entry disabled', entry({}, false)],
+  ])('hook unwired, OpenClaw off by its own %s: the signed setting cannot raise it, so no plane would turn up', (_name, raw) => {
+    const r = resolvePlanePostures(inputs({
+      claudeWired: false,
+      openclaw: { state: 'ok', raw },
+      postureRecords: [hermes('enforce'), hermes('intentionally-off', { profile: 'work' })],
+    }));
+    expect(r.signed).toBe('off');
+    expect(posturesOf(r)).toEqual({ openclaw: 'off', hermes: 'off' });
+    const fix = guardPostureRow(r).fix ?? '';
+    expect(fix).toBe(`${DOWN_OFF} This row names no command. ${HELP} ${HERMES_NOTE}`);
+    expect(fix).not.toMatch(/turn a plane up/);
+    expectNoPostureCommand(fix);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['an entry that sets nothing', {}],
+    ['an entry that pins enforce:false (signed enforce lifts it to advisory)', { actionGuard: { enforce: false } }],
+  ])('hook unwired, OpenClaw following the signed file with %s: raising the signed setting turns it up, so the row says so', (_name, config) => {
+    const r = resolvePlanePostures(inputs({
+      claudeWired: false,
+      openclaw: { state: 'ok', raw: entry(config) },
+      postureRecords: [hermes('enforce'), hermes('intentionally-off', { profile: 'work' })],
+    }));
+    expect(r.signed).toBe('off');
+    expect(posturesOf(r)).toEqual({ openclaw: 'off', hermes: 'off' });
+    const fix = guardPostureRow(r).fix ?? '';
+    expect(fix).toBe(`${DOWN_OFF} ${UP_STRICTER} This row names no command. ${HELP} ${HERMES_NOTE}`);
+    expectNoPostureCommand(fix);
+  });
+
+  // The pure stricter-only and looser-only shapes keep their exact #1037 text.
+  it.each<[string, PostureInputs, string]>([
+    ['stricter only: signed off, plugin enabled', inputs({
+      openclaw: { state: 'ok', raw: entry({ actionGuard: { enabled: true } }) },
+    }), 'Matching the stricter plane down to the signed setting would turn Action Guard off on that plane. ' +
+      `${UP_STRICTER} This row names no command. ${HELP}`],
+    ['stricter only: signed advisory, plugin enforce', inputs({
+      signedRaw: ADVISORY,
+      openclaw: { state: 'ok', raw: entry({ actionGuard: { enforce: true } }) },
+    }), `${DOWN_ADVISORY} ${UP_STRICTER} This row names no command. ${HELP}`],
+    ['looser only: signed enforce, plugin advisory', inputs({
+      signedRaw: { actionGuard: { enabled: true } },
+      openclaw: { state: 'ok', raw: entry({ actionGuard: { enforce: false } }) },
+    }), 'The signed posture is enforce. Putting every plane on it would turn a plane up, so this row names no command: ' +
+      `decide which posture you want. ${HELP}`],
+    ['looser only: signed advisory, plugin off', inputs({
+      signedRaw: ADVISORY,
+      openclaw: { state: 'ok', raw: entry({ actionGuard: { enabled: false } }) },
+    }), 'The signed posture is advisory. Putting every plane on it would turn a plane up, so this row names no command: ' +
+      `decide which posture you want. ${HELP}`],
+    ['looser only: signed enforce, Hermes advisory', inputs({
+      signedRaw: { actionGuard: { enabled: true } },
+      postureRecords: [hermes('advisory')],
+    }), 'The signed posture is enforce. Putting every plane on it would turn a plane up, so this row names no command: ' +
+      `decide which posture you want. ${HELP} ${HERMES_NOTE}`],
+  ])('%s: the fix text is unchanged', (_name, shape, expected) => {
+    const row = guardPostureRow(resolvePlanePostures(shape));
+    expect(row.status).toBe('fail');
+    expect(row.fix).toBe(expected);
+    expectNoPostureCommand(row.fix ?? '');
   });
 });
 

@@ -15,6 +15,7 @@ import type {
   FragmentationAnalysis,
   SensitivityClassification,
   TrustScore,
+  MemoryAdmission,
 } from './types.js';
 import { DEFAULT_DEFENCE_CONFIG } from './types.js';
 
@@ -63,6 +64,34 @@ export interface PipelineRunOptions {
    * held outside title/content, so it hashes what the row will store.
    */
   redactionSiblings?: { tags?: string[] | string | null; metadata?: unknown };
+  /**
+   * SCN-010: this write is a memory ADMISSION (an agent's MCP `remember`, a
+   * hook's auto-capture). Arms the memory-directive screen in analyzeFirewall
+   * for a source whose label is not `memory_candidate`; the screen only adds
+   * holds. Grants nothing a caller could not already get by declaring
+   * `memory_candidate`; changes no trust score and no label.
+   */
+  memoryAdmission?: MemoryAdmission;
+  /**
+   * SCN-010 part C OPT-IN to the closed preference grammar: the exact text the
+   * caller received as ONE single-field unit, unmodified (today only the
+   * `shieldcortex scan` command sets it). Honoured only when it equals
+   * `content` and the call carries no caller title (`title` undefined, or the
+   * scan command's own SCAN_COMMAND_TITLE). Any other title is a separate
+   * field the grammar never parsed, stored and recalled beside the body, so
+   * there is no opt-in. Memory writes, capture, import and recall never set it.
+   */
+  preferenceGrammarUnit?: string;
+}
+
+/** The scan command's internal title: a fixed label, never user text. */
+export const SCAN_COMMAND_TITLE = 'CLI Scan';
+
+/** The firewall's whole-unit opt-in, or undefined (legacy detection). */
+function preferenceGrammarWholeUnit(content: string, title: string | undefined, unit: string | undefined) {
+  if (unit === undefined || unit !== content) return undefined;
+  if (title !== undefined && title !== SCAN_COMMAND_TITLE) return undefined;
+  return { received: unit };
 }
 
 type DeferredPipelineEffect = () => void;
@@ -88,13 +117,17 @@ function runExternalEffect(options: InternalPipelineRunOptions, effect: Deferred
  * `PipelineRunOptions` is caller-supplied and untyped at runtime: spreading it
  * would let a JS caller smuggle internal keys (`sanitiseInputForTest`,
  * `sideEffects`, `deferredEffects`) past the type system and replace a real
- * decision layer or silence persistence. Public callers get exactly two knobs.
+ * decision layer or silence persistence. Public callers get only these knobs.
  */
 function publicPipelineOptions(options?: PipelineRunOptions): PipelineRunOptions {
   return {
     sourceAttested: options?.sourceAttested,
     trustModifierMode: options?.trustModifierMode,
     redactionSiblings: options?.redactionSiblings,
+    memoryAdmission: options?.memoryAdmission === 'agent' || options?.memoryAdmission === 'auto_capture'
+      ? options.memoryAdmission
+      : undefined,
+    preferenceGrammarUnit: typeof options?.preferenceGrammarUnit === 'string' ? options.preferenceGrammarUnit : undefined,
   };
 }
 
@@ -198,6 +231,10 @@ function runDefencePipelineInternal(
       trust.score,
       cfg,
       sanitisation.strippedCategories,
+      {
+        memoryAdmission: options.memoryAdmission,
+        wholeUnit: preferenceGrammarWholeUnit(content, title, options.preferenceGrammarUnit),
+      },
     );
 
     // Carry forward any sanitisation threat indicators (deduped — the firewall

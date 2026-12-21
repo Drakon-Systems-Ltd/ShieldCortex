@@ -36,10 +36,13 @@
  */
 
 import fs from 'fs';
+import { randomUUID } from 'crypto';
 import os from 'os';
 import path from 'path';
+import { parse as legacyUrlParse } from 'url';
 import semver from 'semver';
 import { extractCommand } from './tool-action-guard.js';
+import { npmCommand, npxArgv, parseNpmArgv, type NpmArgv } from './npm-cli-args.js';
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
@@ -54,6 +57,12 @@ export interface PackageRef {
   installer: string;
   /** A non-default index/registry flag was present: public metadata would not describe it. */
   customIndex?: boolean;
+  /**
+   * An option on the command that changes WHICH version the installer picks
+   * (`--tag`, `--before`, …). This check does not model those rules, so unless
+   * the spec pins an exact version the version this install would fetch is unconfirmed.
+   */
+  versionOption?: string;
 }
 
 export type FindingKind = 'malicious' | 'advisory' | 'new-version' | 'install-hook' | 'sdist-only' | 'unchecked';
@@ -73,6 +82,8 @@ export interface PackageVet {
   /** The version a plain install would resolve to. */
   version?: string;
   publishedAt?: string;
+  /** Why publication age could not be checked while other checks succeeded. */
+  ageUncheckedReason?: string;
   osvIds: string[];
   /** The subset of `osvIds` that are `MAL-` (known malicious) entries. */
   malicious: string[];
@@ -87,6 +98,12 @@ export interface PackageVet {
    * name) and the version this install would fetch could not be checked.
    */
   unconfirmedVersion?: boolean;
+  /**
+   * npm: the selected manifest declares `engines.npm`, and npm-pick-manifest would pick a
+   * different version if the installing npm did not satisfy it. The installing npm's version
+   * is not known here, so a name-only `MAL-` hit is kept alongside this version's own answer.
+   */
+  npmEngineDependent?: boolean;
   findings: VettingFinding[];
 }
 
@@ -129,6 +146,8 @@ const MAX_PACKAGES_PER_COMMAND = 8;
 const MAX_EXTRA_LOOKUPS = 8;
 /** Chunks of the OSV batch in flight at once. */
 const BATCH_CONCURRENCY = 3;
+/** At most one full npm metadata request across all npm refs per command. */
+const MAX_NPM_FULL_METADATA_REQUESTS = 1;
 
 // ── Command parsing ─────────────────────────────────────────────────────────
 
@@ -212,28 +231,162 @@ const VALUE_FLAGS_PIP = new Set([
   '--config-settings', '-C', '--default-index', '--index', '--index-strategy', '--resolution', '--with',
   '--project', '--directory', '--package', '--constraints', '--overrides',
 ]);
+const VALUE_FLAGS_UV = new Set([...VALUE_FLAGS_PIP,
+  // uv: `-p` is `--python`; selection options that take a value.
+  '-p', '--prerelease', '--exclude-newer',
+  // More value-taking options from pip 24 and uv 0.11 (`--help` of `pip install`,
+  // `uv pip install`, `uv add`, `uv tool run|install`, `uvx`), so their values are not read as packages.
+  ...('--allow-insecure-host --bounds --branch --build-constraints --color --config-file --config-setting '
+    + '--config-settings-package --default-timeout --env-file --exclude-newer-package --excludes --extra --fork-strategy '
+    + '--global-option --group --keyring-provider --link-mode --local-log --log-file --marker --no-binary-package '
+    + '--no-build-isolation-package --no-build-package --no-editable-package --no-install-package --no-sources-package '
+    + '--optional --pypi-url --python-platform --refresh-package --reinstall-package --report --requirements --rev '
+    + '--root-user-action --script --source --source-dir --source-directory --tag --torch-backend --upgrade-group '
+    + '--upgrade-package --use-deprecated --use-feature --with-editable --with-requirements '
+    + '-P -b -m').split(' '),
+  // uv's global `--python-preference <only-managed|managed|system|only-system>`.
+  '--python-preference',
+]);
+// --in is ambiguous with --include-deps; --ind and longer are unique.
+const INDEX_FLAGS_PIPX = new Set(['-i', '--ind', '--inde', '--index', '--index-', '--index-u', '--index-ur', '--index-url']);
+/** pipx's own value-taking options (its `-f` is `--force` and its `-e` is `--editable`, both switches). */
+const VALUE_FLAGS_PIPX = new Set(['--suffix', '--python', ...INDEX_FLAGS_PIPX, '--pip-args', '--spec', '--backend']);
+/** uv reads `--with a,b` as two packages; a comma inside one requirement (`a>=1,<2`) is followed by a version operator. */
+export const splitPackageList = (value: string): string[] => {
+  // A comma separates two packages only outside an extras list (`requests[security,socks]`) and when
+  // no version operator follows it (`a>=1,<2`, also `a >= 1, < 2`).
+  const out: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < value.length; i++) {
+    const c = value[i];
+    if (c === '[') depth++;
+    else if (c === ']') depth = Math.max(0, depth - 1);
+    else if (c === ',' && depth === 0 && !/^\s*[<>=!~]/.test(value.slice(i + 1))) { out.push(value.slice(start, i)); start = i + 1; }
+  }
+  out.push(value.slice(start));
+  return out.map((x) => x.trim()).filter(Boolean);
+};
 const INDEX_FLAGS_NPM = new Set(['--registry']);
+/** npm config keys (as {@link parseNpmArgv} canonicalises them) that select the version: `--tag`, `--before` (and its aliases), … */
+const NPM_VERSION_KEYS = new Set(['tag', 'before', 'include-staged', 'resolution-mode', 'userconfig', 'globalconfig']);
+/**
+ * The {@link PackageRef.versionOption} of an option this check does not recognise: installers
+ * accept aliases and abbreviations and add options over time, so it may select the version.
+ */
+export const UNRECOGNISED_OPTION = 'an option this check does not recognise';
 const INDEX_FLAGS_PIP = new Set(['-i', '--index-url', '--extra-index-url', '--default-index', '--index', '-f', '--find-links']);
+
+const VERSION_FLAGS_PIP = new Set([
+  '--pre', '--prerelease', '--exclude-newer', '--exclude-newer-package', '--resolution', '--fork-strategy', '--only-binary',
+  '--prefer-binary', '--python-version', '--platform', '--abi', '--implementation', '--python-platform', '--pip-args',
+]);
+
+// uv uses pip-style options as well as its own; pipx only accepts its own switches.
+const PY_KNOWN = new Set([
+  ...VALUE_FLAGS_UV, ...VERSION_FLAGS_PIP,
+  ...('--active --all-extras --break-system-packages --check-build-dependencies --compile --compile-bytecode '
+    + '--debug --dev --disable-pip-version-check --dry-run --exact --force --force-reinstall --from --frozen '
+    + '--help --ignore-installed --ignore-requires-python --isolated --lfs --locked --managed-python '
+    + '--no-break-system-packages --no-build --no-build-isolation --no-cache --no-cache-dir --no-clean --no-color '
+    + '--no-compile --no-config --no-dependencies --no-deps --no-editable --no-env-file --no-index --no-input '
+    + '--no-install-local --no-install-project --no-install-workspace --no-managed-python --no-progress '
+    + '--no-python-downloads --no-python-version-warning --no-sources --no-sync --no-use-pep517 --no-user '
+    + '--no-verify-hashes --no-warn-conflicts --no-warn-script-location --no-workspace --offline --quiet '
+    + '--raw --refresh --reinstall --require-hashes --require-venv --require-virtualenv --strict --system '
+    + '--system-certs --upgrade --use-pep517 --user --verbose --version --workspace --preview --no-preview '
+    + '--native-tls -I -U -V -h -n -q -v').split(' '),
+]);
+
+const PIPX_KNOWN = new Set([
+  ...VALUE_FLAGS_PIPX,
+  ...('--include-deps --fetch-missing-python --editable '
+    + '--system-site-packages --global --path --pypackages --force --verbose --quiet --help --version '
+    + '--no-cache --install-deps').split(' '),
+  ...'-f -e -v -q -h'.split(' '),
+]);
+
+interface OptionClass {
+  version?: string;
+  unknown?: boolean;
+  maybeValue?: boolean;
+  clusterFlag?: string;
+}
+type Classify = (word: string) => OptionClass;
+
+/**
+ * A `-abc` cluster of single-letter options is known when each letter is (up to a value-taking one).
+ * When the value-taking letter is the LAST one (`-qp 3.12`) its value may be the next word: read
+ * both ways to avoid losing a command candidate. An attached value ends the cluster.
+ */
+function shortCluster(word: string, known: ReadonlySet<string>, valueFlags: ReadonlySet<string>): OptionClass {
+  for (let n = 1; n < word.length; n++) {
+    const f = `-${word[n]}`;
+    if (!known.has(f)) return { unknown: true };
+    if (valueFlags.has(f)) return { clusterFlag: f, maybeValue: n === word.length - 1 };
+  }
+  return {};
+}
+
+function classifyPipx(word: string): OptionClass {
+  const flag = word.split('=')[0];
+  // `--editable` / `-e` is a switch on `pipx install`, but its path is what the project is: the word after it is read both ways.
+  if (flag === '--editable' || flag === '-e') return { maybeValue: true };
+  if (VERSION_FLAGS_PIP.has(flag) && PIPX_KNOWN.has(flag)) return { version: flag };
+  if (PIPX_KNOWN.has(flag)) return {};
+  if (/^-[^-]/.test(flag)) return shortCluster(flag, PIPX_KNOWN, VALUE_FLAGS_PIPX);
+  return { unknown: true };
+}
+
+function classifyPython(word: string): OptionClass {
+  const flag = word.split('=')[0];
+  if (VERSION_FLAGS_PIP.has(flag)) return { version: flag };
+  if (PY_KNOWN.has(flag)) return {};
+  if (/^-[^-]/.test(flag)) return shortCluster(flag, PY_KNOWN, VALUE_FLAGS_UV);
+  return { unknown: true };
+}
 
 interface Positionals {
   positionals: string[];
   /** Values given to -p/--package style flags. */
   packageFlags: string[];
   customIndex: boolean;
+  publicCount?: number;
   /** `-r file` style inputs the vetting cannot resolve. */
   fileInputs: boolean;
+  /** The first version-selection option seen (see {@link PackageRef.versionOption}). */
+  versionOption?: string;
 }
 
-function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, indexFlags: ReadonlySet<string>, pkgFlags: ReadonlySet<string>): Positionals {
+interface CollectOptions {
+  /** How an option word bears on version selection (see {@link PackageRef.versionOption}). */
+  classify?: Classify;
+  /** A runner stops at the first unambiguous command word. */
+  stopAtFirstPositional?: boolean;
+}
+
+function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, indexFlags: ReadonlySet<string>, pkgFlags: ReadonlySet<string>, opts: CollectOptions = {}): Positionals {
   const out: Positionals = { positionals: [], packageFlags: [], customIndex: false, fileInputs: false };
+  /** The previous word was an option that may or may not have taken this word as its value. */
+  let mayBeValue = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '--') { out.positionals.push(...args.slice(i + 1)); break; }
+    if (a === '--') {
+      // Runner form: only the word after `--` is the command; the rest are its arguments.
+      if (!opts.stopAtFirstPositional) out.positionals.push(...args.slice(i + 1));
+      else if (!out.packageFlags.length && i + 1 < args.length) out.positionals.push(args[i + 1]);
+      break;
+    }
+    const followsAmbiguous = mayBeValue;
+    mayBeValue = false;
     if (a.startsWith('-') && a !== '-') {
       const eq = a.indexOf('=');
       const flag = eq > 0 ? a.slice(0, eq) : a;
       const inlineValue = eq > 0 ? a.slice(eq + 1) : undefined;
-      if (indexFlags.has(flag)) out.customIndex = true;
+      const cls = opts.classify?.(a);
+      if (indexFlags.has(cls?.clusterFlag ?? flag)) out.customIndex = true;
+      if (cls?.version) out.versionOption ??= cls.version;
+      else if (cls?.unknown) out.versionOption ??= UNRECOGNISED_OPTION;
       if (flag === '-r' || flag === '--requirement' || flag === '-e' || flag === '--editable') out.fileInputs = true;
       if (pkgFlags.has(flag)) {
         const v = inlineValue ?? args[i + 1];
@@ -241,12 +394,41 @@ function collectArgs(args: readonly string[], valueFlags: ReadonlySet<string>, i
         if (inlineValue === undefined) i++;
         continue;
       }
-      // Short flag with attached value: -wfoo / -rreq.txt (only for the value-taking shorts).
-      if (inlineValue === undefined && valueFlags.has(flag)) i++;
+      // Without a selector keep conservative positional candidates. With one, the
+      // required value of a trailing cluster flag (e.g. -qp 3.11) cannot start the app.
+      const selectorValue = out.packageFlags.length && cls?.clusterFlag && cls.maybeValue;
+      if (inlineValue === undefined && (valueFlags.has(flag) || selectorValue)) i++;
+      else if (inlineValue === undefined && (cls?.unknown || cls?.maybeValue)) mayBeValue = true;
       continue;
     }
-    out.positionals.push(a);
+    // A runner's --from/--spec makes subsequent positionals program names, not packages.
+    // Keep earlier ambiguous candidates: the selector could be an argument to that program.
+    if (!opts.stopAtFirstPositional || !out.packageFlags.length) out.positionals.push(a);
+    if (opts.stopAtFirstPositional && !followsAmbiguous) break;
+    // This word may be the command even when a selector supplied its package.
+    if (opts.stopAtFirstPositional && !out.customIndex) out.publicCount = out.positionals.length + out.packageFlags.length;
   }
+  return out;
+}
+
+/** Skip option values before each verb, retaining index and version context. */
+interface PreVerb { at: number; preIndex: boolean; versionOption?: string }
+function scanPreVerb(args: readonly string[], valueFlags: ReadonlySet<string>, indexFlags: ReadonlySet<string>, classify: Classify, verbs: ReadonlySet<string>): PreVerb {
+  let i = 0;
+  const out: PreVerb = { at: -1, preIndex: false };
+  while (i < args.length && args[i].startsWith('-')) {
+    const flag = args[i].split('=')[0];
+    const cls = classify(args[i]);
+    if (indexFlags.has(cls.clusterFlag ?? flag)) out.preIndex = true;
+    if (cls.version) out.versionOption ??= cls.version;
+    else if (cls.unknown) out.versionOption ??= UNRECOGNISED_OPTION;
+    // Only ambiguous options defer to a possible verb. A known value may itself spell a verb.
+    const next = args[i + 1];
+    const takesNext = !args[i].includes('=') && next !== undefined && (valueFlags.has(flag)
+      || ((cls.unknown || cls.maybeValue) && !verbs.has(next) && !next.startsWith('-')));
+    i += takesNext ? 2 : 1;
+  }
+  out.at = i < args.length ? i : -1;
   return out;
 }
 
@@ -310,7 +492,7 @@ const MAX_DEPTH = 3;
 const INDEX_ENV = /^(?:npm_config_(?:[^=]*:)?registry|PIP_(?:EXTRA_)?INDEX_URL|PIP_FIND_LINKS|UV_(?:DEFAULT_|EXTRA_)?INDEX(?:_URL)?|UV_FIND_LINKS)=/i;
 
 /**
- * Package installs named by a shell command: npm/pnpm/yarn/bun add or install,
+ * Package installs named by a shell command: npm/pnpm/bun add or install, yarn add,
  * npx/bunx/pnpm dlx/yarn dlx/npm exec, pip/pip3 install (also `python -m pip`),
  * uv add / uv pip install / uvx / uv tool run|install, pipx install|run.
  *
@@ -347,7 +529,9 @@ export function parseInstallCommands(command: string, depth = 0): PackageRef[] {
       if (ci >= 0 && rest[ci + 1]) stmtRefs.push(...parseInstallCommands(rest[ci + 1], depth + 1));
     } else if (NPM_FAMILY.has(bin)) {
       stmtRefs.push(...parseNpmFamily(bin, rest));
-    } else if (bin === 'npx' || bin === 'bunx') {
+    } else if (bin === 'npx') {
+      stmtRefs.push(...parseNpxCli(rest));
+    } else if (bin === 'bunx') {
       stmtRefs.push(...parseNpx(bin, rest));
     } else if (/^pip\d*(?:\.\d+)?$/.test(bin)) {
       stmtRefs.push(...parsePip(bin, rest));
@@ -367,25 +551,144 @@ export function parseInstallCommands(command: string, depth = 0): PackageRef[] {
   return refs;
 }
 
-function npmRefs(installer: string, tokens: readonly string[], customIndex: boolean): PackageRef[] {
+/** What the options around a package name say about where and how it is resolved. */
+interface RefContext {
+  customIndex: boolean;
+  publicCount?: number;
+  versionOption?: string;
+  /** A registry option appeared on this invocation (any value, any spelling the installer's own parser reads). */
+  registryOption?: boolean;
+}
+
+/**
+ * Refs whose invocation carried a registry option, as the installer parser read it (not a second scan
+ * of the raw words). Kept off {@link PackageRef} so the exported shape is unchanged; refs are never copied.
+ */
+const REGISTRY_OPTION_REFS = new WeakSet<PackageRef>();
+
+/** Whether the invocation that produced `ref` carried a registry option, read by its own parser. Parsed refs only. */
+export function registryOptionSeen(ref: PackageRef): boolean {
+  return REGISTRY_OPTION_REFS.has(ref);
+}
+
+function npmRefs(installer: string, tokens: readonly string[], ctx: boolean | RefContext): PackageRef[] {
+  const { customIndex, versionOption, registryOption } = typeof ctx === 'boolean' ? { customIndex: ctx, versionOption: undefined, registryOption: ctx } : ctx;
   const out: PackageRef[] = [];
   for (const t of tokens) {
     const p = parseNpmSpecifier(t);
-    if (p) out.push({ ecosystem: 'npm', name: p.name, spec: p.spec, installer, ...(customIndex ? { customIndex } : {}) });
+    if (!p) continue;
+    const ref: PackageRef = { ecosystem: 'npm', name: p.name, spec: p.spec, installer, ...(customIndex ? { customIndex } : {}), ...(versionOption ? { versionOption } : {}) };
+    if (registryOption) REGISTRY_OPTION_REFS.add(ref);
+    out.push(ref);
   }
   return out;
 }
 
-function pyRefs(installer: string, tokens: readonly string[], customIndex: boolean, uvStyle = false): PackageRef[] {
+function pyRefs(installer: string, tokens: readonly string[], ctx: RefContext, uvStyle = false): PackageRef[] {
   const out: PackageRef[] = [];
-  for (const t of tokens) {
+  for (const [i, t] of tokens.entries()) {
     const p = uvStyle ? parseUvxSpecifier(t) : parsePythonRequirement(t);
-    if (p) out.push({ ecosystem: 'PyPI', name: p.name, spec: p.spec, installer, ...(customIndex ? { customIndex } : {}) });
+    if (p) out.push({ ecosystem: 'PyPI', name: p.name, spec: p.spec, installer, ...refFlags(ctx, i) });
   }
   return out;
+}
+
+function refFlags(ctx: RefContext, position: number): Pick<PackageRef, 'customIndex' | 'versionOption'> {
+  const customIndex = ctx.customIndex && position >= (ctx.publicCount ?? 0);
+  return { ...(customIndex ? { customIndex } : {}), ...(ctx.versionOption ? { versionOption: ctx.versionOption } : {}) };
+}
+
+/** Merge what was seen before the verb(s) with what the argument list itself carries. */
+function ctxOf(a: Positionals, ...pre: PreVerb[]): RefContext {
+  const preIndex = pre.some((p) => p.preIndex);
+  return {
+    customIndex: a.customIndex || preIndex,
+    publicCount: preIndex ? 0 : a.publicCount,
+    versionOption: pre.map((p) => p.versionOption).find(Boolean) ?? a.versionOption,
+  };
+}
+
+/**
+ * Whether a registry value replaces the public registry with another host: a URL whose host is not
+ * `registry.npmjs.org`. Any spelling of the public host (scheme, case, port, user, trailing dot or
+ * slashes) and any value that is not a URL (npm rejects it) leaves the install on the public path.
+ */
+function replacesPublicRegistry(value: string): boolean {
+  // npm accepts a --registry value only when the legacy parser finds a host (else it drops the value and
+  // uses the public registry); the request then goes to that href. Custom only when BOTH parsers agree on
+  // a non-empty, non-public host; any disagreement or parse failure stays on the (stricter) public path.
+  const hostOf = (get: () => string | null | undefined): string => { try { return (get() ?? '').toLowerCase().replace(/\.+$/, ''); } catch { return ''; } };
+  const trimmed = value.trim();
+  if (!hostOf(() => legacyUrlParse(trimmed).host)) return false;
+  const host = hostOf(() => new URL(trimmed).hostname);
+  // A hostless URL (`file:///x`) names no other host: it stays on the public path, which is looked up.
+  return host !== '' && host !== 'registry.npmjs.org';
+}
+
+/**
+ * Registry / version options on npm's own command line, and its `--package` values. The registry
+ * option (any spelling {@link parseNpmArgv} resolves to `registry`: `--reg`, a unique prefix) makes
+ * the install a custom-index one only when the value the LAST one took is a URL on another host.
+ */
+function npmContext(p: NpmArgv): RefContext & { packages: string[] } {
+  let customIndex = false;
+  let registryOption = false;
+  let selected: string | undefined;
+  let unknown = false;
+  const packages: string[] = [];
+  for (const o of p.options) {
+    if (!o.known) { unknown = true; continue; }
+    if (o.key === 'registry') registryOption = true;
+    // The FINAL occurrence decides: a negated (`--no-registry`) or empty one supplies no URL, so it is not custom.
+    if (o.key === 'registry') customIndex = !o.negated && !!o.value && replacesPublicRegistry(o.value);
+    if (NPM_VERSION_KEYS.has(o.key)) selected ??= `--${o.key}`;
+    if (o.key === 'package' && o.value) packages.push(o.value);
+  }
+  return { customIndex, registryOption, versionOption: selected ?? (unknown ? UNRECOGNISED_OPTION : undefined), packages };
+}
+
+/**
+ * The word(s) `npm exec` / `npx` may run as the command, from `remain[from]`. npm 10 reads an option
+ * it does not define as a switch, so the word after it is the command; an npm that defines it might
+ * read that word as its value, and then the next word is. Every such reading is returned and vetted.
+ */
+function commandCandidates(p: NpmArgv, from: number): string[] {
+  const out: string[] = [];
+  for (let i = from; i < p.remain.length; i++) {
+    out.push(p.remain[i]);
+    if (!p.afterUnknown.has(i)) break;
+  }
+  return out;
+}
+
+const NPM_RUNS = (cmd: string | undefined) => cmd === 'install' || cmd === 'install-test' || cmd === 'exec';
+
+/** `npm …`, read as npm reads it ({@link parseNpmArgv}): options anywhere before `--`, the command by npm's own aliases and prefixes. */
+function parseNpm(rest: readonly string[]): PackageRef[] {
+  const p = parseNpmArgv(rest);
+  let at = 0;
+  let cmd = npmCommand(p.remain[0]);
+  // An option npm does not define is a switch to npm 10 (the next word is the command); a newer npm might give it that word as a value.
+  if (!NPM_RUNS(cmd) && p.afterUnknown.has(0) && NPM_RUNS(npmCommand(p.remain[1]))) {
+    at = 1;
+    cmd = npmCommand(p.remain[1]);
+  }
+  if (!NPM_RUNS(cmd)) return [];
+  const ctx = npmContext(p);
+  // `npm exec` installs its --package values, else the command it is given.
+  if (cmd === 'exec') return npmRefs('npm exec', ctx.packages.length ? ctx.packages : commandCandidates(p, at + 1), ctx);
+  return npmRefs(`npm ${p.remain[at]}`, p.remain.slice(at + 1), ctx);
+}
+
+/** `npx …`: npx-cli puts `--` before the first positional, then npm exec reads the rest (see {@link npxArgv}). */
+function parseNpxCli(rest: readonly string[]): PackageRef[] {
+  const p = parseNpmArgv(['exec', ...npxArgv(rest)]);
+  const ctx = npmContext(p);
+  return npmRefs('npx', ctx.packages.length ? ctx.packages : commandCandidates(p, 1), ctx);
 }
 
 function parseNpmFamily(bin: string, rest: string[]): PackageRef[] {
+  if (bin === 'npm') return parseNpm(rest);
   // Find the subcommand: first non-flag word (yarn/pnpm `global add` tolerated).
   let i = 0;
   let preIndex = false;
@@ -400,21 +703,22 @@ function parseNpmFamily(bin: string, rest: string[]): PackageRef[] {
   if (verb === 'dlx') {
     return parseNpx(`${bin} dlx`, after, preIndex);
   }
-  if (bin === 'npm' && (verb === 'exec' || verb === 'x')) return parseNpx('npm exec', after, preIndex);
   if (!NPM_ADD_VERBS.has(verb)) return [];
   // `yarn install` / `pnpm install` / `npm ci` take no packages; `yarn add` does.
   if (bin === 'yarn' && verb !== 'add') return [];
   const a = collectArgs(after, VALUE_FLAGS_NPM, INDEX_FLAGS_NPM, new Set());
-  return npmRefs(`${bin} ${verb}`, a.positionals, a.customIndex || preIndex);
+  const seen = a.customIndex || preIndex; // the flag scan above and collectArgs record presence, not the value
+  return npmRefs(`${bin} ${verb}`, a.positionals, { customIndex: seen, registryOption: seen });
 }
 
 function parseNpx(installer: string, rest: string[], preIndex = false): PackageRef[] {
   const a = collectArgs(rest, VALUE_FLAGS_NPM, INDEX_FLAGS_NPM, new Set(['-p', '--package']));
-  const custom = a.customIndex || preIndex;
+  const seen = a.customIndex || preIndex;
+  const ctx = { customIndex: seen, registryOption: seen };
   // With -p/--package the positionals are the command to run, not packages.
-  if (a.packageFlags.length) return npmRefs(installer, a.packageFlags, custom);
+  if (a.packageFlags.length) return npmRefs(installer, a.packageFlags, ctx);
   // Everything after the first positional belongs to the executed command.
-  return a.positionals.length ? npmRefs(installer, [a.positionals[0]], custom) : [];
+  return a.positionals.length ? npmRefs(installer, [a.positionals[0]], ctx) : [];
 }
 
 function parsePip(bin: string, rest: string[]): PackageRef[] {
@@ -426,70 +730,73 @@ function parsePip(bin: string, rest: string[]): PackageRef[] {
   }
   if (!PIP_VERBS.has(rest[i] ?? '')) return [];
   const a = collectArgs(rest.slice(i + 1), VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set());
-  return pyRefs(`${bin} install`, a.positionals, a.customIndex || preIndex);
+  return pyRefs(`${bin} install`, a.positionals, { customIndex: a.customIndex || preIndex });
 }
 
-/** Index of the first non-flag word, skipping the values of value-taking flags; also reports an index flag seen before it. */
-function firstWord(args: readonly string[], valueFlags: ReadonlySet<string>, indexFlags: ReadonlySet<string>): { at: number; preIndex: boolean } {
-  let i = 0;
-  let preIndex = false;
-  while (i < args.length && args[i].startsWith('-')) {
-    if (indexFlags.has(args[i].split('=')[0])) preIndex = true;
-    i += valueFlags.has(args[i]) && !args[i].includes('=') ? 2 : 1;
-  }
-  return { at: i < args.length ? i : -1, preIndex };
+/** Index of the first non-flag word, skipping the values of value-taking flags; also reports index / version options seen before it. */
+function firstWord(args: readonly string[], verbs: ReadonlySet<string>): PreVerb {
+  return scanPreVerb(args, VALUE_FLAGS_UV, INDEX_FLAGS_PIP, classifyPython, verbs);
 }
+
+const UV_VERBS = new Set(['add', 'pip', 'tool']);
+const UV_SUB_VERBS = new Set(['install', 'run']);
 
 function parseUv(rest: string[]): PackageRef[] {
-  const first = firstWord(rest, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP);
+  const first = firstWord(rest, UV_VERBS);
   if (first.at < 0) return [];
   const verb = rest[first.at];
   const after = rest.slice(first.at + 1);
+  const pyCollect = (args: readonly string[]) => collectArgs(args, VALUE_FLAGS_UV, INDEX_FLAGS_PIP, new Set(), { classify: classifyPython });
   if (verb === 'add') {
-    const a = collectArgs(after, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set());
-    return pyRefs('uv add', a.positionals, a.customIndex || first.preIndex);
+    const a = pyCollect(after);
+    return pyRefs('uv add', a.positionals, ctxOf(a, first));
   }
   if (verb === 'pip') {
-    const sec = firstWord(after, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP);
+    const sec = firstWord(after, UV_SUB_VERBS);
     if (sec.at >= 0 && after[sec.at] === 'install') {
-      const a = collectArgs(after.slice(sec.at + 1), VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set());
-      return pyRefs('uv pip install', a.positionals, a.customIndex || first.preIndex || sec.preIndex);
+      const a = pyCollect(after.slice(sec.at + 1));
+      return pyRefs('uv pip install', a.positionals, ctxOf(a, first, sec));
     }
     return [];
   }
   if (verb === 'tool') {
-    const sec = firstWord(after, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP);
-    const pre = first.preIndex || sec.preIndex;
-    if (sec.at >= 0 && after[sec.at] === 'run') return parseUvx('uv tool run', after.slice(sec.at + 1), pre);
+    const sec = firstWord(after, UV_SUB_VERBS);
+    if (sec.at >= 0 && after[sec.at] === 'run') return parseUvx('uv tool run', after.slice(sec.at + 1), [first, sec]);
     if (sec.at >= 0 && after[sec.at] === 'install') {
-      const a = collectArgs(after.slice(sec.at + 1), VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set());
-      return pyRefs('uv tool install', a.positionals, a.customIndex || pre, true);
+      const a = pyCollect(after.slice(sec.at + 1));
+      return pyRefs('uv tool install', a.positionals, ctxOf(a, first, sec), true);
     }
   }
   return [];
 }
 
-function parseUvx(installer: string, rest: string[], preIndex = false): PackageRef[] {
-  const a = collectArgs(rest, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set(['--from']));
-  const custom = a.customIndex || preIndex;
-  if (a.packageFlags.length) return pyRefs(installer, a.packageFlags, custom, true);
-  return a.positionals.length ? pyRefs(installer, [a.positionals[0]], custom, true) : [];
+function runnerRefs(installer: string, a: Positionals, pre: PreVerb[], uvStyle = false): PackageRef[] {
+  const ctx = ctxOf(a, ...pre);
+  const tokens = [...a.positionals, ...a.packageFlags];
+  // If the possible command was an option value, its selectors also use the later index.
+  if (ctx.customIndex && ctx.publicCount) tokens.push(...tokens.slice(a.positionals.length, ctx.publicCount));
+  return pyRefs(installer, tokens, ctx, uvStyle);
 }
 
+function parseUvx(installer: string, rest: string[], pre: PreVerb[] = []): PackageRef[] {
+  const a = collectArgs(rest, VALUE_FLAGS_UV, INDEX_FLAGS_PIP, new Set(['--from']), { classify: classifyPython, stopAtFirstPositional: true });
+  return runnerRefs(installer, a, pre, true);
+}
+
+const PIPX_VERBS = new Set(['install', 'run']);
+
 function parsePipx(rest: string[]): PackageRef[] {
-  const f = firstWord(rest, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP);
+  const f = scanPreVerb(rest, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, classifyPipx, PIPX_VERBS);
   if (f.at < 0) return [];
   const verb = rest[f.at];
   const after = rest.slice(f.at + 1);
   if (verb === 'install') {
-    const a = collectArgs(after, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set());
-    return pyRefs('pipx install', a.positionals.slice(0, 1), a.customIndex || f.preIndex);
+    const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(), { classify: classifyPipx });
+    return pyRefs('pipx install', a.positionals, ctxOf(a, f));
   }
   if (verb === 'run') {
-    const a = collectArgs(after, VALUE_FLAGS_PIP, INDEX_FLAGS_PIP, new Set(['--spec']));
-    const custom = a.customIndex || f.preIndex;
-    if (a.packageFlags.length) return pyRefs('pipx run', a.packageFlags, custom);
-    return a.positionals.length ? pyRefs('pipx run', [a.positionals[0]], custom) : [];
+    const a = collectArgs(after, VALUE_FLAGS_PIPX, INDEX_FLAGS_PIPX, new Set(['--spec']), { classify: classifyPipx, stopAtFirstPositional: true });
+    return runnerRefs('pipx run', a, [f]);
   }
   return [];
 }
@@ -520,7 +827,7 @@ interface CacheEntry {
   hooks: string[];
   sdistOnly: boolean;
 }
-interface CacheFile { v: 1; entries: Record<string, CacheEntry> }
+interface CacheFile { v: 1; entries: Record<string, CacheEntry>; discardedInvalidRows?: boolean }
 
 function stateDir(opts: VetOptions): string {
   return opts.stateDir ?? path.join(os.homedir(), '.shieldcortex', 'state');
@@ -528,34 +835,195 @@ function stateDir(opts: VetOptions): string {
 function cachePath(opts: VetOptions): string {
   return path.join(stateDir(opts), 'package-vetting-cache.json');
 }
+function cacheIdentity(opts: VetOptions): string | null {
+  try { return path.join(fs.realpathSync.native(path.resolve(stateDir(opts))), 'package-vetting-cache.json'); }
+  catch { return null; }
+}
 const cacheKey = (eco: Ecosystem, name: string, version: string) => `${eco}@${name}@${version}`;
 
+/** Cache JSON is untrusted: one damaged row must not abort vetting of its siblings. */
+function isCacheEntry(value: unknown): value is CacheEntry {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const e = value as Partial<CacheEntry>;
+  return typeof e.at === 'number' && Number.isFinite(e.at) && e.at >= 0
+    && (e.ecosystem === 'npm' || e.ecosystem === 'PyPI')
+    && typeof e.name === 'string' && e.name.length > 0
+    && typeof e.version === 'string' && isSafeVersion(e.version)
+    && (e.publishedAt === undefined || typeof e.publishedAt === 'string')
+    && Array.isArray(e.osvIds) && e.osvIds.every((id) => typeof id === 'string')
+    && Array.isArray(e.hooks) && e.hooks.every((hook) => typeof hook === 'string')
+    && typeof e.sdistOnly === 'boolean';
+}
+
 function readCache(opts: VetOptions): CacheFile {
+  let fd: number | undefined;
   try {
-    const st = fs.lstatSync(cachePath(opts));
+    // Open the file itself without following a symlink. Stat and read the same
+    // descriptor, so a path swap between those operations cannot select another file.
+    fd = fs.openSync(cachePath(opts), fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
+    const st = fs.fstatSync(fd);
     if (!st.isFile() || st.size > 4_000_000) return { v: 1, entries: {} };
-    const parsed = JSON.parse(fs.readFileSync(cachePath(opts), 'utf-8')) as CacheFile;
-    if (parsed?.v === 1 && parsed.entries && typeof parsed.entries === 'object') return parsed;
+    const parsed = JSON.parse(fs.readFileSync(fd, 'utf-8'));
+    if (parsed?.v === 1 && parsed.entries && typeof parsed.entries === 'object' && !Array.isArray(parsed.entries)) {
+      const entries: Record<string, CacheEntry> = Object.create(null);
+      let discardedInvalidRows = false;
+      for (const [key, entry] of Object.entries(parsed.entries)) {
+        if (isCacheEntry(entry) && key === cacheKey(entry.ecosystem, entry.name, entry.version)) entries[key] = entry;
+        else discardedInvalidRows = true;
+      }
+      return { v: 1, entries, discardedInvalidRows };
+    }
   } catch { /* absent or corrupt: start empty */ }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
   return { v: 1, entries: {} };
 }
 
-function writeCache(opts: VetOptions, file: CacheFile, nowMs: number, ttlMs: number): void {
+/**
+ * What one `vetPackages` call changed in the cache: a record to set, or an
+ * eviction (a fresh clean answer for a version that had a record). A call
+ * writes these, not its start-of-call copy of the file: other checks run at
+ * the same time (the agent-config watch checks every changed file together)
+ * and each has records of its own to keep.
+ *
+ * An eviction carries the record its check saw (`at` and ids). It removes that
+ * record and no other: see `writeCache`.
+ */
+type CacheChange = { set: CacheEntry } | { evict: Pick<CacheEntry, 'at' | 'osvIds'> };
+type CacheChanges = Map<string, CacheChange>;
+
+/**
+ * Per cache file, the order in which this process wrote each record. A check
+ * notes the counter when it reads the file; a record numbered above that was
+ * written after the check started. This settles the one case the record
+ * compare cannot: a rewrite with the same time and ids as the record it
+ * replaced. Entries leave with their record.
+ */
+let cacheWriteSeq = 0;
+const cacheSetSeq = new Map<string, Map<string, number>>();
+const STALE_CACHE_LOCK_MS = 30_000;
+
+function sameInode(a: fs.Stats, b: fs.Stats): boolean { return a.dev === b.dev && a.ino === b.ino; }
+
+/** Reclaim only an old lock whose recorded owner is dead. */
+export function reclaimStaleCacheLock(lockPath: string): boolean {
+  let fd: number | undefined;
+  let guard: number | undefined;
+  let guardInode: fs.Stats | undefined;
+  const guardPath = `${lockPath}.recovery`;
   try {
-    const entries: Record<string, CacheEntry> = {};
-    for (const [k, e] of Object.entries(file.entries)) if (nowMs - e.at < ttlMs) entries[k] = e;
+    // Only one reclaimer may inspect and unlink this path at a time. Without
+    // this guard, two inspectors can both accept the old inode; one can unlink
+    // a new writer's lock after the other has removed the stale one.
+    guard = fs.openSync(guardPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, 0o600);
+    guardInode = fs.fstatSync(guard);
+    fd = fs.openSync(lockPath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
+    const held = fs.fstatSync(fd);
+    if (!held.isFile() || Date.now() - held.mtimeMs < STALE_CACHE_LOCK_MS) return false;
+    const raw = fs.readFileSync(fd, 'utf8');
+    let pid: unknown;
+    try { pid = JSON.parse(raw).pid; } catch { return false; }
+    // An ownerless/invalid lock cannot be distinguished from a paused live
+    // writer between O_EXCL and its owner write. Leave it in place.
+    if (!Number.isSafeInteger(pid) || (pid as number) <= 0) return false;
+    try { process.kill(pid as number, 0); return false; }
+    catch (err) { if ((err as NodeJS.ErrnoException).code !== 'ESRCH') return false; }
+    // Do not unlink a path that was replaced while inspecting the owner.
+    if (!sameInode(held, fs.lstatSync(lockPath))) return false;
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch { return false; }
+  finally {
+    if (fd !== undefined) fs.closeSync(fd);
+    if (guard !== undefined) {
+      fs.closeSync(guard);
+      try { if (guardInode && sameInode(guardInode, fs.lstatSync(guardPath))) fs.unlinkSync(guardPath); }
+      catch { /* a replaced guard belongs to another reclaimer */ }
+    }
+  }
+}
+
+/** True when `onDisk` is the record an eviction saw: same time, same ids. A record in any other shape never is. */
+function isRecordSeen(onDisk: unknown, seen: Pick<CacheEntry, 'at' | 'osvIds'>): boolean {
+  const e = onDisk as Partial<CacheEntry> | null | undefined;
+  return !!e && e.at === seen.at && Array.isArray(e.osvIds) && e.osvIds.length === seen.osvIds.length
+    && e.osvIds.every((id, i) => id === seen.osvIds[i]);
+}
+
+/**
+ * Re-read the cache file, apply this call's changes on top, drop expired
+ * records, write. All of it is synchronous, with no `await` between the read
+ * and the rename, so two checks in one process cannot interleave here and the
+ * second writer always starts from what the first one wrote.
+ *
+ * An eviction deletes only when the record now on disk is still the one its
+ * check saw, and was not written by this process after that check started
+ * (`startSeq`). So a clean answer cannot remove a record that another check,
+ * running at the same time, wrote from a malicious answer for the same
+ * version, whichever of the two finishes last. A clean check that starts
+ * after that write sees the new record and evicts it as before.
+ */
+function writeCache(opts: VetOptions, changes: CacheChanges, nowMs: number, ttlMs: number, startSeq: number, startIdentity: string | null): void {
+  let lock: number | undefined;
+  let lockInode: fs.Stats | undefined;
+  let lockPath: string | undefined;
+  let tmp: string | undefined;
+  try {
+    const file = cachePath(opts);
     const dir = stateDir(opts);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmp = path.join(dir, `.package-vetting-cache.${process.pid}.${Date.now()}.tmp`);
-    fs.writeFileSync(tmp, JSON.stringify({ v: 1, entries }), { mode: 0o600 });
+    const identity = cacheIdentity(opts);
+    if (identity === null) return;
+    // Coordinate separate processes as well as concurrent calls in this process.
+    // A bounded lock failure leaves the current verdict intact; the cache is optional.
+    lockPath = `${file}.lock`;
+    const deadline = Date.now() + 250;
+    for (;;) {
+      try {
+        lock = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, 0o600);
+        lockInode = fs.fstatSync(lock);
+        fs.writeSync(lock, JSON.stringify({ pid: process.pid }));
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST' || Date.now() >= deadline) return;
+        if (reclaimStaleCacheLock(lockPath)) continue;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+      }
+    }
+    const seqs = cacheSetSeq.get(identity) ?? new Map<string, number>();
+    const merged = readCache(opts).entries;
+    const written: string[] = [];
+    for (const [k, c] of changes) {
+      if ('set' in c) { merged[k] = c.set; written.push(k); }
+      // An unresolved start read no record; a changed directory must not evict its replacement.
+      else if (startIdentity !== null && startIdentity === identity && isRecordSeen(merged[k], c.evict) && (seqs.get(k) ?? 0) <= startSeq) delete merged[k];
+    }
+    const entries: Record<string, CacheEntry> = {};
+    for (const [k, e] of Object.entries(merged)) if (nowMs - e.at < ttlMs) entries[k] = e;
+    tmp = path.join(dir, `.package-vetting-cache.${randomUUID()}.tmp`);
+    fs.writeFileSync(tmp, JSON.stringify({ v: 1, entries }), { mode: 0o600, flag: 'wx' });
     fs.chmodSync(tmp, 0o600);
-    fs.renameSync(tmp, cachePath(opts));
+    fs.renameSync(tmp, file);
+    tmp = undefined;
+    // Only now is the file what this call wrote: number its records, forget the ones that left.
+    for (const k of written) seqs.set(k, ++cacheWriteSeq);
+    for (const k of [...seqs.keys()]) if (!(k in entries)) seqs.delete(k);
+    if (seqs.size > 0) cacheSetSeq.set(identity, seqs);
+    else cacheSetSeq.delete(identity);
   } catch { /* the cache is an optimisation; never fail a vet over it */ }
+  finally {
+    if (tmp) { try { fs.unlinkSync(tmp); } catch { /* already gone */ } }
+    if (lock !== undefined) {
+      fs.closeSync(lock);
+      try { if (lockInode && lockPath && sameInode(lockInode, fs.lstatSync(lockPath))) fs.unlinkSync(lockPath); }
+      catch { /* already gone or replaced */ }
+    }
+  }
 }
 
 /** A cached, unexpired `MAL-` hit that applies to this request, or null. */
 function cachedMaliciousFor(ref: PackageRef, cache: CacheFile, nowMs: number, ttlMs: number): CacheEntry | null {
   for (const e of Object.values(cache.entries)) {
+    if (!isCacheEntry(e)) continue;
     if (e.ecosystem !== ref.ecosystem || e.name !== ref.name || nowMs - e.at >= ttlMs) continue;
     if (!e.osvIds.some((id) => id.startsWith('MAL-'))) continue;
     if (specCouldResolveTo(ref, e.version)) return e;
@@ -568,6 +1036,7 @@ function specCouldResolveTo(ref: PackageRef, version: string): boolean {
   const spec = ref.spec;
   if (!spec) return true;
   if (ref.ecosystem === 'npm') {
+    if (!semver.valid(version)) return true; // The writer can cache a dist-tag target that semver cannot compare.
     if (semver.valid(spec)) return semver.eq(spec, version);
     if (semver.validRange(spec)) return semver.satisfies(version, spec, { includePrerelease: true });
     return true; // dist-tag: cannot tell which version it points at
@@ -630,16 +1099,21 @@ class Unchecked extends Error {}
 interface Facts {
   version: string;
   publishedAt?: string;
+  ageUncheckedReason?: string;
   hooks: string[];
   sdistOnly: boolean;
+  /** npm: the selection depends on the installing npm's `engines.npm` check (see {@link PackageVet.npmEngineDependent}). */
+  npmEngineDependent?: boolean;
 }
 
-const NPM_HOOKS = ['preinstall', 'install', 'postinstall', 'prepare'];
+// Registry tarballs run install lifecycle hooks; prepare runs for local/git
+// sources, not for a normal registry tarball install.
+const NPM_HOOKS = ['preinstall', 'install', 'postinstall'];
 
-async function getJson(fetchImpl: FetchLike, url: string, signal: AbortSignal): Promise<unknown> {
+async function getJson(fetchImpl: FetchLike, url: string, signal: AbortSignal, accept = 'application/json'): Promise<unknown> {
   let res;
   try {
-    res = await fetchImpl(url, { headers: { accept: 'application/json', 'user-agent': 'shieldcortex-package-vetting' }, signal });
+    res = await fetchImpl(url, { headers: { accept, 'user-agent': 'shieldcortex-package-vetting' }, signal });
   } catch (err) {
     throw new Unchecked(signal.aborted ? 'timed out' : `network error (${errClass(err)})`);
   }
@@ -660,24 +1134,127 @@ function errClass(err: unknown): string {
 
 const obj = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {});
 
-async function resolveNpm(ref: PackageRef, fetchImpl: FetchLike, signal: AbortSignal): Promise<Facts> {
+const NPM_TIME_LIMIT = 'publication time lookup limit reached (one full npm metadata request per command)';
+const NPM_RESOLUTION_LIMIT = 'version resolution metadata lookup limit reached (one full npm metadata request per command)';
+
+async function fullNpmMetadata(base: string, fetchImpl: FetchLike, signal: AbortSignal, allowance: { remaining: number }, limitReason = NPM_TIME_LIMIT): Promise<Record<string, unknown>> {
+  if (allowance.remaining <= 0) throw new Unchecked(limitReason);
+  // Consume before awaiting: concurrent package lookups share this allowance.
+  allowance.remaining--;
+  return obj(await getJson(fetchImpl, base, signal));
+}
+
+async function fillNpmAge(facts: Facts, doc: Record<string, unknown> | undefined, base: string, fetchImpl: FetchLike, signal: AbortSignal, allowance: { remaining: number }, checkAge: boolean): Promise<void> {
+  if (!checkAge) return;
+  if (facts.publishedAt && Number.isFinite(Date.parse(facts.publishedAt))) return;
+  facts.publishedAt = undefined;
+  try {
+    const metadata = doc ?? await fullNpmMetadata(base, fetchImpl, signal, allowance);
+    const published = obj(metadata.time)[facts.version];
+    if (typeof published === 'string' && Number.isFinite(Date.parse(published))) facts.publishedAt = published;
+    else facts.ageUncheckedReason = 'publication time absent from registry metadata';
+  } catch (err) {
+    facts.ageUncheckedReason = err instanceof Unchecked ? (err.message === NPM_TIME_LIMIT ? NPM_TIME_LIMIT : `publication time lookup failed: ${err.message}`) : 'publication time lookup failed';
+  }
+}
+
+async function resolveNpm(ref: PackageRef, fetchImpl: FetchLike, signal: AbortSignal, allowance: { remaining: number }, checkAge: boolean): Promise<Facts> {
   const enc = ref.name.startsWith('@') ? `@${encodeURIComponent(ref.name.slice(1))}` : encodeURIComponent(ref.name);
-  const doc = obj(await getJson(fetchImpl, `https://registry.npmjs.org/${enc}`, signal));
+  const base = `https://registry.npmjs.org/${enc}`;
+  const spec = ref.spec ?? 'latest';
+  // Exact pins need one small manifest. Age uses the shared full-metadata allowance.
+  if (semver.valid(spec)) {
+    const version = semver.valid(spec)!;
+    const manifest = obj(await getJson(fetchImpl, `${base}/${encodeURIComponent(version)}`, signal));
+    if (manifest.version !== version) throw new Unchecked('registry returned a different version');
+    const facts = npmFacts(version, manifest);
+    await fillNpmAge(facts, undefined, base, fetchImpl, signal, allowance, checkAge);
+    return facts;
+  }
+  // install-v1 retains dist-tags and version manifests, but normally has no time map.
+  let doc = obj(await getJson(fetchImpl, base, signal, 'application/vnd.npm.install-v1+json'));
+  let pick = npmVersion(doc, spec, ref.spec !== null);
+  let fullDoc: Record<string, unknown> | undefined;
+  if (!pick.version || !obj(doc.versions)[pick.version]) {
+    doc = await fullNpmMetadata(base, fetchImpl, signal, allowance, NPM_RESOLUTION_LIMIT);
+    fullDoc = doc;
+    pick = npmVersion(doc, spec, ref.spec !== null);
+  }
+  const version = pick.version;
+  if (!version || !obj(doc.versions)[version]) throw new Unchecked('could not resolve the requested version to a published version');
+  if (!isSafeVersion(version)) throw new Unchecked('registry returned an unrecognisable version');
+  const facts = npmFacts(version, obj(obj(doc.versions)[version]), obj(doc.time)[version]);
+  if (pick.npmEngineDependent) facts.npmEngineDependent = true;
+  await fillNpmAge(facts, fullDoc, base, fetchImpl, signal, allowance, checkAge);
+  return facts;
+}
+
+/**
+ * The version npm-pick-manifest would select. `engines.node` is judged against this
+ * process's Node, which may differ from the installer's. `engines.npm` cannot be judged
+ * (the installing npm's version is unknown), so the pick treats it as satisfied and
+ * reports `npmEngineDependent` when the installing npm rejecting the selected manifest
+ * would change the pick. An explicitly requested tag is exact, as in npm.
+ */
+function npmVersion(doc: Record<string, unknown>, spec: string, explicitTag: boolean): { version?: string; npmEngineDependent?: boolean } {
+  const tags = obj(doc['dist-tags']);
+  // An explicitly requested tag is exact, including a deprecated release.
+  if (explicitTag && typeof tags[spec] === 'string') return { version: tags[spec] as string };
+  const version = npmPick(doc, spec, explicitTag);
+  if (!version) return {};
+  const npmRange = obj(obj(obj(doc.versions)[version]).engines).npm;
+  if (typeof npmRange !== 'string') return { version };
+  // What npm picks if the installing npm does not satisfy the selected manifest's engines.npm.
+  const alternative = npmPick(doc, spec, explicitTag, version);
+  return alternative !== undefined && alternative !== version ? { version, npmEngineDependent: true } : { version };
+}
+
+function npmPick(doc: Record<string, unknown>, spec: string, explicitTag: boolean, npmRejected?: string): string | undefined {
   const versions = obj(doc.versions);
   const tags = obj(doc['dist-tags']);
-  const spec = ref.spec ?? 'latest';
-  let version: string | undefined;
-  if (typeof tags[spec] === 'string') version = tags[spec] as string;
-  else if (semver.valid(spec)) version = semver.valid(spec)!;
-  else if (semver.validRange(spec)) version = semver.maxSatisfying(Object.keys(versions), spec) ?? undefined;
-  if (!version || !versions[version]) throw new Unchecked('could not resolve the requested version to a published version');
-  if (!isSafeVersion(version)) throw new Unchecked('registry returned an unrecognisable version');
-  const manifest = obj(versions[version]);
+  const range = semver.validRange(spec);
+  if (!range && spec !== 'latest') return undefined;
+  const wanted = range ?? '*';
+  // npm-pick-manifest takes dist-tags.latest without a range test when the spec is
+  // bare (the implicit default tag) or the literal `*`, so a prerelease latest qualifies.
+  const anyLatest = spec === '*' || (spec === 'latest' && !explicitTag);
+  const engineOk = (version: string, manifest: Record<string, unknown>) => {
+    if (version === npmRejected) return false;
+    const node = obj(manifest.engines).node;
+    if (typeof node !== 'string') return true;
+    try { return semver.satisfies(process.version, node, { includePrerelease: true, loose: true }); }
+    catch { return false; }
+  };
+  const preferred = (version: string) => {
+    const manifest = obj(versions[version]);
+    return !!versions[version] && !manifest.deprecated && engineOk(version, manifest);
+  };
+  const latest = tags.latest;
+  const latestInRange = typeof latest === 'string' && semver.valid(latest) !== null
+    && (anyLatest || semver.satisfies(latest, wanted, { loose: true }));
+  // Keep the registry's opaque latest target when no semver candidate exists:
+  // the cache must still protect non-semver registry records during an outage.
+  if (spec === 'latest' && typeof latest === 'string' && !semver.valid(latest) && versions[latest]) return latest;
+  if (latestInRange && !versions[latest as string]) return latest as string;
+  if (latestInRange && preferred(latest as string)) return latest as string;
+  const candidates = Object.keys(versions).filter((v) => semver.satisfies(v, wanted, { loose: true }));
+  // Match npm-pick-manifest's fallback ordering: healthy, engine-compatible,
+  // non-deprecated, then highest semver. A result is still returned when every
+  // candidate is deprecated or incompatible, as npm itself does.
+  candidates.sort((a, b) => {
+    const ma = obj(versions[a]); const mb = obj(versions[b]);
+    const ea = Number(engineOk(a, ma)); const eb = Number(engineOk(b, mb));
+    const da = Number(!ma.deprecated); const db = Number(!mb.deprecated);
+    return (db * eb - da * ea) || (eb - ea) || (db - da) || semver.rcompare(a, b, true);
+  });
+  return candidates[0];
+}
+
+function npmFacts(version: string, manifest: Record<string, unknown>, published?: unknown): Facts {
   const scripts = obj(manifest.scripts);
   const hooks = NPM_HOOKS.filter((h) => typeof scripts[h] === 'string' && (scripts[h] as string).trim() !== '');
   // A manifest can also flag install scripts without listing them (registry-computed).
   if (!hooks.length && manifest.hasInstallScript === true) hooks.push('install');
-  const published = obj(doc.time)[version];
   return { version, publishedAt: typeof published === 'string' ? published : undefined, hooks, sdistOnly: false };
 }
 
@@ -727,21 +1304,79 @@ async function queryOsv(ref: PackageRef, version: string, fetchImpl: FetchLike, 
     throw new Unchecked(signal.aborted ? 'timed out' : `OSV unreachable (${errClass(err)})`);
   }
   if (!res.ok) throw new Unchecked(`OSV answered HTTP ${res.status}`);
-  let body: Record<string, unknown>;
-  try { body = obj(await res.json()); } catch { throw new Unchecked('OSV answer was not valid JSON'); }
-  const vulns = Array.isArray(body.vulns) ? body.vulns : [];
-  const ids: string[] = [];
-  for (const v of vulns) {
-    const o = obj(v);
-    if (o.withdrawn) continue;
-    if (typeof o.id === 'string' && OSV_ID.test(o.id)) ids.push(o.id);
-    // A record filed under another id (GHSA-…, PYSEC-…) can carry the MAL- id as an alias.
-    if (Array.isArray(o.aliases)) for (const a of o.aliases) if (typeof a === 'string' && a.startsWith('MAL-') && OSV_ID.test(a)) ids.push(a);
-  }
-  return [...new Set(ids)];
+  let body: unknown;
+  try { body = await res.json(); } catch { throw new Unchecked('OSV answer was not valid JSON'); }
+  const answer = readOsvResult(body, { aliases: true, skipWithdrawn: true });
+  // A malformed answer is never a clean one (it would be final for this version and evict a
+  // cached MAL- hit). It still counts when a well-formed entry in it names a MAL- id.
+  if (!answer.complete && !answer.ids.some(isMalId)) throw new Unchecked('OSV answer was not in the expected shape');
+  return answer.ids;
 }
 
 const OSV_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{2,60}$/;
+const isMalId = (id: string) => id.startsWith('MAL-');
+/** Keys an OSV result object carries (`/v1/query` answer, `/v1/querybatch` element). Anything else is not that answer. */
+const OSV_RESULT_KEYS = new Set(['vulns', 'next_page_token']);
+/**
+ * OSV `timestamp`: an RFC 3339 date-time (§5.6), each field in its §5.7 range: hour 00–23,
+ * minute and second 00–59 (a leap second is refused, as Date.parse refuses it), offset hour
+ * 00–23 and minute 00–59. The day is checked against its month below. Date.parse alone is
+ * not a validator: it rolls 30 February over to 2 March and reads hour 24 as the next midnight.
+ */
+const OSV_TIMESTAMP = /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i;
+const isLeapYear = (y: number) => y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+const daysInMonth = (y: number, m: number) => (m === 2 ? (isLeapYear(y) ? 29 : 28) : m === 4 || m === 6 || m === 9 || m === 11 ? 30 : 31);
+function isOsvTimestamp(v: unknown): v is string {
+  if (typeof v !== 'string') return false;
+  const m = v.match(OSV_TIMESTAMP);
+  return !!m && Number(m[3]) <= daysInMonth(Number(m[1]), Number(m[2])) && Number.isFinite(Date.parse(v));
+}
+
+/**
+ * One OSV vulnerability entry, validated on every field this check reads: `id`
+ * a well-formed id string, `withdrawn` (when present) a date-time string,
+ * `aliases` (when present) a list of strings. Null when any is malformed: a
+ * malformed field can neither withdraw a record nor be read past.
+ */
+function readOsvEntry(v: unknown): { id: string; withdrawn: boolean; aliases: string[] } | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  if (typeof o.id !== 'string' || !OSV_ID.test(o.id)) return null;
+  if (o.withdrawn !== undefined && !isOsvTimestamp(o.withdrawn)) return null;
+  if (o.aliases !== undefined && (!Array.isArray(o.aliases) || !o.aliases.every((a) => typeof a === 'string'))) return null;
+  return { id: o.id, withdrawn: o.withdrawn !== undefined, aliases: (o.aliases as string[] | undefined) ?? [] };
+}
+
+/**
+ * One OSV result object, validated: `{}` or `{ vulns: [ { id, … }, … ] }`, as
+ * `/v1/query` returns it and as each element of a `/v1/querybatch` `results`
+ * array is. `complete` is false — the answer may not be read as clean — when
+ * it is not a plain object, carries a key OSV's answer does not have (an error
+ * shape, `results`, anything else), has a `vulns` that is not an array, holds
+ * an entry that fails {@link readOsvEntry}, or says there are more pages to
+ * fetch. Ids of the well-formed entries are returned either way, so a
+ * malformed answer can still prove a package malicious, but never prove it
+ * clean; a malformed entry contributes nothing (not even a withdrawal).
+ */
+function readOsvResult(result: unknown, opts: { aliases: boolean; skipWithdrawn: boolean }): { ids: string[]; complete: boolean } {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return { ids: [], complete: false };
+  const r = result as Record<string, unknown>;
+  let complete = Object.keys(r).every((k) => OSV_RESULT_KEYS.has(k));
+  if (r.next_page_token !== undefined && r.next_page_token !== '') complete = false;
+  if (r.vulns === undefined) return { ids: [], complete };
+  if (!Array.isArray(r.vulns)) return { ids: [], complete: false };
+  const ids: string[] = [];
+  for (const v of r.vulns) {
+    const e = readOsvEntry(v);
+    if (!e) { complete = false; continue; }
+    if (opts.skipWithdrawn && e.withdrawn) continue;
+    ids.push(e.id);
+    // A record filed under another id (GHSA-…, PYSEC-…) can carry the MAL- id as an alias.
+    if (opts.aliases) for (const a of e.aliases) if (isMalId(a) && OSV_ID.test(a)) ids.push(a);
+  }
+  return { ids: [...new Set(ids)], complete };
+}
+
 const MAX_BATCH = 500;
 const MAX_ALIAS_LOOKUPS = 6;
 
@@ -754,8 +1389,9 @@ const MAX_ALIAS_LOOKUPS = 6;
  * that only affect OTHER versions (a name-only hit is a reason to look, not a
  * verdict; `vetPackages` resolves it).
  *
- * Returns ids per query index; `null` for a query whose chunk failed or whose
- * answer did not line up with the chunk (never an empty clean answer).
+ * Returns ids per query index; `null` for a query whose chunk failed, whose
+ * answer did not line up with the chunk, or whose own result was malformed
+ * and named no `MAL-` id (never an empty clean answer).
  *
  * The batch answer carries ids only, never aliases, so the (few) non-MAL ids it
  * returns are fetched individually to see whether one is an alias of a `MAL-`
@@ -789,7 +1425,7 @@ async function queryOsvChunk(
   fetchImpl: FetchLike,
   signal: AbortSignal,
   budget: { aliasLookups: number },
-): Promise<string[][] | null> {
+): Promise<Array<string[] | null> | null> {
   try {
     const res = await fetchImpl('https://api.osv.dev/v1/querybatch', {
       method: 'POST',
@@ -800,15 +1436,20 @@ async function queryOsvChunk(
       signal,
     });
     if (!res.ok) return null;
-    const results = obj(await res.json()).results;
+    const body: unknown = await res.json();
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+    const results = (body as Record<string, unknown>).results;
     if (!Array.isArray(results) || results.length !== slice.length) return null;
-    const out: string[][] = slice.map(() => []);
+    // Anything beside `results` (an error key, a page token, an unknown key) means the envelope
+    // is not the answer this check reads: no result in it is clean, though a well-formed MAL-
+    // entry at its own query's index still counts.
+    const envelopeComplete = Object.keys(body).every((k) => k === 'results');
+    const out: Array<string[] | null> = slice.map(() => null);
     for (let i = 0; i < slice.length; i++) {
-      const vulns = Array.isArray(obj(results[i]).vulns) ? obj(results[i]).vulns as unknown[] : [];
+      const read = readOsvResult(results[i], { aliases: false, skipWithdrawn: false });
+      const answer = { ids: read.ids, complete: read.complete && envelopeComplete };
       const ids: string[] = [];
-      for (const v of vulns) {
-        const id = obj(v).id;
-        if (typeof id !== 'string' || !OSV_ID.test(id)) continue;
+      for (const id of answer.ids) {
         ids.push(id);
         if (!id.startsWith('MAL-') && budget.aliasLookups < MAX_ALIAS_LOOKUPS) {
           budget.aliasLookups++;
@@ -821,7 +1462,8 @@ async function queryOsvChunk(
           } catch { /* alias enrichment is best-effort */ }
         }
       }
-      out[i] = [...new Set(ids)];
+      // A malformed result is unavailable for this query (never clean) unless it still names a MAL- id.
+      out[i] = answer.complete || ids.some(isMalId) ? [...new Set(ids)] : null;
     }
     return out;
   } catch {
@@ -885,7 +1527,11 @@ function buildFindings(v: Omit<PackageVet, 'findings'>, minAgeDays: number, nowM
   if (v.status === 'unchecked') {
     out.push({ kind: 'unchecked', severity: 'advisory', reason: `unchecked: ${v.uncheckedReason ?? 'lookup failed'}` });
   }
-  if (v.malicious.length && v.unconfirmedVersion) {
+  if (v.ageUncheckedReason) out.push({ kind: 'unchecked', severity: 'advisory', reason: `unchecked: ${v.ageUncheckedReason}` });
+  if (v.malicious.length && v.unconfirmedVersion && v.npmEngineDependent) {
+    // The selected version was checked, but npm may fetch another one (engines.npm).
+    out.push({ kind: 'malicious', severity: 'catastrophic', reason: maliciousReason('OSV lists a malicious release of ', name, ' (', listIds(v.malicious), '); npm may fetch another version (engines.npm), which was not checked, so it is blocked until you pin a version') });
+  } else if (v.malicious.length && v.unconfirmedVersion) {
     // A name-only hit: OSV lists a malicious release under this name, but the version this install
     // would fetch could not be checked. Say exactly that, and the way through.
     out.push({ kind: 'malicious', severity: 'catastrophic', reason: maliciousReason('OSV lists a malicious release of ', name, ' (', listIds(v.malicious), '); the version this install would fetch could not be checked, so it is blocked until you pin a version') });
@@ -894,7 +1540,7 @@ function buildFindings(v: Omit<PackageVet, 'findings'>, minAgeDays: number, nowM
   }
   const advisories = v.osvIds.filter((id) => !id.startsWith('MAL-'));
   if (advisories.length) {
-    out.push({ kind: 'advisory', severity: 'advisory', reason: `OSV: ${listIds(advisories)} ${advisories.length === 1 ? 'affects' : 'affect'} this version` });
+    out.push({ kind: 'advisory', severity: 'advisory', reason: `OSV: ${listIds(advisories)} ${advisories.length === 1 ? 'affects' : 'affect'} ${v.status === 'unchecked' ? 'the default version' : 'this version'}` });
   }
   if (v.publishedAt) {
     const t = Date.parse(v.publishedAt);
@@ -904,7 +1550,7 @@ function buildFindings(v: Omit<PackageVet, 'findings'>, minAgeDays: number, nowM
     }
   }
   if (v.hooks.length) {
-    out.push({ kind: 'install-hook', severity: 'advisory', reason: `runs ${v.hooks.length === 1 ? 'a ' : ''}${v.hooks.join(' and ')} script${v.hooks.length === 1 ? '' : 's'} on install` });
+    out.push({ kind: 'install-hook', severity: 'advisory', reason: `${v.status === 'unchecked' ? 'the default version ' : ''}runs ${v.hooks.length === 1 ? 'a ' : ''}${v.hooks.join(' and ')} script${v.hooks.length === 1 ? '' : 's'} on install` });
   }
   if (v.sdistOnly) {
     out.push({ kind: 'sdist-only', severity: 'advisory', reason: 'ships source only (no prebuilt wheel), so setup code runs on install' });
@@ -925,60 +1571,80 @@ interface OneResult {
   version?: string;
   /** `osvIds` came from a version-specific OSV query (not a name-only one). */
   exact: boolean;
+  /** npm may select another version than the one `exact` describes (engines.npm). */
+  npmEngineDependent?: boolean;
 }
 
 async function vetOne(ref: PackageRef, ctx: {
   fetchImpl: FetchLike; regSignal: AbortSignal; osvSignal: AbortSignal; minAgeDays: number; nowMs: number;
-  cache: CacheFile; dirty: { v: boolean };
+  cache: CacheFile; changes: CacheChanges; npmFullMetadata: { remaining: number };
 }): Promise<OneResult> {
   const { fetchImpl, regSignal, osvSignal, minAgeDays, nowMs, cache } = ctx;
-  if (ref.customIndex) {
-    return { vet: uncheckedVet(ref, 'installs from a custom package index, which public records do not describe', minAgeDays, nowMs), exact: false };
-  }
+  // The installer picks the version by a rule this check does not follow. The default spec is still
+  // resolved and its hook / age / advisory findings reported as a lower bound, marked unconfirmed
+  // (never signal-free: the argv, not a lookup failure, caused it). A name-only MAL- hit stays in force.
+  const unconfirmed = ref.versionOption && !pinnedVersion(ref)
+    ? (ref.versionOption === UNRECOGNISED_OPTION
+      ? `the install has ${UNRECOGNISED_OPTION}, which may choose the version it fetches, so that version could not be confirmed`
+      : `the install chooses its version with ${ref.versionOption}, which this check does not follow, so the version it would fetch could not be confirmed`)
+    : undefined;
   let facts: Facts;
   try {
-    facts = ref.ecosystem === 'npm' ? await resolveNpm(ref, fetchImpl, regSignal) : await resolvePyPI(ref, fetchImpl, regSignal);
+    facts = ref.ecosystem === 'npm' ? await resolveNpm(ref, fetchImpl, regSignal, ctx.npmFullMetadata, minAgeDays > 0) : await resolvePyPI(ref, fetchImpl, regSignal);
   } catch (err) {
     return { vet: uncheckedVet(ref, err instanceof Unchecked ? err.message : 'lookup failed', minAgeDays, nowMs), exact: false };
   }
   try {
     // A clean answer is never served from the cache: always ask OSV for this version.
     const osvIds = await queryOsv(ref, facts.version, fetchImpl, osvSignal);
-    rememberMalicious(cache, ctx.dirty, ref, facts, osvIds, nowMs);
+    rememberMalicious(cache, ctx.changes, ref, facts, osvIds, nowMs);
     const base = {
-      ref, status: 'checked' as const, version: facts.version, publishedAt: facts.publishedAt, osvIds,
+      ref, status: unconfirmed ? 'unchecked' as const : 'checked' as const, ...(unconfirmed ? { uncheckedReason: unconfirmed } : { version: facts.version }),
+      publishedAt: facts.publishedAt, ageUncheckedReason: facts.ageUncheckedReason, osvIds,
       malicious: osvIds.filter((id) => id.startsWith('MAL-')), hooks: facts.hooks, sdistOnly: facts.sdistOnly,
+      ...(facts.npmEngineDependent ? { npmEngineDependent: true } : {}),
     };
-    return { vet: { ...base, findings: buildFindings(base, minAgeDays, nowMs) }, version: facts.version, exact: true };
+    return { vet: { ...base, findings: buildFindings(base, minAgeDays, nowMs) }, ...(unconfirmed ? {} : { version: facts.version }), exact: !unconfirmed, ...(facts.npmEngineDependent ? { npmEngineDependent: true } : {}) };
   } catch (err) {
     return { vet: uncheckedVet(ref, err instanceof Unchecked ? err.message : 'lookup failed', minAgeDays, nowMs), version: facts.version, exact: false };
   }
 }
 
-/** Only `MAL-` hits are cached (for the offline block). A fresh clean answer evicts a stale hit for the same version. */
-function rememberMalicious(cache: CacheFile, dirty: { v: boolean }, ref: PackageRef, facts: Pick<Facts, 'version' | 'publishedAt' | 'hooks' | 'sdistOnly'>, osvIds: string[], nowMs: number): void {
+/**
+ * Only `MAL-` hits are cached (for the offline block). A fresh clean answer evicts a stale hit for the same version.
+ * Both are applied to this call's copy and recorded in `changes`, which is what gets written.
+ * The eviction records the hit this call saw, so the write removes that record and no newer one.
+ * Within one call a malicious answer for a version stands: a clean answer for the same version,
+ * before or after it, does not withdraw it.
+ */
+function rememberMalicious(cache: CacheFile, changes: CacheChanges, ref: PackageRef, facts: Pick<Facts, 'version' | 'publishedAt' | 'hooks' | 'sdistOnly'>, osvIds: string[], nowMs: number): void {
   const key = cacheKey(ref.ecosystem, ref.name, facts.version);
   if (osvIds.some((id) => id.startsWith('MAL-'))) {
-    cache.entries[key] = { at: nowMs, ecosystem: ref.ecosystem, name: ref.name, version: facts.version, publishedAt: facts.publishedAt, osvIds, hooks: facts.hooks, sdistOnly: facts.sdistOnly };
-    dirty.v = true;
+    const entry: CacheEntry = { at: nowMs, ecosystem: ref.ecosystem, name: ref.name, version: facts.version, publishedAt: facts.publishedAt, osvIds, hooks: facts.hooks, sdistOnly: facts.sdistOnly };
+    cache.entries[key] = entry;
+    changes.set(key, { set: entry });
   } else if (key in cache.entries) {
+    const prior = changes.get(key);
+    if (prior && 'set' in prior) return;
+    const seen = cache.entries[key];
     delete cache.entries[key];
-    dirty.v = true;
+    changes.set(key, { evict: { at: seen.at, osvIds: Array.isArray(seen.osvIds) ? [...seen.osvIds] : [] } });
   }
 }
 
 /** Vet with the malicious-package gate applied: extra `MAL-` ids found by the batch query or the cache. */
 function withMalicious(v: PackageVet, extra: string[], minAgeDays: number, nowMs: number, cached = false, unconfirmed = false): PackageVet {
-  const mal = extra.filter((id) => id.startsWith('MAL-') && !v.osvIds.includes(id));
+  // An unconfirmed install keeps its wording (the id may also be the default version's own) whatever the ids' overlap.
+  const mal = extra.filter((id) => id.startsWith('MAL-') && (unconfirmed || !v.osvIds.includes(id)));
   if (!mal.length) return v;
-  const base = { ...v, osvIds: [...v.osvIds, ...mal], malicious: [...v.malicious, ...mal], ...(cached ? { cached: true } : {}), ...(unconfirmed ? { unconfirmedVersion: true } : {}) } as Omit<PackageVet, 'findings'> & { findings?: VettingFinding[] };
+  const base = { ...v, osvIds: [...new Set([...v.osvIds, ...mal])], malicious: [...new Set([...v.malicious, ...mal])], ...(cached ? { cached: true } : {}), ...(unconfirmed ? { unconfirmedVersion: true } : {}) } as Omit<PackageVet, 'findings'> & { findings?: VettingFinding[] };
   delete base.findings;
   return { ...base, findings: buildFindings(base, minAgeDays, nowMs) };
 }
 
 /** Dedup / lookup key. A custom-index ref and a public ref for the same package are different installs. */
 function refKey(r: PackageRef): string {
-  return `${r.ecosystem}@${r.name}@${r.spec ?? ''}@${r.customIndex ? 'custom' : 'public'}`;
+  return `${r.ecosystem}@${r.name}@${r.spec ?? ''}@${r.customIndex ? 'custom' : 'public'}@${r.versionOption ?? ''}`;
 }
 
 /**
@@ -1014,15 +1680,19 @@ export async function vetPackages(refs: readonly PackageRef[], opts: VetOptions 
   const osvTimer = setTimeout(() => osvCtl.abort(), budgetMs);
   regTimer.unref?.();
   osvTimer.unref?.();
+  // Read the file and note the write counter together, before the first `await`.
+  const cacheIdentityAtStart = cacheIdentity(opts);
   const cache = readCache(opts);
-  const dirty = { v: false };
+  const cacheSeqAtStart = cacheWriteSeq;
+  const changes: CacheChanges = new Map();
+  const npmFullMetadata = { remaining: MAX_NPM_FULL_METADATA_REQUESTS };
   const packages: PackageVet[] = [];
   try {
-    const head = unique.slice(0, MAX_PACKAGES_PER_COMMAND);
-    // The malicious-package batch covers EVERY package (custom-index installs excepted: public records do not describe them).
+    // The batch covers all public refs. Only those refs spend metadata lookup slots.
     const batchRefs = unique.filter((r) => !r.customIndex);
+    const head = batchRefs.slice(0, MAX_PACKAGES_PER_COMMAND);
     const batchP = queryOsvBatch(batchRefs.map((ref) => ({ ref, version: pinnedVersion(ref) })), fetchImpl, osvCtl.signal);
-    const headP = Promise.all(head.map((ref) => vetOne(ref, { fetchImpl, regSignal: regCtl.signal, osvSignal: osvCtl.signal, minAgeDays, nowMs, cache, dirty })
+    const headP = Promise.all(head.map((ref) => vetOne(ref, { fetchImpl, regSignal: regCtl.signal, osvSignal: osvCtl.signal, minAgeDays, nowMs, cache, changes, npmFullMetadata })
       .catch((): OneResult => ({ vet: uncheckedVet(ref, 'lookup failed', minAgeDays, nowMs), exact: false }))));
     const [batch, results] = await Promise.all([batchP, headP]);
     const batchAnswer = (ref: PackageRef): string[] | null => {
@@ -1031,36 +1701,53 @@ export async function vetPackages(refs: readonly PackageRef[], opts: VetOptions 
     };
     const batchFor = (ref: PackageRef): string[] => (batchAnswer(ref) ?? []).filter((id) => id.startsWith('MAL-'));
     // Refs past the cap with a name-only MAL- hit get the same registry + version lookup as the first eight.
-    const extraRefs = unique.slice(head.length)
-      .filter((r) => !r.customIndex && !pinnedVersion(r) && batchFor(r).length > 0)
+    const extraRefs = batchRefs.slice(head.length)
+      .filter((r) => !pinnedVersion(r) && batchFor(r).length > 0)
       .slice(0, MAX_EXTRA_LOOKUPS);
-    const extraResults = await Promise.all(extraRefs.map((ref) => vetOne(ref, { fetchImpl, regSignal: regCtl.signal, osvSignal: osvCtl.signal, minAgeDays, nowMs, cache, dirty })
+    const extraResults = await Promise.all(extraRefs.map((ref) => vetOne(ref, { fetchImpl, regSignal: regCtl.signal, osvSignal: osvCtl.signal, minAgeDays, nowMs, cache, changes, npmFullMetadata })
       .catch((): OneResult => ({ vet: uncheckedVet(ref, 'lookup failed', minAgeDays, nowMs), exact: false }))));
-    const extraByRef = new Map(extraRefs.map((ref, i) => [ref, extraResults[i]] as const));
-    unique.forEach((ref, idx) => {
+    const byRef = new Map(head.map((ref, i) => [ref, results[i]] as const));
+    extraRefs.forEach((ref, i) => byRef.set(ref, extraResults[i]));
+    unique.forEach((ref) => {
       const pinned = pinnedVersion(ref);
-      const r = idx < head.length ? results[idx] : extraByRef.get(ref);
+      const r = byRef.get(ref);
       let vet: PackageVet;
-      if (r) {
-        // A version-specific OSV answer is final for this ref, pinned or not: no name-only ids are merged.
-        const malIds = r.exact ? [] : batchFor(ref);
+      if (ref.customIndex) {
+        vet = uncheckedVet(ref, 'installs from a custom package index, which public records do not describe', minAgeDays, nowMs);
+      } else if (r) {
+        // A version-specific OSV answer is final for this ref, pinned or not: no name-only ids are merged,
+        // unless npm's own pick depends on the installing npm (engines.npm). Then the checked version's
+        // facts stand and a name-only MAL- hit is kept too, without a second registry or OSV lookup.
+        // A checked version that is itself MAL- keeps its own, exact reason.
+        const malIds = r.exact && !(r.npmEngineDependent && !r.vet.malicious.length) ? [] : batchFor(ref);
         // No version-specific answer AND this ref's batch chunk failed or did not line up: the
         // malicious-package check did not happen for it. Say so next to the lookup's own reason
         // (as the refs past the cap do); the cached-MAL check below stays in force.
-        const base = !r.exact && !ref.customIndex && batchAnswer(ref) === null
-          ? uncheckedVet(ref, `${r.vet.uncheckedReason ?? 'lookup failed'}, and the malicious-package check was unavailable`, minAgeDays, nowMs)
-          : r.vet;
+        const unavailable = `${r.vet.uncheckedReason ?? 'lookup failed'}, and the malicious-package check was unavailable`;
+        // Only the batch is down: keep the default-version hook / age / advisory findings (and so the
+        // package-vetting signal) and add the note. Replace with a bare unchecked only when nothing substantive was found.
+        const substantive = r.vet.findings.some((f) => f.kind !== 'unchecked');
+        let base = r.vet;
+        if (!r.exact && !ref.customIndex && batchAnswer(ref) === null) {
+          if (substantive) {
+            const noted = { ...r.vet, status: 'unchecked' as const, uncheckedReason: unavailable } as Omit<PackageVet, 'findings'> & { findings?: VettingFinding[] };
+            delete noted.findings;
+            base = { ...noted, findings: buildFindings(noted, minAgeDays, nowMs) };
+          } else {
+            base = uncheckedVet(ref, unavailable, minAgeDays, nowMs);
+          }
+        }
         vet = withMalicious(base, malIds, minAgeDays, nowMs, false, !pinned && malIds.length > 0);
         if (malIds.length && pinned && !r.exact) {
-          rememberMalicious(cache, dirty, ref, { version: pinned, hooks: [], sdistOnly: false }, malIds, nowMs);
+          rememberMalicious(cache, changes, ref, { version: pinned, hooks: [], sdistOnly: false }, malIds, nowMs);
         }
       } else {
-        const reason = batchAnswer(ref) !== null || ref.customIndex
+        const reason = batchAnswer(ref) !== null
           ? `more than ${MAX_PACKAGES_PER_COMMAND} packages in one command`
           : `more than ${MAX_PACKAGES_PER_COMMAND} packages in one command, and the malicious-package check was unavailable`;
         const hits = batchFor(ref);
         vet = withMalicious(uncheckedVet(ref, reason, minAgeDays, nowMs), hits, minAgeDays, nowMs, false, !pinned && hits.length > 0);
-        if (pinned && vet.malicious.length) rememberMalicious(cache, dirty, ref, { version: pinned, hooks: [], sdistOnly: false }, vet.malicious, nowMs);
+        if (pinned && vet.malicious.length) rememberMalicious(cache, changes, ref, { version: pinned, hooks: [], sdistOnly: false }, vet.malicious, nowMs);
       }
       // Offline: a fresh cached MAL- record for this package still blocks.
       if (vet.status === 'unchecked' && !vet.malicious.length && !ref.customIndex) {
@@ -1079,7 +1766,7 @@ export async function vetPackages(refs: readonly PackageRef[], opts: VetOptions 
     clearTimeout(regTimer);
     clearTimeout(osvTimer);
   }
-  if (dirty.v) writeCache(opts, cache, nowMs, ttlMs);
+  if (changes.size > 0 || cache.discardedInvalidRows) writeCache(opts, changes, nowMs, ttlMs, cacheSeqAtStart, cacheIdentityAtStart);
   const all = packages.flatMap((p) => p.findings);
   const rank = (f: VettingFinding) => (f.kind === 'malicious' ? 0 : f.kind === 'advisory' ? 1 : f.kind === 'install-hook' || f.kind === 'sdist-only' ? 2 : f.kind === 'new-version' ? 3 : 4);
   const reasons = [...new Set(all.sort((a, b) => rank(a) - rank(b)).map((f) => f.reason))];

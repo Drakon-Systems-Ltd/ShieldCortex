@@ -49,6 +49,16 @@ export {
   UNTRUSTED_DATA_ORIGIN_SOURCES,
 } from './firewall/index.js';
 export type { NonAuthoritativeInstructionResult, NonAuthoritativePattern } from './firewall/index.js';
+// SCN-010 memory-directive screen — exported for the same reason: the OpenClaw
+// realtime plugin's auto-memory path screens candidates out of process.
+export {
+  MEMORY_DIRECTIVE_INDICATOR,
+  MEMORY_DIRECTIVE_PATTERN,
+  detectMemoryDirective,
+  memoryCandidateText,
+} from './firewall/index.js';
+export type { MemoryDirectivePattern, MemoryDirectiveResult } from './firewall/index.js';
+export type { MemoryAdmission } from './types.js';
 
 // Sensitivity
 export { classifySensitivity, redactContent, redactForDisplay } from './sensitivity/index.js';
@@ -231,6 +241,8 @@ export { evaluateToolCallLease, releaseToolCallLease, acquireOrRefreshLease, rel
 export type { LeaseGateResult, LeaseGateOptions } from './iron-dome/session-lease-store.js';
 // #854: the one lease identity both planes act as (hook + OpenClaw interceptor).
 export { leaseIdentityFor } from './iron-dome/session-lease-identity.js';
+export { proveCrossPlaneHolder, captureOpenClawInstallRoot } from './iron-dome/session-lease-cross-plane.js';
+export type { CrossPlaneProof, CrossPlaneProofInput, HostSessionStoreLike } from './iron-dome/session-lease-cross-plane.js';
 // AI-assisted approval broker (#143) — the decision core, the judge layer and
 // their config. Exported so a host transport (the OpenClaw plugin, the Claude
 // Code hook) can reach them at runtime without importing the package at compile

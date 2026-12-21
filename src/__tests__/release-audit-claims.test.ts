@@ -243,21 +243,34 @@ describe('#466 hermetic — the SKILL.md security claim is structurally honest',
     })).toBe(true);
   });
 
-  it('keeps the sharp waiver record in sync with its prose', () => {
-    const waiver = parseWaivers(waiverMarkdown).find((w) => w.id === 'SC-WAIVER-466-sharp');
-    expect(waiver).toMatchObject({
-      package: 'sharp', advisories: [1124066, 1193725, 1241331],
-      ghsa: ['GHSA-f88m-g3jw-g9cj', 'GHSA-rgj7-g3m4-5g8c', 'GHSA-wq5f-xc86-pv6w'],
-      severity: 'high', reviewed: '2026-10-06', expires: '2026-12-12', issue: 466,
-    });
-    const prose = waiverMarkdown.split('### SC-WAIVER-466-sharp')[1]?.split('## Retired waivers')[0];
-    expect(prose).toBeDefined();
+  it('retires the sharp waiver on the record instead of silently dropping it', () => {
+    // #1201: @huggingface/transformers 4.3.2 resolves the patched sharp 0.35.x,
+    // which fired SC-WAIVER-466-sharp's own retirement trigger.
+    expect(parseWaivers(waiverMarkdown).find((w) => w.id === 'SC-WAIVER-466-sharp')).toBeUndefined();
+    const retired = waiverMarkdown.split('## Retired waivers')[1]?.split('## Waiver records')[0];
+    expect(retired).toBeDefined();
     for (const value of [
-      '1124066', '1193725', '1241331', 'GHSA-f88m-g3jw-g9cj', 'GHSA-rgj7-g3m4-5g8c', 'GHSA-wq5f-xc86-pv6w',
-      'high ×3', '2026-10-06', '2026-12-12',
+      'SC-WAIVER-466-sharp', '1124066', '1193725', '1241331',
+      'GHSA-f88m-g3jw-g9cj', 'GHSA-rgj7-g3m4-5g8c', 'GHSA-wq5f-xc86-pv6w',
     ]) {
-      expect(prose).toContain(value);
+      expect(retired).toContain(value);
     }
+  });
+
+  it('locks every sharp copy above the retired decoder advisory range', () => {
+    // Retiring the waiver is only honest while no vulnerable copy is installable:
+    // a nested 0.34.x under any parent would bring all three advisories back.
+    const lock = JSON.parse(readFileSync(join(REPO_ROOT, 'package-lock.json'), 'utf8')) as {
+      packages: Record<string, { version?: string }>;
+    };
+    const copies = Object.entries(lock.packages)
+      .filter(([path]) => path.split('node_modules/').pop() === 'sharp')
+      .map(([, entry]) => entry.version ?? '0.0.0');
+    expect(copies.length).toBeGreaterThan(0);
+    expect(copies.every((version) => {
+      const [major, minor, patch] = version.split('.').map(Number);
+      return major > 0 || minor > 35 || (minor === 35 && patch >= 5);
+    })).toBe(true);
   });
 
   it('carries no waiver that has already lapsed', () => {
@@ -494,8 +507,10 @@ describe('#466 hermetic — the scanner rule permits a claim exactly when CI ear
 });
 
 describe('#466 hermetic — the waiver gate is not vacuous', () => {
-  const waivers = parseWaivers(waiverMarkdown);
-  const ids = waivedAdvisoryIds(waivers);
+  // A fixed fixture, not the live waiver file: these cases exercise classify()
+  // and must keep biting when the file has no active waivers (#1201 retired the
+  // last one). The ids are the retired sharp advisories.
+  const ids = waivedAdvisoryIds([{ advisories: [1124066, 1193725, 1241331] }]);
 
   it('waives a node whose advisory ids are all listed', () => {
     const report = { vulnerabilities: { sharp: { severity: 'high', via: [...ids].map((id) => ({ source: id })) } } };

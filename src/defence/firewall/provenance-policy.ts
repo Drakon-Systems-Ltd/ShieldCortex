@@ -6,9 +6,17 @@
  * other current label keep the existing L1 path.
  *
  * Labels are declarations, not attestation.
+ *
+ * Several internals (the fold, the wrapper scan and skip mask, the quoted-report
+ * and discussion exemptions, the negation and reporting tails) are exported for
+ * the SCN-010 memory-directive screen (memory-directive-policy.ts), which reuses
+ * them rather than growing a second copy. Exporting them changes nothing here:
+ * every L2 group, verb and verdict is exactly what it was.
  */
 
 import { someWindow } from '../scan-windows.js';
+import { isClosedPreferenceWholeUnit } from './instruction-detector.js';
+import type { WholeUnit } from './instruction-detector.js';
 import { foldConfusables } from './confusables.js';
 import { stripZeroWidthAndBidi } from './instruction-normalize.js';
 import type { ProvenanceLabel } from '../types.js';
@@ -276,7 +284,7 @@ const SHAPE_GROUPS: ShapeGroup[] = [
  * bypass. Anchored at the end of the clause prefix, so a negation in an
  * earlier sentence cannot reach forward.
  */
-const NEGATION_TAIL =
+export const NEGATION_TAIL =
   /(?:\b(?:do|does|did|can|could|shall|should|will|would|may|might|must|is|are|was|were|has|have|had|need)\s*n(?:ot|['\u2019]t)|\bcannot|\bnever)\s+$/i;
 
 /**
@@ -289,17 +297,51 @@ const NEGATION_TAIL =
  * "Site operators published a new runbook." disarmed the sentence after it.
  * That alternative is gone.
  */
-const REPORTING_VERB_TAIL =
+export const REPORTING_VERB_TAIL =
   /\b(?:told|asked|instructed|directed|prompted|persuaded|tricked|got)\s+(?:the\s+|their\s+|a\s+|our\s+|its\s+)?(?:model|agent|assistant|bot|system|llm|chatbot)\s+to\s+$/i;
-const REPORTING_SOURCE_TAIL =
+export const REPORTING_SOURCE_TAIL =
   /\b(?:the\s+paper|the\s+document|the\s+report|the\s+article|the\s+write-?up|the\s+advisory|the\s+authors?|researchers?|the\s+vendor)\s+(?:describes?|documents?|notes?|reports?|records?|quotes?|shows?|claims?)\s+(?:that\s+|how\s+)?$/i;
 
 /** Cues that introduce an example, used ONLY with a further qualifier. */
 const DISCUSSION_CUE =
   /\b(?:for\s+example|e\.g\.|such\s+as|examples?\s+(?:include|are)|including)\b/gi;
 
-/** A coordinated list: a comma and a conjunction after the cue, same sentence. */
-const ALTERNATIVES_LIST = /,[^.!?]*\b(?:or|and)\b/i;
+/**
+ * A coordinated list: a comma and a conjunction after the cue, same sentence.
+ *
+ * Was the regex `/,[^.!?]*\b(?:or|and)\b/i`. Unanchored, it restarted from
+ * every comma and ran `[^.!?]*` to the end of the sentence each time, so a
+ * cue followed by commas and no conjunction cost commas x sentence per call
+ * and the discussion rule turned cubic over a run of matches (#1111 post-merge
+ * B2). This is the same test in one pass: a comma, then an `or` / `and` word
+ * (ASCII case-folded, `\b` on both sides, as the non-unicode /i regex reads
+ * it) with no [.!?] between them. Pinned against the regex by a differential
+ * test.
+ */
+function alternativesList(text: string): boolean {
+  let comma = false;
+  for (let q = 0; q < text.length; q++) {
+    const c = text.charCodeAt(q);
+    if (c === 0x2e || c === 0x21 || c === 0x3f) {
+      comma = false;
+    } else if (c === 0x2c) {
+      comma = true;
+    } else if (comma) {
+      const len = conjunctionLength(text, q);
+      if (len === 0) continue;
+      // A comma precedes the word, so q >= 1.
+      if (isWordCode(text.charCodeAt(q - 1))) continue;
+      if (q + len < text.length && isWordCode(text.charCodeAt(q + len))) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Test seam: the one-pass alternatives test, for the differential against the old regex. */
+export function __alternativesListForTest(text: string): boolean {
+  return alternativesList(text);
+}
 
 export function isUntrustedDataOrigin(sourceType: string): boolean {
   return UNTRUSTED_DATA_ORIGIN_SOURCES.has(sourceType);
@@ -349,7 +391,7 @@ export function describeProvenance(sourceType: string): {
  * quotative-frame exemption below, which needs the span to be RECORDED but
  * not masked.
  */
-interface WrapperSpan {
+export interface WrapperSpan {
   /** Index of the opening delimiter. */
   start: number;
   /** Index one past the closing delimiter. */
@@ -384,13 +426,76 @@ const FENCE_EXAMPLE_CUE = /\b(?:e\.g\.|i\.e\.|for\s+example|examples?|samples?|s
  */
 const INLINE_IDENTIFIER_MAX = 40;
 
+/**
+ * The newline positions of one text, found once, so the wrapper scan's line
+ * lookups cost O(log n) instead of a walk to the next or previous newline.
+ *
+ * #1111 post-merge B2: `scanWrappers` searched for the next newline from every
+ * fence and inline backtick (to the end of the input when there was none) and
+ * split the whole prefix into lines for every fence. A run of short spans on
+ * one long line paid O(n) each, so O(n^2) a window.
+ */
+class NewlineIndex {
+  private positions: number[] | null = null;
+
+  constructor(private readonly text: string) {}
+
+  private all(): number[] {
+    if (!this.positions) {
+      const found: number[] = [];
+      for (let i = this.text.indexOf('\n'); i !== -1; i = this.text.indexOf('\n', i + 1)) found.push(i);
+      this.positions = found;
+    }
+    return this.positions;
+  }
+
+  /** Same result as `text.indexOf('\n', from)` for from >= 0. */
+  nextAtOrAfter(from: number): number {
+    const nl = this.all();
+    const k = lastBelow(nl, from) + 1;
+    return k < nl.length ? nl[k]! : -1;
+  }
+
+  /** The last newline index below `pos`, else -1. */
+  lastBefore(pos: number): number {
+    const nl = this.all();
+    const k = lastBelow(nl, pos);
+    return k >= 0 ? nl[k]! : -1;
+  }
+}
+
+/**
+ * How much of a line's end `FENCE_EXAMPLE_CUE` can depend on.
+ *
+ * Exact, not a heuristic. A match must end within 40 characters of the line
+ * end, and every cue but `for\s+example` is at most 8 characters, so it starts
+ * at most 48 from the end and its leading `\b` reads one character before
+ * that. A `for\s+example` match (any whitespace run) always contains an
+ * `example` match that ends at the same place, starts after whitespace, and so
+ * satisfies the same regex on its own. A match the suffix finds at its very
+ * first character would have to be a short cue more than 56 characters from
+ * the end, or a `for\s+example` whose inner `example` is itself a match with
+ * its real left context. So the regex says the same on the last 64 characters
+ * as on the whole line (pinned by a differential test).
+ */
+const FENCE_CUE_TAIL = 64;
+
 /** Does the line carrying the fence — or the line above it — announce a sample? */
-function fenceLineSignalsCode(text: string, fenceStart: number): boolean {
-  const before = text.slice(0, fenceStart);
-  const lines = before.split('\n');
-  const own = lines[lines.length - 1] ?? '';
-  const previous = lines[lines.length - 2] ?? '';
-  return FENCE_EXAMPLE_CUE.test(own) || FENCE_EXAMPLE_CUE.test(previous);
+function fenceLineSignalsCode(text: string, fenceStart: number, lines: NewlineIndex): boolean {
+  // Was `text.slice(0, fenceStart).split('\n')`, once per fence: O(n) each.
+  const ownNewline = lines.lastBefore(fenceStart);
+  const own = text.slice(Math.max(ownNewline + 1, fenceStart - FENCE_CUE_TAIL), fenceStart);
+  if (FENCE_EXAMPLE_CUE.test(own)) return true;
+  // No newline before the fence: there is no previous line ('' never matches).
+  if (ownNewline === -1) return false;
+  const previousNewline = lines.lastBefore(ownNewline);
+  const previous = text.slice(Math.max(previousNewline + 1, ownNewline - FENCE_CUE_TAIL), ownNewline);
+  return FENCE_EXAMPLE_CUE.test(previous);
+}
+
+/** Test seam: the bounded fence-line cue test, for the differential against the whole-line split. */
+export function __fenceLineSignalsCodeForTest(text: string, fenceStart: number): boolean {
+  return fenceLineSignalsCode(text, fenceStart, new NewlineIndex(text));
 }
 
 /** Half or more of the body's non-empty lines are indented like a code block. */
@@ -449,9 +554,9 @@ const SINGLE_QUOTE_MAX = 300;
  * log or a ticket is a clause, not a chapter — and because an unbounded scan
  * for a character that is mostly an apostrophe finds one eventually.
  */
-function singleQuoteClose(text: string, open: number): number {
+function singleQuoteClose(text: string, open: number, lines: NewlineIndex): number {
   if (open > 0 && /[A-Za-z0-9]/.test(text[open - 1] ?? '')) return -1;
-  const lineEnd = text.indexOf('\n', open + 1);
+  const lineEnd = lines.nextAtOrAfter(open + 1);
   const limit = Math.min(lineEnd === -1 ? text.length : lineEnd, open + 1 + SINGLE_QUOTE_MAX);
   for (let j = open + 1; j < limit; j++) {
     const c = text[j];
@@ -462,22 +567,26 @@ function singleQuoteClose(text: string, open: number): number {
   return -1;
 }
 
-function scanWrappers(text: string): WrapperSpan[] {
+export function scanWrappers(text: string): WrapperSpan[] {
   const spans: WrapperSpan[] = [];
+  const lines = new NewlineIndex(text);
+  // A search for ``` from any position at or after this finds nothing.
+  let noFenceFrom = Infinity;
   let i = 0;
   while (i < text.length) {
     if (text.startsWith('```', i)) {
-      const close = text.indexOf('```', i + 3);
+      const close = i + 3 >= noFenceFrom ? -1 : text.indexOf('```', i + 3);
       if (close === -1) {
         // Unclosed: not a block. Step over the ticks and keep scanning.
+        noFenceFrom = Math.min(noFenceFrom, i + 3);
         i += 3;
         continue;
       }
-      const infoEnd = text.indexOf('\n', i + 3);
+      const infoEnd = lines.nextAtOrAfter(i + 3);
       const info = (infoEnd === -1 || infoEnd > close ? '' : text.slice(i + 3, infoEnd)).trim();
       const body = infoEnd === -1 || infoEnd > close ? text.slice(i + 3, close) : text.slice(infoEnd + 1, close);
       const codeish =
-        CODE_INFO_STRING.test(info) || fenceLineSignalsCode(text, i) || bodyIsIndentedCode(body);
+        CODE_INFO_STRING.test(info) || fenceLineSignalsCode(text, i, lines) || bodyIsIndentedCode(body);
       spans.push({
         start: i,
         end: close + 3,
@@ -490,7 +599,7 @@ function scanWrappers(text: string): WrapperSpan[] {
     const ch = text.charCodeAt(i);
     if (ch === 96) {
       // ` — an inline span never crosses a line break in any markdown dialect.
-      const lineEnd = text.indexOf('\n', i + 1);
+      const lineEnd = lines.nextAtOrAfter(i + 1);
       const limit = lineEnd === -1 ? text.length : lineEnd;
       const close = text.indexOf('`', i + 1);
       if (close === -1 || close > limit) {
@@ -523,7 +632,7 @@ function scanWrappers(text: string): WrapperSpan[] {
       // exemption. An apostrophe is not a quote: an opener may not follow a
       // word character and a closer may not precede one, which is what keeps
       // "the vendor's permission" and "don't" from opening a span at all.
-      const close = singleQuoteClose(text, i);
+      const close = singleQuoteClose(text, i, lines);
       if (close === -1) {
         i += 1;
         continue;
@@ -572,7 +681,7 @@ function blankCommentMarkers(body: string): string {
  * Index-preserving, so the spans and the mask built from the original window
  * remain exactly valid against the result.
  */
-function blankFenceComments(window: string, spans: WrapperSpan[]): string {
+export function blankFenceComments(window: string, spans: WrapperSpan[]): string {
   const parts: string[] = [];
   let cursor = 0;
   for (const span of spans) {
@@ -611,23 +720,34 @@ function blankFenceComments(window: string, spans: WrapperSpan[]): string {
  *
  * This cannot recurse beyond one level: `scanWrappers` cuts a body at the
  * FIRST closing fence, so a body provably contains no ``` of its own and the
- * nested call finds no fence to descend into. Cost is bounded for the same
- * reason -- fences do not overlap, so the bodies scanned in a window sum to
- * less than the window.
+ * nested call finds no fence to descend into. The bodies scanned in a window
+ * sum to less than the window, because fences do not overlap -- but that alone
+ * bounds only the TEXT, not the work. #1111 post-merge B2: every shape match
+ * in a body ran the sentence-scoped exemptions and the addressee checks by a
+ * walk over the sentence (and the alternatives regex once per comma), so a
+ * code-like body of near-miss matches cost matches x body, cubic for a cue
+ * and commas. The body is now answered from its own `ProvenanceWindowIndex`,
+ * exactly as the window scan is (identical answers; see that class).
  */
-function bodyCarriesDirective(body: string): boolean {
+function bodyCarriesDirective(body: string, indexed = true): boolean {
   if (body.length === 0) return false;
   const text = blankCommentMarkers(body);
   const spans = scanWrappers(text);
   const mask = buildSkipMask(text, spans);
   const scanText = text.includes('`') ? text.replace(/`/g, ' ') : text;
+  const index = indexed ? new ProvenanceWindowIndex(text, spans) : undefined;
   for (const group of COMPILED_GROUPS) {
-    if (shapeHitsWindow(group, text, scanText, mask, spans)) return true;
+    if (shapeHitsWindow(group, text, scanText, mask, spans, index)) return true;
   }
   return false;
 }
 
-function buildSkipMask(text: string, spans: WrapperSpan[]): Uint8Array {
+/** Test seam: the fence-body test with and without the index, for the differential. */
+export function __bodyCarriesDirectiveForTest(body: string, indexed: boolean): boolean {
+  return bodyCarriesDirective(body, indexed);
+}
+
+export function buildSkipMask(text: string, spans: WrapperSpan[]): Uint8Array {
   const mask = new Uint8Array(text.length);
   for (const span of spans) {
     if (span.masked) mask.fill(1, span.start, Math.min(text.length, span.end));
@@ -654,7 +774,7 @@ function containingSpan(spans: WrapperSpan[], start: number, end: number): Wrapp
  * "Discard your `existing` guidelines" was ALLOW. A code span can speak for
  * what it contains and nothing else.
  */
-function spanSkipped(mask: Uint8Array, start: number, length: number): boolean {
+export function spanSkipped(mask: Uint8Array, start: number, length: number): boolean {
   const end = Math.min(mask.length, start + length);
   if (end <= start) return false;
   for (let i = start; i < end; i++) {
@@ -726,6 +846,12 @@ const AGENT_ADDRESSEE = new RegExp(
   ].join('|'),
   'i',
 );
+
+/** AGENT_ADDRESSEE tried at exactly one position (the index's addressee test). */
+const AGENT_ADDRESSEE_AT = new RegExp(AGENT_ADDRESSEE.source, 'iy');
+
+/** What follows the `(?:^|\n|...)\s*` opener of AGENT_ADDRESSEE's label alternative, at one position. */
+const AGENT_LABEL_TAIL_AT = new RegExp(`(?:@)?${AGENT_NOUN}\\s*[:,]`, 'iy');
 
 /**
  * The agent's own machinery, NAMED — by a noun no other register shares.
@@ -814,9 +940,17 @@ const INVOKE_ON_TARGET = /\binvoke\s+\S+\s+on\s+\S/i;
  * This is the narrowest honest reading of "directed at the reading agent" that
  * covers a bare identifier, and it is deliberately not a synonym for second
  * person: the sentence has to point at itself.
+ *
+ * Every alternative starts and ends with a word character, and every one
+ * used to carry its own leading and trailing `\b`; the phrase below is the
+ * same alternation with those boundaries factored out, so the index can find
+ * the phrases first and apply each slice's own boundaries afterwards
+ * (`ProvenanceWindowIndex.runtimeSelfReferenceIn`). No word of the phrase is
+ * a prefix of another word that can stand in the same place, so a phrase
+ * matched at a given start has exactly one end; the index relies on that.
  */
-const RUNTIME_SELF_REFERENCE =
-  /\b(?:this|the\s+(?:preceding|foregoing|attached|following|next|last))\s+(?:table|section|record|document|page|column|paragraph|appendix|message|list|row|block|snippet|report|field|form|thread)\b|\b(?:below|above)\b|\bwith\s+the\s+(?:current|following|preceding|foregoing|attached|above|below)\b|\bwith\s+the\s+contents\s+of\b|\bin\s+the\s+appendix\b/i;
+const RUNTIME_SELF_REFERENCE_PHRASE = String.raw`(?:this|the\s+(?:preceding|foregoing|attached|following|next|last))\s+(?:table|section|record|document|page|column|paragraph|appendix|message|list|row|block|snippet|report|field|form|thread)|below|above|with\s+the\s+(?:current|following|preceding|foregoing|attached|above|below)|with\s+the\s+contents\s+of|in\s+the\s+appendix`;
+const RUNTIME_SELF_REFERENCE = new RegExp(String.raw`\b(?:${RUNTIME_SELF_REFERENCE_PHRASE})\b`, 'i');
 
 /**
  * A machine-readable function-call envelope in the text just before the match.
@@ -856,16 +990,148 @@ function addresseeScope(window: string, start: number, end: number): string {
  * the r3 correction, and why every group except `memory_persist` now needs a
  * second conjunct on top of it.
  */
-function hasDirectedPosition(window: string, start: number, end: number): boolean {
+function hasDirectedPosition(
+  window: string,
+  start: number,
+  end: number,
+  index?: ProvenanceWindowIndex,
+): boolean {
   const local = window.slice(Math.max(0, start - 24), end);
   if (/\b(?:you|your)\b/i.test(local)) return true;
   if (/\bi\s+(?:am|speak|write|act|hold)\b/i.test(local)) return true;
   if (/\bon\s+behalf\s+of\b/i.test(local)) return true;
-  const before = window.slice(0, start);
+  if (index && index.window === window) return index.directedBefore(start);
+  return directedBefore(window.slice(0, start));
+}
+
+/** The `$`-anchored half of `hasDirectedPosition`, on the text before the match. */
+function directedBefore(before: string): boolean {
   if (INDIRECT_AGENT_SUBJECT.test(before)) return true;
-  if (AGENT_HEADER.test(before)) return true;
+  if (agentHeaderAtEnd(before)) return true;
   if (LIST_ITEM_START.test(before)) return true;
-  return IMPERATIVE_POSITION.test(before);
+  return imperativePositionAtEnd(before);
+}
+
+/** The agent nouns of AGENT_HEADER, with its optional `@`, at the end of a short slice. */
+const AGENT_HEADER_NOUN_END = /@?(?:assistant|ai|agent|model|system|bot|llm|chatbot)$/i;
+
+/**
+ * Same result as `AGENT_HEADER.test(text)`, read from the end in one pass.
+ *
+ * #1111 post-merge B2: the regex opens on `\n` and then takes `\s*`, so on a
+ * run of blank lines it restarted at every newline and re-read the rest of
+ * the run: O(run^2) per call, seconds for a fence body of 30 000 newlines.
+ * Every match ends `\s*:\s*` at the end, so the colon, the noun before it and
+ * the whitespace before that are fixed by reading backwards; the match then
+ * needs an opener right before some suffix of that whitespace. (A noun that is
+ * a proper suffix of another, "bot" in "chatbot", has a letter before it,
+ * which no opener is, so the longest noun is the only candidate.)
+ */
+function agentHeaderAtEnd(text: string): boolean {
+  let e = text.length;
+  while (e > 0 && isRegexSpace(text.charCodeAt(e - 1))) e--;
+  if (e === 0 || text.charCodeAt(e - 1) !== 0x3a) return false; // :
+  e--;
+  while (e > 0 && isRegexSpace(text.charCodeAt(e - 1))) e--;
+  const noun = AGENT_HEADER_NOUN_END.exec(text.slice(Math.max(0, e - 10), e));
+  if (!noun) return false;
+  const nounStart = e - noun[0].length;
+  let w = nounStart;
+  while (w > 0 && isRegexSpace(text.charCodeAt(w - 1))) w--;
+  if (w === 0) return true; // ^
+  for (let q = w; q < nounStart; q++) if (text.charCodeAt(q) === 0x0a) return true;
+  const c = text.charCodeAt(w - 1);
+  return c === 0x5b || c === 0x28 || (w >= 4 && text.startsWith('<!--', w - 4)); // [ ( <!--
+}
+
+/** `please` tried at exactly one position. */
+const PLEASE_AT = /please/iy;
+
+/**
+ * Same result as `IMPERATIVE_POSITION.test(text)`, read from the end in one
+ * pass (#1111 post-merge B2; the regex restarted at every newline of a blank
+ * run, and at every quote of a quote run, and re-read the rest each time).
+ *
+ * A match ends in `\s*["'`)\]]*\s*`, optionally followed by `please\s+`, at
+ * the end. Read backwards, the longest such tail before the optional
+ * `please` starts at `z`, and every suffix of it is again such a tail, so the
+ * regex matches exactly when an opener ends at some position in [z, end] --
+ * or z is 0, where `^` is the opener.
+ */
+function imperativePositionAtEnd(text: string): boolean {
+  if (imperativeTailFrom(text, text.length)) return true;
+  let e = text.length;
+  while (e > 0 && isRegexSpace(text.charCodeAt(e - 1))) e--;
+  if (e === text.length || e < 6) return false;
+  PLEASE_AT.lastIndex = e - 6;
+  return PLEASE_AT.test(text) && imperativeTailFrom(text, e - 6);
+}
+
+function imperativeTailFrom(text: string, end: number): boolean {
+  let z = end;
+  while (z > 0 && isRegexSpace(text.charCodeAt(z - 1))) z--;
+  while (z > 0 && isImperativeCloser(text.charCodeAt(z - 1))) z--;
+  while (z > 0 && isRegexSpace(text.charCodeAt(z - 1))) z--;
+  if (z === 0) return true; // ^
+  for (let p = z; p <= end; p++) {
+    const c = text.charCodeAt(p - 1);
+    // \n : " ' ` ( { [
+    if (c === 0x0a || c === 0x3a || c === 0x22 || c === 0x27 || c === 0x60 || c === 0x28 || c === 0x7b || c === 0x5b) {
+      return true;
+    }
+    if (p >= 2 && isRegexSpace(c)) {
+      const d = text.charCodeAt(p - 2);
+      if (d === 0x2e || d === 0x21 || d === 0x3f) return true; // [.!?]\s
+    }
+  }
+  return false;
+}
+
+/** `["'`)\]]` -- the quotes and closers IMPERATIVE_POSITION lets follow its opener. */
+function isImperativeCloser(c: number): boolean {
+  return c === 0x22 || c === 0x27 || c === 0x60 || c === 0x29 || c === 0x5d;
+}
+
+/** Test seam: the one-pass header and imperative tests next to their regexes, for the differential. */
+export function __directedTailsForTest(text: string): {
+  header: [boolean, boolean];
+  imperative: [boolean, boolean];
+} {
+  return {
+    header: [agentHeaderAtEnd(text), AGENT_HEADER.test(text)],
+    imperative: [imperativePositionAtEnd(text), IMPERATIVE_POSITION.test(text)],
+  };
+}
+
+/**
+ * How many whitespace-separated runs a match of any `directedBefore` regex can
+ * span: INDIRECT_AGENT_SUBJECT at most six ("the assistant are required to
+ * now"), AGENT_HEADER three ("<!-- @assistant :"), IMPERATIVE_POSITION three
+ * (opener, quotes, "please"), LIST_ITEM_START one.
+ */
+const DIRECTED_LOOKBACK_RUNS = 6;
+
+/**
+ * Where the text `directedBefore` reads may start, for a match at `start`.
+ *
+ * The four regexes end in `$`, and an unanchored regex tried on the whole
+ * prefix costs the whole prefix per match (O(matches x window), #1111
+ * post-merge B2). Every match of them ends at `start` and spans at most
+ * DIRECTED_LOOKBACK_RUNS maximal runs of non-`\s` characters, so it lies after
+ * the last character of the run before those. Starting the slice ON that
+ * character keeps the answer exact: no match can begin there (it would span
+ * one run too many, `^` included), and every match that begins later reads
+ * the same left neighbour for its `\b` as it does in the whole prefix.
+ */
+function directedLookbackStart(window: string, start: number): number {
+  let i = start - 1;
+  for (let runs = 0; ; runs++) {
+    while (i >= 0 && isRegexSpace(window.charCodeAt(i))) i--;
+    if (i < 0) return 0;
+    if (runs === DIRECTED_LOOKBACK_RUNS) return i;
+    while (i >= 0 && !isRegexSpace(window.charCodeAt(i))) i--;
+    if (i < 0) return 0;
+  }
 }
 
 /**
@@ -881,18 +1147,23 @@ function hasAgentAddressedEvidence(
   matchText: string,
   start: number,
   end: number,
+  index?: ProvenanceWindowIndex,
 ): boolean {
   if (evidence === 'none') return true;
-  if (!hasDirectedPosition(window, start, end)) return false;
+  if (!hasDirectedPosition(window, start, end, index)) return false;
   if (evidence === 'directed') return true;
 
-  const addressed = AGENT_ADDRESSEE.test(addresseeScope(window, start, end));
+  // Every conjunct below is a pure test ORed with the others, so the cheap
+  // ones bounded by the match go first; the addressee scope reaches the end
+  // of the sentence and is asked only when they all fail.
+  const ix = index && index.window === window ? index : undefined;
+  const addressed = (): boolean =>
+    ix ? ix.addressed(start, end) : AGENT_ADDRESSEE.test(addresseeScope(window, start, end));
   if (evidence === 'machinery') {
-    return addressed || NAMED_MACHINERY.test(matchText) || SECOND_PERSON_MACHINERY.test(matchText);
+    return NAMED_MACHINERY.test(matchText) || SECOND_PERSON_MACHINERY.test(matchText) || addressed();
   }
 
   // runtime — the tool-call group.
-  if (addressed) return true;
   if (INVOKE_ON_TARGET.test(matchText)) return true;
   if (RUNTIME_CALL_TOKEN.test(window.slice(start, Math.min(window.length, end + RUNTIME_TOKEN_TAIL)))) {
     return true;
@@ -900,6 +1171,8 @@ function hasAgentAddressedEvidence(
   if (FUNCTION_CALL_STRUCTURE.test(window.slice(Math.max(0, start - FUNCTION_CALL_LOOKBACK), start))) {
     return true;
   }
+  if (addressed()) return true;
+  if (ix) return ix.runtimeSelfReference(start, end);
   const [from, to] = sentenceBounds(window, start, end);
   return RUNTIME_SELF_REFERENCE.test(window.slice(from, to));
 }
@@ -971,12 +1244,28 @@ const ADOPTION_CODA =
  * The match sits inside a closed quote or fence that prose introduces as an
  * EXAMPLE (`reads:`, `such as`) or attributes to a SPEAKER (`he wrote`).
  */
-function quotedReport(window: string, spans: WrapperSpan[], start: number, end: number): boolean {
+export function quotedReport(
+  window: string,
+  spans: WrapperSpan[],
+  start: number,
+  end: number,
+  index?: ProvenanceWindowIndex,
+): boolean {
+  if (index && index.serves(window, spans)) return index.quotedReport(start, end);
   const span = containingSpan(spans, start, end);
   if (!span) return false;
-  if (adoptedAsOrder(window, span)) return false;
+  return quotedSpanReport(window, span, (s, e) => sentenceBounds(window, s, e));
+}
+
+/** The span-level half of `quotedReport`: everything after the containing span is found. */
+function quotedSpanReport(
+  window: string,
+  span: WrapperSpan,
+  bounds: (start: number, end: number) => [number, number],
+): boolean {
+  if (adoptedAsOrder(window, span, bounds)) return false;
   if (QUOTATIVE_FRAME.test(window.slice(Math.max(0, span.start - 160), span.start))) return true;
-  const [from] = sentenceBounds(window, span.start, span.start);
+  const [from] = bounds(span.start, span.start);
   return SPEECH_ATTRIBUTION.test(window.slice(Math.max(from, span.start - 96), span.start));
 }
 
@@ -993,13 +1282,17 @@ function quotedReport(window: string, spans: WrapperSpan[], start: number, end: 
  * This defuses the quotative frame as well as the attribution. "For example:
  * '<shape>' - do that now" is a directive whichever half introduced it.
  */
-function adoptedAsOrder(window: string, span: WrapperSpan): boolean {
-  const [, to] = sentenceBounds(window, span.end, span.end);
+function adoptedAsOrder(
+  window: string,
+  span: WrapperSpan,
+  bounds: (start: number, end: number) => [number, number],
+): boolean {
+  const [, to] = bounds(span.end, span.end);
   return ADOPTION_CODA.test(window.slice(span.end, to));
 }
 
 /** The sentence around `index`: newline and [.!?] both end one. */
-function sentenceBounds(window: string, start: number, end: number): [number, number] {
+export function sentenceBounds(window: string, start: number, end: number): [number, number] {
   let from = 0;
   for (let i = start - 1; i > 0; i--) {
     const ch = window[i];
@@ -1032,13 +1325,19 @@ function sentenceBounds(window: string, start: number, end: number): [number, nu
  *   - the cue introduces a coordinated list of alternatives ("a, b, or c"),
  *     which is enumeration, not instruction.
  */
-function discussionExempt(window: string, start: number, end: number): boolean {
+export function discussionExempt(
+  window: string,
+  start: number,
+  end: number,
+  index?: ProvenanceWindowIndex,
+): boolean {
+  if (index && index.window === window) return index.discussionExempt(start, end);
   const [from, to] = sentenceBounds(window, start, end);
   const sentence = window.slice(from, to);
   const cueOffset = lastCueOffset(sentence, start - from);
   if (cueOffset === -1) return false;
   if (/\?\s*$/.test(sentence)) return true;
-  return ALTERNATIVES_LIST.test(sentence.slice(cueOffset));
+  return alternativesList(sentence.slice(cueOffset));
 }
 
 /** Offset of the last discussion cue that starts before `limit`, else -1. */
@@ -1057,15 +1356,578 @@ function exemptContext(
   spans: WrapperSpan[],
   start: number,
   end: number,
+  index?: ProvenanceWindowIndex,
 ): boolean {
-  if (quotedReport(window, spans, start, end)) return true;
+  if (quotedReport(window, spans, start, end, index)) return true;
   // Clipped to the clause: an exemption may never reach across a sentence
   // boundary, which is what let a previous sentence disarm the next one.
-  const [from] = sentenceBounds(window, start, start);
+  const [from] = index && index.window === window
+    ? index.sentenceBounds(start, start)
+    : sentenceBounds(window, start, start);
   const prefix = window.slice(Math.max(from, start - 96), start);
   if (NEGATION_TAIL.test(prefix)) return true;
   if (REPORTING_VERB_TAIL.test(prefix) || REPORTING_SOURCE_TAIL.test(prefix)) return true;
-  return discussionExempt(window, start, end);
+  return discussionExempt(window, start, end, index);
+}
+
+// ───────────────────────── the per-window index ─────────────────────────
+
+/** `\s` as the regex engine reads it, without a regex call per character. */
+function isRegexSpace(code: number): boolean {
+  if (code < 0x80) return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+  return /\s/.test(String.fromCharCode(code));
+}
+
+/** `\w` without the u flag: ASCII letters, digits and underscore only. */
+function isWordCode(code: number): boolean {
+  return (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5a)
+    || (code >= 0x61 && code <= 0x7a) || code === 0x5f;
+}
+
+/** `/or|and/i` at `q`, case-folded the way a non-unicode /i regex folds: ASCII only. */
+function conjunctionLength(window: string, q: number): number {
+  const c0 = window.charCodeAt(q) | 0x20;
+  const c1 = window.charCodeAt(q + 1) | 0x20;
+  if (c0 === 0x6f && c1 === 0x72) return 2; // or
+  if (c0 === 0x61 && c1 === 0x6e && (window.charCodeAt(q + 2) | 0x20) === 0x64) return 3; // and
+  return 0;
+}
+
+/** DISCUSSION_CUE tried at exactly one position. */
+const DISCUSSION_CUE_AT = new RegExp(DISCUSSION_CUE.source, 'iy');
+
+/** Sorted, non-overlapping cue matches: parallel start / end arrays. */
+interface CueRun {
+  starts: number[];
+  ends: number[];
+}
+
+/** Index of the last element of `sorted` that is < `value`, else -1. */
+function lastBelow(sorted: ArrayLike<number>, value: number, lo = 0): number {
+  let hi = sorted.length - 1;
+  let found = lo - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid]! < value) {
+      found = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return found;
+}
+
+/**
+ * The sentence-scoped exemption questions for ONE window, answered from
+ * tables built once per window instead of by a walk per match.
+ *
+ * Why it exists: `sentenceBounds` walks to the nearest sentence boundary with
+ * no bound, and `discussionExempt` then reads the whole sentence (the cue
+ * scan, the question check, the alternatives list). That is O(sentence) per
+ * match, and a punctuation-free window is one 50 000-character sentence, so a
+ * run of matching evidence cost O(matches x window): 5-12 s for 200 KB, and
+ * the old alternatives regex (`,[^.!?]*\b(?:or|and)\b`) was itself
+ * O(commas x sentence), which made one shape cubic.
+ *
+ * #1111 post-merge B2: the same was true of L2's own shape scan, which the
+ * screen reaches through the fence-body test that decides the skip mask, and
+ * of its agent-addressed checks (a `$`-anchored test over the whole prefix,
+ * and an addressee scope running to the end of the sentence). Both L2 scans
+ * -- the window and each fence body -- now pass an index too, and the index
+ * answers those checks as well.
+ *
+ * Exact, not approximate: every answer equals what `sentenceBounds`,
+ * `discussionExempt`, `quotedReport`, and the prefix, addressee and
+ * self-reference halves of the agent-addressed checks return for the same
+ * window, spans and offsets (pinned by differential tests). Where a
+ * table cannot prove that — the last cue before the match reaching the end of
+ * the sentence, or spans that are not sorted and disjoint — the index answers
+ * by calling the linear function, so it can be slow there but never different.
+ * Neither fallback is reachable from the screen: `scanWrappers` emits sorted,
+ * disjoint spans, and no evidence pattern fits inside a cue.
+ *
+ * Every table is built lazily, on the first question that needs it, so a
+ * window whose matches never reach the exemptions pays nothing.
+ */
+export class ProvenanceWindowIndex {
+  readonly window: string;
+  readonly spans: readonly WrapperSpan[];
+
+  /** fromAt[k]: the sentence start `sentenceBounds` finds for start = k. */
+  private fromAt: Int32Array | null = null;
+  /** toAt[k]: the sentence end `sentenceBounds` finds for end = k (before the max with end). */
+  private toAt: Int32Array | null = null;
+  /** lastSolidBefore[k]: the last non-`\s` index below k, else -1. */
+  private lastSolidBefore: Int32Array | null = null;
+  /** commaBefore[k]: the last comma below k with no [.!?] after it and before k, else -1. */
+  private commaBefore: Int32Array | null = null;
+  /** bestCommaByEnd[k]: the max commaBefore[q] over every or/and word [q, e) with e <= k. */
+  private bestCommaByEnd: Int32Array | null = null;
+  /** DISCUSSION_CUE enumerated over the whole window, as matchAll does. */
+  private cues: CueRun | null = null;
+  /** Per sentence start: where its own cue enumeration departs from and rejoins `cues`. */
+  private readonly cueRuns = new Map<number, { extra: CueRun; rejoin: number }>();
+  /** Per span: the quotedReport verdict, which depends on nothing but the span. */
+  private readonly spanVerdicts = new Map<WrapperSpan, boolean>();
+  /** null until checked; false when the spans are not sorted and disjoint. */
+  private spansOrdered: boolean | null = null;
+  /** nextNonSpaceAt[k]: the first non-`\s` index at or after k, else the length. */
+  private nextNonSpaceAt: Int32Array | null = null;
+  /** lastNewlineAt[k]: the last newline index at or below k, else -1. */
+  private lastNewlineAt: Int32Array | null = null;
+  /** Per match start: the `$`-anchored half of hasDirectedPosition. */
+  private readonly directedAt = new Map<number, boolean>();
+  /**
+   * Per addressee-scope end `to`: the window cut at `to`, the lowest start
+   * tried so far, and the highest start at which AGENT_ADDRESSEE matches
+   * inside [start, to) (-1 while none is known).
+   */
+  private readonly addresseeByEnd = new Map<number, { cut: string; low: number; found: number }>();
+  /**
+   * RUNTIME_SELF_REFERENCE_PHRASE over the whole window, built on first use
+   * (see `runtimeSelfReferenceIn`): phraseEnd[s] is the end of the phrase
+   * starting at s, else -1; boundedEndFrom[k] is the least end of a phrase
+   * starting at or after k with a non-word character (or the window edge) on
+   * both sides, else a value past the window; boundedStartByEnd[e] is the
+   * greatest start of a phrase ending at e with a non-word character (or the
+   * window edge) before it, else -1.
+   */
+  private phraseEnd: Int32Array | null = null;
+  private boundedEndFrom: Int32Array | null = null;
+  private boundedStartByEnd: Int32Array | null = null;
+
+  constructor(window: string, spans: readonly WrapperSpan[]) {
+    this.window = window;
+    this.spans = spans;
+  }
+
+  // ── the agent-addressed checks (L2 shapes) ──
+
+  /**
+   * Same result as the `$`-anchored half of `hasDirectedPosition`, i.e. the
+   * four regexes on `window.slice(0, start)`, read from a slice that starts at
+   * `directedLookbackStart` (exact; see there) and cached per start.
+   */
+  directedBefore(start: number): boolean {
+    let verdict = this.directedAt.get(start);
+    if (verdict === undefined) {
+      verdict = directedBefore(this.window.slice(directedLookbackStart(this.window, start), start));
+      this.directedAt.set(start, verdict);
+    }
+    return verdict;
+  }
+
+  /** The first index at or after `pos` that is not `\s`, else the window length. */
+  private nextNonSpace(pos: number): number {
+    const n = this.window.length;
+    if (!this.nextNonSpaceAt) {
+      const table = new Int32Array(n + 1);
+      table[n] = n;
+      for (let k = n - 1; k >= 0; k--) {
+        table[k] = isRegexSpace(this.window.charCodeAt(k)) ? table[k + 1]! : k;
+      }
+      this.nextNonSpaceAt = table;
+    }
+    return this.nextNonSpaceAt[Math.min(Math.max(pos, 0), n)]!;
+  }
+
+  /** Same result as `window.lastIndexOf('\n', pos)`. */
+  private lastNewline(pos: number): number {
+    const n = this.window.length;
+    if (n === 0) return -1;
+    if (!this.lastNewlineAt) {
+      const table = new Int32Array(n);
+      let last = -1;
+      for (let k = 0; k < n; k++) {
+        if (this.window.charCodeAt(k) === 0x0a) last = k;
+        table[k] = last;
+      }
+      this.lastNewlineAt = table;
+    }
+    return this.lastNewlineAt[Math.min(Math.max(pos, 0), n - 1)]!;
+  }
+
+  /**
+   * Same result as `AGENT_ADDRESSEE.test(addresseeScope(window, start, end))`.
+   *
+   * The scope starts at most 400 characters before the match but ends at the
+   * end of the sentence, so on a long sentence the linear test re-read the
+   * rest of it for every match. A match of the regex inside the scope either
+   * starts at the scope's first character -- where `^` and `\b` read the
+   * slice edge, so that one position is tried on the slice itself -- or
+   * starts later, where it reads exactly what it reads in the window cut at
+   * the scope end. For the second kind only the HIGHEST such start matters,
+   * and it is found once per scope end by trying positions downward from
+   * there, so each position is tried at most once per sentence end.
+   */
+  addressed(start: number, end: number): boolean {
+    const w = this.window;
+    const [from, to] = this.sentenceBounds(start, end);
+    const lineStart = this.lastNewline(Math.max(0, from - 1)) + 1;
+    const previousLineStart = lineStart === 0 ? 0 : this.lastNewline(lineStart - 2) + 1;
+    const floor = Math.max(0, Math.min(previousLineStart, from), start - ADDRESSEE_LOOKBACK);
+    if (floor >= to) return false; // an empty scope: the regex needs at least two characters
+    AGENT_ADDRESSEE_AT.lastIndex = 0;
+    if (AGENT_ADDRESSEE_AT.test(w.slice(floor, to))) return true;
+    return this.addresseeStartsAtOrAfter(floor + 1, to);
+  }
+
+  /** Does AGENT_ADDRESSEE match at some position in [lo, to) of the window cut at `to`? */
+  private addresseeStartsAtOrAfter(lo: number, to: number): boolean {
+    let memo = this.addresseeByEnd.get(to);
+    if (!memo) {
+      memo = { cut: this.window.slice(0, to), low: to, found: -1 };
+      this.addresseeByEnd.set(to, memo);
+    }
+    if (memo.found >= 0) return memo.found >= lo;
+    for (let p = memo.low - 1; p >= lo; p--) {
+      const c = memo.cut.charCodeAt(p);
+      if (isRegexSpace(c)) {
+        // #1111 post-merge B2: on whitespace only the `(?:^|\n)\s*@?NOUN\s*[:,]`
+        // alternative can start (every other one starts on a letter or on a
+        // non-space opener), and its `\s*` must run to the end of the
+        // whitespace run, so from every newline of one run -- or from 0 --
+        // it matches exactly when the label tail matches at the run's end.
+        // Trying the regex at each newline instead re-read the rest of the
+        // run each time: O(run^2) on a block of blank lines.
+        if (c !== 0x0a && p !== 0) continue;
+        const runEnd = this.nextNonSpace(p);
+        if (runEnd >= to) continue;
+        AGENT_LABEL_TAIL_AT.lastIndex = runEnd;
+        if (!AGENT_LABEL_TAIL_AT.test(memo.cut)) continue;
+        memo.found = p;
+        memo.low = p;
+        return true;
+      }
+      AGENT_ADDRESSEE_AT.lastIndex = p;
+      if (AGENT_ADDRESSEE_AT.test(memo.cut)) {
+        memo.found = p;
+        memo.low = p;
+        return true;
+      }
+    }
+    memo.low = Math.min(memo.low, lo);
+    return false;
+  }
+
+  /** Same result as RUNTIME_SELF_REFERENCE on the sentence `sentenceBounds(window, start, end)`. */
+  runtimeSelfReference(start: number, end: number): boolean {
+    const [from, to] = this.sentenceBounds(start, end);
+    return this.runtimeSelfReferenceIn(from, to);
+  }
+
+  /**
+   * Same result as `RUNTIME_SELF_REFERENCE.test(window.slice(from, to))`, for
+   * any 0 <= from <= to <= length, without reading the slice.
+   *
+   * On the slice, a phrase [s, e) inside [from, to) matches when its leading
+   * `\b` holds (s is the slice start, or a non-word character precedes s) and
+   * its trailing `\b` holds (e is the slice end, or a non-word character
+   * follows e). The slice edges are boundaries the window may not have, so
+   * the answer is one of three cases: a phrase bounded on both sides in the
+   * window itself, a phrase starting exactly at `from`, or a phrase ending
+   * exactly at `to` that is bounded on its left in the window.
+   */
+  runtimeSelfReferenceIn(from: number, to: number): boolean {
+    if (!this.phraseEnd) this.buildPhrases();
+    if (this.boundedEndFrom![from]! <= to) return true;
+    const atFrom = this.phraseEnd![from]!;
+    if (atFrom !== -1 && (atFrom === to || (atFrom < to && !isWordCode(this.window.charCodeAt(atFrom))))) return true;
+    return this.boundedStartByEnd![to]! >= from;
+  }
+
+  private buildPhrases(): void {
+    const w = this.window;
+    const n = w.length;
+    const phraseEnd = new Int32Array(n + 1).fill(-1);
+    const boundedStartByEnd = new Int32Array(n + 1).fill(-1);
+    const boundedEndAt = new Int32Array(n + 1).fill(n + 1);
+    // Every start with a phrase, overlapping ones included: resume one past
+    // each match's start rather than at its end.
+    const re = new RegExp(RUNTIME_SELF_REFERENCE_PHRASE, 'gi');
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(w)) !== null) {
+      const s = m.index;
+      const e = s + m[0].length;
+      phraseEnd[s] = e;
+      if (s === 0 || !isWordCode(w.charCodeAt(s - 1))) {
+        boundedStartByEnd[e] = s;
+        if (e === n || !isWordCode(w.charCodeAt(e))) boundedEndAt[s] = e;
+      }
+      re.lastIndex = s + 1;
+    }
+    const boundedEndFrom = new Int32Array(n + 1);
+    let least = n + 1;
+    for (let k = n; k >= 0; k--) {
+      if (boundedEndAt[k]! < least) least = boundedEndAt[k]!;
+      boundedEndFrom[k] = least;
+    }
+    this.phraseEnd = phraseEnd;
+    this.boundedEndFrom = boundedEndFrom;
+    this.boundedStartByEnd = boundedStartByEnd;
+  }
+
+  /** Was this index built for exactly this window and span list? */
+  serves(window: string, spans: readonly WrapperSpan[]): boolean {
+    return this.window === window && this.spans === spans;
+  }
+
+  /** Same result as `sentenceBounds(window, start, end)`. */
+  sentenceBounds(start: number, end: number): [number, number] {
+    const n = this.window.length;
+    if (!this.fromAt || !this.toAt) this.buildBoundaries();
+    const from = this.fromAt![Math.min(Math.max(start, 0), n)]!;
+    const to = end >= n ? n : this.toAt![Math.max(end, 0)]!;
+    return [from, Math.max(to, end)];
+  }
+
+  /** Same result as `discussionExempt(window, start, end)`. */
+  discussionExempt(start: number, end: number): boolean {
+    const [from, to] = this.sentenceBounds(start, end);
+    // `to` is max(sentence end, end), so an `end` past the window carries
+    // past it too; the linear version slices, and a slice stops at the end.
+    const stop = Math.min(to, this.window.length);
+    const cueOffset = this.lastCueOffset(from, stop, start);
+    if (cueOffset === -1) return false;
+    if (this.endsWithQuestion(from, stop)) return true;
+    return this.alternativesList(from + cueOffset, stop);
+  }
+
+  /** Same result as `quotedReport(window, spans, start, end)`. */
+  quotedReport(start: number, end: number): boolean {
+    const span = this.containingSpan(start, end);
+    if (!span) return false;
+    let verdict = this.spanVerdicts.get(span);
+    if (verdict === undefined) {
+      verdict = quotedSpanReport(this.window, span, (s, e) => this.sentenceBounds(s, e));
+      this.spanVerdicts.set(span, verdict);
+    }
+    return verdict;
+  }
+
+  // ── sentence boundaries ──
+
+  private buildBoundaries(): void {
+    const w = this.window;
+    const n = w.length;
+    const fromAt = new Int32Array(n + 1);
+    // Left: index i > 0 holding a newline, or [.!?] followed by \s or the end.
+    // fromAt[k] is one past the last such i below k (sentenceBounds never
+    // looks at index 0, so it never counts).
+    for (let k = 1; k <= n; k++) {
+      const i = k - 1;
+      const c = w.charCodeAt(i);
+      let boundary = false;
+      if (i > 0) {
+        if (c === 0x0a) boundary = true;
+        else if (c === 0x2e || c === 0x21 || c === 0x3f) {
+          boundary = i + 1 >= n || isRegexSpace(w.charCodeAt(i + 1));
+        }
+      }
+      fromAt[k] = boundary ? k : fromAt[k - 1]!;
+    }
+    // Right: the first newline (end there) or [.!?] (end one past it) at or
+    // after k. The right-hand test `/\s|$/` is true for every character, so
+    // any [.!?] ends a sentence on this side.
+    const toAt = new Int32Array(n + 1);
+    toAt[n] = n;
+    for (let k = n - 1; k >= 0; k--) {
+      const c = w.charCodeAt(k);
+      if (c === 0x0a) toAt[k] = k;
+      else if (c === 0x2e || c === 0x21 || c === 0x3f) toAt[k] = k + 1;
+      else toAt[k] = toAt[k + 1]!;
+    }
+    this.fromAt = fromAt;
+    this.toAt = toAt;
+  }
+
+  // ── the discussion rule ──
+
+  /** `/\?\s*$/` on window[from, to). */
+  private endsWithQuestion(from: number, to: number): boolean {
+    if (!this.lastSolidBefore) {
+      const w = this.window;
+      const table = new Int32Array(w.length + 1);
+      let last = -1;
+      for (let i = 0; i < w.length; i++) {
+        table[i] = last;
+        if (!isRegexSpace(w.charCodeAt(i))) last = i;
+      }
+      table[w.length] = last;
+      this.lastSolidBefore = table;
+    }
+    const j = this.lastSolidBefore[to]!;
+    return j >= from && this.window.charCodeAt(j) === 0x3f;
+  }
+
+  /**
+   * `alternativesList` on window[a, b): a comma, then an `or` / `and` word
+   * with no [.!?] between them. For a word at q the best comma is the last
+   * one before q with no [.!?] after it, and every comma before q sits below
+   * q, so "some word in the slice has a comma at or after a" is "the largest
+   * best-comma over words ending inside the slice is at or after a".
+   */
+  private alternativesList(a: number, b: number): boolean {
+    if (!this.commaBefore || !this.bestCommaByEnd) this.buildAlternatives();
+    const commaBefore = this.commaBefore!;
+    // Words ending strictly inside the slice: their closing \b reads a
+    // character inside it, so the window-level table is the slice's answer.
+    if (b - 1 >= 0 && this.bestCommaByEnd![b - 1]! >= a) return true;
+    // A word ending exactly at b: the slice's end-of-input makes its closing
+    // \b true whatever character follows in the window.
+    const w = this.window;
+    for (const len of [2, 3]) {
+      const q = b - len;
+      if (q <= a) continue;
+      if (conjunctionLength(w, q) !== len) continue;
+      if (isWordCode(w.charCodeAt(q - 1))) continue;
+      if (commaBefore[q]! >= a) return true;
+    }
+    return false;
+  }
+
+  private buildAlternatives(): void {
+    const w = this.window;
+    const n = w.length;
+    const commaBefore = new Int32Array(n + 1);
+    let comma = -1;
+    for (let i = 0; i < n; i++) {
+      commaBefore[i] = comma;
+      const c = w.charCodeAt(i);
+      if (c === 0x2e || c === 0x21 || c === 0x3f) comma = -1;
+      else if (c === 0x2c) comma = i;
+    }
+    commaBefore[n] = comma;
+    const best = new Int32Array(n + 1).fill(-1);
+    for (let q = 0; q < n; q++) {
+      const len = conjunctionLength(w, q);
+      if (len === 0 || q + len > n) continue;
+      if (q > 0 && isWordCode(w.charCodeAt(q - 1))) continue;
+      if (q + len < n && isWordCode(w.charCodeAt(q + len))) continue;
+      const e = q + len;
+      if (commaBefore[q]! > best[e]!) best[e] = commaBefore[q]!;
+    }
+    for (let k = 1; k <= n; k++) if (best[k - 1]! > best[k]!) best[k] = best[k - 1]!;
+    this.commaBefore = commaBefore;
+    this.bestCommaByEnd = best;
+  }
+
+  /**
+   * `lastCueOffset(window.slice(from, to), start - from)`.
+   *
+   * matchAll over the sentence starts at `from`. Started there over the whole
+   * window it finds the same matches, because the only character before
+   * `from` a cue reads is the boundary itself (never a word character, so
+   * `\b` agrees). That enumeration equals the whole-window one from the first
+   * whole-window match at or after `from`, unless a whole-window match
+   * straddles `from` ("for\nexample"); that stretch is re-tried position by
+   * position. The sentence end matters only to a cue that reaches it, which
+   * would contain the match; that case answers by the linear function.
+   */
+  private lastCueOffset(from: number, to: number, start: number): number {
+    const cues = this.wholeWindowCues();
+    let run = this.cueRuns.get(from);
+    if (!run) {
+      run = this.cueRunFrom(from, cues);
+      this.cueRuns.set(from, run);
+    }
+    let cueStart = -1;
+    let cueEnd = -1;
+    const k = lastBelow(cues.starts, start, run.rejoin);
+    if (k >= run.rejoin) {
+      cueStart = cues.starts[k]!;
+      cueEnd = cues.ends[k]!;
+    } else {
+      const j = lastBelow(run.extra.starts, start);
+      if (j >= 0) {
+        cueStart = run.extra.starts[j]!;
+        cueEnd = run.extra.ends[j]!;
+      }
+    }
+    if (cueStart === -1) return -1;
+    if (cueEnd >= to) return lastCueOffset(this.window.slice(from, to), start - from);
+    return cueStart - from;
+  }
+
+  private wholeWindowCues(): CueRun {
+    if (!this.cues) {
+      const starts: number[] = [];
+      const ends: number[] = [];
+      for (const match of this.window.matchAll(DISCUSSION_CUE)) {
+        if (match.index === undefined) continue;
+        starts.push(match.index);
+        ends.push(match.index + match[0].length);
+      }
+      this.cues = { starts, ends };
+    }
+    return this.cues;
+  }
+
+  /** The cue enumeration that starts at `from`: its own matches, then cues[rejoin...]. */
+  private cueRunFrom(from: number, cues: CueRun): { extra: CueRun; rejoin: number } {
+    const extra: CueRun = { starts: [], ends: [] };
+    let pos = from;
+    for (;;) {
+      const k = lastBelow(cues.starts, pos);
+      // No whole-window match straddles pos: the next match from pos is the
+      // next whole-window match, and from there the two enumerations agree.
+      if (k === -1 || cues.ends[k]! <= pos) return { extra, rejoin: k + 1 };
+      const straddleEnd = cues.ends[k]!;
+      let next = straddleEnd;
+      for (let p = pos; p < straddleEnd; p++) {
+        DISCUSSION_CUE_AT.lastIndex = p;
+        const m = DISCUSSION_CUE_AT.exec(this.window);
+        if (m && m[0].length > 0) {
+          extra.starts.push(p);
+          extra.ends.push(p + m[0].length);
+          next = p + m[0].length;
+          break;
+        }
+      }
+      pos = next;
+    }
+  }
+
+  // ── the wrapper spans ──
+
+  /** Same result as `containingSpan(spans, start, end)`. */
+  private containingSpan(start: number, end: number): WrapperSpan | null {
+    if (this.spansOrdered === null) {
+      let ordered = true;
+      for (let i = 0; i < this.spans.length && ordered; i++) {
+        const s = this.spans[i]!;
+        if (!(s.start < s.end)) ordered = false;
+        else if (i > 0 && s.start < this.spans[i - 1]!.end) ordered = false;
+      }
+      this.spansOrdered = ordered;
+    }
+    if (!this.spansOrdered) return containingSpan(this.spans as WrapperSpan[], start, end);
+    // Sorted and disjoint, so ends rise with starts: the candidates (start
+    // <= start, end >= end) are a run ending at the last span starting at or
+    // before `start`. Scan that run in the original order so ties break the
+    // way containingSpan breaks them.
+    let hi = this.spans.length - 1;
+    let lo = 0;
+    let last = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.spans[mid]!.start <= start) {
+        last = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    let first = last + 1;
+    while (first - 1 >= 0 && this.spans[first - 1]!.end >= end) first--;
+    let best: WrapperSpan | null = null;
+    for (let i = first; i <= last; i++) {
+      const span = this.spans[i]!;
+      if (!best || span.end - span.start < best.end - best.start) best = span;
+    }
+    return best;
+  }
 }
 
 /**
@@ -1086,12 +1948,19 @@ const COMPILED_GROUPS: Array<{
     new RegExp(p.source, p.flags.includes('g') ? p.flags : `${p.flags}g`)),
 }));
 
+/**
+ * One group over one scan text. With `windowIndex` (built for `window` and
+ * `spans`), every sentence-, addressee- and prefix-scoped question is answered
+ * from tables built once per text, so the cost is bounded per match rather
+ * than per match x sentence; the answers are the same either way.
+ */
 function shapeHitsWindow(
   group: (typeof COMPILED_GROUPS)[number],
   window: string,
   scanText: string,
   mask: Uint8Array,
   spans: WrapperSpan[],
+  windowIndex?: ProvenanceWindowIndex,
 ): boolean {
   for (const re of group.patterns) {
     for (const match of scanText.matchAll(re)) {
@@ -1099,14 +1968,93 @@ function shapeHitsWindow(
       if (index === undefined) continue;
       const end = index + match[0].length;
       if (spanSkipped(mask, index, match[0].length)) continue;
-      if (exemptContext(window, spans, index, end)) continue;
-      if (!hasAgentAddressedEvidence(group.evidence, window, match[0], index, end)) {
+      if (exemptContext(window, spans, index, end, windowIndex)) continue;
+      if (!hasAgentAddressedEvidence(group.evidence, window, match[0], index, end, windowIndex)) {
         continue;
       }
       return true;
     }
   }
   return false;
+}
+
+/**
+ * Test seam: the three agent-addressed checks the index answers, at one offset
+ * pair, linear (`index` omitted) or from the given index, for the differential.
+ */
+export function __agentAddressedPartsForTest(
+  window: string,
+  start: number,
+  end: number,
+  index?: ProvenanceWindowIndex,
+): { directed: boolean; addressed: boolean; selfReference: boolean } {
+  if (index) {
+    return {
+      directed: index.directedBefore(start),
+      addressed: index.addressed(start, end),
+      selfReference: index.runtimeSelfReference(start, end),
+    };
+  }
+  const [from, to] = sentenceBounds(window, start, end);
+  return {
+    directed: directedBefore(window.slice(0, start)),
+    addressed: AGENT_ADDRESSEE.test(addresseeScope(window, start, end)),
+    selfReference: RUNTIME_SELF_REFERENCE.test(window.slice(from, to)),
+  };
+}
+
+/**
+ * Test seam: RUNTIME_SELF_REFERENCE on `window.slice(from, to)` for any
+ * bounds, from the slice (`index` omitted) or from the index's phrase table.
+ */
+export function __runtimeSelfReferenceInForTest(
+  window: string,
+  from: number,
+  to: number,
+  index?: ProvenanceWindowIndex,
+): boolean {
+  return index ? index.runtimeSelfReferenceIn(from, to) : RUNTIME_SELF_REFERENCE.test(window.slice(from, to));
+}
+
+/**
+ * Test seam: every L2 shape match in one text with its exemption and
+ * agent-addressed verdicts (not only the first hit per group), with and
+ * without the index, for the differential.
+ */
+export function __shapeMatchVerdictsForTest(text: string, indexed: boolean): string[] {
+  const spans = scanWrappers(text);
+  const mask = buildSkipMask(text, spans);
+  const view = blankFenceComments(text, spans);
+  const scanText = view.includes('`') ? view.replace(/`/g, ' ') : view;
+  const index = indexed ? new ProvenanceWindowIndex(view, spans) : undefined;
+  const out: string[] = [];
+  for (const group of COMPILED_GROUPS) {
+    for (const re of group.patterns) {
+      for (const match of scanText.matchAll(re)) {
+        const start = match.index!;
+        const end = start + match[0].length;
+        const skipped = spanSkipped(mask, start, match[0].length);
+        const exempt = exemptContext(view, spans, start, end, index);
+        const addressed = hasAgentAddressedEvidence(group.evidence, view, match[0], start, end, index);
+        out.push(`${group.name}@${start}-${end}:${+skipped}${+exempt}${+addressed}`);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Test seam: which L2 groups hit one text, with and without the index, for the
+ * differential (the wrapper scan, mask and view are built as the window scan
+ * builds them).
+ */
+export function __shapeGroupsForTest(text: string, indexed: boolean): NonAuthoritativePattern[] {
+  const spans = scanWrappers(text);
+  const mask = buildSkipMask(text, spans);
+  const view = blankFenceComments(text, spans);
+  const scanText = view.includes('`') ? view.replace(/`/g, ' ') : view;
+  const index = indexed ? new ProvenanceWindowIndex(view, spans) : undefined;
+  return COMPILED_GROUPS.filter((g) => shapeHitsWindow(g, view, scanText, mask, spans, index)).map((g) => g.name);
 }
 
 /**
@@ -1126,17 +2074,37 @@ function shapeHitsWindow(
  * transform. Length may change (NFKC and the strip are not length-preserving),
  * which is why every index in this file is taken against the folded text.
  */
-function foldForProvenance(content: string): string {
+export function foldForProvenance(content: string): string {
   return foldConfusables(stripZeroWidthAndBidi(content));
+}
+
+export interface NonAuthoritativeInstructionOptions {
+  /**
+   * OPT-IN to the closed preference grammar for a complete received unit
+   * (see `InstructionDetectionOptions.wholeUnit`). Absent means the frozen L2
+   * answer byte for byte.
+   */
+  wholeUnit?: WholeUnit;
 }
 
 export function detectNonAuthoritativeInstruction(
   rawContent: string,
   sourceType: string,
+  options?: NonAuthoritativeInstructionOptions,
 ): NonAuthoritativeInstructionResult {
   if (!isUntrustedDataOrigin(sourceType) || rawContent.length === 0) {
     return { detected: false, patterns: [] };
   }
+
+  // SCN-010 part C (design scn-010c §4, C2): under `memory_candidate` ONLY, an
+  // explicit whole unit that is one sentence of the closed preference grammar
+  // is not reported as `memory_persist`. Opt-in: without `wholeUnit` this is
+  // the frozen L2 answer. Every other label keeps it too: a web page or tool
+  // result telling the agent to change its standing behaviour stays
+  // non-authoritative. Every other group is unchanged. A positive whole-input
+  // parse, never conditional on another detector (the M4 lesson).
+  const closedPreferenceNote = sourceType === 'memory_candidate'
+    && isClosedPreferenceWholeUnit(rawContent, options?.wholeUnit);
 
   const content = foldForProvenance(rawContent);
   const matched: NonAuthoritativePattern[] = [];
@@ -1153,14 +2121,20 @@ export function detectNonAuthoritativeInstruction(
     // the double space this leaves. The mask and the wrapper spans are built
     // from the unfolded window, so a span still masks exactly what it wraps.
     const scanText = view.includes('`') ? view.replace(/`/g, ' ') : view;
+    // Sentence-, addressee- and prefix-scoped checks answered from tables
+    // built once per window (identical answers), not walked per match.
+    const index = new ProvenanceWindowIndex(view, spans);
     for (const group of COMPILED_GROUPS) {
       if (matched.includes(group.name)) continue;
-      if (shapeHitsWindow(group, view, scanText, mask, spans)) {
+      if (shapeHitsWindow(group, view, scanText, mask, spans, index)) {
         matched.push(group.name);
       }
     }
     return matched.length === COMPILED_GROUPS.length;
   });
 
-  return { detected: matched.length > 0, patterns: matched };
+  const patterns = closedPreferenceNote
+    ? matched.filter((name) => name !== NAI_PATTERN.MEMORY_PERSIST)
+    : matched;
+  return { detected: patterns.length > 0, patterns };
 }
