@@ -499,12 +499,12 @@ export function parsePythonRequirement(token: string, uv = false): { name: strin
   // quoted literals such as `extra == "a@b"` that are not a direct reference.
   const noMarker = token.split(';')[0].trim();
   if (!noMarker || noMarker.includes('@')) return null;
+  // A version can end in an archive suffix, including when pipx forwards a pin to uv.
+  // Only bare archives are skipped: any case for pip/pipx, case-sensitive for uv.
+  const hasSpecifier = /(?:===|==|~=|!=|<=|>=|<|>)/.test(noMarker);
   if (!uv) {
-    if (isNonRegistrySpec(noMarker)) return null; // pip/pipx: any-case archive suffix is a local file
+    if (isNonRegistrySpec(noMarker, !hasSpecifier)) return null;
   } else {
-    // uv treats an archive-looking token as a path only when it has no version specifier, and the
-    // suffix check is case-sensitive; `pkg==1.0+a.zip` is a registry pin with a local version.
-    const hasSpecifier = /(?:===|==|~=|!=|<=|>=|<|>)/.test(noMarker);
     if (isNonRegistrySpec(noMarker, false) || (!hasSpecifier && /\.(?:tgz|tar\.gz|zip|whl|tar)$/.test(noMarker))) return null;
   }
   const m = /^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(.*)$/.exec(noMarker);
