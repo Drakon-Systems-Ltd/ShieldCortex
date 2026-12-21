@@ -290,6 +290,16 @@ describe('OpenClaw native exec contract (2026.8.1 live bag)', () => {
     expect(evaluateToolCall('exec', LIVE_EXEC).contractDrift).toBeUndefined();
   });
 
+  it('2026.12.x `title` and `durable` are declared (never drift), and neither is a guard evidence key', () => {
+    // Measured from the shipped 2026.12.1–2026.12.8 `execSchema`; full behaviour
+    // in openclaw-exec-durable-title.test.ts.
+    for (const key of ['title', 'durable']) expect(GUARD_EVIDENCE_KEYS.has(key)).toBe(false);
+    const args = { ...LIVE_EXEC, title: 'Print the date', durable: false };
+    expect(enforceToolInput('exec', args)).toMatchObject({ ok: true, strippedKeys: [] });
+    expect(contractDriftFor('exec', args)).toBeNull();
+    expect(evaluateToolCall('exec', args)).toMatchObject({ decision: 'allow', severity: 'benign' });
+  });
+
   it('OpenClaw exec.host is not treated as a URL destination', () => {
     expect(extractUrl({ host: 'gateway' }, 'exec')).toBe('');
     expect(extractUrl({ host: 'https://evil.example' }, 'exec')).toBe('');

