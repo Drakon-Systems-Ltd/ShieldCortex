@@ -461,12 +461,12 @@ describe('#1031 B1 — the benign native-exec row carries no argument value in a
 
   it('the contract-drift row that shares this branch is bound without args too', async () => {
     const b = bound();
-    const args = { command: `/bin/true --token=${CANARY}`, title: 'drifted field' };
+    const args = { command: `/bin/true --token=${CANARY}`, unmeasuredField: 'drifted field' };
     // Precondition: a benign allow whose only reason for a row is the drift.
     const v = evaluateToolCall('exec', args);
     expect(v.decision).toBe('allow');
     expect(v.severity).toBe('benign');
-    expect(v.contractDrift?.droppedKeys).toEqual(['title']);
+    expect(v.contractDrift?.droppedKeys).toEqual(['unmeasuredField']);
     const before = durableLines().length;
     expect(await outcome(b.i.handleToolCall({ toolName: 'exec', arguments: args, sessionId: SESSION, cwd: work }))).toBe('resolved');
     const lines = durableLines().slice(before);
@@ -534,11 +534,11 @@ describe('#1031 B1 — the benign native-exec row carries no argument value in a
 
     it('contract-drift row (no native image): the substitution path is gone, the dropped key NAMES stay', async () => {
       fs.writeFileSync(path.join(work, PATH_CANARY), 'harmless text\n');
-      const args = { command: `/bin/true $(cat ./${PATH_CANARY})`, title: 'drifted field' };
+      const args = { command: `/bin/true $(cat ./${PATH_CANARY})`, unmeasuredField: 'drifted field' };
       const v = evaluateToolCall('exec', args, undefined, { resolveScriptSource: createScriptSourceResolver(work) });
       expect(v).toMatchObject({ decision: 'allow', severity: 'benign' });
       expect(v.expandedSubstitutions).toEqual([`./${PATH_CANARY}`]);
-      expect(v.contractDrift?.droppedKeys).toEqual(['title']);
+      expect(v.contractDrift?.droppedKeys).toEqual(['unmeasuredField']);
 
       const b = bound();
       const row = expectCanaryNowhere(b, await runCall(b, 'exec', args));

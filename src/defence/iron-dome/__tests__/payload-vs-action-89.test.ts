@@ -414,17 +414,38 @@ describe('#89 — attack-corpus floor is unmoved', () => {
     });
 
     it('classification stays bounded on a large surface', () => {
-      // The realistic shapes. The point of the bound is that folding a big
-      // script (#138) can never stall the host gateway — the zeroth law.
+      // Stall floor, not a calm-runner speed target. Folding a big script
+      // (#138) must not stall the host gateway — the zeroth law. A 500ms cap
+      // sat on the GitHub runner floor (524ms on Node 22, Actions run
+      // 49495779018) and reddened main with no classifier change. This catches
+      // slow-but-returning folds: both script fixtures sit just under the fold
+      // cap, where a quadratic scan costs tens of seconds. It does not catch
+      // hangs: the call is synchronous, so a hang wedges the worker until the
+      // job timeout. The last tuple slot is the measured ms so a miss prints it.
+      const STALL_MS = 2000;
+      // MAX_SCRIPT_BYTES / MAX_FOLDED_BYTES in ../tool-action-guard.ts. A file
+      // over it is opaque and never scanned, so its timing would prove nothing.
+      const FOLD_CAP_BYTES = 262_144;
       const cases: Array<[string, Record<string, string>]> = [
         ['python3 /tmp/a.py', { '/tmp/a.py': "import json\nD = ['rm -rf /']\n".repeat(9000) }],
-        ['bash /tmp/a.sh', { '/tmp/a.sh': 'echo step\n'.repeat(3000) + 'rm -rf /\n' }],
+        ['bash /tmp/a.sh', { '/tmp/a.sh': 'echo step\n'.repeat(25_500) + 'rm -rf /\n' }],
         ["python3 - <<'PY'\n" + "x = 'rm -rf /'\n".repeat(2000) + 'PY', {}],
       ];
       for (const [command, files] of cases) {
-        const started = Date.now();
-        verdictOf(command, files);
-        expect([command.slice(0, 20), Date.now() - started < 500]).toEqual([command.slice(0, 20), true]);
+        for (const source of Object.values(files)) {
+          expect(Buffer.byteLength(source)).toBeLessThan(FOLD_CAP_BYTES);
+        }
+        const started = performance.now();
+        const verdict = verdictOf(command, files);
+        const elapsed = performance.now() - started;
+        const label = command.slice(0, 20);
+        expect(verdict.signals).not.toContain('opaque-script-invocation');
+        expect([label, verdict.decision, elapsed < STALL_MS, elapsed]).toEqual([
+          label,
+          'block',
+          true,
+          elapsed,
+        ]);
       }
     });
   });

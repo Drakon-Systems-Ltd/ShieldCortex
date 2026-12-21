@@ -1028,7 +1028,8 @@ function scanWait(args: string[], addName: (raw: string) => void, out: Assignmen
   for (let k = 0; k < args.length; k++) {
     const a = args[k]!;
     if (a.includes(MARKER)) { out.opaqueTarget = true; return; }
-    if (a === '--' || !a.startsWith('-')) return;
+    // `--` ends options; a lone `-` is a plain word, not an option cluster.
+    if (a === '--' || a === '-' || !a.startsWith('-')) return;
     for (let j = 1; j < a.length; j++) {
       const c = a[j]!;
       if (c === 'f' || c === 'n') continue;
