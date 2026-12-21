@@ -62,11 +62,14 @@ describe('issue #511 PreToolUse failure posture', () => {
     return result;
   }
 
-  for (const failure of ['syntax error', 'missing static import']) {
+  for (const failure of ['syntax error', 'missing static import', 'syntax error and no launcher row scan']) {
     it(`blocks the host effect when the hook has a ${failure}`, () => {
       const install = installCopy();
-      if (failure === 'syntax error') writeFileSync(join(install, 'scripts/pre-tool-hook.mjs'), 'this is not JavaScript !');
+      if (failure !== 'missing static import') writeFileSync(join(install, 'scripts/pre-tool-hook.mjs'), 'this is not JavaScript !');
       else unlinkSync(join(install, 'scripts/lib/state-perms.mjs'));
+      // A partial dist without the launcher's bounded row scan still answers
+      // the catastrophic fallback, with each row's own regex.
+      if (failure === 'syntax error and no launcher row scan') unlinkSync(join(install, 'dist/setup/fallback-row-scan.js'));
       for (const [index, command] of [catastrophic, splitFlags, recursivePermissions].entries()) {
         const blocked = join(temp, `catastrophic-sentinel-${index}`);
         const catastrophicResult = hostEffectWitness(install, payload(command), blocked);
@@ -107,6 +110,9 @@ describe('issue #511 PreToolUse failure posture', () => {
     expect(existsSync(sentinel)).toBe(true);
   });
 
+  // A request that is not well formed denies while the guard is enabled: the
+  // catastrophic raw fallback names the specific match first, and any other
+  // malformed input gets the parse denial (fail closed).
   it.each([
     ['empty', '', false],
     ['malformed catastrophic', `{"tool_name":"Bash","tool_input":{"command":"${catastrophic}"`, true],
@@ -116,10 +122,11 @@ describe('issue #511 PreToolUse failure posture', () => {
     ['null benign', JSON.stringify({ tool_name: 'Bash', tool_input: null, note: 'ls' }), false],
     ['missing catastrophic', JSON.stringify({ tool_name: 'Bash', note: catastrophic }), true],
     ['missing benign', JSON.stringify({ tool_name: 'Bash', note: 'ls' }), false],
-  ])('%s input uses only the catastrophic raw fallback', (_name, input, blocked) => {
+  ])('%s input: the catastrophic raw fallback first, otherwise a parse denial', (_name, input, catastrophicMatch) => {
     const result = run(hook, input);
     expect(result.status).toBe(0);
-    expect(decision(result.stdout)).toBe(blocked ? 'deny' : undefined);
+    expect(decision(result.stdout)).toBe('deny');
+    expect(result.stdout).toMatch(catastrophicMatch ? /catastrophic fallback matched/ : /could not parse this PreToolUse request/);
     expect(existsSync(join(home, '.shieldcortex/approvals'))).toBe(false);
     expect(existsSync(join(home, '.shieldcortex/leases'))).toBe(false);
   });

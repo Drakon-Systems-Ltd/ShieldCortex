@@ -216,6 +216,28 @@ describe('#310 — the DNP retry waiter', () => {
     expect(String(rows[0].nextStep)).toContain('shieldcortex approve --denial act-00000000000000aa');
   });
 
+  it('#1214: a grant refused for no exact call record says so, and does not point at --denial', async () => {
+    const { nonce } = seedClaim();
+    const rows: Array<Record<string, unknown>> = [];
+    const out = await runRetryWaiter(args({ nonce }), {
+      execFileImpl: gatewayReturning(JSON.stringify({ decision: 'allow-once' })),
+      grantImpl: (() => ({ ok: false, reason: 'no-exact-record' })) as never,
+      appendOutcomeImpl: ((row: Record<string, unknown>) => { rows.push(row); return true; }) as never,
+      home,
+      now: t0 + 1_000,
+    });
+
+    expect(out).toMatchObject({ acted: 'nothing', reason: 'grant_failed:no-exact-record' });
+    expect(receipt()).toMatchObject({ phase: 'grant_failed', reason: 'no-exact-record' });
+    expect(rows).toHaveLength(1);
+    expect(rows[0].outcome).toBe('retry_grant_failed');
+    expect(String(rows[0].reason)).toContain(
+      "This block can't be approved because it has no exact call record (older ShieldCortex or a changed call). "
+      + 'Let the agent retry once to get a fresh block, then approve that one.',
+    );
+    expect(rows[0].nextStep).toBeUndefined();
+  });
+
   // ── The nonce ──────────────────────────────────────────────────────────
 
   it('reads the claim nonce off the inherited fd and never needs it on argv', () => {

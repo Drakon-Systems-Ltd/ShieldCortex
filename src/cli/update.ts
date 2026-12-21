@@ -1877,43 +1877,78 @@ export async function stepHermesPlugin(
   });
 }
 
-async function stepClaudeHooks(home: string): Promise<StepResult> {
-  const { scanHostTable } = await import('../setup/host-table.js');
-  const claude = scanHostTable(home).rows.find((r) => r.id === 'claude');
-  if (!claude?.wired) {
-    return await step('Claude Code hooks', async () => ({
-      status: 'skip' as const,
-      summary: claude?.present
-        ? 'present but not wired — `shieldcortex setup` asks first'
-        : 'not installed',
-    }));
-  }
+/**
+ * Reconcile the Claude Code hooks of `home`, when it is already wired. The
+ * "already wired" decision is the shared strict one (claudeHooksWiredState on
+ * the validated target: a hook ShieldCortex wrote, on any event), so a file
+ * left with only an owned SessionStart entry gets its PreToolUse entry back.
+ * The host table's broader detector is used only to word a skip. A home with
+ * no ShieldCortex hook is left to `shieldcortex setup`, which asks first.
+ * `ownState`: `home` is this process's own home (runUpdate passes homedir()).
+ * Exported for its test.
+ */
+export async function stepClaudeHooks(home: string, options: { ownState?: boolean } = {}): Promise<StepResult> {
   return await step('Claude Code hooks', async () => {
-    // setupHooks logs its own progress; capture it so we can summarise.
+    const { claudeSettingsTarget, claudeHooksWiredState, reconcileWiredClaudeHooks } = await import('../setup/settings-hooks.js');
+    let target;
+    try {
+      target = claudeSettingsTarget(home, options);
+    } catch (err) {
+      return { status: 'warn' as const, summary: `not reconciled — ${err instanceof Error ? err.message : String(err)}` };
+    }
+    const state = claudeHooksWiredState(target);
+    if (state === 'unreadable') {
+      return { status: 'warn' as const, summary: `not reconciled — ${target.path} does not parse; \`shieldcortex setup claude\` says why` };
+    }
+    if (state === 'not-wired') {
+      const { scanHostTable } = await import('../setup/host-table.js');
+      const present = scanHostTable(home).rows.find((r) => r.id === 'claude')?.present;
+      return {
+        status: 'skip' as const,
+        summary: present ? 'present but not wired — `shieldcortex setup` asks first' : 'not installed',
+      };
+    }
+    // setupHooks logs its own progress; keep it quiet and summarise from the
+    // counts it returns.
     const logBuffer: string[] = [];
     const origLog = console.log;
     const origWarn = console.warn;
     console.log = (...args: unknown[]) => { logBuffer.push(args.map(String).join(' ')); };
     console.warn = (...args: unknown[]) => { logBuffer.push(args.map(String).join(' ')); };
+    let summary;
     try {
-      const { setupHooks } = await import('../setup/settings-hooks.js');
-      setupHooks();
+      summary = reconcileWiredClaudeHooks(target);
     } finally {
       console.log = origLog;
       console.warn = origWarn;
     }
-    const added = logBuffer.filter((l) => l.includes('+ Hook:')).length;
-    const migrated = logBuffer.filter((l) => l.includes('migrated from npx')).length;
-    const timeoutsUpdated = logBuffer.filter((l) => l.includes('timeout')).length;
-    if (added === 0 && migrated === 0 && timeoutsUpdated === 0) {
-      return 'all canonical';
+    if (summary === null) {
+      return { status: 'skip' as const, summary: 'no ShieldCortex hook command in the settings file — `shieldcortex setup` asks first' };
     }
-    const parts: string[] = [];
-    if (added > 0) parts.push(`${added} added`);
-    if (migrated > 0) parts.push(`${migrated} migrated`);
-    if (timeoutsUpdated > 0) parts.push(`${timeoutsUpdated} timeout fix`);
-    return parts.join(', ');
+    const described = describeClaudeHookRun(summary);
+    return summary.hooksSwitchedOff
+      ? { status: 'warn' as const, summary: described }
+      : described;
   });
+}
+
+/**
+ * The `update` summary of one Claude Code hook reconcile. Every change the run
+ * wrote is named; "all canonical" only when it wrote nothing and left no
+ * ineffective PreToolUse entry behind. Exported for its test.
+ */
+export function describeClaudeHookRun(summary: import('../setup/settings-hooks.js').SetupHooksSummary): string {
+  const parts: string[] = [];
+  if (summary.added > 0) parts.push(`${summary.added} added`);
+  if (summary.migrated > 0) parts.push(`${summary.migrated} migrated`);
+  if (summary.removed > 0) parts.push(`${summary.removed} removed`);
+  if (summary.timeoutsUpdated > 0) parts.push(`${summary.timeoutsUpdated} timeout fix`);
+  if (summary.failurePoliciesUpdated > 0) parts.push(`${summary.failurePoliciesUpdated} onFailure fix`);
+  if (summary.repairedExisting > 0) parts.push(`${summary.repairedExisting} command path fix`);
+  if (summary.ineffectiveLeft > 0) parts.push(`${summary.ineffectiveLeft} ineffective PreToolUse entry left unchanged`);
+  const off = summary.hooksSwitchedOff ? ['the file sets disableAllHooks, so no hook from it runs (left as it is)'] : [];
+  if (parts.length === 0) return [summary.written ? 'settings rewritten' : 'all canonical', ...off].join('; ');
+  return [parts.join(', '), ...off].join('; ');
 }
 
 // ── Dashboard discovery hint ────────────────────────────────
@@ -2296,7 +2331,7 @@ export async function runUpdate(options: UpdateOptions): Promise<void> {
   // restarts the host that loads it.
   const hookResult = await stepOpenClawHook();
   const hermesResult = await stepHermesPlugin({ verbose: options.verbose });
-  await stepClaudeHooks(home);
+  await stepClaudeHooks(home, { ownState: true });
   await stepStatePermissions();
 
   // #604/#952: every step left unresolved, with the exact command that

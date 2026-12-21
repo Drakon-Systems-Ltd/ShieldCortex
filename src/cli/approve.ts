@@ -42,8 +42,11 @@ import {
   MAX_RETIRED_IDENTITIES,
   MAX_RETRY_GRANT_TTL_MS,
   MIN_RETRY_GRANT_TTL_MS,
+  NO_EXACT_RECORD_MESSAGE,
+  PROJECTED_TOOL_NAME,
   RETIRED_IDENTITY_MAX_AGE_MS,
   RETRY_PENDING_REVIEW_WINDOW_MS,
+  exactDigestForAction,
   findRetiredIdentity,
   formatUnspentExpiryNotice,
   grantRetry,
@@ -419,6 +422,14 @@ function runDenialRetry(args: DenialRetryArgs, deps: DenialRetryDeps): number {
     return 1;
   }
 
+  // #1214: asked before any confirmation, so an operator is not walked
+  // through --any-origin / --override-deny prompts for a grant the store will
+  // refuse. Read-only; `grantRetry` decides again under the lock.
+  if (row.tool === PROJECTED_TOOL_NAME && exactDigestForAction(row, ref) === null) {
+    err(NO_EXACT_RECORD_MESSAGE);
+    return 1;
+  }
+
   if (args.anyOrigin) {
     const ok = deps.confirm(
       `${RED}--any-origin removes the directory binding from this grant.${RESET}\n`
@@ -463,6 +474,13 @@ function runDenialRetry(args: DenialRetryArgs, deps: DenialRetryDeps): number {
     } else if (outcome.reason === 'card-live') {
       err('A live approval card is already outstanding for this identity — one door at a time.');
       err('Tap that card, or wait for it to expire, then re-run with --reauth.');
+    } else if (outcome.reason === 'no-exact-record') {
+      // #1214: the store refused before writing a grant or clearing a Deny.
+      err(NO_EXACT_RECORD_MESSAGE);
+    } else if (outcome.reason === 'grant-live') {
+      // #1214: the live grant on this entry is bound to another exact call.
+      err('A retry grant for a different call is already live on this entry, so this one was not granted.');
+      err('Wait for that grant to be used or to expire, then approve this denial again.');
     } else if (outcome.reason === 'locked') {
       err('The retry-control store is busy (another guard event holds the lock). Try again in a moment.');
     } else if (outcome.reason === 'not-found') {

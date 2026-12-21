@@ -183,7 +183,7 @@ export const SIGNAL_PHRASES: Readonly<Record<string, string>> = Object.freeze({
   'git-mutate': 'changes the git repository',
   // Scheduling, network and persistence.
   'modify-scheduler': 'changes scheduled jobs',
-  'persistence-risk': 'sets something up to run again later on its own',
+  'persistence-risk': 'sets something up to keep running or run again later on its own',
   'modify-network-firewall': 'changes firewall or network rules',
   // Tool input ShieldCortex could not fully read.
   'invalid-tool-input': "uses a tool in a way ShieldCortex doesn't recognise",
