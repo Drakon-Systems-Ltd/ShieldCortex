@@ -14,7 +14,7 @@ import path from 'path';
 import os from 'os';
 import { fileURLToPath } from 'url';
 import { installOpenClawHook, findAllHooksDirs } from './openclaw.js';
-import { setupHooks } from './settings-hooks.js';
+import { claudeSettingsTarget, setupHooks } from './settings-hooks.js';
 import { readJsonConfigOrAbort, writeJsonConfigWithBackup, looksLikeShieldcortex, resolveMcpServerCommand } from './json-config.js';
 import { getConfigDir } from '../cloud/config.js';
 
@@ -194,8 +194,8 @@ export async function setupClaudeMd(options?: { stopHook?: boolean; sessionEnd?:
   // 2. Global MCP server config
   setupGlobalMcp();
 
-  // 3. Hooks in settings.json
-  setupHooks(options);
+  // 3. Hooks in settings.json — the operator's home, read here at the entry point
+  setupHooks(claudeSettingsTarget(os.homedir(), { ownState: true }), options);
 
   // 4. OpenClaw — if detected
   const hooksDirs = findAllHooksDirs();

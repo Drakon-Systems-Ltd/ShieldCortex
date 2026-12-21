@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { createRequire } from 'module';
 import semver from 'semver';
@@ -14,6 +15,7 @@ import {
 } from './openclaw-gateway-roster.js';
 import { readRunningGatewayProcess } from './openclaw-gateway-process.js';
 import { REALTIME_PLUGIN_PACKAGE, exactPluginPin, realtimePluginInstallArgs } from '../setup/openclaw-plugin-spec.js';
+import { observedAbsence } from './openclaw-observed-absence.js';
 
 /**
  * Reconciling OpenClaw plugin-install state across its three authoritative
@@ -1466,6 +1468,533 @@ export function readPluginInstallIndex(home: string): PluginIndexRow | null {
       // ignore
     }
   }
+}
+
+/**
+ * PR A r8 (Sol B2): one stored index row as the managed-pin check reads it —
+ * the same fault and shape rules as {@link readPluginInstallIndexState}
+ * (strict for `config_machine_state`, typed-when-present for the legacy
+ * table). For a legacy row, `canonicalKey` is true only when SQLite itself
+ * says its `index_key` is TEXT and equal to `installed-plugin-index`
+ * (r11, Sol r9 BLOCKER 2: `typeof(index_key) = 'text' AND index_key =
+ * 'installed-plugin-index'`, evaluated in SQL on the private copy, with no
+ * coercion in JavaScript). A BLOB, number or NULL key — even one whose bytes
+ * spell that text — is not canonical: OpenClaw's own migration predicate
+ * (`WHERE index_key = 'installed-plugin-index'`) never matches it.
+ */
+export type InstallIndexRowRead =
+  | {
+    state: 'ok';
+    row: PluginIndexRow;
+    canonicalKey?: boolean;
+    /**
+     * PR A r14: the value OpenClaw's own parser would see for this row —
+     * the machine-state row's parsed `{ revision, index }`, or, for a legacy
+     * row, the `{ revision, index }` its migration would write
+     * (managed-handoff-runtime.mjs:137238–137276). The managed-pin check
+     * holds it to the index shape OpenClaw accepts (openclaw-managed-shapes).
+     */
+    native?: unknown;
+  }
+  | { state: 'unreadable'; why: string };
+
+/**
+ * PR A r8 (Sol B2): BOTH stored layouts, side by side, for the managed-pin
+ * check ONLY. {@link locateInstallIndexRow} (main's choice for every other
+ * reader) picks one by timestamp; the managed-pin check never chooses by
+ * timestamp. OpenClaw 2026.12.2 reads the `plugins.installedIndex` row of
+ * `config_machine_state` (managed-handoff-runtime.mjs
+ * `readPersistedInstalledPluginIndexRowSync` :180780–180784,
+ * `readPluginMetadataStateRowSync` :180763–180766), and its migration copies
+ * the legacy `installed-plugin-index` row there only when that key is absent,
+ * then drops the table (:137238–137281, `ON CONFLICT(state_key) DO NOTHING`).
+ * `legacy` is every row of the legacy table (no `LIMIT`), each with the same
+ * size cap. Read-only, in one read transaction: since r12 of the live file in
+ * rollback mode (SQLite's shared lock), and of a private double copy in WAL
+ * mode (see {@link readInstallIndexLayouts} below).
+ */
+export type InstallIndexLayouts =
+  | { state: 'unreadable'; why: string }
+  | { state: 'ok'; machine: InstallIndexRowRead | null; legacy: InstallIndexRowRead[] };
+
+/**
+ * PR A r12 (Sol r10 B1; TARS design): how the managed-pin check reads
+ * OpenClaw's live state database, routed by the journal mode in the file's
+ * own header (bytes 18–19, read with plain `fs`, which is not a SQLite open):
+ *
+ *  - **Rollback mode (1/1):** the LIVE file is opened read-only
+ *    (`readonly: true, fileMustExist: true`) and read in one read
+ *    transaction. SQLite's shared lock gives the committed view: a writer that
+ *    has spilled uncommitted pages holds an exclusive lock, so the read fails
+ *    with SQLITE_BUSY; a hot journal makes a read-only connection fail with
+ *    SQLITE_READONLY_ROLLBACK. Both are `unreadable`. A read-only connection in
+ *    rollback mode creates no file. Guards: before the open, `-wal`, `-shm`
+ *    and `-journal` must be absent (ENOENT only; r13: ENOTDIR is unknown); after it,
+ *    `PRAGMA journal_mode` must be `delete`, `truncate` or `persist`; after the
+ *    close, `-wal`, `-shm` and `-journal` must still be absent. Any violation
+ *    is `unreadable`. Residual: a switch to WAL mode by another process inside
+ *    that window could let SQLite create `-shm`/`-wal` beside the file; that
+ *    is detected and reported `unreadable`, not prevented.
+ *  - **WAL mode (2/2):** the r11 private double copy ({@link copyWalDatabasePrivately}).
+ *    In WAL mode the main file is written only by checkpoints, with committed
+ *    pages, and uncommitted frames in a copied `-wal` are discarded on open
+ *    (commit markers and checksums), so two byte-identical copies, with the
+ *    same `-wal` salts, are a committed view.
+ *  - **Anything else** (another header value, a file shorter than the
+ *    header, a header that cannot be read, not a SQLite file): `unreadable`.
+ *
+ * No missing database is "absent" while SQLite's side files (`-journal`,
+ * `-wal`, `-shm`) are beside its path, or cannot be inspected (r12, Sol r10
+ * SF3): that is orphaned state, not proof that there is none.
+ */
+type PrivateDbCopy =
+  | { state: 'unreadable'; why: string }
+  | { state: 'ok'; dbPath: string; wal: boolean; cleanup: () => void };
+
+const PRIVATE_COPY_FAILED = 'the OpenClaw state database could not be copied for a read-only look (it changed while it was copied, or could not be read)';
+const ROLLBACK_JOURNAL_PRESENT = 'a rollback journal is beside the OpenClaw state database (a write to it is in progress or was interrupted), so what it has committed could not be read';
+const ROLLBACK_JOURNAL_UNCHECKED = 'whether a rollback journal is beside the OpenClaw state database could not be checked, so what it has committed could not be read';
+const JOURNAL_MODE_MISMATCH = 'the OpenClaw state database\'s journal mode does not match the files beside it, so what it has committed could not be read';
+const WAL_HEADER_UNREAD = 'the OpenClaw state database\'s write-ahead log has a header this check could not read (too short, or its salts differ between two copies), so what it has committed could not be read';
+const STATE_DB_LOCKED = 'the OpenClaw state database was locked by a write in progress, so what it has committed could not be read';
+const STATE_DB_HEADER = 'the OpenClaw state database\'s header could not be read as a SQLite database in a journal mode this check reads';
+const STATE_DB_CHANGED_FILES = 'files appeared beside the OpenClaw state database while it was read (a write, or a journal-mode change), so what it has committed could not be read';
+const STATE_DB_ORPHANED = 'the OpenClaw state database is missing but files SQLite keeps beside it are there (or could not be inspected), so whether OpenClaw has state could not be checked';
+
+// r13 (Sol r11 SF1): for the state database and its side files only ENOENT
+// is absence; ENOTDIR (a path component that is not a folder) is unknown, as
+// OpenClaw's own existence probe ignores only ENOENT (native :67964–67971).
+/**
+ * r13 (Sol r11 SF2): the fixed, path-free reasons this reader gives for a
+ * state database it could not read, so the managed-pin callers can show the
+ * reason (it never carries host text). `null` for any other text.
+ */
+const MANAGED_STATE_READ_REASONS: ReadonlySet<string> = new Set([
+  PRIVATE_COPY_FAILED, ROLLBACK_JOURNAL_PRESENT, ROLLBACK_JOURNAL_UNCHECKED, JOURNAL_MODE_MISMATCH, WAL_HEADER_UNREAD,
+  STATE_DB_LOCKED, STATE_DB_HEADER, STATE_DB_CHANGED_FILES, STATE_DB_ORPHANED,
+  'the OpenClaw state database could not be read', 'the OpenClaw state database could not be inspected',
+  'the OpenClaw state database is not a regular file',
+]);
+export function managedStateReadReason(why: string): string | null {
+  return MANAGED_STATE_READ_REASONS.has(why) ? why : null;
+}
+/** r13: the reason given when files appeared beside the database during the live read (it may have gained them). */
+export const MANAGED_STATE_SIDE_FILES_APPEARED = STATE_DB_CHANGED_FILES;
+
+const isMissingErr = (err: unknown): boolean => (err as NodeJS.ErrnoException).code === 'ENOENT';
+const lookFile = (file: string): fs.Stats | null | 'error' => {
+  try {
+    return fs.lstatSync(file);
+  } catch (err) {
+    return isMissingErr(err) ? null : 'error';
+  }
+};
+
+/** r12: the journal mode in a SQLite file's header (bytes 18–19), read with plain fs. */
+function sqliteHeaderMode(file: string): 'rollback' | 'wal' | 'unknown' {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(file, 'r');
+    const header = Buffer.alloc(100);
+    const n = fs.readSync(fd, header, 0, 100, 0);
+    if (n < 100 || !header.subarray(0, 16).equals(Buffer.from('SQLite format 3\0', 'latin1'))) return 'unknown';
+    if (header[18] === 1 && header[19] === 1) return 'rollback';
+    if (header[18] === 2 && header[19] === 2) return 'wal';
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/** r11: byte-for-byte equality of two regular files, read in chunks. */
+function sameBytes(a: string, b: string): boolean {
+  const fa = fs.openSync(a, 'r');
+  try {
+    const fb = fs.openSync(b, 'r');
+    try {
+      if (fs.fstatSync(fa).size !== fs.fstatSync(fb).size) return false;
+      const ba = Buffer.alloc(1 << 16);
+      const bb = Buffer.alloc(1 << 16);
+      for (;;) {
+        const na = fs.readSync(fa, ba, 0, ba.length, null);
+        const nb = fs.readSync(fb, bb, 0, bb.length, null);
+        if (na !== nb) return false;
+        if (na === 0) return true;
+        if (!ba.subarray(0, na).equals(bb.subarray(0, nb))) return false;
+      }
+    } finally {
+      fs.closeSync(fb);
+    }
+  } finally {
+    fs.closeSync(fa);
+  }
+}
+
+/**
+ * r12: the `-wal` header salts (bytes 16–23). r13 (Opus r11 BLOCKER-1): a
+ * 0-byte `-wal` carries no frames (SQLite reads it as an empty WAL; a
+ * read-only open, or a `wal_checkpoint(TRUNCATE)`, leaves exactly that), so it
+ * is `empty`; 1–31 bytes (shorter than the header) is `short`.
+ */
+function walSalts(file: string): Buffer | 'empty' | 'short' {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const header = Buffer.alloc(32);
+    const n = fs.readSync(fd, header, 0, 32, 0);
+    if (n === 0) return 'empty';
+    return n < 32 ? 'short' : header.subarray(16, 24);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * PR A r9/r11, WAL mode only since r12: a private copy of a WAL-mode state
+ * database. SQLite opens a WAL-mode database read-only by creating
+ * `-shm`/`-wal` beside it, so the live file is never opened in that mode: the
+ * database file (and its `-wal`, when there is one) is copied into a fresh
+ * `mkdtemp` folder (mode 0700) and the copy is opened; the folder is removed
+ * afterwards (best effort: a crash can leave it). Only regular files are
+ * copied. The copy is taken twice:
+ *   1. `-journal` absent (ENOENT only since r13; anything else is unknown);
+ *   2. copy A (the database, and its `-wal` when there is one);
+ *   3. `-journal` absent again;
+ *   4. copy B (the same files);
+ *   5. `-journal` absent a third time;
+ *   6. A and B byte-identical (the database, and the `-wal` with the same
+ *      presence and the same header salts), and A's header still says WAL.
+ * Otherwise `unreadable`. In WAL mode the main file changes only at a
+ * checkpoint (committed pages) and the `-wal` grows by appended frames whose
+ * uncommitted tail SQLite discards on open, so equal copies are one committed
+ * view. Size and inode are only a cheap early exit, never the proof.
+ */
+function copyWalDatabasePrivately(dbPath: string, db: fs.Stats): PrivateDbCopy {
+  const walPath = `${dbPath}-wal`;
+  const journalPath = `${dbPath}-journal`;
+  const journalFault = (): string | null => {
+    const j = lookFile(journalPath);
+    if (j === null) return null;
+    return j === 'error' ? ROLLBACK_JOURNAL_UNCHECKED : ROLLBACK_JOURNAL_PRESENT;
+  };
+  let dir: string | null = null;
+  const cleanup = (): void => {
+    if (dir === null) return;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // best effort: a private temp folder
+    }
+    dir = null;
+  };
+  const fail = (why: string): PrivateDbCopy => {
+    cleanup();
+    return { state: 'unreadable', why };
+  };
+  // One copy: the database, then its `-wal` when one is there (regular files only).
+  const take = (to: string): { wal: boolean } | 'failed' => {
+    fs.copyFileSync(dbPath, to, fs.constants.COPYFILE_EXCL);
+    const wal = lookFile(walPath);
+    if (wal === 'error' || (wal !== null && !wal.isFile())) return 'failed';
+    if (wal !== null) fs.copyFileSync(walPath, `${to}-wal`, fs.constants.COPYFILE_EXCL);
+    return { wal: wal !== null };
+  };
+  try {
+    const before = journalFault();
+    if (before !== null) return fail(before);
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shieldcortex-openclaw-index-'));
+    fs.chmodSync(dir, 0o700);
+    const a = path.join(dir, 'openclaw.sqlite');
+    const b = path.join(dir, 'snapshot-b.sqlite');
+    const copyA = take(a);
+    if (copyA === 'failed') return fail(PRIVATE_COPY_FAILED);
+    const between = journalFault();
+    if (between !== null) return fail(between);
+    const copyB = take(b);
+    if (copyB === 'failed') return fail(PRIVATE_COPY_FAILED);
+    const after = journalFault();
+    if (after !== null) return fail(after);
+    // Cheap early exit only (never the proof): the live file was replaced or resized.
+    const now = lookFile(dbPath);
+    if (now === null || now === 'error' || !now.isFile() || now.ino !== db.ino || now.size !== db.size) {
+      return fail(PRIVATE_COPY_FAILED);
+    }
+    // The proof: A and B byte-identical, with the same `-wal` presence and salts.
+    if (copyA.wal !== copyB.wal || !sameBytes(a, b) || (copyA.wal && !sameBytes(`${a}-wal`, `${b}-wal`))) {
+      return fail(PRIVATE_COPY_FAILED);
+    }
+    if (copyA.wal) {
+      // r13: both copies byte-identical by now; an empty -wal has no salts to compare.
+      const sa = walSalts(`${a}-wal`);
+      const sb = walSalts(`${b}-wal`);
+      const bothEmpty = sa === 'empty' && sb === 'empty';
+      if (!bothEmpty && (!Buffer.isBuffer(sa) || !Buffer.isBuffer(sb) || !sa.equals(sb))) return fail(WAL_HEADER_UNREAD);
+    }
+    // The mode was read from the live header before the copies; A must still say WAL.
+    if (sqliteHeaderMode(a) !== 'wal') return fail(JOURNAL_MODE_MISMATCH);
+    for (const f of [b, `${b}-wal`]) {
+      try {
+        fs.rmSync(f, { force: true });
+      } catch {
+        // best effort: `cleanup` removes the folder
+      }
+    }
+    return { state: 'ok', dbPath: a, wal: copyA.wal, cleanup };
+  } catch {
+    return fail(PRIVATE_COPY_FAILED);
+  }
+}
+
+/**
+ * r12 test seam: called just before and just after the live rollback-mode read.
+ * r13 (Opus r11 NIT-3): inert outside Jest — the setter ignores a hook unless
+ * `JEST_WORKER_ID` is set (as the registration probe further down does), so
+ * the hook stays null in every production process and nothing in src sets it.
+ */
+let liveReadHookForTest: ((when: 'before' | 'after') => void) | null = null;
+export function __setManagedPinLiveReadHookForTest(hook: ((when: 'before' | 'after') => void) | null): void {
+  liveReadHookForTest = process.env.JEST_WORKER_ID === undefined ? null : hook;
+}
+
+/** The layouts from an open, read-only connection, in one read transaction. */
+function readLayoutsFrom(open: import('better-sqlite3').Database): InstallIndexLayouts {
+  return open.transaction((): InstallIndexLayouts => {
+    const judge = (found: LocatedIndexRow, canonicalKey?: boolean): InstallIndexRowRead => {
+      if (found.fault !== null) return { state: 'unreadable', why: found.fault };
+      const fault = indexShapeFault(found.installRecords, found.plugins, found.layout === 'machine-state');
+      if (fault) return { state: 'unreadable', why: fault };
+      return {
+        state: 'ok',
+        row: {
+          installRecords: found.installRecords as Record<string, IndexInstallRecord>,
+          plugins: found.plugins as IndexPluginEntry[],
+          warning: found.warning,
+          generatedAtMs: found.generatedAtMs,
+        },
+        ...(canonicalKey !== undefined ? { canonicalKey } : {}),
+      };
+    };
+    const machineRow = tableExists(open, MACHINE_STATE_TABLE) ? readMachineStateIndexRow(open) : null;
+    // PR A r14: the machine-state value as OpenClaw parses it, for the
+    // index shape (main's reader above keeps only the fields it uses).
+    let machineNative: unknown;
+    if (machineRow && machineRow.fault === null) {
+      const raw = open
+        .prepare(`SELECT CASE WHEN length(CAST(value_json AS BLOB)) > ? THEN NULL ELSE value_json END AS value_json FROM ${MACHINE_STATE_TABLE} WHERE state_key = ?`)
+        .get(INSTALL_INDEX_MAX_JSON_BYTES, MACHINE_STATE_INDEX_KEY) as { value_json: unknown } | undefined;
+      try {
+        machineNative = JSON.parse(String(raw?.value_json));
+      } catch {
+        machineNative = undefined;
+      }
+    }
+    const legacy: InstallIndexRowRead[] = [];
+    if (tableExists(open, LEGACY_INDEX_TABLE)) {
+      const columns = new Set((open.prepare(`PRAGMA table_info(${LEGACY_INDEX_TABLE})`).all() as Array<{ name: string }>).map((c) => c.name));
+      const hasKey = columns.has('index_key');
+      // PR A r14: every column OpenClaw's migration reads to build the index
+      // (managed-handoff-runtime.mjs:137239–137276); a missing column is
+      // `undefined` there, as here.
+      const MIGRATED = ['version', 'host_contract_version', 'compat_registry_version', 'migration_version', 'policy_hash', 'workspace_dir', 'refresh_reason', 'diagnostics_json', 'updated_at_ms'] as const;
+      const capped = (c: string): string => (columns.has(c) ? `CASE WHEN length(CAST(${c} AS BLOB)) > @cap THEN NULL ELSE ${c} END AS ${c}` : `NULL AS ${c}`);
+      // r16 (Sol r14 B2): an over-cap value is NOT SQL NULL. `capped` keeps
+      // it out of memory as NULL, so whether ANY migrated column (or
+      // `warning` / `generated_at_ms`) was over the cap is selected apart:
+      // such a row is unreadable — never a NULL that `Number()` would turn
+      // into 0. A genuine SQL NULL stays NULL and becomes what OpenClaw's
+      // migration makes of it (`Number(null)` = 0 for the numeric fields,
+      // managed-handoff-runtime.mjs:137261–137276).
+      const overCapColumns = ['warning', 'generated_at_ms', ...MIGRATED].filter((c) => columns.has(c));
+      const overCap = overCapColumns.length
+        ? `(${overCapColumns.map((c) => `coalesce(length(CAST(${c} AS BLOB)) > @cap, 0)`).join(' OR ')})`
+        : '0';
+      const rows = open
+        .prepare(
+          `SELECT coalesce(length(CAST(install_records_json AS BLOB)), 0) + coalesce(length(CAST(plugins_json AS BLOB)), 0)` +
+            `${columns.has('diagnostics_json') ? ' + coalesce(length(CAST(diagnostics_json AS BLOB)), 0)' : ''} AS bytes, ` +
+            `CASE WHEN length(CAST(install_records_json AS BLOB)) > @cap THEN NULL ELSE install_records_json END AS install_records_json, ` +
+            `CASE WHEN length(CAST(plugins_json AS BLOB)) > @cap THEN NULL ELSE plugins_json END AS plugins_json, ` +
+            // r18 (Opus r15 NIT-3): `warning` and `generated_at_ms` are capped in
+            // SQL too (still selected by name, as before), so an over-cap value
+            // never reaches this process; `over_cap` marks the row unreadable.
+            `CASE WHEN length(CAST(warning AS BLOB)) > @cap THEN NULL ELSE warning END AS warning, ` +
+            `CASE WHEN length(CAST(generated_at_ms AS BLOB)) > @cap THEN NULL ELSE generated_at_ms END AS generated_at_ms, ` +
+            `${MIGRATED.map(capped).join(', ')}, ${overCap} AS over_cap, ` +
+            // r11 (Sol r9 BLOCKER 2): the key's type and value judged by SQLite, never coerced here.
+            `${hasKey ? "(typeof(index_key) = 'text' AND index_key = 'installed-plugin-index')" : '0'} AS canonical_key ` +
+            `FROM ${LEGACY_INDEX_TABLE}`,
+        )
+        .all({ cap: INSTALL_INDEX_MAX_JSON_BYTES }) as Array<Record<string, unknown> & {
+          bytes: number | null; install_records_json: unknown; plugins_json: unknown; warning: string | null; generated_at_ms: unknown; canonical_key: unknown; over_cap: unknown;
+        }>;
+      for (const r of rows) {
+        const canonicalKey = r.canonical_key === 1;
+        const generatedAtMs = typeof r.generated_at_ms === 'number' ? r.generated_at_ms : undefined;
+        if ((typeof r.bytes === 'number' && r.bytes > INSTALL_INDEX_MAX_JSON_BYTES) || r.over_cap === 1) {
+          legacy.push({ state: 'unreadable', why: 'the install index row is over the size cap' });
+          continue;
+        }
+        let installRecords: unknown;
+        let plugins: unknown;
+        try {
+          installRecords = JSON.parse(String(r.install_records_json));
+          plugins = JSON.parse(String(r.plugins_json));
+        } catch {
+          legacy.push({ state: 'unreadable', why: 'the install index row is not valid JSON' });
+          continue;
+        }
+        const read = judge({ layout: 'legacy', fault: null, installRecords, plugins, warning: r.warning ?? null, generatedAtMs }, canonicalKey);
+        legacy.push(read.state === 'ok' ? { ...read, native: migratedLegacyIndex(r, columns, installRecords, plugins) } : read);
+      }
+    }
+    const machine = machineRow ? judge(machineRow) : null;
+    return { state: 'ok', machine: machine && machine.state === 'ok' ? { ...machine, native: machineNative } : machine, legacy };
+  })();
+}
+
+/**
+ * PR A r14: the `{ revision, index }` value OpenClaw 2026.12.2's migration
+ * would write for this legacy row (managed-handoff-runtime.mjs:137239–137276),
+ * built the same way: numbers through `Number()`, the optional text fields
+ * only when they are strings (`warning` and `refresh_reason` only when
+ * non-empty), a missing column `undefined`. Its JSON columns are the ones
+ * already parsed; a diagnostics column that is not JSON is `undefined`.
+ */
+function migratedLegacyIndex(
+  r: Record<string, unknown>,
+  columns: ReadonlySet<string>,
+  installRecords: unknown,
+  plugins: unknown,
+): unknown {
+  const col = (c: string): unknown => (columns.has(c) ? r[c] : undefined);
+  let diagnostics: unknown;
+  try {
+    diagnostics = columns.has('diagnostics_json') ? JSON.parse(String(r.diagnostics_json)) : undefined;
+  } catch {
+    diagnostics = undefined;
+  }
+  const warning = col('warning');
+  const workspaceDir = col('workspace_dir');
+  const refreshReason = col('refresh_reason');
+  return {
+    revision: Number(col('updated_at_ms')),
+    index: {
+      version: Number(col('version')),
+      ...(typeof warning === 'string' && warning ? { warning } : {}),
+      hostContractVersion: col('host_contract_version'),
+      compatRegistryVersion: col('compat_registry_version'),
+      migrationVersion: Number(col('migration_version')),
+      policyHash: col('policy_hash'),
+      generatedAtMs: Number(col('generated_at_ms')),
+      ...(typeof workspaceDir === 'string' ? { workspaceDir } : {}),
+      ...(typeof refreshReason === 'string' && refreshReason ? { refreshReason } : {}),
+      installRecords: isPlainObject(installRecords) ? installRecords : null,
+      plugins,
+      diagnostics,
+    },
+  };
+}
+
+/**
+ * r12: rollback mode — the live file, read-only, under SQLite's own locks.
+ * r13 (Opus r11 NIT-1): this relies on the filesystem's advisory locks
+ * working, as OpenClaw's own reads do; where locks are no-ops, a write rolled
+ * back entirely inside the read window could escape both journal looks.
+ */
+function readRollbackModeLive(dbPath: string): InstallIndexLayouts {
+  const sides = { wal: `${dbPath}-wal`, shm: `${dbPath}-shm`, journal: `${dbPath}-journal` };
+  const wal = lookFile(sides.wal);
+  const shm = lookFile(sides.shm);
+  if (wal !== null || shm !== null) return { state: 'unreadable', why: JOURNAL_MODE_MISMATCH };
+  const journal = lookFile(sides.journal);
+  if (journal !== null) return { state: 'unreadable', why: journal === 'error' ? ROLLBACK_JOURNAL_UNCHECKED : ROLLBACK_JOURNAL_PRESENT };
+  let result: InstallIndexLayouts;
+  let db: import('better-sqlite3').Database | null = null;
+  liveReadHookForTest?.('before');
+  try {
+    const require = createRequireSafe();
+    const Database = require('better-sqlite3') as typeof import('better-sqlite3');
+    db = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: 250 });
+    const open = db;
+    const mode = String(open.pragma('journal_mode', { simple: true })).toLowerCase();
+    result = mode === 'delete' || mode === 'truncate' || mode === 'persist'
+      ? readLayoutsFrom(open)
+      : { state: 'unreadable', why: JOURNAL_MODE_MISMATCH };
+  } catch (err) {
+    const code = String((err as { code?: unknown }).code ?? '');
+    result = {
+      state: 'unreadable',
+      why: code.startsWith('SQLITE_BUSY') || code.startsWith('SQLITE_LOCKED')
+        ? STATE_DB_LOCKED
+        : code === 'SQLITE_READONLY_ROLLBACK' ? ROLLBACK_JOURNAL_PRESENT : 'the OpenClaw state database could not be read',
+    };
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+    liveReadHookForTest?.('after');
+  }
+  // After the close: nothing new beside the file (a write, or a switch to WAL mode).
+  if (lookFile(sides.wal) !== null || lookFile(sides.shm) !== null || lookFile(sides.journal) !== null) {
+    return { state: 'unreadable', why: STATE_DB_CHANGED_FILES };
+  }
+  return result;
+}
+
+/** r12: WAL mode — the r11 private double copy, opened read-only. */
+function readWalModePrivately(dbPath: string, db: fs.Stats): InstallIndexLayouts {
+  const copied = copyWalDatabasePrivately(dbPath, db);
+  if (copied.state === 'unreadable') return { state: 'unreadable', why: copied.why };
+  let conn: import('better-sqlite3').Database | null = null;
+  try {
+    const require = createRequireSafe();
+    const Database = require('better-sqlite3') as typeof import('better-sqlite3');
+    conn = new Database(copied.dbPath, { readonly: true, fileMustExist: true });
+    const open = conn;
+    const mode = String(open.pragma('journal_mode', { simple: true })).toLowerCase();
+    if (mode !== 'wal') return { state: 'unreadable', why: JOURNAL_MODE_MISMATCH };
+    return readLayoutsFrom(open);
+  } catch {
+    return { state: 'unreadable', why: 'the OpenClaw state database could not be read' };
+  } finally {
+    try {
+      conn?.close();
+    } catch {
+      // ignore
+    }
+    copied.cleanup();
+  }
+}
+
+export function readInstallIndexLayouts(home: string): InstallIndexLayouts {
+  const dbPath = openClawSqlitePath(home);
+  const db = lookFile(dbPath);
+  if (db === null) {
+    // r12 (Sol r10 SF3): absent only when none of SQLite's side files is there either.
+    // r29 (Sol r27 B1): and only as an OBSERVED absence (observedAbsence:
+    // `lstat` ENOENT up to an existing real folder), so a dangling `state`
+    // link is could not be inspected, never "no index".
+    if (observedAbsence(home, dbPath) !== 'absent') return { state: 'unreadable', why: 'the OpenClaw state database could not be inspected' };
+    const sides = ['-journal', '-wal', '-shm'].map((s) => lookFile(`${dbPath}${s}`));
+    return sides.every((s) => s === null)
+      ? { state: 'ok', machine: null, legacy: [] }
+      : { state: 'unreadable', why: STATE_DB_ORPHANED };
+  }
+  if (db === 'error') return { state: 'unreadable', why: 'the OpenClaw state database could not be inspected' };
+  if (!db.isFile()) return { state: 'unreadable', why: 'the OpenClaw state database is not a regular file' };
+  const mode = sqliteHeaderMode(dbPath);
+  if (mode === 'rollback') return readRollbackModeLive(dbPath);
+  if (mode === 'wal') return readWalModePrivately(dbPath, db);
+  return { state: 'unreadable', why: STATE_DB_HEADER };
 }
 
 /**

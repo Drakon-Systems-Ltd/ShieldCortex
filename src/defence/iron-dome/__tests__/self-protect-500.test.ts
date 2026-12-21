@@ -251,8 +251,11 @@ describe('#500 Action Guard self-protection', () => {
     bash(make());
     expect(Date.now() - t0).toBeLessThan(300);
   });
-  // pm-repeat is dominated by a PRE-EXISTING quadratic in the shell
-  // tokeniser (`npm ` x 8000 = ~1.1s on main before #518, x4 per doubling).
+  // pm-repeat was dominated by a PRE-EXISTING quadratic (`npm ` x 8000 =
+  // ~1.1s on main before #518, x4 per doubling). #519 found it was not the
+  // shell tokeniser but two package-install table rows (DANGEROUS
+  // install-package-global, SENSITIVE local-package-install), retried by the
+  // regex engine from every `npm`; they now use a linear row scan.
   // Measure what THIS walk adds on top: the same input with and without a
   // guard package token. Absolute wall time on a shared CI runner is not a
   // property of this code.
