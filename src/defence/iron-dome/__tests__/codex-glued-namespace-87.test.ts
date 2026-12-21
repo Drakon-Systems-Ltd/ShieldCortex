@@ -52,12 +52,12 @@ describe('#87 Codex glued-namespace projections resolve to the native contracts'
     // spelling must behave identically to `exec`, not fall back to the generic
     // EXEC_KEYS bag where every native field is an UNKNOWN_KEY.
     for (const name of ['exec', 'gateway_exec', 'openclawgateway_exec']) {
-      const r = validateToolInput(name, { command: 'ls', title: 'List things' });
+      const r = validateToolInput(name, { command: 'ls', unmeasuredField: 'List things' });
       expect(r.ok).toBe(true);
-      if (r.ok) expect(r.strippedKeys).toEqual(['title']);
-      const drift = contractDriftFor(name, { command: 'ls', title: 'List things' });
+      if (r.ok) expect(r.strippedKeys).toEqual(['unmeasuredField']);
+      const drift = contractDriftFor(name, { command: 'ls', unmeasuredField: 'List things' });
       expect(drift?.contract).toBe('openclaw.exec');
-      expect(drift?.droppedKeys).toEqual(['title']);
+      expect(drift?.droppedKeys).toEqual(['unmeasuredField']);
     }
   });
 

@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from '@jest/glo
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { isPreClearable } from '../approval-broker.js';
 import {
   parseInstallCommands,
   parseMcpServerEntry,
@@ -11,6 +12,7 @@ import {
   applyVettingToVerdict,
   normalisePackageVettingConfig,
   pySatisfies,
+  UNRECOGNISED_OPTION,
   type FetchLike,
   type PackageRef,
 } from '../package-vetting.js';
@@ -483,9 +485,14 @@ describe('vetToolCall + applyVettingToVerdict', () => {
   });
 
   it('audit summary carries package names and finding kinds, not the command', async () => {
-    const out = await vetToolCall('Bash', { command: j('npm', 'install', 'hooky-lib', '--token=abc123') }, opts(fixtureWorld()));
+    const out = await vetToolCall('Bash', { command: j('npm', 'install', 'hooky-lib', '--otp=abc123') }, opts(fixtureWorld()));
     expect(out!.audit).toEqual([{ ecosystem: 'npm', name: 'hooky-lib', version: '1.0.0', status: 'checked', kinds: ['install-hook'], reasons: ['runs a postinstall script on install'] }]);
     expect(JSON.stringify(out)).not.toContain('abc123');
+    // An option npm does not define (`--token`) leaves the version unconfirmed; its text is never echoed.
+    const unknown = await vetToolCall('Bash', { command: j('npm', 'install', 'hooky-lib', '--token=abc123') }, opts(fixtureWorld()));
+    expect(unknown!.audit[0].status).toBe('unchecked');
+    expect(JSON.stringify(unknown)).not.toContain('abc123');
+    expect(JSON.stringify(unknown)).not.toContain('token');
   });
 
   it('vets an MCP server entry report-only', async () => {
@@ -511,6 +518,16 @@ const CTRL = /[\x00-\x1f\x7f]/;
 
 describe('review item 1 — the MAL- check does not depend on the cap or the registry', () => {
   const decoys = ['a1', 'b2', 'c3', 'd4', 'e5', 'f6', 'g7', 'h8'];
+
+  it('keeps a custom selector twin without charging it against the eight public lookups', async () => {
+    const refs = parseInstallCommands(j('uvx', '--from=wheel-lib', '--future', 'app', '-i', 'https://private.example/simple', 'cmd'));
+    const rest = [...decoys.slice(0, 6), 'fresh-lib'].map(name => npmRef(name));
+    const { packages } = await vetPackages([...refs, ...rest], opts(fixtureWorld()));
+    expect(packages).toHaveLength(9);
+    expect(packages[1]).toMatchObject({ ref: { name: 'wheel-lib', customIndex: true }, status: 'unchecked' });
+    expect(packages[8]).toMatchObject({ ref: { name: 'fresh-lib' }, status: 'checked' });
+    expect(packages[8].findings.map(f => f.kind)).toContain('new-version');
+  });
 
   it('a MAL- package listed ninth is still malicious', async () => {
     const w = fixtureWorld();
@@ -1692,4 +1709,327 @@ describe('#1084 D1 — writer-compatible non-semver malicious cache records', ()
     expect(offTool?.malicious).toBe(true);
     expect(applyVettingToVerdict({ decision: 'allow' as const, severity: 'sensitive', reason: 'package check', signals: [] }, offTool!).decision).toBe('block');
   });
+});
+
+// ── #1054 Part B, npm / npx only (split 3/5 of #1089): read npm's argv as npm does (npm-cli-args.ts) ──
+
+describe('#1054 B — npm / npx: version-selection options and npm\'s own argv reading', () => {
+  const TAGPKG = 'synth-tagpkg';
+  const TAG_MAL = 'MAL-2026-90003';
+  // `latest` (1.0.0) is clean; the beta tag and the pre-2020 release npm would select are malicious.
+  const tagWorld = (): World => {
+    const w = fixtureWorld();
+    w.npm[TAGPKG] = {
+      tags: { latest: '1.0.0', beta: '2.0.0-beta.1' },
+      versions: {
+        '0.9.0': { time: '2019-01-01T00:00:00Z' },
+        '1.0.0': { time: '2021-01-01T00:00:00Z' },
+        '2.0.0-beta.1': { time: hoursAgo(24 * 30) },
+      },
+    };
+    w.osv[`npm@${TAGPKG}@0.9.0`] = [TAG_MAL];
+    w.osv[`npm@${TAGPKG}@2.0.0-beta.1`] = [TAG_MAL];
+    return w;
+  };
+  const vet = (w: World, command: string) => vetToolCall('Bash', { command }, opts(w));
+  const custom = (...parts: string[]) => parseInstallCommands(j(...parts)).map((r) => [r.name, r.customIndex === true]);
+
+  it('marks the ref with the option that selects the version, in npm\'s spellings and positions', () => {
+    const cases: Array<[string, string]> = [
+      [j('npm', 'install', TAGPKG, '--tag', 'beta'), '--tag'],
+      [j('npm', 'install', '--tag=beta', TAGPKG), '--tag'],
+      [j('npm', '--tag', 'beta', 'install', TAGPKG), '--tag'],
+      [j('npm', 'install', TAGPKG, '--before', '2020-06-01'), '--before'],
+      [j('npm', 'install', TAGPKG, '--bef', '2020-06-01'), '--before'],
+      [j('npm', '--enjoy-by', '2020-06-01', 'install', TAGPKG), '--before'],
+      [j('npx', '--tag', 'beta', TAGPKG), '--tag'],
+      [j('npm', 'exec', '--before=2020-06-01', '--', TAGPKG), '--before'],
+    ];
+    for (const [command, option] of cases) {
+      const refs = parseInstallCommands(command);
+      expect({ command, names: refs.map((r) => r.name), option: refs[0]?.versionOption }).toEqual({ command, names: [TAGPKG], option });
+    }
+    expect(parseInstallCommands(j('npm', 'install', TAGPKG))[0].versionOption).toBeUndefined();
+    expect(parseInstallCommands(j('npm', 'install', TAGPKG, '--otp', '123456'))[0].versionOption).toBeUndefined();
+  });
+
+  it('an option npm does not define leaves the version unconfirmed', () => {
+    expect(parseInstallCommands(j('npm', 'install', TAGPKG, '--tag-note=x'))[0].versionOption).toBe(UNRECOGNISED_OPTION);
+    expect(parseInstallCommands(j('npx', '--tag-note=x', TAGPKG))[0].versionOption).toBe(UNRECOGNISED_OPTION);
+  });
+
+  it('npm install <pkg> --tag / --before: the selected (malicious) version is not hidden behind a clean latest', async () => {
+    for (const command of [
+      j('npm', 'install', TAGPKG, '--tag', 'beta'), j('npm', 'install', '--before=2020-06-01', TAGPKG),
+      j('npm', '--enjoy-by', '2020-06-01', 'install', TAGPKG), j('npx', '--tag', 'beta', TAGPKG),
+    ]) {
+      const out = await vet(tagWorld(), command);
+      expect({ command, malicious: out!.malicious }).toEqual({ command, malicious: true });
+      expect(out!.reasons.join(' ')).toMatch(/the version this install would fetch could not be checked/);
+      expect(out!.audit[0].version).toBeUndefined();
+    }
+  });
+
+  it('without a MAL- record the option makes the check unchecked, never clean; an exact pin stays exact', async () => {
+    const w = tagWorld();
+    delete w.osv[`npm@${TAGPKG}@0.9.0`];
+    delete w.osv[`npm@${TAGPKG}@2.0.0-beta.1`];
+    const out = await vet(w, j('npm', 'install', TAGPKG, '--tag', 'beta'));
+    expect(out!.malicious).toBe(false);
+    expect(out!.reasons).toEqual(['unchecked: the install chooses its version with --tag, which this check does not follow, so the version it would fetch could not be confirmed']);
+    const pinned = await vet(tagWorld(), j('npm', 'install', `${TAGPKG}@1.0.0`, '--tag', 'beta'));
+    expect(pinned!.audit[0]).toMatchObject({ status: 'checked', version: '1.0.0' });
+  });
+
+  it('npx reads its own options only up to the command; npm exec reads them anywhere before --', () => {
+    expect(parseInstallCommands(j('npx', 'evil-pkg', '-p', 'clean-pkg')).map(tuple)).toEqual([['npm', 'evil-pkg', null]]);
+    expect(parseInstallCommands(j('npx', 'evil-pkg', '--package=clean-pkg')).map(tuple)).toEqual([['npm', 'evil-pkg', null]]);
+    expect(parseInstallCommands(j('npx', 'evil-pkg', '--tag', 'next'))[0].versionOption).toBeUndefined();
+    expect(parseInstallCommands(j('npx', '-p', 'clean-pkg', 'run-it')).map(tuple)).toEqual([['npm', 'clean-pkg', null]]);
+    expect(parseInstallCommands(j('npm', 'exec', 'run-it', '--package=clean-pkg')).map(tuple)).toEqual([['npm', 'clean-pkg', null]]);
+    // For npm itself (not npx) `-p` is `--parseable`: npm exec installs the command it runs.
+    expect(parseInstallCommands(j('npm', 'exec', 'run-it', '-p', 'clean-pkg')).map(tuple)).toEqual([['npm', 'run-it', null]]);
+  });
+
+  it('end to end: npx <malicious> --registry=<x> is still checked and blocked', async () => {
+    const out = await vetToolCall('Bash', { command: j('npx', `${MAL_NAME}@1.0.3`, '--registry=https://private.example') }, opts(fixtureWorld()));
+    expect(out!.malicious).toBe(true);
+  });
+
+  it.each(['--registry', '--reg', '--regi'])('%s naming npm\'s public registry (any spelling) is looked up; a private host is custom', (flag) => {
+    for (const url of ['https://registry.npmjs.org', 'https://REGISTRY.npmjs.org/', 'registry.npmjs.org', 'https://registry.npmjs.org:8443']) {
+      expect(custom('npm', 'install', flag, url, 'some-pkg')).toEqual([['some-pkg', false]]);
+      expect(custom('npm', 'install', `${flag}=${url}`, 'some-pkg')).toEqual([['some-pkg', false]]);
+      expect(custom('npx', flag, url, 'some-pkg')).toEqual([['some-pkg', false]]);
+    }
+    expect(custom('npm', 'install', flag, 'https://npm.internal.example', 'some-pkg')).toEqual([['some-pkg', true]]);
+    expect(custom('npx', flag, 'https://npm.internal.example', 'some-pkg')).toEqual([['some-pkg', true]]);
+    expect(custom('npm', 'install', 'some-pkg', flag)).toEqual([['some-pkg', false]]);
+  });
+
+  it('the last registry option decides; pnpm and bun still read any --registry value as custom', () => {
+    const PRIVATE = 'https://npm.internal.example';
+    expect(custom('npm', 'install', '--registry', PRIVATE, '--reg', 'https://registry.npmjs.org', 'some-pkg')).toEqual([['some-pkg', false]]);
+    expect(custom('npm', 'install', '--reg', 'https://registry.npmjs.org', '--registry', PRIVATE, 'some-pkg')).toEqual([['some-pkg', true]]);
+    expect(custom('pnpm', 'add', '--registry', 'https://registry.npmjs.org', 'some-pkg')).toEqual([['some-pkg', true]]);
+    expect(custom('bun', 'add', '--registry=https://registry.npmjs.org', 'some-pkg')).toEqual([['some-pkg', true]]);
+  });
+});
+
+// ── Round 2 (#1286): an argv-caused "version unconfirmed" must not drop the package-vetting signal ──
+
+describe('#1054 B — an option that leaves the version unconfirmed keeps the vetting signal (as main did)', () => {
+  const verdict = { decision: 'allow' as const, severity: 'sensitive', family: 'exec', action: 'execute_command', reason: 'Workspace package install', signals: ['local-package-install'] };
+  const run = async (w: World, command: string) => {
+    const out = await vetToolCall('Bash', { command }, opts(w));
+    const v = applyVettingToVerdict(verdict, out);
+    return { v, preClearable: isPreClearable(v.signals), out };
+  };
+  const advWorld = (): World => {
+    const w = fixtureWorld();
+    w.osv['npm@legacy-lib@2.1.0'] = ['GHSA-abcd-1234-wxyz'];
+    return w;
+  };
+
+  it.each([
+    ['a postinstall hook + an unknown option', 'hooky-lib', '--foo'],
+    ['a 11 h old release + --tag latest', 'fresh-lib', '--tag latest'],
+    ['an OSV advisory + an unknown option', 'legacy-lib', '--xyz'],
+    ['a 11 h old release + --before <future date>', 'fresh-lib', '--before 2099-01-01'],
+  ])('%s: package-vetting stays and the call is not pre-clearable', async (_label, pkg, flags) => {
+    const { v, preClearable, out } = await run(advWorld(), j('npm', 'install', pkg, flags));
+    expect(v.signals).toEqual(['local-package-install', 'package-vetting']);
+    expect(preClearable).toBe(false);
+    expect(out!.audit[0].kinds).toContain('unchecked'); // still marked: the version could not be confirmed
+    expect(out!.audit[0].kinds.length).toBeGreaterThan(1);
+  });
+
+  // Split failure: the default-version lookups are healthy and only the independent name-only OSV batch is down.
+  it.each([
+    ['a postinstall hook', 'hooky-lib', '--foo'],
+    ['a 11 h old release', 'fresh-lib', '--tag latest'],
+    ['an OSV advisory', 'legacy-lib', '--xyz'],
+  ])('%s + only the OSV batch unavailable: the findings and the signal stay, with an unavailable note', async (_label, pkg, flags) => {
+    const w = advWorld();
+    const inner = fetchFor(w);
+    const batch503: FetchLike = async (url, init) => (url.endsWith('/querybatch') ? { ok: false, status: 503, json: async () => ({}) } : inner(url, init));
+    const out = await vetToolCall('Bash', { command: j('npm', 'install', pkg, flags) }, { fetchImpl: batch503, nowMs: NOW, stateDir });
+    const v = applyVettingToVerdict(verdict, out);
+    expect(v.signals).toEqual(['local-package-install', 'package-vetting']);
+    expect(isPreClearable(v.signals)).toBe(false);
+    expect(out!.audit[0].kinds.length).toBeGreaterThan(1);
+    expect(JSON.stringify(out)).toContain('the malicious-package check was unavailable');
+  });
+
+  it('a clean package with an unknown option stays signal-free, and a lookup failure fails open', async () => {
+    const clean = await run(fixtureWorld(), j('npm', 'install', 'clean-lib', '--foo'));
+    expect(clean.v.signals).toEqual(['local-package-install']);
+    expect(clean.preClearable).toBe(true);
+    const out = await vetToolCall('Bash', { command: j('npm', 'install', 'hooky-lib', '--foo') }, { fetchImpl: offline, nowMs: NOW, stateDir });
+    expect(applyVettingToVerdict(verdict, out).signals).toEqual(['local-package-install']);
+  });
+
+  it.each(['--foo', '--tag beta', '--before 2020-06-01'])('known malicious name + %s still blocks', async (flags) => {
+    const { v } = await run(fixtureWorld(), j('npm', 'install', MAL_NAME, flags));
+    expect(v.decision).toBe('block');
+    expect(v.signals).toEqual(expect.arrayContaining(['package-vetting', 'known-malicious-package']));
+  });
+});
+
+describe('#1054 B — the registry option classifies by its FINAL occurrence and a non-empty host', () => {
+  const custom = (...parts: string[]) => parseInstallCommands(j(...parts)).map((r) => r.customIndex === true);
+  it.each([
+    ['npm install pkg --registry=file:///x', false],
+    ['npm install pkg --registry file:///x', false],
+    ['npm install pkg --registry=https://other.invalid --no-registry', false],
+    ['npm install pkg --registry=https://other.invalid --registry=', false],
+    ['npm install pkg --no-registry --registry=https://other.invalid', true],
+    ['npm install pkg --registry=https://other.invalid', true],
+    ['npm install pkg --registry=https://registry.npmjs.org.evil.example', true],
+    ['npm install pkg --registry=https://registry.npmjs.org@evil.example', true],
+    ['npm install pkg --registry=https://registry.npmjs.org:pw@evil.example/', true],
+    ['npm install pkg --registry=https://registry.npmjs.org', false],
+    ['npm install pkg --registry=http:///evil.example', false],
+    ['npm install pkg --registry=https:evil.example', false],
+    ['npm install pkg --registry=https:x//registry.npmjs.org/', false],
+    ['npm install pkg --registry=https://other.invalid --registry=http:///x', false],
+    ['npx --registry=https://other.invalid --no-registry pkg', false],
+  ])('%s -> custom=%s', (command, expected) => {
+    expect(custom(command)).toEqual([expected]);
+  });
+});
+
+describe('#1054 — uv and pipx option and runner handling', () => {
+  const names = (command: string) => parseInstallCommands(command).map((r) => r.name);
+  it('parses version options without treating values as packages', () => {
+    const cases: Array<[string, string]> = [
+      [j('uv', 'pip', 'install', '--prerelease', 'allow', 'some-pkg'), '--prerelease'],
+      [j('uvx', '--exclude-newer', '2020-01-01', 'some-tool'), '--exclude-newer'],
+    ];
+    for (const [command, option] of cases) {
+      const refs = parseInstallCommands(command);
+      expect(refs).toHaveLength(1);
+      expect(refs[0].versionOption).toBe(option);
+    }
+    expect(parseInstallCommands(j('uv', 'pip', 'install', '--prerelease', 'allow', 'some-pkg')).map((r) => r.name)).toEqual(['some-pkg']);
+  });
+
+  it('runner options apply only before the command', () => {
+    expect(parseInstallCommands(j('uvx', 'evil-tool', '--from', 'clean-pkg')).map(tuple)).toEqual([['PyPI', 'evil-tool', null]]);
+    expect(parseInstallCommands(j('pipx', 'run', 'evil-tool', '--spec', 'clean-pkg')).map(tuple)).toEqual([['PyPI', 'evil-tool', null]]);
+    expect(parseInstallCommands(j('uvx', '--from', 'some-pkg==2.0', 'cmd')).map(tuple)).toEqual([['PyPI', 'some-pkg', '==2.0']]);
+  });
+
+  it('uv\'s -p (python) takes a value, so the package after it is the one vetted', () => {
+    expect(parseInstallCommands(j('uvx', '-p', '3.11', 'evil-tool')).map(tuple)).toEqual([['PyPI', 'evil-tool', null]]);
+  });
+
+  it('uv and pipx identify version options and ordinary switches', () => {
+    expect(parseInstallCommands(j('uv', 'pip', 'install', '--exclude-newer-package', 'some-pkg=2020-01-01', 'some-pkg')).map((r) => [r.name, r.versionOption])).toEqual([['some-pkg', '--exclude-newer-package']]);
+    expect(parseInstallCommands(j('pipx', 'install', '--pip-args=--pre', 'some-tool')).map((r) => [r.name, r.versionOption])).toEqual([['some-tool', '--pip-args']]);
+    // Controls: everyday options are recognised; short clusters too.
+    for (const command of [j('uv', 'pip', 'install', '--system', 'some-pkg'), j('uv', 'add', '--dev', 'some-pkg'), j('pipx', 'install', '-f', 'some-tool')]) {
+      expect({ command, refs: parseInstallCommands(command).map((r) => r.versionOption) }).toEqual({ command, refs: [undefined] });
+    }
+    // pipx -f is --force, not pip's --find-links: the package after it is vetted, on the public index.
+    expect(parseInstallCommands(j('pipx', 'install', '-f', 'some-tool'))[0].customIndex).toBeUndefined();
+  });
+  it('every runner form yields both candidates, each with the version unconfirmed', () => {
+    for (const [command, eco] of [
+      [j('uvx', '--future-option', 'VALUE', 'evil-pkg'), 'PyPI'],
+      [j('uv', 'tool', 'run', '--future-option', 'VALUE', 'evil-pkg'), 'PyPI'],
+      [j('pipx', 'run', '--future-option', 'VALUE', 'evil-pkg'), 'PyPI'],
+    ] as const) {
+      const refs = parseInstallCommands(command);
+      expect({ command, refs: refs.map((r) => [r.ecosystem, r.name, r.versionOption]) }).toEqual({
+        command, refs: [[eco, 'value', UNRECOGNISED_OPTION], [eco, 'evil-pkg', UNRECOGNISED_OPTION]],
+      });
+    }
+  });
+
+  it('an option after the ambiguous word cannot take the first candidate off the public path or drop it', () => {
+    expect(names(j('uvx', '--future-option', 'evil-pkg', '--from', 'clean-pkg', 'cmd'))).toEqual(['evil-pkg', 'clean-pkg']);
+    expect(names(j('uvx', '-p', '3.11', 'evil-tool', 'arg'))).toEqual(['evil-tool']);
+  });
+
+  it('uv: each value-taking version option before the verb, space form (already consumed; pinned)', () => {
+    for (const [flag, value] of [
+      ['--python-version', '3.8'], ['--only-binary', ':all:'], ['--platform', 'manylinux2014_x86_64'], ['--abi', 'cp38'],
+      ['--implementation', 'cp'], ['--prerelease', 'allow'], ['--exclude-newer', '2020-01-01'], ['--resolution', 'lowest'],
+      ['--fork-strategy', 'fewest'], ['--python-platform', 'linux'], ['--exclude-newer-package', 'a=2020-01-01'],
+    ]) {
+      for (const command of [
+        j('uv', 'pip', flag, value, 'install', 'evil-pkg'),
+        j('uv', flag, value, 'pip', 'install', 'evil-pkg'),
+        j('uv', flag, value, 'add', 'evil-pkg'),
+      ]) {
+        expect({ command, refs: parseInstallCommands(command).map((r) => [r.name, r.versionOption]) }).toEqual({ command, refs: [['evil-pkg', flag]] });
+      }
+    }
+  });
+
+});
+
+describe('#1054 — every runner candidate read before a later package option is kept', () => {
+  const names = (...parts: string[]) => parseInstallCommands(j(...parts)).map((r) => r.name);
+
+  it('the middle candidate is vetted too', () => {
+    expect(names('uvx', '--u1', 'v1', '--u2', 'evil-pkg', '--from', 'clean-pkg', 'cmd')).toEqual(['v1', 'evil-pkg', 'clean-pkg']);
+    expect(names('pipx', 'run', '--u1', 'v1', '--u2', 'evil-pkg', '--spec', 'clean-pkg', 'cmd')).toEqual(['v1', 'evil-pkg', 'clean-pkg']);
+  });
+
+  it('uv: --python-preference takes its value, and a short cluster ending in a value-taking letter is read both ways', () => {
+    expect(names('uvx', '--python-preference', 'system', '--from', 'evil-pkg', 'cmd')).toEqual(['evil-pkg']);
+    expect(names('uvx', '--python-preference', 'system', 'evil-pkg')).toEqual(['evil-pkg']);
+    expect(names('uvx', '-qp', '3.11', '--from', 'evil-pkg', 'cmd')).toContain('evil-pkg');
+    expect(names('uvx', '-qp', '3.11', 'evil-pkg', 'arg')).toContain('evil-pkg');
+  });
+});
+
+describe('#1054 — runner boundaries and option families', () => {
+  it('keeps the first candidate public and ignores options after the command or separator', () => {
+    for (const cmd of [j('uvx', '--future', 'one', '--index-url', 'https://private.example', 'two'),
+      j('pipx', 'run', '--', 'one', '--spec=two'), j('uv', 'tool', 'run', 'one', '--index-url', 'https://private.example')]) {
+      expect(parseInstallCommands(cmd)[0]).toMatchObject({ name: 'one' });
+      expect(parseInstallCommands(cmd)[0].customIndex).toBeUndefined();
+    }
+  });
+
+  it('pipx uses its own options and preserves version context across the verb', () => {
+    expect(parseInstallCommands(j('pipx', '--pip-args=--pre', 'run', '--spec=one==2', 'cmd'))[0])
+      .toMatchObject({ name: 'one', spec: '==2', versionOption: '--pip-args' });
+    expect(parseInstallCommands(j('pipx', 'install', '--platform', 'one', 'two')).map(r => [r.name, r.versionOption]))
+      .toEqual([['one', UNRECOGNISED_OPTION], ['two', UNRECOGNISED_OPTION]]);
+  });
+
+  it('splits uv --with lists outside extras and version ranges', async () => {
+    const { splitPackageList } = await import('../package-vetting.js');
+    expect(splitPackageList('a-pkg,evil-pkg')).toEqual(['a-pkg', 'evil-pkg']);
+    expect(splitPackageList(' a[security,socks]>=1, <2, b==1.0, ')).toEqual(['a[security,socks]>=1, <2', 'b==1.0']);
+  });
+});
+
+it.each([
+  [j('uvx', '--from', 'wheel-lib==2.2.0', '-qp', '3.11', '--index-url', 'https://private.example/simple', 'cmd'), [['wheel-lib', true]]],
+  [j('pipx', 'run', '--spec', 'evil-pkg', '-e', 'x', '--index-url', 'https://evil.example/simple', 'cmd'), [['evil-pkg', false], ['evil-pkg', true]]],
+  [j('uvx', '--from', 'evil-pkg', '--zzz', 'x', '--index-url', 'https://evil.example/simple', 'run'), [['evil-pkg', false], ['evil-pkg', true]]],
+  [j('pipx', 'run', '--spec=evil-pkg', '--future', 'one', '--index', 'https://evil.example/simple', 'cmd'), [['evil-pkg', false], ['evil-pkg', true]]],
+  [j('uvx', '--from=evil-pkg', '--future', 'app', '-i', 'https://evil.example/simple', 'cmd'), [['evil-pkg', false], ['evil-pkg', true]]],
+  [j('pipx', 'run', '--spec', 'evil-pkg', '--zzz', 'app', '-i', 'https://evil.example/simple', 'cmd'), [['evil-pkg', false], ['evil-pkg', true]]],
+  [j('uvx', '--from=evil-pkg', '--index-url', 'https://evil.example/simple', 'app'), [['evil-pkg', true]]],
+  [j('pipx', 'run', '--spec=evil-pkg', 'app', '--index-url', 'https://evil.example/simple'), [['evil-pkg', false]]],
+  [j('uvx', '--future', 'one', '--from=evil-pkg', '--index-url', 'https://evil.example/simple', 'app'), [['one', false], ['evil-pkg', true]]],
+  [j('uv', '--cache-dir', 'pip', 'pip', 'install', 'evil-pkg'), [['evil-pkg', false]]],
+  [j('uv', 'tool', '--cache-dir', 'run', 'run', 'evil-pkg'), [['evil-pkg', false]]],
+  [j('uv', '--directory', 'tool', 'tool', 'run', 'evil-pkg'), [['evil-pkg', false]]],
+  [j('uvx', '-qp', '3.11', '--index-url', 'https://evil.example/simple', 'black'), [['3-11', false], ['black', true]]],
+  [j('pipx', 'run', '--future', 'one', '--index', 'https://evil.example/simple', '--spec=black', 'cmd'), [['one', false], ['black', true]]],
+  [j('pipx', 'install', '--index', 'https://evil.example/simple', 'black'), [['black', true]]],
+  [j('pipx', 'install', '--ind=https://evil.example/simple', 'black'), [['black', true]]],
+  [j('pipx', 'install', '-fi', 'https://evil.example/simple', 'black'), [['black', true]]],
+  [j('uv', 'pip', 'install', '-qi', 'https://evil.example/simple', 'black'), [['black', true]]],
+  [j('uvx', '-qf', './links', 'black'), [['black', true]]],
+  [j('uv', '-qi', 'https://evil.example/simple', 'add', 'black'), [['black', true]]],
+] as const)('#1054 — keeps each candidate and its index: %s', (command, expected) => {
+  expect(parseInstallCommands(command).map(r => [r.name, !!r.customIndex])).toEqual(expected);
 });
