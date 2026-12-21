@@ -166,8 +166,9 @@ function splitStatements(cmd: string): string[] {
     }
     if (c === '"' || c === "'") { q = c; cur += c; continue; }
     if (c === '\\' && i + 1 < cmd.length) { cur += c + cmd[++i]; continue; }
-    // An unquoted `#` at the start of a word begins a comment: not an argument.
-    if (c === '#' && (cur === '' || /\s$/.test(cur))) {
+    // An unquoted `#` starts a comment only where a shell would: at the
+    // start of a word. The break is the same default IFS as words().
+    if (c === '#' && (cur === '' || isDefaultIfsBreak(cur[cur.length - 1] ?? ''))) {
       while (i + 1 < cmd.length && cmd[i + 1] !== '\n') i++;
       continue;
     }

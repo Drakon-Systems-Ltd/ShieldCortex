@@ -37,4 +37,15 @@ describe('package install words follow the shell default breaks (#1288)', () => 
     expect(names('npx\tleft-pkg')).toEqual(['left-pkg']);
     expect(names('npx\nleft-pkg')).toEqual([]);
   });
+
+  it('a hash after non-shell whitespace stays in the flag value, so the package that runs is still named', () => {
+    expect(names('npx --foo=\u3000#not-a-comment right-pkg')).toEqual(['right-pkg']);
+    expect(names('npx --foo=\u00a0#not-a-comment right-pkg')).toEqual(['right-pkg']);
+    expect(names('npx --foo=\r#not-a-comment right-pkg')).toEqual(['right-pkg']);
+  });
+
+  it('a hash after a real space or tab is still a comment', () => {
+    expect(names('npx left-pkg # right-pkg')).toEqual(['left-pkg']);
+    expect(names('npx left-pkg\t# right-pkg')).toEqual(['left-pkg']);
+  });
 });
