@@ -357,7 +357,7 @@ describe('#1108 optional ML doctor diagnosis', () => {
       dependencies: Record<string, string>;
       optionalDependencies: Record<string, string>;
     };
-    expect(pkg.optionalDependencies['@huggingface/transformers']).toBe('^3.7.2');
+    expect(pkg.optionalDependencies['@huggingface/transformers']).toBe('^4.3.2');
     expect(pkg.dependencies['@huggingface/transformers']).toBeUndefined();
   });
 

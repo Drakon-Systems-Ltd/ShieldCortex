@@ -185,7 +185,8 @@ describe('command-model lexer (1A) cost on the #519 fixture', () => {
 
   it('uses the existing fixture unchanged, at its own sizes', () => {
     expect(fixture.sizes).toEqual([2000, 4000, 8000]);
-    expect(fixture.status).toBe('known-gap');
+    // Settled by #1211: the cost was two guard table rows, not the tokeniser.
+    expect(fixture.status).toBe('settled');
     expect(fixture.expect!.maxGrowthPerDoubling).toBe(3);
   });
 

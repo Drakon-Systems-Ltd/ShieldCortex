@@ -169,8 +169,10 @@ describe('installer config safety — never wipe on parse failure, back up befor
       // JSONC + trailing comma — what VS Code / a half-written file looks like.
       const original = '{\n  // user comment\n  "model": "opus",\n  "permissions": { "allow": ["Bash"] },\n}\n';
       fs.writeFileSync(settingsPath(), original);
-
-      const { setupHooks } = await import('../setup/settings-hooks.js');
+      // HOME isolation: the settings target is built from the stubbed home, asserted here.
+      expect(os.homedir()).toBe(tempHome);
+      const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../setup/settings-hooks.js');
+      const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
       expect(() => setupHooks()).toThrow();
       // The original config MUST be intact — not replaced with hooks-only.
       expect(fs.readFileSync(settingsPath(), 'utf-8')).toBe(original);
@@ -186,8 +188,10 @@ describe('installer config safety — never wipe on parse failure, back up befor
           2,
         ),
       );
-
-      const { setupHooks } = await import('../setup/settings-hooks.js');
+      // HOME isolation: the settings target is built from the stubbed home, asserted here.
+      expect(os.homedir()).toBe(tempHome);
+      const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../setup/settings-hooks.js');
+      const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
       setupHooks();
 
       const after = JSON.parse(fs.readFileSync(settingsPath(), 'utf-8'));
@@ -204,8 +208,10 @@ describe('installer config safety — never wipe on parse failure, back up befor
       fs.mkdirSync(path.join(tempHome, '.claude'), { recursive: true });
       const original = JSON.stringify({ model: 'opus' }, null, 2) + '\n';
       fs.writeFileSync(settingsPath(), original);
-
-      const { setupHooks } = await import('../setup/settings-hooks.js');
+      // HOME isolation: the settings target is built from the stubbed home, asserted here.
+      expect(os.homedir()).toBe(tempHome);
+      const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../setup/settings-hooks.js');
+      const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
       setupHooks();
 
       expect(fs.readFileSync(`${settingsPath()}.bak-shieldcortex`, 'utf-8')).toBe(original);
