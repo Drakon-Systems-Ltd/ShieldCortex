@@ -4729,9 +4729,11 @@ process.stdin.on('end', async () => {
       // #853: only the real dangerous tier may hold. `approvable` is the
       // ruling's approvable category: not the self-protection floor and not
       // an unscanned call (both always-block), so only these can ever take
-      // the no-card-route advisory path.
+      // the no-card-route advisory path. #959 B1: main's prompt-only and
+      // read-origin exclusions apply here too — neither may be cleared by an
+      // approval route, so neither is approvable and both keep main's deny.
       {
-        approvable: !alwaysBlock && !unscannedBlock && !notHoldableSignal,
+        approvable: !alwaysBlock && !unscannedBlock && !notHoldableSignal && !promptOnly && !readOrigin,
         cardRouteConfigured: await approvalCardRouteConfigured(cfg.notify, notifyForRoute),
         hashToolCall: approvals && typeof approvals.hashToolCall === 'function' ? approvals.hashToolCall : null,
         cwd: retryOriginCwd ?? (typeof hookData.cwd === 'string' ? resolve(hookData.cwd) : undefined),
