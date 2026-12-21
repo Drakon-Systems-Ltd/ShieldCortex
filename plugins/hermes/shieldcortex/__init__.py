@@ -26,8 +26,10 @@ try:
         evaluate_tool_call,
         fallback_catastrophic_match,
         fallback_dangerous_match,
+        fallback_over_dangerous_cap,
         fallback_self_protection_match,
         fallback_surface,
+        fallback_surface_complete,
         fallback_write_target_match,
     )
     from .policy import action_guard_decision, resolve_enforce
@@ -37,8 +39,10 @@ except ImportError:  # pragma: no cover - standalone import
         evaluate_tool_call,
         fallback_catastrophic_match,
         fallback_dangerous_match,
+        fallback_over_dangerous_cap,
         fallback_self_protection_match,
         fallback_surface,
+        fallback_surface_complete,
         fallback_write_target_match,
     )
     from policy import action_guard_decision, resolve_enforce
@@ -192,28 +196,38 @@ def register(ctx):
         # The dependency-free fallback scan (raw exec surface, not the JSON blob)
         # denies self-protection and catastrophic shapes always, and dangerous
         # shapes when enforcing; everything else still fails open — loudly, as
-        # gate_degraded.
+        # gate_degraded. A fallback surface longer than the fallback scan reads
+        # is denied in every posture: fail closed when the guard cannot read the
+        # complete fallback surface.
         fallback_blocked = False
         fallback_dangerous = False
         fallback_self_protected = False
+        fallback_unscanned = False
+        fallback_oversize = False
         if not verdict.available:
             surface = fallback_surface(tool_args)
+            fallback_unscanned = not fallback_surface_complete(tool_args)
+            fallback_oversize = fallback_over_dangerous_cap(surface)
             fallback_blocked = fallback_catastrophic_match(surface)
             fallback_dangerous = fallback_dangerous_match(surface) or bool(
                 fallback_write_target_match(tool_name, tool_args)  # #505: tool-write target gate
             )
             # #509 R4-1: guard state/config is never advisory.
             fallback_self_protected = fallback_self_protection_match(surface, tool_name)
-            denied = fallback_blocked or fallback_self_protected or (fallback_dangerous and enforce)
+            denied = fallback_blocked or fallback_self_protected or fallback_unscanned or (fallback_dangerous and enforce)
             _audit_gate_degraded(tool_name, verdict.reason, denied)
-        fallback_denies = fallback_blocked or fallback_self_protected or (fallback_dangerous and enforce)
+        fallback_denies = fallback_blocked or fallback_self_protected or fallback_unscanned or (fallback_dangerous and enforce)
         if (verdict.available and verdict.decision != "allow") or fallback_denies:
             # Same precedence as policy.action_guard_decision: self-protection,
-            # then catastrophic, then dangerous-while-enforcing.
+            # then catastrophic, then unscanned, then dangerous-while-enforcing.
             if fallback_self_protected:
                 tier = "FALLBACK_BLOCK (self-protection)"
             elif fallback_blocked:
                 tier = "FALLBACK_BLOCK (catastrophic)"
+            elif fallback_unscanned:
+                tier = "FALLBACK_BLOCK (request longer than the fallback scan reads)"
+            elif fallback_oversize and enforce:
+                tier = "FALLBACK_BLOCK (over the outage scan size limit)"
             elif fallback_dangerous and enforce:
                 tier = "FALLBACK_BLOCK (dangerous)"
             else:
@@ -227,7 +241,8 @@ def register(ctx):
                 "[shieldcortex] gate_degraded on tool %r — scanner unavailable, fallback "
                 "%s, allowing (fail-open): %s",
                 tool_name,
-                "matched a dangerous shape but advisory mode is on" if fallback_dangerous
+                "is over the outage scan size limit but advisory mode is on" if fallback_oversize
+                else "matched a dangerous shape but advisory mode is on" if fallback_dangerous
                 else "matched nothing",
                 verdict.reason,
             )
@@ -237,6 +252,8 @@ def register(ctx):
             verdict, enforce=enforce,
             fallback_blocked=fallback_blocked, fallback_dangerous=fallback_dangerous,
             fallback_self_protected=fallback_self_protected,
+            fallback_unscanned=fallback_unscanned,
+            fallback_oversize=fallback_oversize,
         )
         _report_call(reporter, tool_name, verdict, decision)
         return decision

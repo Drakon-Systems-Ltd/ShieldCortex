@@ -60,7 +60,10 @@ describe('action-guard hook install (PreToolUse)', () => {
     // hook-timeout-reconcile.test.ts). Without it this test writes to the REAL
     // ~/.claude/settings.json.
     jest.spyOn(os, 'homedir').mockReturnValue(tmpHome);
-    const { setupHooks } = await import('../settings-hooks.js');
+    // HOME isolation: the settings target is built from the stubbed home, asserted here.
+    expect(os.homedir()).toBe(tmpHome);
+    const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../settings-hooks.js');
+    const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
     setupHooks();
 
     const settings = readSettings();
@@ -82,12 +85,17 @@ describe('action-guard hook install (PreToolUse)', () => {
     } else {
       expect(command).toBe('shieldcortex hook pre-tool');
     }
-    expect(entry.hooks?.[0]?.timeout).toBe(10);
+    // Fail closed on hook failure or timeout; 30 s covers a cold start under load.
+    expect(entry.hooks?.[0]?.timeout).toBe(30);
+    expect(entry.hooks?.[0]?.onFailure).toBe('block');
   });
 
   it('setupHooks does not duplicate an existing PreToolUse entry', async () => {
     jest.spyOn(os, 'homedir').mockReturnValue(tmpHome);
-    const { setupHooks } = await import('../settings-hooks.js');
+    // HOME isolation: the settings target is built from the stubbed home, asserted here.
+    expect(os.homedir()).toBe(tmpHome);
+    const { setupHooks: setupHooksAt, claudeSettingsTarget } = await import('../settings-hooks.js');
+    const setupHooks = (o?: Parameters<typeof setupHooksAt>[1]) => setupHooksAt(claudeSettingsTarget(os.homedir(), { ownState: true }), o);
     setupHooks();
     setupHooks();
 

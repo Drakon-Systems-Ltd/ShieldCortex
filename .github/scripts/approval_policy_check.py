@@ -20,10 +20,10 @@ lines must start the line and sit outside code fences and '>' quotes:
   INDEPENDENT REVIEW PANEL head <sha> | <seat>: ... | ...
   FABLE GREEN-LIGHT head <sha> | decision: <DECISION> | ref: reports/fable-greenlights/<file>
   MIGRATION GATE head <sha> | downgrade: <evidence> | backward-compatible: yes | backup: <id>
-Only comments by the policy's trusted lane/owner logins count for these lines; a REVIEW line's APPROVE counts only
-when the line cites the reviewer's own output file (`reports: <path>`). The PR-opening lane login may post these
-lines (owner ruling Q4, DECISIONS 2026-11-29 08:31Z). Fleet logins count through a formal review at the exact head or
-a comment whose first line is exactly "[<label>:] APPROVE at <sha>". Any change-request wording, or unclear approval
+Only comments by the policy's trusted lane/owner logins count for these lines; a REVIEW line's seat APPROVE counts
+only when it cites that reviewer's own output file (`reports: <path>`, bound per seat, see v3.2). The PR-opening
+lane login may post these lines (owner ruling Q4, DECISIONS 2026-11-29 08:31Z). Fleet logins count through a formal
+review at the exact head or a comment whose first line is exactly "[<label>:] APPROVE at <sha>". Any change-request wording, or unclear approval
 wording, in a fleet comment or COMMENTED review blocks; so does a formal or dismissed CHANGES_REQUESTED. A block lasts
 until the same account approves the exact head later, or the owner's formal APPROVE at the exact head, newer than the
 block, clears it (Q3). The owner's formal APPROVE clears owner-only and fills one seat. The PR author's own formal
@@ -39,10 +39,31 @@ class wins) and always takes the default class too, so it is never docs/tests-on
 when an old name is code (path waiver: every name must match; class waiver: never for a rename/copy). Seat labels
 match an alias exactly. f-string text, and comments (any case) outside the downgrade body, count as mentions of
 `downgrade`; the whole `def downgrade(...)` signature is scanned for destructive calls.
+
+v3.2 (ShieldCortex-internal#277; TARS on ShieldCortex#1193): (a) a seat's CHANGES_REQUESTED on a REVIEW line, at ANY
+head, blocks until a qualifying APPROVE for that seat (exact head, its own report) posted strictly later, or the
+owner's Q3 clearance; an APPROVE without its own report, a NO VERDICT or an older-head APPROVE clears nothing.
+(b) each seat APPROVE is bound to its OWN report: a `reports/...` file named in that seat's field, else a file in
+the line's `reports:` field whose file name names that seat (an alias as a whole token) and no other seat. A
+directory, a shared file, or one report cited for two seats fills no seat.
+v3.2 panel rounds 1-3: every cited report must be a file path (an extension, no trailing slash; wrapping Markdown
+and trailing punctuation stripped; a `reports:` entry also needs a directory), parsed as a whole token and compared
+after one normalisation (`./`, `a/./b`, letter case). A `reports:` field holds report paths ONLY: any entry that
+is not one (`TBD?`, `(none)`, a bare word, a note) voids the whole field (round 5, structural); a word inside a
+path is part of the path. Each seat field binds
+only its own report; an inline report whose file name names another seat binds nothing. A report that one seat
+cited in any exact-head APPROVE is never another seat's: each APPROVE citing it is disqualified (only those), and a
+disqualified APPROVE lifts no block. A seat
+APPROVE is timed by its comment's creation, so editing an old comment never re-times it past a later
+CHANGES_REQUESTED. A later NO VERDICT or report-less APPROVE leaves an earlier qualifying APPROVE standing (only a
+CHANGES_REQUESTED replaces it). Known limits (owner threat model): editing a posted comment to delete a negative
+line removes that block, since the API gives no edit history (lanes never edit evidence lines; they post anew);
+and a REVIEW line must carry the full 40-character head SHA or it is not read at all.
 """
 import io
 import json
 import os
+import posixpath
 import re
 import sys
 import tokenize
@@ -508,6 +529,68 @@ def seat_of(label, seats):
     return None
 
 
+def seats_named(path, seats):
+    """Seats whose alias appears as a whole token in the file name of `path` ("1193-gpt-6.1-sol.md" -> {sol})."""
+    if not path or path.endswith("/"):
+        return set()
+    base = path.rsplit("/", 1)[-1]
+    return {s for s, aliases in seats.items() for a in list(aliases) + [s]
+            if re.search(r"(?<![A-Za-z0-9])" + re.escape(a) + r"(?![A-Za-z0-9])", base, re.I)}
+
+
+# Panel r1 (Sol F2/F4, Opus F1/F2): an entry in the line's `reports:` field must be a FILE path too (an extension, no
+# trailing slash); wrapping Markdown (`x`, <x>, (x)) and trailing punctuation are stripped, and both citation forms
+# are compared after one normalisation, so `./a.md`, `a/./b.md` or a different letter case is the same report.
+REPORT_FILE_RX = re.compile(r"(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9_-][A-Za-z0-9._-]*\.[A-Za-z0-9]+")
+
+
+def report_path(token):
+    """The canonical (normalised, lower-case) form of one cited report file, or None when it is not a file path."""
+    t = token.strip().strip("`'\"<>()[]*").rstrip(".,;:").strip("`'\"<>()[]*")
+    if not REPORT_FILE_RX.fullmatch(t):
+        return None
+    n = posixpath.normpath(t)
+    if n.startswith("../") or n == ".." or not REPORT_FILE_RX.fullmatch(n):
+        return None
+    return n.lower()
+
+
+def _report_tokens(text):
+    """(token, canonical file path or None) for each whitespace/comma/semicolon-separated token of `text`."""
+    return [(t, report_path(t)) for t in re.split(r"[\s,;]+", text) if t]
+
+
+def listed_reports(parts):
+    """The report files in one REVIEW line's `reports:` field(s) (canonical paths). The field holds report paths
+    ONLY: every whitespace/comma/semicolon-separated entry must be a file under `reports/` (r2, Opus F6: `sol.md`
+    or `gpt-6.2-sol` is no report; r6: like an inline report, so a path-shaped `n/a.md` or `tmp/1-sol.md` is none).
+    ANY other entry (a placeholder such as `none`, `TBD?`, `(n/a)`, a bare word, a note, a URL) voids the field,
+    whatever its punctuation (r5, structural; DECISIONS 2026-12-01 08:37Z: any entry that is not a real report link
+    invalidates the seat list). The seat list is per line: one void `reports:` field voids every `reports:` field
+    on the line (r6, Daybreak F1). A word inside a path is part of the path (`reports/pending/1-sol.md` counts)."""
+    out = []
+    for p in parts:
+        if ":" in p and p.split(":", 1)[0].strip().lower() == "reports":
+            toks = _report_tokens(p.split(":", 1)[1])
+            if not (toks and all(r and r.startswith("reports/") for _t, r in toks)):
+                return []
+            out += [r for _t, r in toks]
+    return out
+
+
+def field_reports(s, rest, listed, seats):
+    """The own report files of seat `s` for ONE seat field (`rest` is the text after its label). A reports/... file
+    named in this field (parsed whole, then normalised: `./reports/a.md` counts, `reports/a.md-old` is no
+    reports/a.md) binds the seat unless its file name names another seat; else a listed file whose file name
+    names this seat and no other. Each field binds only its own reports (Sol F3: a duplicate field for the same
+    seat neither lends nor removes a citation). A directory, a shared file (r.md) or a file naming two seats
+    binds no seat (SCI#277 b)."""
+    inline = [r for _t, r in _report_tokens(rest) if r and r.startswith("reports/")]
+    if inline:
+        return {x for x in inline if not (seats_named(x, seats) - {s})}
+    return {x for x in listed if seats_named(x, seats) == {s}}
+
+
 def _norm_decision(d):
     return re.sub(r"\s+", " ", d.strip().upper())
 
@@ -543,7 +626,9 @@ def gather_evidence(policy, pr, reviews, comments):
     stand = low(policy["stand_in_logins"]) if "stand_in_logins" in policy else fleet
     formal_only = bool(policy.get("stand_in_formal_only"))
     ev = {"seat": {}, "fable": None, "fable_negative": None, "migration_gate": None,
-          "stand_ins": [], "blocks": [], "owner_approve": False, "ignored": 0}
+          "stand_ins": [], "blocks": [], "owner_approve": False, "ignored": 0, "unbound": []}
+    # per seat (SCI#277): negatives (time, head sha) at any head; exact-head APPROVEs (time, own report paths)
+    seat_neg, seat_pos, unbound = {}, {}, set()
     # per fleet/owner login: negatives (time, what) and exact-head positives (time, kind). Negatives are sticky:
     # only a positive from the SAME account at the exact head, strictly newer than its newest negative, lifts them.
     neg, pos, names = {}, {}, {}
@@ -570,22 +655,28 @@ def gather_evidence(policy, pr, reviews, comments):
             ev["ignored"] += 1
             continue
         for m in REVIEW_LINE_RX.finditer(body):
-            if not _head_match(m.group(1), head):
-                continue
-            parts = m.group(2).split("|")
-            # Q4 / P10: a seat line counts as an APPROVE only when the line cites the reviewer's own output file
-            cites = any(p.split(":", 1)[0].strip().lower() == "reports" and p.split(":", 1)[1].strip()
-                        and not EMPTY_EVIDENCE_RX.search(p.split(":", 1)[1].strip()) for p in parts if ":" in p)
+            sha, parts = m.group(1), m.group(2).split("|")
+            # Q4 / P10 + SCI#277 b: a seat APPROVE counts only when it cites that reviewer's OWN output file
+            listed = listed_reports(parts)
             for part in parts:
                 if ":" not in part:
                     continue
                 label, rest = part.split(":", 1)
                 s = seat_of(label, seats)
-                if s:
-                    v = _verdict(rest)
-                    if v == "APPROVE" and not cites:
-                        v = "NO_VERDICT"
-                    ev["seat"][s] = v  # later comments override earlier at the same head
+                if not s:
+                    continue
+                v = _verdict(rest)
+                if v == "CHANGES_REQUESTED":
+                    # SCI#277 a: sticky, at ANY head, like an account's negative review
+                    seat_neg.setdefault(s, []).append((when(c) or NEWEST, sha))
+                elif v == "APPROVE" and _head_match(sha, head):
+                    own = field_reports(s, rest, listed, seats)
+                    if own:
+                        # Opus r1 F5: timed by creation, so editing an old comment never re-times its APPROVE
+                        # past a later CHANGES_REQUESTED
+                        seat_pos.setdefault(s, []).append((c.get("created_at") or "", own))
+                    else:
+                        unbound.add(s)
         for m in FABLE_RX.finditer(body):
             if not _head_match(m.group(1), head):
                 continue
@@ -647,9 +738,37 @@ def gather_evidence(policy, pr, reviews, comments):
                 ev["stand_ins"].append(orig)  # and the owner's formal APPROVE also fills one seat
         elif u in stand and ("review" in kinds or (kinds and not formal_only)):
             ev["stand_ins"].append(orig)  # one-seat lanes: only the named accounts, formal reviews only
-    for s, v in ev["seat"].items():
-        if v == "CHANGES_REQUESTED":
-            ev["blocks"].append("seat %s CHANGES_REQUESTED at head" % s)
+    # SCI#277 b: one report never serves two seats. An exact-head APPROVE citing a report that ANOTHER seat cited in
+    # any exact-head APPROVE (even a superseded one, Opus#1198 r1 F3) does not qualify, for either seat. Each APPROVE
+    # is judged on its own (Sol r2): a reused citation disqualifies only the APPROVEs that carry it.
+    cited = {s: set().union(*[p for _t, p in seat_pos.get(s, [])]) for s in seat_pos}
+    shared_hit = set()
+    # SCI#277 a: a seat's CHANGES_REQUESTED (any head) blocks until a QUALIFYING APPROVE for that seat (exact head,
+    # its own unshared report) strictly newer than its newest one, or the owner's Q3 clearance above (older only).
+    # A shared APPROVE never qualifies, so it lifts no block (Sol r1 F1).
+    newest_negs, approved = {}, set()
+    for s in set(seat_neg) | set(seat_pos) | unbound:
+        negs = seat_neg.get(s, [])
+        if owner_clear is not None:
+            negs = [(t, sha) for t, sha in negs if t >= owner_clear]
+        newest_negs[s] = max(negs, default=None)
+        for t, paths in seat_pos.get(s, []):
+            if any(o != s and paths & cited[o] for o in cited):
+                shared_hit.add(s)
+            elif newest_negs[s] is None or t > newest_negs[s][0]:
+                approved.add(s)
+    ev["shared"] = sorted(shared_hit - approved)
+    for s in sorted(newest_negs):
+        if s in approved:
+            ev["seat"][s] = "APPROVE"
+        elif newest_negs[s] is not None:
+            ev["seat"][s] = "CHANGES_REQUESTED"
+            sha = newest_negs[s][1]
+            ev["blocks"].append("seat %s CHANGES_REQUESTED at %s" % (s, "head" if _head_match(sha, head) else sha[:7]))
+        else:
+            ev["seat"][s] = "NO_VERDICT"
+            if s in unbound and s not in shared_hit:
+                ev["unbound"].append(s)
     return ev
 
 
@@ -677,7 +796,9 @@ def ci_state(policy, checks, statuses, matched, files=None):
     # v3.1: EVERY name of every file (old and new, for a rename or copy) must be one CI itself ignores (mirrors
     # its paths-ignore). A rename or copy whose old name is code keeps CI required, so a CI run that GitHub's
     # path filter skipped can never count as green.
-    if waive and files and all(any(rx.match(n) for rx in waive) for f in files for n in file_names(f)):
+    # SCI#277: a rename or copy without its old name has a name this check cannot see, so the waiver never applies
+    lost = any(f.get("status") in MOVE_STATUSES and not f.get("previous_filename") for f in files or [])
+    if waive and files and not lost and all(any(rx.match(n) for rx in waive) for f in files for n in file_names(f)):
         required, need_one = [], False
     seen, bad, pending = 0, [], []
     runs = _latest_checks(checks)
@@ -753,7 +874,9 @@ def without_python_downgrade(name, text):
     def, or it cannot be tokenized, that is UNKNOWN, so owner-only. v3.1 (Daybreak F6): a COMMENT mentioning
     downgrade, in any letter case, is UNKNOWN too unless it is indented and sits inside the downgrade body (after
     its signature, at or before the body's last indented code line). Strings stay case-sensitive, so Alembic's
-    own `\"\"\"Downgrade schema.\"\"\"` docstring is not a mention."""
+    own `\"\"\"Downgrade schema.\"\"\"` docstring is not a mention.
+    Known and harmless (SCI#277): an unparenthesised lambda in the return annotation (`-> lambda: x`) ends the
+    signature at the lambda's colon; the rest of that line is still scanned, and later lines are the body."""
     if not name.endswith(".py"):
         return text, None
     # one line splitter for both sides: tokenize reads these same lines (it splits at "\n" only, unlike
@@ -963,6 +1086,14 @@ def evaluate(policy, pr, files, reviews, comments, checks, statuses, load_conten
     have_any = len(approved) + len(stand_ins)
     if req["any_seats"] and have_any < req["any_seats"]:
         fails.append("needs %d reviewer APPROVE at %s (have %d)" % (req["any_seats"], head[:7], have_any))
+    if missing or (req["any_seats"] and have_any < req["any_seats"]):
+        # why a posted APPROVE did not count (SCI#277 b)
+        for s in ev["unbound"]:
+            fails.append("seat %s APPROVE at %s cites no report of its own (cite a reports/ file naming that seat; "
+                         "a `reports:` field with any entry that is not such a path counts for no seat)" % (s, head[:7]))
+        if ev["shared"]:
+            fails.append("APPROVE of seat(s) %s cites a report another seat also cited: each seat must cite its own report"
+                         % ", ".join(ev["shared"]))
     if req["fable"] and not ev["fable"]:
         fails.append("needs FABLE GREEN-LIGHT at %s%s" % (
             head[:7], " (latest decision: %s)" % ev["fable_negative"] if ev["fable_negative"] else ""))

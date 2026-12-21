@@ -104,15 +104,20 @@ describe('#171 — update ends by verifying protection, like repair', () => {
 describe('update does not silent-wire Claude on first contact', () => {
   it('stepClaudeHooks skips unless Claude is already wired', () => {
     const body = bodyOf('stepClaudeHooks');
-    expect(body).toMatch(/scanHostTable/);
     expect(body).toMatch(/present but not wired/);
     expect(body).toMatch(/status: 'skip'/);
-    expect(body).toMatch(/setupHooks\(\)/);
+    // The reconcile runs on the home update was given, through the one strict
+    // wired decision; the host table only words the skip.
+    expect(body).toMatch(/target = claudeSettingsTarget\(home, options\)/);
+    expect(body).toMatch(/claudeHooksWiredState\(target\)/);
+    expect(body).toMatch(/reconcileWiredClaudeHooks\(target\)/);
+    expect(body).not.toMatch(/claude\?\.wired|\.wired\b/);
+    expect(body).not.toMatch(/setupHooks\(\)/);
   });
 
   it('runUpdate passes home into the Claude-hook step', () => {
     const body = bodyOf('runUpdate');
-    expect(body).toMatch(/await stepClaudeHooks\(home\)/);
+    expect(body).toMatch(/await stepClaudeHooks\(home, \{ ownState: true \}\)/);
     expect(body).not.toMatch(/await stepClaudeHooks\(\)/);
   });
 });

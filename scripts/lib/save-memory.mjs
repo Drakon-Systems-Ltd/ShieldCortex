@@ -163,7 +163,8 @@ function resolveScopeIds() {
  *
  * If the pipeline cannot be loaded (no dist build, e.g. dev workspace before
  * `npm run build`) the call is fail-closed: nothing is written to memories
- * and a stderr warning is printed. A fallback defence_audit row is logged.
+ * and a stderr warning is printed. A fallback defence_audit row is logged; when
+ * that row cannot be written it is counted in `ledger_pending_loss` instead.
  *
  * Async: the pipeline lives in dist/ as ESM and is loaded via dynamic import.
  *
@@ -178,6 +179,8 @@ export async function saveAutoExtractedMemory(db, memory, project, opts = {}) {
   const source = { type: 'hook', identifier: sourceIdentifier };
 
   const defence = await loadDefenceModules(db);
+  // Every audit row below is a chained append (#617); see writeBlockAudit().
+  await loadChainModule();
 
   if (!defence) {
     writeFallbackAudit(db, memory, project, sourceIdentifier, 'defence_pipeline_unavailable: dist build missing');
@@ -625,34 +628,221 @@ function insertQuarantineRow(db, memory, project, source, result) {
  * it — attributing it to the hook would be the same mistake wearing a
  * different label. Leave NULL — do not "fix" these into accruing rows.
  */
-function writeBlockAudit(db, { project, sourceType, sourceIdentifier, reason, indicators, patterns }) {
+function writeBlockAudit(db, { project, sourceType, sourceIdentifier, reason, indicators, patterns }, chain = _chainCache) {
+  const values = {
+    memory_id: null,
+    project: project || null,
+    timestamp: new Date().toISOString(),
+    source_type: sourceType,
+    source_identifier: sourceIdentifier,
+    trust_score: 0,
+    sensitivity_level: 'INTERNAL',
+    firewall_result: 'BLOCK',
+    anomaly_score: 0,
+    threat_indicators: JSON.stringify(indicators ?? []),
+    blocked_patterns: JSON.stringify(patterns ?? []),
+    reason,
+    fragmentation_score: null,
+    pipeline_duration_ms: 0,
+  };
+
+  // Chained append (#617): the SAME helper src/defence/audit/logger.ts uses, so
+  // seq, prev_hash, content_digest and row_hash are set inside one BEGIN
+  // IMMEDIATE transaction under the SQLite write lock. A raw INSERT here is what
+  // left `unchained-row-after-start` rows on clawdbot1 (ids 65980, 66102).
+  // On a database with no ledger tables the helper does a plain INSERT itself.
+  if (chain && typeof chain.insertChainedAuditRow === 'function') {
+    try {
+      withGuardedAppend(db, (db) => {
+        chain.insertChainedAuditRow(db, values);
+      });
+    } catch (err) {
+      // Never raise into the hook. The append rolled back as a whole, so the
+      // ledger is unchanged. A hook is a short-lived process: the in-memory
+      // pending loss in chain.ts would be gone at exit, so the loss goes to
+      // the durable record. Only when THAT cannot be written does it fall back
+      // to the in-memory count (one or the other, never both).
+      if (!recordAuditLoss(db, 'chained-append-failed')) {
+        try { chain.noteAuditWriteFailure?.(err); } catch { /* best effort */ }
+      }
+      process.stderr.write('[shieldcortex save-memory] audit row not written (chained append failed)\n');
+    }
+    return;
+  }
+
+  // No chain writer (dist build missing or too old to have one). A raw row is
+  // only correct on a database whose chain has not started: written after the
+  // start it is, by definition, a row outside the chain and `ledger verify`
+  // would rightly call the ledger INCONSISTENT.
+  //
+  // The started-chain check and the raw INSERT run in ONE `BEGIN IMMEDIATE`
+  // transaction. ensureLedger() starts the chain under the same write lock, so
+  // the chain cannot start between the check and the INSERT. Fail closed: a
+  // started chain, or a state that cannot be read, means no raw row, and the
+  // loss is counted in the durable record inside the same transaction.
+  let outcome;
   try {
-    db.prepare(`
-      INSERT INTO defence_audit (
-        memory_id, project, timestamp,
-        source_type, source_identifier,
-        trust_score, sensitivity_level, firewall_result,
-        anomaly_score, threat_indicators, blocked_patterns,
-        reason, fragmentation_score, pipeline_duration_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'BLOCK', ?, ?, ?, ?, ?, ?)
-    `).run(
-      null,
-      project || null,
-      new Date().toISOString(),
-      sourceType,
-      sourceIdentifier,
-      0,
-      'INTERNAL',
-      0,
-      JSON.stringify(indicators ?? []),
-      JSON.stringify(patterns ?? []),
-      reason,
-      null,
-      0,
-    );
+    outcome = db.transaction(() => {
+      let started;
+      try {
+        started = hasChainStarted(db);
+      } catch (err) {
+        if (!db.inTransaction) throw err;
+        upsertAuditLoss(db, 'chain-state-unknown');
+        return 'chain-state-unknown';
+      }
+      if (started) {
+        upsertAuditLoss(db, 'chain-writer-unavailable');
+        return 'chain-writer-unavailable';
+      }
+      try {
+        const cols = Object.keys(values);
+        db.prepare(
+          `INSERT INTO defence_audit (${cols.join(', ')}) VALUES (${cols.map((c) => `@${c}`).join(', ')})`,
+        ).run(values);
+        return 'written';
+      } catch (err) {
+        // For example a schema older than the audit columns. Most failed
+        // statements leave the transaction open, so the loss is recorded
+        // here. Some errors (disk full, I/O) roll the whole transaction back:
+        // rethrow those so the outer catch records the loss, once.
+        if (!db.inTransaction) throw err;
+        upsertAuditLoss(db, 'fallback-insert-failed');
+        return 'fallback-insert-failed';
+      }
+    }).immediate();
   } catch {
-    // Schema may be older than the audit columns. Better silent here than
-    // raising into the hook — the stderr line above carries the signal.
+    // The transaction itself failed (lock timeout, read-only or full
+    // database) and rolled back: no raw row. One more attempt at the record.
+    outcome = 'fallback-transaction-failed';
+    if (!recordAuditLoss(db, outcome)) outcome = 'fallback-transaction-failed (loss not recorded)';
+  }
+  if (outcome === 'chain-writer-unavailable') {
+    process.stderr.write(
+      '[shieldcortex save-memory] audit row not written: the chained ledger has started but the chain writer is unavailable (dist build missing?)\n',
+    );
+  } else if (outcome !== 'written') {
+    process.stderr.write(`[shieldcortex save-memory] audit row not written (${outcome})\n`);
+  }
+}
+
+/**
+ * Start the writer's IMMEDIATE transaction early enough to check for orphaned
+ * history. Hand its commit to the writer: it clears process-local pending loss
+ * when its transaction returns, so a nested savepoint is not sufficient.
+ * This adapter is local to one synchronous append; the real db is not patched.
+ */
+function withGuardedAppend(db, append) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (refuseOrphanedChainWrite(db)) {
+      db.exec('COMMIT');
+      return;
+    }
+
+    let adopted = false;
+    const guardedDb = {
+      prepare: db.prepare.bind(db),
+      transaction(fn) {
+        if (adopted) return db.transaction(fn); // e.g. ensureLedger's savepoint
+        return {
+          immediate() {
+            adopted = true;
+            const result = fn();
+            db.exec('COMMIT'); // throws before the writer can consume pending loss
+            return result;
+          },
+        };
+      },
+    };
+    append(guardedDb);
+    if (!adopted) throw new Error('chain writer did not adopt the guarded transaction');
+  } finally {
+    // BEGIN succeeded here; a failed COMMIT can leave the transaction open.
+    if (db.inTransaction) db.exec('ROLLBACK');
+  }
+}
+
+/**
+ * Test seam: writeBlockAudit with an explicit chain writer (`null` = none, as
+ * on a missing or pre-#617 dist). Not used by any hook.
+ */
+export function __writeBlockAuditForTests(db, fields, chain) {
+  writeBlockAudit(db, fields, chain);
+}
+
+/**
+ * With the ledger_meta TABLE dropped, ensureLedger() returns null and the chain
+ * helper falls back to a plain INSERT. If chained rows or markers survive, that
+ * row would land after the chain's start: refuse it and count the loss.
+ * Returns true when the write was refused. Throws only if the state is unreadable.
+ */
+function refuseOrphanedChainWrite(db) {
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_meta'").get() !== undefined) return false;
+  if (!hasChainStarted(db)) return false;
+  upsertAuditLoss(db, 'chain-writer-unavailable');
+  process.stderr.write('[shieldcortex save-memory] audit row not written: the ledger_meta table is missing but chained history survives\n');
+  return true;
+}
+
+/**
+ * True when the chain has started on this database: it has a ledger_meta row,
+ * or its meta row is gone but a head survives, as a marker row or as a chained
+ * defence_audit row (ensureLedger() continues that chain in a new epoch from
+ * the surviving head, so a raw row would still land after its start). This is
+ * the same pair of places survivingHead() in src/defence/ledger/chain.ts reads.
+ * THROWS when the state cannot be read: the caller must treat "unknown" as
+ * "do not write a raw row", never as "not started".
+ */
+function hasChainStarted(db) {
+  const hasTable = (name) =>
+    db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name) !== undefined;
+  // A DROPPED ledger_meta table does not end a chain whose markers or chained
+  // rows survive, so the survivor checks below run either way.
+  if (hasTable('ledger_meta') && db.prepare('SELECT 1 FROM ledger_meta WHERE id = 1').get() !== undefined) return true;
+  if (hasTable('ledger_marker') && db.prepare('SELECT 1 FROM ledger_marker LIMIT 1').get() !== undefined) return true;
+  // A defence_audit table without the chain columns cannot hold a chained row.
+  const auditCols = new Set(db.prepare("SELECT name FROM pragma_table_info('defence_audit')").all().map((c) => c.name));
+  if (!auditCols.has('seq') || !auditCols.has('row_hash')) return false;
+  return db.prepare('SELECT 1 FROM defence_audit WHERE seq IS NOT NULL AND row_hash IS NOT NULL LIMIT 1').get() !== undefined;
+}
+
+/**
+ * Durable record of hook audit rows that were NOT written. One row per reason
+ * class with a count and first/last time; no memory content, no error text.
+ * It lives in the same database, outside `defence_audit` and outside the
+ * chain, so it survives this short-lived process. `ledger verify` and
+ * `doctor` read it (HOOK_AUDIT_LOSS_TABLE in src/defence/ledger/verify.ts
+ * names the same table).
+ *
+ * The table is created here on first use: a hook can run against a database
+ * that no current build has opened yet. Residual: when the database cannot be
+ * written at all, the stderr line is the only signal.
+ */
+const HOOK_AUDIT_LOSS_TABLE = 'ledger_pending_loss';
+
+/** Count one lost row. Throws on failure; call inside a write transaction. */
+function upsertAuditLoss(db, reasonClass) {
+  db.exec(`CREATE TABLE IF NOT EXISTS ${HOOK_AUDIT_LOSS_TABLE} (
+    reason_class TEXT PRIMARY KEY,
+    first_at TEXT NOT NULL,
+    last_at TEXT NOT NULL,
+    count INTEGER NOT NULL
+  )`);
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO ${HOOK_AUDIT_LOSS_TABLE} (reason_class, first_at, last_at, count) VALUES (?, ?, ?, 1)
+    ON CONFLICT(reason_class) DO UPDATE SET count = count + 1, last_at = excluded.last_at
+  `).run(reasonClass, now, now);
+}
+
+/** Count one lost row in its own write transaction. Never throws; false = not recorded. */
+function recordAuditLoss(db, reasonClass) {
+  try {
+    db.transaction(() => upsertAuditLoss(db, reasonClass)).immediate();
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -1013,6 +1203,33 @@ async function disposeEmbedderWithinBudget() {
 let _defenceCache = null;
 let _defenceCacheKey = null;
 let _getDatabase = null;
+let _chainCache = null;
+
+/**
+ * The chained-ledger writer from dist (#617), loaded on its own so that every
+ * audit row this file writes — refusal AND fallback — goes through the same
+ * chained append as logAudit(), even when the pipeline itself failed to load.
+ * Imported AFTER loadDefenceModules() (never concurrently with it) for the
+ * reason given there: a second concurrent import of a half-linked graph can
+ * fail under a VM module loader. Same URL as the pipeline's own import of it,
+ * so it is the same module instance (one pending lost-coverage state).
+ */
+async function loadChainModule() {
+  if (_chainCache) return _chainCache;
+  const here = dirname(fileURLToPath(import.meta.url));
+  const chainUrl = pathToFileURL(resolve(here, '..', '..', 'dist', 'defence', 'ledger', 'chain.js')).href;
+  try {
+    const mod = await import(chainUrl);
+    if (typeof mod.insertChainedAuditRow !== 'function') return null;
+    _chainCache = {
+      insertChainedAuditRow: mod.insertChainedAuditRow,
+      noteAuditWriteFailure: typeof mod.noteAuditWriteFailure === 'function' ? mod.noteAuditWriteFailure : null,
+    };
+    return _chainCache;
+  } catch {
+    return null;
+  }
+}
 
 async function loadDefenceModules(db) {
   // Resolve the dist build relative to this file's location. save-memory.mjs
