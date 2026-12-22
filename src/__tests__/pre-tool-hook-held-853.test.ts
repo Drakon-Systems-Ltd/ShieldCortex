@@ -27,7 +27,7 @@ import { execSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
@@ -61,6 +61,8 @@ describe('#853 Plane A — the hook holds the original call under one card', () 
   /** A stand-in Claude Code process: stays the hook's parent, so the hook can
    *  read and identify the harness command line (and its --settings). */
   let claudeBin: string;
+  /** The dist the hook loads: the shipped one unless a test stubs the verdict. */
+  let distRoot: string;
 
   beforeAll(() => {
     if (!existsSync(join(REAL_DIST, 'defence', 'iron-dome', 'held-action.js'))) {
@@ -71,6 +73,7 @@ describe('#853 Plane A — the hook holds the original call under one card', () 
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), 'sc-hold-hook-'));
     mkdirSync(join(home, '.shieldcortex'), { recursive: true });
+    distRoot = REAL_DIST;
     jobCwd = mkdtempSync(join(tmpdir(), 'sc-hold-cwd-'));
     decisionFile = join(home, 'decision.json');
     failFlag = join(home, 'gateway-fail');
@@ -169,7 +172,7 @@ describe('#853 Plane A — the hook holds the original call under one card', () 
       ...process.env,
       HOME: home,
       USERPROFILE: home,
-      SHIELDCORTEX_DIST_ROOT: REAL_DIST,
+      SHIELDCORTEX_DIST_ROOT: distRoot,
       SHIELDCORTEX_OPENCLAW_BIN: openclawBin,
       SHIELDCORTEX_CONFIG_DIR: join(home, '.shieldcortex'),
     };
@@ -442,52 +445,6 @@ describe('#853 Plane A — the hook holds the original call under one card', () 
     expectNoRouteRows(1);
   }, 40_000);
 
-  it('Option A: always-block still DENIES on a webhook-only route (never held, never advisory)', () => {
-    writeConfig({ openclaw: false, webhookUrl: 'http://127.0.0.1:9/unreachable' });
-    const r = runHook({ command: 'shieldcortex config --action-guard-disable' });
-    expect(r.decision).toBe('deny');
-    expect(outcomes()).not.toContain('warned');
-  }, 40_000);
-
-  it('ruling §1: always-block (guard self-protection) still DENIES with no card route', () => {
-    writeConfig({ openclaw: false });
-    const r = runHook({ command: 'shieldcortex config --action-guard-disable' });
-    expect(r.decision).toBe('deny');
-    expect(outcomes()).not.toContain('warned');
-    expect(cardParams()).toHaveLength(0);
-  }, 40_000);
-
-  it('always-block is never held even WITH a card route', () => {
-    writeFileSync(decisionFile, JSON.stringify({ decision: 'allow-once' }));
-    const r = runHook({ command: 'shieldcortex config --action-guard-disable' });
-    expect(r.decision).toBe('deny');
-    expect(cardParams().filter((c) => /is held, not run/.test(String(c.title)))).toHaveLength(0);
-    expect(outcomes()).not.toContain('approved');
-  }, 40_000);
-
-  it.each([
-    ['enforce', true],
-    ['advisory', false],
-  ])('ruling §3: headless always-block under %s is AUTO_DENIED, never logged as denied_no_prompt_surface', (_label, enforce) => {
-    writeFileSync(join(home, '.shieldcortex', 'config.json'), JSON.stringify({
-      actionGuard: { enabled: true, enforce, notify: { enabled: true, openclaw: true } },
-    }));
-    for (const mode of ['bypassPermissions', 'default']) {
-      const r = runHook({ command: 'shieldcortex config --action-guard-disable' }, mode);
-      expect(r.decision).toBe('deny');
-      expect(r.reason).toMatch(/^ShieldCortex Action Guard: ALWAYS-BLOCK/);
-      expect(r.reason).not.toMatch(/no prompt surface/);
-      if (!enforce) expect(r.reason).toMatch(/Watch only \(advisory\) still refuses this/);
-    }
-    // The prompt surface played no part: same outcome both ways, and the
-    // headless row still says which surface it lacked.
-    const rows = auditRows().filter((r) => r.type === 'intercept' && r.outcome === 'auto_denied');
-    expect(rows).toHaveLength(2);
-    expect(rows.map((r) => r.noPromptSurfaceReason ?? null)).toEqual(['bypassPermissions mode shows no prompt', null]);
-    expect(outcomes()).not.toContain('denied_no_prompt_surface');
-    expect(cardParams().filter((c) => /is held, not run/.test(String(c.title)))).toHaveLength(0);
-  }, 60_000);
-
   it('an interactive session still gets ASK and is never held', () => {
     const r = runHook(DANGEROUS, 'default');
     expect(r.decision).toBe('ask');
@@ -499,7 +456,7 @@ describe('#853 Plane A — the hook holds the original call under one card', () 
   it.each([
     ['firewall rules', { command: 'sudo iptables -F' }],
     ['force push', { command: 'git push --force origin main' }],
-  ])('ruling §1: %s are always-block — never advisory with no route, never held with one', (_label, input) => {
+  ])('%s: denied with no route, and never held with one', (_label, input) => {
     writeConfig({ openclaw: false });
     const noRoute = runHook(input);
     expect(noRoute.decision).toBe('deny');
@@ -512,6 +469,56 @@ describe('#853 Plane A — the hook holds the original call under one card', () 
     expect(cardParams().filter((c) => /is held, not run/.test(String(c.title)))).toHaveLength(0);
     expect(outcomes()).not.toContain('approved');
   }, 60_000);
+
+  // ── #959: classes a held card may never release ─────────────────────────
+
+  /** Every module is the shipped one; only the guard's verdict is fixed, so
+   *  each class reaches the hold gate on its own signal. The command run is
+   *  the same ordinary one throughout. */
+  function stubVerdict(signal: string): void {
+    const realDir = join(REAL_DIST, 'defence', 'iron-dome');
+    distRoot = join(home, 'stub-dist');
+    const stubDir = join(distRoot, 'defence', 'iron-dome');
+    mkdirSync(stubDir, { recursive: true });
+    for (const f of readdirSync(realDir).filter((n) => n.endsWith('.js'))) {
+      const real = JSON.stringify(pathToFileURL(join(realDir, f)).href);
+      writeFileSync(join(stubDir, f), `export * from ${real};\n`);
+    }
+    const verdict = {
+      decision: 'require_approval', severity: 'dangerous', family: 'exec', action: 'execute_command',
+      reason: 'stubbed verdict (test)', signals: [signal],
+    };
+    writeFileSync(join(stubDir, 'tool-action-guard.js'), [
+      `export * from ${JSON.stringify(pathToFileURL(join(realDir, 'tool-action-guard.js')).href)};`,
+      `export function evaluateToolCall() { return ${JSON.stringify(verdict)}; }`,
+    ].join('\n'));
+  }
+
+  it.each([
+    ['the self-protection floor', 'touch-approval-store'],
+    ['secret-egress', 'secret-egress'],
+    ['secret-egress-fold', 'secret-egress-fold'],
+    ['firewall changes', 'modify-network-firewall'],
+  ])('%s: never held, and an Approve answer waiting on the card route releases nothing', (_label, signal) => {
+    stubVerdict(signal);
+    writeFileSync(decisionFile, JSON.stringify({ decision: 'allow-once' }));
+    const r = runHook();
+    expect(r.decision).toBe('deny');
+    expect(r.reason).toContain(signal);
+    expect(cardParams()).toHaveLength(0);
+    expect(existsSync(join(home, '.shieldcortex', 'holds'))).toBe(false);
+    expect(outcomes()).toContain('denied_no_prompt_surface');
+    expect(outcomes()).not.toContain('held');
+    expect(outcomes()).not.toContain('approved');
+  }, 40_000);
+
+  itHold('control: the same stub with an approvable signal IS held and released', () => {
+    stubVerdict('privilege-escalation');
+    writeFileSync(decisionFile, JSON.stringify({ decision: 'allow-once' }));
+    expect(runHook().decision).toBe('allow');
+    expect(cardParams()).toHaveLength(1);
+    expect(outcomes()).toEqual(expect.arrayContaining(['held', 'approved']));
+  }, 40_000);
 
   // ── #853 review (CRITICAL): hold only on a PROVEN harness budget ────────
 
@@ -568,29 +575,4 @@ describe('#853 Plane A — the hook holds the original call under one card', () 
     expect(r.decision).toBe('deny');
     expect(cardParams()).toHaveLength(0);
   }, 40_000);
-
-  // ── #853 review (HIGH): always-block has NO release path ───────────────
-
-  it.each([
-    ['guard self-protection', { command: 'shieldcortex config --action-guard-disable' }],
-    ['firewall rules', { command: 'sudo iptables -F' }],
-  ])('%s: an INTERACTIVE session is denied outright — no prompt to approve', (_label, input) => {
-    const r = runHook(input, 'default');
-    expect(r.decision).toBe('deny');
-    expect(r.reason).toMatch(/ALWAYS-BLOCK|always-block|Catastrophic/i);
-    expect(outcomes()).not.toContain('asked');
-    expect(outcomes()).not.toContain('approved');
-  }, 40_000);
-
-  it('firewall rules under ADVISORY posture still block, never warn-and-allow', () => {
-    writeFileSync(join(home, '.shieldcortex', 'config.json'), JSON.stringify({
-      actionGuard: { enabled: true, enforce: false, notify: { enabled: true, openclaw: true }, autoApprove: ['modify-network-firewall'] },
-    }));
-    for (const mode of ['bypassPermissions', 'default']) {
-      const r = runHook({ command: 'sudo iptables -F' }, mode);
-      expect(r.decision).toBe('deny');
-    }
-    expect(outcomes()).not.toContain('warned');
-    expect(outcomes()).not.toContain('approved');
-  }, 60_000);
 });

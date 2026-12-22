@@ -476,18 +476,9 @@ describe('#509 R4-1 — the guard self-protection floor is ONE list, duplicated 
     expect(listAfter(hermesClientSrc, /^SELF_PROTECTION_SIGNALS = \(/m)).toEqual(canonical);
   });
 
-  it('#853: the ruling always-block signal list is the same on the hook and the plugin', () => {
-    const hookList = listAfter(hookSrc, /const RULING_ALWAYS_BLOCK_SIGNALS = new Set\(\[/);
-    const pluginList = listAfter(pluginSrc, /export const RULING_ALWAYS_BLOCK_SIGNALS: readonly string\[\] = \[/);
-    expect(hookList).toEqual(['secret-egress', 'secret-egress-fold', 'modify-network-firewall']);
-    expect(pluginList).toEqual(hookList);
-  });
-
   it('every surface consults the floor before its shadow/advisory allow', () => {
-    // #853: the hook's floor is the always-block set (self-protection ⊂ alwaysBlock).
-    expect(hookSrc).toMatch(/const alwaysBlock = selfProtected \|\| rulingAlwaysBlockSignal;/);
-    expect(hookSrc).toMatch(/if \(shadow && !unscannedBlock && !alwaysBlock\)/);
-    expect(hookSrc).toMatch(/if \(!cfg\.enforce && !unscannedBlock && !alwaysBlock\)/);
+    expect(hookSrc).toMatch(/if \(shadow && !unscannedBlock && !selfProtected\)/);
+    expect(hookSrc).toMatch(/if \(!cfg\.enforce && !unscannedBlock && !selfProtected\)/);
     expect(hookSrc).toMatch(/if \(!cfg\.enforce && !selfProtectSignal\)/);
     expect(pluginSrc).toMatch(/const selfProtected = isSelfProtectionVerdict\(v\.signals\);/);
     expect(pluginSrc).toMatch(/!actionGuardCfg\.enforce && !unscannedBlock && !selfProtected\)/);
@@ -496,21 +487,8 @@ describe('#509 R4-1 — the guard self-protection floor is ONE list, duplicated 
 
   it('r5 finding 3: every auto-approval and failure-allow exit consults the floor, in both planes', () => {
     // read-secret-file Option B (#1237 r2): plus the read-origin card.
-    // #853: `alwaysBlock` (a superset of `selfProtected`) replaces it here.
-    expect(hookSrc).toMatch(/if \(autoApprove\.length > 0 && !unscannedBlock && !alwaysBlock && !promptOnly && !readOrigin\)/);
-    expect(hookSrc).toMatch(/brokered\?\.outcome === 'pre_clear' && !unscannedBlock && !alwaysBlock && !promptOnly && !readOrigin\)/);
-    // #853: both grant-consume exits are closed to always-block too.
-    expect(hookSrc).toMatch(/if \(approvals && oneShotUsable && !alwaysBlock\)/);
-    expect(hookSrc).toMatch(/if \(retryPlane && !alwaysBlock\)/);
-    // The plugin denies always-block before ANY of its release exits.
-    const early = pluginSrc.indexOf('if (isAlwaysBlockVerdict(v.signals)) {');
-    expect(early).toBeGreaterThan(-1);
-    const autoApproveExit = pluginSrc.indexOf('if (autoApprove.length > 0 && !unscannedBlock && !selfProtected && !humanOnly && !taintMintedBlock)');
-    expect(autoApproveExit).toBeGreaterThan(-1);
-    expect(early).toBeLessThan(autoApproveExit);
-    const shadowExit = pluginSrc.indexOf('if (gate.shadow && !unscannedBlock && !selfProtected)');
-    expect(shadowExit).toBeGreaterThan(-1);
-    expect(early).toBeLessThan(shadowExit);
+    expect(hookSrc).toMatch(/if \(autoApprove\.length > 0 && !unscannedBlock && !selfProtected && !promptOnly && !readOrigin\)/);
+    expect(hookSrc).toMatch(/brokered\?\.outcome === 'pre_clear' && !unscannedBlock && !selfProtected && !promptOnly && !readOrigin\)/);
     // #999: the plugin's two operator releases also refuse a taint-minted
     // block — it left `unscannedBlock` (it is a scanned verdict) but must not
     // become releasable by the allowlist or a broker pre-clear under enforce.
@@ -972,9 +950,7 @@ describe('#509 r7 — hook and interceptor decide alike in shadow, promoted and 
     }
   }
 
-  // #853 ruling §1: the self-protection floor is ALWAYS-BLOCK — denied now on
-  // both planes, never put on a card (a card cannot approve it).
-  const FLOORS = { 'self-protection floor': 'blocked', 'unscanned (schema-invalid)': 'card', catastrophic: 'blocked', 'lease (frozen scope)': 'blocked' };
+  const FLOORS = { 'self-protection floor': 'card', 'unscanned (schema-invalid)': 'card', catastrophic: 'blocked', 'lease (frozen scope)': 'blocked' };
   const SHADOWED = { dangerous: 'allowed', benign: 'allowed', ...FLOORS };
   const ENFORCED = { dangerous: 'card', benign: 'allowed', ...FLOORS };
   const EXPECTED: Record<'shadow' | 'promoted' | 'demoted', Record<string, string>> = {

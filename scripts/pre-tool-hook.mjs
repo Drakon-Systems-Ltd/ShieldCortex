@@ -1407,13 +1407,6 @@ function isSchemaInvalid(verdict) {
     || (Array.isArray(verdict?.signals) && verdict.signals.includes('invalid-tool-input'));
 }
 const MAX_SESSION_SALT_RECOVERY_ATTEMPTS = 256;
-/** #853 ruling §1 (issuecomment-6313152247) ALWAYS-BLOCK items the
- *  classifier rates dangerous, where the signal itself IS the always-block
- *  shape: credential exfiltration, firewall rule changes. Released by
- *  NOTHING — no allowlist, shadow, advisory, broker, grant, card or prompt. */
-const RULING_ALWAYS_BLOCK_SIGNALS = new Set([
-  'secret-egress', 'secret-egress-fold', 'modify-network-firewall',
-]);
 /** Signals that CONTAIN a ruling always-block case but cannot tell it from
  *  its approvable or log-only neighbours (a protected branch, the gateway
  *  process, authorized_keys, `rm -rf $HOME` vs `rm -rf build/`). Never held
@@ -1423,6 +1416,9 @@ const RULING_ALWAYS_BLOCK_SIGNALS = new Set([
 const NOT_HOLDABLE_SIGNALS = new Set([
   'git-force-push', 'stop-process-or-service', 'touch-sensitive-path', 'recursive-force-delete',
   'destroy-data-or-infra', 'wipe-history-or-logs',
+  // #959: credential exfiltration and firewall changes keep main's verdicts,
+  // and a held card may not release them.
+  'secret-egress', 'secret-egress-fold', 'modify-network-firewall',
 ]);
 const GUARD_DEGRADED_OUTCOMES = new Set([
   'auto_denied', 'denied_no_prompt_surface', 'failure_denied', 'warned', 'failure_allowed',
@@ -2012,11 +2008,7 @@ function safeGuardOutcomeReason(verdict, outcome, event) {
 function terminalDecisionReason(verdict, outcome, event) {
   const signals = safeSignalList(verdict?.signals);
   const suffix = signals.length > 0 ? ` [${signals.join(', ')}]` : '';
-  const nextStep = outcome === 'denied_no_prompt_surface' && verdict?.alwaysBlock === true
-    // #853 ruling §1: never point at a grant that cannot release this call.
-    ? ' Always-block: no approval, retry grant or card can release this call; only a policy edit by the owner changes it. '
-      + 'Do not work around it or retry it; report it as not run.'
-    : outcome === 'denied_no_prompt_surface'
+  const nextStep = outcome === 'denied_no_prompt_surface'
     ? (
       // UX: tell the AGENT what to do next — pinned lane or one-shot human approve.
       // Never steer toward enforce:false / broad autoApprove (#386).
@@ -3637,8 +3629,8 @@ async function approvalCardRouteConfigured(rawNotify, notify) {
 async function tryHoldForOwner(holdCtx, ctx) {
   const { toolName, toolInput, verdict, action, notify, auditExtra, noPromptSurface } = ctx;
   if (!holdCtx || action !== 'require_approval') return null;
-  // Ruling §1: always-block (self-protection floor, unscanned) is never
-  // held and never advisory — a card could approve what may not be approved.
+  // The self-protection floor, an unscanned call and the not-holdable signals
+  // are never held — a card could approve what a card may not approve.
   if (holdCtx.approvable !== true) return null;
   // Ruling §3 as amended (issuecomment-7940762260): enforce + headless + no
   // usable approval route → DENY, never a silent one. Nothing can be held, so
@@ -3802,37 +3794,6 @@ async function emitApprovalRequired(toolName, auditVerdict, toolInput, permissio
   const safeBroker = safeBrokerAudit(brokerAudit);
   const broker = safeBroker ? { broker: safeBroker } : {};
   const noPromptSurface = noPromptSurfaceReason(permissionMode);
-  if (auditVerdict?.alwaysBlock === true) {
-    // #853 ruling §1: always-block is "deny now, loud" — a live prompt is a
-    // release path too, so it is never offered. Only a policy edit by the
-    // owner changes this. The same outcome with or without a prompt surface:
-    // the surface played no part in the refusal, so it is never logged as
-    // `denied_no_prompt_surface` (ruling §3: advisory must never produce one,
-    // and the acceptance count of those rows must mean "could have been held").
-    const verdict = { ...auditVerdict, reason };
-    const actionId = writeTerminalOutcomeAudit(toolName, verdict, toolInput, action, 'auto_denied', 'action_guard_denial', {
-      ...baseExtra,
-      ...(safePermissionMode(permissionMode) ? { permissionMode: safePermissionMode(permissionMode) } : {}),
-      ...(noPromptSurface ? { noPromptSurfaceReason: noPromptSurface } : {}),
-      alwaysBlock: true,
-      ...broker,
-    });
-    const notified = await alertGuardOutcome(notify, {
-      toolName, toolInput, verdict, outcome: 'auto_denied', event: 'action_guard_denial', sessionKey: baseExtra.sessionKey, actionId,
-    });
-    recordNotifyAudit(toolName, verdict, toolInput, { ...baseExtra, actionId }, notified);
-    console.error(`[shieldcortex] action-guard DENIED ${safeToolName(toolName)} (${actionId}): always-block — no prompt, approval, grant or card can release it.`);
-    const signals = safeSignalList(verdict.signals);
-    // #874: under Watch only the floor is the only thing that refuses; say so.
-    const posture = auditVerdict.advisoryFloor === true
-      ? 'Watch only (advisory) still refuses this, because it would change the guard\'s own state or config or switch it off. '
-      : '';
-    emitDecision('deny', 'ShieldCortex Action Guard: ALWAYS-BLOCK — this action is never approvable from a prompt, approval, retry grant or card; '
-      + posture
-      + 'only a policy edit by the owner changes this. Do not work around it or retry it; report it as not run.'
-      + (signals.length > 0 ? ` [${signals.join(', ')}]` : ''));
-    return { handled: true, decision: 'deny', state: 'always-block', actionId };
-  }
   if (!noPromptSurface) {
     const displayVerdict = safeApprovalVerdict(auditVerdict);
     writeAuditEntry(
@@ -3990,12 +3951,7 @@ async function handleDegradedGuard(toolName, toolInput, cfg, failureNote, permis
     console.error(`[shieldcortex] ⚠️ action-guard UNAVAILABLE (${failureSummary}) — gating DANGEROUS ${safeToolName(toolName)} [${safeSignalList([dangerousSignal]).join(', ')}] (fail-closed)`);
     await emitApprovalRequired(
       toolName,
-      {
-        severity: 'dangerous', decision: 'require_approval', signals: ['fallback-scan', dangerousSignal],
-        // #853 ruling §1: the guard's own state is always-block even when the
-        // guard could not scan — no prompt may release it.
-        ...(selfProtectSignal ? { alwaysBlock: true } : {}),
-      },
+      { severity: 'dangerous', decision: 'require_approval', signals: ['fallback-scan', dangerousSignal] },
       toolInput,
       permissionMode,
       'gate_degraded',
@@ -4361,19 +4317,9 @@ process.stdin.on('end', async () => {
     // the agent forge the very evidence that keeps the guard in shadow.
     const floorSignals = selfProtectionSignals(guard);
     const selfProtected = Array.isArray(verdict.signals) && verdict.signals.some((s) => floorSignals.includes(s));
-    // #853 ruling §1 (issuecomment-6313152247): ALWAYS-BLOCK — the
-    // self-protection floor, and any call the guard could not scan. No grant
-    // may release one: not a #118 one-shot `approve <hash>`, not a #310 retry
-    // card or `approve --denial`, not a held card. "Only a policy edit by the
-    // owner changes this." Fail-closed both ways: no grant is ever MINTED for
-    // one (no pending record, no hash, no fingerprint, no card), and a grant
-    // that exists anyway (legacy, forged, or minted before this check) is
-    // never SPENT on one.
-    const rulingAlwaysBlockSignal = Array.isArray(verdict.signals)
-      && verdict.signals.some((s) => RULING_ALWAYS_BLOCK_SIGNALS.has(s));
+    // #853: signals a held card may never release (see NOT_HOLDABLE_SIGNALS).
     const notHoldableSignal = Array.isArray(verdict.signals)
       && verdict.signals.some((s) => NOT_HOLDABLE_SIGNALS.has(s));
-    const alwaysBlock = selfProtected || rulingAlwaysBlockSignal;
     // #1005 (Case's review of #1088): a prompt-only verdict (a reverse shell)
     // is released only by a human answer — the prompt below, or the
     // operator's own `shieldcortex approve`. The allowlist matches by
@@ -4397,7 +4343,7 @@ process.stdin.on('end', async () => {
     // allowlist entry may approve a write to the guard's own state; nor
     // (#1005) to a prompt-only verdict.
     const autoApprove = cfg.autoApprove ?? [];
-    if (autoApprove.length > 0 && !unscannedBlock && !alwaysBlock && !promptOnly && !readOrigin) {
+    if (autoApprove.length > 0 && !unscannedBlock && !selfProtected && !promptOnly && !readOrigin) {
       const hay = [verdict.family, verdict.action, ...verdict.signals].map((s) => String(s).toLowerCase());
       const matched = autoApprove.some((a) => {
         const n = a.toLowerCase();
@@ -4418,7 +4364,7 @@ process.stdin.on('end', async () => {
     // catastrophic tier returned above, and an unscanned schema rejection
     // (#436) is NOT shadowed — "could not look" is never an allow — and neither
     // is the guard self-protection floor (R4-1, `selfProtected` above).
-    if (shadow && !unscannedBlock && !alwaysBlock) {
+    if (shadow && !unscannedBlock && !selfProtected) {
       const wouldOutcome = noPromptSurfaceReason(permissionMode) ? 'would_block' : 'would_hold';
       writeAuditEntry(
         safeToolName(toolName),
@@ -4435,7 +4381,7 @@ process.stdin.on('end', async () => {
       process.exit(0);
     }
 
-    if (!cfg.enforce && !unscannedBlock && !alwaysBlock) {
+    if (!cfg.enforce && !unscannedBlock && !selfProtected) {
       const actionId = writeTerminalOutcomeAudit(toolName, verdict, toolInput, 'warn', 'warned', 'action_guard_warning', baseExtra);
       const notified = await alertGuardOutcome(getNotify(), {
         toolName,
@@ -4461,8 +4407,7 @@ process.stdin.on('end', async () => {
     // `actionGuard.retryCards === true` at the raise site.
     const retryPlane = await loadRetryControl(cfg.retry);
     const retryOriginCwd = retryPlane ? retryPlane.mod.canonicaliseCwd(hookData.cwd) : undefined;
-    // Always-block → no retryCtx: no fingerprint, so no `--denial` target and no card.
-    const retryCtx = retryPlane && !alwaysBlock ? { rawConfig: cfg.retry, cwd: retryOriginCwd } : null;
+    const retryCtx = retryPlane ? { rawConfig: cfg.retry, cwd: retryOriginCwd } : null;
 
     // One-shot exact-command approval (#118). An operator who ran
     // `shieldcortex approve <hash>` in a terminal gets exactly one pass for
@@ -4485,7 +4430,7 @@ process.stdin.on('end', async () => {
       }
     }
     const oneShotUsable = !readOrigin || readApprovalHash !== undefined;
-    if (approvals && oneShotUsable && !alwaysBlock) {
+    if (approvals && oneShotUsable) {
       try {
         const spent = approvals.consumeApproval(toolName, toolInput, readOrigin ? { hash: readApprovalHash } : {});
         if (spent) {
@@ -4515,7 +4460,7 @@ process.stdin.on('end', async () => {
     // The origin is computed HERE, from this hook's own context — the harness
     // payload's cwd (realpath-canonicalised) and the tool name — and never
     // from tool input, which the agent controls.
-    if (retryPlane && !alwaysBlock) {
+    if (retryPlane) {
       try {
         const spentRetry = retryPlane.mod.consumeRetryGrant(
           {
@@ -4587,8 +4532,7 @@ process.stdin.on('end', async () => {
     // #509 r5: the broker cannot pre-clear the self-protection floor either;
     // only a human answer releases a write to the guard's own state. Nor
     // (#1005) a prompt-only verdict: it falls through to the prompt as a hold.
-    // #853: nor an always-block verdict (`alwaysBlock` includes `selfProtected`).
-    if (brokered?.outcome === 'pre_clear' && !unscannedBlock && !alwaysBlock && !promptOnly && !readOrigin) {
+    if (brokered?.outcome === 'pre_clear' && !unscannedBlock && !selfProtected && !promptOnly && !readOrigin) {
       const brokerAudit = safeBrokerAudit(brokered.audit);
       writeAuditEntry(safeToolName(toolName), safeAllowAuditVerdict(verdict, 'approved'), redactedAuditArgs(toolName, toolInput), 'require_approval', 'approved', { ...baseExtra, ...(brokerAudit ? { broker: brokerAudit } : {}) });
       console.error(`[shieldcortex] approval broker PRE-CLEARED ${safeToolName(toolName)}: ${safeDiagnosticReason(brokered.reason)} [${safeSignalList(verdict.signals).join(', ')}]`);
@@ -4606,7 +4550,7 @@ process.stdin.on('end', async () => {
     // #509: the pending record mints this attempt's reach correlation id; the
     // request row below carries it and the human's answer binds to it.
     let reachAttemptId;
-    if (approvals && !noPromptSurfaceForHold && oneShotUsable && !alwaysBlock) {
+    if (approvals && !noPromptSurfaceForHold && oneShotUsable) {
       try {
         const pending = approvals.recordPending({
           tool: toolName,
@@ -4623,12 +4567,7 @@ process.stdin.on('end', async () => {
 
     const displayVerdict = safeApprovalVerdict(verdict);
     let message = `ShieldCortex Action Guard: ${displayVerdict.reason} [${displayVerdict.signals.join(', ')}]`;
-    if (alwaysBlock) {
-      console.error(
-        `[shieldcortex] action-guard: ${safeToolName(toolName)} is in the always-block category — no one-shot approval, retry grant or card can release it; only a policy edit by the owner changes this.`,
-      );
-    }
-    if (approvals && !noPromptSurfaceForHold && !alwaysBlock) {
+    if (approvals && !noPromptSurfaceForHold) {
       let fullHash;
       try {
         // An unbindable read-origin card has no hash: no approve line, no ping.
@@ -4695,11 +4634,7 @@ process.stdin.on('end', async () => {
       toolName,
       // #874: an advisory host reaches here only through the self-protection
       // floor (or an unscanned call); the flag lets the denial say which.
-      {
-        ...verdict,
-        ...(!cfg.enforce && alwaysBlock && !unscannedBlock ? { advisoryFloor: true } : {}),
-        ...(alwaysBlock ? { alwaysBlock: true } : {}),
-      },
+      !cfg.enforce && selfProtected && !unscannedBlock ? { ...verdict, advisoryFloor: true } : verdict,
       toolInput,
       permissionMode,
       'require_approval',
@@ -4708,13 +4643,13 @@ process.stdin.on('end', async () => {
       notifyForRoute,
       baseExtra,
       retryCtx,
-      // #853: only the real dangerous tier may hold. `approvable` is the
-      // ruling's approvable category: not the self-protection floor and not
-      // an unscanned call (both always-block). #959 B1: main's prompt-only and
-      // read-origin exclusions apply here too — neither may be cleared by an
-      // approval route, so neither is approvable and both keep main's deny.
+      // #853: only the real dangerous tier may hold. `approvable` leaves out
+      // the self-protection floor, an unscanned call and the signals no held
+      // card may release. #959 B1: main's prompt-only and read-origin
+      // exclusions apply here too — neither may be cleared by an approval
+      // route, so neither is approvable and both keep main's deny.
       {
-        approvable: !alwaysBlock && !unscannedBlock && !notHoldableSignal && !promptOnly && !readOrigin,
+        approvable: !selfProtected && !unscannedBlock && !notHoldableSignal && !promptOnly && !readOrigin,
         cardRouteConfigured: await approvalCardRouteConfigured(cfg.notify, notifyForRoute),
         hashToolCall: approvals && typeof approvals.hashToolCall === 'function' ? approvals.hashToolCall : null,
         cwd: retryOriginCwd ?? (typeof hookData.cwd === 'string' ? resolve(hookData.cwd) : undefined),

@@ -1321,16 +1321,6 @@ function isSelfProtectionVerdict(signals: readonly string[] | undefined): boolea
   return Array.isArray(signals) && signals.some(s => SELF_PROTECTION_SIGNALS.includes(s));
 }
 
-/** #853 ruling §1 (issuecomment-6313152247) ALWAYS-BLOCK signals the
- *  classifier rates dangerous — kept verbatim with the Claude Code hook's
- *  RULING_ALWAYS_BLOCK_SIGNALS (pinned by enforcement-surface-parity). */
-export const RULING_ALWAYS_BLOCK_SIGNALS: readonly string[] = ['secret-egress', 'secret-egress-fold', 'modify-network-firewall'];
-
-function isAlwaysBlockVerdict(signals: readonly string[] | undefined): boolean {
-  return isSelfProtectionVerdict(signals)
-    || (Array.isArray(signals) && signals.some(s => RULING_ALWAYS_BLOCK_SIGNALS.includes(s)));
-}
-
 // #1005 (Case's review of #1088): the prompt-only signals. DUPLICATED from
 // tool-action-guard.ts `GUARD_PROMPT_ONLY_SIGNALS`; held equal by
 // enforcement-surface-parity. A verdict carrying one is released only by a
@@ -3341,26 +3331,6 @@ export function createInterceptor(
     // pre-clear and the broker's timeout auto-approve below. Unlike the floor,
     // advisory, shadow and the failure policy keep their documented meaning.
     const selfProtected = isSelfProtectionVerdict(v.signals);
-    // #853 ruling §1: ALWAYS-BLOCK — with the guard enabled (a disabled guard
-    // returned early above), deny now in every posture and mode. No
-    // allowlist, shadow, advisory, broker, card or approver releases it;
-    // "only a policy edit by the owner changes this". Parity with the hook.
-    // #959 refresh: written through main's #1273 `denyWithAudit` (guarded row,
-    // fixed denial on failure), with `baseOf()` (the unattended floor builds
-    // no `base` up front) and `rowCall` (#1259 value-free projection).
-    if (isAlwaysBlockVerdict(v.signals)) {
-      // The unattended self-protection floor is already final: every release
-      // exit below skips it and the no-approver branch denies it whatever the
-      // failure policy says. It keeps main's #1273 path, row and reason.
-      if (!unattendedFloor) {
-        denyWithAudit({
-          call: rowCall, label: 'action-guard always-block',
-          row: () => ({ ...baseOf(), action: 'require_approval', outcome: 'auto_denied' }),
-          after: () => log.warn(`[shieldcortex] action-guard DENIED ${context.toolName}: always-block — no approval, grant or card can release it [${v.signals.join(', ')}]`),
-          denial: () => `ShieldCortex: tool call blocked — always-block action (${v.signals.join(', ')}); only a policy edit by the owner changes this`,
-        });
-      }
-    }
     const promptOnly = isPromptOnlyVerdict(v.signals);
     // read-secret-file (Option B): a read-origin credential card is released
     // only by a human answer, exactly like a prompt-only verdict here.

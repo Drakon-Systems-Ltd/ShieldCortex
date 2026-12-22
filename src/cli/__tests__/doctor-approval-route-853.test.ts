@@ -55,7 +55,7 @@ describe('doctor: approval route (#853)', () => {
     const r = await check();
     expect(r.status).toBe('fail');
     expect(r.message).toMatch(/approvals have no route/);
-    expect(r.message).toMatch(/ADVISORY/);
+    expect(r.message).toMatch(/denied/);
   });
 
   it('#853 Option A: a usable webhook IS a card route — denied with the card, not advisory', async () => {
