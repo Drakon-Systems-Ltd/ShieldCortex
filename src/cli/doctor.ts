@@ -8831,9 +8831,9 @@ export async function checkHookTimeouts(lookups: DoctorSettingsRowLookups = {}):
 
 // ── Check: approval route (#853) ──────────────────────────
 /**
- * #853 ruling (issuecomment-6313152247 §3): under enforce, a headless session
- * whose approvals have NO card route treats approvable calls as ADVISORY —
- * allowed and logged, not held — and doctor must say so in red. With a card
+ * #853 ruling §3 as amended (issuecomment-7940762260): under enforce, a headless
+ * session whose approvals have NO card route has its approvable calls DENIED,
+ * never silently, and doctor must say so in red. With a card
  * route, a hook timeout too short to hold safely means those calls are
  * denied instead of held; that is a warning.
  */
@@ -8865,7 +8865,7 @@ export async function checkApprovalRoute(): Promise<CheckResult> {
       return {
         label,
         status: 'fail',
-        message: 'approvals have no route — under enforce, headless sessions run approvable calls as ADVISORY (allowed and logged, not held)',
+        message: 'approvals have no route — under enforce, headless approvable calls are denied (with the reason and an audit row), because nobody can be asked',
         fix: 'Configure an approval-card route: set actionGuard.notify.enabled to true and either actionGuard.notify.openclaw to true (with a reachable `openclaw` gateway) or a valid actionGuard.notify.webhookUrl',
       };
     }

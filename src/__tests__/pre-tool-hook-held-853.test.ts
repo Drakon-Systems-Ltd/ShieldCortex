@@ -14,8 +14,9 @@
  *   - one card per action identity: a concurrent identical call and a call
  *     right after a Deny get NO second card;
  *   - no hold without a usable harness timeout — honest denial, no card;
- *   - NO card route under enforce → advisory (allow + log), never a
- *     `denied_no_prompt_surface`; always-block still denies (ruling §1/§3);
+ *   - NO card route under enforce → `deny` that says no route is configured and
+ *     nothing ran, with a `denied_no_prompt_surface` row carrying
+ *     `hold.state: no-card-route` (ruling §3 as amended, issuecomment-7940762260);
  *   - an interactive session still gets `ask`, no card;
  *   - Option A: a usable webhook (Telegram bridge) carrying the #815 card is a
  *     card route — headless approvable calls are DENIED with the card, never
@@ -338,20 +339,30 @@ describe('#853 Plane A — the hook holds the original call under one card', () 
     expect(cardParams()).toHaveLength(0);
   }, 40_000);
 
-  it('ruling §3: enforce + headless + NO card route is ADVISORY — allowed and logged, never denied', () => {
-    writeConfig({ openclaw: false });
-    for (const mode of ['bypassPermissions', 'dontAsk']) {
-      const r = runHook(DANGEROUS, mode);
-      // Advisory emits no decision: the harness's own permission rules apply.
-      expect(r.decision).toBeUndefined();
-      expect(r.stderr).toMatch(/NO card route/);
-    }
+  /** Ruling §3 as amended: the denial is never a silent one. */
+  function expectNoRouteDenial(r: HookResult): void {
+    expect(r.decision).toBe('deny');
+    expect(r.reason).toMatch(/Approval was needed, but no approval route is configured on this host/);
+    expect(r.reason).toMatch(/Nothing ran/);
+  }
+  /** `count` audited no-route denials, and nothing let through. */
+  function expectNoRouteRows(count: number): void {
+    const denied = auditRows().filter((x) => x.outcome === 'denied_no_prompt_surface');
+    expect(denied).toHaveLength(count);
+    expect(denied.every((x) => (x.hold as Row | undefined)?.state === 'no-card-route')).toBe(true);
+    expect(outcomes()).not.toContain('warned');
+    expect(outcomes()).not.toContain('approved');
     expect(cardParams()).toHaveLength(0);
-    const rows = auditRows();
-    expect(rows.map((x) => x.outcome)).toEqual(expect.arrayContaining(['warned']));
-    expect(rows.map((x) => x.outcome)).not.toContain('denied_no_prompt_surface');
-    expect(rows.filter((x) => x.outcome === 'warned').every((x) => (x.hold as Row | undefined)?.state === 'no-card-route')).toBe(true);
-    expect(denialRows().map((x) => x.outcome)).not.toContain('denied_no_prompt_surface');
+  }
+
+  it('ruling §3 (amended): enforce + headless + NO card route is DENIED — with the reason and an audit row', () => {
+    writeConfig({ openclaw: false });
+    for (const mode of ['bypassPermissions', 'dontAsk']) expectNoRouteDenial(runHook(DANGEROUS, mode));
+    expectNoRouteRows(2);
+    // Each denial logs its decision row, then a notify-status row under the same action id.
+    const denials = denialRows();
+    expect(new Set(denials.map((x) => x.actionId)).size).toBe(2);
+    expect(denials.every((x) => x.outcome === 'denied_no_prompt_surface')).toBe(true);
   }, 60_000);
 
   // ── #853 Option A: a webhook (Telegram bridge) carrying the #815 card IS a
@@ -406,38 +417,29 @@ describe('#853 Plane A — the hook holds the original call under one card', () 
     expect(r.stderr).not.toMatch(/NO card route/);
   }, 40_000);
 
-  it('Option A: truly unrouted (notify on, no openclaw, no webhook) stays ADVISORY — allow + audit (#853 §3)', () => {
+  it('Option A: truly unrouted (notify on, no openclaw, no webhook) is DENIED and audited (#853 §3 as amended)', () => {
     writeConfig({ openclaw: false });
-    const r = runHook(DANGEROUS, 'bypassPermissions');
-    expect(r.decision).toBeUndefined();
-    expect(r.stderr).toMatch(/NO card route/);
-    expect(cardParams()).toHaveLength(0);
-    const warned = auditRows().filter((x) => x.outcome === 'warned');
-    expect(warned.length).toBeGreaterThanOrEqual(1);
-    expect(warned.every((x) => (x.hold as Row | undefined)?.state === 'no-card-route')).toBe(true);
-    expect(outcomes()).not.toContain('denied_no_prompt_surface');
+    expectNoRouteDenial(runHook(DANGEROUS, 'bypassPermissions'));
+    expectNoRouteRows(1);
   }, 40_000);
 
-  it('Option A: a webhookUrl that can never deliver (rejected by normalisation) is NOT a route — advisory', () => {
+  it('Option A: a webhookUrl that can never deliver (rejected by normalisation) is NOT a route — denied as no route', () => {
     // Mere configuration is not a route: ftp:// and credentialed URLs are
     // refused by normaliseWebhookUrl, so no card could ever reach anyone.
     for (const bad of ['ftp://example.invalid/hook', 'https://user:pw@example.invalid/hook']) {
       writeConfig({ openclaw: false, webhookUrl: bad });
-      const r = runHook(DANGEROUS, 'bypassPermissions');
-      expect(r.decision).toBeUndefined();
-      expect(r.stderr).toMatch(/NO card route/);
+      expectNoRouteDenial(runHook(DANGEROUS, 'bypassPermissions'));
     }
-    expect(outcomes()).not.toContain('denied_no_prompt_surface');
+    expectNoRouteRows(2);
   }, 60_000);
 
-  it('Option A: notify disabled with a webhook configured is truly unrouted — advisory', () => {
+  it('Option A: notify disabled with a webhook configured is truly unrouted — denied as no route', () => {
     writeFileSync(
       join(home, '.shieldcortex', 'config.json'),
       JSON.stringify({ actionGuard: { enabled: true, enforce: true, notify: { enabled: false, webhookUrl: 'https://example.invalid/hook' } } }),
     );
-    const r = runHook(DANGEROUS, 'bypassPermissions');
-    expect(r.decision).toBeUndefined();
-    expect(r.stderr).toMatch(/NO card route/);
+    expectNoRouteDenial(runHook(DANGEROUS, 'bypassPermissions'));
+    expectNoRouteRows(1);
   }, 40_000);
 
   it('Option A: always-block still DENIES on a webhook-only route (never held, never advisory)', () => {
