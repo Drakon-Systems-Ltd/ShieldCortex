@@ -137,6 +137,12 @@ interface WorkerHandle {
    * is true has no exit left to clear it, because `exit` fires once.
    */
   exited: boolean;
+  /**
+   * This thread has answered an embed with a vector, so its model is loaded
+   * and working. `ready` says only that the thread is listening: a worker
+   * whose model cannot be loaded is ready too, and fails every request.
+   */
+  embedded: boolean;
   pending: Map<number, PendingRequest>;
 }
 
@@ -400,6 +406,7 @@ function ensureWorker(): WorkerHandle {
     ready: false,
     retiredReason: null,
     exited: false,
+    embedded: false,
     pending: new Map(),
   };
   current = handle;
@@ -419,6 +426,8 @@ function ensureWorker(): WorkerHandle {
     handle.pending.delete(msg.id);
     clearTimeout(p.timer);
     if (msg.ok) {
+      // Only an embed reply carries data; load and ping replies do not.
+      if (msg.data !== undefined) handle.embedded = true;
       p.resolve(msg.data);
     } else {
       p.reject(new Error(msg.error || 'Worker error'));
@@ -614,6 +623,22 @@ export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
  */
 export function isModelLoaded(): boolean {
   return current !== null && current.ready;
+}
+
+/**
+ * True when the live worker has already produced an embedding.
+ *
+ * Stronger than {@link isModelLoaded}, which is true for any worker that is
+ * up, including one that cannot load a model. For a caller deciding whether
+ * embeds still in flight are worth waiting for: `remember` asks this before it
+ * disposes (#1204), so it waits for a vector only when this worker has shown
+ * it can make one.
+ *
+ * Read from here, not from the `./index.js` barrel, like the disposal
+ * classifier above.
+ */
+export function hasWorkingModel(): boolean {
+  return current !== null && current.embedded;
 }
 
 /**
