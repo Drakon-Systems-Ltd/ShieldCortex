@@ -87,6 +87,51 @@ describe('inspect verbs are allowed', () => {
   });
 });
 
+describe('an inspect verb that carries `data` is refused, not read', () => {
+  const TEXT = 'harmless words';
+
+  it.each(INSPECT.flatMap((a): Array<[string, string]> => [[a, a], [` ${a.toUpperCase()} `, a]]))(
+    '%j with data',
+    (action, verb) => {
+      const args = { action, session_id: ID, data: TEXT };
+      expectRejected(args);
+      const v = evaluateToolCall(TOOL, args);
+      expect(v.signals).toEqual(['invalid-tool-input']);
+      expect(v.reason).toContain(`Hermes process_manage ${verb} takes no input`);
+      expect(v.reason).not.toContain(TEXT);
+    },
+  );
+
+  it.each(INSPECT)('%s with whitespace-only data is refused too', (action) => {
+    expectRejected({ action, session_id: ID, data: '\n' });
+  });
+
+  it.each(INSPECT)('%s with empty data is still a read', (action) => {
+    const v = evaluateToolCall(TOOL, { action, session_id: ID, data: '' });
+    expect(v).toMatchObject({ decision: 'allow', severity: 'benign' });
+    expect(v.signals).toEqual(['hermes-process-inspect']);
+  });
+
+  it.each(INSPECT)('%s with data and an undeclared field is still invalid input', (action) => {
+    const args = { action, session_id: ID, data: TEXT, someFutureField: 1 };
+    expectRejected(args);
+    expect(evaluateToolCall(TOOL, args).signals).toEqual(['invalid-tool-input', 'unknown-keys']);
+  });
+
+  it.each<[string, Record<string, unknown>]>([['missing', {}], ['unknown', { action: 'explode' }]])(
+    'a %s action with data is refused, never a read',
+    (_label, rest) => {
+      const args = { ...rest, session_id: ID, data: TEXT };
+      expectRejected(args);
+      expect(evaluateToolCall(TOOL, args).signals).toEqual(['invalid-tool-input', 'hermes-process-unknown-action']);
+    },
+  );
+
+  it('a declared field the verb does not use is still accepted', () => {
+    expect(evaluateToolCall(TOOL, { action: 'list', timeout: 5 }).decision).toBe('allow');
+  });
+});
+
 describe('verbs that change a running command need approval', () => {
   const PAYLOADS: Record<string, unknown>[] = [
     {}, { session_id: ID }, { session_id: ID, data: 'y' }, { session_id: ID, data: '' },

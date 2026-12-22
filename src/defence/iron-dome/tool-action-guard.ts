@@ -9241,6 +9241,11 @@ interface ProcessControlPlane {
   inspect: ReadonlyMap<string, string>;
   mutate: ReadonlyMap<string, string>;
   payloadKeys: readonly string[];
+  /**
+   * When true, an inspect verb that carries a payload is refused as invalid
+   * input: the host gives the payload no meaning there, so it is not a read.
+   */
+  inspectTakesNoPayload?: boolean;
   signals: { inspect: string; mutate: string; unknownAction: string };
 }
 
@@ -9277,6 +9282,8 @@ const HERMES_PROCESS_MANAGE_PLANE: ProcessControlPlane = {
     ['handoff', 'hand a running command over to the parent agent'],
   ]),
   payloadKeys: ['data'],
+  // The host reads `data` for `write`, `submit` and `handoff` only.
+  inspectTakesNoPayload: true,
   signals: {
     inspect: 'hermes-process-inspect',
     mutate: 'hermes-process-mutate',
@@ -9372,6 +9379,18 @@ function processControlVerdict(plane: ProcessControlPlane, args: Record<string, 
   const action = processControlAction(args);
 
   const inspect = action ? plane.inspect.get(action) : undefined;
+  if (inspect && plane.inspectTakesNoPayload
+    && plane.payloadKeys.some(k => typeof args[k] === 'string' && args[k] !== '')) {
+    // `action` is a reviewed verb here, so naming it is safe; the payload is not echoed.
+    return verdict(
+      'require_approval',
+      'dangerous',
+      'exec',
+      'invalid_tool_input',
+      `tool input rejected: ${plane.label} ${action} takes no input, but this call carries some`,
+      ['invalid-tool-input'],
+    );
+  }
   if (inspect) {
     return verdict(
       'allow',
