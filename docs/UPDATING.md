@@ -415,6 +415,22 @@ To recover:
 - `actionGuard.enabled:false` turns the guard off while the hook can still start, unless a policy lock pins it on. It does not help while the hook cannot start.
 - Do not delete the entry: while another ShieldCortex hook remains in the file, `update` and `repair` add it back.
 
+<a id="held-calls-and-the-hook-timeout"></a>
+
+### Held calls and the hook timeout
+
+A Claude Code session that cannot show a prompt can hold a call while you answer its approval card, then run that same call once if you approve it. If you deny it, or do not answer in time, it is refused. Holding needs a longer PreToolUse timeout, so setup writes one only where a call can be held. All of these must be true:
+
+- Action Guard is on and enforcing. Watch only and "enforce when ready" do not count.
+- `actionGuard.notify.enabled` and `actionGuard.notify.openclaw` are both `true`, and the `openclaw` binary is installed. A webhook can tell you about a call but cannot carry your answer back to it, so it does not count.
+- The host is Linux.
+
+There, setup writes `actionGuard.holdSeconds` + 15 seconds: 135 by default, for a 120-second hold. `holdSeconds` can be 30 to 600. Everywhere else the timeout stays 30 seconds and nothing is held. `onFailure: "block"` is written in both cases.
+
+- **What it costs.** On a host with the longer timeout, a hook that hangs can stall a tool call for up to that timeout (135 seconds by default, 615 at most) before Claude Code blocks it. With 30 seconds, the stall ends at 30.
+- **If you meet the conditions later,** re-run `shieldcortex setup claude` (`update` and `repair` do the same). Nothing changes the timeout while Claude Code is running. Until then those calls are denied, and `shieldcortex doctor` says holding needs setup to be re-run.
+- **If you stop meeting them,** a longer timeout is left as it is. Doctor mentions it; lower it by hand if you want the shorter stall.
+
 ## Doctor and the host table
 
 `shieldcortex doctor` prints the same host table — `memory + tool gate` or `memory only — not a gate` per host. It shows the live Guard posture for Claude Code and OpenClaw; for Hermes the host-table row only reports whether the plugin copy is present. Separate info-only runtime-posture rows (5.5+, see `shieldcortex policy-evidence`) report what each runtime's own self-report says, Hermes included. It will not print “protected” for a host that cannot deny.

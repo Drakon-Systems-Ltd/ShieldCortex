@@ -85,7 +85,6 @@ describe('action-guard hook install (PreToolUse)', () => {
     } else {
       expect(command).toBe('shieldcortex hook pre-tool');
     }
-    // #959-REFRESH-QUESTION: #853 expected 135 (requiredPreToolTimeoutSeconds()); main's 30 is kept, see settings-hooks.ts.
     // Fail closed on hook failure or timeout; 30 s covers a cold start under load.
     expect(entry.hooks?.[0]?.timeout).toBe(30);
     expect(entry.hooks?.[0]?.onFailure).toBe('block');

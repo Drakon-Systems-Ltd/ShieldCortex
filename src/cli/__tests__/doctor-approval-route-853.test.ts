@@ -4,9 +4,9 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 
 /**
- * #853 ruling (issuecomment-6313152247 §3): under enforce, headless approvable
- * calls with no card route run as ADVISORY, and doctor must say "approvals
- * have no route" in red. With a route, a hook timeout too short to hold is a
+ * #853 ruling §3 as amended (issuecomment-7940762260): under enforce, headless
+ * approvable calls with no card route are DENIED, and doctor must say
+ * "approvals have no route" in red. With a route, a hook timeout too short to hold is a
  * warning (those calls are denied, not held).
  */
 describe('doctor: approval route (#853)', () => {
@@ -22,6 +22,8 @@ describe('doctor: approval route (#853)', () => {
     process.env.USERPROFILE = tmpHome;
     process.env.SHIELDCORTEX_CONFIG_DIR = tmpScDir;
     delete process.env.CLAUDE_PROJECT_DIR;
+    process.env.SHIELDCORTEX_OPENCLAW_BIN = path.join(tmpHome, 'fake-openclaw');
+    fs.writeFileSync(process.env.SHIELDCORTEX_OPENCLAW_BIN, '');
     jest.resetModules();
   });
 
@@ -103,8 +105,29 @@ describe('doctor: approval route (#853)', () => {
     writePreToolTimeout(10);
     const r = await check();
     expect(r.status).toBe('warn');
+    if (process.platform !== 'linux') return; // the platform row above answers first
     expect(r.message).toMatch(/too short to hold/);
     expect(r.fix).toMatch(/135s/);
+  });
+
+  it('a card route with no openclaw binary warns, and does not blame the timeout', async () => {
+    delete process.env.SHIELDCORTEX_OPENCLAW_BIN;
+    if (['/usr/local/bin/openclaw', '/opt/homebrew/bin/openclaw'].some((p) => fs.existsSync(p))) return;
+    writeGuard({ enabled: true, enforce: true, notify: { enabled: true, openclaw: true } });
+    writePreToolTimeout(30);
+    const r = await check();
+    expect(r.status).toBe('warn');
+    expect(r.message).toMatch(/no `openclaw` binary was found/);
+    expect(r.message).not.toMatch(/too short/);
+  });
+
+  it('enforce when ready is not told to re-run setup, which would not raise the timeout', async () => {
+    writeGuard({ enabled: true, enforce: true, readinessGate: true, notify: { enabled: true, openclaw: true } });
+    writePreToolTimeout(30);
+    const r = await check();
+    expect(r.status).toBe('info');
+    expect(r.message).toMatch(/enforce when ready/);
+    expect(r.fix).toBeUndefined();
   });
 
   it('advisory posture and guard-off are informational, not red', async () => {

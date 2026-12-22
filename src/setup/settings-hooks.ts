@@ -9,6 +9,7 @@ import path from 'path';
 import { getAutoMemoryEnableConfig, setAutoMemoryEnableConfig } from '../cloud/config.js';
 import { BACKUP_SUFFIX, readJsonConfigOrAbort, writeJsonFileContained } from './json-config.js';
 import { withOwnConfigWrite } from '../audit/agent-config-watch-own-write.js';
+import { expectedPreToolTimeoutSeconds } from '../defence/iron-dome/hold-eligibility.js';
 import {
   resolveHookBinary,
   needsAbsolutePathRepair,
@@ -257,18 +258,10 @@ const CORTEX_HOOKS: Record<string, HookEntry> = {
     // call. 30 s leaves that path wide headroom while still bounding how long
     // a stuck hook can hold the agent.
     //
-    // #853 intent: the timeout is sized for a HELD call — an approval card the
-    // owner answers while the hook keeps the original call pending. The hook
-    // reads this value back and holds only within it (minus a margin), so a
-    // timeout below this just makes the hold shorter or impossible, never
-    // lets the harness kill a hold (which would run the call, #884 C2).
-    // #959-REFRESH-QUESTION: #853 set this timeout to requiredPreToolTimeoutSeconds()
-    // (135 s with the default holdSeconds) so a held call fits inside it; main
-    // set 30 s with onFailure "block" to bound how
-    // long a stuck hook can stall the agent. Main's 30 s is kept: with it the
-    // hook's hold window is 0, so headless approvable calls are DENIED, not
-    // held (fail-safe), and `doctor` reports the timeout as too short to hold.
-    // Raising it to 135 s (keeping onFailure "block") is a policy decision.
+    // An install that can HOLD a call for the owner's card (#853) needs
+    // longer: canonicalHookTimeouts raises this one value there, and only
+    // there. The hook reads the installed value back and holds only within
+    // it, so 30 s means approvable headless calls are denied, never held.
     matcher: '*',
     hooks: [{ type: 'command', command: 'shieldcortex hook pre-tool', timeout: 30, onFailure: 'block' }],
   },
@@ -294,6 +287,19 @@ export const CANONICAL_HOOK_TIMEOUTS: Readonly<Record<string, number>> = Object.
     ]),
   ),
 );
+
+/**
+ * The timeouts one install should carry: CANONICAL_HOOK_TIMEOUTS, except that
+ * PreToolUse is `actionGuard.holdSeconds + 15` where a call can be held (#853
+ * hold-time ruling; see hold-eligibility.ts). Fresh installs, the timeout
+ * reconcile and doctor all use this. `ownState` false means another home's
+ * settings: this process's config says nothing about it, so it gets the
+ * standard values.
+ */
+export function canonicalHookTimeouts(options: { ownState: boolean }): Readonly<Record<string, number>> {
+  if (!options.ownState) return CANONICAL_HOOK_TIMEOUTS;
+  return { ...CANONICAL_HOOK_TIMEOUTS, PreToolUse: expectedPreToolTimeoutSeconds(CANONICAL_HOOK_TIMEOUTS.PreToolUse!) };
+}
 
 /**
  * Canonical `onFailure` for each ShieldCortex hook that sets one. Used by
@@ -615,14 +621,18 @@ function migrateNpxHooks(settings: Record<string, any>, frozen: ReadonlySet<unkn
  * pre-#43 hand-edited 2 s UserPromptSubmit) and tells them to re-run
  * `shieldcortex install` to fix it. Without this reconciliation the install
  * step was a lie — it only added missing hooks. Now it also bumps timeouts
- * on existing shieldcortex entries to match the canonical values declared
- * alongside CORTEX_HOOKS.
+ * on existing shieldcortex entries to match the canonical values for this
+ * install (canonicalHookTimeouts). It never lowers a longer one.
  */
-function reconcileHookTimeouts(settings: Record<string, any>, frozen: ReadonlySet<unknown>): number {
+function reconcileHookTimeouts(
+  settings: Record<string, any>,
+  frozen: ReadonlySet<unknown>,
+  timeouts: Readonly<Record<string, number>>,
+): number {
   let updated = 0;
   if (!settings.hooks) return 0;
 
-  for (const [eventName, expectedTimeout] of Object.entries(CANONICAL_HOOK_TIMEOUTS)) {
+  for (const [eventName, expectedTimeout] of Object.entries(timeouts)) {
     if (!expectedTimeout) continue;
     const entries = settings.hooks[eventName];
     if (!Array.isArray(entries)) continue;
@@ -742,7 +752,8 @@ export function setupHooks(target: ClaudeSettingsTarget, options?: HookOptInOpti
 
   // Second: reconcile timeouts on existing shieldcortex entries so doctor's
   // "re-run install to restore canonical timeouts" suggestion actually works.
-  const timeoutsUpdated = reconcileHookTimeouts(settings, frozen);
+  const timeouts = canonicalHookTimeouts(target);
+  const timeoutsUpdated = reconcileHookTimeouts(settings, frozen, timeouts);
   // Third: the same for onFailure, so an install written before the field
   // existed fails closed after `setup` / `update` like a fresh one.
   const failurePoliciesUpdated = reconcileHookFailurePolicy(settings, frozen);
@@ -823,7 +834,8 @@ export function setupHooks(target: ClaudeSettingsTarget, options?: HookOptInOpti
       }
     }
     if (!configured) {
-      settings.hooks[name].push(withAbsoluteCommand(entry, hookBinary));
+      const sized = { ...entry, hooks: entry.hooks.map((h) => ({ ...h, timeout: timeouts[name] })) };
+      settings.hooks[name].push(withAbsoluteCommand(sized, hookBinary));
       added++;
       console.log(`  + Hook: ${name}`);
     } else {

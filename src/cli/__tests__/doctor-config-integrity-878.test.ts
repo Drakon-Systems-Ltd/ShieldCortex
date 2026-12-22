@@ -158,7 +158,9 @@ const RUN: Record<string, (doctor: Doctor) => Promise<unknown>> = {
   checkActionGuard: (d) => d.checkActionGuard(),
   checkRuntimePosture: (d) => d.checkRuntimePosture(),
   checkActionGuardReadiness: (d) => d.checkActionGuardReadiness(),
-  // #853: reads the enforced actionGuard view (integrity + policy lock).
+  // #853: both read the enforced actionGuard view (integrity + policy lock);
+  // the timeout row needs it to know this install's expected PreToolUse value.
+  checkHookTimeouts: (d) => d.checkHookTimeouts(),
   checkApprovalRoute: (d) => d.checkApprovalRoute(),
   checkThreatGraph: (d) => d.checkThreatGraph(),
   // Run as on a box with no database (it returns at the prerequisite). Its
@@ -196,7 +198,6 @@ const EXEMPT: Record<string, string> = {
   checkWritePath: 'SQLite round-trip only (migrations module reaches no config reader)',
   checkSemanticCoverage: 'embedding model cache + SQLite only',
   checkHooks: 'Claude settings.json, hook-name constants and the claude binary version only',
-  checkHookTimeouts: 'hook-timeout constants only',
   checkHookFailurePolicy: 'Claude settings.json, hook onFailure constants, the claude binary version and the policy lock file only',
   checkRecallLanePin: 'process.env only',
   checkRecallRepetition: 'recall history only',
