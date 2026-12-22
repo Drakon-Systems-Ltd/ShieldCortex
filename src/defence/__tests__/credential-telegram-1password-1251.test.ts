@@ -4,9 +4,10 @@
  *
  * Before this, neither format had a provider pattern. Where a generic rule
  * covered the context (an assignment to a name ending in `TOKEN` or `SECRET`
- * or, for 1Password, an `Authorization: Bearer` header), a token was already a high finding and
- * blocked. On its own it was at most a generic low or medium `high_entropy`
- * finding, which does not block. Both now go through the ordinary
+ * or, for 1Password, an `Authorization: Bearer` header), a token was already
+ * a high finding and blocked. Where no other rule matched, it gave a generic
+ * `high_entropy` finding that does not block, or none. Both now go through the
+ * ordinary
  * provider-pattern contract: `api_key`, a named provider, `critical`, blocked
  * under the default config, redacted to `[REDACTED-api_key-<provider>]` unless
  * a wider match covers the token, in which case that match's placeholder is
