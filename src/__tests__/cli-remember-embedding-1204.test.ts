@@ -138,7 +138,10 @@ let activeRun: Promise<void> | null = null;
 const realCloudSync = await import('../cloud/sync.js');
 jest.unstable_mockModule('../cloud/sync.js', () => ({
   ...realCloudSync,
-  flushPendingCloudSync: () => cloudDrain,
+  flushPendingCloudSync: () => {
+    events.push('drain-started');
+    return cloudDrain;
+  },
 }));
 
 const { handleRememberCommand } = await import('../cli/remember.js');
@@ -351,9 +354,12 @@ describe('#1204 remember leaves a usable vector behind', () => {
 
     const { run } = await startHoldingRowEmbed('sc1204 synthetic overlap', 'synthetic note with a slow drain and a stuck embed');
     expect(await runUntilExitOrParked()).toBe('parked');
-    // The drain ends at 4 s. The embed is never answered, so only its own
-    // bound can end the wait: at 5 s if it started with the drain, at 9 s if
-    // it started after it.
+    // The clock has not moved and the drain is already under way, so it did
+    // not wait for the embedding.
+    expect(events).toContain('drain-started');
+    // Nor the other way round. The drain ends at 4 s and the embed is never
+    // answered, so only its own bound can end the wait: at 5 s if it started
+    // with the drain, at 9 s if it started after it.
     await jest.advanceTimersByTimeAsync(4000);
     releaseDrain!();
     expect({ state: await runUntilExitOrParked(), terminations: terminateEvents() })
