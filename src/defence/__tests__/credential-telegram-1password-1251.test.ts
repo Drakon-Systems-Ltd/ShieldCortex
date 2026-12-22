@@ -3,8 +3,8 @@
  * service-account tokens.
  *
  * Before this, neither format had a provider pattern. Where a generic rule
- * covered the context (an assignment to a name ending in `TOKEN` or `SECRET`,
- * an `Authorization: Bearer` header), a token was already a high finding and
+ * covered the context (an assignment to a name ending in `TOKEN` or `SECRET`
+ * or, for 1Password, an `Authorization: Bearer` header), a token was already a high finding and
  * blocked. On its own it was at most a generic low or medium `high_entropy`
  * finding, which does not block. Both now go through the ordinary
  * provider-pattern contract: `api_key`, a named provider, `critical`, blocked

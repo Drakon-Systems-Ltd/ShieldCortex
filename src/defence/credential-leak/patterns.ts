@@ -370,8 +370,8 @@ export const API_KEY_PATTERNS: CredentialPattern[] = [
   // and SDKs to every vault the service account can read. Issued tokens run to
   // several hundred characters; 250 characters after `eyJ` is a heuristic
   // floor. A line-wrapped token can be rebuilt by the separator-collapsed pass,
-  // which, as for every open-ended key pattern, can take in following text up
-  // to the last word that reads as key material (`build42`). No left boundary:
+  // which, as for every open-ended key pattern, can take in following text such
+  // as a label (`build42`) or a short word (`ok`). No left boundary:
   // it would lose a wrapped token that follows a word, because the collapsed
   // view glues the two together, and a token after an escaped newline in raw
   // JSON. The cost is that `devops_eyJ…` is named too.
