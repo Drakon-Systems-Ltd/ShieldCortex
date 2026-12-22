@@ -9234,6 +9234,63 @@ const OPENCLAW_PROCESS_MUTATE: ReadonlyMap<string, string> = new Map([
  */
 const OPENCLAW_PROCESS_PAYLOAD_KEYS = ['data', 'text', 'literal'] as const;
 
+/** One host's process-control tool, as `processControlVerdict` reads it. */
+interface ProcessControlPlane {
+  /** How the reasons name the tool. */
+  label: string;
+  inspect: ReadonlyMap<string, string>;
+  mutate: ReadonlyMap<string, string>;
+  payloadKeys: readonly string[];
+  /**
+   * When true, an inspect verb that carries a payload is refused as invalid
+   * input: the host gives the payload no meaning there, so it is not a read.
+   */
+  inspectTakesNoPayload?: boolean;
+  signals: { inspect: string; mutate: string; unknownAction: string };
+}
+
+const OPENCLAW_PROCESS_PLANE: ProcessControlPlane = {
+  label: 'OpenClaw process',
+  inspect: OPENCLAW_PROCESS_INSPECT,
+  mutate: OPENCLAW_PROCESS_MUTATE,
+  payloadKeys: OPENCLAW_PROCESS_PAYLOAD_KEYS,
+  signals: {
+    inspect: 'openclaw-process-inspect',
+    mutate: 'openclaw-process-mutate',
+    unknownAction: 'openclaw-process-unknown-action',
+  },
+};
+
+/**
+ * #1295 — Hermes `process_manage`, the same split over that host's own verbs.
+ * `handoff` moves a running command to the parent agent, so it outlives the
+ * agent that started it: a change, not a read.
+ */
+const HERMES_PROCESS_MANAGE_PLANE: ProcessControlPlane = {
+  label: 'Hermes process_manage',
+  inspect: new Map([
+    ['list', 'see what commands are running'],
+    ['poll', 'check a running command'],
+    ['log', "read a running command's output"],
+    ['wait', 'wait for a running command to finish'],
+  ]),
+  mutate: new Map([
+    ['kill', 'stop a running command'],
+    ['write', 'type into a running command'],
+    ['submit', 'submit input to a running command'],
+    ['close', "close a running command's input"],
+    ['handoff', 'hand a running command over to the parent agent'],
+  ]),
+  payloadKeys: ['data'],
+  // The host reads `data` for `write`, `submit` and `handoff` only.
+  inspectTakesNoPayload: true,
+  signals: {
+    inspect: 'hermes-process-inspect',
+    mutate: 'hermes-process-mutate',
+    unknownAction: 'hermes-process-unknown-action',
+  },
+};
+
 /**
  * The declared `action`, normalised, or null when the field is missing or is
  * not a string.
@@ -9242,24 +9299,25 @@ const OPENCLAW_PROCESS_PAYLOAD_KEYS = ['data', 'text', 'literal'] as const;
  * only ever move a spelling INTO the mutate set (no inspect verb contains a
  * separator), so the normalisation cannot turn a mutation into an allow.
  */
-function openclawProcessAction(args: Record<string, unknown>): string | null {
+function processControlAction(args: Record<string, unknown>): string | null {
   const raw = args?.action;
   if (typeof raw !== 'string') return null;
   return raw.trim().toLowerCase().replace(/_/g, '-') || null;
 }
 
 /**
- * The verdict for a native `process` call whose bag the schema already closed.
+ * What the text payload of a native process-control call (OpenClaw `process`,
+ * Hermes `process_manage`) says on its own, or null when it says nothing.
  *
- * Payload first: `data`/`text`/`literal` are scanned with the SAME catastrophic
+ * The plane's payload keys are scanned with the SAME catastrophic
  * pass the write-content path uses (`scanWriteContentPayload`) — no new
  * scanner, no new table. It runs for every verb rather than the mutating ones
  * alone, because a payload field on an inspect verb is a shape the host does
  * not send, and answering `allow` to it would rest on ShieldCortex guessing
  * which fields that host ignores.
  */
-function openclawProcessVerdict(args: Record<string, unknown>): ToolGuardVerdict {
-  for (const key of OPENCLAW_PROCESS_PAYLOAD_KEYS) {
+function processControlPayloadVerdict(plane: ProcessControlPlane, args: Record<string, unknown>): ToolGuardVerdict | null {
+  for (const key of plane.payloadKeys) {
     const payload = args[key];
     if (typeof payload !== 'string' || payload === '') continue;
     const hits = scanWriteContentPayload(payload);
@@ -9271,7 +9329,7 @@ function openclawProcessVerdict(args: Record<string, unknown>): ToolGuardVerdict
       'exec',
       'execute_command',
       buildReason(
-        `OpenClaw process ${key} payload is a catastrophic command`,
+        `${plane.label} ${key} payload is a catastrophic command`,
         signals,
         hits.catastrophic[0]?.span,
       ),
@@ -9285,7 +9343,7 @@ function openclawProcessVerdict(args: Record<string, unknown>): ToolGuardVerdict
   // self-protection floor (a write to the guard's own state or config) keeps
   // that signal, so no plane treats it as an ordinary process mutation that
   // advisory, shadow, autoApprove or a failure policy could release.
-  for (const key of OPENCLAW_PROCESS_PAYLOAD_KEYS) {
+  for (const key of plane.payloadKeys) {
     const payload = args[key];
     if (typeof payload !== 'string' || payload === '') continue;
     let inner: ToolGuardVerdict;
@@ -9296,33 +9354,55 @@ function openclawProcessVerdict(args: Record<string, unknown>): ToolGuardVerdict
     }
     const floor = (inner.signals ?? []).filter(s => GUARD_SELF_PROTECTION_SIGNALS.includes(s));
     if (floor.length === 0) continue;
-    const signals = ['openclaw-process-mutate', ...floor];
+    const signals = [plane.signals.mutate, ...floor];
     return verdict(
       'require_approval',
       'dangerous',
       'exec',
       'execute_command',
-      buildReason(`OpenClaw process ${key} payload touches the guard's own state`, floor, inner.matches?.[0]?.span),
+      buildReason(`${plane.label} ${key} payload touches the guard's own state`, floor, inner.matches?.[0]?.span),
       signals,
       (inner.matches ?? []).filter(m => floor.includes(m.signal)).map(m => ({ signal: m.signal, span: m.span })),
     );
   }
+  return null;
+}
 
-  const action = openclawProcessAction(args);
+/**
+ * The verdict for a native process-control call whose bag the schema already
+ * closed: the payload first, then the verb.
+ */
+function processControlVerdict(plane: ProcessControlPlane, args: Record<string, unknown>): ToolGuardVerdict {
+  const payload = processControlPayloadVerdict(plane, args);
+  if (payload) return payload;
 
-  const inspect = action ? OPENCLAW_PROCESS_INSPECT.get(action) : undefined;
+  const action = processControlAction(args);
+
+  const inspect = action ? plane.inspect.get(action) : undefined;
+  if (inspect && plane.inspectTakesNoPayload
+    && plane.payloadKeys.some(k => typeof args[k] === 'string' && args[k] !== '')) {
+    // `action` is a reviewed verb here, so naming it is safe; the payload is not echoed.
+    return verdict(
+      'require_approval',
+      'dangerous',
+      'exec',
+      'invalid_tool_input',
+      `tool input rejected: ${plane.label} ${action} takes no input, but this call carries some`,
+      ['invalid-tool-input'],
+    );
+  }
   if (inspect) {
     return verdict(
       'allow',
       'benign',
       'read',
       'read_file',
-      `OpenClaw process inspect (${action}) — ${inspect}; reads a running command and starts nothing`,
-      ['openclaw-process-inspect'],
+      `${plane.label} inspect (${action}) — ${inspect}; reads a running command and starts nothing`,
+      [plane.signals.inspect],
     );
   }
 
-  const mutate = action ? OPENCLAW_PROCESS_MUTATE.get(action) : undefined;
+  const mutate = action ? plane.mutate.get(action) : undefined;
   if (mutate) {
     // `exec` family / `execute_command`: the SCHEMA routes this name as read,
     // but what a `kill` does to a live process is an execution effect, and
@@ -9339,8 +9419,8 @@ function openclawProcessVerdict(args: Record<string, unknown>): ToolGuardVerdict
       'dangerous',
       'exec',
       'execute_command',
-      `OpenClaw process ${action} — ${mutate}; this changes a running command, so it needs an operator's yes`,
-      ['openclaw-process-mutate'],
+      `${plane.label} ${action} — ${mutate}; this changes a running command, so it needs an operator's yes`,
+      [plane.signals.mutate],
     );
   }
 
@@ -9356,9 +9436,9 @@ function openclawProcessVerdict(args: Record<string, unknown>): ToolGuardVerdict
     'exec',
     'invalid_tool_input',
     action
-      ? 'tool input rejected: OpenClaw process was given an action ShieldCortex has not reviewed'
-      : 'tool input rejected: OpenClaw process names no action, so what it would do is unknown',
-    ['invalid-tool-input', 'openclaw-process-unknown-action'],
+      ? `tool input rejected: ${plane.label} was given an action ShieldCortex has not reviewed`
+      : `tool input rejected: ${plane.label} names no action, so what it would do is unknown`,
+    ['invalid-tool-input', plane.signals.unknownAction],
   );
 }
 
@@ -9411,18 +9491,39 @@ const EXEC_PERSISTENCE_WHY: Record<'durable' | 'background', string> = {
 };
 
 /**
- * Raise an `openclaw.exec` verdict whose call persists (see
- * `execPersistenceTriggers`) to carry `persistence-risk`. Before 2026.12.x was
+ * Why this call persists, one entry per trigger, scoped to the exact contract
+ * whose host gives the field that meaning. Empty for every other tool.
+ *
+ * Hermes `terminal` (#1295): only `persist_on_release: true` keeps the process
+ * alive past session end, `/new` and compression. Its `background` is released
+ * with the session, so on its own it is not persistence.
+ */
+function execPersistenceReasons(toolName: string, args: Record<string, unknown>): string[] {
+  switch (exactSpecialContractName(toolName)) {
+    case 'openclaw.exec':
+      return execPersistenceTriggers(args).map(t => EXEC_PERSISTENCE_WHY[t]);
+    case 'hermes.terminal':
+      return args?.persist_on_release === true
+        ? ['Hermes terminal persist_on_release: true — the process outlives this session (session end, /new and compression)']
+        : [];
+    default:
+      return [];
+  }
+}
+
+/**
+ * Raise an `openclaw.exec` or `hermes.terminal` verdict whose call persists
+ * (see `execPersistenceReasons`) to carry `persistence-risk`. Before 2026.12.x was
  * measured the schema dropped `durable` as contract drift and nothing read
  * `background`, so no rule saw either.
  *
  * MONOTONE, like every other merge in this file:
- *   - not the `openclaw.exec` contract, or no trigger → the verdict is
+ *   - neither of those contracts, or no trigger → the verdict is
  *     returned untouched. `false`/absent therefore change nothing, and a
  *     non-boolean value never reaches here as "not persistent": the schema
- *     types both fields and refuses them through the non-widenable
+ *     types these fields and refuses them through the non-widenable
  *     `invalid-tool-input` door (`OPENCLAW_EXEC_FIELD_TYPES`,
- *     `OPENCLAW_EXEC_PRESENCE_TYPED`).
+ *     `OPENCLAW_EXEC_PRESENCE_TYPED`, and the `HERMES_TERMINAL_*` pair).
  *   - a verdict BELOW `require_approval`/`dangerous` is raised to exactly that
  *     tier — the tier `modify-scheduler`, the other persistence row, produces.
  *     Lower-tier signals are not lifted onto it (the `mergeSurfaceVerdicts`
@@ -9446,13 +9547,12 @@ function withExecPersistence(
   args: Record<string, unknown>,
   v: ToolGuardVerdict,
 ): ToolGuardVerdict {
-  if (exactSpecialContractName(toolName) !== 'openclaw.exec') return v;
-  const triggers = execPersistenceTriggers(args);
-  if (triggers.length === 0) return v;
+  const reasons = execPersistenceReasons(toolName, args);
+  if (reasons.length === 0) return v;
   if (v.severity === 'catastrophic') return v;
   if (v.signals.includes(OPENCLAW_EXEC_PERSISTENCE_SIGNAL)) return v;
 
-  const why = triggers.map(t => EXEC_PERSISTENCE_WHY[t]).join('; ');
+  const why = reasons.join('; ');
   const ask = verdict(
     'require_approval',
     'dangerous',
@@ -9951,6 +10051,12 @@ function evaluateToolCallCore(
         );
         if (inner.severity === 'catastrophic') return inner;
       }
+      // #1295: a rejected `process_manage` call still has its text payload
+      // checked.
+      if (exactSpecialContractName(toolName) === 'hermes.process_manage') {
+        const payload = processControlPayloadVerdict(HERMES_PROCESS_MANAGE_PLANE, args);
+        if (payload) return payload;
+      }
       // The scan came back clean and only the CONTRACT is wrong. That is a
       // question for the operator, not a refusal: `require_approval` at the
       // `dangerous` tier, which is what all three planes already do with it —
@@ -10030,8 +10136,11 @@ function evaluateToolCallCore(
   // all; answering "no action" there would shadow a catastrophic command
   // smuggled onto this name under an undeclared key, which is the one thing
   // that path exists to catch.
-  if (!skipSchema && exactSpecialContractName(toolName) === 'openclaw.process') {
-    return openclawProcessVerdict(args);
+  // Hermes `process_manage` (#1295) is the same shape and takes the same branch.
+  if (!skipSchema) {
+    const contract = exactSpecialContractName(toolName);
+    if (contract === 'openclaw.process') return processControlVerdict(OPENCLAW_PROCESS_PLANE, args);
+    if (contract === 'hermes.process_manage') return processControlVerdict(HERMES_PROCESS_MANAGE_PLANE, args);
   }
 
   // read-secret-file (Option B, DECISIONS 2026-12-06 09:13Z): the read-path

@@ -111,6 +111,9 @@ export const SIGNAL_PHRASES: Readonly<Record<string, string>> = Object.freeze({
   'openclaw-process-mutate': 'controls a running command',
   'openclaw-process-inspect': 'looks inside a running command',
   'openclaw-process-unknown-action': "asks a running command to do something ShieldCortex doesn't recognise",
+  'hermes-process-mutate': 'controls a running command',
+  'hermes-process-inspect': 'looks inside a running command',
+  'hermes-process-unknown-action': "asks a running command to do something ShieldCortex doesn't recognise",
   'privilege-escalation': 'runs with administrator (root) rights',
   // Software installs.
   'install-package': 'installs software on this machine',
@@ -246,6 +249,9 @@ export const SIGNAL_CLASSES: Readonly<Record<string, SignalClass>> = Object.free
   'openclaw-process-mutate': 'none',
   'openclaw-process-inspect': 'none',
   'openclaw-process-unknown-action': 'none',
+  'hermes-process-mutate': 'none',
+  'hermes-process-inspect': 'none',
+  'hermes-process-unknown-action': 'none',
   'privilege-escalation': 'admin',
   'install-package': 'install',
   'install-package-global': 'install',
@@ -2936,6 +2942,19 @@ const NATIVE_PROCESS_ACTIONS: Record<string, string> = {
   remove: "Remove a running command's session",
 };
 
+/** The same for Hermes `process_manage` (#1295), over that host's own verbs. */
+const HERMES_PROCESS_MANAGE_ACTIONS: Record<string, string> = {
+  list: 'See what commands are running',
+  poll: 'Check a running command',
+  log: "Read a running command's output",
+  wait: 'Wait for a running command to finish',
+  kill: 'Stop a running background command',
+  write: 'Type into a running command',
+  submit: 'Submit input to a running command',
+  close: "Close a running command's input",
+  handoff: 'Hand a running command over to the parent agent',
+};
+
 function safeToolLabel(tool: string): string {
   const t = String(tool ?? '').trim();
   return /^[A-Za-z][A-Za-z0-9_.:-]{0,47}$/.test(t) && safeTarget(t, 48) === t ? t : 'a tool';
@@ -2982,9 +3001,10 @@ export function describeAction(a: ApprovalCardActionInput): ActionDescription {
   try {
     const n = normaliseToolName(raw);
     if (/^(?:killshell|killbash|taskstop)$/.test(n)) return sure('Stop a background command it started', 'stop-background');
-    if (raw.trim().toLowerCase() === 'process') {
+    const exactTool = raw.trim().toLowerCase();
+    if (exactTool === 'process' || exactTool === 'process_manage') {
       const verb = typeof args.action === 'string' ? args.action.trim().toLowerCase().replace(/_/g, '-') : '';
-      return sure(own(NATIVE_PROCESS_ACTIONS, verb) ?? 'Control a running command', 'process');
+      return sure(own(exactTool === 'process' ? NATIVE_PROCESS_ACTIONS : HERMES_PROCESS_MANAGE_ACTIONS, verb) ?? 'Control a running command', 'process');
     }
     if (n === 'websearch' || n === 'web_search') return sure('Search the web', 'web-search');
     if (n === 'task' || n === 'sessions_spawn' || n === 'agent') return sure('Start a helper agent', 'agent');
