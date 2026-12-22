@@ -34,6 +34,9 @@
  *     extractor, the call proceeds, and the key NAME (never its value) is
  *     returned in `strippedKeys` as a bounded contract-drift observation.
  *
+ * One exact-special contract opts OUT of that split: `hermes.terminal` sets
+ * `rejectUnknown`, so every undeclared key there is still `UNKNOWN_KEYS` (#1295).
+ *
  * Inertness is decided by ShieldCortex's OWN reader lists, so a caller cannot
  * nominate its key as inert. A dropped key is never forwarded, never granted
  * semantics, and can never widen a verdict — it just stops minting cards.
@@ -96,6 +99,9 @@ export const RECIPIENT_LIST_KEYS: ReadonlySet<string> = new Set(['to', 'cc', 'bc
 
 /** Longest recipient list accepted. Beyond this the shape is not a live send. */
 export const RECIPIENT_LIST_MAX = 256;
+
+/** Longest list an `ExactSpecialSchema.stringListFields` field accepts. Same bound as recipients. */
+export const STRING_LIST_MAX = RECIPIENT_LIST_MAX;
 
 export const WRITE_CONTENT_KEYS = [
   'new_string', 'content', 'contents', 'file_text', 'body', 'text',
@@ -277,6 +283,18 @@ interface ExactSpecialSchema {
    * of counting as absent. See `OPENCLAW_EXEC_PRESENCE_TYPED`.
    */
   presenceTyped?: ReadonlySet<string>;
+  /** Declared whole-number fields and their inclusive floor. No ceiling. */
+  integerFields?: Record<string, { min: number }>;
+  /**
+   * Declared fields that carry a flat list of strings, bounded by
+   * `STRING_LIST_MAX`. `orBoolean` also accepts a plain boolean.
+   */
+  stringListFields?: Record<string, { orBoolean: boolean }>;
+  /**
+   * When true, EVERY undeclared key is `UNKNOWN_KEYS`, not only the ones a
+   * scanner would read. Absent keeps the drop-and-report drift rule.
+   */
+  rejectUnknown?: boolean;
   /** Stable label for the contract-drift observation. Never a payload value. */
   contract: string;
 }
@@ -723,6 +741,58 @@ export function canonicalExactSpecialAlias(toolName: string): string {
   return exact;
 }
 
+/**
+ * #1295 — the live Hermes `terminal` bag (`tools/terminal_tool.py`
+ * `TERMINAL_SCHEMA`, read 22 Dec 2026), plus the two unadvertised aliases its
+ * handler still accepts (`notify_on_complete`, `watch_patterns`).
+ *
+ * Without this contract the name fell to the generic EXEC_KEYS bag, where every
+ * field but `command` and `timeout` was an UNKNOWN_KEY. The fields are declared
+ * HERE and not in EXEC_KEYS, so `Bash` and generic exec tools are unchanged.
+ *
+ * `command` is the only command key: `code` and the other command aliases are
+ * not fields of this tool. `workdir` is declared control text, as `cwd` is on
+ * the generic bag.
+ */
+const HERMES_TERMINAL_KEYS = new Set<string>([
+  'command', 'background', 'timeout', 'workdir', 'pty', 'notify', 'heartbeat',
+  'persist_on_release', 'notify_on_complete', 'watch_patterns',
+]);
+
+const HERMES_TERMINAL_FIELD_TYPES: Record<string, 'string' | 'boolean' | 'number'> = {
+  background: 'boolean',
+  pty: 'boolean',
+  persist_on_release: 'boolean',
+  notify_on_complete: 'boolean',
+  workdir: 'string',
+};
+
+/**
+ * A supplied `null` or `''` is a type error on every boolean here. The guard
+ * reads `persist_on_release`, so "absent" would be the fail-open answer; the
+ * other three follow the same rule for one consistent contract.
+ */
+const HERMES_TERMINAL_PRESENCE_TYPED = new Set<string>([
+  'background', 'pty', 'persist_on_release', 'notify_on_complete',
+]);
+
+/**
+ * The host's own floors. It has no ceiling on `timeout` (a long one is promoted
+ * to background) and clamps a small `heartbeat` itself, so neither is refused.
+ */
+const HERMES_TERMINAL_INTEGER_FIELDS: Record<string, { min: number }> = {
+  timeout: { min: 1 },
+  heartbeat: { min: 0 },
+};
+
+const HERMES_TERMINAL_STRING_LIST_FIELDS: Record<string, { orBoolean: boolean }> = {
+  notify: { orBoolean: true },
+  watch_patterns: { orBoolean: false },
+};
+
+/** EXACT native spelling only, as with `exec`: no MCP or suffix spelling. */
+const HERMES_TERMINAL_ALIASES = new Set(['terminal']);
+
 const OPENCLAW_SPAWN_INERT = new Set<string>(['outputSchema']);
 
 function exactSpecialSchemaFor(toolName: string): ExactSpecialSchema | null {
@@ -765,6 +835,18 @@ function exactSpecialSchemaFor(toolName: string): ExactSpecialSchema | null {
       fieldTypes: OPENCLAW_PROCESS_FIELD_TYPES,
       family: 'read',
       contract: 'openclaw.process',
+    };
+  }
+  if (HERMES_TERMINAL_ALIASES.has(exact)) {
+    return {
+      allowed: HERMES_TERMINAL_KEYS,
+      fieldTypes: HERMES_TERMINAL_FIELD_TYPES,
+      presenceTyped: HERMES_TERMINAL_PRESENCE_TYPED,
+      integerFields: HERMES_TERMINAL_INTEGER_FIELDS,
+      stringListFields: HERMES_TERMINAL_STRING_LIST_FIELDS,
+      rejectUnknown: true,
+      family: 'exec',
+      contract: 'hermes.terminal',
     };
   }
   return null;
@@ -1046,6 +1128,32 @@ function validateNested(value: unknown, path: string, depth = 0): ToolInputValid
   return null;
 }
 
+/** The integer and string-list halves of an exact-special contract's field types. */
+function specialFieldShapeError(
+  special: ExactSpecialSchema | null,
+  key: string,
+  value: unknown,
+): ToolInputValidationErr | null {
+  const fail = (what: string, v: unknown): ToolInputValidationErr => ({
+    ok: false,
+    code: typeof v === 'object' ? 'NESTED_INVALID' : 'TYPE_COERCION',
+    reason: `Field "${key}" ${what}`,
+  });
+  const integer = special?.integerFields?.[key];
+  if (integer && !(Number.isInteger(value) && (value as number) >= integer.min)) {
+    return fail(`must be a whole number of at least ${integer.min}`, value);
+  }
+  const list = special?.stringListFields?.[key];
+  if (list && !(list.orBoolean && typeof value === 'boolean')) {
+    if (!Array.isArray(value)) {
+      return fail(`must be ${list.orBoolean ? 'a boolean or ' : ''}a list of strings`, value);
+    }
+    if (value.length > STRING_LIST_MAX) return fail(`list exceeds ${STRING_LIST_MAX} entries`, value);
+    if (!value.every((el) => typeof el === 'string')) return fail('list entries must be strings', value);
+  }
+  return null;
+}
+
 /**
  * Validate / normalise tool input for enforcement.
  * - enforce: unknown keys → fail closed
@@ -1102,7 +1210,8 @@ export function validateToolInput(
         // no ShieldCortex reader consults. Drop it before nested validation
         // and before the extractors, and record the NAME for the observation.
         // Anything a scanner WOULD have read stays fail-closed below.
-        if (special && !GUARD_EVIDENCE_KEYS.has(key)) {
+        // A contract may opt out of the drop and refuse every undeclared key.
+        if (special && !special.rejectUnknown && !GUARD_EVIDENCE_KEYS.has(key)) {
           strippedKeys.push(key);
           continue;
         }
@@ -1161,6 +1270,8 @@ export function validateToolInput(
         reason: `Field "${key}" must be a finite number`,
       };
     }
+    const shapeErr = specialFieldShapeError(special, key, value);
+    if (shapeErr) return shapeErr;
     const range = control?.numericRanges?.[key];
     if (range && typeof value === 'number' && (value < range.min || value > range.max)) {
       return {

@@ -9411,18 +9411,39 @@ const EXEC_PERSISTENCE_WHY: Record<'durable' | 'background', string> = {
 };
 
 /**
- * Raise an `openclaw.exec` verdict whose call persists (see
- * `execPersistenceTriggers`) to carry `persistence-risk`. Before 2026.12.x was
+ * Why this call persists, one entry per trigger, scoped to the exact contract
+ * whose host gives the field that meaning. Empty for every other tool.
+ *
+ * Hermes `terminal` (#1295): only `persist_on_release: true` keeps the process
+ * alive past session end, `/new` and compression. Its `background` is released
+ * with the session, so on its own it is not persistence.
+ */
+function execPersistenceReasons(toolName: string, args: Record<string, unknown>): string[] {
+  switch (exactSpecialContractName(toolName)) {
+    case 'openclaw.exec':
+      return execPersistenceTriggers(args).map(t => EXEC_PERSISTENCE_WHY[t]);
+    case 'hermes.terminal':
+      return args?.persist_on_release === true
+        ? ['Hermes terminal persist_on_release: true — the process outlives this session (session end, /new and compression)']
+        : [];
+    default:
+      return [];
+  }
+}
+
+/**
+ * Raise an `openclaw.exec` or `hermes.terminal` verdict whose call persists
+ * (see `execPersistenceReasons`) to carry `persistence-risk`. Before 2026.12.x was
  * measured the schema dropped `durable` as contract drift and nothing read
  * `background`, so no rule saw either.
  *
  * MONOTONE, like every other merge in this file:
- *   - not the `openclaw.exec` contract, or no trigger → the verdict is
+ *   - neither of those contracts, or no trigger → the verdict is
  *     returned untouched. `false`/absent therefore change nothing, and a
  *     non-boolean value never reaches here as "not persistent": the schema
- *     types both fields and refuses them through the non-widenable
+ *     types these fields and refuses them through the non-widenable
  *     `invalid-tool-input` door (`OPENCLAW_EXEC_FIELD_TYPES`,
- *     `OPENCLAW_EXEC_PRESENCE_TYPED`).
+ *     `OPENCLAW_EXEC_PRESENCE_TYPED`, and the `HERMES_TERMINAL_*` pair).
  *   - a verdict BELOW `require_approval`/`dangerous` is raised to exactly that
  *     tier — the tier `modify-scheduler`, the other persistence row, produces.
  *     Lower-tier signals are not lifted onto it (the `mergeSurfaceVerdicts`
@@ -9446,13 +9467,12 @@ function withExecPersistence(
   args: Record<string, unknown>,
   v: ToolGuardVerdict,
 ): ToolGuardVerdict {
-  if (exactSpecialContractName(toolName) !== 'openclaw.exec') return v;
-  const triggers = execPersistenceTriggers(args);
-  if (triggers.length === 0) return v;
+  const reasons = execPersistenceReasons(toolName, args);
+  if (reasons.length === 0) return v;
   if (v.severity === 'catastrophic') return v;
   if (v.signals.includes(OPENCLAW_EXEC_PERSISTENCE_SIGNAL)) return v;
 
-  const why = triggers.map(t => EXEC_PERSISTENCE_WHY[t]).join('; ');
+  const why = reasons.join('; ');
   const ask = verdict(
     'require_approval',
     'dangerous',

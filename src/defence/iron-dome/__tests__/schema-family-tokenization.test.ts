@@ -24,7 +24,7 @@
  */
 import { describe, expect, it } from '@jest/globals';
 import { evaluateToolCall } from '../tool-action-guard.js';
-import { enforceToolInput, hasExactSpecialToolSchema, schemaFamilyForTool } from '../tool-input-schema.js';
+import { enforceToolInput, exactSpecialContractName, hasExactSpecialToolSchema, schemaFamilyForTool } from '../tool-input-schema.js';
 
 const BIN = String.fromCharCode(114, 109);
 const RF = ['-', 'r', 'f'].join('');
@@ -89,8 +89,10 @@ describe('schema family — weak exec words need the whole name', () => {
 
   it.each(EXEC_NAMES)('%s still fails closed on an unknown key', (tool) => {
     const raw = { command: 'ls -la', evil_payload: 'x' };
-    if (hasExactSpecialToolSchema(tool)) {
-      // Reviewed native contracts drop non-evidence extras as drift, not cards.
+    // `hermes.terminal` (#1295) refuses every undeclared key, so it takes the
+    // strict branch below, as `terminal` did before it had a contract.
+    if (hasExactSpecialToolSchema(tool) && exactSpecialContractName(tool) !== 'hermes.terminal') {
+      // Other reviewed native contracts drop non-evidence extras as drift, not cards.
       expect(enforceToolInput(tool, raw)).toMatchObject({ ok: true, strippedKeys: ['evil_payload'] });
       expect(evaluateToolCall(tool, raw)).toMatchObject({ decision: 'allow' });
       expect(evaluateToolCall(tool, raw).action).not.toBe('invalid_tool_input');
