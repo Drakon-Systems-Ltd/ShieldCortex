@@ -25,7 +25,8 @@ export type Clock = () => number;
  * CPU time used by this process (user + system), so time spent waiting for a
  * CPU does not count. What it does NOT remove: a slower or shared core still
  * takes more CPU time for the same work, and the process total includes V8's
- * own garbage-collection and compiler threads.
+ * own garbage-collection and compiler threads. A steady slowdown cancels in the
+ * ratio; one that hits every round of only one side does not.
  */
 export const cpuClock: Clock = () => {
   const { user, system } = process.cpuUsage();
@@ -39,13 +40,15 @@ export const ROUNDS = 5;
 export const WARM_UP_CALLS = 2;
 /**
  * A small batch shorter than this is repeated, and the large call with it.
- * `cpuUsage` counts in microseconds on Linux and macOS, so a reading is then
- * about 20,000 clock steps or more.
+ * `cpuUsage` counts in microseconds on Linux and macOS, so 20 ms is about
+ * 20,000 clock steps. It is a sizing target: a later round can be shorter.
  */
 export const MIN_BATCH_MS = 20;
 export const MAX_REPEATS = 4096;
 /**
- * Coarse guard for a slow call that RETURNS. It is not a latency promise, and
+ * Coarse guard for calls that are slow every time and RETURN. It is held
+ * against the average large call in the fastest round, so one slow call among
+ * faster ones can pass. It is not a latency promise, and
  * it does not interrupt anything: neither can a Jest timeout, whose timer
  * cannot fire while a synchronous call holds the thread. A true hang is
  * stopped only by the CI job limit.
@@ -78,7 +81,10 @@ export function measureScaling(
   const time = (work: () => void, calls: number): number => {
     const start = clock();
     for (let i = 0; i < calls; i++) work();
-    return clock() - start;
+    const ms = clock() - start;
+    // Every reading, not only the fastest. Written so that NaN is refused too.
+    if (!(ms >= 0 && ms < Infinity)) throw new Error(`scaling check: unusable clock reading (${ms} ms)`);
+    return ms;
   };
 
   for (let i = 0; i < WARM_UP_CALLS; i++) {
@@ -89,8 +95,6 @@ export function measureScaling(
   let repeats = 1;
   for (;;) {
     const batchMs = time(small, factor * repeats);
-    // Written so that NaN is refused too.
-    if (!(batchMs >= 0 && batchMs < Infinity)) throw new Error(`scaling check: unusable clock reading (${batchMs} ms)`);
     if (batchMs >= MIN_BATCH_MS) break;
     if (repeats >= MAX_REPEATS) {
       throw new Error(`scaling check: the small batch is too short to measure, under ${MIN_BATCH_MS} ms even when repeated ${MAX_REPEATS} times`);
@@ -131,7 +135,7 @@ export function assertLinearScaling(label: string, smallSize: number, largeSize:
   if (!(ratio < cutOff)) throw new Error(`${label}: not linear, cut-off x${cutOff.toFixed(2)}: ${detail}`);
   const callMs = largeMs / repeats;
   if (!(callMs < LARGE_CALL_CEILING_MS)) {
-    throw new Error(`${label}: over the ${LARGE_CALL_CEILING_MS} ms ceiling, ${callMs.toFixed(3)} ms for one large call: ${detail}`);
+    throw new Error(`${label}: over the ${LARGE_CALL_CEILING_MS} ms ceiling, ${callMs.toFixed(3)} ms per large call in the fastest round: ${detail}`);
   }
 }
 

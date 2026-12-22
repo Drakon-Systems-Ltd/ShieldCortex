@@ -422,10 +422,13 @@ describe('#1239 — the scaling check tells linear work from quadratic work', ()
     expect(check(factor, { fixed: cost.fixed * 20, linear: 0, quadratic: cost.quadratic * 20 })).toThrow(/control: over the 3000 ms ceiling/);
   });
 
-  it('the ceiling is on one large call, whatever its growth', () => {
+  it('the ceiling is on the average large call in the fastest round, whatever its growth', () => {
     const linearCall = (ms: number): Cost => ({ fixed: 0, linear: ms / 8, quadratic: 0 });
     expect(check(8, linearCall(LARGE_CALL_CEILING_MS - 8))).not.toThrow();
     expect(check(8, linearCall(LARGE_CALL_CEILING_MS))).toThrow(/control: over the 3000 ms ceiling/);
+    // One faster round is enough to pass: this is not a bound on every call.
+    const fastLastRound = (side: Side, nth: number): number => (side === 'large' && nth === ROUNDS - 1 ? 0.9 : 1);
+    expect(check(8, linearCall(LARGE_CALL_CEILING_MS), fastLastRound)).not.toThrow();
   });
 
   it('takes every round, reverses the order on alternate rounds, and warms each side up first', () => {
@@ -457,6 +460,13 @@ describe('#1239 — the scaling check tells linear work from quadratic work', ()
     // Long enough to size the batch, then stuck: the denominator is zero.
     let reads = 0;
     expect(() => expectLinearScaling('clock that stops', 1, 8, work, () => (reads++ === 0 ? 0 : MIN_BATCH_MS))).toThrow('clock that stops: unusable small reading (0 ms), so no verdict');
+    // One bad reading among good ones is refused, although the fastest is fine.
+    const last = 2 * (1 + 2 * ROUNDS) - 1;
+    let now = 0;
+    let nth = 0;
+    const endsInfinite = () => (nth++ === last ? Infinity : (now += MIN_BATCH_MS));
+    expect(() => expectLinearScaling('one infinite reading', 1, 8, work, endsInfinite)).toThrow('unusable clock reading (Infinity ms)');
+    expect(nth).toBe(last + 1);
   });
 
   it('refuses two sizes that are too close or not a whole multiple apart', () => {
