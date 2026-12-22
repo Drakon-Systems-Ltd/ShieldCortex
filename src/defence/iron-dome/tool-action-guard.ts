@@ -9299,17 +9299,17 @@ function processControlAction(args: Record<string, unknown>): string | null {
 }
 
 /**
- * The verdict for a native process-control call (OpenClaw `process`, Hermes
- * `process_manage`) whose bag the schema already closed.
+ * What the text payload of a native process-control call (OpenClaw `process`,
+ * Hermes `process_manage`) says on its own, or null when it says nothing.
  *
- * Payload first: the plane's payload keys are scanned with the SAME catastrophic
+ * The plane's payload keys are scanned with the SAME catastrophic
  * pass the write-content path uses (`scanWriteContentPayload`) — no new
  * scanner, no new table. It runs for every verb rather than the mutating ones
  * alone, because a payload field on an inspect verb is a shape the host does
  * not send, and answering `allow` to it would rest on ShieldCortex guessing
  * which fields that host ignores.
  */
-function processControlVerdict(plane: ProcessControlPlane, args: Record<string, unknown>): ToolGuardVerdict {
+function processControlPayloadVerdict(plane: ProcessControlPlane, args: Record<string, unknown>): ToolGuardVerdict | null {
   for (const key of plane.payloadKeys) {
     const payload = args[key];
     if (typeof payload !== 'string' || payload === '') continue;
@@ -9358,6 +9358,16 @@ function processControlVerdict(plane: ProcessControlPlane, args: Record<string, 
       (inner.matches ?? []).filter(m => floor.includes(m.signal)).map(m => ({ signal: m.signal, span: m.span })),
     );
   }
+  return null;
+}
+
+/**
+ * The verdict for a native process-control call whose bag the schema already
+ * closed: the payload first, then the verb.
+ */
+function processControlVerdict(plane: ProcessControlPlane, args: Record<string, unknown>): ToolGuardVerdict {
+  const payload = processControlPayloadVerdict(plane, args);
+  if (payload) return payload;
 
   const action = processControlAction(args);
 
@@ -10021,6 +10031,12 @@ function evaluateToolCallCore(
           true,
         );
         if (inner.severity === 'catastrophic') return inner;
+      }
+      // #1295: a rejected `process_manage` call still has its text payload
+      // checked.
+      if (exactSpecialContractName(toolName) === 'hermes.process_manage') {
+        const payload = processControlPayloadVerdict(HERMES_PROCESS_MANAGE_PLANE, args);
+        if (payload) return payload;
       }
       // The scan came back clean and only the CONTRACT is wrong. That is a
       // question for the operator, not a refusal: `require_approval` at the

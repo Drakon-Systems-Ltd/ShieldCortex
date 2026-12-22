@@ -160,6 +160,39 @@ describe('`data` is scanned on every verb', () => {
   });
 });
 
+describe('`data` is still scanned when the call is rejected', () => {
+  const REJECTED: Array<[string, Record<string, unknown>]> = [
+    ['an unknown field', { action: 'write', session_id: ID, someFutureField: 1 }],
+    ['a wrong-typed timeout', { action: 'write', session_id: ID, timeout: 'soon' }],
+    ['a null acknowledge', { action: 'poll', session_id: ID, acknowledge: null }],
+    ['a missing action', { session_id: ID }],
+  ];
+
+  it.each(REJECTED)('a catastrophic payload blocks with %s', (_label, rest) => {
+    expectRejected(rest);
+    expect(evaluateToolCall(TOOL, { ...rest, data: WIPE })).toMatchObject({ decision: 'block', severity: 'catastrophic' });
+  });
+
+  it.each(REJECTED)("a payload that touches the guard's own state keeps that signal with %s", (_label, rest) => {
+    const v = evaluateToolCall(TOOL, { ...rest, data: OWN_STATE });
+    expect(v).toMatchObject({ decision: 'require_approval', severity: 'dangerous' });
+    expect(v.signals).toContain('touch-approval-store');
+    expect(isGuardSelfProtectionVerdict(v.signals)).toBe(true);
+  });
+
+  it.each(REJECTED)('a harmless payload is still invalid input with %s', (_label, rest) => {
+    expectRejected({ ...rest, data: 'yes' });
+  });
+
+  it.each<[string, unknown]>([['an array', [WIPE]], ['an object', { text: WIPE }]])(
+    '%s in `data` is a type error, not text',
+    (_label, data) => {
+      expectRejected({ action: 'write', session_id: ID, data });
+      expectRejected({ action: 'write', session_id: ID, data, someFutureField: 1 });
+    },
+  );
+});
+
 describe('undeclared fields are rejected, not dropped as drift', () => {
   it.each<[string, unknown]>([
     ['someFutureField', 1], ['someFutureField', ''], ['sessionId', ID], ['keys', ['a']], ['text', 'x'],
