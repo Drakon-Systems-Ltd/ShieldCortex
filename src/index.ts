@@ -78,7 +78,7 @@ import { execSync } from 'child_process';
 import { SCAN_EXIT, formatScanToolFailure } from './cli/scan-exit.js';
 import { argvWantsHelp } from './cli/wants-help.js';
 import { ENV_HELP, SCAN_SKILL_HELP, dispatchHelp } from './cli/dispatch-help.js';
-import { stringifyJsonTerminalSafe } from './cli/term-ui.js';
+import { sanitiseDisplayField, stringifyJsonTerminalSafe } from './cli/term-ui.js';
 
 // Heavy modules (MCP server, visualization API + express/cors/ws, embedding
 // model, brain worker, installer handlers) are loaded lazily via `await import`
@@ -1351,7 +1351,8 @@ ${bold}DOCS${reset}
       accepted = !!getVerdict(contentHash(readFileSync(filePath, 'utf-8')));
     } catch { /* unreadable — handled by scan result */ }
 
-    // Coloured output
+    // Coloured output. The name comes from the file, so it is untrusted text,
+    // in the summary too.
     const severityColor: Record<string, string> = {
       critical: '\x1b[31m', // red
       high: '\x1b[91m',     // bright red
@@ -1363,9 +1364,9 @@ ${bold}DOCS${reset}
 
     console.log(`\n${bold}Skill Scanner Report${reset}`);
     console.log(`${'─'.repeat(50)}`);
-    console.log(`  Skill:   ${result.skillName}`);
+    console.log(`  Skill:   ${sanitiseDisplayField(result.skillName)}`);
     console.log(`  Format:  ${result.format}`);
-    console.log(`  Risk:    ${result.safe ? '\x1b[32mSAFE\x1b[0m' : `${severityColor[result.riskLevel] ?? ''}${result.riskLevel.toUpperCase()}${reset}`}`);
+    console.log(`  Risk:    ${result.notScanned === 'missing' ? 'not scanned' : result.safe ? '\x1b[32mSAFE\x1b[0m' : `${severityColor[result.riskLevel] ?? ''}${result.riskLevel.toUpperCase()}${reset}`}`);
     console.log(`  Time:    ${result.scanDurationMs}ms`);
     if (accepted && !result.safe) {
       console.log(`  Status:  \x1b[32maccepted by operator\x1b[0m (suppressed — re-flags if the file changes)`);
@@ -1378,14 +1379,14 @@ ${bold}DOCS${reset}
         console.log(`  ${color}[${f.severity.toUpperCase()}]${reset} ${f.pattern}`);
         console.log(`         ${f.description}`);
         if (f.matchedText) {
-          console.log(`         Match: "${f.matchedText}"`);
+          console.log(`         Match: "${sanitiseDisplayField(f.matchedText)}"`);
         }
       }
-    } else {
+    } else if (!result.notScanned) {
       console.log(`\n  \x1b[32mNo threats detected.\x1b[0m`);
     }
 
-    console.log(`\n${result.summary}\n`);
+    console.log(`\n${sanitiseDisplayField(result.summary)}\n`);
 
     // Drain pending cloud sync — same reasoning as the `scan` subcommand.
     const { flushPendingCloudSync } = await import('./cloud/sync.js');
@@ -1458,10 +1459,14 @@ ${bold}DOCS${reset}
 
     let threatCount = 0;
     let acceptedCount = 0;
+    let notScannedCount = 0;
+    let failedCount = 0;
     const flagged: FlaggedSkill[] = [];
 
     for (const fp of filesToScan) {
       const result = scanSkill(fp);
+      const missing = result.notScanned === 'missing';
+      if (result.notScanned) notScannedCount++;
 
       // Operator acceptance (issue #121): a reviewed file with unchanged content
       // is suppressed — it is not counted as a live threat.
@@ -1471,21 +1476,23 @@ ${bold}DOCS${reset}
       const flag = !result.safe && !accepted;
       if (flag) {
         threatCount++;
+        if (result.notScanned) failedCount++;
+        // Names come from the files and folders, so they are untrusted text.
         flagged.push({
-          skillName: result.skillName,
-          path: fp,
+          skillName: sanitiseDisplayField(result.skillName),
+          path: sanitiseDisplayField(fp),
           riskLevel: result.riskLevel,
-          summary: result.summary,
+          summary: sanitiseDisplayField(result.summary),
         });
       }
 
-      const icon = flag ? '\x1b[31m✗\x1b[0m' : '\x1b[32m✓\x1b[0m';
+      const icon = flag ? '\x1b[31m✗\x1b[0m' : missing ? '-' : '\x1b[32m✓\x1b[0m';
       const risk = flag
         ? `\x1b[31m${result.riskLevel}\x1b[0m`
         : accepted
           ? '\x1b[32maccepted\x1b[0m'
-          : '\x1b[32msafe\x1b[0m';
-      console.log(`  ${icon} ${risk.padEnd(20)} ${fp}`);
+          : missing ? 'not scanned' : '\x1b[32msafe\x1b[0m';
+      console.log(`  ${icon} ${risk.padEnd(20)} ${sanitiseDisplayField(fp)}`);
       if (flag) {
         for (const f of result.findings) {
           if (f.severity === 'high' || f.severity === 'critical') {
@@ -1499,7 +1506,8 @@ ${bold}DOCS${reset}
     const action = writeWarningsFile(process.cwd(), flagged);
 
     const acceptedNote = acceptedCount > 0 ? `, ${acceptedCount} accepted` : '';
-    console.log(`\n${bold}Summary:${reset} ${filesToScan.length} scanned, ${threatCount} with threats${acceptedNote}\n`);
+    const notScannedNote = notScannedCount > 0 ? `, ${notScannedCount} not scanned` : '';
+    console.log(`\n${bold}Summary:${reset} ${filesToScan.length - notScannedCount} scanned${notScannedNote}, ${threatCount - failedCount} with threats${acceptedNote}\n`);
     if (action === 'written') {
       console.log(`Wrote SHIELDCORTEX_WARNINGS.md to ${process.cwd()}\n`);
     }

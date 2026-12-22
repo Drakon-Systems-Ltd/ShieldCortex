@@ -128,20 +128,23 @@ function discoverExtraRulesFiles(): string[] {
 }
 
 /**
- * Scan a single rules/instruction file.
+ * Scan a single rules/instruction file. `notScanned`: the file was not there
+ * or could not be read.
  */
-function scanRulesFile(filePath: string): AuditFinding[] {
+function scanRulesFile(filePath: string): { findings: AuditFinding[]; notScanned: boolean } {
   const findings: AuditFinding[] = [];
   const fileName = basename(filePath);
 
-  let content: string;
+  // A file that cannot be read is reported by the skill scanner below.
+  let content = '';
+  let unread = false;
   try {
     content = readFileSync(filePath, 'utf-8');
   } catch {
-    return findings;
+    unread = true;
   }
 
-  if (!content.trim()) return findings;
+  if (!unread && !content.trim()) return { findings, notScanned: false };
 
   // 1. Unicode backdoor detection
   const unicodeFindings = detectInvisibleUnicode(content);
@@ -162,6 +165,7 @@ function scanRulesFile(filePath: string): AuditFinding[] {
   // 2. Run through the skill scanner for threat pattern detection
   try {
     const result = scanSkill(filePath);
+    unread = result.notScanned !== undefined;
 
     if (!result.safe) {
       for (const finding of result.findings) {
@@ -185,7 +189,7 @@ function scanRulesFile(filePath: string): AuditFinding[] {
     // Skill scanner errors shouldn't crash the audit
   }
 
-  return findings;
+  return { findings, notScanned: unread };
 }
 
 /**
@@ -211,15 +215,18 @@ export function scanRulesFiles(): ScannerResult {
   }
 
   const allFindings: AuditFinding[] = [];
+  let notScanned = 0;
   for (const file of allFiles) {
     // Skip ShieldCortex's own hook/plugin files to avoid false positives (#14)
     if (isShieldCortexOwnPath(file)) continue;
-    allFindings.push(...scanRulesFile(file));
+    const result = scanRulesFile(file);
+    allFindings.push(...result.findings);
+    if (result.notScanned) notScanned++;
   }
 
   return {
     name: 'Rules File Scanner',
-    itemsScanned: allFiles.length,
+    itemsScanned: allFiles.length - notScanned,
     findings: allFindings,
     durationMs: Date.now() - start,
   };

@@ -6,10 +6,9 @@ import path from 'path';
 import { getRequiredTier, isFeatureEnabled, requireFeature, FeatureGatedError } from '../../license/gate.js';
 import type { FeatureGatedResponse } from '../../license/types.js';
 import type { XRayResult } from '../../xray/types.js';
-import { scanDirectory } from '../../xray/dir-scanner.js';
-import { scanFile } from '../../xray/file-scanner.js';
+import { scanDirectory, scanSingleFile } from '../../xray/dir-scanner.js';
 import { inspectNpmPackage } from '../../xray/npm-inspector.js';
-import { calculateTrustScore } from '../../xray/trust-score.js';
+import { scanSummary } from '../../xray/coverage.js';
 import {
   appendActivity,
   appendHistory,
@@ -237,17 +236,7 @@ export function registerXRayRoutes(app: Express, requireNotLocked: Middleware): 
         if (stat.isDirectory()) {
           result = await scanDirectory(resolved, deep);
         } else if (stat.isFile()) {
-          const findings = await scanFile(resolved, deep);
-          const { score, riskLevel } = calculateTrustScore(findings);
-          result = {
-            target: resolved,
-            trustScore: score,
-            riskLevel,
-            findings,
-            filesScanned: 1,
-            scannedAt: new Date(),
-            deepScan: deep,
-          };
+          result = await scanSingleFile(resolved, deep);
         } else {
           return res.status(400).json({ error: 'Target must be a file, directory, or npm package' });
         }
@@ -271,9 +260,7 @@ export function registerXRayRoutes(app: Express, requireNotLocked: Middleware): 
         filesScanned: result.filesScanned,
         findingCount: result.findings.length,
         scannedAt: result.scannedAt.toISOString(),
-        summary: result.findings.length === 0
-          ? 'No findings detected'
-          : `${result.findings.length} findings across ${result.filesScanned} files`,
+        summary: scanSummary(result),
       });
 
       res.json({
