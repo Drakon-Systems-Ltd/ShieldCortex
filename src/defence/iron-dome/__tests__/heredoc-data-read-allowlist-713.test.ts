@@ -1,6 +1,7 @@
 import { describe, it, expect } from '@jest/globals';
 import { evaluateToolCall, detectScriptInvocations, scriptDiscoverySurface } from '../tool-action-guard.js';
 import { bodyIsAllDataRead, splitDataReadStatements } from '../heredoc-data-read.js';
+import { expectLinearScaling } from './scaling-check.js';
 
 /**
  * #713 — the heredoc data-read relief returns as an ALLOW-LIST (#661 follow-up).
@@ -456,117 +457,11 @@ describe('#713 — differential probe: the loader/attack corpus requests at leas
  * that applies the mask, at FALLBACK_SCAN_CAP (4096) and at 25x that, with a
  * long body the relief accepts next to each long body it refuses.
  *
- * Scaling check (#1239). These rows used to cap one call at an absolute
- * 300 ms, which measured the runner as much as the code: linear work went over
- * it on a slow shared macOS runner. Each row now compares its input at two
- * sizes `factor` apart, so the verdict depends on how the cost grows and not
- * on how fast the machine is. The sized rows use their own two sizes (25x
- * apart); a row with one size uses a quarter of it.
- *
- * So that both sides of the comparison run for about as long, and are equally
- * exposed to a busy runner, one call at the large size is timed against
- * `factor` calls at the small size. Linear work makes the two cost the same;
- * quadratic work makes the large call cost `factor` times more. Noise only
- * ever adds time, so each side is judged by its fastest sample. One discarded
- * call per size warms the JIT and compiles the patterns, the samples alternate
- * between the two sides so a slow spell lands on both, and a ratio that still
- * reads superlinear earns more rounds, up to a fixed cap.
+ * Each row compares its input at two sizes (see scaling-check.ts, #1239). The
+ * sized rows use their own two sizes, 25x apart; a row with one size uses an
+ * eighth of it. The rows that call `detectScriptInvocations` directly never
+ * reach the guard's SPAN_CLASSIFY_CAP or OVERSIZED_COMMAND_LENGTH branches.
  */
-const MIN_ROUNDS = 3;
-const MAX_ROUNDS = 7;
-const SCALING_TEST_TIMEOUT_MS = 120_000;
-
-/** Cost of one large call over `factor` small calls, each taken from its fastest sample: ~1 if linear, ~`factor` if quadratic. */
-function scalingRatio(smallBatchMs: number[], largeMs: number[]): number {
-  return Math.min(...largeMs) / Math.min(...smallBatchMs);
-}
-
-/** The cut-off is the geometric middle of linear (1) and quadratic (`factor`). */
-function isLinear(factor: number, smallBatchMs: number[], largeMs: number[]): boolean {
-  return scalingRatio(smallBatchMs, largeMs) < Math.sqrt(factor);
-}
-
-/** `workAt(size)` builds its input up front and returns the call to time. */
-function measureScaling(
-  smallSize: number,
-  largeSize: number,
-  workAt: (size: number) => () => void,
-): { factor: number; smallBatchMs: number[]; largeMs: number[] } {
-  const factor = Math.round(largeSize / smallSize);
-  const small = workAt(smallSize);
-  const large = workAt(largeSize);
-  const smallBatch = (): void => {
-    for (let i = 0; i < factor; i++) small();
-  };
-  const time = (work: () => void): number => {
-    const t0 = performance.now();
-    work();
-    return performance.now() - t0;
-  };
-  small();
-  large();
-  const smallBatchMs: number[] = [];
-  const largeMs: number[] = [];
-  for (let round = 1; round <= MAX_ROUNDS; round++) {
-    smallBatchMs.push(time(smallBatch));
-    largeMs.push(time(large));
-    if (round >= MIN_ROUNDS && isLinear(factor, smallBatchMs, largeMs)) break;
-  }
-  return { factor, smallBatchMs, largeMs };
-}
-
-function expectLinearScaling(label: string, smallSize: number, largeSize: number, workAt: (size: number) => () => void): void {
-  const { factor, smallBatchMs, largeMs } = measureScaling(smallSize, largeSize, workAt);
-  const measured = `${label}: one call at ${largeSize} cost x${scalingRatio(smallBatchMs, largeMs).toFixed(2)} of ${factor} calls at ${smallSize} (${Math.min(...largeMs).toFixed(3)} ms against ${Math.min(...smallBatchMs).toFixed(3)} ms, ${largeMs.length} rounds)`;
-  expect([measured, isLinear(factor, smallBatchMs, largeMs)]).toEqual([measured, true]);
-}
-
-describe('#1239 — the scaling check tells linear work from quadratic work', () => {
-  // Plain arithmetic, no guard involved: one loop over `n`, and a loop over `n` inside a loop over `n`.
-  let sink = 0;
-  const linearSum = (n: number) => () => {
-    let acc = 0;
-    for (let i = 0; i < n; i++) acc = (acc + i) % 1_000_003;
-    sink = acc;
-  };
-  const quadraticSum = (n: number) => () => {
-    let acc = 0;
-    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) acc = (acc + j) % 1_000_003;
-    sink = acc;
-  };
-
-  it('measured: a linear arithmetic loop passes, a quadratic one fails after every round allowed', () => {
-    expectLinearScaling('linear control', 1_000_000, 4_000_000, linearSum);
-    expect(() => expectLinearScaling('quadratic control', 1_000, 4_000, quadraticSum)).toThrow(
-      new RegExp(`quadratic control: .* ${MAX_ROUNDS} rounds`),
-    );
-    expect(Number.isInteger(sink)).toBe(true);
-  }, SCALING_TEST_TIMEOUT_MS);
-
-  it('modeled: the fastest sample decides, so a stall on either side does not change the verdict', () => {
-    const stalls = [3, 1, 2.5]; // slowdown per round; one round is clean
-    const clean = [1, 1, 1];
-    for (const factor of [4, 25]) {
-      // A call on `n` units costs `fixed + linear * n + quadratic * n * n`; the small size is one unit.
-      const rows: Array<[string, number, number, number, boolean]> = [
-        ['linear', 0, 1, 0, true],
-        ['linear plus a fixed cost per call', 5, 1, 0, true],
-        ['quadratic', 0, 0, 1, false],
-        ['quadratic on top of linear', 0, 1, 1, false],
-      ];
-      for (const [name, fixed, linear, quadratic, verdictIsLinear] of rows) {
-        const smallBatch = factor * (fixed + linear + quadratic);
-        const large = fixed + linear * factor + quadratic * factor ** 2;
-        for (const [smallStalls, largeStalls] of [[clean, clean], [clean, stalls], [stalls, clean], [stalls, [2.5, 3, 1]]]) {
-          const smallBatchMs = smallStalls.map(stall => smallBatch * stall);
-          const largeMs = largeStalls.map(stall => large * stall);
-          expect([factor, name, smallStalls, largeStalls, isLinear(factor, smallBatchMs, largeMs)]).toEqual([factor, name, smallStalls, largeStalls, verdictIsLinear]);
-        }
-      }
-    }
-  });
-});
-
 const FALLBACK_SCAN_CAP = 4096;
 const SIZES = [FALLBACK_SCAN_CAP, FALLBACK_SCAN_CAP * 25] as const;
 
@@ -586,13 +481,13 @@ describe('#713 — the splitter and idiom matchers are linear', () => {
       const cmd = (size: number): string => heredoc('python3 -', longRead(size));
       for (const size of SIZES) expect([size, detect(cmd(size))]).toEqual([size, expect.not.arrayContaining(['/tmp/x/table.md'])]);
       expectLinearScaling('python read body', SMALL, LARGE, size => detectAt(cmd(size)));
-    }, SCALING_TEST_TIMEOUT_MS);
+    });
 
     it('long data-read body with one loader at the end: scanned, linear', () => {
       const cmd = (size: number): string => heredoc('python3 -', `${longRead(size)}import runpy\nrunpy.run_path('/tmp/fx/a.py')`);
       for (const size of SIZES) expect([size, detect(cmd(size))]).toEqual([size, expect.arrayContaining(['/tmp/fx/a.py'])]);
       expectLinearScaling('python read body + loader', SMALL, LARGE, size => detectAt(cmd(size)));
-    }, SCALING_TEST_TIMEOUT_MS);
+    });
 
     it('long data-read body (node, php, ruby, perl): masked, linear', () => {
       const rows: Array<[string, (size: number) => string]> = [
@@ -606,13 +501,13 @@ describe('#713 — the splitter and idiom matchers are linear', () => {
         for (const size of SIZES) expect([interp, size, detect(cmd(size))]).toEqual([interp, size, expect.not.arrayContaining(['/tmp/x/table.md'])]);
         expectLinearScaling(interp, SMALL, LARGE, size => detectAt(cmd(size)));
       }
-    }, SCALING_TEST_TIMEOUT_MS);
+    });
 
     it('one unclosed-bracket line: refused, linear', () => {
       const body = (size: number): string => `print(${fill("t, '/tmp/x/a', ", size)}`;
       expectLinearScaling('unclosed bracket', SMALL, LARGE, size => detectAt(heredoc('python3 -', body(size))));
       for (const size of SIZES) expect([size, bodyIsAllDataRead(body(size), 'python')]).toEqual([size, false]);
-    }, SCALING_TEST_TIMEOUT_MS);
+    });
 
     it('bracket nesting, an unclosed quote, a long method chain and a long operator chain: linear', () => {
       const bodies: Array<(size: number) => string> = [
@@ -636,11 +531,11 @@ describe('#713 — the splitter and idiom matchers are linear', () => {
           };
         });
       }
-    }, SCALING_TEST_TIMEOUT_MS);
+    });
 
     it('long blank-line body: linear', () => {
       expectLinearScaling('blank lines', SMALL, LARGE, size => detectAt(heredoc('python3 -', '\n'.repeat(size))));
-    }, SCALING_TEST_TIMEOUT_MS);
+    });
   });
 
   it('"\\n".repeat(1e5) and a 1e5-char unclosed-bracket line: linear, with a long positive alongside', () => {
@@ -650,7 +545,7 @@ describe('#713 — the splitter and idiom matchers are linear', () => {
       ['long positive', size => fill("print(open('/tmp/x/table.md').read())\n", size), true],
     ] as Array<[string, (size: number) => string, boolean]>) {
       expect([name, bodyIsAllDataRead(body(1e5), 'python')]).toEqual([name, masked]);
-      expectLinearScaling(name, 1e5 / 4, 1e5, size => {
+      expectLinearScaling(name, 1e5 / 8, 1e5, size => {
         const built = body(size);
         const cmd = heredoc('python3 -', built);
         return () => {
@@ -659,7 +554,7 @@ describe('#713 — the splitter and idiom matchers are linear', () => {
         };
       });
     }
-  }, SCALING_TEST_TIMEOUT_MS);
+  });
 
   it('through evaluateToolCall at FALLBACK_SCAN_CAP: masked and scanned bodies both linear', () => {
     const read = (size: number): string => fill("t = open('/tmp/x/table.md').read()\nprint(len(t))\n", size);
@@ -669,14 +564,14 @@ describe('#713 — the splitter and idiom matchers are linear', () => {
     ] as Array<[(size: number) => string, string, boolean]>) {
       const cmd = (size: number): string => heredoc('python3 -', body(size));
       expect([path, asked(cmd(FALLBACK_SCAN_CAP)).includes(path)]).toEqual([path, offered]);
-      expectLinearScaling(path, FALLBACK_SCAN_CAP / 4, FALLBACK_SCAN_CAP, size => {
+      expectLinearScaling(path, FALLBACK_SCAN_CAP / 8, FALLBACK_SCAN_CAP, size => {
         const built = cmd(size);
         return () => {
           asked(built);
         };
       });
     }
-  }, SCALING_TEST_TIMEOUT_MS);
+  });
 });
 
 /**
@@ -834,7 +729,12 @@ describe('#713 r2 B2 — only a closed set of inert interpreter flags keeps the 
     }
   });
 
-  it('the intro check is linear: 100 KB intros of repeated flags or spaces', () => {
+  // This does NOT prove that the intro parser is linear. The large call (100,000
+  // chars) is over both SPAN_CLASSIFY_CAP (32,768) and OVERSIZED_COMMAND_LENGTH
+  // (50,000), so the guard skips script folding and the data-read intro check in it;
+  // the small call (12,500) is under both and runs them. What the rows show is
+  // that the whole guard call does not blow up on a long intro.
+  it('the whole guard call stays linear on 100 KB intros of repeated flags or spaces', () => {
     const body = "import json\nrows = json.load(open('/tmp/x/table.md'))\nprint(len(rows))";
     const intros: Array<(size: number) => string> = [
       size => `python3${' -u'.repeat(Math.ceil(size / 3))} -`,
@@ -844,14 +744,14 @@ describe('#713 r2 B2 — only a closed set of inert interpreter flags keeps the 
       size => `node${' --no-warnings'.repeat(Math.ceil(size / 12))} -Z`,
     ];
     for (const [i, interp] of intros.entries()) {
-      expectLinearScaling(`intro ${i}: ${interp(16)}`, 1e5 / 4, 1e5, size => {
+      expectLinearScaling(`intro ${i}: ${interp(16)}`, 1e5 / 8, 1e5, size => {
         const cmd = heredoc(interp(size), body);
         return () => {
           asked(cmd);
         };
       });
     }
-  }, SCALING_TEST_TIMEOUT_MS);
+  });
 });
 
 describe('#713 r2 N1/N2 — Perl read modes and Python codec names are closed sets', () => {
