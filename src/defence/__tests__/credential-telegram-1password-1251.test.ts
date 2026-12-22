@@ -195,6 +195,18 @@ describe('#1251 Telegram bot token', () => {
       expect(providersOf(content)).not.toContain('telegram');
     });
 
+    // One digit is enough, and a name of this exact shape is a disclosed cost:
+    // it is blocked although it is not a token. Pinned so a change shows up.
+    it.each([
+      ['queue name in an ARN', 'arn:aws:sqs:us-east-1:123456789012:'],
+      ['file:line:Name reference', 'src/generated.ts:12345:'],
+      ['image tag', 'registry.example.invalid/team/build12345678:'],
+    ])('known lookalike, still named: %s', (_label, prefix) => {
+      const name = 'AuthenticationServiceProviderForV42';
+      expect(name).toHaveLength(35);
+      expect(providersOf(prefix + name)).toContain('telegram');
+    });
+
     it('the digit may be anywhere in the secret, first or last', () => {
       const letters = 'pproveEachPendingItemInTheQueueNow';
       expect(letters).toHaveLength(34);
