@@ -106,6 +106,9 @@ export function expectGoalpostGuardContract(source: string): void {
   if (job.name !== 'goalpost-guard') fail('job-name');
   if (job['runs-on'] !== 'ubuntu-latest') fail('runner');
   if (job['timeout-minutes'] !== '5') fail('timeout');
+  // That also hides quotes and string tags, so decode again with numbers typed.
+  const typed = map(yaml.safeLoad(text, { schema: yaml.JSON_SCHEMA }));
+  if (map(map(typed.jobs)['goalpost-guard'])['timeout-minutes'] !== 5) fail('timeout-number');
 
   const checkout = map(steps[0]);
   exactKeys('checkout', checkout, ['uses', 'with']);
