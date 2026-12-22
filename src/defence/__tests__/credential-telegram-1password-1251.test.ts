@@ -2,12 +2,14 @@
  * #1251 — named detection for Telegram bot tokens and 1Password
  * service-account tokens.
  *
- * Before this, neither format had a provider pattern: a Telegram token was at
- * best a generic `high_entropy` finding (medium, warned — not blocked), and a
- * 1Password service-account token, which unlocks every vault the account can
- * read, was the same. Both now go through the ordinary provider-pattern
- * contract: `api_key`, a named provider, `critical`, blocked under the default
- * config, redacted to `[REDACTED-api_key-<provider>]`.
+ * Before this, neither format had a provider pattern. Assigned to a name
+ * ending in `TOKEN`, a token was already a generic `env_secret` (high,
+ * blocked); anywhere else it was at most a generic `high_entropy` finding
+ * (low for Telegram, medium for 1Password), which does not block. Both now go
+ * through the ordinary provider-pattern contract: `api_key`, a named provider,
+ * `critical`, blocked under the default config, redacted to
+ * `[REDACTED-api_key-<provider>]` unless a wider match covers the token, in
+ * which case that match's placeholder is used.
  *
  * Every fixture below is GENERATED at runtime from a fixed character cycle or
  * from an obviously fake JSON object. None is, or was derived from, a real
@@ -146,6 +148,14 @@ describe('#1251 Telegram bot token', () => {
     }
   });
 
+  it.each([
+    ['env assignment', `TELEGRAM_BOT_TOKEN=${TG}`, 'TELEGRAM_BOT_[REDACTED-env_secret]'],
+    ['long Bot API URL', `https://api.telegram.org/bot${TG}/sendMessage`, 'https://api.telegram.org/bot[REDACTED-high_entropy]'],
+  ])('a wider match owns the placeholder, and the token is still gone: %s', (_label, content, expected) => {
+    expect(findingFor(content, 'telegram')).toEqual(expect.objectContaining({ severity: 'critical', action: 'blocked' }));
+    expect(redactCredentials(content)).toBe(expected);
+  });
+
   it('redacts every occurrence', () => {
     const out = redactCredentials(`${TG} and again ${TG}`);
     expect(out).toBe('[REDACTED-api_key-telegram] and again [REDACTED-api_key-telegram]');
@@ -172,8 +182,19 @@ describe('#1251 Telegram bot token', () => {
       ['a clock time', 'The deploy ran at 12:34:56 and finished at 12:35:10'],
       ['a numbered prose label', 'Ticket 12345678: Approve the rollout after the review meeting.'],
       ['the redacted form', 'bot token 1234567890:****REDACTED****'],
+      ['an image tag after a build number', `registry.example.invalid/team/build12345678:${body}`],
+      ['an id glued to a word that only ends in bot', `robot1234567890:${body}`],
+      ['a 35-letter name after a number', '12345678:ApproveEachPendingItemInTheQueueNow'],
+      ['a file:line:Name reference', 'src/generated.ts:12345:AuthenticationServiceProviderFactor x'],
     ])('%s', (_label, content) => {
       expect(providersOf(content)).not.toContain('telegram');
+    });
+
+    it('the digit may be anywhere in the secret, first or last', () => {
+      const letters = 'pproveEachPendingItemInTheQueueNow';
+      expect(letters).toHaveLength(34);
+      expect(providersOf(telegramToken('1234567890', 'A7' + letters.slice(1)))).toContain('telegram');
+      expect(providersOf(telegramToken('1234567890', 'A' + letters.slice(0, 33) + '7'))).toContain('telegram');
     });
 
     it('a numbered sentence whose letters collapse to the exact token width is not a token', () => {
@@ -211,6 +232,10 @@ describe('#1251 1Password service-account token', () => {
   it('redacts the generated JSON-shaped token completely', () => {
     const out = redactCredentials(`vault access ${OP} (CI only)`);
     expect(out).toBe('vault access [REDACTED-api_key-1password] (CI only)');
+  });
+
+  it('a quoted env assignment owns the placeholder, and the token is still gone', () => {
+    expect(redactCredentials(`export OP_SERVICE_ACCOUNT_TOKEN="${OP}"`)).toBe('export OP_SERVICE_ACCOUNT_[REDACTED-env_secret]');
   });
 
   it('detects a line-wrapped token (#543 collapsed pass) and redacts the whole span', () => {

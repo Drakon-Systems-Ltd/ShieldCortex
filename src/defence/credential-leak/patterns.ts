@@ -368,7 +368,10 @@ export const API_KEY_PATTERNS: CredentialPattern[] = [
   // 1Password service-account token (#1251): `ops_` + base64 of a JSON object,
   // so the body always opens `eyJ` (base64 of `{"`). It authenticates the CLI
   // and SDKs to every vault the service account can read. Issued tokens run to
-  // several hundred characters; 250 body characters is the floor.
+  // several hundred characters; 250 characters after `eyJ` is a heuristic
+  // floor. A line-wrapped token is rebuilt by the separator-collapsed pass,
+  // which, as for every open-ended key pattern, can take in a following line
+  // that itself reads as key material (`build42`).
   {
     name: '1Password Service Account Token',
     type: 'api_key',
@@ -379,18 +382,26 @@ export const API_KEY_PATTERNS: CredentialPattern[] = [
   },
   // Telegram Bot API token (#1251): `<bot id>:<secret>`. The id is the bot's
   // numeric user id (5–16 digits — ids are up to 52 bits); the secret is 35
-  // base64url characters beginning with `A`. Whoever holds it is the bot:
-  // reads every chat it is in and posts as it.
+  // base64url characters beginning with `A`. Whoever holds it can act as the
+  // bot. The shape is a recognition heuristic, not a published guarantee.
   //
-  // Both ends are bounded: the id must not be the tail of a longer digit run,
-  // and the secret must not continue — a 36-character run is some other
-  // value. A letter MAY precede the id, because the Bot API URL puts the token
-  // straight after `bot` (`api.telegram.org/bot<id>:<secret>/getMe`).
+  // Both ends are bounded: the id must not be the tail of a longer number or
+  // word, and the secret must not continue — a 36-character run is some other
+  // value. The one word allowed straight before the id is `bot`, because the
+  // Bot API URL puts the token there (`api.telegram.org/bot<id>:<secret>/getMe`).
+  //
+  // The secret must hold a digit. Number, colon, 35-letter name is also the
+  // shape of a build tag (`build12345678:Approve…`), a `file:line:Name` or an
+  // ARN, and a critical finding blocks the write. A random secret has no digit
+  // about 3 times in 1,000; such a token is not named and is left to the
+  // generic rules (entropy, `TOKEN=` assignment).
   {
     name: 'Telegram Bot Token',
     type: 'api_key',
     provider: 'telegram',
-    regex: /(?<![0-9])[0-9]{5,16}:A[A-Za-z0-9_-]{34}(?![A-Za-z0-9_-])/g,
+    // The left boundary is checked after the colon, so ordinary prose costs
+    // nothing beyond the search for a digit run.
+    regex: /(?<![0-9])[0-9]{5,16}:(?<=(?<![A-Za-z0-9])(?:[Bb]ot)?[0-9]{5,16}:)A(?=[A-Za-z_-]{0,33}[0-9])[A-Za-z0-9_-]{34}(?![A-Za-z0-9_-])/g,
     severity: 'critical',
     confidence: 0.95,
     // No value rebuilt by the separator-collapsed pass counts. The shape has
@@ -398,8 +409,8 @@ export const API_KEY_PATTERNS: CredentialPattern[] = [
     // `12345678: Approve each pending item in the queue now.` glues into a
     // numeric id plus exactly 35 letters, and a separate number before a real
     // token (`Bot 2 <token>`) glues onto the id and reports the token twice.
-    // A contiguous token is caught by the direct pass; a split one is left to
-    // the entropy net.
+    // A contiguous token is caught by the direct pass. A split one is not
+    // named: the entropy net may catch a long enough piece, or nothing may.
     collapsedValuePattern: /(?!)/,
   },
   // Azure Subscription Key
