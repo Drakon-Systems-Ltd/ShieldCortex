@@ -3349,12 +3349,17 @@ export function createInterceptor(
     // fixed denial on failure), with `baseOf()` (the unattended floor builds
     // no `base` up front) and `rowCall` (#1259 value-free projection).
     if (isAlwaysBlockVerdict(v.signals)) {
-      denyWithAudit({
-        call: rowCall, label: 'action-guard always-block',
-        row: () => ({ ...baseOf(), action: 'require_approval', outcome: 'auto_denied' }),
-        after: () => log.warn(`[shieldcortex] action-guard DENIED ${context.toolName}: always-block — no approval, grant or card can release it [${v.signals.join(', ')}]`),
-        denial: () => `ShieldCortex: tool call blocked — always-block action (${v.signals.join(', ')}); only a policy edit by the owner changes this`,
-      });
+      // The unattended self-protection floor is already final: every release
+      // exit below skips it and the no-approver branch denies it whatever the
+      // failure policy says. It keeps main's #1273 path, row and reason.
+      if (!unattendedFloor) {
+        denyWithAudit({
+          call: rowCall, label: 'action-guard always-block',
+          row: () => ({ ...baseOf(), action: 'require_approval', outcome: 'auto_denied' }),
+          after: () => log.warn(`[shieldcortex] action-guard DENIED ${context.toolName}: always-block — no approval, grant or card can release it [${v.signals.join(', ')}]`),
+          denial: () => `ShieldCortex: tool call blocked — always-block action (${v.signals.join(', ')}); only a policy edit by the owner changes this`,
+        });
+      }
     }
     const promptOnly = isPromptOnlyVerdict(v.signals);
     // read-secret-file (Option B): a read-origin credential card is released

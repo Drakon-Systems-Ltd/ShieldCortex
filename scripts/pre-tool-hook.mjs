@@ -3589,16 +3589,16 @@ const HELD_REACH_ANSWER = Object.freeze({
  * Returns:
  *   null — no hold attempted (no card channel, no dist module, no call hash,
  *          not the real dangerous tier). The caller's deny path is unchanged.
- *   { handled: false, note } — a hold was wanted but is not possible (hook
- *          timeout too short, store unwritable). The caller denies as before
+ *   { handled: false, note } — a hold was wanted but is not possible (no
+ *          approval route, hook timeout too short, store unwritable). The caller denies as before
  *          and appends `note`.
  *   { handled: true, ... } — a decision has been emitted here.
  */
 /**
  * #853 Option A — does this host have an approval CARD route?
  *
- * Two routes count, and either one means a headless approvable call is NEVER
- * the no-card-route advisory (allow + log):
+ * Two routes count. With neither, a headless approvable call is denied with
+ * the no-route reason (ruling §3 as amended):
  *   - the native OpenClaw card (`notify.openclaw === true`) — held under the
  *     card, or failed CLOSED to the honest denial when it cannot be assembled;
  *   - a webhook (the operator's Telegram/chat bridge) able to carry the #815
@@ -3608,8 +3608,8 @@ const HELD_REACH_ANSWER = Object.freeze({
  * "Usable", not "mentioned": a webhook counts only if its URL survives the
  * transport's own `normaliseWebhookUrl` (a rejected URL can deliver nothing —
  * that host is truly unrouted). If the normaliser itself cannot be loaded we
- * cannot tell, so a configured `webhookUrl` fails CLOSED to the denial, never
- * open to advisory. Never throws.
+ * cannot tell, so a configured `webhookUrl` counts as a route. The call is
+ * denied either way; only the stated reason differs. Never throws.
  */
 async function approvalCardRouteConfigured(rawNotify, notify) {
   try {
@@ -3627,7 +3627,7 @@ async function approvalCardRouteConfigured(rawNotify, notify) {
     } catch {
       normalise = null;
     }
-    if (!normalise) return true; // cannot tell → fail CLOSED (deny), never advisory
+    if (!normalise) return true; // cannot tell → do not claim there is no route
     return normalise(rawNotify.webhookUrl) !== undefined;
   } catch {
     return true; // fail CLOSED
@@ -3640,12 +3640,16 @@ async function tryHoldForOwner(holdCtx, ctx) {
   // Ruling §1: always-block (self-protection floor, unscanned) is never
   // held and never advisory — a card could approve what may not be approved.
   if (holdCtx.approvable !== true) return null;
-  // Ruling §3: enforce + headless + NO card route → treat as advisory,
-  // never a silent deny. Only the approvable category; always-block stays.
-  // "Configured" is the operator's config, not whether the transport loaded:
-  // a card route that is configured but cannot be assembled (missing dist,
-  // no binary) fails CLOSED to the honest denial, never to advisory.
-  if (holdCtx.cardRouteConfigured !== true) return { noRoute: true };
+  // Ruling §3 as amended (issuecomment-7940762260): enforce + headless + no
+  // usable approval route → DENY, never a silent one. Nothing can be held, so
+  // the caller denies and audits as usual, and this note says why.
+  if (holdCtx.cardRouteConfigured !== true) {
+    return {
+      handled: false,
+      state: 'no-card-route',
+      note: 'Approval was needed, but no approval route is configured on this host, so nobody could be asked. Nothing ran.',
+    };
+  }
   if (!notify?.openclawBin) return null;
   const mod = await loadHeldAction();
   if (!mod) return null;
@@ -3864,28 +3868,6 @@ async function emitApprovalRequired(toolName, auditVerdict, toolInput, permissio
     hold = null;
   }
   if (hold?.handled) return hold;
-  if (hold?.noRoute) {
-    // #853 ruling §3: approvals have no route to the owner on this host, so
-    // an approvable call under enforce is ADVISORY here — allow, log and
-    // notify, exactly as Watch-only would. Never `denied_no_prompt_surface`.
-    const verdict = { ...auditVerdict, reason };
-    const advisoryId = writeTerminalOutcomeAudit(toolName, verdict, toolInput, 'warn', 'warned', 'action_guard_warning', {
-      ...baseExtra,
-      ...(safePermissionMode(permissionMode) ? { permissionMode: safePermissionMode(permissionMode) } : {}),
-      noPromptSurfaceReason: noPromptSurface,
-      hold: { state: 'no-card-route' },
-      ...broker,
-    });
-    const notified = await alertGuardOutcome(notify, {
-      toolName, toolInput, verdict, outcome: 'warned', event: 'action_guard_warning', sessionKey: baseExtra.sessionKey, actionId: advisoryId,
-    });
-    recordNotifyAudit(toolName, verdict, toolInput, { ...baseExtra, actionId: advisoryId }, notified);
-    console.error(
-      `[shieldcortex] ⚠️ Action Guard: ${safeToolName(toolName)} needs approval, but ${noPromptSurface} and approvals have NO card route on this host — `
-      + `advisory: allowed and logged (${advisoryId}) [${safeSignalList(verdict.signals).join(', ')}]. Configure an OpenClaw card route (held) or a notify webhook (denied with the approval card) to stop these instead.`,
-    );
-    return { handled: true, decision: 'advisory', state: 'no-card-route', actionId: advisoryId };
-  }
   const actionId = writeTerminalOutcomeAudit(toolName, { ...auditVerdict, reason }, toolInput, action, 'denied_no_prompt_surface', 'action_guard_denial', {
     ...baseExtra,
     ...(hold?.actionId ? { actionId: hold.actionId } : {}),
@@ -4728,8 +4710,7 @@ process.stdin.on('end', async () => {
       retryCtx,
       // #853: only the real dangerous tier may hold. `approvable` is the
       // ruling's approvable category: not the self-protection floor and not
-      // an unscanned call (both always-block), so only these can ever take
-      // the no-card-route advisory path. #959 B1: main's prompt-only and
+      // an unscanned call (both always-block). #959 B1: main's prompt-only and
       // read-origin exclusions apply here too — neither may be cleared by an
       // approval route, so neither is approvable and both keep main's deny.
       {
