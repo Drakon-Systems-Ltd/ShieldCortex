@@ -8,10 +8,10 @@
  * the vector was milliseconds away.
  *
  * Inserts only. The command's other write, the in-place update of a near
- * duplicate, needs its dedupe search to score an existing row above 0.9, and
- * that search runs on the RRF ranker, whose scores for an identical title top
- * out near 0.03. The command cannot reach that branch, so nothing here drives
- * it.
+ * duplicate, needs its dedupe search to score an existing row above 0.9. On
+ * the default RRF ranker the scores for an identical title top out near 0.03,
+ * so the command does not reach that branch here. The opt-in legacy ranker can
+ * reach it; that path is not covered by the wait and nothing here drives it.
  *
  * What is real here: the CLI entry (`handleRememberCommand`), the store, the
  * SQLite file on disk (closed by the command, reopened to read the result) and
@@ -126,6 +126,14 @@ jest.unstable_mockModule('worker_threads', () => ({
   },
 }));
 
+/** What the command's cloud-sync drain waits for. Settled unless a test holds it. */
+let cloudDrain: Promise<void> = Promise.resolve();
+const realCloudSync = await import('../cloud/sync.js');
+jest.unstable_mockModule('../cloud/sync.js', () => ({
+  ...realCloudSync,
+  flushPendingCloudSync: () => cloudDrain,
+}));
+
 const { handleRememberCommand } = await import('../cli/remember.js');
 const { closeDatabase, getDatabase, initDatabase } = await import('../database/init.js');
 const { disposeModel } = await import('../embeddings/index.js');
@@ -171,6 +179,9 @@ interface Row { id: number; title: string; content: string; embedding: Buffer | 
 
 /** Reopen the file the command closed and read what it left there. */
 function readRows(): Row[] {
+  // initDatabase() hands back an open connection, so prove there is none: the
+  // rows below then come from the file, not from the command's own handle.
+  expect(() => getDatabase()).toThrow('Database not initialized');
   initDatabase();
   try {
     return getDatabase()
@@ -197,6 +208,7 @@ describe('#1204 remember leaves a usable vector behind', () => {
     onHeld = null;
     noModel = null;
     workersStarted = 0;
+    cloudDrain = Promise.resolve();
     clearQueryEmbeddingCache();
     delete process.env.SHIELDCORTEX_SKIP_EMBEDDINGS;
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-1204-'));
@@ -308,14 +320,39 @@ describe('#1204 remember leaves a usable vector behind', () => {
       rows: 1,
       embedding: null,
     });
-    // It gave up on its own bound, well inside the generator's 30 s inference
-    // timeout, which would otherwise be what ends an unbounded wait.
-    expect(waitedMs).toBeGreaterThan(0);
-    expect(waitedMs).toBeLessThanOrEqual(10_000);
+    // It gave up on its own 5 s bound: still waiting one step before it, gone
+    // at it. The generator's 30 s inference timeout never came into play.
+    expect(waitedMs).toBe(5000);
     expect(events.indexOf('terminate:outstanding=1')).toBeLessThan(events.indexOf('exit:0'));
     expect(jest.getTimerCount()).toBe(0);
     // A cancelled embed is a disposal, not a failure.
     expect(errorSpy.mock.calls.map((c) => String(c[0])).filter((m) => m.includes('embedding'))).toEqual([]);
+  });
+
+  it('an embed that arrives after the bound, while the cloud drain still runs, is kept', async () => {
+    const title = 'sc1204 synthetic late';
+    const content = 'synthetic note whose embedding lands during a slow cloud drain';
+    let releaseDrain!: () => void;
+    cloudDrain = new Promise<void>((resolve) => { releaseDrain = resolve; });
+    useFakeTimersForTimeoutsOnly();
+
+    const { run } = await startHoldingRowEmbed(title, content);
+    expect(await runUntilExitOrParked()).toBe('parked');
+    // Past the 5 s bound with the drain still going: the two waits overlap, so
+    // nothing has been disposed and the worker can still answer.
+    await jest.advanceTimersByTimeAsync(6000);
+    expect({ state: await runUntilExitOrParked(), terminations: terminateEvents() })
+      .toEqual({ state: 'parked', terminations: [] });
+    expect(completeHeldEmbed()).toBe(true);
+    await runUntilExitOrParked();
+    releaseDrain();
+    await expect(run).rejects.toBeInstanceOf(ExitCalled);
+
+    const rows = readRows();
+    expect({ exits: exitEvents(), terminations: terminateEvents(), rows: rows.length })
+      .toEqual({ exits: ['exit:0'], terminations: ['terminate:outstanding=0'], rows: 1 });
+    expect(rows[0].embedding!.equals(vectorBytes(`${title} ${content}`))).toBe(true);
+    expect(jest.getTimerCount()).toBe(0);
   });
 
   it('with no usable model the command does not wait and reports nothing new', async () => {

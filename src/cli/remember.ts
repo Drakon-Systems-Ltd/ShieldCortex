@@ -126,12 +126,14 @@ function readPipedStdin(): Promise<string> {
 }
 
 /**
- * How long the exit will wait for the write's own embedding (#1204).
+ * How long the exit will wait for the write's own embedding to come back
+ * (#1204).
  *
- * With the model loaded an embed takes tens of milliseconds, so this is a
- * ceiling for a stuck worker, not a typical delay. It sits well under the
+ * A ceiling for a stuck worker, not a typical delay. It sits well under the
  * generator's 30 s inference timeout and under the cloud-sync drain it runs
- * alongside.
+ * alongside. It bounds the wait for the vector, not the UPDATE that stores it:
+ * that is a synchronous SQLite call and can sit out `busy_timeout` when another
+ * process holds the write lock.
  */
 const EMBEDDING_WAIT_MS = 5000;
 
@@ -140,10 +142,11 @@ const EMBEDDING_WAIT_MS = 5000;
  * before the worker is disposed (#1204).
  *
  * The write returns before its embedding does, and disposing the worker (#633)
- * cancels whatever is still in flight, so without this the row was always left
+ * cancels whatever is still in flight, so without this the row was usually left
  * with no vector. Resolves when every pending embedding write has settled or
- * `maxWaitMs` has passed, whichever is first. The timer is cleared either way,
- * and this never rejects: the exit must not depend on it.
+ * `maxWaitMs` has passed, whichever is first. Passing the bound cancels
+ * nothing by itself; the disposal that follows does. The timer is cleared
+ * either way, and this never rejects: the exit must not depend on it.
  *
  * Only when this process's worker has already produced a vector, which the
  * dedupe search before the write does when the model works. With no model,
