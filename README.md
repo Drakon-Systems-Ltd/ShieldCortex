@@ -154,7 +154,7 @@ Webhook notifications for a headless denial or a held approval end with a `card`
 
 ### Browsing memories in the local dashboard
 
-Since 5.22.2, **Memory → Search & browse** pages through the memories that match your filters, 50 at a time, so you can go past the first 1,000. Pages are filled in order of last access, newest first, and ties keep the same order while nothing changes. The sort control reorders only the page you are on. Search works differently: it returns up to 1,000 results in one list, without pages, and sorting covers that whole list. If memories change while you browse, a row can appear twice or be skipped; recalling or reinforcing a memory counts as a change.
+Since 5.22.2, **Memory → Search & browse** pages through the memories that match your filters, 50 at a time, so you can go past the first 1,000. Pages normally fill with the most recently used memories first, though some, such as merged ones, can appear out of order. The sort control reorders only the page you are on; Recent and Oldest go by creation date. Search works differently: it returns up to 1,000 results in one list, without pages, and sorting covers that whole list. If memories change while you browse, a row can appear twice or be skipped; recalling or reinforcing a memory counts as a change.
 
 ## Free and Cloud
 
