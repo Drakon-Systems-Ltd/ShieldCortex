@@ -34,8 +34,9 @@
  *     extractor, the call proceeds, and the key NAME (never its value) is
  *     returned in `strippedKeys` as a bounded contract-drift observation.
  *
- * One exact-special contract opts OUT of that split: `hermes.terminal` sets
- * `rejectUnknown`, so every undeclared key there is still `UNKNOWN_KEYS` (#1295).
+ * The two Hermes contracts opt OUT of that split: `hermes.terminal` and
+ * `hermes.process_manage` set `rejectUnknown`, so every undeclared key there is
+ * still `UNKNOWN_KEYS` (#1295).
  *
  * Inertness is decided by ShieldCortex's OWN reader lists, so a caller cannot
  * nominate its key as inert. A dropped key is never forwarded, never granted
@@ -283,8 +284,8 @@ interface ExactSpecialSchema {
    * of counting as absent. See `OPENCLAW_EXEC_PRESENCE_TYPED`.
    */
   presenceTyped?: ReadonlySet<string>;
-  /** Declared whole-number fields and their inclusive floor. No ceiling. */
-  integerFields?: Record<string, { min: number }>;
+  /** Declared whole-number fields and their inclusive floor, if any. No ceiling. */
+  integerFields?: Record<string, { min?: number }>;
   /**
    * Declared fields that carry a flat list of strings, bounded by
    * `STRING_LIST_MAX`. `orBoolean` also accepts a plain boolean.
@@ -793,6 +794,42 @@ const HERMES_TERMINAL_STRING_LIST_FIELDS: Record<string, { orBoolean: boolean }>
 /** EXACT native spelling only, as with `exec`: no MCP or suffix spelling. */
 const HERMES_TERMINAL_ALIASES = new Set(['terminal']);
 
+/**
+ * #1295 — the live Hermes `process_manage` bag (`tools/process_manage_tool.py`
+ * `PROCESS_SCHEMA`, read 22 Dec 2026): the control plane for a background
+ * `terminal` command. Without this contract the name matched the exec word
+ * `process` and every call, `{action:'list'}` included, was an UNKNOWN_KEY.
+ *
+ * As with `OPENCLAW_PROCESS_KEYS`, the bag carries no command key and
+ * `family: 'read'` is schema routing only: `evaluateToolCallCore` reads
+ * `action` and gates every verb that changes a running command.
+ *
+ * `data` is in `GUARD_EVIDENCE_KEYS` and is declared, so the guard scans it
+ * itself on the action branch. `session_id` is typed as the host declares it.
+ */
+const HERMES_PROCESS_MANAGE_KEYS = new Set<string>([
+  'action', 'session_id', 'data', 'timeout', 'offset', 'limit', 'acknowledge',
+]);
+
+const HERMES_PROCESS_MANAGE_FIELD_TYPES: Record<string, 'string' | 'boolean' | 'number'> = {
+  action: 'string',
+  session_id: 'string',
+  data: 'string',
+  acknowledge: 'boolean',
+};
+
+const HERMES_PROCESS_MANAGE_PRESENCE_TYPED = new Set<string>(['acknowledge']);
+
+/** The host declares no floor for `offset`. */
+const HERMES_PROCESS_MANAGE_INTEGER_FIELDS: Record<string, { min?: number }> = {
+  timeout: { min: 1 },
+  limit: { min: 1 },
+  offset: {},
+};
+
+/** EXACT native spelling only, as with `terminal`. */
+const HERMES_PROCESS_MANAGE_ALIASES = new Set(['process_manage']);
+
 const OPENCLAW_SPAWN_INERT = new Set<string>(['outputSchema']);
 
 function exactSpecialSchemaFor(toolName: string): ExactSpecialSchema | null {
@@ -847,6 +884,17 @@ function exactSpecialSchemaFor(toolName: string): ExactSpecialSchema | null {
       rejectUnknown: true,
       family: 'exec',
       contract: 'hermes.terminal',
+    };
+  }
+  if (HERMES_PROCESS_MANAGE_ALIASES.has(exact)) {
+    return {
+      allowed: HERMES_PROCESS_MANAGE_KEYS,
+      fieldTypes: HERMES_PROCESS_MANAGE_FIELD_TYPES,
+      presenceTyped: HERMES_PROCESS_MANAGE_PRESENCE_TYPED,
+      integerFields: HERMES_PROCESS_MANAGE_INTEGER_FIELDS,
+      rejectUnknown: true,
+      family: 'read',
+      contract: 'hermes.process_manage',
     };
   }
   return null;
@@ -1140,8 +1188,8 @@ function specialFieldShapeError(
     reason: `Field "${key}" ${what}`,
   });
   const integer = special?.integerFields?.[key];
-  if (integer && !(Number.isInteger(value) && (value as number) >= integer.min)) {
-    return fail(`must be a whole number of at least ${integer.min}`, value);
+  if (integer && !(Number.isInteger(value) && (value as number) >= (integer.min ?? -Infinity))) {
+    return fail(`must be a whole number${integer.min === undefined ? '' : ` of at least ${integer.min}`}`, value);
   }
   const list = special?.stringListFields?.[key];
   if (list && !(list.orBoolean && typeof value === 'boolean')) {

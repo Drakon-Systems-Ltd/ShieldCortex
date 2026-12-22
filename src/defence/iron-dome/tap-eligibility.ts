@@ -36,7 +36,9 @@ import { CATASTROPHIC_SIGNALS, GUARD_SELF_PROTECTION_SIGNALS } from './tool-acti
  *     the prompt or in a terminal (`shieldcortex approve --denial <id>`);
  *   - `oversized-command`, `command-evidence-unscannable`: not fully read;
  *   - every `openclaw-process-*` signal: OpenClaw keeps its own approval
- *     channel (#220), taps never answer it.
+ *     channel (#220), taps never answer it;
+ *   - every `hermes-process-*` signal (#1295): the same rule for the Hermes
+ *     process tool.
  */
 export const TAP_ELIGIBLE_SIGNALS: readonly string[] = Object.freeze([
   'change-permissions',
