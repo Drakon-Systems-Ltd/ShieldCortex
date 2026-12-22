@@ -166,8 +166,9 @@ function splitStatements(cmd: string): string[] {
     }
     if (c === '"' || c === "'") { q = c; cur += c; continue; }
     if (c === '\\' && i + 1 < cmd.length) { cur += c + cmd[++i]; continue; }
-    // An unquoted `#` at the start of a word begins a comment: not an argument.
-    if (c === '#' && (cur === '' || /\s$/.test(cur))) {
+    // An unquoted `#` starts a comment only where a shell would: at the
+    // start of a word. The break is the same default IFS as words().
+    if (c === '#' && (cur === '' || isDefaultIfsBreak(cur[cur.length - 1] ?? ''))) {
       while (i + 1 < cmd.length && cmd[i + 1] !== '\n') i++;
       continue;
     }
@@ -181,6 +182,15 @@ function splitStatements(cmd: string): string[] {
   }
   out.push(cur);
   return out.map((s) => s.trim()).filter(Boolean);
+}
+
+/**
+ * Word break matching a shell's default IFS: space, tab and newline only.
+ * Other ASCII and Unicode whitespace stays inside the word, because the
+ * shell does not split on it either.
+ */
+function isDefaultIfsBreak(c: string): boolean {
+  return c === ' ' || c === '\t' || c === '\n';
 }
 
 /** Shell-ish word split: quotes removed, backslash escapes honoured. */
@@ -199,7 +209,7 @@ function words(stmt: string): string[] {
     }
     if (c === '"' || c === "'") { q = c; has = true; continue; }
     if (c === '\\' && i + 1 < stmt.length) { cur += stmt[++i]; has = true; continue; }
-    if (/\s/.test(c)) {
+    if (isDefaultIfsBreak(c)) {
       if (has) { out.push(cur); cur = ''; has = false; }
       continue;
     }
