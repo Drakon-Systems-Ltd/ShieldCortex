@@ -8,10 +8,11 @@
  * the vector was milliseconds away.
  *
  * Inserts only. The command's other write, the in-place update of a near
- * duplicate, needs its dedupe search to score an existing row above 0.9. On
- * the default RRF ranker the scores for an identical title top out near 0.03,
- * so the command does not reach that branch here. The opt-in legacy ranker can
- * reach it; that path is not covered by the wait and nothing here drives it.
+ * duplicate, needs its dedupe search to score an existing row above 0.9, and
+ * that search always runs on the RRF ranker (`remember` passes no config, and
+ * the default one pins the engine), whose scores for an identical title top
+ * out near 0.03. The command cannot reach that branch, so nothing here drives
+ * it.
  *
  * What is real here: the CLI entry (`handleRememberCommand`), the store, the
  * SQLite file on disk (closed by the command, reopened to read the result) and
@@ -128,6 +129,12 @@ jest.unstable_mockModule('worker_threads', () => ({
 
 /** What the command's cloud-sync drain waits for. Settled unless a test holds it. */
 let cloudDrain: Promise<void> = Promise.resolve();
+let releaseDrain: (() => void) | null = null;
+function holdCloudDrain(): void {
+  cloudDrain = new Promise<void>((resolve) => { releaseDrain = resolve; });
+}
+/** The command a test started, until it has finished. */
+let activeRun: Promise<void> | null = null;
 const realCloudSync = await import('../cloud/sync.js');
 jest.unstable_mockModule('../cloud/sync.js', () => ({
   ...realCloudSync,
@@ -223,6 +230,16 @@ describe('#1204 remember leaves a usable vector behind', () => {
   });
 
   afterEach(async () => {
+    // A failed assertion can leave the command parked. Let it finish while
+    // process.exit is still a stub, or it would take the Jest worker with it.
+    if (activeRun && !exited()) {
+      releaseDrain?.();
+      held?.worker.answer(held.msg);
+      await jest.advanceTimersByTimeAsync(60_000);
+      await activeRun.catch(() => {});
+    }
+    activeRun = null;
+    releaseDrain = null;
     jest.useRealTimers();
     await disposeModel();
     jest.restoreAllMocks();
@@ -244,6 +261,7 @@ describe('#1204 remember leaves a usable vector behind', () => {
     const requested = new Promise<void>((resolve) => { onHeld = resolve; });
     const run = handleRememberCommand([title, '--content', content, '--project', PROJECT, '--json']);
     run.catch(() => {}); // observed by the caller; avoid an unhandled rejection meanwhile
+    activeRun = run;
     await requested;
     return { run };
   }
@@ -298,13 +316,14 @@ describe('#1204 remember leaves a usable vector behind', () => {
     // waiting for the row embed: not exited, and the worker not yet disposed.
     expect({ state: await runUntilExitOrParked(), terminations: terminateEvents() })
       .toEqual({ state: 'parked', terminations: [] });
-    // Never answered. Advance the clock until the command gives up on it.
-    let waitedMs = 0;
-    while (!exited() && waitedMs < 60_000) {
-      await jest.advanceTimersByTimeAsync(250);
-      waitedMs += 250;
-      await runUntilExitOrParked();
-    }
+    // Never answered. One millisecond short of the 5 s bound it is still
+    // waiting; at the bound it gives up. The generator's 30 s inference
+    // timeout, which would otherwise end the wait, never comes into play.
+    await jest.advanceTimersByTimeAsync(4999);
+    expect({ state: await runUntilExitOrParked(), terminations: terminateEvents() })
+      .toEqual({ state: 'parked', terminations: [] });
+    await jest.advanceTimersByTimeAsync(1);
+    expect(await runUntilExitOrParked()).toBe('exited');
     await expect(run).rejects.toBeInstanceOf(ExitCalled);
 
     const rows = readRows();
@@ -320,32 +339,49 @@ describe('#1204 remember leaves a usable vector behind', () => {
       rows: 1,
       embedding: null,
     });
-    // It gave up on its own 5 s bound: still waiting one step before it, gone
-    // at it. The generator's 30 s inference timeout never came into play.
-    expect(waitedMs).toBe(5000);
     expect(events.indexOf('terminate:outstanding=1')).toBeLessThan(events.indexOf('exit:0'));
     expect(jest.getTimerCount()).toBe(0);
     // A cancelled embed is a disposal, not a failure.
     expect(errorSpy.mock.calls.map((c) => String(c[0])).filter((m) => m.includes('embedding'))).toEqual([]);
   });
 
+  it('the embedding wait and the cloud drain overlap; they do not add up', async () => {
+    holdCloudDrain();
+    useFakeTimersForTimeoutsOnly();
+
+    const { run } = await startHoldingRowEmbed('sc1204 synthetic overlap', 'synthetic note with a slow drain and a stuck embed');
+    expect(await runUntilExitOrParked()).toBe('parked');
+    // The drain ends at 4 s. The embed is never answered, so only its own
+    // bound can end the wait: at 5 s if it started with the drain, at 9 s if
+    // it started after it.
+    await jest.advanceTimersByTimeAsync(4000);
+    releaseDrain!();
+    expect({ state: await runUntilExitOrParked(), terminations: terminateEvents() })
+      .toEqual({ state: 'parked', terminations: [] });
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(await runUntilExitOrParked()).toBe('exited');
+    await expect(run).rejects.toBeInstanceOf(ExitCalled);
+    expect({ exits: exitEvents(), terminations: terminateEvents() })
+      .toEqual({ exits: ['exit:0'], terminations: ['terminate:outstanding=1'] });
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
   it('an embed that arrives after the bound, while the cloud drain still runs, is kept', async () => {
     const title = 'sc1204 synthetic late';
     const content = 'synthetic note whose embedding lands during a slow cloud drain';
-    let releaseDrain!: () => void;
-    cloudDrain = new Promise<void>((resolve) => { releaseDrain = resolve; });
+    holdCloudDrain();
     useFakeTimersForTimeoutsOnly();
 
     const { run } = await startHoldingRowEmbed(title, content);
     expect(await runUntilExitOrParked()).toBe('parked');
-    // Past the 5 s bound with the drain still going: the two waits overlap, so
-    // nothing has been disposed and the worker can still answer.
+    // Past the 5 s bound with the drain still going: the bound cancelled
+    // nothing, so the worker has not been disposed and can still answer.
     await jest.advanceTimersByTimeAsync(6000);
     expect({ state: await runUntilExitOrParked(), terminations: terminateEvents() })
       .toEqual({ state: 'parked', terminations: [] });
     expect(completeHeldEmbed()).toBe(true);
     await runUntilExitOrParked();
-    releaseDrain();
+    releaseDrain!();
     await expect(run).rejects.toBeInstanceOf(ExitCalled);
 
     const rows = readRows();
