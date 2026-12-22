@@ -115,6 +115,12 @@ const mutations: [string, string, string, string][] = [
   ['additional permission', 'contents: read', 'contents: read\n  actions: read', 'permissions-actions'],
   ['a different runner', 'ubuntu-latest', 'self-hosted', 'runner'],
   ['different timeout', 'timeout-minutes: 5', 'timeout-minutes: 6', 'timeout'],
+  // Each decodes to the text 5 under FAILSAFE_SCHEMA, but is not the number 5.
+  ['double-quoted timeout', 'timeout-minutes: 5', 'timeout-minutes: "5"', 'timeout-number'],
+  ['single-quoted timeout', 'timeout-minutes: 5', "timeout-minutes: '5'", 'timeout-number'],
+  ['string-tagged timeout', 'timeout-minutes: 5', 'timeout-minutes: !!str 5', 'timeout-number'],
+  ['untyped-tag timeout', 'timeout-minutes: 5', 'timeout-minutes: ! 5', 'timeout-number'],
+  ['block scalar timeout', 'timeout-minutes: 5', 'timeout-minutes: |-\n      5', 'timeout-number'],
   ['unknown workflow key', 'jobs:', 'extra: x\njobs:', 'workflow-extra'],
   ['unknown job key', steps, '    extra: x\n    steps:', 'job-extra'],
   ['checkout condition', '# v4', '# v4\n        if: false', 'checkout-if'],
