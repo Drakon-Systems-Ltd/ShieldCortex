@@ -34,6 +34,19 @@ export interface AuditFinding {
   indicators?: string[];
 }
 
+/**
+ * `matchedText` of the one path-free INFO finding the memory scanner adds when
+ * discovery did not cover every memory location (cap reached, a config or
+ * folder unreadable). The human report formatters show it even though they
+ * hide other INFO findings: an incomplete scan must not read as a clean one.
+ */
+export const MEMORY_DISCOVERY_GAP_ID = 'audit:memory_discovery_incomplete';
+
+/** True for that coverage finding (and only it): the id and no file path. */
+export function isMemoryDiscoveryGapFinding(finding: AuditFinding): boolean {
+  return finding.matchedText === MEMORY_DISCOVERY_GAP_ID && !finding.filePath;
+}
+
 // ── Scanner Result ──
 
 export interface ScannerResult {
