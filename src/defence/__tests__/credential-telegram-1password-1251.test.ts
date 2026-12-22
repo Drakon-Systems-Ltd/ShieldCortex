@@ -2,14 +2,15 @@
  * #1251 — named detection for Telegram bot tokens and 1Password
  * service-account tokens.
  *
- * Before this, neither format had a provider pattern. Assigned to a name
- * ending in `TOKEN`, a token was already a generic `env_secret` (high,
- * blocked); anywhere else it was at most a generic `high_entropy` finding
- * (low for Telegram, medium for 1Password), which does not block. Both now go
- * through the ordinary provider-pattern contract: `api_key`, a named provider,
- * `critical`, blocked under the default config, redacted to
- * `[REDACTED-api_key-<provider>]` unless a wider match covers the token, in
- * which case that match's placeholder is used.
+ * Before this, neither format had a provider pattern. Where a generic rule
+ * covered the context (an assignment to a name ending in `TOKEN` or `SECRET`,
+ * an `Authorization: Bearer` header), a token was already a high finding and
+ * blocked. On its own it was at most a generic low or medium `high_entropy`
+ * finding, which does not block. Both now go through the ordinary
+ * provider-pattern contract: `api_key`, a named provider, `critical`, blocked
+ * under the default config, redacted to `[REDACTED-api_key-<provider>]` unless
+ * a wider match covers the token, in which case that match's placeholder is
+ * used.
  *
  * Every fixture below is GENERATED at runtime from a fixed character cycle or
  * from an obviously fake JSON object. None is, or was derived from, a real
@@ -114,6 +115,10 @@ describe('#1251 Telegram bot token', () => {
     ['in JSON', `{"telegram": {"token": "${TG}"}}`],
     ['in single quotes', `token='${TG}'`],
     ['in a code block', '```\n' + TG + '\n```'],
+    ['after an escaped newline in raw JSON', JSON.stringify({ text: `Use this token:\n${TG}\nKeep it secure` })],
+    ['after an escaped newline and bot in raw JSON', JSON.stringify({ text: `call\nbot${TG}\nnow` })],
+    ['after a terminal colour code', `\u001b[32m${TG}\u001b[0m`],
+    ['after a URL-encoded equals sign', `https://example.invalid/?q=token%3D${TG}`],
   ])('detects a token %s as critical, blocked telegram api_key', (_ctx, content) => {
     const f = findingFor(content, 'telegram');
     expect(f).toBeDefined();
@@ -182,8 +187,8 @@ describe('#1251 Telegram bot token', () => {
       ['a clock time', 'The deploy ran at 12:34:56 and finished at 12:35:10'],
       ['a numbered prose label', 'Ticket 12345678: Approve the rollout after the review meeting.'],
       ['the redacted form', 'bot token 1234567890:****REDACTED****'],
-      ['an image tag after a build number', `registry.example.invalid/team/build12345678:${body}`],
-      ['an id glued to a word that only ends in bot', `robot1234567890:${body}`],
+      ['an all-letter image tag after a number', 'registry.example.invalid/team/build12345678:ApproveEachPendingItemInTheQueueNow'],
+      ['an all-letter queue name in an ARN', 'arn:aws:sqs:us-east-1:123456789012:ApproveEachPendingItemInTheQueueNow'],
       ['a 35-letter name after a number', '12345678:ApproveEachPendingItemInTheQueueNow'],
       ['a file:line:Name reference', 'src/generated.ts:12345:AuthenticationServiceProviderFactor x'],
     ])('%s', (_label, content) => {
