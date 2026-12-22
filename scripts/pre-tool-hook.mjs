@@ -1340,7 +1340,7 @@ const SAFE_SIGNALS = new Set([
   'touch-sensitive-path', 'touch-approval-store', 'touch-decisions-ledger', 'modify-shell-startup',
   'dd-overwrite', 'recursive-perms-system-dir', 'registry-code-exec',
   'decode-pipe-to-shell', 'change-permissions', 'git-mutate',
-  'recursive-find-delete', 'external-egress', 'oversized-command',
+  'recursive-find-delete', 'external-egress', 'env-credential-egress', 'oversized-command',
   'opaque-script-invocation', 'opaque-script', 'opaque-command-substitution', 'secret-egress-fold',
   'force-push', 'force-push-invocation',
   // #436: schema-rejection (#412) and the other verdicts that were reaching
@@ -4003,7 +4003,8 @@ process.stdin.on('end', async () => {
         const n = a.toLowerCase();
         return hay.some((h) => h === n || h.includes(n));
       });
-      if (matched) {
+      const mixed = (verdict[Symbol.for('shieldcortex.guard.derivedUnion')] || verdict.signals.includes('env-credential-egress')) && verdict.signals.length > 1;
+      if (matched && (!mixed || verdict.signals.every(s => autoApprove.some(a => s.toLowerCase().includes(a.toLowerCase()))))) {
         writeAuditEntry(safeToolName(toolName), safeAllowAuditVerdict(verdict, 'approved'), redactedAuditArgs(toolName, toolInput), 'require_approval', 'approved', baseExtra);
         process.exit(0); // Defer to Claude Code's own permission system.
       }

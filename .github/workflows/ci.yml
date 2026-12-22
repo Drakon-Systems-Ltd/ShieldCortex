@@ -140,6 +140,13 @@ jobs:
       - name: Guard precision gate (#182 — no Action Guard false positives)
         run: npm run guard:precision -- --planes
 
+      # #1264 — the committed #1065 shadow-soak report must be exactly what its
+      # generator produces from this tree, so its numbers cannot go stale.
+      - name: Shadow soak report is current (#1264)
+        run: |
+          npx tsx scripts/shadow-effects-soak.mts --out "$RUNNER_TEMP/shadow-soak.md"
+          diff -u docs/security/1065-phase2-shadow-soak-report.md "$RUNNER_TEMP/shadow-soak.md"
+
       - name: Test
         run: npm test
 
