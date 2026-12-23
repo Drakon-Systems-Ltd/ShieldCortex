@@ -12,6 +12,8 @@
 import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { markdownCode, nameInMarkdown } from '../../xray/coverage.js';
+
 export const WARNINGS_FILENAME = 'SHIELDCORTEX_WARNINGS.md';
 
 export interface FlaggedSkill {
@@ -21,13 +23,18 @@ export interface FlaggedSkill {
   summary: string;
 }
 
+/** The summary of a skill scan for Markdown. It starts with the name, which is untrusted text. */
+export function summaryInMarkdown(name: string, summary: string): string {
+  return summary.startsWith(`${name}: `) ? nameInMarkdown(name) + summary.slice(name.length) : markdownCode(summary);
+}
+
 /**
  * Render the warnings markdown for a non-empty set of flagged skills.
  * (Callers should remove the file instead of writing an "all clear" doc.)
  */
 export function generateWarningsMarkdown(flagged: FlaggedSkill[]): string {
   const lines = flagged
-    .map((f) => `- **${f.skillName}** (\`${f.path}\`) — ${f.riskLevel}: ${f.summary}`)
+    .map((f) => `- **${nameInMarkdown(f.skillName)}** (${markdownCode(f.path)}) — ${f.riskLevel}: ${summaryInMarkdown(f.skillName, f.summary)}`)
     .join('\n');
 
   return [

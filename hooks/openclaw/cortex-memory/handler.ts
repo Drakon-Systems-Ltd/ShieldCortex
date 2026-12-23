@@ -222,10 +222,13 @@ async function getSharedNoveltyGate() {
 // Content-hash cache for hook scan_skill verdicts. Byte-identical
 // HOOK.md/handler.js files produce the same sha256, so we skip the (cold MCP)
 // scan_skill shell-out on a cache hit and reuse the stored verdict. Keyed by
-// sha256(content) → "unsafe" | "clean". Persisted to ~/.shieldcortex so the
+// scanner generation + sha256(content) → "unsafe" | "clean". Raise the
+// generation when the skill scanner reads or reports more than before, so that
+// every hook file is scanned once more. Persisted to ~/.shieldcortex so the
 // cache survives gateway restarts. A file edit changes the hash and forces a
 // fresh scan, so this never masks a newly-introduced threat.
 const HOOK_SCAN_CACHE_FILE = path.join(homedir(), ".shieldcortex", "openclaw-hook-scan-cache.json");
+const HOOK_SCAN_GENERATION = "v2";
 
 async function loadHookScanCache() {
   try {
@@ -243,7 +246,7 @@ async function saveHookScanCache(cache) {
 }
 
 function hashHookContent(content) {
-  return createHash("sha256").update(content).digest("hex");
+  return `${HOOK_SCAN_GENERATION}:${createHash("sha256").update(content).digest("hex")}`;
 }
 
 /**
@@ -257,6 +260,10 @@ function hashHookContent(content) {
  * mentions "unsafe" (e.g. "unsafe deserialization") would false-positive a
  * clean file into a bootstrap security warning.
  *
+ * The field is a line of its own. The report also prints the name of the hook,
+ * which is untrusted text, so the same words inside another line do not count,
+ * and neither does an answer that has more than one such line.
+ *
  * Returns:
  *   true  → definitively unsafe (`**Safe:** No`)
  *   false → definitively safe   (`**Safe:** Yes`)
@@ -267,10 +274,11 @@ function hashHookContent(content) {
  */
 function parseScanSkillUnsafe(result) {
   if (typeof result !== "string") return null;
-  // Tolerate optional markdown bold markers and surrounding whitespace.
-  const m = result.match(/\*{0,2}Safe:\*{0,2}\s*(Yes|No)\b/i);
-  if (!m) return null;
-  return m[1].toLowerCase() === "no";
+  // Tolerate missing markdown bold markers and surrounding whitespace.
+  const verdicts = result.split("\n")
+    .map((line) => /^[ \t]*(?:\*\*Safe:\*\*|Safe:)[ \t]*(Yes|No)[ \t\r]*$/i.exec(line))
+    .filter(Boolean);
+  return verdicts.length === 1 ? verdicts[0][1].toLowerCase() === "no" : null;
 }
 
 /**

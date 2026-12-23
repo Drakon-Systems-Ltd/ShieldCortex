@@ -38,6 +38,7 @@ export interface XRayHistoryEntry {
     filesScanned: number;
     scannedAt: string;
     deepScan: boolean;
+    coverage?: XRayResult['coverage'];
   };
 }
 
@@ -91,6 +92,7 @@ export function serializeXRayResult(result: XRayResult) {
     filesScanned: result.filesScanned,
     scannedAt: result.scannedAt.toISOString(),
     deepScan: result.deepScan,
+    coverage: result.coverage,
   };
 }
 
