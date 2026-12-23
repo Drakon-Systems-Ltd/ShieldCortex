@@ -470,6 +470,18 @@ CREATE INDEX IF NOT EXISTS idx_quarantine_annotations_category ON quarantine_ann
 CREATE INDEX IF NOT EXISTS idx_quarantine_annotations_action ON quarantine_annotations(suggested_action);
 CREATE INDEX IF NOT EXISTS idx_quarantine_annotations_group ON quarantine_annotations(similar_group_key);
 
+-- Defence: whether the full-text scan of a memory_file quarantine row could rule
+-- out a recognised credential (credential_found = 0 only when it could).
+-- Kept beside the row, not on it (several routes SELECT * from quarantine).
+-- content_digest is the sha256 of the stored original_content it belongs to;
+-- window_digest is a sha256 used only to tell an edited file from an unchanged one.
+CREATE TABLE IF NOT EXISTS memory_file_row_checks (
+  quarantine_id INTEGER PRIMARY KEY REFERENCES quarantine(id) ON DELETE CASCADE,
+  credential_found INTEGER NOT NULL CHECK (credential_found IN (0,1)),
+  content_digest TEXT NOT NULL,
+  window_digest TEXT NOT NULL
+);
+
 -- Defence: Extracted entities for cross-reference fragmentation analysis
 CREATE TABLE IF NOT EXISTS fragmentation_entities (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

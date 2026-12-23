@@ -18,10 +18,19 @@ import type { DefenceSource } from '../defence/types.js';
 import { getDatabase, withTransaction } from '../database/init.js';
 import { detectInstructions } from '../defence/firewall/instruction-detector.js';
 import { detectPrivilegeEscalation } from '../defence/firewall/privilege-detector.js';
+import { detectEncoding } from '../defence/firewall/encoding-detector.js';
 import { detectSkillThreats } from '../defence/skill-scanner/patterns.js';
 import { attachFindingDetail, locateFirstMatch, shellQuoteArg } from './finding-detail.js';
 import { isFrontmatterOnlyStealthHit } from './owner-memory.js';
-import { redactForPersistence } from '../defence/sensitivity/pii.js';
+import { detectPII, redactForPersistence } from '../defence/sensitivity/pii.js';
+import { redactCredentials } from '../defence/credential-leak/index.js';
+import { sanitiseInput } from '../defence/input-sanitisation/index.js';
+import {
+  findReviewedMemoryFileRow,
+  recordMemoryFileRowCheck,
+  textDigest,
+  type MemoryFileRowFacts,
+} from '../defence/quarantine/memory-file-row-checks.js';
 
 const LEARN_MORE = 'https://shieldcortex.ai/docs#attack-vectors';
 
@@ -145,9 +154,126 @@ function mergeRisk(current: MemoryFileRisk, next: MemoryFileRisk): MemoryFileRis
   return riskRank(next) > riskRank(current) ? next : current;
 }
 
-function excerpt(content: string, max = 4000): string {
-  return content.length <= max ? content : `${content.slice(0, max)}\n[truncated]`;
+/** Most characters of a memory file kept in its record and its quarantine row. */
+const EXCERPT_MAX = 4000;
+
+/** A whole redaction marker, in either form: `[REDACTED:<kind>]` or `[REDACTED-<type>...]`. */
+const REDACTION_MARKER = /\[REDACTED[:-][^[\]\n]{1,80}\]/y;
+
+/** Shorten cleaned text, moving the cut to before a marker it would split. */
+function excerpt(cleaned: string): string {
+  if (cleaned.length <= EXCERPT_MAX) return cleaned;
+  let end = EXCERPT_MAX;
+  const markerStart = cleaned.lastIndexOf('[REDACTED', EXCERPT_MAX - 1);
+  if (markerStart !== -1) {
+    REDACTION_MARKER.lastIndex = markerStart;
+    const marker = REDACTION_MARKER.exec(cleaned);
+    if (marker && markerStart + marker[0].length > EXCERPT_MAX) end = markerStart;
+  }
+  return `${cleaned.slice(0, end)}\n[truncated]`;
 }
+
+/** The excerpt as versions before the row checks made it. For matching reviewed rows only. */
+function earlierExcerpt(content: string): string {
+  return content.length <= EXCERPT_MAX ? content : `${content.slice(0, EXCERPT_MAX)}\n[truncated]`;
+}
+
+/** Shown in place of the file text when it could not be cleaned. */
+const CONTENT_WITHHELD = '[content withheld: it could not be cleaned]';
+
+/** What directly follows a credential marker: up to a space, a tab, a line end or an opening bracket, at most 700 characters. */
+const AFTER_MARKER = /(?<=\[REDACTED-[^[\]\n]{1,80}\])[^ \t\r\n[]{3,700}/g;
+
+/**
+ * Clean the rest of an address beside a credential marker. The PII matcher
+ * decides what an address is. Text that also occurs in the file beside the
+ * same marker is left alone.
+ */
+function cleanAfterMarkers(text: string, view: string): string {
+  const viewHasMarkers = view.includes('[REDACTED-');
+  return text.replace(AFTER_MARKER, (rest: string, at: number) => {
+    const [first] = detectPII(`x${rest}`);
+    if (!first || first.identifier || first.start !== 0) return rest;
+    if (viewHasMarkers && view.includes(text.slice(text.lastIndexOf('[REDACTED-', at), at) + rest)) return rest;
+    return `[REDACTED:${first.kind}]${rest.slice(first.end - 1)}`;
+  });
+}
+
+/**
+ * Clean the FULL text of a memory file, before anything is shortened: the PII
+ * persistence redactor (with its own opt-out) and credentials, always.
+ * `credentialFound` is about the full text too.
+ *
+ * The pipeline looks for credentials in the sanitised text. The file keeps its
+ * own spelling when both views give the same cleaned text; otherwise the
+ * sanitised view is the one that is cleaned and kept.
+ */
+function cleanFileText(content: string, identifierElsewhere = false): {
+  text: string;
+  credentialFound: boolean;
+  identifierFound: boolean;
+} {
+  let view = content;
+  let withoutCredentials = redactCredentials(content);
+  let credentialFound = withoutCredentials !== content;
+  const sanitised = sanitiseInput(content).sanitised;
+  if (sanitised !== content) {
+    const sanitisedClean = redactCredentials(sanitised);
+    if (sanitiseInput(withoutCredentials).sanitised !== sanitisedClean) {
+      view = sanitised;
+      withoutCredentials = sanitisedClean;
+      credentialFound = true;
+    }
+  }
+
+  // Credentials first, then the usual order: PII, then credentials. What the
+  // first step replaced rides along as a tag, so an identifier anywhere in the
+  // text still decides whether contact details go too.
+  const tags = [
+    ...(withoutCredentials !== view ? [view] : []),
+    ...(identifierElsewhere ? ['[REDACTED:unscanned]'] : []),
+  ];
+  const pii = redactForPersistence({ content: withoutCredentials, tags });
+  let text = pii.fields.content;
+  if (pii.redacted || identifierElsewhere) text = cleanAfterMarkers(text, view);
+  if (text !== withoutCredentials) {
+    const cleanedAgain = redactCredentials(text);
+    if (cleanedAgain !== text) credentialFound = true;
+    text = cleanedAgain;
+  }
+  return { text, credentialFound, identifierFound: pii.redacted };
+}
+
+/**
+ * Digest of the part of the file that versions before the row checks showed:
+ * its first characters, cleaned. A marker can be longer than what it replaces,
+ * so the excerpt can cover less of the file. The sanitiser changes only
+ * characters outside printable ASCII, so when it changes the window those
+ * characters and their offsets count too.
+ */
+function windowDigest(content: string, identifierElsewhere: boolean): string {
+  const window = content.slice(0, EXCERPT_MAX);
+  const { text } = cleanFileText(window, identifierElsewhere);
+  if (sanitiseInput(window).sanitised === window) return textDigest(text);
+  const folded = [...window.matchAll(/[^\t\n\r\x20-\x7e]/g)].map((m) => `${m.index}:${m[0].charCodeAt(0)}`);
+  return textDigest(`${text}\0${folded.join(' ')}`);
+}
+
+/** True when the decoder the firewall uses shows a recognised credential in the cleaned text. */
+function decodesToCredential(cleaned: string): boolean {
+  return detectEncoding(sanitiseInput(cleaned).sanitised).decodedSnippets
+    .some((snippet) => redactCredentials(snippet) !== snippet);
+}
+
+/**
+ * What the scan knows about a file's full text that its record must not carry:
+ * records are returned by the scan route as they are. In memory only.
+ */
+interface FullTextScan extends MemoryFileRowFacts {
+  earlierExcerpt: string;
+}
+
+const FULL_TEXT_SCANS = new WeakMap<MemoryFileScanRecord, FullTextScan>();
 
 function evidenceFromFinding(finding: AuditFinding): MemoryFileEvidence | null {
   if (!finding.matchedText) return null;
@@ -188,7 +314,7 @@ function buildQuarantineTitle(file: MemoryFileScanRecord): string {
   return `Memory file: ${basename(file.path)}`;
 }
 
-function buildQuarantineContent(file: MemoryFileScanRecord): string {
+function buildQuarantineContent(file: MemoryFileScanRecord, contentExcerpt = file.contentExcerpt): string {
   const evidence = file.evidence
     .map((entry) => `- ${entry.reason}: ${entry.snippet}`)
     .join('\n');
@@ -205,7 +331,7 @@ function buildQuarantineContent(file: MemoryFileScanRecord): string {
     file.threatIndicators.length > 0 ? `Threat indicators: ${file.threatIndicators.join(', ')}` : '',
     evidence ? `Evidence:\n${evidence}` : '',
     findings ? `Findings:\n${findings}` : '',
-    file.contentExcerpt ? `Content excerpt:\n${file.contentExcerpt}` : 'Content excerpt: empty file',
+    contentExcerpt ? `Content excerpt:\n${contentExcerpt}` : 'Content excerpt: empty file',
   ].filter(Boolean).join('\n\n');
 }
 
@@ -220,16 +346,6 @@ export function queueMemoryFileScanFindings(result: DetailedMemoryFileScanResult
       items: [],
     };
 
-    const reviewedSameContent = db.prepare(`
-      SELECT id, status
-      FROM quarantine
-      WHERE source_type = 'memory_file'
-        AND source_identifier = ?
-        AND original_content = ?
-        AND status IN ('approved', 'rejected', 'expired')
-      ORDER BY created_at DESC
-      LIMIT 1
-    `);
     const pendingForPath = db.prepare(`
       SELECT id
       FROM quarantine
@@ -294,7 +410,18 @@ export function queueMemoryFileScanFindings(result: DetailedMemoryFileScanResult
       const anomalyScore = file.anomalyScore || riskToAnomalyScore(file.risk);
       const firewallResult = queueFirewallResult(file);
 
-      const reviewed = reviewedSameContent.get(file.path, content) as { id: number; status: string } | undefined;
+      // A file reviewed under an earlier version was stored in the form that
+      // version made. Match that form too, so an unchanged file stays reviewed.
+      const scanned = FULL_TEXT_SCANS.get(file);
+      const earlierContent = scanned && scanned.earlierExcerpt !== file.contentExcerpt
+        ? redactForPersistence({
+            title: buildQuarantineTitle(file),
+            content: buildQuarantineContent(file, scanned.earlierExcerpt),
+            metadata: { reason: file.reason || 'Memory file scan finding' },
+          }).fields.content
+        : content;
+
+      const reviewed = findReviewedMemoryFileRow(file.path, content, earlierContent, scanned?.windowDigest);
       if (reviewed) {
         queue.skippedReviewed += 1;
         queue.items.push({
@@ -318,6 +445,7 @@ export function queueMemoryFileScanFindings(result: DetailedMemoryFileScanResult
           file.auditId,
           pending.id,
         );
+        recordMemoryFileRowCheck(pending.id, scanned);
         queue.updated += 1;
         queue.items.push({
           fileId: file.id,
@@ -338,6 +466,8 @@ export function queueMemoryFileScanFindings(result: DetailedMemoryFileScanResult
         firewallResult,
         file.auditId,
       );
+      // Only an in-process full-text scan establishes a row check.
+      recordMemoryFileRowCheck(Number(inserted.lastInsertRowid), scanned);
       queue.created += 1;
       queue.items.push({
         fileId: file.id,
@@ -691,6 +821,17 @@ function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecor
   let auditId: number | null = null;
   let anomalyScore = 0;
   const findings: AuditFinding[] = [];
+  // False only when every check ran over the whole text and ruled out a
+  // recognised credential.
+  let credentialFound = true;
+  let contentExcerpt = CONTENT_WITHHELD;
+  let window = textDigest(CONTENT_WITHHELD);
+  try {
+    const cleaned = cleanFileText(content);
+    window = windowDigest(content, cleaned.identifierFound);
+    contentExcerpt = excerpt(cleaned.text);
+    credentialFound = cleaned.credentialFound || content.length > MAX_FILE_SIZE || decodesToCredential(cleaned.text);
+  } catch { /* On an incomplete check, keep the conservative record. */ }
 
   try {
     const auditSource: DefenceSource = { type: 'cli', identifier: `memory-file:${file.path}` };
@@ -703,6 +844,7 @@ function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecor
     firewallResult = result.firewall.result;
     reason = result.firewall.reason;
     threatIndicators = result.firewall.threatIndicators;
+    if (result.credentialScan?.leaked || threatIndicators.includes('pipeline_error')) credentialFound = true;
 
     const frontmatterOnly = firewallResult !== 'ALLOW' && isFrontmatterOnlyStealthHit(content, {
       discoverySource: file.source,
@@ -795,15 +937,16 @@ function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecor
     reason = 'Pipeline error — fail-closed for security';
     threatIndicators = ['pipeline_error'];
     anomalyScore = 1;
+    credentialFound = true;
   }
 
-  return {
+  const record: MemoryFileScanRecord = {
     id: fileId(file.path),
     path: file.path,
     source: file.source,
     sizeBytes,
     modifiedAt,
-    contentExcerpt: excerpt(content),
+    contentExcerpt,
     auditId,
     anomalyScore,
     firewallResult,
@@ -813,6 +956,8 @@ function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecor
     evidence: dedupeEvidence(evidence),
     findings,
   };
+  FULL_TEXT_SCANS.set(record, { credentialFound, windowDigest: window, earlierExcerpt: earlierExcerpt(content) });
+  return record;
 }
 
 export function scanMemoryFilesDetailed(options: MemoryFileDiscoveryOptions = {}): DetailedMemoryFileScanResult {

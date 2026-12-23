@@ -390,6 +390,14 @@ export function getInlineSchema(): string {
     CREATE INDEX IF NOT EXISTS idx_quarantine_annotations_action ON quarantine_annotations(suggested_action);
     CREATE INDEX IF NOT EXISTS idx_quarantine_annotations_group ON quarantine_annotations(similar_group_key);
 
+    -- See schema.sql for the rationale.
+    CREATE TABLE IF NOT EXISTS memory_file_row_checks (
+      quarantine_id INTEGER PRIMARY KEY REFERENCES quarantine(id) ON DELETE CASCADE,
+      credential_found INTEGER NOT NULL CHECK (credential_found IN (0,1)),
+      content_digest TEXT NOT NULL,
+      window_digest TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS fragmentation_entities (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       memory_id INTEGER NOT NULL,

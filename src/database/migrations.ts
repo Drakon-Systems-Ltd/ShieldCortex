@@ -1212,4 +1212,18 @@ export function runMigrations(database: Database.Database): void {
   } catch (err) {
     logIfUnexpectedDdlError(err, 'chained project immutability trigger (#674)');
   }
+
+  // Create the local check table without editing or backfilling quarantine rows.
+  try {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS memory_file_row_checks (
+        quarantine_id INTEGER PRIMARY KEY REFERENCES quarantine(id) ON DELETE CASCADE,
+        credential_found INTEGER NOT NULL CHECK (credential_found IN (0,1)),
+        content_digest TEXT NOT NULL,
+        window_digest TEXT NOT NULL
+      );
+    `);
+  } catch (err) {
+    logIfUnexpectedDdlError(err, 'memory_file_row_checks table');
+  }
 }
