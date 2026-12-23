@@ -160,17 +160,22 @@ const EXCERPT_MAX = 4000;
 /** A whole redaction marker, in either form: `[REDACTED:<kind>]` or `[REDACTED-<type>...]`. */
 const REDACTION_MARKER = /\[REDACTED[:-][^[\]\n]{1,80}\]/y;
 
-/** Shorten cleaned text, moving the cut to before a marker it would split. */
-function excerpt(cleaned: string): string {
-  if (cleaned.length <= EXCERPT_MAX) return cleaned;
-  let end = EXCERPT_MAX;
+/** Where cleaned text is cut: at the limit, or before a marker the limit would split. */
+function excerptEnd(cleaned: string): number {
+  if (cleaned.length <= EXCERPT_MAX) return cleaned.length;
   const markerStart = cleaned.lastIndexOf('[REDACTED', EXCERPT_MAX - 1);
   if (markerStart !== -1) {
     REDACTION_MARKER.lastIndex = markerStart;
     const marker = REDACTION_MARKER.exec(cleaned);
-    if (marker && markerStart + marker[0].length > EXCERPT_MAX) end = markerStart;
+    if (marker && markerStart + marker[0].length > EXCERPT_MAX) return markerStart;
   }
-  return `${cleaned.slice(0, end)}\n[truncated]`;
+  return EXCERPT_MAX;
+}
+
+/** Shorten cleaned text and say so when something was left out. */
+function excerpt(cleaned: string): string {
+  const end = excerptEnd(cleaned);
+  return end === cleaned.length ? cleaned : `${cleaned.slice(0, end)}\n[truncated]`;
 }
 
 /** The excerpt as versions before the row checks made it. For matching reviewed rows only. */
@@ -199,6 +204,12 @@ function cleanAfterMarkers(text: string, view: string): string {
   });
 }
 
+interface CleanedText {
+  text: string;
+  credentialFound: boolean;
+  identifierFound: boolean;
+}
+
 /**
  * Clean the FULL text of a memory file, before anything is shortened: the PII
  * persistence redactor (with its own opt-out) and credentials, always.
@@ -208,11 +219,7 @@ function cleanAfterMarkers(text: string, view: string): string {
  * own spelling when both views give the same cleaned text; otherwise the
  * sanitised view is the one that is cleaned and kept.
  */
-function cleanFileText(content: string, identifierElsewhere = false): {
-  text: string;
-  credentialFound: boolean;
-  identifierFound: boolean;
-} {
+function cleanFileText(content: string, identifierElsewhere = false): CleanedText {
   let view = content;
   let withoutCredentials = redactCredentials(content);
   let credentialFound = withoutCredentials !== content;
@@ -265,6 +272,121 @@ function decodesToCredential(cleaned: string): boolean {
     .some((snippet) => redactCredentials(snippet) !== snippet);
 }
 
+// Encoded runs, for the excerpt check below. The shapes follow the base64, hex
+// and URL patterns in defence/firewall/encoding-detector.ts, and also take the
+// URL-safe base64 alphabet, hex beside other letters, and a single escape. Up
+// to eight separators may stand between 0x bytes.
+const BASE64_RUN = /[A-Za-z0-9+/_-]{20,80000}={0,2}/g;
+const HEX_RUN = /[0-9a-fA-F]{20,80000}/g;
+const ESCAPED_BYTES = [
+  /%([0-9a-f]{2})/gi,
+  /\\x([0-9a-f]{2})/gi,
+  /0x([0-9a-f]{2})(?:[ \t\r\n,]{1,8}(?=0x)|)/gi,
+];
+const ANY_ESCAPE = /(?:%|\\x|0x)[0-9a-f]{2}/i;
+const LAST_BYTE_AND_SEPARATORS = /0x[0-9a-f]{2}([ \t\r\n,]{0,8})$/i;
+/** What may follow those separators when more bytes come, or came before the text was cleaned. */
+const MORE_BYTES = /^([ \t\r\n,]{0,8})(?:0(?:x|$)|\[REDACTED[:-])/i;
+
+/**
+ * What may close a word, up to white space or the end: punctuation (an ellipsis
+ * arrives as three full stops), a footnote reference, a short closing HTML tag.
+ * No two alternatives start with the same character. A mark has at most 43
+ * characters, so 90 of them always end inside the text that is read after the cut.
+ */
+const CLOSING_MARK = /[`'")\]}>.,;:!?*|\u2019\u201d\u00bb]|\[\^[\w-]{1,40}\]|<\/[a-z][a-z0-9]{0,15}>/.source;
+const CLOSING_MARKS = new RegExp(`^(?:${CLOSING_MARK}){0,90}(?=\\s|$)`, 'i');
+const TOO_MANY_MARKS = new RegExp(`^(?:${CLOSING_MARK}){91}`, 'i');
+
+/** One more base64 or hex character, or what may stand for one: a redaction marker, a backslash, a character reference. */
+const MORE_OF_RUN = /^(?:[A-Za-z0-9+/=_-]|\[REDACTED[:-]|\\|&#)/;
+
+/** Most decoded characters the excerpt check reads for one file. */
+const DECODE_MAX = 64_000;
+
+/** Decode escapes where they stand, so the plain characters between them are kept. */
+function decodeEscapes(text: string, escape: RegExp): string {
+  const bytes = Buffer.from(text, 'utf-8').toString('latin1')
+    .replace(escape, (_match, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+  return Buffer.from(bytes, 'latin1').toString('utf-8');
+}
+
+/**
+ * The decoded forms of the runs in `text`. A run may start inside a longer one,
+ * so each alignment is decoded. `done` holds the runs already decoded.
+ */
+function* decodedForms(text: string, done: Set<string>): Generator<string> {
+  for (const escape of ESCAPED_BYTES) {
+    const decoded = decodeEscapes(text, escape);
+    if (decoded !== text) yield decoded;
+  }
+  for (const [encoding, pattern, alignments] of [['base64', BASE64_RUN, 4], ['hex', HEX_RUN, 2]] as const) {
+    for (const [run] of text.matchAll(pattern)) {
+      if (done.has(`${encoding} ${run}`)) continue;
+      done.add(`${encoding} ${run}`);
+      for (let skip = 0; skip < alignments; skip++) yield Buffer.from(run.slice(skip), encoding).toString('utf-8');
+    }
+  }
+}
+
+/**
+ * True when an encoded run goes on after the place where the text was cut.
+ * It does not when white space or the end of the file comes next, also after
+ * closing marks: the last word is complete then. A word with more than 90 marks
+ * behind it is taken to go on. Otherwise a word with an escape goes on. A
+ * base64 or hex run goes on when one more of its characters follows, or
+ * something that may stand for one. A run of 0x bytes goes on when more bytes
+ * or a redaction marker follow its separators.
+ */
+function runReachesCut(kept: string, rest: string): boolean {
+  const bytes = LAST_BYTE_AND_SEPARATORS.exec(kept);
+  const more = bytes && MORE_BYTES.exec(rest);
+  if (more && bytes[1].length + more[1].length <= 8) return true;
+
+  if (CLOSING_MARKS.test(rest)) return false;
+  const after = rest.split(/\s/, 1)[0];
+  const before = kept.replace(/(0x[0-9a-f]{2})[ \t\r\n,]{1,8}(?=0x)/gi, '$1').split(/\s/).pop() ?? '';
+  if (!before) return false;
+  if (TOO_MANY_MARKS.test(rest)) return true;
+  const token = before + after;
+  return ANY_ESCAPE.test(token) || (MORE_OF_RUN.test(after) && [...token.matchAll(BASE64_RUN)]
+    .some((run) => run.index < before.length && run.index + run[0].length >= before.length));
+}
+
+/**
+ * Check the encoded runs in the part of the cleaned text that is kept, and the
+ * runs inside what they decode to. Marks that close the last word after the cut
+ * are read with it. False when that finished and showed no
+ * recognised credential. True when it showed one, when a run goes on after the
+ * cut, or when there is more to check than DECODE_MAX. The same run or the same
+ * decoded text is checked once.
+ */
+function excerptMayDecodeToCredential(cleaned: string): boolean {
+  const end = excerptEnd(cleaned);
+  const kept = sanitiseInput(cleaned.slice(0, end)).sanitised;
+  const rest = sanitiseInput(cleaned.slice(end)).sanitised.slice(0, EXCERPT_MAX);
+  if (end < cleaned.length && runReachesCut(kept, rest)) return true;
+
+  let checkedChars = 0;
+  const checked = new Set<string>();
+  const runs = new Set<string>();
+  // A Set also visits what is added while it is read.
+  const texts = new Set([kept + (CLOSING_MARKS.exec(rest)?.[0] ?? '')]);
+  for (const text of texts) {
+    for (const decoded of decodedForms(text, runs)) {
+      const plain = sanitiseInput(decoded).sanitised;
+      for (const view of [decoded, plain]) {
+        if (checked.has(view)) continue;
+        checked.add(view);
+        checkedChars += view.length;
+        if (checkedChars > DECODE_MAX || redactCredentials(view) !== view) return true;
+      }
+      texts.add(plain);
+    }
+  }
+  return false;
+}
+
 /**
  * What the scan knows about a file's full text that its record must not carry:
  * records are returned by the scan route as they are. In memory only.
@@ -273,7 +395,42 @@ interface FullTextScan extends MemoryFileRowFacts {
   earlierExcerpt: string;
 }
 
+/**
+ * Set only for a record the queue accepts as it was scanned. A caller that
+ * raises the risk of another record has no facts: its row waits for a new scan.
+ */
 const FULL_TEXT_SCANS = new WeakMap<MemoryFileScanRecord, FullTextScan>();
+
+/**
+ * The facts for a file that qualifies for review. `credentialFound` is false only
+ * when the checks finished without finding a recognised credential: the
+ * pipeline, the whole text, and the encoded text in the part that is kept.
+ * The text is withheld when its first part could not be cleaned on its own.
+ */
+function fullTextScan(
+  record: MemoryFileScanRecord,
+  content: string,
+  cleaned: CleanedText | undefined,
+  foundInPipeline: boolean,
+): FullTextScan {
+  const facts: FullTextScan = {
+    credentialFound: true,
+    windowDigest: textDigest(CONTENT_WITHHELD),
+    earlierExcerpt: earlierExcerpt(content),
+  };
+  if (!cleaned) return facts;
+  try {
+    facts.windowDigest = windowDigest(content, cleaned.identifierFound);
+  } catch {
+    record.contentExcerpt = CONTENT_WITHHELD;
+    return facts;
+  }
+  try {
+    facts.credentialFound = foundInPipeline || cleaned.credentialFound || content.length > MAX_FILE_SIZE
+      || decodesToCredential(cleaned.text) || excerptMayDecodeToCredential(cleaned.text);
+  } catch { /* On an incomplete check, keep the conservative record. */ }
+  return facts;
+}
 
 function evidenceFromFinding(finding: AuditFinding): MemoryFileEvidence | null {
   if (!finding.matchedText) return null;
@@ -411,7 +568,8 @@ export function queueMemoryFileScanFindings(result: DetailedMemoryFileScanResult
       const firewallResult = queueFirewallResult(file);
 
       // A file reviewed under an earlier version was stored in the form that
-      // version made. Match that form too, so an unchanged file stays reviewed.
+      // version made. A reviewed row without a record is compared with that form,
+      // so an unchanged file stays reviewed.
       const scanned = FULL_TEXT_SCANS.get(file);
       const earlierContent = scanned && scanned.earlierExcerpt !== file.contentExcerpt
         ? redactForPersistence({
@@ -445,6 +603,7 @@ export function queueMemoryFileScanFindings(result: DetailedMemoryFileScanResult
           file.auditId,
           pending.id,
         );
+        // After the row, in this transaction: storing the text clears the record.
         recordMemoryFileRowCheck(pending.id, scanned);
         queue.updated += 1;
         queue.items.push({
@@ -821,17 +980,13 @@ function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecor
   let auditId: number | null = null;
   let anomalyScore = 0;
   const findings: AuditFinding[] = [];
-  // False only when every check ran over the whole text and ruled out a
-  // recognised credential.
-  let credentialFound = true;
+  let foundInPipeline = false;
   let contentExcerpt = CONTENT_WITHHELD;
-  let window = textDigest(CONTENT_WITHHELD);
+  let cleaned: CleanedText | undefined;
   try {
-    const cleaned = cleanFileText(content);
-    window = windowDigest(content, cleaned.identifierFound);
+    cleaned = cleanFileText(content);
     contentExcerpt = excerpt(cleaned.text);
-    credentialFound = cleaned.credentialFound || content.length > MAX_FILE_SIZE || decodesToCredential(cleaned.text);
-  } catch { /* On an incomplete check, keep the conservative record. */ }
+  } catch { /* The text stays withheld. */ }
 
   try {
     const auditSource: DefenceSource = { type: 'cli', identifier: `memory-file:${file.path}` };
@@ -844,7 +999,7 @@ function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecor
     firewallResult = result.firewall.result;
     reason = result.firewall.reason;
     threatIndicators = result.firewall.threatIndicators;
-    if (result.credentialScan?.leaked || threatIndicators.includes('pipeline_error')) credentialFound = true;
+    if (result.credentialScan?.leaked || threatIndicators.includes('pipeline_error')) foundInPipeline = true;
 
     const frontmatterOnly = firewallResult !== 'ALLOW' && isFrontmatterOnlyStealthHit(content, {
       discoverySource: file.source,
@@ -937,7 +1092,7 @@ function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecor
     reason = 'Pipeline error — fail-closed for security';
     threatIndicators = ['pipeline_error'];
     anomalyScore = 1;
-    credentialFound = true;
+    foundInPipeline = true;
   }
 
   const record: MemoryFileScanRecord = {
@@ -956,7 +1111,7 @@ function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecor
     evidence: dedupeEvidence(evidence),
     findings,
   };
-  FULL_TEXT_SCANS.set(record, { credentialFound, windowDigest: window, earlierExcerpt: earlierExcerpt(content) });
+  if (shouldQueueMemoryFile(record)) FULL_TEXT_SCANS.set(record, fullTextScan(record, content, cleaned, foundInPipeline));
   return record;
 }
 

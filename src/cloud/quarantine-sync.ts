@@ -63,8 +63,8 @@ function currentRowCheck(
  *   - `scan`: a pending row with no matching full-text record. It is held until
  *     its file is scanned again.
  *   - `reviewed`: a row that is no longer pending, unless its record says the
- *     scan ruled out a recognised credential. A review is never a reason to
- *     send stored text.
+ *     checks finished without finding a recognised credential. A review is
+ *     never a reason to send stored text.
  *
  * Neither depends on `excludeSensitive`. Metadata mode replaces the title and
  * the content and keeps the source and finding metadata, so it is not held.
@@ -236,7 +236,8 @@ function readAuditSensitivity(auditId: unknown): string | null {
  * rewrote the text, the token floor and provenance are the evidence.
  *
  * A `memory_file` row stores an excerpt, so it also gets a CONFIDENTIAL floor
- * when its full-text record says a recognised credential was not ruled out.
+ * when its full-text record says the checks found a recognised credential or
+ * did not finish.
  */
 export function reconstructQuarantineSensitivity(row: Record<string, unknown>): SensitivityLevel {
   const content = typeof row.original_content === 'string' ? row.original_content : '';

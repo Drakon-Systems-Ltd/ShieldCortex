@@ -398,6 +398,17 @@ export function getInlineSchema(): string {
       window_digest TEXT NOT NULL
     );
 
+    CREATE TRIGGER IF NOT EXISTS memory_file_row_checks_au AFTER UPDATE OF original_content ON quarantine
+    WHEN NEW.source_type = 'memory_file'
+    BEGIN
+      DELETE FROM memory_file_row_checks WHERE quarantine_id = NEW.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS memory_file_row_checks_ai AFTER INSERT ON quarantine
+    WHEN NEW.source_type = 'memory_file'
+    BEGIN
+      DELETE FROM memory_file_row_checks WHERE quarantine_id = NEW.id;
+    END;
+
     CREATE TABLE IF NOT EXISTS fragmentation_entities (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       memory_id INTEGER NOT NULL,

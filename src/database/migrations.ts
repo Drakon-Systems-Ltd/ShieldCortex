@@ -1226,4 +1226,25 @@ export function runMigrations(database: Database.Database): void {
   } catch (err) {
     logIfUnexpectedDdlError(err, 'memory_file_row_checks table');
   }
+
+  // Storing a memory-file row's text clears its record, whichever version
+  // writes. Created only once the table exists: the triggers write to it.
+  try {
+    if (database.prepare('PRAGMA table_info(memory_file_row_checks)').all().length > 0) {
+      database.exec(`
+        CREATE TRIGGER IF NOT EXISTS memory_file_row_checks_au AFTER UPDATE OF original_content ON quarantine
+        WHEN NEW.source_type = 'memory_file'
+        BEGIN
+          DELETE FROM memory_file_row_checks WHERE quarantine_id = NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS memory_file_row_checks_ai AFTER INSERT ON quarantine
+        WHEN NEW.source_type = 'memory_file'
+        BEGIN
+          DELETE FROM memory_file_row_checks WHERE quarantine_id = NEW.id;
+        END;
+      `);
+    }
+  } catch (err) {
+    logIfUnexpectedDdlError(err, 'memory_file_row_checks triggers');
+  }
 }

@@ -2,13 +2,16 @@
  * The local record kept beside a `memory_file` quarantine row.
  *
  * Memory-file text is cleaned before it is shortened, and the scanner records
- * from the FULL text whether the scan could rule out a recognised credential.
+ * from the FULL text whether the checks finished without finding a recognised
+ * credential.
  * The stored text is an excerpt, so that answer is never worked out from the
  * row itself.
  *
  * It lives in its own table because several routes `SELECT *` from quarantine.
  * `content_digest` ties a record to the exact text it was made for: a record
- * that does not match the row's current text counts as missing.
+ * that does not match the row's current text counts as missing. Storing a
+ * row's text, also the same text again, clears its record (database triggers),
+ * so a record always belongs to the last write.
  * `window_digest` is for telling an unchanged file from an edited one after a
  * review. It is a digest of the cleaned start of the file, plus the characters
  * the sanitiser may change. It stays on this device.
@@ -21,16 +24,16 @@ export interface MemoryFileRowCheck {
   /** The row is still waiting for review. Anything but exactly `pending` is not. */
   pending: boolean;
   /**
-   * `none`: the scan ruled out a recognised credential. `found`: it did not,
-   * because it found one or could not finish. `missing`: no record, a digest
-   * mismatch, or a record that cannot be read.
+   * `none`: the checks finished without finding a recognised credential.
+   * `found`: they found one or could not finish. `missing`: no record, a
+   * digest mismatch, or a record that cannot be read.
    */
   credential: 'found' | 'none' | 'missing';
 }
 
 /** What a scan of the full text says about the row it is queued as. */
 export interface MemoryFileRowFacts {
-  /** False only when the scan ruled out a recognised credential. */
+  /** False only when the checks finished without finding a recognised credential. */
   credentialFound: boolean;
   windowDigest: string;
 }
@@ -78,8 +81,8 @@ export function recordMemoryFileRowCheck(quarantineId: number, facts: MemoryFile
 /**
  * The reviewed row that already covers this file, if there is one. A row with
  * a matching record covers it only when both the stored text and the window
- * are the same. A row without one covers it when its text is the new stored
- * form or the form an earlier version made for the same file.
+ * are the same. A row without one covers it only when its text is the form an
+ * earlier version makes for the same file: the new form can show less of it.
  */
 export function findReviewedMemoryFileRow(
   path: string,
@@ -88,7 +91,7 @@ export function findReviewedMemoryFileRow(
   windowDigest: string | undefined,
 ): { id: number } | undefined {
   const rows = getDatabase().prepare(`
-    SELECT q.id, q.original_content, q.original_content = ? AS is_new_form,
+    SELECT q.id, q.original_content, q.original_content = ? AS is_new_form, q.original_content = ? AS is_earlier_form,
            c.credential_found, c.content_digest, c.window_digest
     FROM quarantine q
     LEFT JOIN memory_file_row_checks c ON c.quarantine_id = q.id
@@ -97,11 +100,13 @@ export function findReviewedMemoryFileRow(
       AND q.original_content IN (?, ?)
       AND q.status IN ('approved', 'rejected', 'expired')
     ORDER BY q.created_at DESC
-  `).all(content, path, content, earlierContent) as Array<
-    StoredRecord & { id: number; original_content: string; is_new_form: number; window_digest: unknown }
+  `).all(content, earlierContent, path, content, earlierContent) as Array<StoredRecord & {
+    id: number; original_content: string; is_new_form: number; is_earlier_form: number; window_digest: unknown;
+  }
   >;
-  return rows.find((row) => answerFor(row.original_content, row) === 'missing'
-    || (row.is_new_form === 1 && row.window_digest === windowDigest));
+  return rows.find((row) => (answerFor(row.original_content, row) === 'missing'
+    ? row.is_earlier_form === 1
+    : row.is_new_form === 1 && row.window_digest === windowDigest));
 }
 
 /**
