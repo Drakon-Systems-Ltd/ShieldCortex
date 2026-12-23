@@ -26,8 +26,12 @@ export const flagged = (findings: Array<{ file?: string; category: string }>, fi
 export const reasonsFor = (r: unknown, rel: string): string[] =>
   (coverageOf(r)?.skipped ?? []).filter((s) => s.path === rel).map((s) => s.reason);
 
+/**
+ * A scratch folder. On POSIX it is under /tmp and not os.tmpdir(): the macOS
+ * one resolves to /private/var, which scans and watch mode leave out.
+ */
 export function tmp(tag: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), `sc-coverage-${tag}-`));
+  return fs.mkdtempSync(path.join(process.platform === 'win32' ? os.tmpdir() : '/tmp', `sc-coverage-${tag}-`));
 }
 
 export function put(root: string, rel: string, text: string | Buffer = PLAIN): string {
