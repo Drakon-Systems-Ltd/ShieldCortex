@@ -59,6 +59,8 @@ import {
 } from './api/control.js';
 import type { OperationKind } from './api/control.js';
 import { frameRecallBlock, recallFrameFields } from '../scripts/lib/recall-frame.mjs';
+import { sanitiseDisplayField } from './cli/term-ui.js';
+import { nameInMarkdown } from './xray/coverage.js';
 
 /**
  * Every text surface below that carries stored memory goes through the shared
@@ -1086,7 +1088,7 @@ Runs injection detection (40+ patterns) and credential leak scanning (25+ provid
   },
   { title: 'Scan Instruction File for Threats', readOnlyHint: true, destructiveHint: false, idempotentHint: true },
   async (args) => {
-    const { scanSkillContent } = await import('./defence/skill-scanner/index.js');
+    const { scanSkillContent, summaryInMarkdown } = await import('./defence/skill-scanner/index.js');
     const result = scanSkillContent(
       args.content,
       { mode: args.mode },
@@ -1094,10 +1096,13 @@ Runs injection detection (40+ patterns) and credential leak scanning (25+ provid
       args.name,
     );
 
+    // The name is untrusted text. It stays on one line, so that the verdict
+    // line below is the only one of its kind.
+    const name = sanitiseDisplayField(result.skillName);
     const lines = [
-      `## Skill Scan: ${result.skillName}`,
+      `## Skill Scan: ${nameInMarkdown(name)}`,
       '',
-      `**Format:** ${result.format}`,
+      `**Format:** ${sanitiseDisplayField(result.format)}`,
       `**Risk Level:** ${result.riskLevel.toUpperCase()}`,
       `**Safe:** ${result.safe ? 'Yes' : 'No'}`,
       `**Scan Time:** ${result.scanDurationMs}ms`,
@@ -1109,13 +1114,13 @@ Runs injection detection (40+ patterns) and credential leak scanning (25+ provid
       for (const f of result.findings) {
         lines.push(`- **[${f.severity.toUpperCase()}]** \`${f.pattern}\` — ${f.description}`);
         if (f.matchedText) {
-          lines.push(`  - Match: \`${f.matchedText}\``);
+          lines.push(`  - Match: \`${sanitiseDisplayField(f.matchedText)}\``);
         }
       }
       lines.push('');
     }
 
-    lines.push(result.summary);
+    lines.push(summaryInMarkdown(name, sanitiseDisplayField(result.summary)));
 
     return { content: [{ type: 'text', text: lines.join('\n') }] };
   });

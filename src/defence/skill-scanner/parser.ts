@@ -12,6 +12,8 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
+import { isTextData, textViews } from '../text-decode.js';
+
 // ── Types ──
 
 export type SkillFormat =
@@ -34,10 +36,18 @@ export interface ParsedSkill {
   content: string;
   /** YAML/JSON frontmatter if present */
   metadata?: Record<string, unknown>;
+  /** The frontmatter as written, comments and block text included (skill-md, hook-md) */
+  frontmatter?: string;
+  /** Whether this is the file of a skill or hook, when something other than `format` decides it */
+  isSkillFile?: boolean;
   /** Original file contents */
   raw: string;
   /** Source path if read from disc */
   filePath?: string;
+  /** Error code when the file could not be read; `content` is empty then */
+  readError?: string;
+  /** Set when the file holds data that is not text: only what could be read as text was scanned */
+  notText?: boolean;
 }
 
 // ── Format Detection ──
@@ -326,19 +336,9 @@ export function parseSkillFile(content: string, format?: SkillFormat): ParsedSki
   const effectiveFormat = format ?? detectFormatFromContent(content);
   const raw = content;
 
-  // Guard against empty or binary-looking content
+  // Nothing to parse. Any other text is parsed and scanned, whatever
+  // characters it holds.
   if (!content || content.length === 0) {
-    return {
-      name: 'unknown',
-      format: effectiveFormat,
-      content: '',
-      raw,
-    };
-  }
-
-  // Detect likely binary content (high ratio of non-printable characters)
-  const nonPrintable = content.slice(0, 1024).replace(/[\x20-\x7E\t\n\r]/g, '').length;
-  if (nonPrintable > 128) {
     return {
       name: 'unknown',
       format: effectiveFormat,
@@ -350,7 +350,11 @@ export function parseSkillFile(content: string, format?: SkillFormat): ParsedSki
   switch (effectiveFormat) {
     case 'skill-md':
     case 'hook-md':
-      return parseMarkdownWithFrontmatter(content, effectiveFormat, raw);
+      return {
+        ...parseMarkdownWithFrontmatter(content, effectiveFormat, raw),
+        // Without a given format, a heading alone does not make it one.
+        ...(!format && content.trimStart().startsWith('#') && { isSkillFile: false }),
+      };
 
     case 'rules':
     case 'claude-md':
@@ -408,6 +412,7 @@ function parseMarkdownWithFrontmatter(
     format,
     content: body,
     metadata,
+    frontmatter: frontmatter ?? undefined,
     raw,
   };
 }
@@ -503,21 +508,25 @@ function parseContinueJson(content: string, raw: string): ParsedSkill {
  * Read a skill file from disc, auto-detect its format, and parse it.
  *
  * Returns a ParsedSkill with the filePath field populated.
- * If the file cannot be read, returns a minimal ParsedSkill with empty content.
+ * If the file cannot be read, returns a minimal ParsedSkill with empty content
+ * and the reason in `readError`.
  */
 export function readSkillFile(filePath: string): ParsedSkill {
   let content: string;
+  let notText: boolean;
 
   try {
-    content = fs.readFileSync(filePath, 'utf-8');
-  } catch {
-    // File unreadable — return a safe default
+    const buf = fs.readFileSync(filePath);
+    content = textViews(buf).join('\n');
+    notText = !isTextData(buf);
+  } catch (err) {
     return {
       name: nameFromFilename(filePath),
       format: detectFormat(filePath),
       content: '',
       raw: '',
       filePath,
+      readError: (err as NodeJS.ErrnoException).code ?? 'unknown error',
     };
   }
 
@@ -525,6 +534,7 @@ export function readSkillFile(filePath: string): ParsedSkill {
   const result = parseSkillFile(content, format);
 
   result.filePath = filePath;
+  if (notText) result.notText = true;
 
   // For formats that derive their name from the filename, apply it now
   if (result.name === 'unknown' || result.name === '') {

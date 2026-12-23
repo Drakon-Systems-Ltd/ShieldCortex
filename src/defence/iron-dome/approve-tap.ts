@@ -798,13 +798,16 @@ const GRANT_REFUSAL_DETAIL: Partial<Record<string, string>> = {
  *   4. approver — equals `telegram:<configured uid>`; exp not yet passed;
  *   5. under the nonce lock: the nonce exists for this action, is unused,
  *      its stored and presented exp agree, exp - mint <= 10 min, not expired;
- *   6. argsHash equals both the nonce's and the denial's exact call digest;
+ *   6. argsHash equals the nonce's digest, the row's latest exact call
+ *      digest, and the digest recorded for the nonce's action id while that
+ *      alias is still on the row (#1216);
  *   7. every signal is tap-eligible, and the grant store would take it (no
  *      Deny since the card went out, no retry already authorised, no other
  *      card open) — a read-only preview;
  *   8. consume the nonce (a fenced write), then `grantRetry` with
- *      `auth.tap`, which re-checks the exact digest, the epoch AND the
- *      terminal-only predicate on the current row inside its own lock.
+ *      `auth.tap`, which re-checks the exact digest (the row's latest and
+ *      the action id's own record), the epoch AND the terminal-only
+ *      predicate on the current row inside its own lock.
  * Steps 1–7 write nothing. Only a change that lands between step 7 and the
  * grant's own lock (a Deny or a terminal-only remint in that instant) can
  * refuse after the nonce is spent, and the nonce then stays spent. A retry
@@ -884,6 +887,10 @@ export function applyAuthenticatedTap(
     // The exact call digest of the row's latest denial, never the tolerant
     // hash: a row without a current-version digest cannot be tapped.
     if (currentExactDigest(row) !== req.argsHash) return refusal('args-mismatch');
+    // #1216: and the digest recorded for THIS action id. A row with no such
+    // record (written before #1214) or a different one refuses here, before
+    // the nonce is spent; `grantRetry` checks it again under its own lock.
+    if (exactDigestForAction(row, req.actionId) !== req.argsHash) return refusal('args-mismatch');
     const terminalOnly = tapTerminalOnlyReason(row.signals);
     if (terminalOnly) return refusal('terminal-only', describeTerminalOnly(terminalOnly));
     // Read-only previews of what grantRetry would refuse, so that the
@@ -904,7 +911,7 @@ export function applyAuthenticatedTap(
 
     const granted = grantRetry(
       { id: row.id },
-      { tap: { approver: req.approver, exactDigest: req.argsHash, epoch: rec.epoch } },
+      { tap: { approver: req.approver, exactDigest: req.argsHash, epoch: rec.epoch, actionId: req.actionId } },
       { home: opts.home, now, ttlMs: opts.grantTtlMs ?? DEFAULT_RETRY_GRANT_TTL_MS },
     );
     if (!granted.ok) {

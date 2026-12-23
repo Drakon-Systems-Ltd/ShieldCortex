@@ -597,6 +597,7 @@ const SAFE_ACTION_GUARD_SIGNALS = new Set([
   'decode-pipe-to-shell', 'change-permissions', 'git-mutate',
   'recursive-find-delete', 'external-egress', 'oversized-command',
   'opaque-script-invocation', 'opaque-script', 'opaque-command-substitution', 'secret-egress-fold',
+  'script-check-time-limit',
   'force-push', 'force-push-invocation',
   // #436: parity with the hook's SAFE_SIGNALS. Guard reason codes, not
   // operator data — redacting them left the row with nothing to act on.

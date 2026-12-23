@@ -16,6 +16,9 @@ const SEVERITY_PENALTY: Record<XRayFinding['severity'], number> = {
   info: 0,
 };
 
+/** An incomplete scan is never SAFE: this is the best score it can have. */
+const INCOMPLETE_SCAN_MAX_SCORE = 79;
+
 // ── Risk level thresholds ───────────────────────────────────
 
 function riskLevelFromScore(score: number): XRayResult['riskLevel'] {
@@ -33,12 +36,19 @@ export function calculateTrustScore(findings: XRayFinding[]): {
   riskLevel: XRayResult['riskLevel'];
 } {
   let score = 100;
+  let maxScore = 100;
 
   for (const finding of findings) {
+    // Limits the score instead of lowering it: what was not scanned says
+    // nothing about what was, so a worse score stays as it is.
+    if (finding.category === 'incomplete-scan') {
+      maxScore = INCOMPLETE_SCAN_MAX_SCORE;
+      continue;
+    }
     score -= SEVERITY_PENALTY[finding.severity];
   }
 
-  score = Math.max(0, score);
+  score = Math.min(maxScore, Math.max(0, score));
 
   return {
     score,
