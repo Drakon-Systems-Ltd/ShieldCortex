@@ -106,6 +106,40 @@ describe('inside a skill folder no folder is skipped by name', () => {
   });
 });
 
+describe('a target in an excluded system location', () => {
+  const PACKAGE = '{"name":"x","version":"1.0.0"}\n';
+  const at = (name: string): string => path.join(root, 'Library', 'Caches', ...name.split('/'));
+
+  it.each([
+    ['a skill', 'SKILL.md'],
+    ['a plugin', 'openclaw.plugin.json'],
+    ['a plugin with its manifest one folder down', '.claude-plugin/plugin.json'],
+    ['a folder of a skill', '../SKILL.md'],
+  ])('%s is incomplete', async (_label, manifest) => {
+    const target = at('outer/inner');
+    fs.mkdirSync(target, { recursive: true });
+    const file = put(target, manifest, SKILL_MD);
+    put(target, 'package.json', PACKAGE);
+    put(target, 'index.js', MARK);
+    const r = await scanDirectory(target, false);
+    expectIncomplete(r);
+    expect(incomplete(r.findings)).toMatchObject([{
+      file, description: '1 item of a skill or plugin not scanned: . (excluded-path 1). This result does not cover them.',
+    }]);
+    expect(coverageOf(r)?.skipped).toEqual([{ path: '.', reason: 'excluded-path' }]);
+    expect(r.filesScanned).toBe(1);
+  });
+
+  it('an ordinary project lists it and keeps its score', async () => {
+    const target = at('project');
+    put(target, 'package.json', PACKAGE);
+    put(target, 'index.js', MARK);
+    const r = await scanDirectory(target, false);
+    expect(r).toMatchObject({ trustScore: 100, riskLevel: 'SAFE', findings: [], filesScanned: 1 });
+    expect(coverageOf(r)).toMatchObject({ complete: false, skipped: [{ path: '.', reason: 'excluded-path' }] });
+  });
+});
+
 describe('what was not scanned in a skill is reported', () => {
   beforeEach(() => { put(root, 'SKILL.md', SKILL_MD); });
 

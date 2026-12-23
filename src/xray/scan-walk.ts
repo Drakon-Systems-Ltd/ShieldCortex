@@ -223,10 +223,11 @@ export function planWalk(target: string, rules: WalkRules, recorder: CoverageRec
     }
   }
 
+  const enclosing = enclosingSkillRoot(target);
   if (rules.excluded(`${target}/`)) {
-    recorder.add(target, 'excluded-path', { folder: true });
+    // Recorded with its manifest, so the report names the skill or plugin it belongs to.
+    recorder.add(target, 'excluded-path', { folder: true, manifest: enclosing?.manifest ?? skillManifest(target) });
   } else {
-    const enclosing = enclosingSkillRoot(target);
     visit(target, 0, enclosing && openSkill(target, enclosing.manifest, null), false);
   }
   // Sorted, so that a skill comes before the skills inside it, which it covers.
