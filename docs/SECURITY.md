@@ -11,7 +11,7 @@ What we defend, what we do not, and how to weigh a security trade-off in this co
 ## Who we do not defend against
 
 - Someone who can already run code as the same user on the machine. Hostile content that makes a gated agent cross an enforced boundary is still in scope.
-- A host where the control is off, watching only, or unable to deny. A miss there is not a bypass.
+- An action getting past a control that is off, watching only, or unable to deny on that host. That is not a bypass of that control. Still in scope on that host: missed detections in a documented class, and any other boundary that is enforced there.
 - Bugs in upstream software. Report those upstream.
 
 Do not add friction, prompts or complexity for threats on this second list.
