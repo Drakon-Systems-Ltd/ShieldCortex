@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'crypto';
 import type Database from 'better-sqlite3';
 import type { DefenceSource } from '../defence/types.js';
 import type { DispositionKind } from '../defence/disposition.js';
+import { flushPendingAuditLoss } from '../defence/ledger/chain.js';
 import type { MemoryInput } from './types.js';
 import {
   createNativeImportAdmissionSession,
@@ -1211,6 +1212,10 @@ export function importNativeMemoriesInternal(
         archived: residual,
         error: `native import rolled back; source archive/admission failed: ${reason}`,
       };
+    } finally {
+      // The audit appends of an apply run inside its transaction, which has
+      // ended here. A dry run and a batch that fails validation never get here.
+      flushPendingAuditLoss(db);
     }
   } finally {
     closePreparedFiles(files);

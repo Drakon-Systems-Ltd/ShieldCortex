@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Dashboard delete.** The dashboard API answers with success when the memory is deleted, not found when there is no such memory, and the reason when the delete is refused.
+
 ## [5.29.0] - 2026-12-23
 
 Minor release on 5.28.0: with Action Guard on, some calls that name many scripts may be asked about or blocked where they were not before. No configuration change, no extra steps to upgrade, and Action Guard stays off by default.

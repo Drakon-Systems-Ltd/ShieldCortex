@@ -17,11 +17,12 @@ import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { initDatabase, closeDatabase, getDatabase } from '../database/init.js';
+import { initDatabase, closeDatabase, getDatabase, withTransaction } from '../database/init.js';
 import { logAudit } from '../defence/audit/logger.js';
 import { purgeOldAuditEntries, purgeAuditUnderSizePressure } from '../defence/audit/retention.js';
 import { runDefencePipeline } from '../defence/pipeline.js';
 import { addMemory, deleteMemory } from '../memory/store.js';
+import { deduplicateMemories } from '../memory/consolidate.js';
 import {
   GENESIS_PREV_HASH,
   auditRowContent,
@@ -31,6 +32,7 @@ import {
   readLedgerMeta,
   resetLedgerEpoch,
   writeHeartbeatIfDue,
+  flushPendingAuditLoss,
   verifyLedger,
   formatLedgerReport,
   LEDGER_LIMITS_STATEMENT,
@@ -427,6 +429,77 @@ describe('audit-write failure never changes a verdict', () => {
     expect(report.lostCoverage).toHaveLength(1);
     expect(report.lostCoverage[0].eventsLost).toBe(2);
     expect(formatLedgerReport(report)).toMatch(/lost coverage/i);
+  });
+
+  it('an append inside a caller transaction leaves the note pending: one marker, from the next own append', () => {
+    initDatabase(':memory:');
+    const db = getDatabase();
+    __setLedgerFaultForTests(() => { throw new Error('ledger write failed'); });
+    logAudit(entry({ reason: 'lost 1' }));
+    logAudit(entry({ reason: 'lost 2' }));
+    __setLedgerFaultForTests(null);
+
+    expect(() => db.transaction(() => {
+      expect(logAudit(entry({ reason: 'nested, rolled back' }))).toBeGreaterThan(0);
+      throw new Error('caller rolls back');
+    })()).toThrow('caller rolls back');
+    db.transaction(() => { logAudit(entry({ reason: 'nested, committed' })); })();
+    expect(markers(db, 'lost-coverage')).toHaveLength(0);
+
+    logAudit(entry({ reason: 'own' }));
+    logAudit(entry({ reason: 'own again' }));
+    const lost = markers(db, 'lost-coverage');
+    expect(lost).toHaveLength(1);
+    expect(JSON.parse(lost[0].payload).events_lost).toBe(2);
+    expect(verifyLedger(db).status).toBe('consistent');
+  });
+
+  it('flushPendingAuditLoss and withTransaction write the note after the outer commit, once', () => {
+    initDatabase(':memory:');
+    const db = getDatabase();
+    const lose = () => {
+      __setLedgerFaultForTests(() => { throw new Error('ledger write failed'); });
+      logAudit(entry());
+      __setLedgerFaultForTests(null);
+    };
+    flushPendingAuditLoss(db);
+    expect(markers(db, 'lost-coverage')).toHaveLength(0);
+
+    lose();
+    withTransaction(() => {
+      withTransaction(() => { logAudit(entry({ reason: 'nested' })); });
+      flushPendingAuditLoss(db);
+      expect(markers(db, 'lost-coverage')).toHaveLength(0);
+    });
+    expect(markers(db, 'lost-coverage')).toHaveLength(1);
+
+    lose();
+    expect(() => withTransaction(() => { throw new Error('caller rolls back'); })).toThrow('caller rolls back');
+    expect(markers(db, 'lost-coverage')).toHaveLength(1);
+    // A flush that fails keeps the note.
+    db.exec("CREATE TRIGGER no_marker BEFORE INSERT ON ledger_marker BEGIN SELECT RAISE(ABORT, 'no marker (test)'); END");
+    expect(() => flushPendingAuditLoss(db)).not.toThrow();
+    db.exec('DROP TRIGGER no_marker');
+    flushPendingAuditLoss(db);
+    flushPendingAuditLoss(db);
+    expect(markers(db, 'lost-coverage')).toHaveLength(2);
+    expect(verifyLedger(db).status).toBe('consistent');
+  });
+
+  it('a deduplication dry run leaves a pending note alone; a real pass writes it', () => {
+    initDatabase(':memory:');
+    const db = getDatabase();
+    __setLedgerFaultForTests(() => { throw new Error('ledger write failed'); });
+    logAudit(entry());
+    __setLedgerFaultForTests(null);
+    const before = readLedgerMeta(db);
+
+    expect(deduplicateMemories({ dryRun: true })).toEqual({ merged: 0, pairs: [] });
+    expect(markers(db, 'lost-coverage')).toHaveLength(0);
+    expect(readLedgerMeta(db)).toEqual(before);
+
+    deduplicateMemories();
+    expect(markers(db, 'lost-coverage')).toHaveLength(1);
   });
 
   it('disk full (SQLITE_FULL): ALLOW stays ALLOW, DENY stays BLOCK, recovery marks the loss', () => {

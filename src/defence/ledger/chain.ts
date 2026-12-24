@@ -71,8 +71,10 @@ export function __resetLedgerStateForTests(): void {
 /**
  * Record that an audit row could not be persisted. The verdict it described
  * has already been decided (and is returned to the caller unchanged); only
- * the evidence is lost. The next successful chained write appends one
- * `lost-coverage` marker covering the whole failed interval. Lost events are
+ * the evidence is lost. The next successful append that owns its transaction,
+ * or flushPendingAuditLoss(), writes one `lost-coverage` marker covering the
+ * whole failed interval. An append inside a caller's transaction leaves the
+ * note pending, because that transaction can still roll back. Lost events are
  * counted, never reconstructed. Process-local: if the process dies before
  * recovery, the loss is visible only as a missing interval.
  */
@@ -257,12 +259,17 @@ function flushLostCoverage(db: Database.Database, meta: LedgerMeta): PendingLoss
  * keys are code-controlled column names, never caller data. The digest is
  * computed from the row read back inside the transaction (see canonical.ts).
  *
- * A pending lost-coverage interval is written first, in the same transaction,
- * and cleared only after commit. Throws on failure; callers that must never
- * throw (logAudit) catch and call noteAuditWriteFailure().
+ * When this call owns its transaction, a pending lost-coverage interval is
+ * written first, in the same transaction, and cleared only after the commit.
+ * Inside a caller's transaction the interval stays pending: only the caller
+ * knows whether the outer commit succeeds. Throws on failure; callers that must
+ * never throw (logAudit) catch and call noteAuditWriteFailure().
  */
 export function insertChainedAuditRow(db: Database.Database, values: Record<string, unknown>): number {
   let flushed: PendingLoss | null = null;
+  // The hook writer passes an adapter without `inTransaction`; its transaction
+  // commits for real, so it counts as owned.
+  const ownsTransaction = db.inTransaction !== true;
   const id = inWriteTx(db, () => {
     const meta = ensureLedger(db);
     const cols = Object.keys(values);
@@ -272,7 +279,7 @@ export function insertChainedAuditRow(db: Database.Database, values: Record<stri
       ).run(values);
       return Number(res.lastInsertRowid);
     }
-    flushed = flushLostCoverage(db, meta);
+    if (ownsTransaction) flushed = flushLostCoverage(db, meta);
     const seq = meta.head_seq + 1;
     const prev = meta.head_hash;
     const all = { ...values, ledger_id: meta.ledger_id, epoch: meta.epoch, seq, prev_hash: prev };
@@ -291,6 +298,25 @@ export function insertChainedAuditRow(db: Database.Database, values: Record<stri
   });
   if (flushed && pendingLoss === flushed) pendingLoss = null;
   return id;
+}
+
+/**
+ * Write a pending lost-coverage interval now, in a transaction of its own. For
+ * a caller that appended audit rows inside its transaction: call it once that
+ * transaction has ended. Does nothing when nothing is pending or a transaction
+ * is still open. Never throws; on failure the interval stays pending.
+ */
+export function flushPendingAuditLoss(db: Database.Database): void {
+  if (!pendingLoss || db.inTransaction) return;
+  try {
+    const flushed = inWriteTx(db, () => {
+      const meta = ensureLedger(db);
+      return meta ? flushLostCoverage(db, meta) : null;
+    });
+    if (flushed && pendingLoss === flushed) pendingLoss = null;
+  } catch {
+    // Still pending: the next append that owns its transaction writes it.
+  }
 }
 
 /**
