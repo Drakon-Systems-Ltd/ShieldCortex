@@ -34,7 +34,7 @@ const GUARD_ON = '  Guard on: Action Guard is set to block dangerous calls.';
 const GUARD_MIXED = '  Guard mixed: Action Guard is not the same everywhere on this host.';
 const OFF = '  off: Action Guard is not switched on for that tool.';
 const OBSERVE = "  observe-only: OpenClaw's plugin settings turn blocking off, unless locked on.";
-const ENFORCING = '  enforcing: one settings check allows blocking; the Guard result above decides.';
+const ENFORCING = '  enforcing: one settings check lets that tool block, but it still may not.';
 const ADVISORY = '  advisory: Claude Code only warns, except on the worst calls and guard changes.';
 const UNKNOWN = '  unknown: doctor cannot confirm the signed settings yet. It does not mean off.';
 
@@ -69,6 +69,8 @@ describe('#1014 HOSTS legend, default output: only the words this run shows', ()
     ['mixed + enforcing + off', { ...enforce, openclaw: 'off' }, [GUARD_MIXED, ENFORCING, OFF, CLOSING]],
     ['mixed + off + observe-only', { ...base, claudeWired: true, openclaw: 'observe-only', postureMismatch: true },
       [GUARD_MIXED, OFF, OBSERVE, CLOSING]],
+    ['unknown header, OpenClaw enforcing', { ...base, signedUnknown: true, openclaw: 'enforcing' },
+      [UNKNOWN, ENFORCING, CLOSING]],
     ['unknown', { ...base, claudeWired: true, signedUnknown: true }, [UNKNOWN, CLOSING]],
     ['unknown header, OpenClaw off', { ...base, signedUnknown: true, openclaw: 'off' }, [UNKNOWN, OFF, CLOSING]],
   ])('%s', (_name, planes, expected) => {
@@ -98,6 +100,17 @@ describe('#1014 HOSTS legend, default output: only the words this run shows', ()
     expect(off).toMatch(/overall/);
     expect(off).toMatch(/tool's own setting can still differ/);
     expect(off).not.toMatch(/OpenClaw|Claude Code|\bno\b|found/);
+  });
+
+  it.each<[string, RegExp, HostGatePlanes]>([
+    ['mixed', /Guard mixed$/, { ...enforce, openclaw: 'off' }],
+    ['unknown', /Guard unknown$/, { ...base, signedUnknown: true, openclaw: 'enforcing' }],
+  ])('under a Guard %s header, enforcing never says the header settles it', (_name, header, planes) => {
+    const lines = formatHostTable(table, '0.0.0', planes);
+    expect(lines[0]).toMatch(header);
+    const enforcing = lines.find((l) => l.startsWith('  enforcing:'));
+    expect(enforcing).not.toMatch(/Guard|above|header|result|decides/);
+    expect(enforcing).toMatch(/may not/);
   });
 
   it('--verbose prints the full legend and none of the short one', () => {
