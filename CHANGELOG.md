@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Dashboard delete.** The dashboard API answers with success when the memory is deleted, not found when there is no such memory, and the reason when the delete is refused.
+
 ## [5.30.1] - 2026-12-24
 
 Patch release on 5.30.0: with Cloud memory sync on, delete notices are sent with a fixed title and text after a local check, and the retry queue gives eligible failed notices another attempt. No configuration change, no database schema change, no extra steps to upgrade, and Action Guard stays off by default.
