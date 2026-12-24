@@ -1,7 +1,13 @@
 import type { Express, Request, Response } from 'express';
 import { getDatabase } from '../../database/init.js';
-import { getCloudConfig, getDeviceId, getDeviceName } from '../../cloud/config.js';
-import { prepareQuarantineSyncPayload, quarantineRowToSyncEntry } from '../../cloud/quarantine-sync.js';
+import { getCloudConfig, getCloudSyncControls, getDeviceId, getDeviceName } from '../../cloud/config.js';
+import {
+  describeHeldForScan,
+  isHeldForScan,
+  isRowHeldForScan,
+  prepareQuarantineSyncPayload,
+  quarantineRowToSyncEntry,
+} from '../../cloud/quarantine-sync.js';
 import { queryAgentOperations, queryAgentRegistry, queryAgentTimeline, queryAuditLogs, getAuditStats } from '../../defence/audit/queries.js';
 import {
   approveQuarantineItem,
@@ -336,12 +342,18 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
         }
       }
 
+      // Read once, and only when a row on this page can be held.
+      const controls = rows.some((row) => row.source_type === 'memory_file' && row.status === 'pending')
+        ? getCloudSyncControls()
+        : null;
+
       res.json({
         items: rows.map((row) => ({
           ...row,
           title: row.original_title,
           content: row.original_content,
           annotation: annotationByItem.get(Number(row.id)) ?? null,
+          ...(controls && isRowHeldForScan(row, controls) ? { held_for_scan: true } : {}),
         })),
         total: countRow?.count ?? rows.length,
       });
@@ -612,6 +624,7 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
 
       let synced = 0;
       let skipped = 0;
+      let heldForScan = 0;
       const errors: string[] = [];
       for (const row of rows) {
         try {
@@ -619,9 +632,12 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
           // `excludeSensitive` (CONFIDENTIAL+ dropped), `contentMode:
           // 'metadata'`, and credential redaction. A manual bulk sync must
           // never ship more than the automatic path would.
-          const payload = prepareQuarantineSyncPayload(quarantineRowToSyncEntry(row));
+          const entry = quarantineRowToSyncEntry(row);
+          const controls = getCloudSyncControls();
+          const payload = prepareQuarantineSyncPayload(entry, controls);
           if (!payload) {
             skipped++;
+            if (isHeldForScan(entry, controls)) heldForScan++;
             continue;
           }
 
@@ -646,7 +662,14 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
         }
       }
 
-      res.json({ synced, skipped, total: rows.length, errors: errors.length > 0 ? errors : undefined });
+      res.json({
+        synced,
+        skipped,
+        heldForScan,
+        total: rows.length,
+        errors: errors.length > 0 ? errors : undefined,
+        message: heldForScan > 0 ? describeHeldForScan(heldForScan) : undefined,
+      });
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });
     }

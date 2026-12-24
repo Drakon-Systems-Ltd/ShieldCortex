@@ -1212,4 +1212,39 @@ export function runMigrations(database: Database.Database): void {
   } catch (err) {
     logIfUnexpectedDdlError(err, 'chained project immutability trigger (#674)');
   }
+
+  // Create the local check table without editing or backfilling quarantine rows.
+  try {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS memory_file_row_checks (
+        quarantine_id INTEGER PRIMARY KEY REFERENCES quarantine(id) ON DELETE CASCADE,
+        credential_found INTEGER NOT NULL CHECK (credential_found IN (0,1)),
+        content_digest TEXT NOT NULL,
+        window_digest TEXT NOT NULL
+      );
+    `);
+  } catch (err) {
+    logIfUnexpectedDdlError(err, 'memory_file_row_checks table');
+  }
+
+  // Storing a memory-file row's text clears its record, whichever version
+  // writes. Created only once the table exists: the triggers write to it.
+  try {
+    if (database.prepare('PRAGMA table_info(memory_file_row_checks)').all().length > 0) {
+      database.exec(`
+        CREATE TRIGGER IF NOT EXISTS memory_file_row_checks_au AFTER UPDATE OF original_content ON quarantine
+        WHEN NEW.source_type = 'memory_file'
+        BEGIN
+          DELETE FROM memory_file_row_checks WHERE quarantine_id = NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS memory_file_row_checks_ai AFTER INSERT ON quarantine
+        WHEN NEW.source_type = 'memory_file'
+        BEGIN
+          DELETE FROM memory_file_row_checks WHERE quarantine_id = NEW.id;
+        END;
+      `);
+    }
+  } catch (err) {
+    logIfUnexpectedDdlError(err, 'memory_file_row_checks triggers');
+  }
 }
