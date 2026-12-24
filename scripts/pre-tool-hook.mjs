@@ -1207,6 +1207,7 @@ function safeApprovalVerdict(verdict) {
     severity: safeSeverity(verdict?.severity, event),
     decision: safeDecision(verdict?.decision, event),
     signals: safeSignalList(verdict?.signals),
+    ...furtherScriptRecord(verdict),
     reason: 'Action Guard requires approval; inspect local audit for details.',
   };
 }
@@ -1342,6 +1343,7 @@ const SAFE_SIGNALS = new Set([
   'decode-pipe-to-shell', 'change-permissions', 'git-mutate',
   'recursive-find-delete', 'external-egress', 'oversized-command',
   'opaque-script-invocation', 'opaque-script', 'opaque-command-substitution', 'secret-egress-fold',
+  'script-check-time-limit',
   'force-push', 'force-push-invocation',
   // #436: schema-rejection (#412) and the other verdicts that were reaching
   // denials.jsonl as "redacted-signal" — none of these carry operator data,
@@ -1539,6 +1541,27 @@ function safeSignalList(signals) {
   }
   if (redacted) out.push('redacted-signal');
   return [...new Set(out)].slice(0, 25);
+}
+
+/**
+ * What the further scripts of a call add to a row: the rule names in
+ * `extraSignals`, and a projected evidence row for any name the verdict holds
+ * only in `matches`. Same closed vocabulary as `threats` and the denial
+ * record. Record only; empty for a verdict with neither.
+ */
+function furtherScriptRecord(verdict) {
+  const extraSignals = safeSignalList(verdict?.extraSignals);
+  const named = new Set([
+    ...(Array.isArray(verdict?.signals) ? verdict.signals : []),
+    ...(Array.isArray(verdict?.extraSignals) ? verdict.extraSignals : []),
+  ].map(String));
+  const matches = safeMatchList(Array.isArray(verdict?.matches)
+    ? verdict.matches.filter((m) => m && typeof m === 'object' && !named.has(String(m.signal)))
+    : []);
+  return {
+    ...(extraSignals.length > 0 ? { extraSignals } : {}),
+    ...(matches.length > 0 ? { matches } : {}),
+  };
 }
 
 // ── #517 (3): the denial record carries its evidence ─────────────────────
@@ -1890,6 +1913,7 @@ function terminalOutcomeAuditVerdict(verdict, outcome, event) {
     severity: safeSeverity(verdict?.severity, event),
     decision: safeDecision(verdict?.decision, event),
     signals: safeSignalList(verdict?.signals),
+    ...furtherScriptRecord(verdict),
     reason: safeGuardOutcomeReason(verdict, outcome, event),
   };
 }
@@ -1900,6 +1924,7 @@ function safeAllowAuditVerdict(verdict, outcome = 'allowed') {
     severity: safeSeverity(verdict?.severity, 'action_guard_warning'),
     decision: safeDecision(verdict?.decision, 'action_guard_warning'),
     signals: safeSignalList(verdict?.signals),
+    ...furtherScriptRecord(verdict),
     reason: outcome === 'approved'
       ? 'Action Guard approval path was satisfied; inspect local audit for details.'
       : 'Action Guard scanned and allowed this tool call; inspect local audit for details.',
@@ -1995,6 +2020,7 @@ function buildLocalGuardOutcome({ toolName, toolInput, verdict, outcome, event, 
   const context = notificationContext(sessionKey, id);
   // #517 (3): rule → matched-span evidence, projected (r4 — command text withheld).
   const matches = safeMatchList(verdict.matches);
+  const { extraSignals } = furtherScriptRecord(verdict);
   const row = {
     event,
     outcome,
@@ -2003,6 +2029,7 @@ function buildLocalGuardOutcome({ toolName, toolInput, verdict, outcome, event, 
     tool: safeToolName(toolName),
     surface: redactedActionSurface(toolName, toolInput),
     signals: safeSignalList(verdict.signals),
+    ...(extraSignals ? { extraSignals } : {}),
     ...(matches.length > 0 ? { matches } : {}),
     severity: verdict.severity === 'catastrophic' ? 'critical' : String(verdict.severity ?? 'unknown'),
     reason: safeGuardOutcomeReason(verdict, outcome, event),
@@ -2463,6 +2490,7 @@ function recordNotifyAudit(toolName, verdict, toolInput, baseExtra, result) {
         severity: safeSeverity(verdict?.severity, 'action_guard_warning'),
         decision: safeDecision(verdict?.decision, 'action_guard_warning'),
         signals: safeSignalList(verdict?.signals),
+        ...furtherScriptRecord(verdict),
       },
       { notification: 'redacted' },
       'notify',
@@ -2485,6 +2513,7 @@ function recordNotifyAudit(toolName, verdict, toolInput, baseExtra, result) {
       severity: safeSeverity(verdict?.severity, 'action_guard_warning'),
       decision: safeDecision(verdict?.decision, 'action_guard_warning'),
       signals: safeSignalList(verdict?.signals),
+      ...furtherScriptRecord(verdict),
     },
     { notification: 'redacted' },
     'notify',
@@ -3194,7 +3223,7 @@ function selfProtectionSignals(guard) {
 // the export; the live path reads the guard's own export. Held equal by
 // enforcement-surface-parity.
 // SCN-010 PR B adds `memory-directive` (a standing order stored in agent memory).
-const FALLBACK_PROMPT_ONLY_SIGNALS = ['reverse-shell', 'memory-directive'];
+const FALLBACK_PROMPT_ONLY_SIGNALS = ['reverse-shell', 'memory-directive', 'script-check-time-limit'];
 
 /** The prompt-only signals the live guard exports, else the duplicate. */
 function promptOnlySignals(guard) {
@@ -3365,6 +3394,7 @@ function writeAuditEntry(toolName, verdict, args, action, outcome, extra = {}) {
       severity: verdict.severity === 'catastrophic' || verdict.severity === 'critical' ? 'critical' : verdict.decision === 'allow' ? 'low' : 'high',
       firewallResult: 'ACTION_GUARD',
       threats: safeSignalList(verdict.signals),
+      ...(safeSignalList(verdict.extraSignals).length > 0 ? { extraSignals: safeSignalList(verdict.extraSignals) } : {}),
       anomalyScore: verdict.decision === 'block' ? 1 : verdict.decision === 'allow' ? 0.1 : 0.6,
       trustScore: 0,
       sensitivityLevel: 'INTERNAL',

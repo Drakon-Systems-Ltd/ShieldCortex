@@ -122,6 +122,19 @@ export interface ToolGuardVerdict {
    */
   expandedSubstitutions?: string[];
   /**
+   * A record of what the checks of the further scripts add (see
+   * `foldScriptSources`): rule names that the verdict on the first scripts did
+   * not carry. Sorted, names only. RECORD ONLY: nothing that releases or holds
+   * a call reads it. It can leave a name out. A name can be here whichever
+   * verdict won, whatever its tier, and whether or not it is in `signals` too.
+   *
+   * Its limit: a name the first verdict already carries is not repeated here,
+   * so the field does not say that a further script matched the same rule too.
+   *
+   * Absent when the further checks added no name; never an empty array.
+   */
+  extraSignals?: string[];
+  /**
    * A reviewed native contract grew a field ShieldCortex does not read. The
    * field was DROPPED before nested validation and before any extractor, and
    * the call was evaluated without it — this is an observation, never a
@@ -6663,6 +6676,7 @@ export function isGuardSelfProtectionVerdict(signals: readonly string[] | undefi
 export const GUARD_PROMPT_ONLY_SIGNALS: readonly string[] = Object.freeze([
   'reverse-shell',
   'memory-directive',
+  'script-check-time-limit',
 ]);
 
 /** True when a verdict's signals may be released only by a human answer. */
@@ -6827,6 +6841,7 @@ const REMEDIATION: Record<string, string> = {
   'dd-overwrite': 'confirm the destination before running dd — it overwrites the target without confirmation',
   // SCN-010 PR B: copy fixed by the design; the reason names pattern groups, never the memory text.
   'memory-directive': 'This memory would store a standing instruction that relaxes a control, claims authority or hides something from you. Approve only if you asked for exactly this rule.',
+  'script-check-time-limit': 'run fewer scripts in one command, so all of them can be checked in time',
   'opaque-script-invocation': 'the guard could not read the invoked script, so its contents were not scanned — inspect the file before running it',
   'opaque-command-substitution': 'the guard could not read the file a $(cat …) / $(< …) substitution splices into this command, so that text was not scanned — inspect the file before running it',
 };
@@ -7834,6 +7849,36 @@ function commandBaseName(tok: string): string {
 const MAX_DETECTED_SCRIPTS = 8;
 /** How deep to look inside `sh -c '…'` strings for a nested file invocation. */
 const MAX_INLINE_RECURSION = 2;
+/** Most scripts read per command text, once the further part of the fold runs. */
+export const MAX_FURTHER_SCRIPTS = 256;
+/** Deepest `sh -c '…'` nesting followed once the further part of the fold runs. */
+export const MAX_FURTHER_INLINE_RECURSION = 6;
+
+/**
+ * Time one outer `evaluateToolCall` may have used when it starts to read or
+ * judge something further. A host waits a limited time for the whole hook, and
+ * this evaluation is synchronous, so the bound has to be here. It never cuts
+ * the first evaluation. A further group checks it before its heavier stages,
+ * so what runs past it is one stage and the short rest of one group.
+ */
+const FURTHER_TIME_LIMIT_MS = 2_000;
+/** Size of the text one stage of a further group may scan with no time set
+ *  aside for it, and the time set aside per character over that. One stage
+ *  cannot be interrupted, and its time grows with the text. */
+const STAGE_FREE_CHARS = 100_000;
+const STAGE_MS_PER_CHAR = 0.0016;
+/** The clock stopped the further scripts before all of them were judged. */
+const TIME_LIMIT_SIGNAL = 'script-check-time-limit';
+
+/** How far one discovery pass looks: script files per text, `sh -c` nesting. */
+interface ScriptScanLimits { files: number; nesting: number; }
+/** The exported discovery and the first part of the fold. */
+const FIRST_SCAN: ScriptScanLimits = { files: MAX_DETECTED_SCRIPTS, nesting: MAX_INLINE_RECURSION };
+/** The further part of the fold (see `foldScriptSources`). Still bounded: the
+ *  guard runs on every tool call and must not stall its host. */
+const FURTHER_SCAN: ScriptScanLimits = { files: MAX_FURTHER_SCRIPTS, nesting: MAX_FURTHER_INLINE_RECURSION };
+/** Discovered scripts, and whether a limit kept some of the text from being followed. */
+interface ScriptScan { found: DetectedScript[]; cutShort: boolean; }
 
 /**
  * Paths of script FILES this command executes — the targets whose contents the
@@ -7861,8 +7906,22 @@ export function detectScriptInvocation(execSurface: string, depth = 0): string[]
  * lines are not — see `SCRIPT_LANG_RULES` and `buildSpanCtx`.
  */
 export function detectScriptInvocations(execSurface: string, depth = 0, foldedInterpreterSource = false): DetectedScript[] {
+  return scanScriptInvocations(execSurface, depth, foldedInterpreterSource, FIRST_SCAN).found;
+}
+
+/** The discovery itself, under explicit limits, saying when one was hit. */
+function scanScriptInvocations(
+  execSurface: string,
+  depth: number,
+  foldedInterpreterSource: boolean,
+  limits: ScriptScanLimits,
+): ScriptScan {
   const found: DetectedScript[] = [];
-  if (!execSurface || depth > MAX_INLINE_RECURSION) return found;
+  if (!execSurface) return { found, cutShort: false };
+  if (depth > limits.nesting) return { found, cutShort: true };
+  const seen = new Set<string>();
+  let full = false;                                     // a script was refused by the file limit
+  let nestedCutShort = false;
 
   // #713: the whole-command heredoc data-read relief is NOT applied here. It is
   // decided once, on the original command, by `dataReadHeredocDiscoverySurface`
@@ -7889,13 +7948,15 @@ export function detectScriptInvocations(execSurface: string, depth = 0, foldedIn
     // and turning a catastrophic block into an allow. Keeping both is strictly
     // more entries and every consumer treats extra invocations as more
     // dangerous, not less, so this only ever moves fail-closed.
-    if (found.some(f => f.path === clean && f.lang === resolved)) return;
-    if (found.length >= MAX_DETECTED_SCRIPTS) return;
+    const key = scriptKey(clean, resolved);
+    if (seen.has(key)) return;
+    if (found.length >= limits.files) { full = true; return; }
+    seen.add(key);
     found.push({ path: clean, lang: resolved });
   };
 
   for (const stmt of splitCommandStatements(surface)) {
-    if (found.length >= MAX_DETECTED_SCRIPTS) break;
+    if (full) break;
     if (!stmt.trim()) continue;
     const tokens = tokeniseStatement(stmt);
 
@@ -7925,7 +7986,9 @@ export function detectScriptInvocations(execSurface: string, depth = 0, foldedIn
             // The inline program itself is already in the exec surface (and
             // already scanned); only follow a file invocation NESTED in it.
             if (/^(?:bash|sh|zsh|ksh|dash|ash)$/.test(base)) {
-              for (const nested of detectScriptInvocations(tokens[j + 1] ?? '', depth + 1, foldedInterpreterSource)) add(nested.path, nested.lang);
+              const inner = scanScriptInvocations(tokens[j + 1] ?? '', depth + 1, foldedInterpreterSource, limits);
+              if (inner.cutShort) nestedCutShort = true;
+              for (const nested of inner.found) add(nested.path, nested.lang);
             }
             break;
           }
@@ -7946,15 +8009,22 @@ export function detectScriptInvocations(execSurface: string, depth = 0, foldedIn
     // command, and the bare-name spelling of the same call never folds at all.
     if (looksLikePathToken(cmd) && !isInstalledBinaryPath(cmd)) add(cmd);
   }
-  return found;
+  return { found, cutShort: full || nestedCutShort };
+}
+
+/** One script read as one language. The same file run by two interpreters is two of these. */
+function scriptKey(path: string, lang: ScriptLang): string {
+  return `${lang}\0${path}`;
 }
 
 /** Per-file read cap. Larger than any hand-written script; a file over it is
  *  treated as opaque rather than truncated — truncating could cut past a danger
  *  signal, the same reasoning as OVERSIZED_COMMAND_LENGTH below. */
 const MAX_SCRIPT_BYTES = 262_144;
-/** Total folded content per tool call — the global bound on worst-case scan
- *  work, so the guard can never stall the host gateway (zeroth law). Measured
+/** Total folded content per command text (one fold) — the bound on its scan
+ *  work, so the guard does not stall the host gateway (zeroth law). For a whole
+ *  call the further part is bounded by `MAX_FURTHER_READS` new paths and
+ *  `MAX_RESOLVED_BYTES`, on top of the first evaluation's own reads. Measured
  *  on the ARM box: a full 256KB fold costs ~22ms of synchronous scanning; a
  *  real-world script (a few KB) is sub-millisecond. Re-measured for #532's
  *  comment-blanking pass: 22ms for a comment-free 256KB fold (an `includes`
@@ -7964,6 +8034,12 @@ const MAX_FOLDED_BYTES = 262_144;
 const MAX_SCRIPT_DEPTH = 3;
 /** Backstop on how many files one tool call may fold. */
 const MAX_SCRIPTS_PER_CALL = 12;
+/** Text the resolver may hand back for one tool call before the further part
+ *  of the fold stops asking: what the first part alone can already read. */
+const MAX_RESOLVED_BYTES = MAX_SCRIPTS_PER_CALL * MAX_SCRIPT_BYTES;
+/** New paths the further part may ask for in one tool call, found or not:
+ *  its scripts plus the files a substitution may splice. */
+const MAX_FURTHER_READS = FURTHER_SCAN.files + MAX_SCRIPTS_PER_CALL;
 
 export interface ToolGuardOptions {
   /**
@@ -8055,39 +8131,237 @@ function isSensitiveFoldPath(scriptPath: string): boolean {
   return SENSITIVE_PATH_RE.test(scriptPath);
 }
 
+const EMPTY_FOLD: ScriptFold = { content: '', opaque: false, regions: [], reviewed: [], unreadSensitive: [] };
+
+/** A script waiting to be read. #184: `chain` carries the invocation chain so
+ *  a nested match can name every hop. */
+interface QueuedScript { path: string; lang: ScriptLang; depth: number; chain: string[]; }
+
+/** The two parts of one fold. */
+interface ScriptFoldParts {
+  /** The first part, under the narrow limits. */
+  first: ScriptFold;
+  /** Set only when the first part left something behind: reads it and returns
+   *  the further scripts alone, in the groups they are judged in (see
+   *  `foldScriptSources`), always at least one. Called at most once, with the
+   *  length of the text the groups are evaluated beside. */
+  readFurther?: (surfaceLength: number) => ScriptFold[];
+}
+
+/**
+ * What the script reads of one tool call share. The resolver is wrapped once
+ * per call: the first part asks it exactly as often as it always did, and the
+ * further part answers from the text already handed back, then asks for new
+ * paths while the call is under `MAX_RESOLVED_BYTES` and `MAX_FURTHER_READS`.
+ */
+interface ScriptReads {
+  /** False while the first verdict is derived, true for the further groups. */
+  further: boolean;
+  /** Folds of this call by discovery text, evaluated length and starting
+   *  substitution state. */
+  folds: Map<string, CallFold>;
+  /** Number of the evaluation under way in the further part, from 1. */
+  round: number;
+  /** The evaluation under way has judged a group for the first time. */
+  progressed: boolean;
+  /** Milliseconds since the outer call started. */
+  elapsed: () => number;
+  /** The clock kept a further script from being read or judged. */
+  outOfTime: boolean;
+  /** Verdicts of the surfaces the evaluation under way has finished. */
+  finished: ToolGuardVerdict[];
+}
+
+/** One fold of a call, and how far its groups have been judged. A fold moves
+ *  one group on in each evaluation that reaches it, so a surface that an
+ *  evaluation did not reach still has every group judged later. */
+interface CallFold extends ScriptFoldParts {
+  subst: SubstitutionState;
+  /** Length of the text its groups are evaluated beside. */
+  surfaceLength: number;
+  groups?: ScriptFold[];
+  /** Index of the group the current evaluation judges. */
+  at: number;
+  /** The evaluation that last moved `at`. */
+  round: number;
+}
+
+/** Thrown when the clock stops a further group between two stages; caught in
+ *  `withFurtherScripts` and nowhere else. */
+const GROUP_STOPPED = Symbol('further group stopped');
+
+/** Stop the evaluation under way when no time is left to scan `chars` more
+ *  characters. Only ever called for an evaluation that holds the scripts of a
+ *  further group. */
+function stopWhenOutOfTime(reads: ScriptReads, chars: number): void {
+  const ahead = Math.max(0, chars - STAGE_FREE_CHARS) * STAGE_MS_PER_CHAR;
+  if (reads.elapsed() + ahead > FURTHER_TIME_LIMIT_MS) throw GROUP_STOPPED;
+}
+
+/** Whether the clock keeps the next further script from being read; recorded. */
+function readTimeIsUp(reads: ScriptReads): boolean {
+  if (reads.elapsed() > FURTHER_TIME_LIMIT_MS) reads.outOfTime = true;
+  return reads.outOfTime;
+}
+
+/** Keep what a finished surface found: for the record, and in case the clock
+ *  stops a later surface of the same evaluation. */
+function keepFinished(v: ToolGuardVerdict, options: CoreOptions | undefined): ToolGuardVerdict {
+  if (options?.scriptReads?.further) options.scriptReads.finished.push(v);
+  return v;
+}
+
+/** @internal Test seam: the clock of the time limit, and what is told of each
+ *  evaluation, of the first verdict and of each further group as it is judged.
+ *  Not exported from the package entry. */
+export const __furtherJudgingForTest: {
+  now: () => number;
+  evaluated?: () => void;
+  first?: (v: ToolGuardVerdict) => void;
+  judged?: (scripts: string[], group: { surface: string; index: number; of: number }) => void;
+} = { now: () => performance.now() };
+
+/** Read what the first part of `f` left behind, once. */
+function readGroups(f: CallFold, reads: ScriptReads): ScriptFold[] {
+  if (!f.groups) {
+    f.groups = f.readFurther?.(f.surfaceLength) ?? [];
+  }
+  return f.groups;
+}
+
+/** Whether the clock leaving `g` out would leave a script out. */
+function holdsScripts(g: ScriptFold): boolean {
+  return g.regions.length > 0 || g.unreadSensitive.length > 0;
+}
+
+/** True while `f` has a further group that no evaluation has judged. */
+function hasUnjudgedGroup(f: CallFold): boolean {
+  return f.readFurther !== undefined && (f.groups === undefined || f.at + 1 < f.groups.length);
+}
+
+/** The options the core evaluator reads, plus this call's shared script reads. */
+type CoreOptions = Pick<ToolGuardOptions, 'resolveScriptSource' | 'isReviewedScript'> & { scriptReads?: ScriptReads };
+
+/**
+ * Wrap the caller's resolver for one tool call. Every string it hands back is
+ * counted and kept, so a path is not read again for its second language.
+ */
+function callScopedResolver(
+  resolve: (scriptPath: string) => string | null,
+  reads: ScriptReads,
+): (scriptPath: string) => string | null {
+  const known = new Map<string, string | null>();
+  let handedBack = 0;
+  let furtherReads = 0;
+  return (path) => {
+    if (reads.further) {
+      const text = known.get(path);
+      if (text !== undefined) return text;
+      // The size is not known before the read, so keep room for a full file.
+      if (furtherReads >= MAX_FURTHER_READS || handedBack + MAX_SCRIPT_BYTES > MAX_RESOLVED_BYTES) return null;
+      if (readTimeIsUp(reads)) return null;
+      furtherReads++;
+    }
+    let src: string | null = null;
+    try {
+      const got: unknown = resolve(path);
+      if (typeof got === 'string') src = got;
+    } catch {
+      src = null;                                       // a resolver must never break the call
+    }
+    handedBack += src?.length ?? 0;
+    known.set(path, src);
+    return src;
+  };
+}
+
 /**
  * Resolve the scripts a command invokes and return their (comment-stripped)
  * contents for scanning. Bounded on every axis: depth, file count, per-file
  * size, total size, and a visited set that makes a source-cycle terminate.
+ *
+ * Read in two parts. The first part has the narrow limits (8 scripts per
+ * text, `sh -c` nesting 2, 12 per call, one language per path) and is judged
+ * on its own. Everything those limits leave behind is kept, in `deferred`, for
+ * the further part: up to 256 scripts per command text, nesting 6, and a path
+ * under each language that runs it. The further part starts only after the
+ * first part's whole queue, so the first part always has the shared byte
+ * budget to itself, and script depth, per-file size and total size are the
+ * same for both.
+ *
+ * The further scripts are judged in groups, after the first part. A
+ * group holds at most MAX_DETECTED_SCRIPTS (8) of them, in reading order, and
+ * closes before the evaluated text would pass SPAN_CLASSIFY_CAP; a script too
+ * large for that is a group of its own. A group is then text the narrow limits
+ * could have been given as the first eight scripts of the same typed command,
+ * so it is judged as those limits would judge it. When the typed command alone
+ * takes over half of the cap, only the count applies, which keeps the number
+ * of evaluations small.
+ *
+ * Limits on count, size and time still apply, so this is not full coverage.
  */
 function foldScriptSources(
   execCommand: string,
   resolveScriptSource?: (scriptPath: string) => string | null,
   isReviewedScript?: (scriptPath: string, source: string) => boolean,
   subst?: SubstitutionState,
-): ScriptFold {
-  const roots = detectScriptInvocations(execCommand);
-  if (roots.length === 0) return { content: '', opaque: false, regions: [], reviewed: [], unreadSensitive: [] };
-  if (typeof resolveScriptSource !== 'function') return { content: '', opaque: true, regions: [], reviewed: [], unreadSensitive: [] };
+  reads?: ScriptReads,
+): ScriptFoldParts {
+  const narrowRoots = scanScriptInvocations(execCommand, 0, false, FIRST_SCAN);
+  const roots = narrowRoots.found;
+  // With no reader there is nothing further to read: the narrow answer stands.
+  if (typeof resolveScriptSource !== 'function') {
+    return { first: roots.length > 0 ? { ...EMPTY_FOLD, opaque: true } : EMPTY_FOLD };
+  }
+  const furtherRoots = narrowRoots.cutShort ? scanScriptInvocations(execCommand, 0, false, FURTHER_SCAN) : null;
+  if (roots.length === 0 && !furtherRoots?.found.length && !furtherRoots?.cutShort) return { first: EMPTY_FOLD };
 
   const visited = new Set<string>();
-  // #184: carry the invocation chain so a nested match can name every hop.
-  const queue: Array<{ path: string; lang: ScriptLang; depth: number; chain: string[] }> =
+  const done = new Set<string>();                       // `scriptKey`s this fold has dealt with
+  const queue: QueuedScript[] =
     roots.map(r => ({ path: r.path, lang: r.lang, depth: 1, chain: [r.path] }));
+  const deferred: QueuedScript[] =
+    (furtherRoots?.found ?? []).map(r => ({ path: r.path, lang: r.lang, depth: 1, chain: [r.path] }));
   const parts: string[] = [];
   const regions: ScanRegion[] = [];
   const reviewed: string[] = [];
   const unreadSensitive: Array<{ path: string; chain: string }> = [];
   let total = 0;
   let cursor = 0;                                       // offset of the next part within `content`
+  // The one place that records a script left unread. `opaque` is the first
+  // part's own answer; `unread` is what is still true once both parts are done.
   let opaque = false;
+  let unread = false;
+  const leftUnread = (byFirstPart = true): void => {
+    unread = true;
+    if (byFirstPart) opaque = true;
+  };
+  if (furtherRoots?.cutShort) leftUnread(false);
 
-  while (queue.length > 0) {
-    const next = queue.shift();
-    if (!next) break;
-    if (visited.has(next.path)) continue;              // cycle guard
-    visited.add(next.path);
-    if (visited.size > MAX_SCRIPTS_PER_CALL) { opaque = true; break; }
+  /** Where a discovered child goes: the first part's queue, or the further part's. */
+  let enqueue = (n: QueuedScript): void => {
+    if (visited.has(n.path)) deferred.push(n);         // dropped later if already read as this language
+    else queue.push(n);
+  };
+  let deferFurther = (n: QueuedScript): void => { deferred.push(n); };
+  /** Follow the scripts a file's scan text invokes. */
+  const follow = (text: string, from: QueuedScript): void => {
+    const child = (n: DetectedScript): QueuedScript =>
+      ({ path: n.path, lang: n.lang, depth: from.depth + 1, chain: [...from.chain, n.path] });
+    const narrow = scanScriptInvocations(text, 0, from.lang !== 'sh', FIRST_SCAN);
+    const wide = narrow.cutShort ? scanScriptInvocations(text, 0, from.lang !== 'sh', FURTHER_SCAN) : null;
+    if (wide?.cutShort) leftUnread(false);
+    if (from.depth >= MAX_SCRIPT_DEPTH) {               // depth exceeded — say so
+      if (narrow.found.length > 0) leftUnread();
+      else if (wide && wide.found.length > 0) leftUnread(false);
+      return;
+    }
+    for (const n of narrow.found) enqueue(child(n));
+    for (const n of wide?.found ?? []) deferFurther(child(n));
+  };
+
+  const foldOne = (next: QueuedScript): void => {
+    done.add(scriptKey(next.path, next.lang));
     // #702: a sensitive path is never READ, on any plane. Recorded as opaque
     // (the invocation is known and its contents were not scanned). The access
     // is gated by `touch-sensitive-path` on the text that named the path —
@@ -8097,9 +8371,9 @@ function foldScriptSources(
     // as `touch-sensitive-path` on its own, so review of a parent can never
     // become an automatic allow of a secret-located child it never read.
     if (isSensitiveFoldPath(next.path)) {
-      opaque = true;
+      leftUnread();
       unreadSensitive.push({ path: next.path, chain: next.chain.join(' → ') });
-      continue;
+      return;
     }
 
     let src: string | null = null;
@@ -8108,10 +8382,10 @@ function foldScriptSources(
     } catch {
       src = null;                                       // a resolver must never break the call
     }
-    if (typeof src !== 'string') { opaque = true; continue; }   // missing / unreadable
-    if (src.length === 0) continue;                     // empty file — nothing to scan, not a gap
-    if (src.includes('\0')) { opaque = true; continue; }        // binary
-    if (src.length > MAX_SCRIPT_BYTES || total + src.length > MAX_FOLDED_BYTES) { opaque = true; continue; }
+    if (typeof src !== 'string') { leftUnread(); return; }   // missing / unreadable
+    if (src.length === 0) return;                       // empty file — nothing to scan
+    if (src.includes('\0')) { leftUnread(); return; }        // binary
+    if (src.length > MAX_SCRIPT_BYTES || total + src.length > MAX_FOLDED_BYTES) { leftUnread(); return; }
 
     // Reviewed-script allowlist (#189): checked HERE, against the exact bytes
     // just resolved — hash-then-fold on the same read, so there is no window
@@ -8195,18 +8469,8 @@ function foldScriptSources(
       // FILE, never the invoking command line), and since #522 item A the set
       // of entries that can reach here is bounded by the root-owned lock's
       // ceiling rather than by the same-UID config alone.
-      const nestedOfReviewed = next.lang === 'sh' || hasShellOutSink(reviewedScan, next.lang, true)
-        ? detectScriptInvocations(reviewedScan, 0, next.lang !== 'sh')
-        : [];
-      if (nestedOfReviewed.length > 0) {
-        if (next.depth >= MAX_SCRIPT_DEPTH) opaque = true;
-        else for (const n of nestedOfReviewed) {
-          if (!visited.has(n.path)) {
-            queue.push({ path: n.path, lang: n.lang, depth: next.depth + 1, chain: [...next.chain, n.path] });
-          }
-        }
-      }
-      continue;
+      if (next.lang === 'sh' || hasShellOutSink(reviewedScan, next.lang, true)) follow(reviewedScan, next);
+      return;
     }
 
     const scan = reviewedScan;
@@ -8235,18 +8499,139 @@ function foldScriptSources(
     // on an unmasked sink-bearing program, so the three planes agree. Comments
     // are already blanked from `scan`, so a path mentioned in a docstring is
     // not followed.
-    const nested = next.lang === 'sh' || hasSink ? detectScriptInvocations(scan, 0, next.lang !== 'sh') : [];
-    if (nested.length > 0) {
-      if (next.depth >= MAX_SCRIPT_DEPTH) opaque = true;         // depth exceeded — say so
-      else for (const n of nested) {
-        if (!visited.has(n.path)) {
-          queue.push({ path: n.path, lang: n.lang, depth: next.depth + 1, chain: [...next.chain, n.path] });
-        }
+    if (next.lang === 'sh' || hasSink) follow(scan, next);
+  };
+
+  const snapshot = (isOpaque: boolean): ScriptFold => ({
+    content: parts.join('\n'), opaque: isOpaque,
+    regions: [...regions], reviewed: [...reviewed], unreadSensitive: [...unreadSensitive],
+  });
+
+  /** The scripts folded after `from`, in groups. What is on record without
+   *  any text (the unread mark, reviewed and sensitive paths) goes with the
+   *  first group only. */
+  const groupsAfter = (
+    from: { parts: number; reviewed: number; unreadSensitive: number },
+    surfaceLength: number,
+  ): ScriptFold[] => {
+    const room = surfaceLength > SPAN_CLASSIFY_CAP / 2
+      ? Infinity
+      : SPAN_CLASSIFY_CAP - surfaceLength - 1;          // the '\n' before the folded text
+    const cuts: Array<{ from: number; to: number }> = [];
+    let size = 0;
+    for (let i = from.parts; i < parts.length; i++) {
+      const cur = cuts.at(-1);
+      const grown = size + 1 + parts[i]!.length;
+      if (cur && cur.to - cur.from < MAX_DETECTED_SCRIPTS && grown <= room) {
+        cur.to = i + 1;
+        size = grown;
+      } else {
+        cuts.push({ from: i, to: i + 1 });
+        size = parts[i]!.length;
       }
     }
-  }
+    if (cuts.length === 0) cuts.push({ from: parts.length, to: parts.length });
+    return cuts.map((c, i) => {
+      const base = regions[c.from]?.start ?? 0;
+      return {
+        content: parts.slice(c.from, c.to).join('\n'),
+        opaque: i === 0 && unread,
+        regions: regions.slice(c.from, c.to).map(g => ({ ...g, start: g.start - base, end: g.end - base })),
+        reviewed: i === 0 ? reviewed.slice(from.reviewed) : [],
+        unreadSensitive: i === 0 ? unreadSensitive.slice(from.unreadSensitive) : [],
+      };
+    });
+  };
 
-  return { content: parts.join('\n'), opaque, regions, reviewed, unreadSensitive };
+  while (queue.length > 0) {
+    const next = queue.shift();
+    if (!next) break;
+    if (visited.has(next.path)) { deferred.push(next); continue; }   // cycle guard
+    visited.add(next.path);
+    if (visited.size > MAX_SCRIPTS_PER_CALL) {
+      opaque = true;                                    // the further part may still read these
+      deferred.push(next, ...queue);
+      break;
+    }
+    foldOne(next);
+  }
+  const first = snapshot(opaque);
+  const firstPart = { parts: parts.length, reviewed: reviewed.length, unreadSensitive: unreadSensitive.length };
+  const leftBehind = deferred.some(d => !done.has(scriptKey(d.path, d.lang)));
+  if (!leftBehind && unread === opaque) return { first };
+
+  return {
+    first,
+    readFurther: (surfaceLength) => {
+      // One list per script depth, shallowest first, so a file reached by
+      // several routes is read where the most of its children can follow.
+      // `depthOf` bounds the lists and the reads together: a script it has no
+      // room for is recorded, not queued.
+      const waiting: QueuedScript[][] = Array.from({ length: MAX_SCRIPT_DEPTH + 1 }, () => []);
+      const depthOf = new Map<string, number>([...done].map(k => [k, 0]));
+      enqueue = (n) => {
+        const key = scriptKey(n.path, n.lang);
+        const at = depthOf.get(key);
+        if (at !== undefined && at <= n.depth) return;
+        if (at === undefined && depthOf.size >= FURTHER_SCAN.files) { leftUnread(); return; }
+        depthOf.set(key, n.depth);
+        waiting[n.depth]!.push(n);
+      };
+      deferFurther = enqueue;
+      for (const n of deferred) enqueue(n);
+      for (const level of waiting) {
+        for (const n of level) {
+          if (done.has(scriptKey(n.path, n.lang))) continue;
+          // Folding takes time even when the text was read for another surface.
+          if (reads && readTimeIsUp(reads)) leftUnread();
+          else foldOne(n);
+        }
+      }
+      return groupsAfter(firstPart, surfaceLength);
+    },
+  };
+}
+
+/**
+ * The fold one evaluation judges: the first part while the first verdict is
+ * derived, then one further group per evaluation. A fold with nothing further,
+ * or with no group left, contributes no scripts. The further evaluations reuse
+ * the first one's fold, and the substitution state it left, so nothing is read
+ * or expanded twice.
+ */
+function foldForEvaluation(
+  execCommand: string,
+  surfaceLength: number,
+  options: CoreOptions | undefined,
+  subst: SubstitutionState,
+): ScriptFold {
+  const reads = options?.scriptReads;
+  const key = `${surfaceLength}\0${subst.total}\0${subst.opaque}\0${subst.expanded.join('\0')}\0\0${execCommand}`;
+  let entry = reads?.further ? reads.folds.get(key) : undefined;
+  if (!entry) {
+    entry = {
+      ...foldScriptSources(execCommand, options?.resolveScriptSource, options?.isReviewedScript, subst, reads),
+      subst, surfaceLength, at: -1, round: 0,
+    };
+    reads?.folds.set(key, entry);
+  }
+  if (!reads?.further) return entry.first;
+  if (entry.readFurther && entry.round !== reads.round) {
+    // Read already for every fold the first evaluation reached. For one it did
+    // not, the reading itself may have used up the time.
+    const groups = readGroups(entry, reads);
+    const next = groups[entry.at + 1];
+    if (next && holdsScripts(next)) stopWhenOutOfTime(reads, surfaceLength + next.content.length);
+    entry.round = reads.round;
+    if (entry.at < groups.length) entry.at++;
+    const group = groups[entry.at];
+    if (group) {
+      reads.progressed = true;
+      __furtherJudgingForTest.judged?.(group.regions.map(g => g.sourcePath ?? ''), { surface: execCommand, index: entry.at, of: groups.length });
+    }
+  }
+  if (entry.subst !== subst) Object.assign(subst, entry.subst);
+  return entry.groups?.[entry.at] ?? EMPTY_FOLD;
 }
 
 // ── Command-substitution expansion (#517) ────────────────────────────────────
@@ -9639,7 +10024,7 @@ function commandEvidencePass(
   toolName: string,
   raw: unknown,
   config?: IronDomeConfig,
-  options?: ToolGuardOptions,
+  options?: CoreOptions,
 ): ToolGuardVerdict | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const bag = raw as Record<string, unknown>;
@@ -9665,7 +10050,7 @@ function commandEvidencePass(
   // tool name and the schema family remains unknown.
   const evidenceToolName = mcpFronted ? 'Bash' : toolName;
   for (const text of surfaces) {
-    const inner = evaluateToolCallCore(evidenceToolName, { ...extras, command: text }, config, options, true);
+    const inner = keepFinished(evaluateToolCallCore(evidenceToolName, { ...extras, command: text }, config, options, true), options);
     if (outranks(inner, best)) best = inner;
     // Catastrophic dominance is terminal: nothing later can outrank it, and
     // the remaining surfaces cannot make a wipe less true.
@@ -9693,14 +10078,37 @@ export function evaluateToolCall(
   // re-running it here would recurse), no drift observation.
   // The rescan path is intentionally unobserved: it skips `withShadowEffects`,
   // so its verdict carries no shadow record (absent = not observed, #1065).
-  if (skipSchema) return evaluateToolCallCore(toolName, args, config, options, true);
+  const startedAt = __furtherJudgingForTest.now();
+  if (skipSchema) return withFurtherScripts(startedAt, options, o => evaluateToolCallCore(toolName, args, config, o, true));
 
+  let v = withFurtherScripts(startedAt, options, o => gatedVerdict(toolName, args, config, o));
+  // Contract drift rides ALONGSIDE the verdict and cannot change it. The
+  // recursive rescan passes (`skipSchema`) never re-observe: the outer call
+  // already did, and a doubled row would double-count in every summary.
+  const drift = contractDriftFor(toolName, args);
+  if (drift) v = { ...v, contractDrift: drift };
+  // #1025: the native-exec observation is attached LAST, to the final
+  // verdict, and nothing reads it back — decision, severity and signals are
+  // exactly what they were without it. A catastrophic block is terminal and
+  // doorless (above), so no store work runs on its path at all.
+  if (v.decision === 'block' && v.severity === 'catastrophic') return withShadowEffects(v, toolName, args, options);
+  const nativeExec = nativeExecObservation(toolName, args, options);
+  return withShadowEffects(nativeExec ? { ...v, nativeExec } : v, toolName, args, options);
+}
+
+/** Every stage of `evaluateToolCall` that can change the verdict. */
+function gatedVerdict(
+  toolName: string,
+  args: Record<string, unknown>,
+  config?: IronDomeConfig,
+  options?: CoreOptions,
+): ToolGuardVerdict {
   const evidence = commandEvidencePass(toolName, args, config, options);
   // A catastrophic reading of the evidence is terminal and doorless, so the
   // normal path cannot change the answer and is not run.
   const core = evidence?.severity === 'catastrophic'
     ? evidence
-    : evaluateToolCallCore(toolName, args, config, options, false);
+    : keepFinished(evaluateToolCallCore(toolName, args, config, options, false), options);
   let v = evidence && outranks(evidence, core) ? evidence : core;
   // The evidence walk ran out of budget. Whichever verdict won the merge, the
   // bag was never read in full, so the reason codes that make it non-widenable
@@ -9732,18 +10140,122 @@ export function evaluateToolCall(
   const readFinding = readPathFinding(toolName, args);
   if (readFinding?.unscannable) v = withUnscannableReadPaths(toolName, v);
   else if (readFinding?.card) v = mergeReadPathCard(v, readFinding.card);
-  // Contract drift rides ALONGSIDE the verdict and cannot change it. The
-  // recursive rescan passes (`skipSchema`) never re-observe: the outer call
-  // already did, and a doubled row would double-count in every summary.
-  const drift = contractDriftFor(toolName, args);
-  if (drift) v = { ...v, contractDrift: drift };
-  // #1025: the native-exec observation is attached LAST, to the final
-  // verdict, and nothing reads it back — decision, severity and signals are
-  // exactly what they were without it. A catastrophic block is terminal and
-  // doorless (above), so no store work runs on its path at all.
-  if (v.decision === 'block' && v.severity === 'catastrophic') return withShadowEffects(v, toolName, args, options);
-  const nativeExec = nativeExecObservation(toolName, args, options);
-  return withShadowEffects(nativeExec ? { ...v, nativeExec } : v, toolName, args, options);
+  return v;
+}
+
+/**
+ * Judge a call on the first part of its scripts and, only when that part left
+ * something behind, on the further scripts, one group per evaluation (see
+ * `foldScriptSources`). Every evaluation runs every stage that can change a
+ * verdict, so the first one is exactly the verdict of the narrow limits,
+ * whichever command surface, gate or card it came from. The groups' verdicts
+ * are merged into one, and that one with the first, at the end.
+ *
+ * A block does not end the judging, so what the later groups add is recorded
+ * too. Each evaluation either judges a new group or is the last, and the
+ * number of groups is bounded by the scripts read.
+ *
+ * The first evaluation is never cut. A further file is read, and a further
+ * group started, only within FURTHER_TIME_LIMIT_MS; for a group that counts
+ * the slowest one so far. A group still under way when the time is used up is
+ * stopped at its next check and counts as not judged; what the other groups
+ * found is kept. When the clock leaves a script unread or unjudged, the answer
+ * is the strongest one found, and at least an ask. With no reader the first
+ * evaluation is the whole answer.
+ */
+function withFurtherScripts(
+  startedAt: number,
+  options: ToolGuardOptions | undefined,
+  judge: (options: CoreOptions) => ToolGuardVerdict,
+): ToolGuardVerdict {
+  const evaluate = (o: CoreOptions): ToolGuardVerdict => {
+    __furtherJudgingForTest.evaluated?.();
+    return judge(o);
+  };
+  const resolve = options?.resolveScriptSource;
+  if (typeof resolve !== 'function') return evaluate({ isReviewedScript: options?.isReviewedScript });
+  const elapsed = (): number => __furtherJudgingForTest.now() - startedAt;
+  const reads: ScriptReads = {
+    further: false, folds: new Map(), round: 0, progressed: false, elapsed, outOfTime: false, finished: [],
+  };
+  const scoped: CoreOptions = {
+    resolveScriptSource: callScopedResolver(resolve, reads),
+    isReviewedScript: options?.isReviewedScript,
+    scriptReads: reads,
+  };
+  const first = evaluate(scoped);
+  __furtherJudgingForTest.first?.(first);
+  const unjudged = (): boolean => [...reads.folds.values()].some(hasUnjudgedGroup);
+  if (!unjudged()) return first;
+  reads.further = true;
+  for (const f of [...reads.folds.values()]) readGroups(f, reads);
+  const groups: ToolGuardVerdict[] = [];
+  const finished: ToolGuardVerdict[] = [];              // every surface of every further evaluation, for the record
+  let slowest = 0;
+  while (unjudged()) {
+    const started = elapsed();
+    if (reads.outOfTime || started + slowest > FURTHER_TIME_LIMIT_MS) {
+      for (const f of reads.folds.values()) {
+        for (const g of f.groups?.slice(f.at + 1) ?? []) {
+          if (holdsScripts(g)) reads.outOfTime = true;
+          else groups.push(scriptlessGroupVerdict(first, g, f.subst));
+        }
+      }
+      break;
+    }
+    // No evaluation reaches the rest (another surface blocks on its own): they
+    // are recorded as unread, which does not change the decision.
+    if (reads.round > 0 && !reads.progressed) {
+      for (const f of reads.folds.values()) {
+        for (const g of f.groups?.slice(f.at + 1) ?? []) groups.push(scriptlessGroupVerdict(first, { ...g, opaque: true }, f.subst));
+      }
+      break;
+    }
+    reads.round++;
+    reads.progressed = false;
+    reads.finished = [];
+    try {
+      groups.push(evaluate(scoped));
+    } catch (e) {
+      if (e !== GROUP_STOPPED) throw e;
+      groups.push(...reads.finished);
+      reads.outOfTime = true;
+    }
+    finished.push(...reads.finished);
+    slowest = Math.max(slowest, elapsed() - started);
+  }
+  const merged = groups.length > 0 ? mergeFurtherVerdict(first, groups, finished) : first;
+  return reads.outOfTime ? heldForTime(merged) : merged;
+}
+
+/** What evaluating a group with no script text would say: only what is on
+ *  record beside it. Used for a group that is not evaluated. */
+function scriptlessGroupVerdict(first: ToolGuardVerdict, g: ScriptFold, subst: SubstitutionState): ToolGuardVerdict {
+  const mark = 'opaque-script-invocation';
+  return {
+    ...verdict(
+      'allow', g.opaque ? 'sensitive' : 'benign', first.family, ACTION_BY_FAMILY[first.family],
+      g.opaque ? buildReason(UNREAD_SCRIPT_SPAN, [mark]) : 'no dangerous signal detected',
+      g.opaque ? [mark] : [],
+    ),
+    ...(g.reviewed.length > 0 ? { reviewedScripts: [...g.reviewed] } : {}),
+    ...(subst.expanded.length > 0 ? { expandedSubstitutions: [...subst.expanded] } : {}),
+  };
+}
+
+/** `v` for a call the clock cut short: at least an ask, never weaker than `v`,
+ *  with the time-limit signal and the unread mark. While the guard enforces, no
+ *  `autoApprove` entry and no broker releases it (GUARD_PROMPT_ONLY_SIGNALS),
+ *  so every name stays in `signals`. */
+function heldForTime(v: ToolGuardVerdict): ToolGuardVerdict {
+  const added = [TIME_LIMIT_SIGNAL, 'opaque-script-invocation'];
+  const why = buildReason('not every script this command runs was checked in the time allowed', added);
+  const signals = [...new Set([...v.signals, ...added])];
+  if (v.decision !== 'allow') {
+    const severity = SEVERITY_RANK[v.severity] > SEVERITY_RANK.dangerous ? v.severity : 'dangerous';
+    return { ...v, severity, reason: `${v.reason}; also ${why}`, signals };
+  }
+  return { ...v, decision: 'require_approval', severity: 'dangerous', action: dangerActionFor(added, v.family), reason: why, signals };
 }
 
 /**
@@ -9886,11 +10398,177 @@ function mergeSurfaceVerdicts(typed: ToolGuardVerdict, expanded: ToolGuardVerdic
   return out;
 }
 
+/** Signals that only ever make a held call harder to release. */
+const RELEASE_TIGHTENING_SIGNALS: ReadonlySet<string> = new Set([
+  ...GUARD_SELF_PROTECTION_SIGNALS, ...GUARD_PROMPT_ONLY_SIGNALS, OPENCLAW_EXEC_PERSISTENCE_SIGNAL,
+]);
+
+/** Fixed text for a script that was not read: no path, no script text. */
+const UNREAD_SCRIPT_SPAN = 'script contents were not scanned';
+
+/**
+ * Strictly stronger for the merge below: the DECISION first, then severity.
+ * Every rule today pairs the two the same way (benign and sensitive allow,
+ * dangerous asks, catastrophic blocks), so this agrees with `outranks`; it is
+ * written out so that a later rule with another pair cannot lower a decision.
+ */
+function decidesHarder(a: ToolGuardVerdict, b: ToolGuardVerdict): boolean {
+  if (a.decision !== b.decision) return DECISION_RANK[a.decision] > DECISION_RANK[b.decision];
+  return SEVERITY_RANK[a.severity] > SEVERITY_RANK[b.severity];
+}
+
+/** Every rule name `v` carries. A persistence hold moves the lower-tier names
+ *  off `signals`; the verdict still carries them. */
+function carriedNames(v: ToolGuardVerdict): string[] {
+  return [...v.signals, ...(v.persistenceLift?.signals ?? [])];
+}
+
+/**
+ * Merge the verdict of the first scripts with those of the further groups. The
+ * decision is never below any of them, and `first` keeps ties.
+ *
+ * `extraSignals` is added here, once, over whatever the merge below returns,
+ * so it does not depend on which verdict won. It is read from every group, so
+ * a name of a lower tier than the call's is listed too. An evaluation returns
+ * its strongest surface only; the names and the reviewed scripts of the others
+ * come from `finished`, for the record alone.
+ */
+function mergeFurtherVerdict(
+  first: ToolGuardVerdict,
+  groups: readonly ToolGuardVerdict[],
+  finished: readonly ToolGuardVerdict[] = [],
+): ToolGuardVerdict {
+  const merged = decideWithFurther(first, groups.reduce(mergeGroupVerdicts));
+  const had = new Set(carriedNames(first));
+  const extraSignals = [...new Set([...groups, ...finished].flatMap(carriedNames))].filter(s => !had.has(s)).sort();
+  const reviewedScripts = [...new Set([merged, ...finished].flatMap(v => v.reviewedScripts ?? []))];
+  return {
+    ...merged,
+    ...(extraSignals.length > 0 ? { extraSignals } : {}),
+    ...(reviewedScripts.length > 0 ? { reviewedScripts } : {}),
+  };
+}
+
+/**
+ * Two further groups as one verdict: the stronger one, and on a tie the
+ * signals and matches of both, as one text would list them. A tie between a
+ * group held only because it would persist and one held on its own goes to the
+ * latter, which keeps the persistence signal.
+ */
+function mergeGroupVerdicts(a: ToolGuardVerdict, b: ToolGuardVerdict): ToolGuardVerdict {
+  const tied = !decidesHarder(a, b) && !decidesHarder(b, a);
+  const second = decidesHarder(b, a) || (tied && a.persistenceLift !== undefined && !b.persistenceLift);
+  const [winner, loser] = second ? [b, a] : [a, b];
+  const out = joinRecord(winner, loser, tied);
+  if (!winner.persistenceLift || !loser.persistenceLift) return out;
+  // Both held only because they would persist: join what each set aside.
+  const [w, l] = [winner.persistenceLift, loser.persistenceLift];
+  const top = SEVERITY_RANK[l.severity] > SEVERITY_RANK[w.severity] ? l : w;
+  const seen = new Set((w.matches ?? []).map(m => `${m.signal}\u0000${m.span}`));
+  const matches = [...(w.matches ?? []), ...(l.matches ?? []).filter(m => !seen.has(`${m.signal}\u0000${m.span}`))];
+  return {
+    ...out,
+    ...(top === l ? { reason: loser.reason } : {}),
+    persistenceLift: {
+      ...top,
+      signals: [...new Set([...w.signals, ...l.signals])],
+      ...(matches.length > 0 ? { matches } : {}),
+    },
+  };
+}
+
+/** @internal Test seam for the merges above; not exported from the package entry. */
+export const __furtherMergeForTest = {
+  merge: (first: ToolGuardVerdict, second: ToolGuardVerdict): ToolGuardVerdict => mergeFurtherVerdict(first, [second]),
+  mergeGroups: mergeFurtherVerdict,
+};
+
+/**
+ * The merge itself, without the `extraSignals` record.
+ *
+ * A standing `autoApprove` entry releases a held call when it matches ANY
+ * signal, so a signal added to a call `first` already holds could release it.
+ * Signals that make release harder are always added. Any other tied signal of
+ * the further scripts, the unread mark included, goes on the record instead: a
+ * `matches` row and its name in the reason. The same holds for a `sensitive`
+ * allow, which a tainted session turns into an ask. A block has no release, so
+ * it takes every tied signal. A call carrying the persistence signal is
+ * released only when EVERY signal is covered, so there an added signal is the
+ * stricter side.
+ *
+ * When the second verdict asks and `first` allows, the names only `first` had
+ * go in `matches`: an entry for a lower-tier name must not release the
+ * stronger find. A call `first` holds keeps every signal it has there, and a
+ * block, which has no release, carries the signals of both.
+ *
+ * The unread mark of `first` always stays, also when every further script was
+ * read: it says that the first evaluation did not read every script, and the
+ * broker, the taps and a persistence hold are stricter with it.
+ */
+function decideWithFurther(base: ToolGuardVerdict, second: ToolGuardVerdict): ToolGuardVerdict {
+  const tied = base.decision === second.decision && base.severity === second.severity;
+  // Held only because it would persist, while the scripts now hold it on their
+  // own: the second verdict names the danger, and keeps the persistence signal.
+  const heldOnItsOwn = base.persistenceLift !== undefined && !second.persistenceLift && !decidesHarder(base, second);
+  if (heldOnItsOwn || decidesHarder(second, base)) {
+    const names = [...new Set([...base.signals, ...(base.persistenceLift?.signals ?? [])])];
+    const out = withRows(joinRecord(second, base, tied), names, base.matches, 'found in the first scripts');
+    return base.decision === 'allow' && out.decision !== 'block' ? out : { ...out, signals: [...new Set([...out.signals, ...base.signals])] };
+  }
+  if (tied && (base.decision === 'block' || base.signals.includes(OPENCLAW_EXEC_PERSISTENCE_SIGNAL))) {
+    return joinRecord(base, second, tied);
+  }
+  const added = second.signals.filter(s => !base.signals.includes(s));
+  const tightening = added.filter(s => RELEASE_TIGHTENING_SIGNALS.has(s));
+  // A block is never released, so the unread mark may join its signals.
+  const free = (s: string): boolean => base.decision === 'block' && OPAQUE_SIGNALS.has(s);
+  const onRecord = added.filter(s => !tightening.includes(s) && !free(s) && (tied || OPAQUE_SIGNALS.has(s)));
+  const out = joinRecord(base, { ...second, signals: second.signals.filter(s => !onRecord.includes(s)) }, tied);
+  out.signals = [...new Set([...out.signals, ...tightening])];
+  if (onRecord.length === 0) return withRows(out, tightening, second.matches, 'found in a further script');
+  return withRows(
+    { ...out, reason: `${out.reason} [further scripts: ${onRecord.join(', ')}]` },
+    onRecord, second.matches, 'found in a further script',
+  );
+}
+
+/**
+ * `winner` with the loser's record joined to it, through
+ * `mergeSurfaceVerdicts`. The winner is already chosen, so the loser is passed
+ * at the winner's rank; when the two were not tied, only its unread marks and
+ * its file provenance ride along.
+ */
+function joinRecord(winner: ToolGuardVerdict, loser: ToolGuardVerdict, tied: boolean): ToolGuardVerdict {
+  return mergeSurfaceVerdicts(winner, {
+    ...loser,
+    decision: winner.decision,
+    severity: winner.severity,
+    ...(tied ? {} : { signals: loser.signals.filter(s => OPAQUE_SIGNALS.has(s)), matches: undefined }),
+  });
+}
+
+/** `v` with an evidence row for each of `names` that has neither a signal nor
+ *  a row on it yet: the row `from` holds for it, else a fixed text. A tied
+ *  name kept out of `signals` always gets its row. */
+function withRows(
+  v: ToolGuardVerdict,
+  names: readonly string[],
+  from: ToolGuardVerdict['matches'],
+  text: string,
+): ToolGuardVerdict {
+  const rows = [...(v.matches ?? [])];
+  for (const s of new Set(names)) {
+    if (v.signals.includes(s) || rows.some(m => m.signal === s)) continue;
+    rows.push(from?.find(m => m.signal === s) ?? { signal: s, span: OPAQUE_SIGNALS.has(s) ? UNREAD_SCRIPT_SPAN : text });
+  }
+  return rows.length > (v.matches?.length ?? 0) ? { ...v, matches: rows } : v;
+}
+
 function evaluateToolCallCore(
   toolName: string,
   args: Record<string, unknown> = {},
   config?: IronDomeConfig,
-  options?: ToolGuardOptions,
+  options?: CoreOptions,
   skipSchema = false,
   surface?: ExpandedSurface,
 ): ToolGuardVerdict {
@@ -10132,8 +10810,8 @@ function evaluateToolCallCore(
   // (`openclaw.process`, exact-special read tools) have either returned
   // already or do not apply to this tool name.
   if (!surface && expandedCommand !== typedCommand) {
-    const typed = evaluateToolCallCore(toolName, args, config, options, true, { command: typedCommand, rawCommand, subst });
-    const expanded = evaluateToolCallCore(toolName, args, config, options, true, { command: expandedCommand, rawCommand: expandedRawCommand, subst: newSubstitutionState() });
+    const typed = keepFinished(evaluateToolCallCore(toolName, args, config, options, true, { command: typedCommand, rawCommand, subst }), options);
+    const expanded = keepFinished(evaluateToolCallCore(toolName, args, config, options, true, { command: expandedCommand, rawCommand: expandedRawCommand, subst: newSubstitutionState() }), options);
     return mergeSurfaceVerdicts(typed, expanded);
   }
 
@@ -10166,10 +10844,8 @@ function evaluateToolCallCore(
   // An oversized command is already flagged (and already anomalous); skip the
   // work rather than tokenise 50k+ chars of it.
   const fold: ScriptFold = command.length > OVERSIZED_COMMAND_LENGTH
-    ? { content: '', opaque: false, regions: [], reviewed: [], unreadSensitive: [] }
-    : foldScriptSources(
-        dataReadHeredocDiscoverySurface(rawCommand, execCommand),
-        options?.resolveScriptSource, options?.isReviewedScript, subst);
+    ? EMPTY_FOLD
+    : foldForEvaluation(dataReadHeredocDiscoverySurface(rawCommand, execCommand), execSurface.length, options, subst);
 
   // #189: every verdict minted past this point records which files the
   // reviewed-script allowlist exempted from folding — including a `block`
@@ -10185,11 +10861,17 @@ function evaluateToolCallCore(
   // Folded script source is appended, never substituted: the command surface is
   // scanned exactly as before, so no existing verdict can change direction.
   const scanSurface = fold.content ? `${execSurface}\n${fold.content}` : execSurface;
+  // Called before the heavier stages. Does nothing in the first evaluation, or
+  // when this surface holds no script of a further group.
+  const reads = options?.scriptReads;
+  const checkTime = (): void => { if (reads?.further && fold.content) stopWhenOutOfTime(reads, scanSurface.length); };
   // #500 self-protection, plus the #943 r3 B2 whole-command posture reading on
   // the command as written (comments included). Computed on first use.
   let selfDisable: boolean | undefined;
-  const selfDisableInvoked = (): boolean =>
-    (selfDisable ??= guardDisableInvoked(scanSurface) || guardPostureLoosenedAnywhere(command));
+  const selfDisableInvoked = (): boolean => {
+    if (selfDisable === undefined) checkTime();
+    return (selfDisable ??= guardDisableInvoked(scanSurface) || guardPostureLoosenedAnywhere(command));
+  };
 
   // Which slices of `scanSurface` are SHELL and which are interpreter SOURCE
   // (issue #89). Every rule below is written for shell command text; a folded
@@ -10350,6 +11032,7 @@ function evaluateToolCallCore(
   //     IS the access), so `id_rsa` in folded source is untouched by this.
   // Demoted, not dropped: the signals are surfaced at the sensitive tier below
   // so the match stays auditable instead of vanishing.
+  checkTime();
   const dangerClassified = matchSpansClassified(DANGEROUS, scanSurface, regions);
   const dangerPayloadOnly = dangerClassified.filter(m => m.tier === 'payload');
   const dangerMatches = [...catastrophicPayload, ...dangerClassified.filter(m => m.tier === 'executed')]
@@ -10674,7 +11357,7 @@ function evaluateToolCallCore(
   // and the verdict is bit-for-bit what it was before this change.
   if (opaqueSignals.length > 0) {
     return withReview(verdict('allow', 'sensitive', family, canonical,
-      buildReason('script contents were not scanned', opaqueSignals), [...opaqueSignals, ...mentionSignals]));
+      buildReason(UNREAD_SCRIPT_SPAN, opaqueSignals), [...opaqueSignals, ...mentionSignals]));
   }
 
   // 4) A bare exec/network/write/git call with no dangerous signal is treated as

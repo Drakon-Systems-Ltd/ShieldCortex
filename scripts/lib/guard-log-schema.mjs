@@ -46,7 +46,7 @@ export const GUARD_SIGNAL_VOCABULARY = Object.freeze([
   'known-malicious-package', 'privilege-escalation', 'raw-disk-write', 'readiness-demoted', 'readiness-promoted', 'recursive-find-delete',
   'recursive-force-delete', 'recursive-perms-on-root', 'recursive-perms-system-dir',
   'redirect-to-block-device', 'registry-code-exec', 'reverse-shell', 'reviewed-script',
-  'secret-egress', 'secret-egress-fold', 'service-restart', 'session-lease',
+  'script-check-time-limit', 'secret-egress', 'secret-egress-fold', 'service-restart', 'session-lease',
   'shell-injection', 'shred-device', 'stop-process-or-service',
   'touch-approval-store', 'touch-decisions-ledger', 'touch-guard-config', 'touch-sensitive-path',
   'destroy-data-or-infra', 'truncate-to-zero', 'type-coercion', 'unknown-keys', 'untrusted-script',

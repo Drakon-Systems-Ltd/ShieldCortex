@@ -36,6 +36,8 @@ export interface QuarantineItem {
   reviewed_at: string | null;
   reviewed_by: string | null;
   annotation: ReviewAnnotation | null;
+  /** Present on a pending memory-file row held from Cloud sync until its file is scanned again. */
+  held_for_scan?: boolean;
 }
 
 export type ReviewCopilotSuggestion = 'approve' | 'reject' | 'keep_quarantined' | 'create_rule';
