@@ -35,7 +35,7 @@ const GUARD_MIXED = '  Guard mixed: Action Guard is not the same everywhere on t
 const OFF = '  off: Action Guard is not switched on for that tool.';
 const OBSERVE = "  observe-only: OpenClaw's plugin settings turn blocking off, unless locked on.";
 const ENFORCING = '  enforcing: the guard settings doctor read for that tool allow blocking.';
-const ADVISORY = '  advisory: Claude Code only warns, except for the worst calls and guard changes.';
+const ADVISORY = '  advisory: Claude Code only warns, except on the worst calls and guard changes.';
 const UNKNOWN = '  unknown: doctor cannot confirm the signed settings yet. It does not mean off.';
 
 const failedCheckLines = (...args: Parameters<typeof doctorReport.failedCheckLines>): string[] =>

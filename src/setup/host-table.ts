@@ -483,7 +483,7 @@ const SHORT_HEADLINE_LEGEND: Partial<Record<GuardHeadline, string>> = {
  */
 const SHORT_WORD_LEGEND: Record<string, string> = {
   enforcing: "  enforcing: the guard settings doctor read for that tool allow blocking.",
-  advisory: '  advisory: Claude Code only warns, except for the worst calls and guard changes.',
+  advisory: '  advisory: Claude Code only warns, except on the worst calls and guard changes.',
   'observe-only': "  observe-only: OpenClaw's plugin settings turn blocking off, unless locked on.",
   off: '  off: Action Guard is not switched on for that tool.',
   unknown: '  unknown: doctor cannot confirm the signed settings yet. It does not mean off.',
