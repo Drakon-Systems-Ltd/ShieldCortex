@@ -7,6 +7,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Memory-file rows are cleaned before they are shortened.** When a memory-file scan queues a file for review, the whole text now goes through the personal-data and credential redactors first and is shortened after that, and a local record notes whether the scan's checks finished without finding a recognised credential. The personal-data opt-out works as before.
+- **After upgrading, more memory-file rows may be held from a bulk Cloud sync until their file is scanned again.** The sync response says how many rows are waiting and the dashboard's quarantine list shows which; if a new scan does not clear a row (for example because its file is gone or no longer flagged), review the row to close it. The text of a reviewed memory-file row is sent only when its record says the checks finished without finding a recognised credential. No stored row is changed by the upgrade.
+
 ## [5.29.0] - 2026-12-23
 
 Minor release on 5.28.0: with Action Guard on, some calls that name many scripts may be asked about or blocked where they were not before. No configuration change, no extra steps to upgrade, and Action Guard stays off by default.
