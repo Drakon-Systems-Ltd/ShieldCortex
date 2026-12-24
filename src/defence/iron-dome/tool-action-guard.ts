@@ -8240,7 +8240,11 @@ function hasUnjudgedGroup(f: CallFold): boolean {
 }
 
 /** The options the core evaluator reads, plus this call's shared script reads. */
-type CoreOptions = Pick<ToolGuardOptions, 'resolveScriptSource' | 'isReviewedScript'> & { scriptReads?: ScriptReads };
+type CoreOptions = Pick<ToolGuardOptions, 'resolveScriptSource' | 'isReviewedScript'> & {
+  scriptReads?: ScriptReads;
+  /** Every finding of this call, for `keepTighteningSignals`. */
+  findings?: ToolGuardVerdict[];
+};
 
 /**
  * Wrap the caller's resolver for one tool call. Every string it hands back is
@@ -9665,11 +9669,25 @@ function openclawProcessVerdict(args: Record<string, unknown>): ToolGuardVerdict
     );
   }
 
-  // #509 r5: text typed into a live shell is a shell command. Beyond the
-  // catastrophic pass above, a payload the command classifier puts on the
-  // self-protection floor (a write to the guard's own state or config) keeps
-  // that signal, so no plane treats it as an ordinary process mutation that
-  // advisory, shadow, autoApprove or a failure policy could release.
+  const byVerb = openclawProcessVerbVerdict(args);
+  const { floors, holds } = openclawProcessTextFindings(args);
+  // An inspect verb keeps its allow unless a payload is on the floor.
+  if (floors.length === 0 && byVerb.decision === 'allow') return byVerb;
+  // An unknown verb keeps its own answer unless a payload is on the floor.
+  const winner = floors[0]
+    ?? (byVerb.signals.includes('openclaw-process-mutate') ? holds[0] : undefined)
+    ?? byVerb;
+  return [...floors, ...holds].reduce(keepTighteningSignals, winner);
+}
+
+/**
+ * Classify typed text as shell input. Self-protection findings take priority
+ * in the approval reason; otherwise a prompt-only finding supplies the reason
+ * for a mutating verb.
+ */
+function openclawProcessTextFindings(args: Record<string, unknown>): { floors: ToolGuardVerdict[]; holds: ToolGuardVerdict[] } {
+  const floors: ToolGuardVerdict[] = [];
+  const holds: ToolGuardVerdict[] = [];
   for (const key of OPENCLAW_PROCESS_PAYLOAD_KEYS) {
     const payload = args[key];
     if (typeof payload !== 'string' || payload === '') continue;
@@ -9679,20 +9697,30 @@ function openclawProcessVerdict(args: Record<string, unknown>): ToolGuardVerdict
     } catch {
       continue;
     }
-    const floor = (inner.signals ?? []).filter(s => GUARD_SELF_PROTECTION_SIGNALS.includes(s));
-    if (floor.length === 0) continue;
-    const signals = ['openclaw-process-mutate', ...floor];
-    return verdict(
-      'require_approval',
-      'dangerous',
-      'exec',
-      'execute_command',
-      buildReason(`OpenClaw process ${key} payload touches the guard's own state`, floor, inner.matches?.[0]?.span),
-      signals,
-      (inner.matches ?? []).filter(m => floor.includes(m.signal)).map(m => ({ signal: m.signal, span: m.span })),
+    const rows = (names: string[]) => (inner.matches ?? [])
+      .filter(m => names.includes(m.signal)).map(m => ({ signal: m.signal, span: m.span }));
+    const finding = (reason: string, names: string[]): ToolGuardVerdict => verdict(
+      'require_approval', 'dangerous', 'exec', 'execute_command',
+      reason, ['openclaw-process-mutate', ...names], rows(names),
     );
+    const floor = inner.signals.filter(s => GUARD_SELF_PROTECTION_SIGNALS.includes(s));
+    if (floor.length > 0) {
+      floors.push(finding(
+        buildReason(`OpenClaw process ${key} payload touches the guard's own state`, floor, inner.matches?.[0]?.span), floor));
+    }
+    if (inner.decision === 'allow') continue;
+    const promptOnly = inner.signals.filter(s => GUARD_PROMPT_ONLY_SIGNALS.includes(s));
+    if (promptOnly.length > 0) {
+      // The reason has fixed wording and the rule names; `matches` has the text.
+      holds.push(finding(
+        buildReason(`OpenClaw process ${key} payload is a command only an operator may approve`, promptOnly), promptOnly));
+    }
   }
+  return { floors, holds };
+}
 
+/** What the `action` verb of a native `process` call says on its own. */
+function openclawProcessVerbVerdict(args: Record<string, unknown>): ToolGuardVerdict {
   const action = openclawProcessAction(args);
 
   const inspect = action ? OPENCLAW_PROCESS_INSPECT.get(action) : undefined;
@@ -10019,6 +10047,8 @@ function withUnscannableSignals(v: ToolGuardVerdict): ToolGuardVerdict {
  * whatever the mode decides. The pass never widens — it only ever returns a
  * verdict the caller merges with `outranks` — and it never re-enters itself,
  * because every inner evaluation is made with the schema gate skipped.
+ *
+ * The verdict of each surface it judges is also put on `options.findings`.
  */
 function commandEvidencePass(
   toolName: string,
@@ -10051,6 +10081,7 @@ function commandEvidencePass(
   const evidenceToolName = mcpFronted ? 'Bash' : toolName;
   for (const text of surfaces) {
     const inner = keepFinished(evaluateToolCallCore(evidenceToolName, { ...extras, command: text }, config, options, true), options);
+    options?.findings?.push(inner);
     if (outranks(inner, best)) best = inner;
     // Catastrophic dominance is terminal: nothing later can outrank it, and
     // the remaining surfaces cannot make a wipe less true.
@@ -10081,7 +10112,19 @@ export function evaluateToolCall(
   const startedAt = __furtherJudgingForTest.now();
   if (skipSchema) return withFurtherScripts(startedAt, options, o => evaluateToolCallCore(toolName, args, config, o, true));
 
-  let v = withFurtherScripts(startedAt, options, o => gatedVerdict(toolName, args, config, o));
+  // The findings are read after every stage and merge below, which choose by
+  // `signals`: what they return stays as it is, with names added at the end.
+  const findings: ToolGuardVerdict[] = [];
+  const judged = withFurtherScripts(startedAt, options, o => gatedVerdict(toolName, args, config, { ...o, findings }));
+  // Typed text of a rejected `process` call that ends at the dangerous tier. It
+  // is judged once and only here, so it takes no time from the scripts of the
+  // call.
+  if (judged.severity === 'dangerous' && exactSpecialContractName(toolName) === 'openclaw.process'
+    && !validateToolInput(toolName, args, 'enforce').ok) {
+    const { floors, holds } = openclawProcessTextFindings(args);
+    findings.push(...floors, ...holds);
+  }
+  let v = findings.reduce(keepTighteningSignals, judged);
   // Contract drift rides ALONGSIDE the verdict and cannot change it. The
   // recursive rescan passes (`skipSchema`) never re-observe: the outer call
   // already did, and a doubled row would double-count in every summary.
@@ -10109,6 +10152,7 @@ function gatedVerdict(
   const core = evidence?.severity === 'catastrophic'
     ? evidence
     : keepFinished(evaluateToolCallCore(toolName, args, config, options, false), options);
+  options?.findings?.push(core);
   let v = evidence && outranks(evidence, core) ? evidence : core;
   // The evidence walk ran out of budget. Whichever verdict won the merge, the
   // bag was never read in full, so the reason codes that make it non-widenable
@@ -10403,6 +10447,25 @@ const RELEASE_TIGHTENING_SIGNALS: ReadonlySet<string> = new Set([
   ...GUARD_SELF_PROTECTION_SIGNALS, ...GUARD_PROMPT_ONLY_SIGNALS, OPENCLAW_EXEC_PERSISTENCE_SIGNAL,
 ]);
 
+/**
+ * `winner`, plus the `RELEASE_TIGHTENING_SIGNALS` of `other` it does not list
+ * yet, and the matches of those. `other` is a finding of the same call; one of
+ * another severity adds nothing. Every other field stays the winner's, and its
+ * own signals come first, in their order. Only approval-restricting signals are
+ * carried from the other finding.
+ */
+function keepTighteningSignals(winner: ToolGuardVerdict, other: ToolGuardVerdict): ToolGuardVerdict {
+  if (other.severity !== winner.severity) return winner;
+  const added = [...new Set(other.signals)].filter(s => RELEASE_TIGHTENING_SIGNALS.has(s) && !winner.signals.includes(s));
+  if (added.length === 0) return winner;
+  const matches = (other.matches ?? []).filter(m => added.includes(m.signal));
+  return {
+    ...winner,
+    signals: [...winner.signals, ...added],
+    ...(matches.length > 0 ? { matches: [...(winner.matches ?? []), ...matches] } : {}),
+  };
+}
+
 /** Fixed text for a script that was not read: no path, no script text. */
 const UNREAD_SCRIPT_SPAN = 'script contents were not scanned';
 
@@ -10628,8 +10691,9 @@ function evaluateToolCallCore(
           true,
         );
         if (inner.severity === 'catastrophic') return inner;
+        options?.findings?.push(inner);
       }
-      // The scan came back clean and only the CONTRACT is wrong. That is a
+      // The rescan found nothing catastrophic; the CONTRACT is wrong. That is a
       // question for the operator, not a refusal: `require_approval` at the
       // `dangerous` tier, which is what all three planes already do with it —
       // the interceptor falls through to `requireApproval`, the Claude hook

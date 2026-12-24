@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Action Guard: a verdict lists the approval signals of tied findings.** Action Guard is off by default. When one call has two findings of the same severity, the verdict also lists the self-protection and prompt-only signals of the second one, and keeps a persistence signal. This includes text typed through the OpenClaw `process` tool; for an accepted call that changes a running command, the reason can name its prompt-only finding. With an `autoApprove` entry, a call with one of these signals may ask, or be denied where nobody can answer. In advisory mode the same is true of a self-protection signal. This is not full coverage.
+
 ## [5.31.3] - 2026-12-26
 
 Patch release on 5.31.2: `forget` lists and counts only the memories the call can delete, and the similarity search of `recall` applies the same filters as its text search. A recall can return fewer memories than before; see Changed. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
