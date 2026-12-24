@@ -452,7 +452,7 @@ export function wiredHosts(table: HostTable): HostRow[] {
   return table.rows.filter((r) => r.wired);
 }
 
-/** The legend under the HOSTS table when a row shows a gate word (#651). */
+/** The full legend under the HOSTS table when a row shows a gate word (#651): `doctor --verbose` only (#1014). */
 export const HOST_TABLE_GATE_LEGEND: readonly string[] = [
   '  Header Guard on/off/mixed/advisory: configured posture, not a live check. mixed = the Action guard',
   '  posture row fails: the Claude Code hook and OpenClaw plugin disagree, or a Hermes self-report is',
@@ -469,7 +469,53 @@ export const HOST_TABLE_GATE_LEGEND: readonly string[] = [
   '  (an unsigned or symlinked config.json; see the config integrity row) — not off.',
 ];
 
-export function formatHostTable(table: HostTable, version?: string, planes?: HostGatePlanes): string[] {
+const SHORT_HEADLINE_LEGEND: Partial<Record<GuardHeadline, string>> = {
+  on: '  Guard on: Action Guard is set to block dangerous calls.',
+  off: "  Guard off: overall, not set to block. A tool's own setting can still differ.",
+  mixed: '  Guard mixed: Action Guard is not the same everywhere on this host.',
+};
+
+/**
+ * `enforcing` says no more than the row proves: an OpenClaw row reads only its
+ * plugin entry, so it can say `enforcing` under a `Guard off` header. That
+ * header line therefore gives the overall result only, not any tool's settings.
+ * A Claude Code row on a tampered file reads the strict view, not what the hook
+ * runs on. So the line says the tool still may not block. It does not point at
+ * the header: `mixed` only reports disagreement and `unknown` confirms nothing.
+ * `observe-only` covers a warning guard and a disabled one (#651, #1122), so
+ * it never says the plugin is off; a policy lock overrides that entry.
+ */
+const SHORT_WORD_LEGEND: Record<string, string> = {
+  enforcing: '  enforcing: one settings check lets that tool block, but it still may not.',
+  advisory: '  advisory: Claude Code only warns, except on the worst calls and guard changes.',
+  'observe-only': "  observe-only: OpenClaw's plugin settings turn blocking off, unless locked on.",
+  off: '  off: Action Guard is not switched on for that tool.',
+  unknown: '  unknown: doctor cannot confirm the signed settings yet. It does not mean off.',
+};
+
+/**
+ * #1014: the default legend, one line per word this run shows. At most four:
+ * the header, Claude Code's word, OpenClaw's word and the closing line. An
+ * `advisory` or `unknown` header shares the line of the same row word.
+ */
+function shortGateLegend(headline: GuardHeadline, words: readonly string[], planes?: HostGatePlanes): string[] {
+  // Enforce-when-ready only logs ordinary dangerous calls until it is ready.
+  const head = headline === 'on' && planes?.postureNodeReference === 'enforce-when-ready'
+    ? '  Guard on: set to block dangerous calls once its readiness checks pass.'
+    : SHORT_HEADLINE_LEGEND[headline] ?? SHORT_WORD_LEGEND[headline];
+  return [...new Set([
+    head,
+    ...words.map((w) => SHORT_WORD_LEGEND[w]),
+    '  These are settings, not a live test. More: shieldcortex doctor --verbose',
+  ])];
+}
+
+export function formatHostTable(
+  table: HostTable,
+  version?: string,
+  planes?: HostGatePlanes,
+  opts: { verbose?: boolean } = {},
+): string[] {
   const lines: string[] = [];
   const headline = planes ? guardHeadlineFromPlanes(planes) : 'off';
   const guardLabel = headline === 'on' ? 'Guard on'
@@ -492,9 +538,10 @@ export function formatHostTable(table: HostTable, version?: string, planes?: Hos
   // the words below describe `guardHeadlineFromPlanes` and
   // `openclawGatePosture` as they are — observe-only is a collapsed label that
   // includes a disabled guard or interceptor. #922: Hermes feeds only `mixed`.
-  if (table.rows.some((r) => rowGatePosture(r, planes) !== undefined)) {
+  const words = table.rows.map((r) => rowGatePosture(r, planes)).filter((w) => w !== undefined);
+  if (words.length > 0) {
     lines.push('');
-    lines.push(...HOST_TABLE_GATE_LEGEND);
+    lines.push(...(opts.verbose ? HOST_TABLE_GATE_LEGEND : shortGateLegend(headline, words, planes)));
   }
   const todo = presentUnwired(table);
   if (todo.length > 0) {
