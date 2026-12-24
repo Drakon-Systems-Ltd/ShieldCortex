@@ -7,6 +7,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.30.1] - 2026-12-24
+
+Patch release on 5.30.0: with Cloud memory sync on, delete notices are sent with a fixed title and text after a local check, and the retry queue gives eligible failed notices another attempt. No configuration change, no database schema change, no extra steps to upgrade, and Action Guard stays off by default.
+
+### Changed
+- **Cloud memory sync: delete notices are sent with a fixed text.** A notice about a deleted memory is sent with `[Deleted memory]` as title and text. It carries the memory's ids, type, category, project, scope and timestamps, and nothing from its title, content, tags, source or metadata. Before it sends a notice, this version checks whether the memory is stored locally. It does not send the notice if it is, or if the check cannot be made. When memories are deleted as part of a larger change, such as a bulk delete or a merge, their notices are not sent directly. They wait in the retry queue, which can send them once that change is saved, after the same check.
+- **Cloud retry queue: another attempt for delete notices.** With Cloud sync configured, the queue gives eligible failed delete notices another attempt with the fixed text, after the due rows that no other worker holds. The local check applies to them too. Temporary errors use the normal retry schedule. A final refusal ends the attempts.
+
+## [5.30.0] - 2026-12-24
+
+Minor release on 5.29.0: the upgrade adds one local database table and two triggers, and a bulk Cloud sync of the quarantine list may hold more memory-file rows than before. No configuration change, no stored row is changed by the upgrade, and Action Guard stays off by default.
+
+One thing to know before you upgrade, if you send the quarantine list to Cloud in bulk (`POST /api/quarantine/sync-to-cloud` on the local server):
+- In full content mode, the default, pending memory-file rows from an earlier version wait for a new scan before they can sync. After upgrading, open Memory, Files in the dashboard, choose **Scan Memory Files**, then run the sync. A row the scan clears follows the existing sync rules. If a new scan does not clear a row, for example because its file is gone or is no longer flagged, review the row to close it. A row whose scan found a recognised credential, or could not finish its checks, is rated at least CONFIDENTIAL, so it is not sent while sensitive rows are excluded (the default). In metadata mode a missing scan record does not, by itself, stop a row from syncing.
+
+### Fixed
+- **Memory-file rows are cleaned before they are shortened.** When a memory-file scan queues a file for review, the whole text now goes through the personal-data and credential redactors first and is shortened after that, and a local record notes whether the scan's checks finished without finding a recognised credential. The personal-data opt-out works as before.
+- **After upgrading, more memory-file rows may be held from a bulk Cloud sync until their file is scanned again.** The sync response says how many rows are waiting and the dashboard's quarantine list shows which; if a new scan does not clear a row (for example because its file is gone or no longer flagged), review the row to close it. The text of a reviewed memory-file row is sent only when its record says the checks finished without finding a recognised credential. No stored row is changed by the upgrade.
+
 ## [5.29.0] - 2026-12-23
 
 Minor release on 5.28.0: with Action Guard on, some calls that name many scripts may be asked about or blocked where they were not before. No configuration change, no extra steps to upgrade, and Action Guard stays off by default.
