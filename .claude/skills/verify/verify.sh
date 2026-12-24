@@ -11,14 +11,21 @@ mkdir -p "$T/home" "$T/work"
 echo "Throwaway home (left in place for inspection): $T"
 fails=0
 
-# check <name> <expected exit code> <text that must appear> <args...>
-check() {
-  local name="$1" want="$2" text="$3" code; shift 3
-  # A fresh environment: no real home, no tokens, no agent variables.
+# Runs node in a fresh environment: no real home, no tokens, no agent variables.
+run_node() {
   (cd "$T/work" && timeout 100 env -i PATH="$PATH" HOME="$T/home" NO_COLOR=1 \
-    SHIELDCORTEX_SKIP_EMBEDDINGS=1 node "$CLI" "$@") >"$T/out" 2>&1
+    SHIELDCORTEX_SKIP_EMBEDDINGS=1 node "$@")
+}
+
+# check <name> <expected exit code> <text that must appear> <args...>
+# Text starting with "line:" must match a whole line. Colours and extra spaces are ignored.
+check() {
+  local name="$1" want="$2" text="$3" code match=-qF; shift 3
+  case "$text" in line:*) text="${text#line:}"; match=-qxF ;; esac
+  run_node "$CLI" "$@" >"$T/out" 2>&1
   code=$?
-  if [ "$code" = "$want" ] && grep -qF -- "$text" "$T/out"; then
+  sed -E $'s/\x1b\\[[0-9;]*m//g; s/[[:space:]]+/ /g; s/^ //; s/ $//' "$T/out" >"$T/plain"
+  if [ "$code" = "$want" ] && grep "$match" -- "$text" "$T/plain"; then
     echo "[PASS] $name"
   else
     fails=$((fails + 1))
@@ -27,7 +34,8 @@ check() {
   fi
 }
 
-VERSION="$(node -p "require('$ROOT/package.json').version")"
+VERSION="$(run_node -e 'const v = require(process.argv[1]).version; if (!v) process.exit(1); console.log(v)' \
+  "$ROOT/package.json")" && [ -n "$VERSION" ] || { echo "Could not read the version from package.json"; exit 2; }
 check "version matches package.json"   0 "$VERSION"            --version
 check "help lists commands"            0 "COMMANDS"            --help
 check "doctor finds no failures"       0 "0 fail"              doctor
@@ -37,8 +45,8 @@ check "malicious skill is caught"      1 "HIGH"                scan-skill "$FX/m
 check "a note can be saved"            0 'Remembered "Verify note"' remember "Verify note" --content "Written by the verify run."
 check "the note can be read back"      0 "Verify note"         memory list
 check "audit ledger is consistent"     0 "CONSISTENT"          ledger verify
-check "Iron Dome switches on"          0 ""                    iron-dome activate
-check "Iron Dome reports active"       0 "ACTIVE"              iron-dome status
+check "Iron Dome switches on"          0 "line:Iron Dome Activated" iron-dome activate
+check "Iron Dome reports active"       0 "line:Status: ACTIVE" iron-dome status
 
 echo
 if [ "$fails" -eq 0 ]; then echo "PASS"; else echo "FAIL: $fails step(s)"; exit 1; fi
