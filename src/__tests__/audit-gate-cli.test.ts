@@ -39,11 +39,13 @@ const REAL_WAIVER_FILE = join(REPO_ROOT, 'docs', 'security', 'audit-waivers.md')
  * waiver file has no active waivers since #1201 retired the sharp one, so the
  * waived-path cases need a fixture waiver.
  *
- * Every case runs the REAL script in place, by its real repository path, so
- * `process.argv[1]` is the same path as the script's own `import.meta.url` on
- * every OS. (An earlier version copied the script into a tmp fixture; on macOS
- * the tmpdir is /var -> /private/var, the script's entry guard compared the
- * two spellings, and the copy exited 0 without running.)
+ * Every case runs the REAL entry in place, by its real repository path, so the
+ * gate library it loads (scripts/tooling-lib/audit-gate.mjs) resolves the
+ * repository's real waiver path, the one the preload below redirects. (An
+ * earlier version copied the script into a tmp fixture; on macOS the tmpdir is
+ * /var -> /private/var, the script's old entry guard compared the two
+ * spellings, and the copy exited 0 without running. The entry has had no
+ * guard since #1205: it runs the gate whenever it is loaded.)
  *
  * The production gate has no knob for its waiver file, and none is added for
  * tests. Instead the waived-path cases preload a test-only module with
@@ -72,7 +74,7 @@ beforeAll(() => {
     '# fixture\n\n```json audit-waivers\n' + JSON.stringify(record, null, 2) + '\n```\n';
   // Redirect only the real waiver path, compared by realpath so a symlinked
   // checkout or tmpdir cannot make the redirect silently miss. Everything else
-  // reads through. `syncBuiltinESMExports` makes the script's own
+  // reads through. `syncBuiltinESMExports` makes the gate library's own
   // `import { readFileSync } from 'fs'` binding see the wrapper.
   waiverPreload = join(fixtureDir, 'waiver-preload.mjs');
   writeFileSync(
