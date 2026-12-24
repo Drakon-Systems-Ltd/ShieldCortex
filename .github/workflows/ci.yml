@@ -26,6 +26,16 @@ jobs:
   # duplicated here either — it is pure JS and platform-independent.
   macos-test:
     runs-on: macos-latest
+    # A new push to a PR cancels that PR's older queued or running Mac job.
+    # Everything else gets its own run_id group and neither cancels nor is
+    # cancelled: main pushes, manual re-runs, and close/reopen. Reopen re-tests
+    # the SAME commit, and approval-policy keeps a cancelled job in an older run
+    # of that commit red. If a cancelled job is ever left on the PR head (runs
+    # starting out of order, or a force-push back to an earlier commit), re-run
+    # the cancelled run: the new attempt replaces it.
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && github.event.action != 'reopened' && github.run_attempt == 1 && format('ci-macos-pr-{0}', github.event.pull_request.number) || format('ci-macos-run-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'reopened' && github.run_attempt == 1 }}
     steps:
       - uses: actions/checkout@v4
 
