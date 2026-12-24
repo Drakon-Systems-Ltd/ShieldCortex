@@ -9648,6 +9648,26 @@ function openclawProcessAction(args: Record<string, unknown>): string | null {
  * which fields that host ignores.
  */
 function openclawProcessVerdict(args: Record<string, unknown>): ToolGuardVerdict {
+  const block = openclawProcessTextBlock(args);
+  if (block) return block;
+
+  const byVerb = openclawProcessVerbVerdict(args);
+  const { floors, holds } = openclawProcessTextFindings(args);
+  // An inspect verb keeps its allow unless a payload is on the floor.
+  if (floors.length === 0 && byVerb.decision === 'allow') return byVerb;
+  // An unknown verb keeps its own answer unless a payload is on the floor.
+  const winner = floors[0]
+    ?? (byVerb.signals.includes('openclaw-process-mutate') ? holds[0] : undefined)
+    ?? byVerb;
+  return [...floors, ...holds].reduce(keepTighteningSignals, winner);
+}
+
+/**
+ * The block for the first text field that holds a catastrophic command, or
+ * null. An accepted call asks here, and so does a rejected call that would
+ * otherwise be held. A field that is not a string is not read.
+ */
+function openclawProcessTextBlock(args: Record<string, unknown>): ToolGuardVerdict | null {
   for (const key of OPENCLAW_PROCESS_PAYLOAD_KEYS) {
     const payload = args[key];
     if (typeof payload !== 'string' || payload === '') continue;
@@ -9668,16 +9688,7 @@ function openclawProcessVerdict(args: Record<string, unknown>): ToolGuardVerdict
       hits.catastrophic.map(m => ({ signal: m.signal, span: m.span })),
     );
   }
-
-  const byVerb = openclawProcessVerbVerdict(args);
-  const { floors, holds } = openclawProcessTextFindings(args);
-  // An inspect verb keeps its allow unless a payload is on the floor.
-  if (floors.length === 0 && byVerb.decision === 'allow') return byVerb;
-  // An unknown verb keeps its own answer unless a payload is on the floor.
-  const winner = floors[0]
-    ?? (byVerb.signals.includes('openclaw-process-mutate') ? holds[0] : undefined)
-    ?? byVerb;
-  return [...floors, ...holds].reduce(keepTighteningSignals, winner);
+  return null;
 }
 
 /**
@@ -10115,14 +10126,21 @@ export function evaluateToolCall(
   // The findings are read after every stage and merge below, which choose by
   // `signals`: what they return stays as it is, with names added at the end.
   const findings: ToolGuardVerdict[] = [];
-  const judged = withFurtherScripts(startedAt, options, o => gatedVerdict(toolName, args, config, { ...o, findings }));
+  let judged = withFurtherScripts(startedAt, options, o => gatedVerdict(toolName, args, config, { ...o, findings }));
   // Typed text of a rejected `process` call that ends at the dangerous tier. It
   // is judged once and only here, so it takes no time from the scripts of the
-  // call.
+  // call. A text that blocks an accepted call blocks this one, also when the
+  // time of the scripts has run out. A call that is a block already stays as
+  // it is.
   if (judged.severity === 'dangerous' && exactSpecialContractName(toolName) === 'openclaw.process'
     && !validateToolInput(toolName, args, 'enforce').ok) {
-    const { floors, holds } = openclawProcessTextFindings(args);
-    findings.push(...floors, ...holds);
+    const block = openclawProcessTextBlock(args);
+    if (block) {
+      judged = block;
+    } else {
+      const { floors, holds } = openclawProcessTextFindings(args);
+      findings.push(...floors, ...holds);
+    }
   }
   let v = findings.reduce(keepTighteningSignals, judged);
   // Contract drift rides ALONGSIDE the verdict and cannot change it. The
