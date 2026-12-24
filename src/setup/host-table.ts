@@ -479,11 +479,13 @@ const SHORT_HEADLINE_LEGEND: Partial<Record<GuardHeadline, string>> = {
  * `enforcing` says no more than the row proves: an OpenClaw row reads only its
  * plugin entry, so it can say `enforcing` under a `Guard off` header. That
  * header line therefore gives the overall result only, not any tool's settings.
+ * A Claude Code row on a tampered file reads the strict view, not what the hook
+ * runs on, so this line defers to the header, which uses the resolved posture.
  * `observe-only` covers a warning guard and a disabled one (#651, #1122), so
  * it never says the plugin is off; a policy lock overrides that entry.
  */
 const SHORT_WORD_LEGEND: Record<string, string> = {
-  enforcing: "  enforcing: the guard settings doctor read for that tool allow blocking.",
+  enforcing: '  enforcing: one settings check allows blocking; the Guard result above decides.',
   advisory: '  advisory: Claude Code only warns, except on the worst calls and guard changes.',
   'observe-only': "  observe-only: OpenClaw's plugin settings turn blocking off, unless locked on.",
   off: '  off: Action Guard is not switched on for that tool.',

@@ -34,7 +34,7 @@ const GUARD_ON = '  Guard on: Action Guard is set to block dangerous calls.';
 const GUARD_MIXED = '  Guard mixed: Action Guard is not the same everywhere on this host.';
 const OFF = '  off: Action Guard is not switched on for that tool.';
 const OBSERVE = "  observe-only: OpenClaw's plugin settings turn blocking off, unless locked on.";
-const ENFORCING = '  enforcing: the guard settings doctor read for that tool allow blocking.';
+const ENFORCING = '  enforcing: one settings check allows blocking; the Guard result above decides.';
 const ADVISORY = '  advisory: Claude Code only warns, except on the worst calls and guard changes.';
 const UNKNOWN = '  unknown: doctor cannot confirm the signed settings yet. It does not mean off.';
 
@@ -54,6 +54,12 @@ describe('#1014 HOSTS legend, default output: only the words this run shows', ()
     ['off + enforcing', { ...base, openclaw: 'enforcing' }, [GUARD_OFF, ENFORCING, CLOSING]],
     ['advisory', watch, [ADVISORY, CLOSING]],
     ['advisory + observe-only (#1122)', { ...watch, openclaw: 'observe-only' }, [ADVISORY, OBSERVE, CLOSING]],
+    // Watch only: the OpenClaw row reads its plugin entry, which does not carry it.
+    ['advisory + enforcing', { ...watch, openclaw: 'enforcing', postureMismatch: false, postureNodeReference: 'advisory' },
+      [ADVISORY, ENFORCING, CLOSING]],
+    // A hand-edited config: the row reads the strict view, the hook runs the file.
+    ['off + Claude Code enforcing', { ...enforce, postureMismatch: false, postureNodeReference: 'off' },
+      [GUARD_OFF, ENFORCING, CLOSING]],
     ['on + enforcing', { ...enforce, openclaw: 'enforcing' }, [GUARD_ON, ENFORCING, CLOSING]],
     ['on, but only once ready', { ...enforce, postureMismatch: false, postureNodeReference: 'enforce-when-ready' },
       ['  Guard on: set to block dangerous calls once its readiness checks pass.', ENFORCING, CLOSING]],
