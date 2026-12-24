@@ -28,14 +28,14 @@ const base: HostGatePlanes = { signedEnabled: false, signedEnforce: false, claud
 const watch: HostGatePlanes = { ...base, signedEnabled: true, claudeWired: true };
 const enforce: HostGatePlanes = { ...watch, signedEnforce: true };
 
-const CLOSING = '  These show how it is set up, not a live test. More: shieldcortex doctor --verbose';
+const CLOSING = '  These are settings, not a live test. More: shieldcortex doctor --verbose';
 const GUARD_OFF = '  Guard off: no block setting was found for Claude Code or OpenClaw.';
 const GUARD_ON = '  Guard on: Action Guard is set to block dangerous calls.';
 const GUARD_MIXED = '  Guard mixed: Action Guard is not the same everywhere on this host.';
 const OFF = '  off: Action Guard is not switched on for that tool.';
 const OBSERVE = "  observe-only: OpenClaw's plugin settings turn blocking off; it may still warn.";
 const ENFORCING = "  enforcing: that tool's own settings do not stop Action Guard blocking.";
-const ADVISORY = '  advisory: Claude Code logs a warning; only the worst calls and changes to the guard are blocked.';
+const ADVISORY = '  advisory: Claude Code only warns, except for the worst calls and guard changes.';
 const UNKNOWN = '  unknown: doctor cannot confirm the signed settings yet. It does not mean off.';
 
 const failedCheckLines = (...args: Parameters<typeof doctorReport.failedCheckLines>): string[] =>
@@ -71,7 +71,7 @@ describe('#1014 HOSTS legend, default output: only the words this run shows', ()
         for (const postureMismatch of [true, false, undefined]) for (const signedUnknown of bools) {
           const lines = legend({ signedEnabled, signedEnforce, claudeWired, openclaw, postureMismatch, signedUnknown });
           expect(lines.length).toBeLessThanOrEqual(4);
-          for (const l of lines) expect(l.length).toBeLessThanOrEqual(100);
+          for (const l of lines) expect(l.length).toBeLessThanOrEqual(80);
           expect(lines.join('\n')).not.toMatch(/actionGuard|interceptor|config\.json|#\d/);
         }
       }

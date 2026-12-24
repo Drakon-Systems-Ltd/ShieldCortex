@@ -180,9 +180,11 @@ import { approveTapDoctorRow } from '../defence/iron-dome/approve-tap.js';
 import { DEFAULT_IRON_DOME_CONFIG, type IronDomeConfig } from '../defence/iron-dome/config.js';
 import { sharedSensitivitySqlPredicate } from '../defence/sensitivity/isolation.js';
 import {
+  failedCheckLines,
   formatDoctorReport,
   nextCommandForFailures,
   sanitiseDoctorRowsForDisplay,
+  type DoctorFailNote,
   type DoctorPostureRowMeta,
   shouldColorDoctor,
   type DoctorReportStyle,
@@ -268,6 +270,8 @@ export interface CheckResult {
   postureUnknown?: true;
   /** See DoctorReportItem.posture (#970) — set on every per-record `Runtime posture` row. */
   posture?: DoctorPostureRowMeta;
+  /** See DoctorReportItem.failNote (#1014) — printed beside the exit line, never in `--json`. */
+  failNote?: DoctorFailNote;
   /**
    * Set when the check did not run because a prerequisite simply does not
    * exist yet on a fresh install. runDoctor() collapses these into a single
@@ -5365,6 +5369,17 @@ export function checkGuardPosture(
   if (row.status === 'warn' && opts.pluginOffFix && row.fix?.startsWith('Action Guard is advisory')) {
     return { ...row, fix: opts.pluginOffFix };
   }
+  if (row.status === 'fail') {
+    // #1037: the next step only reads the postures; it never picks one.
+    return {
+      ...row,
+      failNote: {
+        what: 'Action Guard is not the same everywhere on this host.',
+        next: 'run `shieldcortex guard posture` to see the setting for each tool, then decide which you want.',
+        mayBeDeliberate: true,
+      },
+    };
+  }
   return row;
 }
 
@@ -8878,6 +8893,7 @@ export function runHookFailurePolicyCheck(
           ? `configured but not attested: ${tildify(settingsPath)} sets disableAllHooks to ${JSON.stringify(switchedOff.value)}, which Claude Code does not accept (true or false)`
           : `configured but disabled: ${tildify(settingsPath)} sets disableAllHooks: true, so Claude Code runs no hook from this file and the guard does not run`,
         fix: `Remove disableAllHooks from ${tildify(settingsPath)} by hand if you want the guard; ShieldCortex leaves it as it is`,
+        ...(switchedOff.malformed ? {} : { failNote: { mayBeDeliberate: true as const } }),
       };
     }
     const setup = 'Run `shieldcortex setup claude` (or `shieldcortex update` / `shieldcortex repair`)';
@@ -9380,6 +9396,7 @@ export async function checkOpenClawManagedPinDrift(
         label,
         status: 'fail',
         message: `realtime plugin is DISABLED in OpenClaw config${driftDetail} — threat telemetry is not flowing (pins read from ${source})`,
+        failNote: { what: 'The OpenClaw plugin is switched off.', mayBeDeliberate: true },
         fix: 'Run `shieldcortex openclaw repair` to reconcile the managed pins, reinstall, and re-enable the plugin.',
         needsOpenClawCli: { subcommand: 'plugins' },
       });
@@ -9391,6 +9408,7 @@ export async function checkOpenClawManagedPinDrift(
         label,
         status: 'fail',
         message: `realtime plugin is DISABLED in OpenClaw config — threat telemetry is not flowing; ${unmeasured()}`,
+        failNote: { what: 'The OpenClaw plugin is switched off.', mayBeDeliberate: true },
         fix: `Repair has no managed pins to reconcile here. To turn the plugin back on: \`openclaw plugins enable ${REALTIME_PLUGIN_ID}\`, then \`openclaw gateway restart\`, then \`shieldcortex doctor\` to confirm.`,
         needsOpenClawCli: { subcommand: 'plugins' },
       };
@@ -9399,6 +9417,7 @@ export async function checkOpenClawManagedPinDrift(
       label,
       status: 'fail',
       message: `realtime plugin is DISABLED in OpenClaw config — threat telemetry is not flowing${pinsText()}` + fileText(),
+      failNote: { what: 'The OpenClaw plugin is switched off.', mayBeDeliberate: true },
       fix: unmeasuredFix(),
     };
     // r8: an unmeasured manifest is something unknown — the read-only hint always.
@@ -11289,7 +11308,7 @@ export async function runDoctor(
       halt = produced.some(r => r.haltsRun === true);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      results.push({ label: 'Unknown', status: 'fail', message: `check crashed — ${msg}` });
+      results.push({ label: 'Unknown', status: 'fail', message: `check crashed — ${msg}`, failNote: { what: 'A check stopped with an error.' } });
     }
     // After the push, never before it: the row that stops the run is the one
     // row that has to reach the report. See `CheckResult.haltsRun`.
@@ -11441,6 +11460,7 @@ export async function runDoctor(
   }
 
   const style: DoctorReportStyle = { bold, reset, green, yellow, red, cyan, dim };
+  const reportWidth = Number(process.env.COLUMNS || process.stdout?.columns || 80) || 80;
   const reportLines = formatDoctorReport(displayRows, {
     verbose,
     version: String(pkg.version ?? ''),
@@ -11449,8 +11469,8 @@ export async function runDoctor(
     })(),
     color: shouldColorDoctor(),
     style,
-    width: Number(process.env.COLUMNS || process.stdout?.columns || 80) || 80,
-    hostTableLines: formatHostTable(hostTable, String(pkg.version ?? ''), readHostGatePlanesWithPosture()),
+    width: reportWidth,
+    hostTableLines: formatHostTable(hostTable, String(pkg.version ?? ''), readHostGatePlanesWithPosture(), { verbose }),
     nextCommand,
   });
   for (const line of reportLines) console.log(line);
@@ -11515,6 +11535,7 @@ export async function runDoctor(
       ? `${failures} failed check${failures !== 1 ? 's' : ''}`
       : `${warnings} warning${warnings !== 1 ? 's' : ''} (--strict)`;
     console.log(`${dim}exit ${exitCode} \u2014 ${reason}${reset}`);
+    if (failures > 0) for (const line of failedCheckLines(displayRows, reportWidth)) console.log(line);
   }
 
   console.log('');

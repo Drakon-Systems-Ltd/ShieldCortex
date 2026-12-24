@@ -44,6 +44,36 @@ export function nextCommandForFailures(displayRows: readonly DoctorReportItem[])
     ?? 'shieldcortex doctor --verbose';
 }
 
+/** Failed checks given their own lines beside the exit line; the rest are listed by name. */
+const NAMED_FAILURES = 3;
+/** A longer fix is not repeated or cut: the line points back at FAILURES. */
+const SHORT_FIX_CHARS = 160;
+
+/**
+ * #1014: which checks made doctor exit 1, printed beside that line. Reads the
+ * display copy (see `sanitiseDoctorRowsForDisplay`). A fix is quoted whole or
+ * not at all: one command lifted out of it could lose its condition.
+ */
+export function failedCheckLines(displayRows: readonly DoctorReportItem[], width: number): string[] {
+  const w = clampWidth(width);
+  const fails = displayRows.filter((r) => r.status === 'fail');
+  const lines: string[] = [];
+  for (const r of fails.slice(0, NAMED_FAILURES)) {
+    const fix = r.fix?.replace(/\s+/g, ' ').trim();
+    const next = r.failNote?.next
+      ?? (!fix ? 'see the reason for this check under FAILURES above.'
+        : fix.length <= SHORT_FIX_CHARS ? fix : 'follow the steps for this check under FAILURES above.');
+    lines.push(...wrapLine(`Failed: ${r.label}.${r.failNote?.what ? ` ${r.failNote.what}` : ''}`, w, 0, 2));
+    if (r.failNote?.mayBeDeliberate) {
+      lines.push(...wrapLine('This may be on purpose; doctor cannot tell, and fails either way.', w, 2, 2));
+    }
+    lines.push(...wrapLine(`Next: ${next}`, w, 2, 2));
+  }
+  const rest = fails.slice(NAMED_FAILURES).map((r) => r.label);
+  if (rest.length > 0) lines.push(...wrapLine(`Also failed: ${rest.join(', ')}.`, w, 0, 2));
+  return lines;
+}
+
 /** Minimal input shape — matches CheckResult fields the renderer needs. */
 export interface DoctorReportItem {
   label: string;
@@ -83,6 +113,17 @@ export interface DoctorReportItem {
    * them, and `--json` emits `stale` / `staleReason` on each.
    */
   posture?: DoctorPostureRowMeta;
+  /** #1014: plain words for `failedCheckLines`. Human report only; never in `--json`. */
+  failNote?: DoctorFailNote;
+}
+
+export interface DoctorFailNote {
+  /** What is wrong, in plain words. */
+  what?: string;
+  /** The next step, when the row's own fix is not a short one. */
+  next?: string;
+  /** The failing state can be one the operator chose. */
+  mayBeDeliberate?: true;
 }
 
 export interface DoctorPostureRowMeta {
