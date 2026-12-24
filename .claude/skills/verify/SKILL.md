@@ -1,0 +1,78 @@
+---
+name: verify
+description: Use after any change to ShieldCortex source, hooks, scanners or the CLI, and before every push or PR. Runs the built CLI in a throwaway home folder and says which of the project's checks your change needs.
+---
+
+# Verify ShieldCortex
+
+A green test suite is not the same as a working change. Run the real command and
+read what it prints.
+
+## 1. Run the product
+
+```bash
+npm ci                # first time in a checkout
+npm run build:ts
+.claude/skills/verify/verify.sh
+```
+
+The script runs the built CLI as a user would and prints `[PASS]` or `[FAIL]` per
+step: version, help, doctor, a text scan, a safe and a malicious test skill, saving
+and reading a note, the audit ledger, and Iron Dome. Exit code 0 means all passed,
+1 means a step failed, 2 means it could not start.
+
+It does not cover the dashboard, the agent hooks, the OpenClaw or Hermes plugins,
+or the cloud sync.
+
+## 2. Exercise your own change
+
+The script proves the basics still work. It does not prove your change works.
+
+- Run the exact command your change affects, before and after, and compare the output.
+- For a scanner or guard change, try one case that must be caught and one ordinary
+  case that must not be.
+- For a hook change, run the built hook as its own process and check that its effect
+  really happened, such as a row in the audit log.
+
+Use the same isolation as the script, with a new folder as `HOME`:
+
+```bash
+H="$(mktemp -d)"
+env -i PATH="$PATH" HOME="$H" node dist/index.js <command>
+```
+
+## 3. Run the checks your change needs
+
+| You changed | Run |
+| --- | --- |
+| Anything | the test files for it: `node scripts/run-jest.mjs <path>` |
+| Any TypeScript | `npm run typecheck:tests` and `npm run test:dist` |
+| Action Guard matching | `npm run guard:precision -- --planes` |
+| Docs, or code that docs describe | `node scripts/check-docs-contracts.mjs`, then `node --test scripts/docs-contract/*.node-test.mjs` |
+| The Hermes plugin | `python3 -m unittest discover -s plugins/hermes/shieldcortex/tests` |
+| The dashboard | in `dashboard/`: `npm ci`, `npm run lint`, `npm run build`, `npm test -- --ci` |
+
+CI runs the full suite on Linux and macOS. Code that touches files, links or
+`/proc` can pass on Linux and fail on macOS, so wait for the macOS job.
+
+## Safety
+
+- Never test against your real home folder. Outside a throwaway `HOME`, don't run
+  `setup`, `install`, `uninstall`, `update`, `repair`, `protect` or `service`: they
+  change the machine.
+- Never switch off or loosen a guard to make a check pass.
+- This repository is public. Don't put details of an unfixed security problem in
+  code, tests, commits or PR text. Follow [SECURITY.md](../../../SECURITY.md).
+
+## When something fails
+
+1. Find the cause before you change anything.
+2. Fix the product. Change a test only if the behaviour was meant to change, and say so.
+3. After three rounds, stop and hand over: the failing step, its output, what you
+   tried and your best explanation.
+
+A step that passes only on a retry is unreliable. Report it. Don't rerun until it is green.
+
+## What to report
+
+List the commands you ran, their results, and anything you did not check.
