@@ -13,9 +13,12 @@ import os from 'os';
 import { createGunzip } from 'zlib';
 
 import type { XRayFinding, XRayResult } from './types.js';
+import { buildScanResult, CoverageRecorder } from './coverage.js';
 import { detectPatterns } from './patterns.js';
-import { calculateTrustScore } from './trust-score.js';
-import { scanFile } from './file-scanner.js';
+import { scanFileWithStatus } from './file-scanner.js';
+import { planWalk } from './scan-walk.js';
+import { isManifestFile } from './skill-root.js';
+import { extractTarBuffer, MAX_TARBALL_ENTRIES, type LeftOutEntry } from './tarball.js';
 
 // ── Constants ───────────────────────────────────────────────
 
@@ -29,8 +32,6 @@ import { scanFile } from './file-scanner.js';
 const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
 /** Max bytes a tarball may decompress to before we abort (gzip-bomb guard). */
 const MAX_DECOMPRESSED_BYTES = 100 * 1024 * 1024; // 100 MB
-/** Max number of entries we will extract from a single tarball. */
-const MAX_TARBALL_ENTRIES = 10_000;
 /** Max HTTP redirect hops to follow before giving up. */
 const MAX_REDIRECTS = 5;
 /** Per-request network timeout (no response / stalled socket). */
@@ -213,12 +214,12 @@ export function collectDecompressed(
 
 /**
  * Extract a .tgz to a temp directory using Node built-ins (zlib + tar parsing).
- * Returns path to the extracted directory.
+ * Returns the extracted directory and the entries that were left out.
  *
  * Enforces the decompressed-size cap (gzip-bomb guard) while inflating and the
  * entry-count cap while parsing the tar.
  */
-async function extractTarball(tgzPath: string): Promise<string> {
+async function extractTarball(tgzPath: string): Promise<{ extractDir: string; leftOut: LeftOutEntry[] }> {
   const extractDir = path.join(os.tmpdir(), `shieldcortex-xray-extract-${Date.now()}`);
   fs.mkdirSync(extractDir, { recursive: true });
 
@@ -228,72 +229,7 @@ async function extractTarball(tgzPath: string): Promise<string> {
   input.pipe(gunzip);
 
   const tarData = await collectDecompressed(gunzip);
-  extractTarBuffer(tarData, extractDir);
-  return extractDir;
-}
-
-/**
- * Minimal tar extraction from a buffer. Handles ustar format.
- */
-function extractTarBuffer(buf: Buffer, outDir: string): void {
-  let offset = 0;
-  let entries = 0;
-
-  while (offset < buf.length - 512) {
-    // Read header (512 bytes)
-    const header = buf.subarray(offset, offset + 512);
-
-    // Check for empty block (end of archive)
-    if (header.every(b => b === 0)) break;
-
-    // Entry-count cap: a hostile tarball can pack millions of tiny entries to
-    // exhaust inodes / fd churn even within the decompressed-size cap.
-    if (++entries > MAX_TARBALL_ENTRIES) {
-      throw new Error(`Tarball exceeds ${MAX_TARBALL_ENTRIES} entry cap`);
-    }
-
-    // Extract filename (0-100 bytes, null-terminated)
-    const nameEnd = header.indexOf(0, 0);
-    const name = header.subarray(0, Math.min(nameEnd, 100)).toString('utf-8');
-
-    // Extract file size (octal, bytes 124-136)
-    const sizeStr = header.subarray(124, 136).toString('utf-8').trim();
-    const size = parseInt(sizeStr, 8) || 0;
-
-    // Extract type flag (byte 156)
-    const typeFlag = header[156];
-
-    // Prefix field for ustar (bytes 345-500)
-    const prefixEnd = header.indexOf(0, 345);
-    const prefix = header.subarray(345, Math.min(prefixEnd, 500)).toString('utf-8');
-
-    const fullName = prefix ? `${prefix}/${name}` : name;
-
-    // Path traversal protection: resolve and verify the target stays within outDir
-    const filePath = path.resolve(outDir, fullName);
-    const resolvedOutDir = path.resolve(outDir);
-    if (!filePath.startsWith(resolvedOutDir + path.sep) && filePath !== resolvedOutDir) {
-      // Malicious entry trying to escape extraction directory — skip it
-      offset += 512 + Math.ceil(size / 512) * 512;
-      continue;
-    }
-
-    offset += 512; // Move past header
-
-    if (typeFlag === 48 || typeFlag === 0) { // Regular file ('0' or null)
-      if (size > 0) {
-        const dir = path.dirname(filePath);
-        fs.mkdirSync(dir, { recursive: true });
-        const fileData = buf.subarray(offset, offset + size);
-        fs.writeFileSync(filePath, fileData);
-      }
-    } else if (typeFlag === 53) { // Directory ('5')
-      fs.mkdirSync(filePath, { recursive: true });
-    }
-
-    // Advance past data blocks (rounded up to 512 boundary)
-    offset += Math.ceil(size / 512) * 512;
-  }
+  return { extractDir, leftOut: extractTarBuffer(tarData, extractDir) };
 }
 
 /**
@@ -318,6 +254,54 @@ function editDistance(a: string, b: string): number {
   return dp[m][n];
 }
 
+/**
+ * Download, extract and scan a package tarball. Follows the directory scan's
+ * rule: a package that holds a skill or plugin is scanned in full, any other
+ * one leaves out bundled `node_modules` and lists it.
+ */
+async function scanTarball(url: string): Promise<{
+  findings: XRayFinding[];
+  filesScanned: number;
+  recorder: CoverageRecorder;
+}> {
+  const tgzPath = await downloadTarball(url);
+  try {
+    const { extractDir, leftOut } = await extractTarball(tgzPath);
+    try {
+      const recorder = new CoverageRecorder(extractDir, { relativeManifest: true });
+      const files = planWalk(extractDir, {
+        skipFolder: (name) => name === 'node_modules',
+        excluded: () => false,
+        limits: { files: MAX_TARBALL_ENTRIES },
+      }, recorder);
+      const manifest = files.find((f) => f.manifest)?.manifest
+        ?? leftOut.map(({ name }) => path.resolve(extractDir, name)).find(isManifestFile);
+      for (const { name, reason } of leftOut) {
+        recorder.add(path.resolve(extractDir, name), reason, { manifest });
+      }
+
+      const findings: XRayFinding[] = [];
+      let filesScanned = 0;
+      for (const { file, manifest: owner } of files) {
+        const { findings: found, scanned, reason } = await scanFileWithStatus(file, true, { inSkill: !!owner });
+        for (const f of found) {
+          // Make file paths relative to package
+          findings.push({ ...f, file: f.file && path.relative(extractDir, path.resolve(extractDir, f.file)) });
+        }
+        if (scanned) filesScanned++;
+        if (reason) recorder.add(file, reason === 'absent' ? 'unreadable' : reason, { manifest: owner });
+      }
+      return { findings, filesScanned, recorder };
+    } finally {
+      // Clean up extracted dir
+      fs.rmSync(extractDir, { recursive: true, force: true });
+    }
+  } finally {
+    // Clean up tarball
+    fs.unlinkSync(tgzPath);
+  }
+}
+
 // ── Public API ──────────────────────────────────────────────
 
 /**
@@ -327,9 +311,7 @@ function editDistance(a: string, b: string): number {
  * @param deep - If true, downloads and scans the tarball (Pro feature)
  */
 export async function inspectNpmPackage(packageName: string, deep: boolean = false): Promise<XRayResult> {
-  const startTime = Date.now();
   const findings: XRayFinding[] = [];
-  let filesScanned = 0;
 
   // Fetch package metadata
   const encodedName = packageName.startsWith('@')
@@ -348,16 +330,9 @@ export async function inspectNpmPackage(packageName: string, deep: boolean = fal
       title: 'Failed to fetch package metadata',
       description: `Could not fetch metadata from npm registry: ${errMsg}`,
     });
-    const { score, riskLevel } = calculateTrustScore(findings);
-    return {
-      target: packageName,
-      trustScore: score,
-      riskLevel,
-      findings,
-      filesScanned: 0,
-      scannedAt: new Date(),
-      deepScan: deep,
-    };
+    return buildScanResult({
+      target: packageName, deep, findings, filesScanned: 0, recorder: deep ? unscannedTarball() : undefined,
+    });
   }
 
   // Check maintainer count
@@ -470,79 +445,30 @@ export async function inspectNpmPackage(packageName: string, deep: boolean = fal
   }
 
   // Deep scan: download and scan tarball
-  if (deep && latestMeta) {
-    const dist = latestMeta.dist as { tarball?: string } | undefined;
-    if (dist?.tarball) {
-      try {
-        const tgzPath = await downloadTarball(dist.tarball);
-        try {
-          const extractDir = await extractTarball(tgzPath);
-          try {
-            // Walk and scan extracted files
-            const extractedFiles = walkExtracted(extractDir);
-            filesScanned = extractedFiles.length;
-
-            for (const file of extractedFiles) {
-              const fileFindings = await scanFile(file, true);
-              for (const f of fileFindings) {
-                // Make file paths relative to package
-                f.file = f.file ? path.relative(extractDir, f.file) : f.file;
-                findings.push(f);
-              }
-            }
-          } finally {
-            // Clean up extracted dir
-            fs.rmSync(extractDir, { recursive: true, force: true });
-          }
-        } finally {
-          // Clean up tarball
-          fs.unlinkSync(tgzPath);
-        }
-      } catch {
-        findings.push({
-          severity: 'info',
-          category: 'dependency-risk',
-          title: 'Tarball scan failed',
-          description: 'Could not download or extract the package tarball for deep scanning.',
-        });
-      }
+  let filesScanned = 0;
+  let recorder = deep ? unscannedTarball() : undefined;
+  const tarballUrl = (latestMeta?.dist as { tarball?: string } | undefined)?.tarball;
+  if (deep && tarballUrl) {
+    try {
+      const scan = await scanTarball(tarballUrl);
+      findings.push(...scan.findings);
+      ({ filesScanned, recorder } = scan);
+    } catch {
+      findings.push({
+        severity: 'info',
+        category: 'dependency-risk',
+        title: 'Tarball scan failed',
+        description: 'Could not download or extract the package tarball for deep scanning.',
+      });
     }
   }
 
-  const { score, riskLevel } = calculateTrustScore(findings);
-
-  return {
-    target: packageName,
-    trustScore: score,
-    riskLevel,
-    findings,
-    filesScanned,
-    scannedAt: new Date(),
-    deepScan: deep,
-  };
+  return buildScanResult({ target: packageName, deep, findings, filesScanned, recorder });
 }
 
-/**
- * Walk an extracted tarball directory and collect file paths.
- */
-function walkExtracted(dir: string, files: string[] = []): string[] {
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return files;
-  }
-
-  for (const entry of entries) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (entry.name !== 'node_modules') {
-        walkExtracted(full, files);
-      }
-    } else if (entry.isFile()) {
-      files.push(full);
-    }
-  }
-
-  return files;
+/** Coverage of a deep scan whose tarball was never read. */
+function unscannedTarball(): CoverageRecorder {
+  const recorder = new CoverageRecorder('.');
+  recorder.add('package tarball', 'unreadable');
+  return recorder;
 }

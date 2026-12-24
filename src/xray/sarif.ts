@@ -168,6 +168,8 @@ function normalise(f: XRayFinding | AuditFinding): NormalisedFinding {
       message: f.description,
       file: f.file,
       line: f.line,
+      // An incomplete scan can be about the whole target, with no one file to name.
+      logicalName: category === 'incomplete-scan' ? `xray/${category}` : undefined,
     };
   }
 

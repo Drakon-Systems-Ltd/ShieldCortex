@@ -504,6 +504,11 @@ export function QuarantineView() {
                             {item.source_identifier}
                           </div>
                         )}
+                        {item.held_for_scan && (
+                          <div className="mt-1 text-xs text-[var(--sc-text-dim)]">
+                            Held from Cloud sync until its file is scanned again. If a new scan does not clear this, review the row to close it.
+                          </div>
+                        )}
                       </div>
                     </div>
                     <span className="text-xs text-[var(--sc-danger)] bg-[var(--sc-danger)]/10 px-2 py-0.5 rounded">

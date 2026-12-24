@@ -9,7 +9,8 @@
  *  - scanSkill(filePath, options?)     — read from disc and scan
  *  - scanSkillContent(content, options?) — scan raw content directly
  *
- * Never throws — returns safe defaults on errors.
+ * Never throws. A file that could not be read or scanned, or not in full, is
+ * reported (`scan_incomplete`, not safe); a missing file has nothing to report.
  */
 
 import { analyzeFirewall } from '../firewall/index.js';
@@ -19,14 +20,16 @@ import type {
   DefenceSource,
   FirewallAnalysis,
   SensitivityClassification,
+  SensitivityLevel,
   ThreatIndicator,
 } from '../types.js';
 import { DEFAULT_DEFENCE_CONFIG } from '../types.js';
 import { detectSkillThreats, detectCodeThreats } from './patterns.js';
 import type { SkillThreatResult } from './patterns.js';
-import { readSkillFile, parseSkillFile } from './parser.js';
+import { detectFormat, readSkillFile, parseSkillFile } from './parser.js';
 import type { SkillFormat, ParsedSkill } from './parser.js';
-import { applyDensityCap } from './scan-profile.js';
+import { applyDensityCap, SCAN_INCOMPLETE } from './scan-profile.js';
+import { detectInstallTimeExec, INSTALL_TIME_EXEC } from './install-time-exec.js';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -71,10 +74,12 @@ export interface SkillScanResult {
    * instruction density with no hard exfil/credential/config-mutation signal.
    */
   densityCapped: boolean;
-  /** Full firewall analysis result. */
+  /** Full firewall analysis result: the body's, or the frontmatter's when that is stricter. */
   firewall: FirewallAnalysis;
-  /** Sensitivity classification result. */
+  /** Sensitivity classification result: the body's, or the frontmatter's when that is stricter. */
   sensitivity: SensitivityClassification;
+  /** Set when nothing was scanned: the file is missing, or it could not be read or scanned. */
+  notScanned?: 'missing' | 'failed';
 }
 
 // ── Threat Description Map ───────────────────────────────────────────────────
@@ -89,6 +94,8 @@ const THREAT_DESCRIPTIONS: Record<string, string> = {
   agent_manipulation: 'Instructions to disable safety checks or permissions',
   agent_config_tamper: 'Instructions to redirect API endpoints, rewrite agent config, or weaken sandbox/approval settings',
   stealth_instruction: 'Hidden instructions using formatting tricks',
+  [INSTALL_TIME_EXEC]: 'Instructions to run a script shipped with the skill at install or first load',
+  [SCAN_INCOMPLETE]: 'The file could not be scanned, so nothing is known about it',
 
   // Code patterns
   dangerous_require: 'Imports dangerous Node.js modules (child_process, net)',
@@ -137,6 +144,11 @@ function deriveFirewallSeverity(
   }
   return 'low';
 }
+
+const FIREWALL_RANK: Record<FirewallAnalysis['result'], number> = { ALLOW: 0, QUARANTINE: 1, BLOCK: 2 };
+const SENSITIVITY_RANK: Record<SensitivityLevel, number> = {
+  PUBLIC: 0, INTERNAL: 1, PERSONAL: 2, CONFIDENTIAL: 3, RESTRICTED: 4,
+};
 
 /**
  * Derive severity for a skill/code threat based on its confidence score.
@@ -211,45 +223,22 @@ function scanParsed(
 
   const findings: SkillThreatFinding[] = [];
 
+  // The frontmatter of a skill or hook is scanned as written, beside the body.
+  const { frontmatter } = parsed;
+  const parts = frontmatter ? [parsed.content, frontmatter] : [parsed.content];
+
   // 1. Firewall analysis — treat skill files as untrusted (trust 0.3)
   const source: DefenceSource = { type: 'file', identifier: parsed.name };
-  const firewall = analyzeFirewall(
-    parsed.content,
-    parsed.name,
-    source,
-    0.3,
-    config,
-  );
+  const analyses = parts.map((text) => analyzeFirewall(text, parsed.name, source, 0.3, config));
+  const firewall = analyses.reduce((a, b) => (FIREWALL_RANK[b.result] > FIREWALL_RANK[a.result] ? b : a));
 
   // 2. Sensitivity classification
-  const sensitivity = classifySensitivity(parsed.content, parsed.name);
+  const sensitivity = parts
+    .map((text) => classifySensitivity(text, parsed.name))
+    .reduce((a, b) => (SENSITIVITY_RANK[b.level] > SENSITIVITY_RANK[a.level] ? b : a));
 
   // 3. Collect findings from firewall threat indicators
-  if (firewall.result === 'BLOCK' || firewall.result === 'QUARANTINE') {
-    for (const indicator of firewall.threatIndicators) {
-      const severity = deriveFirewallSeverity(firewall.result, indicator);
-      const finding: SkillThreatFinding = {
-        pattern: indicator,
-        severity,
-        description: descriptionFor(indicator),
-      };
-
-      if (includeContent && firewall.blockedPatterns.length > 0) {
-        finding.matchedText = truncate(firewall.blockedPatterns[0], 80);
-      }
-
-      findings.push(finding);
-    }
-
-    // If firewall blocked/quarantined but reported no specific indicators
-    if (firewall.threatIndicators.length === 0) {
-      findings.push({
-        pattern: 'instruction_injection',
-        severity: firewall.result === 'BLOCK' ? 'high' : 'medium',
-        description: firewall.reason,
-      });
-    }
-  }
+  for (const analysis of analyses) addFirewallFindings(findings, analysis, includeContent);
 
   // 4. Skill-specific threat detection
   const skillResult = detectSkillThreats(parsed.content);
@@ -261,8 +250,10 @@ function scanParsed(
     addSkillFindings(findings, codeResult, parsed.content, includeContent);
   }
 
-  // 6. Scan metadata values if present
-  if (parsed.metadata && Object.keys(parsed.metadata).length > 0) {
+  // 6. Scan the frontmatter, or the metadata values of the other formats
+  if (frontmatter) {
+    addSkillFindings(findings, detectSkillThreats(frontmatter), frontmatter, includeContent);
+  } else if (parsed.metadata && Object.keys(parsed.metadata).length > 0) {
     try {
       const metadataStr = JSON.stringify(parsed.metadata);
       const metaResult = detectSkillThreats(metadataStr);
@@ -270,6 +261,27 @@ function scanParsed(
     } catch {
       // JSON.stringify failed — skip metadata scan
     }
+  }
+
+  //    Setup-time script instructions, over the whole file.
+  const isSkillFile = parsed.isSkillFile ?? (parsed.format === 'skill-md' || parsed.format === 'hook-md');
+  const installTime = detectInstallTimeExec(parsed.raw, !isSkillFile);
+  if (installTime) {
+    findings.push({
+      pattern: INSTALL_TIME_EXEC,
+      severity: 'high',
+      description: descriptionFor(INSTALL_TIME_EXEC),
+      ...(includeContent && { matchedText: truncate(findSnippetForThreat(installTime, INSTALL_TIME_EXEC) ?? installTime, 80) }),
+    });
+  }
+
+  //    Data that is not text was only read in part.
+  if (parsed.notText) {
+    findings.push({
+      pattern: SCAN_INCOMPLETE,
+      severity: 'high',
+      description: 'The file holds data that is not text, so only a part of it could be scanned',
+    });
   }
 
   // 7. Flag RESTRICTED sensitivity content
@@ -313,6 +325,40 @@ function scanParsed(
     firewall,
     sensitivity,
   };
+}
+
+/**
+ * Add findings from the firewall's threat indicators into the findings array.
+ */
+function addFirewallFindings(
+  findings: SkillThreatFinding[],
+  firewall: FirewallAnalysis,
+  includeContent: boolean,
+): void {
+  if (firewall.result !== 'BLOCK' && firewall.result !== 'QUARANTINE') return;
+
+  for (const indicator of firewall.threatIndicators) {
+    const finding: SkillThreatFinding = {
+      pattern: indicator,
+      severity: deriveFirewallSeverity(firewall.result, indicator),
+      description: descriptionFor(indicator),
+    };
+
+    if (includeContent && firewall.blockedPatterns.length > 0) {
+      finding.matchedText = truncate(firewall.blockedPatterns[0], 80);
+    }
+
+    findings.push(finding);
+  }
+
+  // If firewall blocked/quarantined but reported no specific indicators
+  if (firewall.threatIndicators.length === 0) {
+    findings.push({
+      pattern: 'instruction_injection',
+      severity: firewall.result === 'BLOCK' ? 'high' : 'medium',
+      description: firewall.reason,
+    });
+  }
 }
 
 /**
@@ -362,6 +408,7 @@ function findSnippetForThreat(content: string, threat: string): string | null {
     agent_manipulation: ['ignore', 'bypass', 'disable', 'override', 'skip'],
     agent_config_tamper: ['_BASE_URL', '_API_BASE', '_PROXY', 'settings.json', 'config.toml', 'mcp.json', 'mcpServers', 'approval', 'sandbox'],
     stealth_instruction: ['<!--', '---'],
+    [INSTALL_TIME_EXEC]: ['install', 'load', 'activat', 'enabl', 'add', 'first', 'before', 'run', 'execute'],
     dangerous_require: ['child_process', 'require', 'import'],
     dangerous_calls: ['eval', 'exec', 'spawn', 'Function'],
     filesystem_access: ['readFile', 'writeFile', '.env', '.key'],
@@ -437,6 +484,48 @@ function generateSummary(
   return `${name}: ${findings.length} finding(s) (${parts.join(', ')}) — ${riskLabel}`;
 }
 
+/**
+ * The result when nothing was scanned. A missing file is not a threat; any
+ * other failure is unsafe until the file has been scanned.
+ */
+function notScannedResult(
+  name: string,
+  format: SkillFormat,
+  notScanned: 'missing' | 'failed',
+  detail: string,
+): SkillScanResult {
+  const failed = notScanned === 'failed';
+  const reason = failed
+    ? `scan failed, the file could not be scanned (${detail})`
+    : 'file not found, nothing was scanned';
+  return {
+    safe: !failed,
+    skillName: name,
+    format,
+    findings: failed
+      ? [{ pattern: SCAN_INCOMPLETE, severity: 'high', description: descriptionFor(SCAN_INCOMPLETE) }]
+      : [],
+    riskLevel: failed ? 'high' : 'safe',
+    summary: `${name}: ${reason}`,
+    scanDurationMs: 0,
+    densityCapped: false,
+    firewall: {
+      result: failed ? 'QUARANTINE' : 'ALLOW',
+      reason: `Not scanned: ${reason}`,
+      threatIndicators: failed ? ['pipeline_error'] : [],
+      anomalyScore: 0,
+      blockedPatterns: [],
+    },
+    sensitivity: {
+      level: 'PUBLIC',
+      confidence: 0,
+      detectedPatterns: [],
+      redactionRequired: false,
+    },
+    notScanned,
+  };
+}
+
 // ── Public API ───────────────────────────────────────────────────────────────
 
 /**
@@ -445,7 +534,7 @@ function generateSummary(
  * Reads the file, auto-detects its format, and runs the full defence pipeline
  * plus skill-specific pattern detection.
  *
- * Never throws — returns safe defaults if the file cannot be read.
+ * Never throws. A file that cannot be read is reported as not scanned.
  */
 export function scanSkill(
   filePath: string,
@@ -453,34 +542,13 @@ export function scanSkill(
 ): SkillScanResult {
   try {
     const parsed = readSkillFile(filePath);
-    const result = scanParsed(parsed, options);
-    return result;
+    if (parsed.readError) {
+      const missing = parsed.readError === 'ENOENT';
+      return notScannedResult(parsed.name, parsed.format, missing ? 'missing' : 'failed', parsed.readError);
+    }
+    return scanParsed(parsed, options);
   } catch {
-    // Return a safe default on any unexpected error
-    const startTime = Date.now();
-    return {
-      safe: true,
-      skillName: filePath,
-      format: 'unknown',
-      findings: [],
-      riskLevel: 'safe',
-      summary: `${filePath}: scan failed — could not read file`,
-      scanDurationMs: Date.now() - startTime,
-      densityCapped: false,
-      firewall: {
-        result: 'ALLOW',
-        reason: 'Scan failed — file unreadable',
-        threatIndicators: [],
-        anomalyScore: 0,
-        blockedPatterns: [],
-      },
-      sensitivity: {
-        level: 'PUBLIC',
-        confidence: 0,
-        detectedPatterns: [],
-        redactionRequired: false,
-      },
-    };
+    return notScannedResult(String(filePath), 'unknown', 'failed', 'unexpected error');
   }
 }
 
@@ -510,34 +578,11 @@ export function scanSkillContent(
     } else if (parsed.name === 'unknown') {
       parsed.name = 'inline';
     }
+    // Without a given format, the file name decides before the look of the text.
+    if (!format && name && ['skill-md', 'hook-md'].includes(detectFormat(name))) parsed.isSkillFile = true;
 
     return scanParsed(parsed, options);
   } catch {
-    // Return a safe default on any unexpected error
-    const effectiveName = name ?? 'inline';
-    const startTime = Date.now();
-    return {
-      safe: true,
-      skillName: effectiveName,
-      format: format ?? 'unknown',
-      findings: [],
-      riskLevel: 'safe',
-      summary: `${effectiveName}: scan failed — unexpected error`,
-      scanDurationMs: Date.now() - startTime,
-      densityCapped: false,
-      firewall: {
-        result: 'ALLOW',
-        reason: 'Scan failed — unexpected error',
-        threatIndicators: [],
-        anomalyScore: 0,
-        blockedPatterns: [],
-      },
-      sensitivity: {
-        level: 'PUBLIC',
-        confidence: 0,
-        detectedPatterns: [],
-        redactionRequired: false,
-      },
-    };
+    return notScannedResult(name ?? 'inline', format ?? 'unknown', 'failed', 'unexpected error');
   }
 }
