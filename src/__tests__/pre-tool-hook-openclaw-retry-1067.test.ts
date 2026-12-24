@@ -41,7 +41,7 @@ type Fingerprint = { tool: string; cwd: string; hash: string; exactDigest: strin
 type Spend = { origin: { tool: string; cwd: string }; hash: string; exactDigest: string };
 type Evidence = { fingerprint?: Fingerprint; spend?: Spend };
 
-it('#1067 retains the exact OpenClaw bridge retry identity in the same and resumed sessions', () => {
+it('#1067 projects the OpenClaw bridge tool name but binds the exact call, in the same and resumed sessions', () => {
   const fixture = realpathSync(mkdtempSync(join(tmpdir(), 'sc-hook-retry-1067-')));
   try {
     const config = join(fixture, '.shieldcortex');
@@ -116,16 +116,18 @@ it('#1067 retains the exact OpenClaw bridge retry identity in the same and resum
 
     const call = { hash: hashToolCall(tool, input), exactDigest: exactCallDigest(tool, input) };
     for (const { spend, fingerprint } of [original, same, resumed]) {
-      expect(spend).toMatchObject({ ...call, origin: { cwd: fixture, tool } });
+      expect(spend).toMatchObject({ ...call, origin: { cwd: fixture, tool: 'tool' } });
       expect(fingerprint).toMatchObject({ ...call, cwd: fixture });
     }
-    // The fingerprint for an operator's approval must name the exact bridge,
-    // not a display label. Session labels are diagnostic, not approval proof.
+    // Both the spend origin and the stored name use the projected label 'tool'
+    // (#1214). The exact bridge name stays bound through the hash and exact
+    // digest checked above.
+    // Session labels are diagnostic, not approval proof.
     expect({
       original: original.fingerprint.tool,
       sameSession: same.fingerprint.tool,
       resumed: resumed.fingerprint.tool,
-    }).toEqual({ original: tool, sameSession: tool, resumed: tool });
+    }).toEqual({ original: 'tool', sameSession: 'tool', resumed: 'tool' });
 
     const unknown = runHook('unknown', 'fixture-session-1', 'LocalFixtureTool');
     expect(unknown.fingerprint.tool).toBe('tool');
