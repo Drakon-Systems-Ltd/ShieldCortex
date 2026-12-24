@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Cloud memory sync: delete notices are sent with a fixed text.** A notice about a deleted memory is sent with `[Deleted memory]` as title and text. It carries the memory's ids, type, category, project, scope and timestamps, and nothing from its title, content, tags, source or metadata. Before it sends a notice, this version checks whether the memory is stored locally. It does not send the notice if it is, or if the check cannot be made. When memories are deleted as part of a larger change, such as a bulk delete or a merge, their notices are not sent directly. They wait in the retry queue, which can send them once that change is saved, after the same check.
+
 ## [5.30.0] - 2026-12-24
 
 Minor release on 5.29.0: the upgrade adds one local database table and two triggers, and a bulk Cloud sync of the quarantine list may hold more memory-file rows than before. No configuration change, no stored row is changed by the upgrade, and Action Guard stays off by default.

@@ -9,6 +9,7 @@ import {
   shouldSyncProject,
   updateLastSyncAt,
 } from './config.js';
+import { isMemoryStoredLocally, recordToSend } from './delete-notice.js';
 import { enqueueFailedMemorySync, enqueueMemoryOutbox } from './sync-queue.js';
 import {
   emptySendFailureTally,
@@ -86,7 +87,7 @@ function rowToSyncRecord(row: Record<string, unknown>): SyncedMemoryRecord {
 
 function buildEnvelope(records: SyncedMemoryRecord[]): MemorySyncEnvelope {
   return {
-    memories: records,
+    memories: records.map((record) => recordToSend(record)),
     device: {
       device_id: getDeviceId(),
       device_name: getDeviceName(),
@@ -231,12 +232,23 @@ export function writeMemorySyncOutbox(
 /**
  * #409 — after the mutation transaction commits, attempt immediate dispatch.
  * On failure the outbox row remains pending for processRetryQueue (#408).
+ * Before a delete notice is sent, the memory is looked up locally. If it is
+ * stored, or the look-up fails, nothing is sent and the row is left to the
+ * retry pass. So is the row of a delete inside a caller's transaction, which is
+ * not committed yet: the row is committed or rolled back with it.
  * Never throws into the store path.
  */
 export function dispatchMemoryOutboxBestEffort(
   record: SyncedMemoryRecord,
   deliveryKey?: string,
 ): void {
+  if (record.deleted_at) {
+    try {
+      if (getDatabase().inTransaction || isMemoryStoredLocally(record.external_id)) return;
+    } catch {
+      return;
+    }
+  }
   const envelope = buildEnvelope([record]);
   postEnvelope(envelope).then((outcome) => {
     noteLiveDispatchOutcome(outcome);

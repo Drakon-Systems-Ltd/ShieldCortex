@@ -10,6 +10,7 @@ import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import { getDatabase } from '../database/init.js';
 import { getCloudConfig, getDeviceId, getDeviceName, updateLastSyncAt } from './config.js';
+import { isMemoryStoredLocally, recordToSend } from './delete-notice.js';
 
 export interface SyncEntry {
   source_type: string;
@@ -436,7 +437,7 @@ function buildRetryRequest(payloadText: string): { path: string; body: string } 
           device_name: payload.entry.device_name,
           platform: payload.entry.platform,
         },
-        memories: [payload.entry.record],
+        memories: [recordToSend(payload.entry.record)],
       }),
     };
   }
@@ -456,6 +457,17 @@ function buildRetryRequest(payloadText: string): { path: string; body: string } 
   }
 
   throw new Error('Unsupported sync queue payload');
+}
+
+/** External id of the memory a queued delete notice is about; null for any other payload. */
+function deleteNoticeTarget(payloadText: string): string | null {
+  const parsed = JSON.parse(payloadText) as {
+    kind?: unknown;
+    entry?: { record?: { deleted_at?: unknown; external_id?: unknown } | null } | null;
+  } | null;
+  const record = parsed?.kind === 'memory' ? parsed.entry?.record : null;
+  if (!record || typeof record.deleted_at !== 'string' || !record.deleted_at) return null;
+  return typeof record.external_id === 'string' ? record.external_id : null;
 }
 
 /** Cap on transient backoff. A single offline laptop shouldn't wait more than
@@ -640,6 +652,23 @@ function scheduleRetryClaimed(
   return info.changes === 1;
 }
 
+/**
+ * Remove a claimed delete notice if its memory is stored locally. One statement,
+ * so the memory cannot disappear between the check and the removal.
+ */
+function removeNoticeOfStoredMemory(id: number, leaseToken: string, externalId: string): boolean {
+  const info = getDatabase().prepare(`
+    DELETE FROM sync_queue
+    WHERE id = ? AND lease_token = ? AND status = 'pending'
+      AND EXISTS (SELECT 1 FROM memories WHERE uuid = ?)
+  `).run(id, leaseToken, externalId);
+  return info.changes === 1;
+}
+
+/**
+ * A claimed delete notice whose memory is stored locally is removed, not sent. It
+ * counts as processed only.
+ */
 export async function processRetryQueue(options: ProcessRetryOptions = {}): Promise<SyncQueueResult> {
   const db = getDatabase();
   const config = getCloudConfig();
@@ -678,6 +707,13 @@ export async function processRetryQueue(options: ProcessRetryOptions = {}): Prom
     const newAttempts = row.attempts + 1;
 
     try {
+      const noticeTarget = deleteNoticeTarget(row.payload);
+      if (noticeTarget !== null) {
+        if (removeNoticeOfStoredMemory(row.id, row.leaseToken, noticeTarget)) continue;
+        // Stored but not removed: the claim was lost, or the memory came back just now.
+        if (isMemoryStoredLocally(noticeTarget)) continue;
+      }
+
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 10_000);
       const request = buildRetryRequest(row.payload);
