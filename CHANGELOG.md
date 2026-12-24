@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **`shieldcortex doctor` stays plain when colour is off.** With `NO_COLOR` set, or when the report is sent to a file, the report and its closing line no longer print colour codes. The checks are the same, and Action Guard is unchanged.
+
 ## [5.29.0] - 2026-12-23
 
 Minor release on 5.28.0: with Action Guard on, some calls that name many scripts may be asked about or blocked where they were not before. No configuration change, no extra steps to upgrade, and Action Guard stays off by default.
