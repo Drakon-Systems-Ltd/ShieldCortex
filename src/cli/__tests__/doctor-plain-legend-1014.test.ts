@@ -33,8 +33,8 @@ const GUARD_OFF = '  Guard off: no block setting was found for Claude Code or Op
 const GUARD_ON = '  Guard on: Action Guard is set to block dangerous calls.';
 const GUARD_MIXED = '  Guard mixed: Action Guard is not the same everywhere on this host.';
 const OFF = '  off: Action Guard is not switched on for that tool.';
-const OBSERVE = "  observe-only: OpenClaw's plugin settings turn blocking off; it may still warn.";
-const ENFORCING = "  enforcing: that tool's own settings do not stop Action Guard blocking.";
+const OBSERVE = "  observe-only: OpenClaw's plugin settings turn blocking off, unless locked on.";
+const ENFORCING = '  enforcing: the guard settings doctor read for that tool allow blocking.';
 const ADVISORY = '  advisory: Claude Code only warns, except for the worst calls and guard changes.';
 const UNKNOWN = '  unknown: doctor cannot confirm the signed settings yet. It does not mean off.';
 
@@ -55,6 +55,11 @@ describe('#1014 HOSTS legend, default output: only the words this run shows', ()
     ['advisory', watch, [ADVISORY, CLOSING]],
     ['advisory + observe-only (#1122)', { ...watch, openclaw: 'observe-only' }, [ADVISORY, OBSERVE, CLOSING]],
     ['on + enforcing', { ...enforce, openclaw: 'enforcing' }, [GUARD_ON, ENFORCING, CLOSING]],
+    ['on, but only once ready', { ...enforce, postureMismatch: false, postureNodeReference: 'enforce-when-ready' },
+      ['  Guard on: set to block dangerous calls once its readiness checks pass.', ENFORCING, CLOSING]],
+    ['on by policy lock + observe-only',
+      { ...enforce, openclaw: 'observe-only', postureMismatch: false, postureNodeReference: 'enforce' },
+      [GUARD_ON, ENFORCING, OBSERVE, CLOSING]],
     ['mixed + enforcing + off', { ...enforce, openclaw: 'off' }, [GUARD_MIXED, ENFORCING, OFF, CLOSING]],
     ['mixed + off + observe-only', { ...base, claudeWired: true, openclaw: 'observe-only', postureMismatch: true },
       [GUARD_MIXED, OFF, OBSERVE, CLOSING]],
@@ -106,6 +111,11 @@ describe('#1014 failed checks named beside the exit line', () => {
       reference: null, hermesTighter: false, hermesLooser: false, nodeMismatch: true, nodeReference: null,
       signedRaiseTurnsPlaneUp: false,
     };
+    // An untrusted signed config may be tampering: never "on purpose".
+    const untrusted = failedCheckLines([checkGuardPosture({ report: { ...report, signed: null, integrity: 'tampered' } })], 200);
+    expect(untrusted.join('\n')).not.toMatch(/on purpose|decide/);
+    expect(untrusted[1]).toMatch(/^  Next: .*resolve the `Action guard config integrity` row first\.$/);
+
     const checked = checkGuardPosture({ report });
     expect(checked.status).toBe('fail');
     const text = failedCheckLines([checked], 200).join('\n');
@@ -117,12 +127,12 @@ describe('#1014 failed checks named beside the exit line', () => {
     expect(text).not.toMatch(/action-guard-enable|action-guard-enforce|iron-dome activate|protect/);
   });
 
-  it('prints a short fix whole, and points at FAILURES for a long or missing one', () => {
+  it('quotes a fix whole however long it is, and points at FAILURES only without one', () => {
     expect(failedCheckLines([fail('Skill', { fix: 'Run `shieldcortex repair`.' })], 200)).toEqual([
       'Failed: Skill.', '  Next: Run `shieldcortex repair`.',
     ]);
-    const pointer = '  Next: follow the steps for this check under FAILURES above.';
-    expect(failedCheckLines([fail('A', { fix: 'x '.repeat(200) })], 200)).toEqual(['Failed: A.', pointer]);
+    const long = `Do not run \`shieldcortex config\`. ${'Review the file. '.repeat(20)}`.trim();
+    expect(failedCheckLines([fail('A', { fix: long })], 60).join(' ').replace(/\s+/g, ' ')).toBe(`Failed: A. Next: ${long}`);
     expect(failedCheckLines([fail('B')], 200)).toEqual(['Failed: B.', '  Next: see the reason for this check under FAILURES above.']);
   });
 

@@ -5370,14 +5370,19 @@ export function checkGuardPosture(
     return { ...row, fix: opts.pluginOffFix };
   }
   if (row.status === 'fail') {
-    // #1037: the next step only reads the postures; it never picks one.
+    // #1037: the next step only reads the postures; it never picks one. With no
+    // trusted signed config the difference may be tampering, so it is never
+    // called deliberate and the integrity row comes first.
+    const what = 'Action Guard is not the same everywhere on this host.';
     return {
       ...row,
-      failNote: {
-        what: 'Action Guard is not the same everywhere on this host.',
-        next: 'run `shieldcortex guard posture` to see the setting for each tool, then decide which you want.',
-        mayBeDeliberate: true,
-      },
+      failNote: report.signed === null
+        ? { what, next: 'doctor cannot trust the signed config, so resolve the `Action guard config integrity` row first.' }
+        : {
+            what,
+            next: 'run `shieldcortex guard posture` to see the setting for each tool, then decide which you want.',
+            mayBeDeliberate: true,
+          },
     };
   }
   return row;

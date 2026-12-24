@@ -479,12 +479,12 @@ const SHORT_HEADLINE_LEGEND: Partial<Record<GuardHeadline, string>> = {
  * `enforcing` says no more than the row proves: an OpenClaw row reads only its
  * plugin entry, so it can say `enforcing` under a `Guard off` header.
  * `observe-only` covers a warning guard and a disabled one (#651, #1122), so
- * it never says the plugin is off.
+ * it never says the plugin is off; a policy lock overrides that entry.
  */
 const SHORT_WORD_LEGEND: Record<string, string> = {
-  enforcing: "  enforcing: that tool's own settings do not stop Action Guard blocking.",
+  enforcing: "  enforcing: the guard settings doctor read for that tool allow blocking.",
   advisory: '  advisory: Claude Code only warns, except for the worst calls and guard changes.',
-  'observe-only': "  observe-only: OpenClaw's plugin settings turn blocking off; it may still warn.",
+  'observe-only': "  observe-only: OpenClaw's plugin settings turn blocking off, unless locked on.",
   off: '  off: Action Guard is not switched on for that tool.',
   unknown: '  unknown: doctor cannot confirm the signed settings yet. It does not mean off.',
 };
@@ -494,8 +494,11 @@ const SHORT_WORD_LEGEND: Record<string, string> = {
  * the header, Claude Code's word, OpenClaw's word and the closing line. An
  * `advisory` or `unknown` header shares the line of the same row word.
  */
-function shortGateLegend(headline: GuardHeadline, words: readonly string[]): string[] {
-  const head = SHORT_HEADLINE_LEGEND[headline] ?? SHORT_WORD_LEGEND[headline];
+function shortGateLegend(headline: GuardHeadline, words: readonly string[], planes?: HostGatePlanes): string[] {
+  // Enforce-when-ready only logs ordinary dangerous calls until it is ready.
+  const head = headline === 'on' && planes?.postureNodeReference === 'enforce-when-ready'
+    ? '  Guard on: set to block dangerous calls once its readiness checks pass.'
+    : SHORT_HEADLINE_LEGEND[headline] ?? SHORT_WORD_LEGEND[headline];
   return [...new Set([
     head,
     ...words.map((w) => SHORT_WORD_LEGEND[w]),
@@ -534,7 +537,7 @@ export function formatHostTable(
   const words = table.rows.map((r) => rowGatePosture(r, planes)).filter((w) => w !== undefined);
   if (words.length > 0) {
     lines.push('');
-    lines.push(...(opts.verbose ? HOST_TABLE_GATE_LEGEND : shortGateLegend(headline, words)));
+    lines.push(...(opts.verbose ? HOST_TABLE_GATE_LEGEND : shortGateLegend(headline, words, planes)));
   }
   const todo = presentUnwired(table);
   if (todo.length > 0) {
