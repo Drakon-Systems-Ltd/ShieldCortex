@@ -19,7 +19,8 @@ npm run build:ts
 The script runs the built CLI as a user would and prints `[PASS]` or `[FAIL]` per
 step: version, help, doctor, a text scan, a safe and a malicious test skill, saving
 and reading a note, the audit ledger, and Iron Dome. Exit code 0 means all passed,
-1 means a step failed, 2 means it could not start.
+1 means a step failed, 2 means it could not start. It needs GNU `timeout`; on macOS
+run `brew install coreutils` first.
 
 It does not cover the dashboard, the agent hooks, the OpenClaw or Hermes plugins,
 or the cloud sync.
@@ -34,11 +35,13 @@ The script proves the basics still work. It does not prove your change works.
 - For a hook change, run the built hook as its own process and check that its effect
   really happened, such as a row in the audit log.
 
-Use the same isolation as the script, with a new folder as `HOME`:
+Use the same isolation as the script: a new folder as `HOME` and as the working
+directory. From the repo root:
 
 ```bash
-H="$(mktemp -d)"
-env -i PATH="$PATH" HOME="$H" node dist/index.js <command>
+H="$(mktemp -d)"; CLI="$PWD/dist/index.js"
+(cd "$H" && env -i PATH="$PATH" HOME="$H" NO_COLOR=1 SHIELDCORTEX_SKIP_EMBEDDINGS=1 \
+  npm_config_update_notifier=false node "$CLI" <command>)
 ```
 
 ## 3. Run the checks your change needs

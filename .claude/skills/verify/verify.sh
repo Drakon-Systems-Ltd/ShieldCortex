@@ -2,6 +2,9 @@
 # Runs the built CLI the way a user would, in a throwaway home folder.
 # Usage, from the repo root after `npm run build:ts`: .claude/skills/verify/verify.sh
 set -uo pipefail
+# Stock macOS has no `timeout`. Homebrew coreutils installs it as `gtimeout`.
+TIMEOUT="$(command -v timeout || command -v gtimeout)" || {
+  echo "Missing tool: timeout (GNU coreutils). On macOS run: brew install coreutils"; exit 2; }
 ROOT="$(git rev-parse --show-toplevel)" || exit 2
 CLI="$ROOT/dist/index.js"
 [ -f "$CLI" ] || { echo "No dist/index.js. Run: npm run build:ts"; exit 2; }
@@ -12,15 +15,17 @@ echo "Throwaway home (left in place for inspection): $T"
 fails=0
 
 # Runs node in a fresh environment: no real home, no tokens, no agent variables.
+# The CLI calls npm, so npm's own update check is switched off too.
 run_node() {
-  (cd "$T/work" && timeout 100 env -i PATH="$PATH" HOME="$T/home" NO_COLOR=1 \
-    SHIELDCORTEX_SKIP_EMBEDDINGS=1 node "$@")
+  (cd "$T/work" && "$TIMEOUT" 100 env -i PATH="$PATH" HOME="$T/home" NO_COLOR=1 \
+    SHIELDCORTEX_SKIP_EMBEDDINGS=1 npm_config_update_notifier=false node "$@")
 }
 
 # check <name> <expected exit code> <text that must appear> <args...>
-# Text starting with "line:" must match a whole line. Colours and extra spaces are ignored.
+# Text matches whole words, so "0 fail" does not match "10 fail". Text starting with
+# "line:" must match a whole line. Colours and extra spaces are ignored.
 check() {
-  local name="$1" want="$2" text="$3" code match=-qF; shift 3
+  local name="$1" want="$2" text="$3" code match=-qwF; shift 3
   case "$text" in line:*) text="${text#line:}"; match=-qxF ;; esac
   run_node "$CLI" "$@" >"$T/out" 2>&1
   code=$?
@@ -36,7 +41,7 @@ check() {
 
 VERSION="$(run_node -e 'const v = require(process.argv[1]).version; if (!v) process.exit(1); console.log(v)' \
   "$ROOT/package.json")" && [ -n "$VERSION" ] || { echo "Could not read the version from package.json"; exit 2; }
-check "version matches package.json"   0 "$VERSION"            --version
+check "version matches package.json"   0 "line:$VERSION"       --version
 check "help lists commands"            0 "COMMANDS"            --help
 check "doctor finds no failures"       0 "0 fail"              doctor
 check "plain text is allowed"          0 "ALLOW"               scan "The meeting is at 3pm on Tuesday."
