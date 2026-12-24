@@ -471,13 +471,14 @@ export const HOST_TABLE_GATE_LEGEND: readonly string[] = [
 
 const SHORT_HEADLINE_LEGEND: Partial<Record<GuardHeadline, string>> = {
   on: '  Guard on: Action Guard is set to block dangerous calls.',
-  off: '  Guard off: no block setting was found for Claude Code or OpenClaw.',
+  off: "  Guard off: overall, not set to block. A tool's own setting can still differ.",
   mixed: '  Guard mixed: Action Guard is not the same everywhere on this host.',
 };
 
 /**
  * `enforcing` says no more than the row proves: an OpenClaw row reads only its
- * plugin entry, so it can say `enforcing` under a `Guard off` header.
+ * plugin entry, so it can say `enforcing` under a `Guard off` header. That
+ * header line therefore gives the overall result only, not any tool's settings.
  * `observe-only` covers a warning guard and a disabled one (#651, #1122), so
  * it never says the plugin is off; a policy lock overrides that entry.
  */

@@ -44,7 +44,10 @@ export function nextCommandForFailures(displayRows: readonly DoctorReportItem[])
     ?? 'shieldcortex doctor --verbose';
 }
 
-/** Failed checks given their own lines beside the exit line; the rest are listed by name. */
+/**
+ * Failed checks given their own lines beside the exit line; the rest are listed
+ * by name, except one marked `mayBeDeliberate`, which always keeps its lines.
+ */
 const NAMED_FAILURES = 3;
 
 /**
@@ -56,8 +59,10 @@ const NAMED_FAILURES = 3;
 export function failedCheckLines(displayRows: readonly DoctorReportItem[], width: number): string[] {
   const w = clampWidth(width);
   const fails = displayRows.filter((r) => r.status === 'fail');
+  const inFull = (r: DoctorReportItem, i: number): boolean =>
+    i < NAMED_FAILURES || r.failNote?.mayBeDeliberate === true;
   const lines: string[] = [];
-  for (const r of fails.slice(0, NAMED_FAILURES)) {
+  for (const r of fails.filter(inFull)) {
     const fix = r.fix?.replace(/\s+/g, ' ').trim();
     const next = r.failNote?.next
       ?? (fix || 'see the reason for this check under FAILURES above.');
@@ -67,7 +72,7 @@ export function failedCheckLines(displayRows: readonly DoctorReportItem[], width
     }
     lines.push(...wrapLine(`Next: ${next}`, w, 2, 2));
   }
-  const rest = fails.slice(NAMED_FAILURES).map((r) => r.label);
+  const rest = fails.filter((r, i) => !inFull(r, i)).map((r) => r.label);
   if (rest.length > 0) lines.push(...wrapLine(`Also failed: ${rest.join(', ')}.`, w, 0, 2));
   return lines;
 }

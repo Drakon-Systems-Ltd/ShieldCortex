@@ -29,7 +29,7 @@ const watch: HostGatePlanes = { ...base, signedEnabled: true, claudeWired: true 
 const enforce: HostGatePlanes = { ...watch, signedEnforce: true };
 
 const CLOSING = '  These are settings, not a live test. More: shieldcortex doctor --verbose';
-const GUARD_OFF = '  Guard off: no block setting was found for Claude Code or OpenClaw.';
+const GUARD_OFF = "  Guard off: overall, not set to block. A tool's own setting can still differ.";
 const GUARD_ON = '  Guard on: Action Guard is set to block dangerous calls.';
 const GUARD_MIXED = '  Guard mixed: Action Guard is not the same everywhere on this host.';
 const OFF = '  off: Action Guard is not switched on for that tool.';
@@ -81,6 +81,17 @@ describe('#1014 HOSTS legend, default output: only the words this run shows', ()
         }
       }
     }
+  });
+
+  it('a Guard off header never denies the block setting an enforcing row shows', () => {
+    const lines = formatHostTable(table, '0.0.0', { ...base, openclaw: 'enforcing' });
+    expect(lines[0]).toMatch(/Guard off$/);
+    expect(lines.find((l) => l.startsWith('  OpenClaw'))).toMatch(/enforcing$/);
+    const off = lines.find((l) => l.startsWith('  Guard off:'));
+    // The header is the overall result; it makes no claim about a named tool.
+    expect(off).toMatch(/overall/);
+    expect(off).toMatch(/tool's own setting can still differ/);
+    expect(off).not.toMatch(/OpenClaw|Claude Code|\bno\b|found/);
   });
 
   it('--verbose prints the full legend and none of the short one', () => {
@@ -143,6 +154,20 @@ describe('#1014 failed checks named beside the exit line', () => {
     expect(lines.filter((l) => l.startsWith('Failed: '))).toHaveLength(3);
     expect(lines[lines.length - 1]).toBe('Also failed: Five.');
     expect(lines.join('\n')).not.toContain('Two');
+  });
+
+  it('a failure that may be on purpose keeps that line and its next step after three others', () => {
+    const rows = [
+      fail('One'), fail('Two'), fail('Three'), fail('Four'),
+      fail('Plugin', { fix: 'Run `x`.', failNote: { what: 'It is switched off.', mayBeDeliberate: true } }),
+      fail('Six'),
+    ];
+    expect(failedCheckLines(rows, 200).slice(6)).toEqual([
+      'Failed: Plugin. It is switched off.',
+      '  This may be on purpose; doctor cannot tell, and fails either way.',
+      '  Next: Run `x`.',
+      'Also failed: Four, Six.',
+    ]);
   });
 
   it('runDoctor passes --verbose to the legend, and prints the names only after a failed-check exit line', () => {
