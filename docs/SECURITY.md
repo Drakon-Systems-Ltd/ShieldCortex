@@ -10,7 +10,7 @@ What we defend, what we do not, and how to weigh a security trade-off in this co
 
 ## Who we do not defend against
 
-- Someone who can already run code as the same user on the machine.
+- Someone who can already run code as the same user on the machine. Hostile content that makes a gated agent cross an enforced boundary is still in scope.
 - A host where the control is off, watching only, or unable to deny. A miss there is not a bypass.
 - Bugs in upstream software. Report those upstream.
 
@@ -18,10 +18,12 @@ Do not add friction, prompts or complexity for threats on this second list.
 
 ## Rules
 
+These are requirements for changes, not claims about the current release.
+
 1. **Trust comes from the channel, not the claim.** Text that says it is the owner is still just text.
 2. **Fail as the docs promise.** If a check is meant to fail closed, it does. If it cannot run, say so. Never report an unread or unparsed input as clean.
 3. **Never relax a verdict because parsing was unsure.**
-4. **The guard protects itself.** A write to its config or hook registration is held. A plain read is not.
+4. **The guard protects itself.** A write to its config or hook registration is blocked or held, never only logged. A plain read is neither.
 5. **An approval covers one exact action, once.** It cannot be forged, replayed or stretched.
 6. **Keep memory scopes apart.** Changes to scoping need tests that prove isolation.
 7. **No secrets in output.** Not in logs, cards, errors, fixtures or sync.
