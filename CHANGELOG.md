@@ -9,6 +9,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 - **Cloud memory sync: delete notices are sent with a fixed text.** A notice about a deleted memory is sent with `[Deleted memory]` as title and text. It carries the memory's ids, type, category, project, scope and timestamps, and nothing from its title, content, tags, source or metadata. Before it sends a notice, this version checks whether the memory is stored locally. It does not send the notice if it is, or if the check cannot be made. When memories are deleted as part of a larger change, such as a bulk delete or a merge, their notices are not sent directly. They wait in the retry queue, which can send them once that change is saved, after the same check.
+- **Cloud retry queue: another attempt for delete notices.** With Cloud sync configured, the queue gives eligible failed delete notices another attempt with the fixed text, after the due rows that no other worker holds. The local check applies to them too. Temporary errors use the normal retry schedule. A final refusal ends the attempts.
 
 ## [5.30.0] - 2026-12-24
 

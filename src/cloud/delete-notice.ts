@@ -11,9 +11,9 @@ import type { SyncedMemoryRecord } from './memory-sync.js';
 export const DELETED_MEMORY_TEXT = '[Deleted memory]';
 
 /**
- * Whether a memory with this uuid is in the local table. A notice about such a
- * memory (restored or imported) must not be sent. Throws when the look-up
- * fails; callers then do not send.
+ * Whether a memory with this uuid is in the local table at the time of the check.
+ * A notice about such a memory (for example, one restored together with its uuid)
+ * must not be sent. Callers skip the send if it is present or if the check throws.
  */
 export function isMemoryStoredLocally(uuid: string): boolean {
   return getDatabase().prepare('SELECT 1 FROM memories WHERE uuid = ?').get(uuid) !== undefined;
@@ -43,7 +43,8 @@ export function buildDeleteNotice(fields: DeleteNoticeFields): SyncedMemoryRecor
     scope: fields.scope,
     transferable: false,
     trust_score: null,
-    // Policy is evaluated locally before send; do not re-emit sensitivity/source/metadata.
+    // Policy is applied locally when the notice is created; what is sent carries no
+    // sensitivity, source or metadata.
     sensitivity_level: null,
     source: null,
     metadata: {},
@@ -55,8 +56,9 @@ export function buildDeleteNotice(fields: DeleteNoticeFields): SyncedMemoryRecor
 }
 
 /**
- * The record that goes to Cloud. A record with `deleted_at` is sent as a delete
- * notice, whatever else is stored with it; any other record is sent as it is.
+ * The record that goes to Cloud. A record whose `deleted_at` is a non-empty string
+ * becomes a delete notice, whatever else is stored with it; any other record is
+ * unchanged.
  */
 export function recordToSend<T extends object>(record: T): T | SyncedMemoryRecord {
   const deletedAt = (record as { deleted_at?: unknown } | null | undefined)?.deleted_at;

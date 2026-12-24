@@ -232,10 +232,10 @@ export function writeMemorySyncOutbox(
 /**
  * #409 — after the mutation transaction commits, attempt immediate dispatch.
  * On failure the outbox row remains pending for processRetryQueue (#408).
- * Before a delete notice is sent, the memory is looked up locally. If it is
- * stored, or the look-up fails, nothing is sent and the row is left to the
- * retry pass. So is the row of a delete inside a caller's transaction, which is
- * not committed yet: the row is committed or rolled back with it.
+ * Inside a caller's transaction a delete notice is not sent: its outbox row is
+ * committed or rolled back with the delete. Otherwise the memory is looked up
+ * locally, and nothing is sent if it is stored or the look-up fails. Any queued
+ * row is left untouched.
  * Never throws into the store path.
  */
 export function dispatchMemoryOutboxBestEffort(
