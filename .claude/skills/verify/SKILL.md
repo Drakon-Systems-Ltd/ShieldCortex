@@ -16,27 +16,33 @@ npm run build:ts
 .claude/skills/verify/verify.sh
 ```
 
+`npm ci` and the build are ordinary setup, outside the script's isolation: npm uses
+your real home folder for its cache and logs.
+
 The script runs the built CLI as a user would and prints `[PASS]` or `[FAIL]` per
-step: version, help, doctor, a text scan, a safe and a malicious test skill, saving
-and reading a note, the audit ledger, and Iron Dome. Exit code 0 means all passed,
+step: version, help, a text scan, a safe and a malicious test skill, saving and
+reading a note, status, the audit ledger, and Iron Dome. Exit code 0 means all passed,
 1 means a step failed, 2 means it could not start. It needs GNU `timeout`; on macOS
 run `brew install coreutils` first.
 
 It does not cover the dashboard, the agent hooks, the OpenClaw or Hermes plugins,
-or the cloud sync.
+or the cloud sync. It also leaves out `doctor`, which always contacts localhost ports
+3001 and 3030 and so can reach a ShieldCortex service you are really running.
 
 ## 2. Exercise your own change
 
 The script proves the basics still work. It does not prove your change works.
 
 - Run the exact command your change affects, before and after, and compare the output.
+  If it is one of the commands listed under Safety, do this only in a disposable VM.
 - For a scanner or guard change, try one case that must be caught and one ordinary
   case that must not be.
 - For a hook change, run the built hook as its own process and check that its effect
   really happened, such as a row in the audit log.
 
 Use the same isolation as the script: a new folder as `HOME` and as the working
-directory. From the repo root:
+directory. This protects your home folder only. It does not contain a command that
+changes the machine or contacts a local service. From the repo root:
 
 ```bash
 H="$(mktemp -d)"; CLI="$PWD/dist/index.js"
@@ -60,9 +66,13 @@ CI runs the full suite on Linux and macOS. Code that touches files, links or
 
 ## Safety
 
-- Never test against your real home folder. Outside a throwaway `HOME`, don't run
-  `setup`, `install`, `uninstall`, `update`, `repair`, `protect` or `service`: they
-  change the machine.
+- Never test against your real home folder.
+- Never run a command that changes the machine on your own computer, whatever `HOME`
+  is set to: `setup`, `quickstart`, `install`, `migrate`, `uninstall`, `update`,
+  `repair`, `protect`, `service`, or anything else that installs, removes or starts
+  something. They can write system paths, global npm packages or services. Test them in
+  a disposable VM that holds nothing you need, and delete it afterwards.
+- Run `doctor` there too, or on a machine with nothing listening on ports 3001 and 3030.
 - Never switch off or loosen a guard to make a check pass.
 - This repository is public. Don't put details of an unfixed security problem in
   code, tests, commits or PR text. Follow [SECURITY.md](../../../SECURITY.md).

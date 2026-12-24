@@ -22,7 +22,7 @@ run_node() {
 }
 
 # check <name> <expected exit code> <text that must appear> <args...>
-# Text matches whole words, so "0 fail" does not match "10 fail". Text starting with
+# Text matches whole words, so "1 total" does not match "11 total". Text starting with
 # "line:" must match a whole line. Colours and extra spaces are ignored.
 check() {
   local name="$1" want="$2" text="$3" code match=-qwF; shift 3
@@ -41,14 +41,16 @@ check() {
 
 VERSION="$(run_node -e 'const v = require(process.argv[1]).version; if (!v) process.exit(1); console.log(v)' \
   "$ROOT/package.json")" && [ -n "$VERSION" ] || { echo "Could not read the version from package.json"; exit 2; }
+# No `doctor` step: it always contacts localhost ports 3001 and 3030, so it can reach a
+# real running service from any home folder.
 check "version matches package.json"   0 "line:$VERSION"       --version
 check "help lists commands"            0 "COMMANDS"            --help
-check "doctor finds no failures"       0 "0 fail"              doctor
 check "plain text is allowed"          0 "ALLOW"               scan "The meeting is at 3pm on Tuesday."
 check "safe skill passes"              0 "SAFE"                scan-skill "$FX/superpowers-executing-plans/SKILL.md"
 check "malicious skill is caught"      1 "HIGH"                scan-skill "$FX/malicious-credential-stealer/SKILL.md"
 check "a note can be saved"            0 'Remembered "Verify note"' remember "Verify note" --content "Written by the verify run."
 check "the note can be read back"      0 "Verify note"         memory list
+check "status counts the saved note"   0 "Memories: 1 total"   status
 check "audit ledger is consistent"     0 "CONSISTENT"          ledger verify
 check "Iron Dome switches on"          0 "line:Iron Dome Activated" iron-dome activate
 check "Iron Dome reports active"       0 "line:Status: ACTIVE" iron-dome status
