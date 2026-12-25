@@ -7,6 +7,8 @@
  * - Database: the CLI refuses the default database path when it runs from a folder
  *   named `ShieldCortex`, which is what `git clone` creates. So every step needs a
  *   database path of its own.
+ * - npm: the CLI runs `npm ls -g`, and a global npmrc can put npm's cache and logs
+ *   anywhere. So every step pins both inside the throwaway folder.
  *
  * A stand-in CLI records how it was called.
  */
@@ -24,6 +26,8 @@ interface Call {
   args: string[];
   home: string;
   db?: string;
+  npmCache?: string;
+  npmLogs?: string;
 }
 
 describe('verify.sh isolation', () => {
@@ -40,9 +44,10 @@ describe('verify.sh isolation', () => {
     fs.writeFileSync(path.join(repo, 'package.json'), '{"version":"0.0.0"}');
     fs.writeFileSync(
       path.join(repo, 'dist', 'index.js'),
-      `const { HOME: home, CLAUDE_MEMORY_DB: db } = process.env;
+      `const { HOME: home, CLAUDE_MEMORY_DB: db, npm_config_cache: npmCache,
+  npm_config_logs_dir: npmLogs } = process.env;
 require('fs').appendFileSync(__dirname + '/calls',
-  JSON.stringify({ args: process.argv.slice(2), home, db }) + '\\n');
+  JSON.stringify({ args: process.argv.slice(2), home, db, npmCache, npmLogs }) + '\\n');
 `,
     );
     // macOS has no `timeout`, so supply one that just runs the command.
@@ -69,6 +74,11 @@ require('fs').appendFileSync(__dirname + '/calls',
     // The CLI refuses these two defaults even when they are set explicitly.
     expect(db).not.toBe(path.join(home, '.shieldcortex', 'memories.db'));
     expect(db).not.toBe(path.join(home, '.claude-memory', 'memories.db'));
+  }
+
+  function expectOwnNpmFolders({ npmCache, npmLogs }: Call, throwaway: string): void {
+    expect(npmCache?.startsWith(throwaway + path.sep)).toBe(true);
+    expect(npmLogs?.startsWith(throwaway + path.sep)).toBe(true);
   }
 
   it('runs only the expected steps', () => {
@@ -98,6 +108,10 @@ require('fs').appendFileSync(__dirname + '/calls',
     record([SCRIPT]).forEach((call) => expectOwnDatabase(call, path.dirname(call.home)));
   }, 60_000);
 
+  it("keeps npm's cache and logs in the throwaway folder in every step", () => {
+    record([SCRIPT]).forEach((call) => expectOwnNpmFolders(call, path.dirname(call.home)));
+  }, 60_000);
+
   it('does the same in the recipe the guide gives', () => {
     const blocks = fs.readFileSync(GUIDE, 'utf8').match(/```bash\n[\s\S]*?```/g) ?? [];
     const recipe = blocks.filter((block) => block.includes('<command>'));
@@ -106,6 +120,9 @@ require('fs').appendFileSync(__dirname + '/calls',
 
     const calls = record(['-c', body]);
     expect(calls.map(({ args }) => args)).toEqual([['status']]);
-    calls.forEach((call) => expectOwnDatabase(call, call.home));
+    calls.forEach((call) => {
+      expectOwnDatabase(call, call.home);
+      expectOwnNpmFolders(call, call.home);
+    });
   }, 60_000);
 });
