@@ -580,6 +580,16 @@ export function parseDistillResponseText(text) {
   throw new Error('invalid-schema-shape');
 }
 
+/** The body of an HTTP answer. As above: the parser's own message would quote it. */
+async function readJsonBody(res) {
+  try {
+    return await res.json();
+  } catch (err) {
+    if (err?.name === 'SyntaxError') throw new Error('invalid-json');
+    throw err;
+  }
+}
+
 /**
  * Call OpenAI-compatible chat/completions or Anthropic messages.
  * @param {{ apiKey: string, baseUrl: string, model: string, source?: string }} provider
@@ -631,7 +641,7 @@ export async function callDistillProvider(provider, conversationText, opts = {})
       if (!res.ok) {
         throw new Error(`anthropic-http-${res.status}`);
       }
-      const body = await res.json();
+      const body = await readJsonBody(res);
       const text = Array.isArray(body?.content)
         ? body.content.map((c) => (c && c.text) || '').join('\n')
         : '';
@@ -660,7 +670,7 @@ export async function callDistillProvider(provider, conversationText, opts = {})
     if (!res.ok) {
       throw new Error(`openai-http-${res.status}`);
     }
-    const body = await res.json();
+    const body = await readJsonBody(res);
     const text = body?.choices?.[0]?.message?.content ?? '';
     return parseDistillResponseText(text);
   } finally {
