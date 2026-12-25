@@ -12,7 +12,7 @@ import {
 } from '../memory/store.js';
 import { calculateSalience, analyzeSalienceFactors, explainSalience } from '../memory/salience.js';
 import { MemoryCategory, MemoryType, MemoryPurpose, MemoryScope } from '../memory/types.js';
-import { isPaused } from '../api/control.js';
+import { isPausedNow } from '../api/control.js';
 import { formatErrorForMcp } from '../errors.js';
 import { resolveProject } from '../context/project-context.js';
 import { shouldFilterMemory } from '../memory/save-filter.js';
@@ -126,9 +126,10 @@ export async function executeRemember(input: RememberInput): Promise<{
       };
     }
 
-    // Asked first, and again before a similar memory is updated: Pause can be
-    // set while the search waits. `addMemory` asks for itself.
-    if (isPaused()) throw new MemoryPausedError();
+    // Asked first, and once more after the search: Pause can be set while the
+    // search waits, also by another process such as the dashboard. Both read the
+    // stored state, not the cached one.
+    if (isPausedNow()) throw new MemoryPausedError();
 
     // Resolve project (auto-detect if not provided)
     const resolvedProject = resolveProject(input.project);
@@ -163,6 +164,8 @@ export async function executeRemember(input: RememberInput): Promise<{
       project: resolvedProject ?? undefined,
       limit: 3,
     });
+    // Nothing from here to `addMemory` waits, so its own check works with this state.
+    if (isPausedNow()) throw new MemoryPausedError();
 
     // If a very similar memory exists, genuinely UPDATE it with the new
     // content rather than silently discarding the new write. The previous
@@ -172,7 +175,6 @@ export async function executeRemember(input: RememberInput): Promise<{
     if (existing.length > 0 && existing[0].relevanceScore > 0.9) {
       const existingMemory = existing[0].memory;
       const contentChanged = existingMemory.content !== content;
-      if (contentChanged && isPaused()) throw new MemoryPausedError();
       // SCN-010 M3: the update is an admission too. Under the agent flag the
       // re-scan runs the memory-directive screen; a hit fails closed exactly as
       // any other non-ALLOW update does (refused, not merged).

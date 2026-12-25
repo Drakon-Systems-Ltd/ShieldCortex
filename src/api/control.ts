@@ -166,6 +166,15 @@ export function isPaused(): boolean {
   return mode === 'paused' || mode === 'kill_switch';
 }
 
+/**
+ * The answer of `isPaused` from the row as it is now, not from the cache, so a
+ * Pause that another process has just set counts. The cache is fresh afterwards.
+ */
+export function isPausedNow(): boolean {
+  refreshControlState(true);
+  return isPaused();
+}
+
 export function pause(): void {
   refreshControlState(true); // see current row before the precedence check
   if (mode === 'kill_switch') return; // kill switch takes precedence
