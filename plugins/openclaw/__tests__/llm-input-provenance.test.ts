@@ -763,7 +763,7 @@ describe('L2 availability — degraded is reported, not silent', () => {
   it('counts the MCP fallback, which never had a local policy to ask', async () => {
     __setDefenceModuleForTest(null);
     __setRuntimeForTest({
-      callCortex: jest.fn(async (): Promise<string | null> => '**Clean:** Yes\n**Risk Level:** NONE'),
+      callCortex: jest.fn(async (): Promise<string | null> => '## Tool Response Scan: openclaw-realtime\n\n**Clean:** Yes'),
       isOpenClawAutoMemoryEnabled: () => false,
       loadShieldConfig: async () => ({}),
     });

@@ -2570,15 +2570,23 @@ async function saveMemory(args: Record<string, unknown>): Promise<SaveResult> {
 
 // ==================== REMOTE SCANNING ====================
 
-// Build the `{ clean, summary }` contract from the parsed MCP text response.
-// Kept identical to the historical regex parse so the fallback degrades to the
-// exact behaviour callers depended on before in-process scanning landed.
-function parseScanResponse(response: string): { clean: boolean; summary: string } {
-  const cleanMatch = response.match(/\*\*Clean:\*\*\s*(Yes|No)/i);
+/** The name the fallback scan is asked under; the report's header repeats it. */
+const FALLBACK_SCAN_NAME = "openclaw-realtime";
+
+// Build the `{ clean, summary }` contract from the text report of the MCP tool
+// `scan_tool_response`. The verdict is read at its place only: the header is the
+// first line, and the next line that is not blank is the verdict line. Lines
+// after that are never read as a verdict. Null when there is no verdict there.
+function parseScanResponse(response: string): { clean: boolean; summary: string } | null {
+  const [header, ...rest] = response.split("\n");
+  if (header !== `## Tool Response Scan: ${FALLBACK_SCAN_NAME}`) return null;
+  const verdict = rest.find((line) => line.trim() !== "");
+  if (verdict !== "**Clean:** Yes" && verdict !== "**Clean:** No") return null;
+
   const riskMatch = response.match(/\*\*Risk Level:\*\*\s*([A-Za-z]+)/i);
   const detectionsMatch = response.match(/\*\*Detections:\*\*\s*(\d+)/i);
 
-  const clean = cleanMatch ? /yes/i.test(cleanMatch[1]) : true;
+  const clean = verdict === "**Clean:** Yes";
   const risk = riskMatch?.[1] ?? "unknown";
   const detections = detectionsMatch?.[1];
   const summary = detections ? `${risk} (${detections} detections)` : risk;
@@ -2748,7 +2756,7 @@ export async function scanRealtimeContent(
   let response: string | null = null;
   try {
     response = await callCortex("scan_tool_response", {
-      toolName: "openclaw-realtime",
+      toolName: FALLBACK_SCAN_NAME,
       content: text,
       mode: "advisory",
     });
@@ -2757,7 +2765,10 @@ export async function scanRealtimeContent(
     return { clean: false, available: false, errored: true, error: `scan fallback failed: ${detail}`, summary: "scan unavailable", provenance };
   }
 
-  if (!response) {
+  // An answer without a verdict and an empty answer give the same result. The
+  // error text is fixed, so it cannot quote the answer.
+  const parsed = response ? parseScanResponse(response) : null;
+  if (!parsed) {
     return {
       clean: false,
       available: false,
@@ -2768,7 +2779,6 @@ export async function scanRealtimeContent(
     };
   }
 
-  const parsed = parseScanResponse(response);
   return { ...parsed, available: true, provenance };
 }
 
