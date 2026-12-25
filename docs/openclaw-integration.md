@@ -513,9 +513,10 @@ Auto-memory not saving:
 2. Check `~/.shieldcortex/config.json` for expected values
 3. Check plugin/hook logs for `shieldcortex` or `cortex-memory` messages. The
    hook and the plugin count a memory as saved only when the ShieldCortex server
-   confirms it, and they log how many were saved, held for review and not saved.
-   A memory that was not saved is logged with a code, never with its title or
-   text:
+   confirms it, and they log how many were saved, held for review, not saved and
+   refused before sending. The plugin shows no message in the chat: its results
+   are in the gateway log and the audit file. A memory that was not saved is
+   logged with a code, not with its title or text:
 
    | Code | Meaning |
    |------|---------|

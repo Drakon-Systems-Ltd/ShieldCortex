@@ -8,12 +8,12 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Changed
-- **`remember` says when a memory is held for review.** When ShieldCortex puts a new memory in the quarantine list, the answer of the `remember` tool is `Held for review, not stored.` The reason stays in the quarantine list and the audit log.
+- **`remember` says when a memory is held for review.** When ShieldCortex puts a new memory in the quarantine list, the answer of the `remember` tool is `Held for review, not stored.` The reason is in the quarantine list.
 
 ### Fixed
-- **OpenClaw: memories that were reported as saved but were not stored.** The OpenClaw hook and plugin could have a save refused while the session message or the log said it was saved. Those memories were not stored: they are lost, and this release cannot bring them back. If something was important, save it again. This affected automatic memory (`openclawAutoMemory`): the plugin's "Extracted N memories from LLM output" log line, and, on OpenClaw versions before 2026.8.1, the "Saved N memories from this session" message after `/new`. From this release, the plugin's automatic saves from assistant replies count as saved only when ShieldCortex confirms them, and they follow your Cloud settings. On OpenClaw 2026.8.1 and later, saving on `/new` and `/stop` does not work, and this release does not change that.
+- **OpenClaw: memories that were reported as saved but were not stored.** The OpenClaw hook and plugin could have a save refused while the session message or the log said it was saved. Those memories were not stored: they are lost, and this release cannot bring them back. With newer mcporter versions the save could also fail without being reported as saved; those memories were not stored either. If something was important, save it again. This affected automatic memory (`openclawAutoMemory`): the plugin's "Extracted N memories from LLM output" log line, and, on OpenClaw versions before 2026.8.1, the "Saved N memories from this session" message after `/new`. From this release, the plugin's automatic saves from assistant replies count as saved only when ShieldCortex confirms them, and they follow your Cloud settings. On OpenClaw 2026.8.1 and later, saving on `/new` and `/stop` does not work, and this release does not change that.
 - **OpenClaw plugin: a scan without a verdict is recorded as unavailable, and the existing rule for that applies.**
-- **`remember` no longer changes a stored memory while saving is paused.** While saving is paused, `remember` now answers that it is paused before it looks for similar memories.
+- **`remember` no longer changes stored memories when it looks for similar ones.** The search before a save now only reads. While saving is paused, `remember` answers that it is paused before it searches.
 
 ## [5.31.0] - 2026-12-25
 
