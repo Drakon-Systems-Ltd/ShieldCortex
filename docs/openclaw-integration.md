@@ -527,17 +527,18 @@ Auto-memory not saving:
    | `filtered` | the save filter does not keep this kind of text |
    | `blocked` | ShieldCortex refused the memory |
    | `timeout` | the server did not confirm the save in time |
-   | `unreachable` | the server could not be started or reached; check that `npx` is available |
-   | `not-confirmed` | the answer was not a confirmation the hook or plugin knows |
+   | `unreachable` | a program needed to reach the server did not start; check that `npx` is available |
+   | `not-confirmed` | the server did not confirm the save: there was no answer, or one the hook or plugin does not know |
 
-4. A memory that is held for review is not stored. Review it in the quarantine
-   list in the dashboard
-5. A memory counted as not saved is not sent again by itself. Save anything
-   important again
+4. A memory that is held for review is in quarantine, not in the active memory
+   store. Review it in the quarantine list in the dashboard
+5. A memory counted as not saved is not sent again by itself. A later capture
+   can pick up the same text. Save anything important again
 6. Duplicates are skipped by the list
    `~/.shieldcortex/openclaw-saved-memories.json`, which holds only confirmed
    saves. The older `openclaw-memory-cache.json` is no longer used, and it is
-   not changed or deleted
+   not changed or deleted. The new list starts empty, so a text that was saved
+   before the upgrade can be saved once more
 7. If the plugin logs `not-confirmed` for every memory, check that the plugin
    and ShieldCortex are the same version
 
