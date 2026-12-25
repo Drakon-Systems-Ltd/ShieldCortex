@@ -27,6 +27,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { exactCallDigest, grantRetry } from '../defence/iron-dome/retry-control.js';
+import { approveRequest, hashToolCall as approvalHash, recordPending } from '../defence/iron-dome/action-approvals.js';
 import { fencedStateFile } from '../defence/iron-dome/__tests__/fenced-state-fixture.js';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -565,5 +566,15 @@ describe('#310 — retry control through the real Claude Code hook', () => {
     // And no spendable token in the alert or the forensics rows.
     expect(JSON.stringify(evidence())).not.toContain(hmac);
     expect(JSON.stringify(denialRows())).not.toContain(hmac);
+  });
+
+  // #959 control: the held-card work must not close the one-shot door.
+  it('a planted one-shot approval still releases an approvable call (no over-blocking)', () => {
+    writeConfig(retryConfig({ openclaw: true }));
+    recordPending({ tool: 'Bash', input: IRREVERSIBLE, summary: 'planted', signals: [] }, { home });
+    expect(approveRequest(approvalHash('Bash', IRREVERSIBLE), { home }).ok).toBe(true);
+    const r = runHook(IRREVERSIBLE);
+    expect(r.decision).toBeUndefined();
+    expect(r.stderr).toContain('consumed operator approval');
   });
 });

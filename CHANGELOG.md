@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Claude Code: a session with no prompt can hold a call while you answer its approval card (#853).** Action Guard is still off by default. When it is on and enforcing, with the OpenClaw card route on (`actionGuard.notify.openclaw`) on Linux, an approvable call from a session that cannot show a prompt is held for up to `actionGuard.holdSeconds` (default 120, 30 to 600) while one card is open. Approve runs that same call once; deny, no answer or a card that fails refuses it. The self-protection floor, secret egress, firewall changes, prompt-only verdicts, credential-store reads and calls the guard could not scan are never held and keep their verdicts. With no approval route the call is denied, now with that reason. Only on installs that can hold a call, `setup claude`, `update` and `repair` write a PreToolUse timeout of `holdSeconds` + 15 (135 seconds by default); everywhere else it stays 30, and a longer one is never lowered. The cost on those installs: a hook that hangs can stall a tool call for up to that timeout before Claude Code blocks it. Doctor has an `Approval route` row, and its `Hook timeouts` row expects the same value setup writes. See [Held calls and the hook timeout](docs/UPDATING.md#held-calls-and-the-hook-timeout).
+
 ### Fixed
 - **Dashboard delete.** The dashboard API answers with success when the memory is deleted, not found when there is no such memory, and the reason when the delete is refused.
 

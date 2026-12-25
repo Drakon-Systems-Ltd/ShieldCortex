@@ -500,6 +500,9 @@ function flattenActionGuardConfig(config) {
       // are always-on when the dist module is complete. `retryCards` must be
       // exactly true to raise a card; absent or junk means DNP stays terminal
       // with a fingerprint and no card (the soak-dark default).
+      // #853 Plane A hold window, RAW — clamped only by normaliseHoldSeconds
+      // in dist (held-action.ts). Anything junk is the default, never "off".
+      holdSeconds: raw.holdSeconds,
       retry: {
         retryCards: raw.retryCards,
         retryGrantTtlMs: raw.retryGrantTtlMs,
@@ -772,6 +775,28 @@ async function loadApprovals() {
     return typeof mod.consumeApproval === 'function' && typeof mod.recordPending === 'function'
       ? mod
       : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Load the #853 held-action module. Null unless every piece is present: a
+ * dist without it keeps the no-prompt-surface DENY exactly as before, which
+ * is the safe direction (nothing held, nothing run).
+ */
+async function loadHeldAction() {
+  const distRoot = hookDistRoot();
+  try {
+    const mod = await import(
+      pathToFileURL(resolve(distRoot, 'defence', 'iron-dome', 'held-action.js')).href
+    );
+    const required = [
+      'normaliseHoldSeconds', 'holdWindowMs', 'readPreToolHookTimeout', 'readProcessArgv',
+      'holdKey', 'claimHold', 'buildHeldCardParams', 'awaitHeldDecision', 'heldRefusalReason',
+      'abortWhenOrphaned',
+    ];
+    return required.every((fn) => typeof mod[fn] === 'function') ? mod : null;
   } catch {
     return null;
   }
@@ -1384,7 +1409,24 @@ function isSchemaInvalid(verdict) {
     || (Array.isArray(verdict?.signals) && verdict.signals.includes('invalid-tool-input'));
 }
 const MAX_SESSION_SALT_RECOVERY_ATTEMPTS = 256;
-const GUARD_DEGRADED_OUTCOMES = new Set(['auto_denied', 'denied_no_prompt_surface', 'failure_denied', 'warned', 'failure_allowed']);
+/** Signals that CONTAIN a ruling always-block case but cannot tell it from
+ *  its approvable or log-only neighbours (a protected branch, the gateway
+ *  process, authorized_keys, `rm -rf $HOME` vs `rm -rf build/`). Never held
+ *  and never no-route-advisory — those calls keep the pre-#853 headless
+ *  denial exactly — but not hard-blocked either, which would deny ordinary
+ *  work the ruling calls log-only. Reviewed against the live denial log. */
+const NOT_HOLDABLE_SIGNALS = new Set([
+  'git-force-push', 'stop-process-or-service', 'touch-sensitive-path', 'recursive-force-delete',
+  'destroy-data-or-infra', 'wipe-history-or-logs',
+  // #959: credential exfiltration and firewall changes keep main's verdicts,
+  // and a held card may not release them.
+  'secret-egress', 'secret-egress-fold', 'modify-network-firewall',
+]);
+const GUARD_DEGRADED_OUTCOMES = new Set([
+  'auto_denied', 'denied_no_prompt_surface', 'failure_denied', 'warned', 'failure_allowed',
+  // #853: held calls that did not run, and a hold whose outcome is unknown.
+  'held_denied', 'held_expired', 'held_card_failed', 'held_duplicate', 'hold_cancelled',
+]);
 const SAFE_BROKER_OUTCOMES = new Set(['harden', 'pre_clear', 'hold', 'unavailable', 'not_brokerable']);
 const SAFE_JUDGE_ASSESSMENTS = new Set(['approve', 'deny', 'hold', 'uncertain', 'in_context', 'out_of_context', 'benign', 'unavailable']);
 /** #143 residual — why a judge is 'unavailable'. Allowlisted, like every other
@@ -1978,6 +2020,10 @@ function safeGuardOutcomeReason(verdict, outcome, event) {
     }
     return 'Action Guard required approval but this session has no prompt surface; the tool call was denied.';
   }
+  if (outcome === 'held_denied') return 'Action Guard held the tool call under an owner approval card; the owner denied it and it did not run.';
+  if (outcome === 'held_expired') return 'Action Guard held the tool call under an owner approval card; the card expired unanswered and it did not run.';
+  if (outcome === 'held_card_failed') return 'Action Guard held the tool call, but the owner approval card could not be raised or answered; it did not run.';
+  if (outcome === 'held_duplicate') return 'Action Guard refused a duplicate of a call already held or recently refused on its approval card; no second card; it did not run.';
   if (String(verdict?.reason ?? '').toLowerCase().includes('guard unavailable')) {
     return 'Action Guard was unavailable and fallback policy denied the tool call; inspect local audit for details.';
   }
@@ -3491,6 +3537,277 @@ function posture(fn, ...args) {
   }
 }
 
+/** #853 — the card's What / Why / Who, from the #648 summariser. A dist
+ *  without it (or a throw) gets a values-free fallback, never a raw input. */
+function heldCardSummary(notify, { toolName, toolInput, verdict, sessionKey, cwd }) {
+  const fallback = {
+    action: `Run ${safeToolName(toolName)}`,
+    reason: safeSignalList(verdict?.signals).join(', ') || 'needs approval',
+    who: 'a Claude Code session with no prompt surface',
+  };
+  if (typeof notify?.buildApprovalCard !== 'function') return fallback;
+  try {
+    const card = notify.buildApprovalCard({
+      tool: String(toolName ?? ''),
+      input: toolInput,
+      signals: Array.isArray(verdict?.signals) ? verdict.signals.map(String) : [],
+      plane: 'claude-code',
+      sessionId: notificationContext(sessionKey).sessionId,
+      cwd: typeof cwd === 'string' ? cwd : undefined,
+      agentPid: process.ppid,
+    });
+    if (!card || typeof card.action !== 'string' || typeof card.reason !== 'string' || typeof card.who !== 'string') {
+      return fallback;
+    }
+    return { action: card.action, reason: card.reason, who: card.who };
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * #853 — the denials.jsonl forensics row for a held call that did not run
+ * (#284: the row operators open first). `notify` is only what is KNOWN: an
+ * owner Deny proves the card reached them; a refused duplicate was folded
+ * into the card already open; a failed request is an error. An expiry or a
+ * cancel proves neither way, so it carries no notify claim at all.
+ */
+/** #853 review: a held call that did not run is NOT a
+ *  `denied_no_prompt_surface` — a card WAS the surface. Each end state has
+ *  its own outcome (all stops; see guard-log-schema DENIAL_OUTCOMES). */
+function heldOutcomeFor(state) {
+  if (state === 'denied') return 'held_denied';
+  if (state === 'expired') return 'held_expired';
+  if (state === 'open' || state === 'recently-denied' || state === 'recently-expired') return 'held_duplicate';
+  return 'held_card_failed';
+}
+
+function recordHeldDenial({ toolName, toolInput, verdict, sessionKey, actionId, state }) {
+  let notify;
+  if (state === 'denied') notify = { status: 'delivered', deliveredVia: 'openclaw-approval' };
+  else if (state === 'card_failed') notify = { status: 'error', deliveredVia: null };
+  else if (state === 'open' || state === 'recently-denied' || state === 'recently-expired') notify = { status: 'coalesced', deliveredVia: null };
+  try {
+    recordLocalGuardOutcome(buildLocalGuardOutcome({
+      toolName, toolInput, verdict, outcome: heldOutcomeFor(state), event: 'action_guard_denial', sessionKey, actionId,
+      ...(notify ? { notify } : {}),
+    }));
+  } catch {
+    /* the audit row stands; the forensics sink reports its own failure */
+  }
+}
+
+/** #853 reach evidence for a card the hook itself held open. */
+const HELD_REACH_ANSWER = Object.freeze({
+  approved: 'approve', denied: 'deny', expired: 'timeout', cancelled: 'unreached', card_failed: 'unreached',
+});
+
+/**
+ * #853 Plane A — HOLD the original call under one owner card instead of
+ * denying it for want of a prompt surface; Approve answers `allow` to THIS
+ * call, anything else answers `deny`. Nothing is granted for later and
+ * nothing is written that could allow a call (see held-action.ts).
+ *
+ * Returns:
+ *   null — no hold attempted (no card channel, no dist module, no call hash,
+ *          not the real dangerous tier). The caller's deny path is unchanged.
+ *   { handled: false, note } — a hold was wanted but is not possible (no
+ *          approval route, hook timeout too short, store unwritable). The caller denies as before
+ *          and appends `note`.
+ *   { handled: true, ... } — a decision has been emitted here.
+ */
+/**
+ * #853 Option A — does this host have an approval CARD route?
+ *
+ * Two routes count. With neither, a headless approvable call is denied with
+ * the no-route reason (ruling §3 as amended):
+ *   - the native OpenClaw card (`notify.openclaw === true`) — held under the
+ *     card, or failed CLOSED to the honest denial when it cannot be assembled;
+ *   - a webhook (the operator's Telegram/chat bridge) able to carry the #815
+ *     fixed-template card that `denied_no_prompt_surface` sends it. Not
+ *     holdable (no live answer path), so these calls are DENIED with the card.
+ *
+ * "Usable", not "mentioned": a webhook counts only if its URL survives the
+ * transport's own `normaliseWebhookUrl` (a rejected URL can deliver nothing —
+ * that host is truly unrouted). If the normaliser itself cannot be loaded we
+ * cannot tell, so a configured `webhookUrl` counts as a route. The call is
+ * denied either way; only the stated reason differs. Never throws.
+ */
+async function approvalCardRouteConfigured(rawNotify, notify) {
+  try {
+    if (!rawNotify || typeof rawNotify !== 'object' || rawNotify.enabled !== true) return false;
+    if (rawNotify.openclaw === true) return true;
+    if (notify && typeof notify === 'object' && notify.denialChannel) return true;
+    // No webhook channel was built. Either the URL was rejected (no route) or
+    // the transport could not be assembled (unknown → closed). Ask the SAME
+    // normaliser the transport uses; doctor applies it too, so both agree.
+    if (rawNotify.webhookUrl === undefined || rawNotify.webhookUrl === null) return false;
+    let normalise = null;
+    try {
+      const mod = await import(pathToFileURL(resolve(hookDistRoot(), 'defence', 'iron-dome', 'notify-config.js')).href);
+      normalise = typeof mod?.normaliseWebhookUrl === 'function' ? mod.normaliseWebhookUrl : null;
+    } catch {
+      normalise = null;
+    }
+    if (!normalise) return true; // cannot tell → do not claim there is no route
+    return normalise(rawNotify.webhookUrl) !== undefined;
+  } catch {
+    return true; // fail CLOSED
+  }
+}
+
+async function tryHoldForOwner(holdCtx, ctx) {
+  const { toolName, toolInput, verdict, action, notify, auditExtra, noPromptSurface } = ctx;
+  if (!holdCtx || action !== 'require_approval') return null;
+  // The self-protection floor, an unscanned call and the not-holdable signals
+  // are never held — a card could approve what a card may not approve.
+  if (holdCtx.approvable !== true) return null;
+  // Ruling §3 as amended (issuecomment-7940762260): enforce + headless + no
+  // usable approval route → DENY, never a silent one. Nothing can be held, so
+  // the caller denies and audits as usual, and this note says why.
+  if (holdCtx.cardRouteConfigured !== true) {
+    return {
+      handled: false,
+      state: 'no-card-route',
+      note: 'Approval was needed, but no approval route is configured on this host, so nobody could be asked. Nothing ran.',
+    };
+  }
+  if (!notify?.openclawBin) return null;
+  const mod = await loadHeldAction();
+  if (!mod) return null;
+  let callHash = null;
+  try { callHash = typeof holdCtx.hashToolCall === 'function' ? holdCtx.hashToolCall(toolName, toolInput) : null; } catch { callHash = null; }
+  if (typeof callHash !== 'string' || callHash.length === 0) return null;
+
+  const actionId = auditExtra.actionId || mintActionId();
+  let windowMs = 0;
+  let budgetKind = 'no-budget';
+  try {
+    const timeout = mod.readPreToolHookTimeout({
+      projectDir: process.env.CLAUDE_PROJECT_DIR || holdCtx.cwd,
+      parentArgv: mod.readProcessArgv(holdCtx.harnessPid),
+    });
+    // #853 review: hold only on a PROVEN budget. An unreadable or unknown
+    // harness, or a settings source we could not read, is not a budget.
+    if (timeout.reason === 'harness-unproven' || timeout.reason === 'settings-unreadable') budgetKind = 'harness-unproven';
+    windowMs = mod.holdWindowMs({
+      holdSeconds: holdCtx.holdSeconds,
+      hookTimeoutSeconds: timeout.seconds,
+      elapsedMs: process.uptime() * 1000,
+    });
+  } catch {
+    windowMs = 0;
+  }
+  if (!(windowMs > 0)) {
+    return { handled: false, actionId, state: budgetKind, note: mod.heldRefusalReason(budgetKind, { actionId }) };
+  }
+  const claim = mod.claimHold(mod.holdKey(callHash, holdCtx.cwd), { actionId, windowMs });
+  if (!claim.ok && claim.reason === 'store-unavailable') {
+    return { handled: false, actionId, state: 'store-unavailable', note: mod.heldRefusalReason('store-unavailable', { actionId }) };
+  }
+
+  const signals = safeSignalList(verdict?.signals);
+  const suffix = signals.length > 0 ? ` [${signals.join(', ')}]` : '';
+  const severityPrefix = safeSeverity(verdict?.severity, 'action_guard_denial') === 'critical' ? 'Catastrophic-tier. ' : '';
+  const extra = { ...auditExtra, actionId };
+
+  if (!claim.ok) {
+    // One card per action identity: an open card, or the owner's recent
+    // refusal of this exact call, answers a second attempt with no new card.
+    writeTerminalOutcomeAudit(toolName, verdict, toolInput, action, heldOutcomeFor(claim.reason), 'action_guard_denial', {
+      ...extra, hold: { state: claim.reason, heldActionId: claim.heldActionId },
+    });
+    recordHeldDenial({ toolName, toolInput, verdict, sessionKey: auditExtra.sessionKey, actionId, state: claim.reason });
+    console.error(
+      `[shieldcortex] action-guard DENIED ${safeToolName(toolName)} (${actionId}): an identical call ${claim.reason === 'open' ? 'is already held' : 'was refused recently'} (${claim.heldActionId}); no second card.`,
+    );
+    emitDecision('deny', `ShieldCortex Action Guard: ${severityPrefix}${mod.heldRefusalReason(claim.reason, { actionId, heldActionId: claim.heldActionId })}${suffix}`);
+    return { handled: true, decision: 'deny', state: claim.reason, actionId, callHash };
+  }
+
+  writeAuditEntry(
+    safeToolName(toolName),
+    safeApprovalVerdict(verdict),
+    redactedAuditArgs(toolName, toolInput),
+    action,
+    'held',
+    { ...extra, hold: { state: 'open', windowMs } },
+  );
+  console.error(
+    `[shieldcortex] action-guard HOLDING ${safeToolName(toolName)} (${actionId}): approval required, but ${noPromptSurface}. `
+    + `Owner approval card requested; the call has NOT run and waits up to ${Math.round(windowMs / 1000)} s.`,
+  );
+
+  const params = mod.buildHeldCardParams({
+    tool: safeToolName(toolName),
+    actionId,
+    windowMs,
+    summary: heldCardSummary(notify, { toolName, toolInput, verdict, sessionKey: auditExtra.sessionKey, cwd: holdCtx.rawCwd }),
+  });
+  const controller = new AbortController();
+  const stopWatch = mod.abortWhenOrphaned(controller);
+  const onSignal = () => controller.abort();
+  const signalNames = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+  for (const sig of signalNames) process.on(sig, onSignal);
+  let decision;
+  try {
+    decision = await mod.awaitHeldDecision({
+      openclawBin: notify.openclawBin,
+      params,
+      windowMs,
+      signal: controller.signal,
+      ...(holdCtx.spawnImpl ? { spawnImpl: holdCtx.spawnImpl } : {}),
+    });
+  } catch {
+    decision = { kind: 'card_failed', reason: 'request-failed' };
+  } finally {
+    stopWatch();
+    for (const sig of signalNames) process.off(sig, onSignal);
+  }
+  const state = decision?.kind ?? 'card_failed';
+  try { claim.finish(state); } catch { /* the dedupe record is advisory */ }
+
+  if (state === 'cancelled') {
+    // Cancelled means the harness or a signal ended the hold. If the harness
+    // killed the launcher on its own timeout it may have RUN the call
+    // (#884 C2), so nothing here may claim it did not: no denial row, no
+    // "nothing ran" — an intercept row that says the outcome is unknown.
+    writeAuditEntry(
+      safeToolName(toolName),
+      safeApprovalVerdict(verdict),
+      redactedAuditArgs(toolName, toolInput),
+      action,
+      'hold_cancelled',
+      { ...extra, hold: { state, windowMs, ranUnknown: true } },
+    );
+    console.error(`[shieldcortex] action-guard: hold on ${safeToolName(toolName)} (${actionId}) was CANCELLED before the owner answered; whether the harness ran it is unknown.`);
+    emitDecision('deny', `ShieldCortex Action Guard: ${severityPrefix}${mod.heldRefusalReason(state, { actionId, windowMs })}${suffix}`);
+    return { handled: true, decision: 'deny', state, actionId, callHash };
+  }
+
+  if (state === 'approved') {
+    writeAuditEntry(
+      safeToolName(toolName),
+      safeAllowAuditVerdict(verdict, 'approved'),
+      redactedAuditArgs(toolName, toolInput),
+      action,
+      'approved',
+      { ...extra, hold: { state, windowMs } },
+    );
+    console.error(`[shieldcortex] action-guard: owner APPROVED held ${safeToolName(toolName)} (${actionId}) on its card — running it once now.`);
+    emitDecision('allow', `ShieldCortex Action Guard: the owner approved this held call on its approval card (actionId ${actionId}); it runs once, now.`);
+    return { handled: true, decision: 'allow', state, actionId, callHash };
+  }
+  writeTerminalOutcomeAudit(toolName, verdict, toolInput, action, heldOutcomeFor(state), 'action_guard_denial', {
+    ...extra,
+    hold: { state, windowMs, ...(decision?.reason ? { cardFailure: decision.reason } : {}) },
+  });
+  recordHeldDenial({ toolName, toolInput, verdict, sessionKey: auditExtra.sessionKey, actionId, state });
+  console.error(`[shieldcortex] action-guard DENIED held ${safeToolName(toolName)} (${actionId}): card ${state} — nothing ran.`);
+  emitDecision('deny', `ShieldCortex Action Guard: ${severityPrefix}${mod.heldRefusalReason(state, { actionId, windowMs })}${suffix}`);
+  return { handled: true, decision: 'deny', state, actionId, callHash };
+}
+
 /**
  * Emit the dangerous-tier outcome: "ask" where Claude Code will raise a prompt,
  * "deny" where it will not (see the prompt-surface rule in the header).
@@ -3499,7 +3816,7 @@ function posture(fn, ...args) {
  * differs — so `action` is unchanged and the distinction lives in `outcome`
  * plus the recorded `permissionMode`.
  */
-async function emitApprovalRequired(toolName, auditVerdict, toolInput, permissionMode, action, reason, brokerAudit, notify = null, baseExtra = {}, retryCtx = null) {
+async function emitApprovalRequired(toolName, auditVerdict, toolInput, permissionMode, action, reason, brokerAudit, notify = null, baseExtra = {}, retryCtx = null, holdCtx = null) {
   // `brokerAudit` rides along so a brokered call keeps its judge verdict on the
   // row whichever way this goes (#143 + #139): "was a model consulted, and did
   // the harness even have a prompt surface?" must both be answerable from one
@@ -3520,10 +3837,34 @@ async function emitApprovalRequired(toolName, auditVerdict, toolInput, permissio
     emitDecision('ask', safeDiagnosticApprovalReason(reason, auditVerdict?.packageVettingReasons));
     return;
   }
+  // #853 Plane A: hold the call under one owner card where a card channel
+  // exists. Only the real dangerous tier passes a holdCtx.
+  let hold = null;
+  try {
+    hold = await tryHoldForOwner(holdCtx, {
+      toolName,
+      toolInput,
+      verdict: { ...auditVerdict, reason },
+      action,
+      notify,
+      noPromptSurface,
+      auditExtra: {
+        ...baseExtra,
+        ...(safePermissionMode(permissionMode) ? { permissionMode: safePermissionMode(permissionMode) } : {}),
+        noPromptSurfaceReason: noPromptSurface,
+        ...broker,
+      },
+    });
+  } catch {
+    hold = null;
+  }
+  if (hold?.handled) return hold;
   const actionId = writeTerminalOutcomeAudit(toolName, { ...auditVerdict, reason }, toolInput, action, 'denied_no_prompt_surface', 'action_guard_denial', {
     ...baseExtra,
+    ...(hold?.actionId ? { actionId: hold.actionId } : {}),
     ...(safePermissionMode(permissionMode) ? { permissionMode: safePermissionMode(permissionMode) } : {}),
     noPromptSurfaceReason: noPromptSurface,
+    ...(hold?.state ? { hold: { state: hold.state } } : {}),
     ...broker,
   });
   const notified = await alertGuardOutcome(notify, {
@@ -3544,7 +3885,9 @@ async function emitApprovalRequired(toolName, auditVerdict, toolInput, permissio
   console.error(
     `[shieldcortex] action-guard DENIED ${safeToolName(toolName)}: approval required, but ${noPromptSurface} — denying rather than raising a prompt nothing will answer.`,
   );
-  emitDecision('deny', terminalDecisionReason({ ...auditVerdict, reason }, 'denied_no_prompt_surface', 'action_guard_denial'));
+  const holdNote = typeof hold?.note === 'string' ? ` ${hold.note}` : '';
+  emitDecision('deny', `${terminalDecisionReason({ ...auditVerdict, reason }, 'denied_no_prompt_surface', 'action_guard_denial')}${holdNote}`);
+  return null;
 }
 
 /**
@@ -4004,6 +4347,9 @@ process.stdin.on('end', async () => {
     // the agent forge the very evidence that keeps the guard in shadow.
     const floorSignals = selfProtectionSignals(guard);
     const selfProtected = Array.isArray(verdict.signals) && verdict.signals.some((s) => floorSignals.includes(s));
+    // #853: signals a held card may never release (see NOT_HOLDABLE_SIGNALS).
+    const notHoldableSignal = Array.isArray(verdict.signals)
+      && verdict.signals.some((s) => NOT_HOLDABLE_SIGNALS.has(s));
     // #1005 (Case's review of #1088): a prompt-only verdict (a reverse shell)
     // is released only by a human answer — the prompt below, or the
     // operator's own `shieldcortex approve`. The allowlist matches by
@@ -4310,7 +4656,11 @@ process.stdin.on('end', async () => {
     // Placed at the END of the chain on purpose: the one-shot approval (#118)
     // and the broker (#143) both get their say first, so an operator who
     // already approved, or a call the judge hardened, is unaffected by this.
-    await emitApprovalRequired(
+    // #853 Option A: resolved before the call so the route is the USABLE
+    // one (see approvalCardRouteConfigured). Memoised — emitApprovalRequired
+    // gets the same transport object.
+    const notifyForRoute = await getNotify();
+    const held = await emitApprovalRequired(
       toolName,
       // #874: an advisory host reaches here only through the self-protection
       // floor (or an unscanned call); the flag lets the denial say which.
@@ -4320,10 +4670,30 @@ process.stdin.on('end', async () => {
       'require_approval',
       message,
       brokered?.audit,
-      await getNotify(),
+      notifyForRoute,
       baseExtra,
       retryCtx,
+      // #853: only the real dangerous tier may hold. `approvable` leaves out
+      // the self-protection floor, an unscanned call and the signals no held
+      // card may release. #959 B1: main's prompt-only and read-origin
+      // exclusions apply here too — neither may be cleared by an approval
+      // route, so neither is approvable and both keep main's deny.
+      {
+        approvable: !selfProtected && !unscannedBlock && !notHoldableSignal && !promptOnly && !readOrigin,
+        cardRouteConfigured: await approvalCardRouteConfigured(cfg.notify, notifyForRoute),
+        hashToolCall: approvals && typeof approvals.hashToolCall === 'function' ? approvals.hashToolCall : null,
+        cwd: retryOriginCwd ?? (typeof hookData.cwd === 'string' ? resolve(hookData.cwd) : undefined),
+        rawCwd: hookData.cwd,
+        holdSeconds: cfg.holdSeconds,
+        harnessPid,
+      },
     );
+    if (held?.handled) {
+      // #853: the owner's card answered (or did not) — record what reached them.
+      const answer = held.state && Object.hasOwn(HELD_REACH_ANSWER, held.state) ? HELD_REACH_ANSWER[held.state] : null;
+      if (answer) await recordReachEvidence(cfg, held.callHash ?? mintActionId(), 'resolved', answer, answer === 'unreached' ? null : 'openclaw-approval', undefined);
+      process.exit(0);
+    }
     // #509: a denial for want of a prompt surface put no decision to a human
     // at all — for approval reachability that is a request that did NOT reach
     // one. (Same pure function emitApprovalRequired just branched on.)

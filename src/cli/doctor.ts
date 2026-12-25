@@ -2516,7 +2516,7 @@ function whyNotGuard(v: import('../setup/settings-hooks.js').PreToolUseHookView)
 export interface DoctorSettingsRowLookups {
   environment?: () => Environment;
   claudeCode?: () => ClaudeCodeInstall | null;
-  settingsHooks?: () => Promise<Pick<typeof import('../setup/settings-hooks.js'), 'CANONICAL_HOOK_ON_FAILURE' | 'CANONICAL_HOOK_TIMEOUTS'>>;
+  settingsHooks?: () => Promise<Pick<typeof import('../setup/settings-hooks.js'), 'CANONICAL_HOOK_ON_FAILURE' | 'canonicalHookTimeouts'>>;
   settingsPath?: (label: string) => { path: string } | { refused: CheckResult };
 }
 
@@ -8801,10 +8801,14 @@ export async function checkProjectKeyConsistency(): Promise<CheckResult> {
  * Compares each ShieldCortex hook's timeout in ~/.claude/settings.json
  * against the canonical values written by `shieldcortex setup`. Catches
  * the v4.13.x silent-recall failure mode where users on a hand-edited
- * settings.json still ran with `UserPromptSubmit.timeout: 2`.
+ * settings.json still ran with `UserPromptSubmit.timeout: 2`. The expected
+ * PreToolUse value is this install's own (canonicalHookTimeouts), so a 30 s
+ * entry is healthy wherever a call cannot be held (#853). A longer one is
+ * mentioned and left alone.
  */
 export async function checkHookTimeouts(lookups: DoctorSettingsRowLookups = {}): Promise<CheckResult> {
-  const { CANONICAL_HOOK_TIMEOUTS } = await (lookups.settingsHooks ?? loadSettingsHooks)();
+  const { canonicalHookTimeouts } = await (lookups.settingsHooks ?? loadSettingsHooks)();
+  const timeouts = canonicalHookTimeouts({ ownState: true });
   // Checked after the import, right before the read: no await in between.
   const target = (lookups.settingsPath ?? doctorClaudeSettingsPath)('Hook timeouts');
   if ('refused' in target) return target.refused;
@@ -8818,7 +8822,8 @@ export async function checkHookTimeouts(lookups: DoctorSettingsRowLookups = {}):
     };
     const hooks = settings.hooks ?? {};
     const drift: string[] = [];
-    for (const [name, expected] of Object.entries(CANONICAL_HOOK_TIMEOUTS)) {
+    const longer: string[] = [];
+    for (const [name, expected] of Object.entries(timeouts)) {
       const entries = hooks[name];
       if (!Array.isArray(entries)) continue;
       for (const entry of entries) {
@@ -8830,12 +8835,14 @@ export async function checkHookTimeouts(lookups: DoctorSettingsRowLookups = {}):
             drift.push(`${name}=${JSON.stringify(h.timeout)} (not a value Claude Code accepts; canonical ${expected}s)`);
           } else if (h.timeout < expected) {
             drift.push(`${name}=${h.timeout}s (canonical ${expected}s)`);
+          } else if (name === 'PreToolUse' && h.timeout > expected) {
+            longer.push(`${name}=${h.timeout}s is longer than the ${expected}s this install needs; left as it is`);
           }
         }
       }
     }
     if (drift.length === 0) {
-      return { label: 'Hook timeouts', status: 'pass', message: 'all canonical' };
+      return { label: 'Hook timeouts', status: 'pass', message: ['all canonical', ...longer].join('; ') };
     }
     return {
       label: 'Hook timeouts',
@@ -8846,6 +8853,93 @@ export async function checkHookTimeouts(lookups: DoctorSettingsRowLookups = {}):
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return { label: 'Hook timeouts', status: 'info', message: `check skipped — ${msg}` };
+  }
+}
+
+// ── Check: approval route (#853) ──────────────────────────
+/**
+ * #853 ruling §3 as amended (issuecomment-7940762260): under enforce, a headless
+ * session whose approvals have NO card route has its approvable calls DENIED,
+ * never silently, and doctor must say so in red. With a card
+ * route, a hook timeout too short to hold safely means those calls are
+ * denied instead of held; that is a warning.
+ */
+export async function checkApprovalRoute(): Promise<CheckResult> {
+  const label = 'Approval route';
+  try {
+    // The enforced view, as checkActionGuard reads it (#501 / #647), and the
+    // same answer setup used to size the hook timeout.
+    const { holdEligibility, readEnforcedActionGuard } = await import('../defence/iron-dome/hold-eligibility.js');
+    const guard = readEnforcedActionGuard();
+    const hold = holdEligibility(guard);
+    if (!hold.eligible && hold.reason === 'guard-off') return { label, status: 'info', message: 'skipped (Action Guard off)' };
+    if (!hold.eligible && hold.reason === 'watch-only') {
+      return { label, status: 'info', message: 'advisory posture: approvable calls are allowed and logged, never held' };
+    }
+    const notify = isConfigBlock(guard.notify) ? guard.notify : null;
+    const notifyOn = notify?.enabled === true;
+    const routed = notifyOn && notify?.openclaw === true;
+    // #853 Option A: a usable webhook (the operator's Telegram/chat bridge)
+    // carries the #815 approval card, so it IS a route — headless approvable
+    // calls are denied with the card, never advisory. Same test as the hook:
+    // a URL that does not survive normalisation delivers nothing.
+    const webhookRouted = notifyOn && normaliseWebhookUrl(notify?.webhookUrl) !== undefined;
+    if (!routed && !webhookRouted) {
+      return {
+        label,
+        status: 'fail',
+        message: 'approvals have no route — under enforce, headless approvable calls are denied (with the reason and an audit row), because nobody can be asked',
+        fix: 'Configure an approval-card route: set actionGuard.notify.enabled to true and either actionGuard.notify.openclaw to true (with a reachable `openclaw` gateway) or a valid actionGuard.notify.webhookUrl',
+      };
+    }
+    if (!routed) {
+      return {
+        label,
+        status: 'pass',
+        message: 'webhook card route configured; headless approvable calls are denied with the approval card sent to the webhook (not held — set actionGuard.notify.openclaw, then re-run `shieldcortex setup claude`, to hold them)',
+      };
+    }
+    // Where setup keeps the standard timeout, re-running it is not the fix.
+    if (!hold.eligible) {
+      if (hold.reason === 'enforce-when-ready') {
+        return { label, status: 'info', message: 'card route configured, but the guard is set to enforce when ready — setup keeps the standard hook timeout in that mode, so once it enforces, headless approvable calls are denied, not held' };
+      }
+      if (hold.reason === 'openclaw-missing') {
+        return {
+          label,
+          status: 'warn',
+          message: 'card route configured, but no `openclaw` binary was found where the hook looks — headless approvable calls are denied, not held',
+          fix: 'Install OpenClaw (or set SHIELDCORTEX_OPENCLAW_BIN for Claude Code), then re-run `shieldcortex setup claude`',
+        };
+      }
+      return {
+        label,
+        status: 'warn',
+        message: 'card route configured, but holds need the Claude Code command line from /proc (Linux) — on this platform headless approvable calls are denied, not held',
+      };
+    }
+    const held = await import('../defence/iron-dome/held-action.js');
+    // No live harness here: report what the settings files say. The hook
+    // itself additionally requires the harness argv (and holds nothing
+    // without it).
+    const timeout = held.readPreToolHookTimeout({ projectDir: process.env.CLAUDE_PROJECT_DIR, assumeNoArgvFlags: true });
+    const window = held.holdWindowMs({ holdSeconds: hold.holdSeconds, hookTimeoutSeconds: timeout.seconds, elapsedMs: 0 });
+    if (window === 0) {
+      return {
+        label,
+        status: 'warn',
+        message: timeout.seconds === null
+          ? 'card route configured, but no Claude Code pre-tool hook timeout was found — headless approvable calls are denied, not held'
+          : `card route configured, but the pre-tool hook timeout (${timeout.seconds}s) is too short to hold — holding is not available until setup is re-run, and until then headless approvable calls are denied`,
+        fix: timeout.reason === 'entry-without-timeout'
+          ? `Set "timeout": ${hold.timeoutSeconds} on the ShieldCortex PreToolUse hook in your Claude settings by hand (setup does not add one to an existing entry)`
+          : `Re-run \`shieldcortex setup claude\` (pre-tool timeout ${hold.timeoutSeconds}s)`,
+      };
+    }
+    return { label, status: 'pass', message: `card route configured; headless approvable calls are held up to ${Math.round(window / 1000)}s` };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { label, status: 'info', message: `check skipped — ${msg}` };
   }
 }
 
@@ -11254,6 +11348,7 @@ export async function runDoctor(
     checkSemanticCoverage, // #458: how much of the store semantic recall can actually see
     checkHooks,
     checkHookTimeouts,
+    checkApprovalRoute,
     checkHookFailurePolicy,
     async () => checkRecallLanePin(),
     async () => checkRecallRepetition(), // #717: same top-k on every recent interactive recall
