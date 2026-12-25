@@ -514,14 +514,15 @@ Auto-memory not saving:
 3. Check plugin/hook logs for `shieldcortex` or `cortex-memory` messages. The
    hook and the plugin count a memory as saved only when the ShieldCortex server
    confirms it, and they log how many were saved, held for review, not saved and
-   refused before sending. The plugin shows no message in the chat: its results
-   are in the gateway log and the audit file. A memory that was not saved is
-   logged with a code, not with its title or text:
+   refused before sending. The plugin shows no message in the chat: it logs its
+   results in the gateway log, and also writes them to the audit file when it
+   can. A memory that was not saved is logged with a code, not with its title or
+   text:
 
    | Code | Meaning |
    |------|---------|
    | `input-refused` | the server did not accept the call |
-   | `paused` | saving memories is paused; resume it in the dashboard |
+   | `paused` | saving memories is paused; resume it in the dashboard. An emergency stop that was only just set can show this code too, and Resume does not end it |
    | `emergency-stop` | the ShieldCortex emergency stop is active |
    | `rate-limited` | too many memories were sent in a short time |
    | `filtered` | the save filter does not keep this kind of text |
