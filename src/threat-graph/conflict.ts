@@ -24,6 +24,7 @@
 import type { Database } from 'better-sqlite3';
 import { getDatabase } from '../database/init.js';
 import { logAudit } from '../defence/audit/logger.js';
+import { flushPendingAuditLoss } from '../defence/ledger/chain.js';
 import { inferSourceFromEnvironment } from '../defence/trust/env-detector.js';
 
 /**
@@ -418,7 +419,7 @@ export function resolveConflict(
     throw new Error(`resolveConflict: '${input.predicate}' is not a single-valued conflict predicate`);
   }
 
-  return db.transaction(() => {
+  const outcome = db.transaction(() => {
     const open = db
       .prepare(
         `SELECT id, object_id FROM triples
@@ -497,4 +498,6 @@ export function resolveConflict(
 
     return { channelKey, resolution: input.resolution, suspended, covered };
   })();
+  flushPendingAuditLoss(db);
+  return outcome;
 }

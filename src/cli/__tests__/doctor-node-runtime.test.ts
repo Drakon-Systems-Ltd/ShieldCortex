@@ -253,6 +253,8 @@ describe('doctor — unsupported Node fails the real CLI with no database presen
     expect(report).toContain(SUPPORTED_NODE_RANGE);
     expect(report).toContain('Install Node 22.14+ LTS or Node 24+');
     expect(code).toBe(1);
+    // #1014: the exit line is followed by the check that caused it.
+    expect(report).toMatch(/exit 1 — 1 failed check Failed: Node runtime\. /);
 
     // The point of the check: no database exists, so every DB check is the
     // friendly fresh-install `info` and could never have carried this verdict.

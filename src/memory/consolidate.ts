@@ -441,7 +441,7 @@ export function deduplicateMemories(options?: { dryRun?: boolean }): {
 } {
   const dryRun = options?.dryRun ?? false;
 
-  return withTransaction(() => {
+  const pass = () => {
     const db = getDatabase();
     const pairs: Array<{ kept: number; removed: number; similarity: string }> = [];
     const disposed = new Set<number>();
@@ -491,7 +491,10 @@ export function deduplicateMemories(options?: { dryRun?: boolean }): {
     }
 
     return { merged: pairs.length, pairs };
-  });
+  };
+  // A dry run writes nothing. withTransaction would also write a pending
+  // lost-coverage note to the audit ledger.
+  return dryRun ? getDatabase().transaction(pass)() : withTransaction(pass);
 }
 
 /**
