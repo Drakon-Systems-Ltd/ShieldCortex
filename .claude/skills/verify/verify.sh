@@ -15,12 +15,14 @@ echo "Throwaway home (left in place for inspection): $T"
 fails=0
 
 # Runs node in a fresh environment: no real home, no tokens, no agent variables.
-# The CLI calls npm, so npm's own update check is switched off too.
+# The CLI calls npm, so npm's own update check is switched off too, and its cache and
+# logs are pinned here: a global npmrc could otherwise send them outside this folder.
 # The database has its own path because the CLI refuses the default one when it runs
 # from a folder named ShieldCortex, which is what `git clone` creates.
 run_node() {
   (cd "$T/work" && "$TIMEOUT" 100 env -i PATH="$PATH" HOME="$T/home" NO_COLOR=1 \
     CLAUDE_MEMORY_DB="$T/db/memories.db" \
+    npm_config_cache="$T/npm/cache" npm_config_logs_dir="$T/npm/logs" \
     SHIELDCORTEX_SKIP_EMBEDDINGS=1 npm_config_update_notifier=false node "$@")
 }
 

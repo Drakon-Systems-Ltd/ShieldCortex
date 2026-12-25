@@ -42,16 +42,26 @@ The script proves the basics still work. It does not prove your change works.
 
 Use the same isolation as the script: a new folder as `HOME` and as the working
 directory. This protects your home folder only. It does not contain a command that
-changes the machine or contacts a local service. From the repo root:
+changes the machine.
+
+It does not block the network either. A command that fetches a URL, such as
+`env scan <url>`, or contacts a service, local or remote, really does so. Use the
+recipe only for commands that work offline, and run the rest in a disposable VM.
+
+From the repo root:
 
 ```bash
 H="$(mktemp -d)"; CLI="$PWD/dist/index.js"
 (cd "$H" && env -i PATH="$PATH" HOME="$H" NO_COLOR=1 SHIELDCORTEX_SKIP_EMBEDDINGS=1 \
-  CLAUDE_MEMORY_DB="$H/db/memories.db" npm_config_update_notifier=false node "$CLI" <command>)
+  CLAUDE_MEMORY_DB="$H/db/memories.db" npm_config_update_notifier=false \
+  npm_config_cache="$H/npm/cache" npm_config_logs_dir="$H/npm/logs" node "$CLI" <command>)
 ```
 
 Keep `CLAUDE_MEMORY_DB`, and don't point it at the default path. From a folder named
 `ShieldCortex` the CLI refuses the default database, to protect a real one.
+
+Never pass `--db`, or any path that points at a real database, to a command. An
+explicit path overrides `CLAUDE_MEMORY_DB`, so the command would open that database.
 
 ## 3. Run the checks your change needs
 
