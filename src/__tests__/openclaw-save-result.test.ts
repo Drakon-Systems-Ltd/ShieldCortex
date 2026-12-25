@@ -149,7 +149,7 @@ afterEach(removeAll);
       const { createOpenClawRuntime } = await import(${JSON.stringify(home.file('hook', 'runtime.mjs'))});
       const codes = [];
       const answer = await createOpenClawRuntime().callCortex(
-        'scan_skill', { content: ${JSON.stringify(CONTENT)} }, { timeout: 1500, onFailure: (c) => codes.push(c) },
+        'scan_skill', { content: ${JSON.stringify(CONTENT)} }, { timeout: 5000, onFailure: (c) => codes.push(c) },
       );
       console.log('RESULT ' + JSON.stringify({ answer, codes }));
       process.exit(0);

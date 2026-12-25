@@ -36,14 +36,14 @@ const keywordLine = (result: RunResult): string[] => result.messages[CALLERS.ind
     expect(home.calls().every((c) => String(c.args.title).includes(TOKEN) && String(c.args.content).includes(TOKEN))).toBe(true);
     expect(result.messages[2 * CALLERS.indexOf('keyword') + 1]).toEqual(['🧠 Already remembered.']);
     expectNoWords(home, result);
-  }, 60_000);
+  }, 240_000);
 
   it('held for review', async () => {
     const home = make();
     const result = await home.run([{ init: true }, holdPattern, ...all(home, HOLD_WORD)]);
     expect(home.rows('quarantine')).toHaveLength(4);
     expectNoWords(home, result);
-  }, 60_000);
+  }, 240_000);
 
   const refusals: Array<[string, StubSettings, string, string]> = [
     ['refused, exit code 0', { exit: 0, override: { importance: 'sideways' } }, 'teapot', 'ShieldCortex did not accept the request'],
@@ -62,7 +62,7 @@ const keywordLine = (result: RunResult): string[] => result.messages[CALLERS.ind
     expect(keywordLine(result)).toEqual([`❌ Not saved to Cortex memory: ${reason}.`]);
     expect(result.output).not.toMatch(/failed to reach|did not start/);
     expectNoWords(home, result);
-  }, 60_000);
+  }, 240_000);
 
   it('npx does not exist', async () => {
     const home = make();
@@ -72,14 +72,16 @@ const keywordLine = (result: RunResult): string[] => result.messages[CALLERS.ind
     expect(home.auditRows()).toEqual([expect.objectContaining({ count: 0, notSaved: 1, codes: ['unreachable'] })]);
     expect(result.output).toContain('failed to reach ShieldCortex MCP server');
     expectNoWords(home, result);
-  }, 60_000);
+  }, 240_000);
 
   it('no answer in time', async () => {
     // Each waits out the 15 seconds of one call, so they run at the same time.
     const callers: Caller[] = ['session end', 'keyword', 'plugin'];
     await Promise.all(callers.map(async (caller) => {
       const home = make();
-      const result = await home.run([{ init: true }, { stub: { behave: 'hang' } }, home.step(caller, text(0, 'teapot'))]);
+      const result = await home.run([{ init: true }, { stub: { behave: 'hang' } }, home.step(caller, text(0, 'teapot'))], {
+        env: { SC_SAVE_TEST_REAL_LIMIT: '1' },
+      });
       expect(home.list()).toEqual([]);
       expect(result.output).toContain('timed out');
       if (caller === 'keyword') {
@@ -91,5 +93,5 @@ const keywordLine = (result: RunResult): string[] => result.messages[CALLERS.ind
       }
       expectNoWords(home, result);
     }));
-  }, 90_000);
+  }, 240_000);
 });

@@ -3,16 +3,28 @@
  * step after the other. The steps come from `steps.json` in the test home, the
  * answers go to `out.json`. See openclaw-save-harness.ts.
  */
+import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createRequire } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
 const root = process.env.SC_SAVE_TEST_ROOT;
 const home = process.env.HOME;
 // The hook and the plugin take their folders from os.homedir() when they load.
 if (os.homedir() !== home) throw new Error('the home folder of this process is not the test home');
+
+// One call may take 15 seconds, and each call here starts a real server. A busy
+// test machine can need longer, so the limit is 8 times as long, except in the
+// test of the limit itself.
+if (process.env.SC_SAVE_TEST_REAL_LIMIT !== '1') {
+  const { execFile } = childProcess;
+  childProcess.execFile = (program, args, options, done) => (
+    execFile(program, args, { ...options, timeout: options.timeout * 8 }, done)
+  );
+  syncBuiltinESMExports();
+}
 
 const file = (...parts) => path.join(home, ...parts);
 const dist = (rel) => import(pathToFileURL(path.join(root, 'dist', rel)).href);

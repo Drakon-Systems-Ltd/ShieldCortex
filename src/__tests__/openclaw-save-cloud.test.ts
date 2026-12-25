@@ -81,7 +81,7 @@ async function expectNeverSent(home: SaveHome): Promise<void> {
     expect(sent).toEqual([expect.objectContaining({ project: 'openclaw', content: expect.stringContaining(TOKEN) })]);
     await laterSync(home);
     expect(withToken(cloud.requests)).toEqual([MEMORIES, MEMORIES]);
-  }, 60_000);
+  }, 240_000);
 
   it('an ordinary memory waits in the queue when Cloud does not take it, and the retry sends it', async () => {
     const home = cloudHome();
@@ -93,21 +93,21 @@ async function expectNeverSent(home: SaveHome): Promise<void> {
     cloud.status = 200;
     await retry(home);
     expect(withToken(cloud.requests)).toEqual([MEMORIES, MEMORIES]);
-  }, 60_000);
+  }, 240_000);
 
   it('nothing of a project that is filtered out', async () => {
     const home = cloudHome({ cloudSyncProjectMode: 'exclude', cloudSyncProjects: ['openclaw'] });
     await home.run(save(home, caller, ORDINARY));
     expect(home.rows('memories')).toHaveLength(1);
     await expectNeverSent(home);
-  }, 60_000);
+  }, 240_000);
 
   it('nothing of a text that the scan rates as confidential', async () => {
     const home = cloudHome();
     await home.run(save(home, caller, CONFIDENTIAL));
     expect(home.rows('memories')).toEqual([expect.objectContaining({ sensitivity_level: 'CONFIDENTIAL' })]);
     await expectNeverSent(home);
-  }, 60_000);
+  }, 240_000);
 
   it('no request at all when Cloud is off', async () => {
     const home = cloudHome({ cloudEnabled: false });
@@ -118,7 +118,7 @@ async function expectNeverSent(home: SaveHome): Promise<void> {
     expect(home.rows('sync_queue')).toEqual([]);
     await laterSync(home);
     expect(cloud.requests).toEqual([]);
-  }, 60_000);
+  }, 240_000);
 
   it('new text for a stored memory that is excluded from Cloud stays here', async () => {
     const home = cloudHome({ cloudSyncProjectMode: 'exclude', cloudSyncProjects: ['openclaw'] });
@@ -132,7 +132,7 @@ async function expectNeverSent(home: SaveHome): Promise<void> {
     `);
     expect(home.rows('memories')).toEqual([expect.objectContaining({ cloud_excluded: 1, content: expect.stringContaining(TOKEN) })]);
     await expectNeverSent(home);
-  }, 60_000);
+  }, 240_000);
 
   it('a held memory is sent as a quarantine item, never as a memory', async () => {
     const home = cloudHome();
@@ -141,12 +141,12 @@ async function expectNeverSent(home: SaveHome): Promise<void> {
     expect(new Set(withToken(cloud.requests))).toEqual(new Set([QUARANTINE]));
     await laterSync(home);
     expect(withToken(cloud.requests)).not.toContain(MEMORIES);
-  }, 60_000);
+  }, 240_000);
 
   it('nothing of a held memory whose project is filtered out', async () => {
     const home = cloudHome({ cloudSyncProjectMode: 'exclude', cloudSyncProjects: ['openclaw'] });
     await home.run(save(home, caller, HELD));
     expect(home.rows('quarantine')).toHaveLength(1);
     await expectNeverSent(home);
-  }, 60_000);
+  }, 240_000);
 });

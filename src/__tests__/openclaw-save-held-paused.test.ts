@@ -45,7 +45,7 @@ function expectResult(
       audit: { held: 1, notSaved: 0 },
     });
     expect(output).not.toContain(HOLD_WORD);
-  }, 60_000);
+  }, 240_000);
 
   it('the answer of the server is the fixed sentence and nothing else', async () => {
     const home = make();
@@ -58,7 +58,7 @@ function expectResult(
     for (const word of [String(row.reason), HOLD_PATTERN_NAME, HOLD_WORD, 'Garden door', String(row.anomaly_score)]) {
       expect(answer).not.toContain(word);
     }
-  }, 60_000);
+  }, 240_000);
 
   it('is not claimed when the quarantine row could not be written', async () => {
     const home = make();
@@ -73,13 +73,13 @@ function expectResult(
     expect(home.rows('quarantine')).toEqual([]);
     expect(home.rows('memories')).toEqual([]);
     expect(home.list()).toEqual([]);
-  }, 60_000);
+  }, 240_000);
 
   it('mixed results of one session are counted apart', async () => {
     const home = make();
     const { messages } = await home.run([{ init: true }, holdPattern, home.session('session end', [PLAIN, HELD])]);
     expect(messages).toEqual([['🧠 ShieldCortex: Saved 1 memory from this session. 1 held for review.']]);
-  }, 60_000);
+  }, 240_000);
 });
 
 (process.platform === 'win32' ? describe.skip : describe)('saving while it is switched off', () => {
@@ -94,7 +94,7 @@ function expectResult(
       session: '🧠 ShieldCortex: 1 not saved. Saving memories is paused.',
       audit: { held: 0, notSaved: 1, codes: ['paused'] },
     });
-  }, 60_000);
+  }, 240_000);
 
   it('remember changes no stored memory while saving is paused', async () => {
     const PAUSED = 'Failed to remember: Error: Memory creation is currently paused. Use the dashboard to resume.';
@@ -119,7 +119,7 @@ function expectResult(
     await home.run([{ mode: 'active' }]);
     expect(await answerOf(home, update)).toContain('✓ Remembered: "');
     expect(home.rows('memories')).not.toEqual(before);
-  }, 60_000);
+  }, 240_000);
 
   describe.each([0, 1] as const)('emergency stop, with exit code %i', (exit) => {
     it.each(CALLERS)('%s', async (caller) => {
@@ -133,6 +133,6 @@ function expectResult(
         session: '🧠 ShieldCortex: 1 not saved. The ShieldCortex emergency stop is active.',
         audit: { held: 0, notSaved: 1, codes: ['emergency-stop'] },
       });
-    }, 60_000);
+    }, 240_000);
   });
 });

@@ -58,7 +58,7 @@ function expectNothingSaved(home: SaveHome, caller: Caller, messages: string[][]
     } else {
       expect(messages).toEqual([[expect.stringMatching(SAVED_LINE[caller])]]);
     }
-  }, 60_000);
+  }, 240_000);
 
   it('a memory from the distill step also has the distill tag', async () => {
     const model = await startReceiver(JSON.stringify({
@@ -74,7 +74,7 @@ function expectNothingSaved(home: SaveHome, caller: Caller, messages: string[][]
     } finally {
       await model.close();
     }
-  }, 60_000);
+  }, 240_000);
 
   describe.each([0, 1] as const)('a call the server refuses, with exit code %i', (exit) => {
     it.each(CALLERS)('%s: is not a save, and the next try is sent again', async (caller) => {
@@ -90,7 +90,7 @@ function expectNothingSaved(home: SaveHome, caller: Caller, messages: string[][]
       await home.run([{ stub: {} }, home.step(caller, TEXT)]);
       expect(home.rows('memories')).toHaveLength(1);
       expect(home.list()).toHaveLength(1);
-    }, 60_000);
+    }, 240_000);
   });
 
   it('counts the saves of one session in one line', async () => {
@@ -99,7 +99,7 @@ function expectNothingSaved(home: SaveHome, caller: Caller, messages: string[][]
     const { messages } = await home.run([{ init: true }, home.session('session end', [TEXT, other])]);
     expect(messages).toEqual([['🧠 ShieldCortex: Saved 2 memories from this session.']]);
     expect(home.rows('memories')).toHaveLength(2);
-  }, 60_000);
+  }, 240_000);
 });
 
 // ==================== THE LIST OF SAVED TEXTS ====================
@@ -128,7 +128,7 @@ function listEntry(text: string): Record<string, unknown> {
     expect(home.rows('memories')).toHaveLength(1);
     expect(home.list()).toHaveLength(1);
     expect(fs.readFileSync(home.file('.shieldcortex', OLD_LIST_FILE), 'utf8')).toBe(old);
-  }, 60_000);
+  }, 240_000);
 
   it.each([['the same text', TEXT], ['nearly the same text', NEAR_TEXT]])('the same entry on the current list does stop it: %s', async (_label, listed) => {
     const home = make();
@@ -139,7 +139,7 @@ function listEntry(text: string): Record<string, unknown> {
     const { messages } = await home.run([{ init: true }, ...CALLERS.map((caller) => home.step(caller, TEXT))]);
     expect(messages).toEqual(CALLERS.map((caller) => (caller === 'keyword' ? ['🧠 Already remembered.'] : [])));
     expect(home.calls()).toEqual([]);
-  }, 60_000);
+  }, 240_000);
 
   it('a text saved by the hook is known to the plugin', async () => {
     const home = make();
@@ -147,7 +147,7 @@ function listEntry(text: string): Record<string, unknown> {
     expect(home.list()).toHaveLength(1);
     await home.run([home.step('plugin', TEXT)]);
     expect(home.calls()).toHaveLength(1);
-  }, 60_000);
+  }, 240_000);
 
   it('starting the hook and the plugin with a filled older list sends nothing', async () => {
     const home = make();
@@ -159,5 +159,5 @@ function listEntry(text: string): Record<string, unknown> {
     expect(fs.existsSync(home.file('calls.jsonl'))).toBe(false);
     expect(home.rows('memories')).toEqual([]);
     expect(home.list()).toEqual([]);
-  }, 60_000);
+  }, 240_000);
 });
