@@ -164,7 +164,9 @@ export async function executeRemember(input: RememberInput): Promise<{
       project: resolvedProject ?? undefined,
       limit: 3,
     });
-    // Nothing from here to `addMemory` waits, so its own check works with this state.
+    // Nothing in this process waits from here to `addMemory`, but another process
+    // can still set Pause. The check under the write lock (`checkPauseAtWrite`)
+    // covers that for a new memory.
     if (isPausedNow()) throw new MemoryPausedError();
 
     // If a very similar memory exists, genuinely UPDATE it with the new
@@ -251,7 +253,7 @@ export async function executeRemember(input: RememberInput): Promise<{
       memoryInput,
       undefined,
       derivedSource ?? { type: 'cli', identifier: 'mcp' },
-      { sourceAttested: input.sourceAttested, memoryAdmission: input.memoryAdmission },
+      { sourceAttested: input.sourceAttested, memoryAdmission: input.memoryAdmission, checkPauseAtWrite: true },
     );
 
     // The row was stored and then moved to quarantine with others like it.

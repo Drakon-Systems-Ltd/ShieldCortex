@@ -175,6 +175,20 @@ export function isPausedNow(): boolean {
   return isPaused();
 }
 
+/**
+ * Is saving paused according to the row itself? For a check inside a write
+ * transaction, where no other process can change the row before the commit. The
+ * row is not taken from the cache or put into it; without a row, `isPaused`
+ * answers. Any mode other than `active` counts as paused, and a read that fails
+ * throws, so that the caller does not save.
+ */
+export function isPausedInDatabase(): boolean {
+  const row = getDatabase()
+    .prepare('SELECT mode FROM control_state WHERE id = 1')
+    .get() as { mode: string } | undefined;
+  return row ? row.mode !== 'active' : isPaused();
+}
+
 export function pause(): void {
   refreshControlState(true); // see current row before the precedence check
   if (mode === 'kill_switch') return; // kill switch takes precedence

@@ -17,6 +17,36 @@ let searches = 0;
 let duringSearch: (() => void) | undefined;
 /** Real scores stay below the 0.9 from which a similar memory is updated. */
 let bestScore: number | undefined;
+/** What the other process does after the last question of `remember`, before `addMemory`. */
+let duringFilter: (() => void) | undefined;
+let cloudOn = false;
+const gate = await import('../license/gate.js');
+jest.unstable_mockModule('../license/gate.js', () => ({
+  ...gate,
+  isFeatureEnabled: (feature: Parameters<typeof gate.isFeatureEnabled>[0]) =>
+    (cloudOn && feature === 'cloud_sync') || gate.isFeatureEnabled(feature),
+}));
+const filter = await import('../memory/save-filter.js');
+jest.unstable_mockModule('../memory/save-filter.js', () => ({
+  ...filter,
+  shouldFilterMemory: (...args: Parameters<typeof filter.shouldFilterMemory>) => {
+    duringFilter?.();
+    return filter.shouldFilterMemory(...args);
+  },
+}));
+// The store loads its Cloud modules through createRequire, which Jest cannot do
+// for ES modules. Hand it the same real modules.
+const cloudModules = new Map<string, unknown>();
+const nodeModule = await import('node:module');
+jest.unstable_mockModule('node:module', () => ({
+  ...nodeModule,
+  createRequire: (from: string | URL) => {
+    const real = nodeModule.createRequire(from);
+    return Object.assign((id: string) => cloudModules.get(id) ?? real(id), { resolve: real.resolve });
+  },
+}));
+cloudModules.set('../cloud/memory-sync.js', await import('../cloud/memory-sync.js'));
+cloudModules.set('../cloud/graph-sync.js', await import('../cloud/graph-sync.js'));
 const store = await import('../memory/store.js');
 jest.unstable_mockModule('../memory/store.js', () => ({
   ...store,
@@ -30,8 +60,9 @@ jest.unstable_mockModule('../memory/store.js', () => ({
 }));
 
 const { closeDatabase, getDatabase, initDatabase } = await import('../database/init.js');
-const { executeRemember } = await import('../tools/remember.js');
+const { executeRemember, rememberSchema } = await import('../tools/remember.js');
 const { isPaused, resume } = await import('../api/control.js');
+const { setCloudConfig } = await import('../cloud/config.js');
 
 const PAUSED = { success: false, error: expect.stringContaining('Memory creation is currently paused.') };
 const FIRST = { title: 'Kettle shelf', content: 'The kettle stands on the shelf beside the marbles in the kitchen.', project: 'openclaw' };
@@ -39,9 +70,49 @@ const NEXT = { title: 'Garden bench', content: 'The garden bench is under the ol
 
 const rows = (): unknown[] => getDatabase().prepare('SELECT * FROM memories ORDER BY id').all();
 
+/** Everything a stored memory leaves behind, in all tables that hold a part of it. */
+const stored = (): Record<string, unknown[]> => ({
+  memories: rows(),
+  ...Object.fromEntries([
+    ['links', 'SELECT * FROM memory_links'],
+    ['entities', 'SELECT * FROM memory_entities'],
+    ['fragments', 'SELECT * FROM fragmentation_entities'],
+    ['events', "SELECT * FROM events WHERE type = 'memory_created'"],
+    ['outbox', "SELECT * FROM sync_queue WHERE delivery_key LIKE 'memory:%' OR delivery_key LIKE 'graph:%'"],
+  ].map(([name, sql]) => [name, getDatabase().prepare(sql).all()])),
+});
+
+/**
+ * Follow the statements of this process. `beforeTransaction` runs when the
+ * INSERT is prepared, which is the last step before its transaction starts, and
+ * `beforeInsert` directly before the INSERT itself, inside the transaction.
+ */
+const watch = (at: { beforeTransaction?: () => void; beforeInsert?: () => void } = {}): string[] => {
+  const seen: string[] = [];
+  const db = getDatabase();
+  const prepare = db.prepare.bind(db);
+  jest.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+    const statement = prepare(sql);
+    if (/^\s*SELECT\b[^;]*\bFROM control_state\b/.test(sql)) seen.push('control read');
+    if (/^\s*INSERT INTO memories \(/.test(sql)) {
+      seen.push('transaction next');
+      at.beforeTransaction?.();
+      const run = statement.run.bind(statement);
+      statement.run = ((...values: unknown[]) => {
+        seen.push('insert');
+        at.beforeInsert?.();
+        return run(...values);
+      }) as typeof statement.run;
+    }
+    return statement;
+  }) as typeof db.prepare);
+  return seen;
+};
+
 let dir: string;
 let other: Database.Database;
 let now = Date.now();
+const configDirBefore = process.env.SHIELDCORTEX_CONFIG_DIR;
 
 const otherSets = (mode: 'active' | 'paused' | 'kill_switch'): void => {
   other.prepare(`INSERT INTO control_state (id, mode, meta_json, updated_at) VALUES (1, ?, NULL, CURRENT_TIMESTAMP)
@@ -61,6 +132,9 @@ describe('a Pause set by another process', () => {
     other = new Database(file, { timeout: 5000 });
     duringSearch = undefined;
     bestScore = undefined;
+    duringFilter = undefined;
+    cloudOn = false;
+    process.env.SHIELDCORTEX_CONFIG_DIR = dir;
     resume();
     expect(await executeRemember(FIRST)).toMatchObject({ success: true });
     expect(rows()).toHaveLength(1);
@@ -74,6 +148,8 @@ describe('a Pause set by another process', () => {
     other.close();
     closeDatabase();
     jest.restoreAllMocks();
+    if (configDirBefore === undefined) delete process.env.SHIELDCORTEX_CONFIG_DIR;
+    else process.env.SHIELDCORTEX_CONFIG_DIR = configDirBefore;
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -127,6 +203,91 @@ describe('a Pause set by another process', () => {
     expect(await executeRemember(NEXT)).toMatchObject(PAUSED);
     expect(searches).toBe(1);
     expect(rows()).toEqual(before);
+  });
+
+  it('after the last question, before the memory is added: nothing is stored', async () => {
+    const before = stored();
+    duringFilter = () => otherSets('paused');
+    const seen = watch();
+    expect(await executeRemember(NEXT)).toMatchObject(PAUSED);
+    expect(seen).not.toContain('insert');
+    expect(stored()).toEqual(before);
+  });
+
+  it('the same with Cloud switched on: nothing is stored and nothing waits to be sent', async () => {
+    cloudOn = true;
+    setCloudConfig({ cloudEnabled: true, cloudApiKey: 'sc_test_key_not_real', cloudBaseUrl: 'http://127.0.0.1:9' });
+    jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    const before = stored();
+    duringFilter = () => otherSets('paused');
+    expect(await executeRemember(NEXT)).toMatchObject(PAUSED);
+    expect(stored()).toEqual(before);
+
+    // The same call does leave a row to send once saving is active again.
+    duringFilter = undefined;
+    otherSets('active');
+    expect(await executeRemember(NEXT)).toMatchObject({ success: true });
+    expect(stored().outbox.length).toBeGreaterThan(before.outbox.length);
+  });
+
+  it.each(['paused', 'kill_switch'] as const)('%s directly before the save starts: nothing is stored', async (mode) => {
+    const before = stored();
+    const seen = watch({ beforeTransaction: () => otherSets(mode) });
+    expect(await executeRemember(NEXT)).toMatchObject(PAUSED);
+    expect(seen).toContain('transaction next');
+    expect(seen).not.toContain('insert');
+    expect(stored()).toEqual(before);
+  });
+
+  it('while the save runs: the Pause has to wait for it, and stops the next one', async () => {
+    const impatient = new Database(path.join(dir, 'memories.db'), { timeout: 0 });
+    try {
+      const pause = (): unknown => {
+        try {
+          return impatient.prepare("UPDATE control_state SET mode = 'paused' WHERE id = 1").run().changes;
+        } catch (error) {
+          return (error as { code?: string }).code;
+        }
+      };
+      let answer: unknown;
+      const seen = watch({ beforeInsert: () => { answer = pause(); } });
+      const result = await executeRemember(NEXT);
+      expect(answer).toBe('SQLITE_BUSY');
+      expect(result).toMatchObject({ success: true });
+      expect(seen.slice(-3)).toEqual(['transaction next', 'control read', 'insert']);
+      expect(rows()).toHaveLength(2);
+
+      expect(pause()).toBe(1);
+      const before = stored();
+      expect(await executeRemember({ ...NEXT, title: 'Rain barrel' })).toMatchObject(PAUSED);
+      expect(stored()).toEqual(before);
+    } finally {
+      impatient.close();
+    }
+  });
+
+  it('a control state that cannot be read when the save starts: nothing is stored', async () => {
+    const before = stored();
+    duringFilter = () => { other.exec('ALTER TABLE control_state RENAME TO control_state_away'); };
+    try {
+      expect(await executeRemember(NEXT)).toMatchObject({ success: false });
+    } finally {
+      other.exec('ALTER TABLE control_state_away RENAME TO control_state');
+    }
+    expect(stored()).toEqual(before);
+  });
+
+  it('other callers of addMemory ask as before, and their save does not start with a lock', () => {
+    const seen = watch({ beforeInsert: () => otherSets('active') });
+    store.addMemory(NEXT);
+    expect(seen).toEqual(['control read', 'transaction next', 'insert']);
+    expect(rows()).toHaveLength(2);
+  });
+
+  it('a caller of the tool cannot set the check', async () => {
+    expect(rememberSchema.safeParse({ ...NEXT, checkPauseAtWrite: false }).success).toBe(false);
+    expect(await executeRemember({ ...NEXT, checkPauseAtWrite: false } as typeof NEXT)).toMatchObject({ success: false });
+    expect(rows()).toHaveLength(1);
   });
 
   it('a Resume by the other process is followed at once', async () => {

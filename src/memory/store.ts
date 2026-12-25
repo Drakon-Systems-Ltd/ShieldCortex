@@ -54,7 +54,7 @@ import {
 } from '../api/events.js';
 import { generateEmbedding, cosineSimilarity } from '../embeddings/index.js';
 import { isWorkerDisposedError } from '../embeddings/generator.js';
-import { isPaused } from '../api/control.js';
+import { isPaused, isPausedInDatabase } from '../api/control.js';
 import { extractFromMemory } from '../graph/extract.js';
 import { processExtractionResult, removeMemoryGraph, replaceMemoryGraph } from '../graph/resolve.js';
 import type { TripleProvenance } from '../graph/resolve.js';
@@ -784,18 +784,30 @@ function assertAssessmentMatches(
   }
 }
 
+interface AddMemoryOptions {
+  sourceAttested?: boolean;
+  memoryAdmission?: MemoryAdmission;
+  /**
+   * INTERNAL — set by the `remember` tool only; not a setting and not part of
+   * its input. The insert takes the database write lock first and reads the
+   * stored control state under it, so a Pause from another process either
+   * stops this save or comes after it.
+   */
+  checkPauseAtWrite?: boolean;
+}
+
 /** Add a new memory through the full defended admission seam. */
 export function addMemory(
   input: MemoryInput,
   config?: MemoryConfig,
   source?: DefenceSource,
-  options?: { sourceAttested?: boolean; memoryAdmission?: MemoryAdmission },
+  options?: AddMemoryOptions,
 ): Memory;
 export function addMemory(
   input: MemoryInput,
   config: MemoryConfig = resolveMemoryConfig(),
   source?: DefenceSource,
-  options?: { sourceAttested?: boolean; memoryAdmission?: MemoryAdmission },
+  options?: AddMemoryOptions,
   capability?: InternalAddMemoryOptions | ApprovalAddOptions,
 ): Memory {
   const internal = capability?.token === NATIVE_IMPORT_ADMISSION_TOKEN ? capability : undefined;
@@ -994,7 +1006,8 @@ export function addMemory(
   // crash cannot commit the local row without a durable outbound event (or vice versa).
   let createOutboxRecord: import('../cloud/memory-sync.js').SyncedMemoryRecord | null = null;
   let createOutboxKey: string | null = null;
-  const insertedId = db.transaction(() => {
+  const insert = db.transaction(() => {
+    if (options?.checkPauseAtWrite && isPausedInDatabase()) throw new MemoryPausedError();
     const memoryUuid = randomUUID();
     const result = stmt.run(
       memoryUuid,
@@ -1053,7 +1066,8 @@ export function addMemory(
       }
     }
     return id;
-  })();
+  });
+  const insertedId = options?.checkPauseAtWrite ? insert.immediate() : insert();
 
   const memory = getMemoryById(insertedId)!;
 
