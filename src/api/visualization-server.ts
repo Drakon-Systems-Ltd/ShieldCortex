@@ -500,6 +500,8 @@ export function handleV1Scan(req: Request, res: Response): void {
       title ?? 'Untitled',
       defenceSource,
       defenceConfig,
+      undefined,
+      { quarantineSync: { mayBeSent: true, memories: [] } },
     );
 
     res.json(result);
@@ -544,6 +546,8 @@ export function handleV1ScanBatch(req: Request, res: Response): void {
         item.title ?? 'Untitled',
         defenceSource,
         defenceConfig,
+        undefined,
+        { quarantineSync: { mayBeSent: true, memories: [] } },
       );
     });
 

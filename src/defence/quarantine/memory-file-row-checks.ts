@@ -110,6 +110,27 @@ export function findReviewedMemoryFileRow(
 }
 
 /**
+ * Whether the memory-file scanner made this row. The type alone does not
+ * decide. The scanner leaves one of two traces that no other writer does: a
+ * record for exactly this text, or a link to the audit row of its own scan of
+ * this file.
+ */
+export function isScannedMemoryFileRow(row: Record<string, unknown>): boolean {
+  if (row.source_type !== 'memory_file') return false;
+  if (readMemoryFileRowCheck(row).credential !== 'missing') return true;
+  try {
+    return getDatabase().prepare(`
+      SELECT 1 FROM quarantine q
+      JOIN defence_audit a ON a.id = q.audit_id
+      WHERE q.id = ? AND q.source_type = 'memory_file'
+        AND a.source_type = 'cli' AND a.source_identifier = 'memory-file:' || q.source_identifier
+    `).get(row.id) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Read the record for a `memory_file` row, together with the row as it is now.
  * A caller's copy that is no longer the stored row is neither pending nor
  * recorded. Never throws: anything unreadable is `missing`.

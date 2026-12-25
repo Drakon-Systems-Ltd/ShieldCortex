@@ -1825,11 +1825,18 @@ type PipelineRunner = (
   title: string,
   source: { type: string; identifier: string },
   // Optional trailing params of the real runDefencePipeline (config, project,
-  // options). Only options.sourceAttested is used here: the agent:openclaw
-  // identity below is a plugin-code literal, attested by construction.
+  // options). options.sourceAttested: the agent:openclaw identity below is a
+  // plugin-code literal, attested by construction. options.quarantineSync: the
+  // text is new and belongs to no stored memory.
   config?: unknown,
   project?: string,
-  options?: { sourceAttested?: boolean },
+  options?: {
+    sourceAttested?: boolean;
+    quarantineSync?: {
+      mayBeSent: true;
+      memories: Array<{ cloudExcluded: boolean; sensitivityLevel: string | null; project: string | null }>;
+    };
+  },
 ) => {
   allowed: boolean;
   firewall: {
@@ -3656,7 +3663,10 @@ export function createInterceptor(
       // Identity is a plugin-code literal → attested by construction. Hostile
       // CONTENT that BLOCKs accrues to agent:openclaw — the channel, same
       // conduit-accrual model as the hooks; advisory soak absorbs it.
-      const result = pipeline(content, title, { type: 'agent', identifier: 'openclaw' }, undefined, undefined, { sourceAttested: true });
+      const result = pipeline(content, title, { type: 'agent', identifier: 'openclaw' }, undefined, undefined, {
+        sourceAttested: true,
+        quarantineSync: { mayBeSent: true, memories: [] },
+      });
       pipelineDurationMs = Date.now() - pipelineStart;
       severity = mapSeverity(result.firewall);
       firewallResult = result.firewall.result;

@@ -8,12 +8,30 @@ import {
   type CloudSyncControls,
 } from './config.js';
 import { enqueueFailedQuarantineSync } from './sync-queue.js';
-import { getDatabase, isDatabaseInitialized } from '../database/init.js';
+import { getDatabase } from '../database/init.js';
 import { redactCredentials } from '../defence/credential-leak/index.js';
 import { sanitiseInput } from '../defence/input-sanitisation/index.js';
 import { classifySensitivity, hasRedactionToken, redactForPersistence } from '../defence/sensitivity/index.js';
-import { readMemoryFileRowCheck, type MemoryFileRowCheck } from '../defence/quarantine/memory-file-row-checks.js';
+import {
+  isScannedMemoryFileRow,
+  readMemoryFileRowCheck,
+  type MemoryFileRowCheck,
+} from '../defence/quarantine/memory-file-row-checks.js';
+import { readHeldRowOrigin } from '../defence/quarantine/new-text-marker.js';
+import { highestLevel } from '../defence/sensitivity/levels.js';
 import type { SensitivityLevel } from '../defence/types.js';
+
+/**
+ * What one memory is stored with, for a text that belongs to it. A level that
+ * is missing, empty or unknown is never read as PUBLIC.
+ */
+export interface QuarantineMemoryValues {
+  /** The memory is excluded from Cloud. */
+  cloudExcluded: boolean;
+  /** The level the memory is stored with. */
+  sensitivityLevel: string | null;
+  project: string | null;
+}
 
 /** A quarantine entry as presented to the cloud sync gate. */
 export interface QuarantineSyncEntry {
@@ -36,10 +54,16 @@ export interface QuarantineSyncEntry {
    * source types; a `memory_file` entry without it is held in full mode.
    */
   memory_file_row?: { id: unknown; status: unknown };
+  /**
+   * Set only when the caller says that the text may be sent: the stored values
+   * of every memory the text belongs to, or an empty list when it belongs to
+   * none. Without it nothing is sent. Never part of the payload.
+   */
+  memories?: QuarantineMemoryValues[];
 }
 
 /** The exact body POSTed to `/v1/quarantine/ingest` after gating + redaction. */
-export interface QuarantineSyncPayload extends Omit<QuarantineSyncEntry, 'memory_file_row'> {
+export interface QuarantineSyncPayload extends Omit<QuarantineSyncEntry, 'memory_file_row' | 'memories'> {
   original_content: string;
   original_title: string | undefined;
   content_redacted: boolean;
@@ -75,17 +99,23 @@ function memoryFileRowHold(row: MemoryFileRowCheck | undefined, controls: CloudS
   return row.credential === 'missing' ? 'scan' : null;
 }
 
-/** True when the entry would be considered for sync but is held until its file is scanned again. */
+/**
+ * True when the entry would be considered for sync but is held until its file is
+ * scanned again. An entry without `memories` is not considered for sync.
+ */
 export function isHeldForScan(
-  entry: Pick<QuarantineSyncEntry, 'project' | 'source_type' | 'original_content' | 'memory_file_row'>,
+  entry: Pick<QuarantineSyncEntry, 'project' | 'source_type' | 'original_content' | 'memory_file_row' | 'memories'>,
   controls: CloudSyncControls,
 ): boolean {
-  return shouldSyncProject(entry.project ?? null, controls) && memoryFileRowHold(currentRowCheck(entry), controls) === 'scan';
+  return entry.memories !== undefined
+    && shouldSyncProject(entry.project ?? null, controls)
+    && memoryFileRowHold(currentRowCheck(entry), controls) === 'scan';
 }
 
 /** {@link isHeldForScan} for a stored row, without building the rest of its sync entry. */
 export function isRowHeldForScan(row: Record<string, unknown>, controls: CloudSyncControls): boolean {
-  return isHeldForScan({ project: rowProject(row), ...rowText(row) }, controls);
+  return isScannedMemoryFileRow(row)
+    && isHeldForScan({ project: rowProject(row), ...rowText(row), memories: [] }, controls);
 }
 
 function rowProject(row: Record<string, unknown>): string | null {
@@ -115,14 +145,18 @@ export function describeHeldForScan(count: number): string {
  * CloudSyncControls and credential redaction BEFORE any content leaves the
  * device. Returns `null` when the entry must NOT be sent at all.
  *
- * This is the SINGLE gate for quarantine content. Every path that ships
- * quarantine content to the cloud — the automatic fire-and-forget sync below
- * AND the dashboard bulk "sync pending to cloud" route — must go through it,
- * so the `CONFIDENTIAL+ excluded by default` promise cannot be bypassed by
- * choosing a different entry point.
+ * This is the one gate for quarantine content. It applies the Cloud project,
+ * exclusion and sensitivity settings when a new payload is prepared. The live
+ * sync below and `prepareStoredQuarantineItem`, for the bulk sync, both use it.
  *
- *   - project filter (`shouldSyncProject`) — excluded projects never sync
- *   - `excludeSensitive` — CONFIDENTIAL+ items are dropped entirely, and so is
+ *   - `memories` — required. An entry without it is not sent, and neither is
+ *     one with a memory that is excluded from Cloud, in any content mode
+ *   - project filter (`shouldSyncProject`) — excluded projects never sync. The
+ *     project of the entry and of every memory must pass
+ *   - the level is the highest of the entry's own and every memory's. The
+ *     payload carries it. A missing, empty or unknown level counts as at least
+ *     CONFIDENTIAL
+ *   - `excludeSensitive` — items rated PERSONAL or higher are dropped, and so is
  *     a `memory_file` row whose record is a yes now, whatever level it was given
  *   - stored `memory_file` rows — see `memoryFileRowHold`
  *   - `contentMode: 'metadata'` — content/title are redacted to a placeholder
@@ -140,8 +174,14 @@ export function prepareQuarantineSyncPayload(
   entry: QuarantineSyncEntry,
   controls: CloudSyncControls = getCloudSyncControls(),
 ): QuarantineSyncPayload | null {
-  if (!shouldSyncProject(entry.project ?? null, controls)) return null;
-  if (controls.excludeSensitive && isSensitiveLevel(entry.sensitivity_level ?? null)) return null;
+  const { memories } = entry;
+  if (!Array.isArray(memories)) return null;
+  // A gap in the list, or an item that is not an object, is refused here too.
+  if ([...memories].some((memory) => memory?.cloudExcluded !== false)) return null;
+  const projects = [entry.project, ...memories.map((memory) => memory.project)];
+  if (!projects.every((project) => shouldSyncProject(project ?? null, controls))) return null;
+  const level = highestLevel([entry.sensitivity_level, ...memories.map((memory) => memory.sensitivityLevel)]);
+  if (controls.excludeSensitive && isSensitiveLevel(level)) return null;
   const check = currentRowCheck(entry);
   if (controls.excludeSensitive && check?.credential === 'found') return null;
   if (memoryFileRowHold(check, controls) !== null) return null;
@@ -161,9 +201,10 @@ export function prepareQuarantineSyncPayload(
       ? redactCredentials(pii.title)
       : pii.title;
 
-  const { memory_file_row: _localOnly, ...sendable } = entry;
+  const { memory_file_row: _localRow, memories: _localValues, ...sendable } = entry;
   return {
     ...sendable,
+    sensitivity_level: level,
     original_content: safeContent,
     original_title: safeTitle,
     content_redacted: metadataOnly,
@@ -173,37 +214,21 @@ export function prepareQuarantineSyncPayload(
   };
 }
 
-const LEVEL_RANK: Record<SensitivityLevel, number> = { PUBLIC: 0, INTERNAL: 1, PERSONAL: 2, CONFIDENTIAL: 3, RESTRICTED: 4 };
-const LEVELS: SensitivityLevel[] = ['PUBLIC', 'INTERNAL', 'PERSONAL', 'CONFIDENTIAL', 'RESTRICTED'];
-
 /**
- * Rank a stored level string. Unknown but non-empty values are ranked as
- * CONFIDENTIAL — `isSensitiveLevel` already treats them as sensitive, so the
- * gate and the payload agree. Empty/missing → null (no information).
+ * The level in the `defence_audit` row that is linked to a held row, as stored.
+ * Empty when there is no link or the linked row is gone: the stored text then
+ * decides alone. A linked row that cannot be read gives a level that is not
+ * known, and `highestLevel` counts that as CONFIDENTIAL.
  */
-function rankLevel(level: unknown): number | null {
-  if (typeof level !== 'string') return null;
-  const normalised = level.trim().toUpperCase();
-  if (normalised.length === 0) return null;
-  return normalised in LEVEL_RANK ? LEVEL_RANK[normalised as SensitivityLevel] : LEVEL_RANK.CONFIDENTIAL;
-}
-
-/**
- * The live classification recorded for a quarantined write, when the row is
- * linked to its `defence_audit` entry. `null` when the row has no link, the
- * linked entry is gone, or the database is not available — callers must then
- * fall back to the conservative reconstruction, never to "PUBLIC".
- */
-function readAuditSensitivity(auditId: unknown): string | null {
-  if (typeof auditId !== 'number' || !Number.isInteger(auditId)) return null;
+function linkedAuditLevel(auditId: unknown): unknown[] {
+  if (auditId === null || auditId === undefined) return [];
   try {
-    if (!isDatabaseInitialized()) return null;
     const row = getDatabase()
       .prepare('SELECT sensitivity_level FROM defence_audit WHERE id = ?')
-      .get(auditId) as { sensitivity_level?: unknown } | undefined;
-    return typeof row?.sensitivity_level === 'string' ? row.sensitivity_level : null;
+      .get(auditId) as { sensitivity_level: unknown } | undefined;
+    return row ? [row.sensitivity_level] : [];
   } catch {
-    return null;
+    return [null];
   }
 }
 
@@ -226,44 +251,97 @@ function readAuditSensitivity(auditId: unknown): string | null {
  * exact pair the live pipeline classifies), and sanitised content +
  * sanitised title — and the result is the HIGHEST of those, the live level
  * recorded on the linked `defence_audit` row (trusted provenance, when the
- * row has one), and a CONFIDENTIAL floor when the stored text carries a
- * write-time redaction token (an identifier was present at persistence, and
- * identifier-grade PII is at least CONFIDENTIAL). Rows without an audit link
- * (manual / cluster quarantine, or a link cleared when its audit row was
- * deleted) get everything except provenance. For a row whose stored text is
+ * row has one; an empty or unknown value there, or a row that cannot be read,
+ * counts as CONFIDENTIAL), and a CONFIDENTIAL floor when the stored text
+ * carries a write-time redaction token (an identifier was present at
+ * persistence, and identifier-grade PII is at least CONFIDENTIAL). Rows
+ * without an audit link (manual / cluster quarantine, or a link cleared when
+ * its audit row was deleted) get everything except provenance. For a row whose stored text is
  * what the pipeline saw, the live-pair view alone reproduces the live
  * classification, so the maximum is never lower than it; where persistence
  * rewrote the text, the token floor and provenance are the evidence.
  *
  * A `memory_file` row stores an excerpt, so it also gets a CONFIDENTIAL floor
- * when its full-text record says the checks found a recognised credential or
- * did not finish.
+ * when its full-text record says that the checks found a recognised credential
+ * or did not finish. Without a record `memoryFileRowHold` decides.
  */
 export function reconstructQuarantineSensitivity(row: Record<string, unknown>): SensitivityLevel {
   const content = typeof row.original_content === 'string' ? row.original_content : '';
   const title = typeof row.original_title === 'string' ? row.original_title : '';
 
-  let rank = LEVEL_RANK[classifySensitivity(content, title).level];
   const sanitisedContent = sanitiseInput(content).sanitised;
-  rank = Math.max(rank, LEVEL_RANK[classifySensitivity(sanitisedContent, title).level]);
-  rank = Math.max(rank, LEVEL_RANK[classifySensitivity(sanitisedContent, sanitiseInput(title).sanitised).level]);
-  if (hasRedactionToken(content) || hasRedactionToken(title)) rank = Math.max(rank, LEVEL_RANK.CONFIDENTIAL);
-  const provenance = rankLevel(readAuditSensitivity(row.audit_id));
-  if (provenance !== null) rank = Math.max(rank, provenance);
-  if (currentRowCheck(rowText(row))?.credential === 'found') rank = Math.max(rank, LEVEL_RANK.CONFIDENTIAL);
+  const levels: unknown[] = [
+    classifySensitivity(content, title).level,
+    classifySensitivity(sanitisedContent, title).level,
+    classifySensitivity(sanitisedContent, sanitiseInput(title).sanitised).level,
+  ];
+  if (hasRedactionToken(content) || hasRedactionToken(title)) levels.push('CONFIDENTIAL');
+  levels.push(...linkedAuditLevel(row.audit_id));
+  if (currentRowCheck(rowText(row))?.credential === 'found') levels.push('CONFIDENTIAL');
 
-  return LEVELS[rank];
+  return highestLevel(levels);
 }
 
 /**
- * Map a persisted `quarantine` table row to a sync entry.
+ * Whether a stored row is positively known to be one that may go. A row with
+ * the type of a memory file needs the trace of the memory-file scanner. Every
+ * other row must be a new memory held by the scan, with the marker of its
+ * writer and a level in its audit row. What a row says about itself (type,
+ * source, reason) is not enough; stored evidence decides.
+ */
+function isKnownToBeSendable(row: Record<string, unknown>): boolean {
+  if (row.source_type === 'memory_file') return isScannedMemoryFileRow(row);
+  const origin = readHeldRowOrigin(row.id);
+  return origin.newText && origin.auditLevel !== null;
+}
+
+export interface StoredQuarantineItem {
+  /** What the bulk sync may send, or null. */
+  payload: QuarantineSyncPayload | null;
+  heldForScan: boolean;
+  /** The bulk sync keeps the row back: it is pending and not positively known to be sendable. */
+  keptOnDevice: boolean;
+}
+
+/**
+ * Prepare one stored row for the bulk sync. The row, its audit row and its
+ * memory-file record are read in one read transaction, so the payload and the
+ * two answers describe the same state. It has ended when this returns: send
+ * the request afterwards. A row that is gone or no longer pending gives no
+ * payload and counts in neither answer.
+ */
+export function prepareStoredQuarantineItem(id: number): StoredQuarantineItem {
+  const controls = getCloudSyncControls();
+  const db = getDatabase();
+  return db.transaction((): StoredQuarantineItem => {
+    const row = db.prepare("SELECT * FROM quarantine WHERE id = ? AND status = 'pending'")
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return { payload: null, heldForScan: false, keptOnDevice: false };
+    const entry = quarantineRowToSyncEntry(row);
+    return {
+      payload: prepareQuarantineSyncPayload(entry, controls),
+      heldForScan: isHeldForScan(entry, controls),
+      keptOnDevice: entry.memories === undefined,
+    };
+  })();
+}
+
+/** Plain words for the bulk sync response when it keeps back `count` rows. */
+export function describeKeptOnDevice(count: number): string {
+  return `The bulk sync kept back ${count} quarantine item${count === 1 ? '' : 's'}. `
+    + 'It sends only eligible new memories and memory-file findings.';
+}
+
+/**
+ * Map a persisted `quarantine` table row to a sync entry. A row that is not
+ * positively known to be sendable gets no `memories`, so the gate refuses it.
  *
  * The sensitivity level comes from `reconstructQuarantineSensitivity`: the
  * live level when the row carries its audit link, and never lower than what
  * the stored text (raw, as the live pipeline paired it, or fully sanitised)
- * or its redaction evidence implies. The
- * entry carries the stored text as-is; `prepareQuarantineSyncPayload` applies
- * the PII + credential redaction before anything leaves the device.
+ * or its redaction evidence implies. The entry describes the row it is given.
+ * It carries the stored text as-is; `prepareQuarantineSyncPayload` applies the
+ * PII + credential redaction before anything leaves the device.
  */
 export function quarantineRowToSyncEntry(row: Record<string, unknown>): QuarantineSyncEntry {
   const title = typeof row.original_title === 'string' ? row.original_title : undefined;
@@ -284,6 +362,7 @@ export function quarantineRowToSyncEntry(row: Record<string, unknown>): Quaranti
     firewall_result: typeof row.firewall_result === 'string' ? row.firewall_result : 'QUARANTINE',
     project: rowProject(row),
     sensitivity_level: reconstructQuarantineSensitivity(row),
+    memories: isKnownToBeSendable(row) ? [] : undefined,
   };
 }
 
