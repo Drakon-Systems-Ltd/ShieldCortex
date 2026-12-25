@@ -124,6 +124,21 @@ export interface QuarantineApproveResult {
   id: number;
   status: string;
   reason?: string;
+  /** Set when the approved memory was stored as excluded from Cloud. */
+  cloudExcluded?: boolean;
+  /** Set when the level the item was held with cannot be read. */
+  levelUnknown?: boolean;
+  /** What to tell the reviewer about the two fields above. */
+  notice?: string;
+}
+
+export interface QuarantineBulkApproveResult {
+  success: boolean;
+  updated: number;
+  total: number;
+  rejected?: number;
+  /** Per-item review results, when present. */
+  items?: Array<Omit<QuarantineApproveResult, 'success'>>;
 }
 
 async function approveQuarantine(id: number): Promise<QuarantineApproveResult> {
@@ -146,7 +161,7 @@ async function rejectQuarantine(id: number, notes?: string): Promise<{ success: 
   return response.json();
 }
 
-async function bulkApproveQuarantine(ids: number[]): Promise<{ success: boolean; updated: number; total: number; rejected?: number }> {
+async function bulkApproveQuarantine(ids: number[]): Promise<QuarantineBulkApproveResult> {
   const response = await authFetch(`${API_BASE}/api/v1/quarantine/bulk-approve`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

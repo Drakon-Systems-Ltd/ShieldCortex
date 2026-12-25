@@ -28,7 +28,7 @@ import { scanForCredentials, type CredentialScanResult } from './credential-leak
 import { logAudit, createAuditContentHash } from './audit/index.js';
 import { persistEvent } from '../api/events.js';
 import { syncToCloud } from '../cloud/sync.js';
-import { syncQuarantineToCloud } from '../cloud/quarantine-sync.js';
+import { syncQuarantineToCloud, type QuarantineMemoryValues } from '../cloud/quarantine-sync.js';
 import { isFeatureEnabled } from '../license/gate.js';
 import { getDefenceMode, getTrustModifierMode } from '../cloud/config.js';
 import { computeRiskModifier, type TrustModifierMode } from '../threat-graph/risk.js';
@@ -43,6 +43,16 @@ import { getEnabledCustomPatterns } from './custom-patterns/store.js';
 // only called inside runDefencePipeline. The surrounding try/catch below stays:
 // getEnabledFirewallRules()/getEnabledCustomPatterns() throw if the DB is
 // uninitialised, and that must still fail closed rather than weaken a decision.
+
+/**
+ * Whether the scanned text may be sent to Cloud when the result is QUARANTINE.
+ * `memories` holds the stored values of every memory the text belongs to, and
+ * is empty for a text that belongs to none. The Cloud sync settings are applied
+ * to those values in `prepareQuarantineSyncPayload`.
+ */
+export type QuarantineSyncOption =
+  | { mayBeSent: false }
+  | { mayBeSent: true; memories: QuarantineMemoryValues[] };
 
 export interface PipelineRunOptions {
   /**
@@ -82,6 +92,12 @@ export interface PipelineRunOptions {
    * there is no opt-in. Memory writes, capture, import and recall never set it.
    */
   preferenceGrammarUnit?: string;
+  /**
+   * What the scanned text is, for the Cloud quarantine sync. When it is missing
+   * or has another shape, the quarantine sync sends no text. Cloud verification
+   * has its own setting.
+   */
+  quarantineSync?: QuarantineSyncOption;
 }
 
 /** The scan command's internal title: a fixed label, never user text. */
@@ -111,6 +127,32 @@ function runExternalEffect(options: InternalPipelineRunOptions, effect: Deferred
   effect();
 }
 
+/** A level or a project as stored: text, or nothing. */
+function isStoredText(value: unknown): value is string | null | undefined {
+  return value === undefined || value === null || typeof value === 'string';
+}
+
+/** The caller's quarantineSync option, copied field by field; undefined for any other shape, or if it cannot be read. */
+function quarantineSyncOption(options: PipelineRunOptions | undefined): QuarantineSyncOption | undefined {
+  try {
+    const value: unknown = options?.quarantineSync;
+    if (typeof value !== 'object' || value === null) return undefined;
+    const { mayBeSent, memories } = value as { mayBeSent?: unknown; memories?: unknown };
+    if (mayBeSent === false) return { mayBeSent: false };
+    if (mayBeSent !== true || !Array.isArray(memories)) return undefined;
+    const copied: QuarantineMemoryValues[] = [];
+    for (const memory of memories as unknown[]) {
+      if (typeof memory !== 'object' || memory === null) return undefined;
+      const { cloudExcluded, sensitivityLevel, project } = memory as Record<string, unknown>;
+      if (typeof cloudExcluded !== 'boolean' || !isStoredText(sensitivityLevel) || !isStoredText(project)) return undefined;
+      copied.push({ cloudExcluded, sensitivityLevel: sensitivityLevel ?? null, project: project ?? null });
+    }
+    return { mayBeSent: true, memories: copied };
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Copy ONLY the documented public option fields into the internal option bag.
  *
@@ -128,6 +170,7 @@ function publicPipelineOptions(options?: PipelineRunOptions): PipelineRunOptions
       ? options.memoryAdmission
       : undefined,
     preferenceGrammarUnit: typeof options?.preferenceGrammarUnit === 'string' ? options.preferenceGrammarUnit : undefined,
+    quarantineSync: quarantineSyncOption(options),
   };
 }
 
@@ -456,6 +499,8 @@ function runDefencePipelineInternal(
 
     // 9. Sync quarantine *content* to cloud (fire-and-forget). Gated on
     // `cloud_sync` (Team tier) because this sends original content + title.
+    // Whether it goes is decided in prepareQuarantineSyncPayload, from what the
+    // caller said the text is; without that nothing is sent.
     if (isFeatureEnabled('cloud_sync') && firewall.result === 'QUARANTINE') {
       runExternalEffect(options, () => {
         try {
@@ -473,6 +518,7 @@ function runDefencePipelineInternal(
             firewall_result: firewall.result,
             project: project ?? null,
             sensitivity_level: sensitivity.level,
+            memories: options.quarantineSync?.mayBeSent ? options.quarantineSync.memories : undefined,
           });
         } catch {
           // Quarantine sync must never affect local pipeline

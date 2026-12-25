@@ -758,15 +758,24 @@ describe('everything else is unchanged', () => {
     expect(gate(rowById(row.id))).toMatchObject({ original_content: row.original_content });
   });
 
-  it.each(['agent', 'cli', 'web', 'unknown'])('a %s row with no record is sent as before, pending or reviewed', (sourceType) => {
-    const row = {
-      id: 1, original_content: `note ${GITHUB}`, original_title: 'note', source_type: sourceType,
-      source_identifier: 'x', reason: 'held', threat_indicators: '[]', anomaly_score: 0.5, firewall_result: 'QUARANTINE',
-    };
-    for (const status of ['pending', 'approved', undefined]) {
-      expect(gate({ ...row, status }, { excludeSensitive: false }))
-        .toMatchObject({ original_content: 'note [REDACTED-api_key-github]', source_type: sourceType });
-    }
+  it.each(['agent', 'cli', 'web', 'unknown'])('a %s row needs no record: a marked one is sent, one without the marker is not', (sourceType) => {
+    const db = getDatabase();
+    const auditId = db.prepare(`
+      INSERT INTO defence_audit (source_type, source_identifier, trust_score, sensitivity_level, firewall_result, operation, reason)
+      VALUES (?, 'x', 0.4, 'PUBLIC', 'QUARANTINE', 'write', 'held')
+    `).run(sourceType).lastInsertRowid;
+    const id = Number(db.prepare(`
+      INSERT INTO quarantine (original_content, original_title, source_type, source_identifier, reason, threat_indicators,
+        anomaly_score, firewall_result, status, audit_id, reviewed_by)
+      VALUES (?, 'note', ?, 'x', 'held', '[]', 0.5, 'QUARANTINE', 'pending', ?, 'shieldcortex:new-text')
+    `).run(`note ${GITHUB}`, sourceType, auditId).lastInsertRowid);
+
+    expect(gate(rowById(id), { excludeSensitive: false }))
+      .toMatchObject({ original_content: 'note [REDACTED-api_key-github]', source_type: sourceType });
+    rejectQuarantineItem(id);
+    expect(gate(rowById(id), { excludeSensitive: false })).toBeNull();
+    db.prepare("UPDATE quarantine SET status = 'pending', reviewed_by = NULL WHERE id = ?").run(id);
+    expect(gate(rowById(id), { excludeSensitive: false })).toBeNull();
   });
 });
 

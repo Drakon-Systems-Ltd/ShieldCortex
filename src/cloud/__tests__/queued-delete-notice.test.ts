@@ -378,7 +378,7 @@ describe('failed delete notices in the retry queue', () => {
         ...['', '   ', '\t\n', null, undefined, 7].map((external_id) => put(memoryPayload(storedNotice({ external_id })))),
         put(JSON.stringify({ kind: 'graph', entry: { record: storedNotice() } })),
         put(auditPayload()),
-        put(JSON.stringify({ kind: 'quarantine', entry: { original_content: 'text' } })),
+        put(JSON.stringify({ kind: 'quarantine', check: 'stored-values', entry: { original_content: 'text' } })),
         put(memoryPayload(null)),
         put(JSON.stringify(storedNotice())),
         put(memoryPayload(storedNotice()).replace('"kind"', 'kind')),

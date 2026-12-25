@@ -58,4 +58,4 @@ This is a deterministic floor, not an intent detector: lexical, English-only, no
 
 ## What a scan writes
 
-The command stores no memory. It records a local audit row for the verdict. If cloud sync is already configured, it can forward the quarantined text the same way any other pipeline caller can.
+The command stores no memory. It records a local audit row for the verdict. With Cloud sync configured, it can send the audit entry, and the quarantine sync can send quarantined text after the Cloud sync settings are applied. For any other caller of the pipeline, the quarantine sync sends text only if the call says that it may be sent. Cloud verification has its own setting: when it is on, `runDefencePipelineWithVerify` can send the scanned text for a second opinion.

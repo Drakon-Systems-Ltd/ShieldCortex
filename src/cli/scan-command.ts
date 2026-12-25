@@ -291,7 +291,11 @@ async function runParsedScan(parsed: Extract<ParsedScanArgs, { ok: true }>): Pro
       parsed.source,
       undefined,
       undefined,
-      { sourceAttested: parsed.sourceAttested, preferenceGrammarUnit: parsed.text },
+      {
+        sourceAttested: parsed.sourceAttested,
+        preferenceGrammarUnit: parsed.text,
+        quarantineSync: { mayBeSent: true, memories: [] },
+      },
     );
   } catch (err) {
     console.error(formatScanToolFailure(err));

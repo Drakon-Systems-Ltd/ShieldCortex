@@ -45,9 +45,19 @@ export interface QuarantineSyncEntry {
   timestamp: string;
 }
 
+/**
+ * In the queue envelope of every quarantine row this version stores. It says
+ * that the entry passed the check of the stored values. It stands beside the
+ * entry, so it is never part of a request.
+ */
+const QUARANTINE_CHECK = 'stored-values';
+
+/** Why a quarantine row without {@link QUARANTINE_CHECK} is finished without a request. */
+const CLOSED_WITHOUT_REQUEST = 'Not sent: queued by an earlier version';
+
 type QueuePayload =
   | { kind: 'audit'; entry: SyncEntry }
-  | { kind: 'quarantine'; entry: QuarantineSyncEntry }
+  | { kind: 'quarantine'; check: typeof QUARANTINE_CHECK; entry: QuarantineSyncEntry }
   | { kind: 'graph'; entry: Record<string, unknown> }
   | {
       kind: 'memory';
@@ -169,7 +179,11 @@ export function claimRetryBatch(limit: number, nowIso = new Date().toISOString()
   return claimed;
 }
 
-/** The status a row has while it is claimed. A failed delete notice stays failed until its outcome is known. */
+/**
+ * The status a row has while it is claimed. A failed row that is claimed (a
+ * delete notice, or a quarantine row of an earlier version) stays failed until
+ * its outcome is known.
+ */
 type ClaimedStatus = 'pending' | 'failed';
 
 /** Completion/failure updates must still hold the active claim token. */
@@ -201,7 +215,7 @@ export function enqueueFailedSync(entry: SyncEntry): void {
  * Enqueue a failed quarantine sync entry for later retry.
  */
 export function enqueueFailedQuarantineSync(entry: QuarantineSyncEntry): void {
-  enqueuePayload({ kind: 'quarantine', entry });
+  enqueuePayload({ kind: 'quarantine', check: QUARANTINE_CHECK, entry });
 }
 
 /**
@@ -523,6 +537,32 @@ function isUntriedNotice(payloadText: string): boolean {
   }
 }
 
+/** SQL condition for a failed quarantine row of an earlier version. Always 0 or 1, like the one above. */
+const EARLIER_FAILED_QUARANTINE = `COALESCE(
+  CASE WHEN status = 'failed' AND json_valid(payload) THEN
+    json_extract(payload, '$.kind') = 'quarantine'
+    AND json_extract(payload, '$.check') IS NOT '${QUARANTINE_CHECK}'
+  ELSE 0 END, 0)`;
+
+/** Whether the payload is a quarantine item that an earlier version stored. */
+function isEarlierQuarantineRow(payloadText: string): boolean {
+  if (getPayloadKind(payloadText) !== 'quarantine') return false;
+  return (JSON.parse(payloadText) as { check?: unknown }).check !== QUARANTINE_CHECK;
+}
+
+/** Finish a claimed row without a request. The row and its payload stay until the age clean-up. */
+function closeWithoutRequest(row: SyncQueueClaim, claimedAs: ClaimedStatus): void {
+  updateIfClaimed(
+    row.id,
+    row.leaseToken,
+    claimedAs,
+    `UPDATE sync_queue SET status = 'synced', synced_at = NULL, last_error = ?,
+        lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL
+     WHERE id = ?`,
+    CLOSED_WITHOUT_REQUEST,
+  );
+}
+
 /** Cap on transient backoff. A single offline laptop shouldn't wait more than
  * an hour between retry attempts, but we don't want 2^attempts*30s to grow
  * unbounded after a long outage (it hits days within ~14 attempts). */
@@ -668,11 +708,11 @@ export interface ProcessRetryOptions {
  */
 
 /**
- * Claim one failed delete notice for another attempt; null when there is none or
- * when a free pending row is due. Only the lease changes: the row stays failed, with
- * its age, error and payload.
+ * Claim one failed delete notice for another attempt, or one failed quarantine row of
+ * an earlier version to close it; null when there is none or when a free pending row
+ * is due. Only the lease changes: the row stays failed, with its age, error and payload.
  */
-function claimFailedNotice(): SyncQueueClaim | null {
+function claimFailedRow(): SyncQueueClaim | null {
   const db = getDatabase();
   const free = `(lease_expires_at IS NULL OR lease_expires_at = '' OR lease_expires_at <= ?)`;
   const due = db.prepare(`
@@ -681,7 +721,7 @@ function claimFailedNotice(): SyncQueueClaim | null {
   const pick = db.prepare(`
     SELECT id, payload, attempts
     FROM sync_queue
-    WHERE status = 'failed' AND ${UNTRIED_FAILED_NOTICE} AND ${free}
+    WHERE status = 'failed' AND (${UNTRIED_FAILED_NOTICE} OR ${EARLIER_FAILED_QUARANTINE}) AND ${free}
     ORDER BY id ASC
     LIMIT 1
   `);
@@ -778,6 +818,9 @@ function removeNoticeOfStoredMemory(
  * When no free pending row is due and the budget is not used up, delete notices that
  * match UNTRIED_FAILED_NOTICE are claimed too, one at a time, and sent if they pass
  * isUntriedNotice and the local look-up.
+ *
+ * A quarantine row of an earlier version is finished without a request. In the result
+ * it counts in `processed` only.
  */
 export async function processRetryQueue(options: ProcessRetryOptions = {}): Promise<SyncQueueResult> {
   const db = getDatabase();
@@ -813,13 +856,17 @@ export async function processRetryQueue(options: ProcessRetryOptions = {}): Prom
     let claimedAs: ClaimedStatus = 'pending';
     let row: SyncQueueClaim | null | undefined = claimRetryBatch(1, new Date().toISOString())[0];
     if (!row) {
-      row = claimFailedNotice();
+      row = claimFailedRow();
       if (row) claimedAs = 'failed';
       // A pending row can have become due since the first question.
       else row = claimRetryBatch(1, new Date().toISOString())[0];
     }
     if (!row) break;
     result.processed++;
+    if (isEarlierQuarantineRow(row.payload)) {
+      closeWithoutRequest(row, claimedAs);
+      continue;
+    }
     // Outside the try below: if this write fails, the row stays failed and leased.
     if (claimedAs === 'failed' && !isUntriedNotice(row.payload)) {
       markPermanentlyFailedClaimed(row.id, row.leaseToken, claimedAs, row.attempts, NOT_A_NOTICE, null);
@@ -894,7 +941,7 @@ export function getQueueStats(): QueueStats {
   const db = getDatabase();
 
   const rows = db.prepare(`
-    SELECT id, payload, status, next_retry_at, last_error, created_at
+    SELECT id, payload, status, next_retry_at, last_error, created_at, synced_at
     FROM sync_queue
   `).all() as Array<{
     id: number;
@@ -903,6 +950,7 @@ export function getQueueStats(): QueueStats {
     next_retry_at: string | null;
     last_error: string | null;
     created_at: string | null;
+    synced_at: string | null;
   }>;
 
   const stats: QueueStats = {
@@ -925,6 +973,8 @@ export function getQueueStats(): QueueStats {
 
   let newestErrorRowId = -1;
   for (const row of rows) {
+    // Closed without a request: not sent, not waiting, and its text is no error.
+    if (row.status === 'synced' && !row.synced_at) continue;
     const kind = getPayloadKind(row.payload);
     if (row.status === 'pending') stats.pending++;
     else if (row.status === 'failed') stats.failed++;

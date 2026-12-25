@@ -63,10 +63,13 @@ import {
   runDefencePipeline,
   runDefencePipelinePreviewInternal,
   runDefencePipelineTransactionalInternal,
+  type QuarantineSyncOption,
 } from '../defence/pipeline.js';
 import { resolveDispositionV2, type DispositionV2 } from '../defence/disposition.js';
 import { classifyContentForm } from '../defence/form-classifier.js';
 import { redactForPersistence } from '../defence/sensitivity/pii.js';
+import { highestLevel } from '../defence/sensitivity/levels.js';
+import { heldAuditId, newTextMarker } from '../defence/quarantine/new-text-marker.js';
 import { sweepClusterQuarantine } from '../defence/cluster-quarantine.js';
 import type { SanitisationResult } from '../defence/input-sanitisation/index.js';
 import { syncQuarantineToCloud } from '../cloud/quarantine-sync.js';
@@ -79,7 +82,13 @@ import {
   syncMemoryUpsertToCloud,
 } from '../cloud/memory-sync.js';
 import { isFeatureEnabled } from '../license/gate.js';
-import type { DefenceSource, DefencePipelineResult, AuditOperation, MemoryAdmission } from '../defence/types.js';
+import type {
+  DefenceSource,
+  DefencePipelineResult,
+  AuditOperation,
+  MemoryAdmission,
+  SensitivityLevel,
+} from '../defence/types.js';
 import { checkAccess } from '../defence/trust/access-control.js';
 import { scoreSource } from '../defence/trust/source-scorer.js';
 import { logAudit, createContentHash, createAuditContentHash, attestedFlag } from '../defence/audit/logger.js';
@@ -603,8 +612,8 @@ function quarantineMemory(
     // #510: the held copy is evidence of the ATTACK shape, not of the person in
     // it — PII identifiers are redacted here exactly as on an admitted row.
     const held = redactForPersistence({ title: input.title, content: input.content }).fields;
-    db.prepare(`INSERT INTO quarantine (original_title, original_content, project, source_type, source_identifier, reason, threat_indicators, anomaly_score, firewall_result, audit_id, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`)
-      .run(held.title, held.content, input.project ?? null, source.type, source.identifier, result.firewall.reason, JSON.stringify(result.firewall.threatIndicators), result.firewall.anomalyScore, firewallResult, result.auditId);
+    db.prepare(`INSERT INTO quarantine (original_title, original_content, project, source_type, source_identifier, reason, threat_indicators, anomaly_score, firewall_result, audit_id, reviewed_by, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`)
+      .run(held.title, held.content, input.project ?? null, source.type, source.identifier, result.firewall.reason, JSON.stringify(result.firewall.threatIndicators), result.firewall.anomalyScore, firewallResult, heldAuditId(result.auditId), newTextMarker(result.auditId, input.cloudExcluded));
 
     // Webhook notification (fire-and-forget)
     runMemoryEffect(deferredEffects, () => {
@@ -629,6 +638,20 @@ export interface MemoryAdmissionAssessment {
   project: string | null;
 }
 
+/**
+ * A new memory that is passed in as excluded from Cloud is held on this device
+ * only. An approved item brings the level it was held with.
+ */
+function newMemorySync(input: MemoryInput, heldLevel?: SensitivityLevel): QuarantineSyncOption {
+  if (input.cloudExcluded) return { mayBeSent: false };
+  return {
+    mayBeSent: true,
+    memories: heldLevel === undefined
+      ? []
+      : [{ cloudExcluded: false, sensitivityLevel: heldLevel, project: input.project ?? null }],
+  };
+}
+
 type AdmissionSideEffects = 'record' | 'preview' | 'transactional';
 
 function assessMemoryAdmissionInternal(
@@ -639,11 +662,18 @@ function assessMemoryAdmissionInternal(
   deferredEffects?: DeferredMemoryEffect[],
   sanitiseInputForTest?: (content: string) => SanitisationResult,
   memoryAdmission?: MemoryAdmission,
+  heldLevel?: SensitivityLevel,
 ): MemoryAdmissionAssessment {
   const effectiveSource: DefenceSource = source ?? UNATTRIBUTED_SOURCE;
   // SCN-010: only the agent's own MCP admission (M3) sets this; every other
   // caller leaves it undefined and keeps exactly the pre-SCN-010 pipeline.
   const admission = memoryAdmission ? { memoryAdmission } : {};
+  const runOptions = {
+    sourceAttested,
+    redactionSiblings: { tags: input.tags, metadata: input.metadata },
+    quarantineSync: newMemorySync(input, heldLevel),
+    ...admission,
+  };
   const result = sideEffects === 'preview'
     ? runDefencePipelinePreviewInternal(
       input.content,
@@ -651,7 +681,7 @@ function assessMemoryAdmissionInternal(
       effectiveSource,
       undefined,
       input.project,
-      { sourceAttested, redactionSiblings: { tags: input.tags, metadata: input.metadata }, ...admission },
+      runOptions,
       sanitiseInputForTest,
     )
     : sideEffects === 'transactional'
@@ -662,10 +692,10 @@ function assessMemoryAdmissionInternal(
         deferredEffects ?? [],
         undefined,
         input.project,
-        { sourceAttested, redactionSiblings: { tags: input.tags, metadata: input.metadata }, ...admission },
+        runOptions,
         sanitiseInputForTest,
       )
-      : runDefencePipeline(input.content, input.title, effectiveSource, undefined, input.project, { sourceAttested, redactionSiblings: { tags: input.tags, metadata: input.metadata }, ...admission });
+      : runDefencePipeline(input.content, input.title, effectiveSource, undefined, input.project, runOptions);
   const disposition = resolveDispositionV2({
     allowed: result.allowed,
     firewallResult: result.firewall.result,
@@ -695,9 +725,10 @@ function assessMemoryAdmission(
   input: MemoryInput,
   source?: DefenceSource,
   options?: { sourceAttested?: boolean; memoryAdmission?: MemoryAdmission },
+  heldLevel?: SensitivityLevel,
 ): MemoryAdmissionAssessment {
   return assessMemoryAdmissionInternal(
-    input, source, options?.sourceAttested, 'record', undefined, undefined, options?.memoryAdmission,
+    input, source, options?.sourceAttested, 'record', undefined, undefined, options?.memoryAdmission, heldLevel,
   );
 }
 
@@ -708,6 +739,14 @@ interface InternalAddMemoryOptions {
   assessment: MemoryAdmissionAssessment;
   deferredEffects: DeferredMemoryEffect[];
   trustCeiling: number;
+}
+
+const QUARANTINE_APPROVAL_TOKEN = Symbol('quarantine-approval');
+
+/** An approved quarantine item: the stored level is never below the one it was held with. */
+interface ApprovalAddOptions {
+  token: typeof QUARANTINE_APPROVAL_TOKEN;
+  heldLevel: SensitivityLevel;
 }
 
 function assertAssessmentMatches(
@@ -739,9 +778,11 @@ export function addMemory(
   config: MemoryConfig = resolveMemoryConfig(),
   source?: DefenceSource,
   options?: { sourceAttested?: boolean; memoryAdmission?: MemoryAdmission },
-  internal?: InternalAddMemoryOptions,
+  capability?: InternalAddMemoryOptions | ApprovalAddOptions,
 ): Memory {
-  if (internal && internal.token !== NATIVE_IMPORT_ADMISSION_TOKEN) {
+  const internal = capability?.token === NATIVE_IMPORT_ADMISSION_TOKEN ? capability : undefined;
+  const approval = capability?.token === QUARANTINE_APPROVAL_TOKEN ? capability : undefined;
+  if (capability && !internal && !approval) {
     throw new MemoryBlockedError('invalid internal admission capability');
   }
   // Check if memory creation is paused
@@ -783,7 +824,7 @@ export function addMemory(
   const assessment = internal?.assessment ?? assessMemoryAdmission(input, source, {
     sourceAttested: options?.sourceAttested,
     memoryAdmission: options?.memoryAdmission,
-  });
+  }, approval?.heldLevel);
   if (internal) {
     assertAssessmentMatches(input, source, assessment);
     if (!assessment.result.allowed || assessment.disposition.action !== 'store') {
@@ -833,6 +874,7 @@ export function addMemory(
     // sync it — sync the now-held content here (genuine BLOCK/QUARANTINE were
     // already synced inside the pipeline).
     if (disposition.subAgentHold && isFeatureEnabled('cloud_sync')) try {
+      const sync = newMemorySync(input, approval?.heldLevel);
       const indicators = defenceResult.firewall.threatIndicators.map(t =>
         typeof t === 'string' ? t : (t as { pattern?: string }).pattern ?? String(t)
       );
@@ -847,6 +889,7 @@ export function addMemory(
         firewall_result: defenceResult.firewall.result,
         project: input.project ?? null,
         sensitivity_level: defenceResult.sensitivity.level,
+        memories: sync.mayBeSent ? sync.memories : undefined,
       });
     } catch {
       // Cloud sync must never affect local quarantine flow
@@ -878,9 +921,12 @@ export function addMemory(
   const scannedSensitivity = defenceResult.sensitivity.level;
   // Redaction floor: keep aligned with scripts/lib/capture-prompt.mjs and
   // scripts/lib/save-memory.mjs (atLeastConfidential); never lower higher levels.
-  const stampedSensitivity = persisted.redacted && (scannedSensitivity === 'PUBLIC' || scannedSensitivity === 'INTERNAL' || scannedSensitivity === 'PERSONAL')
+  const redactedSensitivity = persisted.redacted && (scannedSensitivity === 'PUBLIC' || scannedSensitivity === 'INTERNAL' || scannedSensitivity === 'PERSONAL')
     ? 'CONFIDENTIAL'
     : scannedSensitivity;
+  // The held text of an approved item is redacted, so its own scan can give a
+  // lower level than the item was held with.
+  const stampedSensitivity = approval ? highestLevel([redactedSensitivity, approval.heldLevel]) : redactedSensitivity;
 
   // Calculate salience if not provided
   const salience = input.salience ?? calculateSalience(input);
@@ -1113,6 +1159,22 @@ export function addMemory(
 }
 
 /**
+ * Store an approved quarantine item. Used by quarantine review only and not
+ * exported from the package barrel: `heldLevel` is no option of `addMemory`.
+ */
+export function addApprovedMemory(input: MemoryInput, source: DefenceSource, heldLevel: SensitivityLevel): Memory {
+  const approvedAdd = addMemory as unknown as (
+    value: MemoryInput,
+    config: MemoryConfig | undefined,
+    valueSource: DefenceSource,
+    options: { sourceAttested: true },
+    capability: ApprovalAddOptions,
+  ) => Memory;
+  // The approval source is a code constant, so it is attested by construction.
+  return approvedAdd(input, undefined, source, { sourceAttested: true }, { token: QUARANTINE_APPROVAL_TOKEN, heldLevel });
+}
+
+/**
  * How many anti-bloat limit checks have been scheduled this process.
  *
  * The check itself is a `setImmediate` that unit runs deliberately suppress, so
@@ -1234,12 +1296,20 @@ export function createNativeImportAdmissionSessionInternal(
     }
   };
 
-  /** A durable write may only ever be keyed to a real, audited assessment. */
-  const assertDurableAssessment = (assessment: MemoryAdmissionAssessment): void => {
-    if (previewAssessments.has(assessment) || assessment.result.auditId === -1) {
+  /** This session made the assessment for real: no preview, and none of another session. */
+  const assertSessionAssessment = (assessment: MemoryAdmissionAssessment): void => {
+    if (previewAssessments.has(assessment)) {
       throw new MemoryBlockedError('native import cannot persist a preview assessment');
     }
     if (!assessments.has(assessment)) throw new MemoryBlockedError('foreign native-import assessment');
+  };
+
+  /** A memory, and the record of an assembly, also need the audit row of the assessment. */
+  const assertDurableAssessment = (assessment: MemoryAdmissionAssessment): void => {
+    assertSessionAssessment(assessment);
+    if (assessment.result.auditId === -1) {
+      throw new MemoryBlockedError('native import cannot persist a preview assessment');
+    }
   };
 
   return {
@@ -1260,7 +1330,8 @@ export function createNativeImportAdmissionSessionInternal(
     persistRejection(input, source, assessment) {
       assertNativeShape(input, source);
       assertAssessmentMatches(input, source, assessment);
-      assertDurableAssessment(assessment);
+      // Without its audit row the held copy is kept too. It gets no marker, so the bulk sync does not send it.
+      assertSessionAssessment(assessment);
       if (assessment.result.allowed && assessment.disposition.action === 'store') {
         throw new MemoryBlockedError('cannot persist an allowed assessment as a rejection');
       }
@@ -1287,8 +1358,8 @@ export function createNativeImportAdmissionSessionInternal(
       const quarantineInsert = db.prepare(`
         INSERT INTO quarantine (
           original_title, original_content, project, source_type, source_identifier,
-          reason, threat_indicators, anomaly_score, firewall_result, audit_id, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUARANTINE', ?, 'pending')
+          reason, threat_indicators, anomaly_score, firewall_result, audit_id, reviewed_by, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUARANTINE', ?, ?, 'pending')
       `);
       // One durable audit + quarantine row per detected fragment, attributed to
       // the stable per-file source key so the record survives the rollback that
@@ -1327,7 +1398,8 @@ export function createNativeImportAdmissionSessionInternal(
             detail.reason,
             JSON.stringify(['class_b_cluster']),
             0.9,
-            auditId === -1 ? null : auditId,
+            heldAuditId(auditId),
+            newTextMarker(auditId, input.cloudExcluded),
           );
         }
         // Dashboard/IPC truth for the same detection. The rolled-back
@@ -1484,6 +1556,8 @@ export function updateMemory(
     const scanTitle = updates.title !== undefined ? updates.title : existing.title;
     const defenceResult = runDefencePipeline(scanContent, scanTitle, UNATTRIBUTED_SOURCE, undefined, existing.project ?? undefined, {
       redactionSiblings: { tags: updates.tags ?? existing.tags, metadata: updates.metadata ?? existing.metadata },
+      // This scan sends no quarantined text.
+      quarantineSync: { mayBeSent: false },
       ...(options?.memoryAdmission ? { memoryAdmission: options.memoryAdmission } : {}),
     });
     if (defenceResult.firewall.result !== 'ALLOW') {
@@ -1781,6 +1855,8 @@ export function mergeMemories(
           tags: [...(kept.tags ?? []), ...(removed.tags ?? [])],
           metadata: { ...kept.metadata, mergedFrom: [removed.title] },
         },
+        // This scan sends no quarantined text.
+        quarantineSync: { mayBeSent: false },
       },
     );
     if (defenceResult.firewall.result !== 'ALLOW') {

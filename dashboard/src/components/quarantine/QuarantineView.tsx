@@ -11,6 +11,7 @@ import {
   useAnnotateQuarantine,
   useAnnotatePendingQuarantine,
   QuarantineItem,
+  QuarantineBulkApproveResult,
   ReviewAnnotation,
 } from '@/hooks/useDefence';
 import { useDashboardStore } from '@/lib/store';
@@ -143,6 +144,17 @@ function LocalAiQuarantineAnnotation({ annotation }: { annotation: ReviewAnnotat
   );
 }
 
+/** The items of a bulk approval that were stored as excluded from Cloud; empty when there are none. */
+function describeExcludedItems(items: QuarantineBulkApproveResult['items'] = []): string {
+  const excluded = items.filter(i => i.cloudExcluded);
+  if (excluded.length === 0) return '';
+  const unknown = excluded.filter(i => i.levelUnknown).length;
+  return (excluded.length === 1
+    ? '1 approved item was stored as excluded from Cloud. You can include it again.'
+    : `${excluded.length} approved items were stored as excluded from Cloud. You can include them again.`)
+    + (unknown > 0 ? ` The original sensitivity level of ${unknown} is not known.` : '');
+}
+
 export function QuarantineView() {
   const { projectFilter } = useDashboardStore();
   const [statusFilter, setStatusFilter] = useState<string>('pending');
@@ -161,7 +173,7 @@ export function QuarantineView() {
   } | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [bulkConfirm, setBulkConfirm] = useState<'approve' | 'reject' | null>(null);
-  const [refusalNotice, setRefusalNotice] = useState<string | null>(null);
+  const [approvalNotice, setApprovalNotice] = useState<{ text: string; refused: boolean } | null>(null);
   const mutationError =
     (approveMutation.error as Error | null)?.message ||
     (rejectMutation.error as Error | null)?.message ||
@@ -221,12 +233,14 @@ export function QuarantineView() {
     if (!confirmAction) return;
     if (confirmAction.action === 'approve') {
       const id = confirmAction.item.id;
-      setRefusalNotice(null);
+      setApprovalNotice(null);
       approveMutation.mutate(id, {
         // #824: the re-scan can refuse an approval; the item then ends rejected.
         onSuccess: (result) => {
           if (result.status !== 'approved') {
-            setRefusalNotice(`Item #${id} was not approved${result.reason ? `: ${result.reason}` : ''}. It is now ${result.status}.`);
+            setApprovalNotice({ text: `Item #${id} was not approved${result.reason ? `: ${result.reason}` : ''}. It is now ${result.status}.`, refused: true });
+          } else if (result.notice) {
+            setApprovalNotice({ text: `Item #${id} was approved. ${result.notice}`, refused: false });
           }
         },
       });
@@ -240,15 +254,17 @@ export function QuarantineView() {
     if (!bulkConfirm || selectedCount === 0) return;
     const ids = selectedItems.map(i => i.id);
     if (bulkConfirm === 'approve') {
-      setRefusalNotice(null);
+      setApprovalNotice(null);
       bulkApproveMutation.mutate(ids, {
         // #824: report refused items instead of dropping them silently. Not every
         // refusal comes from a re-scan (BLOCK rows, rate limits), so don't claim one (#828).
         onSuccess: (result) => {
           const refused = result.rejected ?? 0;
-          if (refused > 0) {
-            setRefusalNotice(`${refused} of ${ids.length} selected item${ids.length !== 1 ? 's' : ''} ${refused === 1 ? 'was' : 'were'} not approved: ${refused === 1 ? 'it' : 'they'} could not be admitted. ${refused === 1 ? 'It is' : 'They are'} now rejected, not added to memory.`);
-          }
+          const refusal = refused > 0
+            ? `${refused} of ${ids.length} selected item${ids.length !== 1 ? 's' : ''} ${refused === 1 ? 'was' : 'were'} not approved: ${refused === 1 ? 'it' : 'they'} could not be admitted. ${refused === 1 ? 'It is' : 'They are'} now rejected, not added to memory.`
+            : '';
+          const text = [refusal, describeExcludedItems(result.items)].filter(Boolean).join(' ');
+          if (text) setApprovalNotice({ text, refused: refused > 0 });
         },
       });
     } else {
@@ -429,9 +445,9 @@ export function QuarantineView() {
         </div>
       )}
 
-      {refusalNotice && (
-        <div role="status" className="glass-card p-5 border-[var(--sc-warn)]/30 bg-[var(--sc-warn)]/10 text-sm text-[var(--sc-warn)]">
-          {refusalNotice}
+      {approvalNotice && (
+        <div role="status" className={`glass-card p-5 text-sm ${approvalNotice.refused ? 'border-[var(--sc-warn)]/30 bg-[var(--sc-warn)]/10 text-[var(--sc-warn)]' : 'text-[var(--sc-text)]'}`}>
+          {approvalNotice.text}
         </div>
       )}
 

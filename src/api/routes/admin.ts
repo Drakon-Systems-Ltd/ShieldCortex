@@ -3,10 +3,9 @@ import { getDatabase } from '../../database/init.js';
 import { getCloudConfig, getCloudSyncControls, getDeviceId, getDeviceName } from '../../cloud/config.js';
 import {
   describeHeldForScan,
-  isHeldForScan,
+  describeKeptOnDevice,
   isRowHeldForScan,
-  prepareQuarantineSyncPayload,
-  quarantineRowToSyncEntry,
+  prepareStoredQuarantineItem,
 } from '../../cloud/quarantine-sync.js';
 import { queryAgentOperations, queryAgentRegistry, queryAgentTimeline, queryAuditLogs, getAuditStats } from '../../defence/audit/queries.js';
 import {
@@ -15,6 +14,7 @@ import {
   rejectQuarantineItem,
   rejectQuarantineItems,
 } from '../../defence/quarantine/review.js';
+import { shownReviewer } from '../../defence/quarantine/new-text-marker.js';
 import { getLicense, getLicenseTier, activateLicense, deactivateLicense } from '../../license/store.js';
 import { listFeatures } from '../../license/gate.js';
 import type { GatedFeature } from '../../license/gate.js';
@@ -350,6 +350,7 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
       res.json({
         items: rows.map((row) => ({
           ...row,
+          reviewed_by: shownReviewer(row.reviewed_by),
           title: row.original_title,
           content: row.original_content,
           annotation: annotationByItem.get(Number(row.id)) ?? null,
@@ -615,29 +616,28 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
       }
 
       const db = getDatabase();
-      const rows = db.prepare('SELECT * FROM quarantine WHERE status = ? ORDER BY created_at ASC')
-        .all('pending') as Record<string, unknown>[];
+      const rows = db.prepare('SELECT id FROM quarantine WHERE status = ? ORDER BY created_at ASC')
+        .all('pending') as Array<{ id: number }>;
 
       if (rows.length === 0) {
-        return res.json({ synced: 0, message: 'No pending quarantine items to sync.' });
+        return res.json({ synced: 0, keptOnDevice: 0, message: 'No pending quarantine items to sync.' });
       }
 
       let synced = 0;
       let skipped = 0;
       let heldForScan = 0;
+      let keptOnDevice = 0;
       const errors: string[] = [];
       for (const row of rows) {
         try {
-          // Same gate as the automatic quarantine sync: project filter,
-          // `excludeSensitive` (CONFIDENTIAL+ dropped), `contentMode:
-          // 'metadata'`, and credential redaction. A manual bulk sync must
-          // never ship more than the automatic path would.
-          const entry = quarantineRowToSyncEntry(row);
-          const controls = getCloudSyncControls();
-          const payload = prepareQuarantineSyncPayload(entry, controls);
-          if (!payload) {
+          // Same gate as the automatic quarantine sync, applied to the row as it
+          // is now. This sync keeps back a row that is not positively known to
+          // be sendable.
+          const item = prepareStoredQuarantineItem(row.id);
+          if (!item.payload) {
             skipped++;
-            if (isHeldForScan(entry, controls)) heldForScan++;
+            if (item.heldForScan) heldForScan++;
+            if (item.keptOnDevice) keptOnDevice++;
             continue;
           }
 
@@ -647,7 +647,7 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${config.cloudApiKey}`,
             },
-            body: JSON.stringify(payload),
+            body: JSON.stringify(item.payload),
             signal: AbortSignal.timeout(10_000),
           });
 
@@ -666,9 +666,13 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
         synced,
         skipped,
         heldForScan,
+        keptOnDevice,
         total: rows.length,
         errors: errors.length > 0 ? errors : undefined,
-        message: heldForScan > 0 ? describeHeldForScan(heldForScan) : undefined,
+        message: [
+          heldForScan > 0 ? describeHeldForScan(heldForScan) : '',
+          keptOnDevice > 0 ? describeKeptOnDevice(keptOnDevice) : '',
+        ].filter(Boolean).join(' ') || undefined,
       });
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });

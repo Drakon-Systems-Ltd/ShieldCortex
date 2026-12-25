@@ -7,6 +7,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Cloud quarantine sync: one check when an item is prepared.** When a quarantine item is prepared for Cloud, its exclusion, project and sensitivity settings are checked in one place, and the strictest one decides. Cloud audit entries hold scan metadata, not memory text.
+- **What the bulk quarantine sync sends.** It sends only eligible new memories held by this version and memory-file findings. Items it does not send, such as memories moved to quarantine, stay in the quarantine list for review. This version does not retry quarantine entries that an earlier version prepared.
+- **An approved item can be stored as excluded from Cloud.** When approval stores a memory, the memory is excluded from Cloud if the item's local record does not show that it may be sent, for example a moved memory or one held by an earlier version, or if the item is rated CONFIDENTIAL or higher. The approval result says so, and you can include the memory again.
+- **Bulk quarantine sync reports how many items it keeps back.** The new field `keptOnDevice` counts the pending items that this sync does not send because their local record does not show that they may be sent, such as moved memories.
+- **A held new memory is kept when its audit row cannot be written.** It stays in the quarantine list, and the bulk quarantine sync does not send it.
+- **For code that calls the pipeline directly:** the quarantine sync sends the text of a `runDefencePipeline` or `runDefencePipelineWithVerify` call only if the call passes the option `quarantineSync`, for example `{ quarantineSync: { mayBeSent: true, memories: [] } }` for text that belongs to no stored memory. Without the option the quarantine sync sends no text; a configured Cloud sync can still send the audit entry. Cloud verification has its own setting and does not use this option. `syncQuarantineToCloud` does not send an entry without `memories`. Pass the scan's `sensitivity_level` too: a missing, empty or unknown level counts as CONFIDENTIAL. The integrations, the scan command and the OpenClaw plugin of this version set the option themselves. Update the OpenClaw plugin together with this version: for a call from an older plugin, the quarantine sync sends no text.
+
 ### Fixed
 - **Dashboard delete.** The dashboard API answers with success when the memory is deleted, not found when there is no such memory, and the reason when the delete is refused.
 

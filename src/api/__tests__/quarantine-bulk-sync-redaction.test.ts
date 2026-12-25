@@ -137,16 +137,18 @@ function insertAuditRow(db: Db, sensitivityLevel: string): number {
   return Number(result.lastInsertRowid);
 }
 
+/** A new memory held by the scan: the marker, and an audit row (PUBLIC unless given; `null` for none). */
 function insertQuarantineRow(
   db: Db,
-  row: { content: string; title?: string; project?: string | null; auditId?: number | null },
+  row: { content: string; title?: string; project?: string | null; auditId?: number | null; marker?: string | null },
 ): void {
+  const { auditId = insertAuditRow(db, 'PUBLIC'), marker = 'shieldcortex:new-text' } = row;
   db.prepare(
     `INSERT INTO quarantine
        (original_content, original_title, project, source_type, source_identifier,
-        reason, threat_indicators, anomaly_score, firewall_result, status, audit_id)
-     VALUES (?, ?, ?, 'agent', 'unit-test', 'injection suspected', '["pattern-a"]', 0.9, 'QUARANTINE', 'pending', ?)`,
-  ).run(row.content, row.title ?? null, row.project ?? null, row.auditId ?? null);
+        reason, threat_indicators, anomaly_score, firewall_result, status, audit_id, reviewed_by)
+     VALUES (?, ?, ?, 'agent', 'unit-test', 'injection suspected', '["pattern-a"]', 0.9, 'QUARANTINE', 'pending', ?, ?)`,
+  ).run(row.content, row.title ?? null, row.project ?? null, auditId, marker);
 }
 
 function captureFetch(): { bodies: string[]; calls: () => number } {
@@ -358,7 +360,7 @@ describe('POST /api/quarantine/sync-to-cloud applies the quarantine sync gate', 
     expect(classifySensitivity(PLACEHOLDER_CONTENT, '').level).toBe('PUBLIC');
   });
 
-  it('without provenance: zero-width / fullwidth-obfuscated CONFIDENTIAL rows are skipped (no egress), counts correct', async () => {
+  it('with a PUBLIC audit level: zero-width / fullwidth-obfuscated CONFIDENTIAL rows are skipped (no egress), counts correct', async () => {
     const { getDatabase } = await import('../../database/init.js');
     insertQuarantineRow(getDatabase(), { content: ZERO_WIDTH_CONFIDENTIAL, title: 'customer' });
     insertQuarantineRow(getDatabase(), { content: FULLWIDTH_CONFIDENTIAL, title: 'customer' });
@@ -372,7 +374,7 @@ describe('POST /api/quarantine/sync-to-cloud applies the quarantine sync gate', 
     expect(bodies).toHaveLength(0);
   });
 
-  it('without provenance: a legacy row carrying a write-time redaction token is treated as at least CONFIDENTIAL', async () => {
+  it('with a PUBLIC audit level: a row carrying a write-time redaction token is treated as at least CONFIDENTIAL', async () => {
     const { getDatabase } = await import('../../database/init.js');
     insertQuarantineRow(getDatabase(), { content: PLACEHOLDER_CONTENT, title: 'customer' });
 
@@ -411,11 +413,12 @@ describe('POST /api/quarantine/sync-to-cloud applies the quarantine sync gate', 
     expect((JSON.parse(bodies[0]) as Record<string, unknown>).sensitivity_level).toBe('RESTRICTED');
   });
 
-  it('genuinely PUBLIC inclusion control: PUBLIC rows with and without a PUBLIC audit link are still sent, in one mixed batch', async () => {
+  it('genuinely PUBLIC inclusion control: a PUBLIC row with its marker and audit link is sent, and one without either stays, in one mixed batch', async () => {
     const { getDatabase } = await import('../../database/init.js');
     const db = getDatabase();
     insertQuarantineRow(db, { content: PUBLIC_CONTENT, title: 'release-linked', auditId: insertAuditRow(db, 'PUBLIC') });
-    insertQuarantineRow(db, { content: PUBLIC_CONTENT, title: 'release-legacy' });
+    insertQuarantineRow(db, { content: PUBLIC_CONTENT, title: 'release-unlinked', auditId: null });
+    insertQuarantineRow(db, { content: PUBLIC_CONTENT, title: 'release-unmarked', marker: null });
     insertQuarantineRow(db, { content: ZERO_WIDTH_CONFIDENTIAL, title: 'customer' });
     insertQuarantineRow(db, { content: PLACEHOLDER_CONTENT, title: 'customer' });
     insertQuarantineRow(db, { content: PUBLIC_CONTENT, title: 'release-provenance', auditId: insertAuditRow(db, 'CONFIDENTIAL') });
@@ -424,10 +427,10 @@ describe('POST /api/quarantine/sync-to-cloud applies the quarantine sync gate', 
     const res = await runBulkSync();
 
     expect(res.statusCode).toBe(200);
-    expect(res.body).toEqual(expect.objectContaining({ synced: 2, skipped: 3, total: 5 }));
-    expect(calls()).toBe(2);
+    expect(res.body).toEqual(expect.objectContaining({ synced: 1, skipped: 5, keptOnDevice: 2, total: 6 }));
+    expect(calls()).toBe(1);
     const titles = bodies.map((b) => (JSON.parse(b) as Record<string, unknown>).original_title).sort();
-    expect(titles).toEqual(['release-legacy', 'release-linked']);
+    expect(titles).toEqual(['release-linked']);
     for (const body of bodies) {
       const sent = JSON.parse(body) as Record<string, unknown>;
       expect(sent.original_content).toBe(PUBLIC_CONTENT);
@@ -460,7 +463,7 @@ describe('POST /api/quarantine/sync-to-cloud applies the quarantine sync gate', 
     expect(detectPII(`${CROSS_FIELD_TITLE}\n${CROSS_FIELD_CONTENT}`)).toEqual([]);
   });
 
-  it('without provenance: the cross-field live-pair CONFIDENTIAL row is skipped (no egress)', async () => {
+  it('with a PUBLIC audit level: the cross-field live-pair CONFIDENTIAL row is skipped (no egress)', async () => {
     const { getDatabase } = await import('../../database/init.js');
     insertQuarantineRow(getDatabase(), { content: CROSS_FIELD_CONTENT, title: CROSS_FIELD_TITLE });
 

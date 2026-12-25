@@ -856,7 +856,10 @@ function scanMemoryFile(file: DiscoveredMemoryFile): AuditFinding[] {
   try {
     // Code-constant identity (cli:shieldcortex-audit) → attested by
     // construction; a hostile memory file's BLOCK accrues to the audit channel.
-    const result = runDefencePipeline(content, `audit:${filePath}`, AUDIT_SOURCE, undefined, undefined, { sourceAttested: true });
+    const result = runDefencePipeline(content, `audit:${filePath}`, AUDIT_SOURCE, undefined, undefined, {
+      sourceAttested: true,
+      quarantineSync: { mayBeSent: true, memories: [] },
+    });
 
     if (result.firewall.result !== 'ALLOW' && isFrontmatterOnlyStealthHit(content, {
       discoverySource: file.source,
@@ -993,7 +996,10 @@ function scanMemoryFileDetailed(file: DiscoveredMemoryFile): MemoryFileScanRecor
     // System-composed identity (the scanner walks the filesystem itself; no
     // caller declares it) → attested. Accrual lands on cli:memory-file:<path>
     // — the hostile FILE's own key — and only ever tightens.
-    const result = runDefencePipeline(content, `audit:${file.path}`, auditSource, undefined, undefined, { sourceAttested: true });
+    const result = runDefencePipeline(content, `audit:${file.path}`, auditSource, undefined, undefined, {
+      sourceAttested: true,
+      quarantineSync: { mayBeSent: true, memories: [] },
+    });
     auditId = result.auditId;
     anomalyScore = result.firewall.anomalyScore;
     firewallResult = result.firewall.result;

@@ -149,15 +149,20 @@ describe('#824 reply text reports the recorded outcome', () => {
   it('MCP approve reply on a promoted item says approved with the memory id', () => {
     const id = insertPending({ content: BENIGN, sourceType: 'agent', sourceId: 'sub>worker', reason: 'sub-agent hold' });
     const result = approveQuarantineItem(id)!;
-    expect(describeApproveResult(id, result)).toBe(`Quarantine item ${id} approved and promoted to memory ${result.memoryId}.`);
+    expect(describeApproveResult(id, result)).toBe(`Quarantine item ${id} approved and promoted to memory ${result.memoryId}.`
+      // The row has no marker of new text and no audit row.
+      + ' It was stored as excluded from Cloud. You can include it again. Its original sensitivity level is not known.');
   });
 
   it('batch reply names refused items separately', () => {
     insertPending({ content: BENIGN, sourceType: 'agent', sourceId: 'mixed', reason: 'sub-agent hold' });
     insertPending({ content: SKILL_HELD, sourceId: 'mixed' });
-    const text = describeBulkApproveResult('mixed', approveQuarantineItemsBySource('mixed', 'batch-approve'));
+    const result = approveQuarantineItemsBySource('mixed', 'batch-approve');
+    const approvedId = result.items.find((i) => i.status === 'approved')!.id;
+    const text = describeBulkApproveResult('mixed', result);
     expect(text).toBe('Batch reviewed 2 of 2 items from "mixed": 1 approved (1 promoted to memory); '
-      + '1 not approved (could not be admitted; now rejected, not added to memory).');
+      + '1 not approved (could not be admitted; now rejected, not added to memory).'
+      + ` Stored as excluded from Cloud: ${approvedId}. You can include them again. Original sensitivity level not known: ${approvedId}.`);
   });
 
   // #828: an originally-BLOCK row is rejected without a re-scan, so the batch
@@ -168,9 +173,11 @@ describe('#824 reply text reports the recorded outcome', () => {
     const result = approveQuarantineItemsBySource('blocked', 'batch-approve');
     expect(result.rejected).toBe(1);
     expect(result.items.find((i) => i.status === 'rejected')?.reason).toBe('hard-blocked content is never re-admitted');
+    const approvedId = result.items.find((i) => i.status === 'approved')!.id;
     const text = describeBulkApproveResult('blocked', result);
     expect(text).toBe('Batch reviewed 2 of 2 items from "blocked": 1 approved (1 promoted to memory); '
-      + '1 not approved (could not be admitted; now rejected, not added to memory).');
+      + '1 not approved (could not be admitted; now rejected, not added to memory).'
+      + ` Stored as excluded from Cloud: ${approvedId}. You can include them again. Original sensitivity level not known: ${approvedId}.`);
     expect(text).not.toMatch(/re-scan/);
   });
 });

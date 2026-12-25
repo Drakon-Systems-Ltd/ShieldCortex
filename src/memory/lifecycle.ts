@@ -332,7 +332,11 @@ export function enrichMemory(
   // deliberate low-trust scan for the VERDICT (see the source note above) but
   // stamp attestation so an enrichment-channel BLOCK accrues to that channel
   // instead of dropping to NULL. Trust and attestation are separate concerns.
-  const defenceResult = runDefencePipeline(newContent, memory.title, ENRICH_SOURCE, undefined, memory.project ?? undefined, { sourceAttested: true });
+  // This scan sends no quarantined text.
+  const defenceResult = runDefencePipeline(newContent, memory.title, ENRICH_SOURCE, undefined, memory.project ?? undefined, {
+    sourceAttested: true,
+    quarantineSync: { mayBeSent: false },
+  });
   if (defenceResult.firewall.result !== 'ALLOW') {
     return { enriched: false, reason: `Enrichment blocked by defence: ${defenceResult.firewall.reason}` };
   }
