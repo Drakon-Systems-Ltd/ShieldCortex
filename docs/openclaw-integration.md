@@ -511,7 +511,34 @@ Permission denied during install:
 Auto-memory not saving:
 1. Confirm `openclawAutoMemory` is enabled
 2. Check `~/.shieldcortex/config.json` for expected values
-3. Check plugin/hook logs for `shieldcortex` or `cortex-memory` messages
+3. Check plugin/hook logs for `shieldcortex` or `cortex-memory` messages. The
+   hook and the plugin count a memory as saved only when the ShieldCortex server
+   confirms it, and they log how many were saved, held for review and not saved.
+   A memory that was not saved is logged with a code, never with its title or
+   text:
+
+   | Code | Meaning |
+   |------|---------|
+   | `input-refused` | the server did not accept the call |
+   | `paused` | saving memories is paused; resume it in the dashboard |
+   | `emergency-stop` | the ShieldCortex emergency stop is active |
+   | `rate-limited` | too many memories were sent in a short time |
+   | `filtered` | the save filter does not keep this kind of text |
+   | `blocked` | ShieldCortex refused the memory |
+   | `timeout` | the server did not confirm the save in time |
+   | `unreachable` | the server could not be started or reached; check that `npx` is available |
+   | `not-confirmed` | the answer was not a confirmation the hook or plugin knows |
+
+4. A memory that is held for review is not stored. Review it in the quarantine
+   list in the dashboard
+5. A memory counted as not saved is not sent again by itself. Save anything
+   important again
+6. Duplicates are skipped by the list
+   `~/.shieldcortex/openclaw-saved-memories.json`, which holds only confirmed
+   saves. The older `openclaw-memory-cache.json` is no longer used, and it is
+   not changed or deleted
+7. If the plugin logs `not-confirmed` for every memory, check that the plugin
+   and ShieldCortex are the same version
 
 ### `doctor` and a deliberately disabled plugin
 

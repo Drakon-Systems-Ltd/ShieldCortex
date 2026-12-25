@@ -12,7 +12,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createOpenClawRuntime, SELF_HEAL_SKIP_ENV } from "./runtime.mjs";
+import { createOpenClawRuntime, notSavedReason, SAVED_LIST_FILE, SELF_HEAL_SKIP_ENV } from "./runtime.mjs";
 
 // ==================== SERVER COMMAND RESOLUTION ====================
 
@@ -29,6 +29,8 @@ let _noExtractNoticeShown = false;
 const runtime = createOpenClawRuntime({ logPrefix: "[cortex-memory]" });
 const loadShieldConfig = runtime.loadShieldConfig;
 const callCortex = runtime.callCortex;
+// Decides what became of a `remember` call: saved, held for review, not saved.
+const confirmSave = runtime.confirmSave;
 // Pure chunker wrapper loader (resolves the local install's hardened
 // extractor). Returns null when no local install is resolvable — in which
 // case auto-capture is simply skipped (we do NOT regrow the old high-salience
@@ -55,7 +57,9 @@ async function isProactiveRecallEnabled() {
 
 // ==================== NOVELTY / DEDUPE GATE ====================
 
-const NOVELTY_CACHE_FILE = path.join(homedir(), ".shieldcortex", "openclaw-memory-cache.json");
+// Texts that the server confirmed as saved. An older list, openclaw-memory-cache.json,
+// can hold texts that were never stored: it is not read, changed or deleted.
+const NOVELTY_CACHE_FILE = path.join(homedir(), ".shieldcortex", SAVED_LIST_FILE);
 const DEFAULT_NOVELTY_THRESHOLD = 0.88;
 const DEFAULT_MAX_RECENT = 300;
 const MIN_NOVELTY_CHARS = 40;
@@ -450,16 +454,34 @@ async function getRecentMessages(sessionFilePath) {
 // ==================== EVENT HANDLERS ====================
 
 /**
+ * The one line the user sees after a session, from the counts alone. Null when
+ * there was nothing to save. It says "Saved" only for confirmed saves.
+ */
+function sessionResultLine({ saved, held, notSaved, codes }, savedWhen) {
+  const parts = [];
+  if (saved > 0) parts.push(`Saved ${saved} memor${saved === 1 ? "y" : "ies"} ${savedWhen}.`);
+  if (held > 0) parts.push(`${held} held for review.`);
+  if (notSaved > 0) parts.push(`${notSaved} not saved.`);
+  // A switch the user can turn back is named; the other codes are in the log.
+  for (const code of ["paused", "emergency-stop"]) {
+    if (!codes.has(code)) continue;
+    const reason = notSavedReason(code);
+    parts.push(`${reason[0].toUpperCase()}${reason.slice(1)}.`);
+  }
+  return parts.length > 0 ? `🧠 ShieldCortex: ${parts.join(" ")}` : null;
+}
+
+/**
  * Shared session-extraction routine for both /new (onSessionEnd) and
  * /stop|/clear|/exit (onSessionStop). They were ~95% identical; the only
  * differences are which sessionEntry to read, the persisted tags +
- * source-identifier, and the user-facing "done" message. Behaviour is
- * otherwise identical — gateway-safe persistence via callCortex only.
+ * source-identifier, and how the user-facing line names the session. Behaviour
+ * is otherwise identical — gateway-safe persistence via callCortex only.
  *
  * @param {object} event
- * @param {{ sessionEntry: object, tags: string, sourceIdentifier: string, doneMessage: (n: number) => string }} opts
+ * @param {{ sessionEntry: object, tags: string[], sourceIdentifier: string, savedWhen: string }} opts
  */
-async function runSessionExtraction(event, { sessionEntry, tags, sourceIdentifier, doneMessage }) {
+async function runSessionExtraction(event, { sessionEntry, tags, sourceIdentifier, savedWhen }) {
   if (!(await isOpenClawAutoMemoryEnabled())) {
     if (!_autoMemoryNoticeShown) {
       console.log("[cortex-memory] Auto memory extraction disabled (set openclawAutoMemory=true to enable)");
@@ -544,6 +566,9 @@ async function runSessionExtraction(event, { sessionEntry, tags, sourceIdentifie
 
   const noveltyGate = await getSharedNoveltyGate();
   let saved = 0;
+  let held = 0;
+  let notSaved = 0;
+  const codes = new Set();
   let skipped = 0;
   let refused = 0;
   for (const mem of memories) {
@@ -573,11 +598,9 @@ async function runSessionExtraction(event, { sessionEntry, tags, sourceIdentifie
       continue;
     }
 
-    const memTags = typeof tags === "string"
-      ? `${tags}${capturePath === "distill" ? ",distill" : ""}`
-      : tags;
+    const memTags = capturePath === "distill" ? [...tags, "distill"] : tags;
 
-    const result = await callCortex("remember", {
+    const result = await confirmSave((onFailure) => callCortex("remember", {
       title: mem.title,
       content: mem.content,
       category: mem.category,
@@ -589,20 +612,29 @@ async function runSessionExtraction(event, { sessionEntry, tags, sourceIdentifie
       sourceType: "hook",
       sourceIdentifier,
       workspaceDir: context.workspaceDir || "",
-    });
-    if (result) {
+    }, { onFailure }));
+    if (result.status === "saved") {
       saved++;
       noveltyGate.remember(mem, novelty);
+    } else if (result.status === "held") {
+      held++;
+    } else {
+      notSaved++;
+      codes.add(result.code);
     }
   }
-  await noveltyGate.flush();
 
-  console.log(`[cortex-memory] Saved ${saved}/${memories.length} memories from session (${skipped} skipped as duplicates, ${refused} refused)`);
+  console.log(
+    `[cortex-memory] Session memories: ${saved} saved, ${held} held for review, ` +
+    `${notSaved} not saved${codes.size > 0 ? ` (${[...codes].join(", ")})` : ""}, ` +
+    `${skipped} skipped as duplicates, ${refused} refused`
+  );
 
   // Provide visible feedback to user
-  if (saved > 0 && event.messages) {
-    event.messages.push(doneMessage(saved));
-  }
+  const line = sessionResultLine({ saved, held, notSaved, codes }, savedWhen);
+  if (line && event.messages) event.messages.push(line);
+
+  await noveltyGate.flush();
 }
 
 /**
@@ -612,10 +644,9 @@ async function onSessionEnd(event) {
   const context = event.context || {};
   await runSessionExtraction(event, {
     sessionEntry: context.previousSessionEntry || context.sessionEntry || {},
-    tags: "auto-extracted,openclaw-hook",
+    tags: ["auto-extracted", "openclaw-hook"],
     sourceIdentifier: "openclaw-session-end",
-    doneMessage: (n) =>
-      `🧠 ShieldCortex: Saved ${n} memor${n === 1 ? "y" : "ies"} from this session`,
+    savedWhen: "from this session",
   });
 }
 
@@ -627,10 +658,9 @@ async function onSessionStop(event) {
   const context = event.context || {};
   await runSessionExtraction(event, {
     sessionEntry: context.sessionEntry || {},
-    tags: "auto-extracted,openclaw-hook,session-stop",
+    tags: ["auto-extracted", "openclaw-hook", "session-stop"],
     sourceIdentifier: "openclaw-session-stop",
-    doneMessage: (n) =>
-      `🧠 ShieldCortex: Saved ${n} memor${n === 1 ? "y" : "ies"} before session end`,
+    savedWhen: "before session end",
   });
 }
 
@@ -935,7 +965,7 @@ async function checkAndSaveKeywordTrigger(messageText, event) {
   const noveltyGate = await getSharedNoveltyGate();
   const novelty = noveltyGate.inspect(mem.content);
   if (!novelty.allow) {
-    console.log(`[cortex-memory] Keyword trigger skipped (duplicate): "${mem.title}"`);
+    console.log("[cortex-memory] Keyword trigger skipped (already saved)");
     // M2: an EXPLICIT "remember this" must never be silently dropped — make the
     // dedup decision visible even though we skip the duplicate store.
     if (event.messages) {
@@ -944,7 +974,7 @@ async function checkAndSaveKeywordTrigger(messageText, event) {
     return false;
   }
 
-  const result = await callCortex("remember", {
+  const result = await confirmSave((onFailure) => callCortex("remember", {
     title: mem.title,
     content: mem.content,
     category: mem.category,
@@ -952,20 +982,28 @@ async function checkAndSaveKeywordTrigger(messageText, event) {
     project: "openclaw",
     scope: "global",
     importance: "normal",
-    tags: `keyword-trigger,openclaw-hook,trigger:${matchedTrigger.phrase.replace(/\s+/g, "-")}`,
+    tags: ["keyword-trigger", "openclaw-hook", `trigger:${matchedTrigger.phrase.replace(/\s+/g, "-")}`],
     sourceType: "hook",
     sourceIdentifier: `openclaw-keyword:${matchedTrigger.phrase.replace(/\s+/g, "-")}`,
-  });
+  }, { onFailure }));
 
-  if (result) {
+  // The user asked for this save, so each of the three results gets an answer.
+  // None shows the title, the text or the server's words.
+  const say = (line) => { if (event.messages) event.messages.push(line); };
+  if (result.status === "saved") {
+    say(`✅ Saved to Cortex memory (${mem.category}).`);
+    console.log(`[cortex-memory] Keyword trigger "${matchedTrigger.phrase}": saved`);
     noveltyGate.remember({ content: mem.content, title: mem.title, category: mem.category }, novelty);
     await noveltyGate.flush();
-    if (event.messages) {
-      event.messages.push(`✅ Saved to Cortex memory (${mem.category}): "${mem.title}"`);
-    }
-    console.log(`[cortex-memory] Keyword trigger "${matchedTrigger.phrase}" saved: ${mem.title}`);
     return true;
   }
+  if (result.status === "held") {
+    say("⏸️ Held for review, not saved. You can review it in the ShieldCortex quarantine list.");
+    console.log(`[cortex-memory] Keyword trigger "${matchedTrigger.phrase}": held for review`);
+    return false;
+  }
+  say(`❌ Not saved to Cortex memory: ${notSavedReason(result.code)}.`);
+  console.log(`[cortex-memory] Keyword trigger "${matchedTrigger.phrase}": not saved (code: ${result.code})`);
   return false;
 }
 

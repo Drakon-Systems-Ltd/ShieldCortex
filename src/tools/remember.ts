@@ -6,7 +6,10 @@
 
 import { z } from 'zod';
 import { strictObject } from '../lib/zod-strict.js';
-import { addMemory, updateMemory, searchMemories, detectRelationships, createMemoryLink, getLastTruncationInfo } from '../memory/store.js';
+import {
+  addMemory, updateMemory, searchMemories, detectRelationships, createMemoryLink, getLastTruncationInfo,
+  MemoryBlockedError, wasMovedToQuarantine,
+} from '../memory/store.js';
 import { calculateSalience, analyzeSalienceFactors, explainSalience } from '../memory/salience.js';
 import { MemoryCategory, MemoryType, MemoryPurpose, MemoryScope } from '../memory/types.js';
 import { formatErrorForMcp } from '../errors.js';
@@ -69,6 +72,9 @@ export type RememberInput = z.infer<typeof rememberSchema> & {
   memoryAdmission?: MemoryAdmission;
 };
 
+/** The whole answer for a memory that was put in quarantine instead of stored. */
+const HELD_ANSWER = 'Held for review, not stored.';
+
 /**
  * Execute the remember tool
  */
@@ -89,6 +95,8 @@ export async function executeRemember(input: RememberInput): Promise<{
     };
   };
   error?: string;
+  /** True only when this call put the memory in quarantine. */
+  held?: boolean;
 }> {
   // #412 live execute path schema gate
   {
@@ -238,6 +246,11 @@ export async function executeRemember(input: RememberInput): Promise<{
       { sourceAttested: input.sourceAttested, memoryAdmission: input.memoryAdmission },
     );
 
+    // The row was stored and then moved to quarantine with others like it.
+    if (wasMovedToQuarantine(memory)) {
+      return { success: false, error: HELD_ANSWER, held: true };
+    }
+
     // Auto-detect and create relationships with existing memories
     let linksCreated = 0;
     try {
@@ -274,6 +287,7 @@ export async function executeRemember(input: RememberInput): Promise<{
     return {
       success: false,
       error: formatErrorForMcp(error),
+      ...(error instanceof MemoryBlockedError && error.held ? { held: true } : {}),
     };
   }
 }
@@ -282,6 +296,8 @@ export async function executeRemember(input: RememberInput): Promise<{
  * Format the remember result for MCP response
  */
 export function formatRememberResult(result: Awaited<ReturnType<typeof executeRemember>>): string {
+  // Nothing else is said here: the reason is in the quarantine row and the audit.
+  if (result.held) return HELD_ANSWER;
   if (!result.success) {
     return `Failed to remember: ${result.error}`;
   }

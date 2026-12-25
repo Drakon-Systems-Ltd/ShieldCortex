@@ -52,8 +52,17 @@ import { testedPath, writePostureSelfReport, type PostureReportInput } from './p
 // Resolves runtime.mjs from multiple locations so the plugin works both
 // inside the npm package tree AND when copied to ~/.openclaw/extensions/
 
+/** What became of one `remember` call. `code` is set only for "not-saved". */
+type SaveResult = { status: 'saved' | 'held' | 'not-saved'; code: string | null };
+
 type OpenClawRuntime = {
-  callCortex: (tool: string, args?: Record<string, string>) => Promise<string | null>;
+  callCortex: (
+    tool: string,
+    args?: Record<string, unknown>,
+    options?: { retries?: number; timeout?: number; onFailure?: (code: string) => void },
+  ) => Promise<string | null>;
+  /** Optional: absent on the runtime of an older installed package. */
+  confirmSave?: (send: (onFailure: (code: string) => void) => Promise<string | null>) => Promise<SaveResult>;
   isOpenClawAutoMemoryEnabled: (config: any) => boolean;
   loadShieldConfig: () => Promise<any>;
 };
@@ -2542,8 +2551,21 @@ function isAutoMemoryDedupeEnabled(config: SCConfig): boolean {
   return config.openclawAutoMemoryDedupe !== false;
 }
 
-async function callCortex(tool: string, args: Record<string, string> = {}): Promise<string | null> {
+async function callCortex(tool: string, args: Record<string, unknown> = {}): Promise<string | null> {
   return (await getRuntime()).callCortex(tool, args);
+}
+
+/**
+ * Save one memory. The runtime decides from the server's answer whether it was
+ * stored. A runtime that cannot decide that never counts as a save.
+ */
+async function saveMemory(args: Record<string, unknown>): Promise<SaveResult> {
+  const runtime = await getRuntime();
+  if (typeof runtime.confirmSave !== 'function') {
+    await runtime.callCortex("remember", args);
+    return { status: 'not-saved', code: 'not-confirmed' };
+  }
+  return runtime.confirmSave((onFailure) => runtime.callCortex("remember", args, { onFailure }));
 }
 
 // ==================== REMOTE SCANNING ====================
@@ -2849,7 +2871,10 @@ function auditDir(): string {
   if (override && override.trim()) return override.trim();
   return path.join(homedir(), ".shieldcortex", "audit");
 }
-const NOVELTY_CACHE_FILE = path.join(homedir(), ".shieldcortex", "openclaw-memory-cache.json");
+// Texts that the server confirmed as saved; the cortex-memory hook uses the same
+// file. An older list, openclaw-memory-cache.json, can hold texts that were never
+// stored: it is not read, changed or deleted.
+const NOVELTY_CACHE_FILE = path.join(homedir(), ".shieldcortex", "openclaw-saved-memories.json");
 const DEFAULT_NOVELTY_THRESHOLD = 0.88;
 const DEFAULT_MAX_RECENT = 300;
 const MIN_NOVELTY_CHARS = 40;
@@ -4699,6 +4724,9 @@ export async function captureLlmOutput(event: LlmOutputEvent, ctx: AgentCtx): Pr
 
     const noveltyGate = await createNoveltyGate(config);
     let saved = 0;
+    let held = 0;
+    let notSaved = 0;
+    const codes = new Set<string>();
     let skipped = 0;
     let refused = 0;
     for (const mem of memories) {
@@ -4746,25 +4774,39 @@ export async function captureLlmOutput(event: LlmOutputEvent, ctx: AgentCtx): Pr
         continue;
       }
 
-      const r = await callCortex("remember", {
+      const result = await saveMemory({
         title: mem.title, content: mem.content, category: mem.category,
         project: ctx.agentId || "openclaw", scope: "global",
-        importance: "normal", tags: "auto-extracted,realtime-plugin,llm-output",
+        importance: "normal", tags: ["auto-extracted", "realtime-plugin", "llm-output"],
         sourceType: "agent", sourceIdentifier: `openclaw-plugin:${event.sessionId}`,
         sessionId: event.sessionId, agentId: ctx.agentId || "openclaw", workspaceDir: ctx.workspaceDir || "",
       });
-      if (r) {
+      if (result.status === 'saved') {
         saved++;
         noveltyGate.remember(mem, novelty);
+      } else if (result.status === 'held') {
+        held++;
+      } else {
+        notSaved++;
+        codes.add(result.code ?? 'not-confirmed');
       }
     }
+    // Counts and codes only: no title, no text, no words of the server.
+    if (saved || held || notSaved) {
+      console.log(
+        `[shieldcortex] Memories from LLM output: ${saved} saved, ${held} held for review, ` +
+        `${notSaved} not saved${codes.size ? ` (${[...codes].join(', ')})` : ''}, ` +
+        `${skipped} duplicates skipped, ${refused} refused`,
+      );
+    }
+    if (saved || held || notSaved || refused) {
+      await auditLog({
+        type: "memory", hook: "llm_output", sessionId: event.sessionId,
+        count: saved, held, notSaved, ...(codes.size ? { codes: [...codes] } : {}),
+        skipped, refused, ts: new Date().toISOString(),
+      });
+    }
     await noveltyGate.flush();
-    if (saved) {
-      console.log(`[shieldcortex] Extracted ${saved} memor${saved === 1 ? "y" : "ies"} from LLM output (${skipped} duplicates skipped, ${refused} refused)`);
-    }
-    if (saved || refused) {
-      auditLog({ type: "memory", hook: "llm_output", sessionId: event.sessionId, count: saved, skipped, refused, ts: new Date().toISOString() });
-    }
   } catch (e) {
     console.error("[shieldcortex] llm_output error:", e instanceof Error ? e.message : String(e));
   }

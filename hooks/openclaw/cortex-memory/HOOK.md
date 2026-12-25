@@ -30,6 +30,18 @@ Core OpenClaw 2026.9.6 does not show the hook's "Saved N memories" note for `/st
 
 `/clear` and `/exit` are not core OpenClaw 2026.9.6 hook events, and they are not in this hook's `events` list, so this hook does not capture on them.
 
+### What Counts as Saved
+
+The hook counts a memory as saved only when the ShieldCortex server confirms it. For each memory the result is one of three:
+
+- **Saved**: the server confirmed the save.
+- **Held for review**: the server put the memory in the quarantine list and did not store it. You can review it there.
+- **Not saved**: everything else, for example a refusal, saving being paused, the emergency stop, a timeout, or an answer the hook does not recognise.
+
+The session note gives the counts, for example `Saved 2 memories from this session. 1 held for review. 1 not saved.` There is no note when there was nothing to save. The gateway log names a memory that was not saved only by a short code, such as `paused`, `input-refused` or `timeout`, never by its title or text. A memory that was not saved is not sent again by itself.
+
+The list used to skip duplicates is `~/.shieldcortex/openclaw-saved-memories.json`, shared with the companion plugin. Only confirmed saves are added to it. The file `openclaw-memory-cache.json` that earlier versions used is no longer read, changed or deleted.
+
 ### On Session Start (Agent Bootstrap)
 Unbounded `CORTEX_MEMORY.md` dump remains **disabled** (v2026.2.26 ~40× context blow-up class).
 

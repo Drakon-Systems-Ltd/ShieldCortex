@@ -1,0 +1,67 @@
+/**
+ * Runs the real OpenClaw hook or the built plugin in a process of its own, one
+ * step after the other. The steps come from `steps.json` in the test home, the
+ * answers go to `out.json`. See openclaw-save-harness.ts.
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+
+const root = process.env.SC_SAVE_TEST_ROOT;
+const home = process.env.HOME;
+// The hook and the plugin take their folders from os.homedir() when they load.
+if (os.homedir() !== home) throw new Error('the home folder of this process is not the test home');
+
+const file = (...parts) => path.join(home, ...parts);
+const dist = (rel) => import(pathToFileURL(path.join(root, 'dist', rel)).href);
+const steps = JSON.parse(fs.readFileSync(file('steps.json'), 'utf8'));
+const Database = createRequire(path.join(root, 'package.json'))('better-sqlite3');
+const DB = file('.shieldcortex', 'memories.db');
+
+function sql(run) {
+  const db = new Database(DB, { timeout: 5000 });
+  try { return run(db); } finally { db.close(); }
+}
+
+let handler;
+let plugin;
+const out = [];
+for (const step of steps) {
+  if (step.init) {
+    const { initDatabase, closeDatabase } = await dist('database/init.js');
+    initDatabase(DB);
+    closeDatabase();
+  } else if (step.stub) {
+    fs.writeFileSync(file('stub.json'), JSON.stringify({ exit: 0, ...step.stub }));
+  } else if (step.mode) {
+    sql((db) => db.prepare(
+      `INSERT INTO control_state (id, mode, meta_json, updated_at) VALUES (1, ?, NULL, ?)
+       ON CONFLICT(id) DO UPDATE SET mode = excluded.mode`,
+    ).run(step.mode, new Date().toISOString()));
+  } else if (step.sql) {
+    sql((db) => db.exec(step.sql));
+  } else if (step.load) {
+    if (step.load === 'hook') handler ??= (await import(pathToFileURL(file('hook', 'handler.mjs')).href)).default;
+    else plugin ??= await import(pathToFileURL(path.join(root, 'plugins/openclaw/dist/index.js')).href);
+  } else if (step.event) {
+    handler ??= (await import(pathToFileURL(file('hook', 'handler.mjs')).href)).default;
+    const event = { messages: [], ...step.event };
+    await handler(event);
+    out.push(event.messages);
+  } else if (step.capture) {
+    plugin ??= await import(pathToFileURL(path.join(root, 'plugins/openclaw/dist/index.js')).href);
+    await plugin.captureLlmOutput(
+      { runId: 'r', sessionId: 'session-1', provider: 'p', model: 'm', assistantTexts: step.capture },
+      { agentId: 'openclaw' },
+    );
+    // Older code does not wait for its audit row.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    out.push([]);
+  } else {
+    throw new Error(`unknown step ${JSON.stringify(step)}`);
+  }
+}
+fs.writeFileSync(file('out.json'), JSON.stringify(out));
+process.exit(0);

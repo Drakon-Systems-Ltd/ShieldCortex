@@ -549,11 +549,14 @@ export class MemoryPausedError extends Error {
 export class MemoryBlockedError extends Error {
   /** The firewall reason without the message prefix, for callers that explain it. */
   readonly reason: string;
+  /** True only when this write put a row in quarantine, where it can be reviewed. */
+  readonly held: boolean;
 
-  constructor(reason: string) {
+  constructor(reason: string, held = false) {
     super(`Memory blocked by defence firewall: ${reason}`);
     this.name = 'MemoryBlockedError';
     this.reason = reason;
+    this.held = held;
   }
 }
 
@@ -589,8 +592,16 @@ export class MemoryClusterAssemblyError extends MemoryBlockedError {
 }
 
 /**
- * Store a blocked memory in quarantine for later review
+ * Memories that were stored and then moved to quarantine within the same
+ * `addMemory` call, together with earlier ones from their source.
  */
+const movedToQuarantine = new WeakSet<Memory>();
+
+/** Did `addMemory` return this memory after moving its row to quarantine? */
+export function wasMovedToQuarantine(memory: Memory): boolean {
+  return movedToQuarantine.has(memory);
+}
+
 type DeferredMemoryEffect = () => void;
 
 function runMemoryEffect(deferredEffects: DeferredMemoryEffect[] | undefined, effect: DeferredMemoryEffect): void {
@@ -598,13 +609,18 @@ function runMemoryEffect(deferredEffects: DeferredMemoryEffect[] | undefined, ef
   else effect();
 }
 
+/**
+ * Store a blocked memory in quarantine for later review. Returns whether the
+ * row was written: a failed insert is logged, and nothing is held then.
+ */
 function quarantineMemory(
   input: MemoryInput,
   source: DefenceSource,
   result: DefencePipelineResult,
   deferredEffects?: DeferredMemoryEffect[],
   strict = false,
-): void {
+): boolean {
+  let written = false;
   try {
     const db = getDatabase();
     // Defensive: coerce firewall_result if content was blocked but result is still ALLOW
@@ -614,6 +630,7 @@ function quarantineMemory(
     const held = redactForPersistence({ title: input.title, content: input.content }).fields;
     db.prepare(`INSERT INTO quarantine (original_title, original_content, project, source_type, source_identifier, reason, threat_indicators, anomaly_score, firewall_result, audit_id, reviewed_by, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`)
       .run(held.title, held.content, input.project ?? null, source.type, source.identifier, result.firewall.reason, JSON.stringify(result.firewall.threatIndicators), result.firewall.anomalyScore, firewallResult, heldAuditId(result.auditId), newTextMarker(result.auditId, input.cloudExcluded));
+    written = true;
 
     // Webhook notification (fire-and-forget)
     runMemoryEffect(deferredEffects, () => {
@@ -627,6 +644,7 @@ function quarantineMemory(
     if (strict) throw e;
     console.error('[shieldcortex] Failed to quarantine memory:', e);
   }
+  return written;
 }
 
 export interface MemoryAdmissionAssessment {
@@ -895,8 +913,8 @@ export function addMemory(
       // Cloud sync must never affect local quarantine flow
     }
 
-    quarantineMemory(input, effectiveSource, defenceResult, internal?.deferredEffects);
-    throw new MemoryBlockedError(defenceResult.firewall.reason);
+    const held = quarantineMemory(input, effectiveSource, defenceResult, internal?.deferredEffects);
+    throw new MemoryBlockedError(defenceResult.firewall.reason, held);
     }
     // auto-released → fall through to normal storage. Stamp the verdict ALLOW
     // (and a distinguishing reason) so the stored memory's defence_verdict is
@@ -1048,6 +1066,7 @@ export function addMemory(
     try {
       const cluster = sweepClusterQuarantine(db, { source: sourceDetails.sourceValue ?? '' });
       if (cluster.quarantined > 0) {
+        if (cluster.ids.includes(memory.id)) movedToQuarantine.add(memory);
         runMemoryEffect(internal?.deferredEffects, () => {
           dispatchWebhook('memory_quarantined', {
             id: null,

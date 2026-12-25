@@ -42,6 +42,8 @@ async function loadRemember() {
     detectRelationships: jest.fn(() => []),
     createMemoryLink: jest.fn(),
     getLastTruncationInfo: jest.fn(() => undefined),
+    MemoryBlockedError: class MemoryBlockedError extends Error {},
+    wasMovedToQuarantine: () => false,
   }));
   jest.unstable_mockModule('../context/project-context.js', () => ({
     resolveProject: (p?: string) => p ?? null,
