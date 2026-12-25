@@ -8,10 +8,11 @@ import { z } from 'zod';
 import { strictObject } from '../lib/zod-strict.js';
 import {
   addMemory, updateMemory, searchMemories, detectRelationships, createMemoryLink, getLastTruncationInfo,
-  MemoryBlockedError, wasMovedToQuarantine,
+  MemoryBlockedError, MemoryPausedError, wasMovedToQuarantine,
 } from '../memory/store.js';
 import { calculateSalience, analyzeSalienceFactors, explainSalience } from '../memory/salience.js';
 import { MemoryCategory, MemoryType, MemoryPurpose, MemoryScope } from '../memory/types.js';
+import { isPaused } from '../api/control.js';
 import { formatErrorForMcp } from '../errors.js';
 import { resolveProject } from '../context/project-context.js';
 import { shouldFilterMemory } from '../memory/save-filter.js';
@@ -124,6 +125,10 @@ export async function executeRemember(input: RememberInput): Promise<{
         error: 'Content cannot be empty. Provide detailed content for the memory.',
       };
     }
+
+    // Asked before the search for similar memories: the search itself writes to
+    // the rows it finds, and a very similar one is updated instead of added.
+    if (isPaused()) throw new MemoryPausedError();
 
     // Resolve project (auto-detect if not provided)
     const resolvedProject = resolveProject(input.project);

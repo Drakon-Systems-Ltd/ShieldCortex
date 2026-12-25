@@ -96,6 +96,31 @@ function expectResult(
     });
   }, 60_000);
 
+  it('remember changes no stored memory while saving is paused', async () => {
+    const PAUSED = 'Failed to remember: Error: Memory creation is currently paused. Use the dashboard to resume.';
+    const title = 'Kettle schema model with purple marbles near green window';
+    const home = make();
+    await home.run([{ init: true }]);
+    expect(await answerOf(home, { title, content: 'Kettle schema model with purple marbles' })).toContain('✓ Remembered: "');
+    await home.run([{ mode: 'paused' }]);
+    const before = home.rows('memories');
+    expect(before).toHaveLength(1);
+
+    const update = { title, content: 'The kettle schema model has three tables now.' };
+    expect(await answerOf(home, update)).toBe(PAUSED);
+    expect(home.rows('memories')).toEqual(before);
+    // The same text again, and a text the save filter does not keep.
+    expect(await answerOf(home, { title, content: 'Kettle schema model with purple marbles' })).toBe(PAUSED);
+    expect(await answerOf(home, { title: 'Path', content: 'the file is at /srv/app/demo.txt' })).toBe(PAUSED);
+    expect(home.rows('memories')).toEqual(before);
+    // The title and content checks come first.
+    expect(await answerOf(home, { title: ' ', content: 'x' })).toContain('Failed to remember: Title cannot be empty.');
+
+    await home.run([{ mode: 'active' }]);
+    expect(await answerOf(home, update)).toContain('✓ Remembered: "');
+    expect(home.rows('memories')).not.toEqual(before);
+  }, 60_000);
+
   describe.each([0, 1] as const)('emergency stop, with exit code %i', (exit) => {
     it.each(CALLERS)('%s', async (caller) => {
       const home = make();

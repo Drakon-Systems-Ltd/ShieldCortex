@@ -31,18 +31,20 @@ const updateMemoryMock = jest.fn((_id: number, updates: { content?: string }, _o
   content: updates.content ?? existingMemory.content,
 }));
 const addMemoryMock = jest.fn();
+const searchMemoriesMock = jest.fn(async () => [
+  { memory: { ...existingMemory }, relevanceScore: 0.97, recallEligibility: { eligible: true, reasons: [] } },
+]);
 
 async function loadRemember() {
   jest.unstable_mockModule('../memory/store.js', () => ({
     addMemory: addMemoryMock,
     updateMemory: updateMemoryMock,
-    searchMemories: jest.fn(async () => [
-      { memory: { ...existingMemory }, relevanceScore: 0.97, recallEligibility: { eligible: true, reasons: [] } },
-    ]),
+    searchMemories: searchMemoriesMock,
     detectRelationships: jest.fn(() => []),
     createMemoryLink: jest.fn(),
     getLastTruncationInfo: jest.fn(() => undefined),
     MemoryBlockedError: class MemoryBlockedError extends Error {},
+    MemoryPausedError: class MemoryPausedError extends Error {},
     wasMovedToQuarantine: () => false,
   }));
   jest.unstable_mockModule('../context/project-context.js', () => ({
@@ -59,6 +61,7 @@ describe('remember dedupe genuinely updates the existing memory', () => {
     jest.resetModules();
     updateMemoryMock.mockClear();
     addMemoryMock.mockClear();
+    searchMemoriesMock.mockClear();
   });
 
   it('calls updateMemory with the NEW content instead of silently discarding it', async () => {
@@ -94,5 +97,27 @@ describe('remember dedupe genuinely updates the existing memory', () => {
     });
     expect(updateMemoryMock).toHaveBeenCalledTimes(1);
     expect(updateMemoryMock.mock.calls[0][2]).toEqual({ memoryAdmission: 'agent' });
+  });
+
+  it('while saving is paused nothing is looked up or updated; after the resume the same call updates', async () => {
+    const { executeRemember } = await loadRemember();
+    const { pause, resume } = await import('../api/control.js');
+    const input = { title: 'Postgres connection pool sizing', content: 'Use a pool size of 30 for the API service.' };
+    const log = jest.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      pause();
+      const refused = await executeRemember(input);
+      expect(refused.success).toBe(false);
+      expect(updateMemoryMock).not.toHaveBeenCalled();
+      expect(searchMemoriesMock).not.toHaveBeenCalled();
+
+      resume();
+      expect((await executeRemember(input)).success).toBe(true);
+      expect(updateMemoryMock).toHaveBeenCalledTimes(1);
+      expect(updateMemoryMock.mock.calls[0][1]).toEqual({ title: input.title, content: input.content });
+    } finally {
+      resume();
+      log.mockRestore();
+    }
   });
 });
