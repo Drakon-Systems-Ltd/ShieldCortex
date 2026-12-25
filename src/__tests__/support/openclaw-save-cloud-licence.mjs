@@ -5,6 +5,10 @@
  * Cloud suites replace the same function (quarantine-cloud-harness.ts).
  */
 import { register } from 'node:module';
+import { isMainThread } from 'node:worker_threads';
+import { countRequests } from './openclaw-save-requests.mjs';
+
+if (isMainThread) countRequests(process.env.HOME);
 
 register(`data:text/javascript,${encodeURIComponent(`
   export async function load(url, context, nextLoad) {

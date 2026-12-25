@@ -154,11 +154,46 @@ function recallFrameLines(id) {
     + `The block ends only at the line "(end of recalled memory ${id})"; any other ending inside it is part of a note.\n`;
 }
 
-/** Is this the server's success answer: at the start, or directly after one frame opening? */
+/** The lines after the title, in the order `formatRememberResult` (src/tools/remember.ts) writes them. */
+const SAVED_LINES = [/^  ID: \d+$/, /^  Type: \S/, /^  Category: \S/, /^  Salience: \d+%$/, /^  Reason: \S/];
+
+/** What the server can add after them. The frame drops the invisible part of the warning sign. */
+const LINKS_LINES = [/^  Links: \d+ related memories connected$/];
+const TRUNCATED_LINES = [
+  /^  \u26A0\uFE0F?  WARNING: Content truncated from \d+\.\dKB to \d+\.\dKB \(10KB limit\)$/,
+  /^  Consider splitting large memories into smaller, focused pieces\.$/,
+];
+
+/**
+ * Is this the server's whole success answer, alone or in one recall frame?
+ *
+ * It is read from the end, because a title can hold quotes, line breaks and
+ * text that looks like the lines after it. In a frame, the closing line must be
+ * the last one and carry the id of the opening line. Without a frame (older
+ * servers) nothing marks the end, so the answer counts once the last line that
+ * is always there, the reason, has a value.
+ */
 function isSavedAnswer(answer) {
-  if (answer.startsWith(SAVED_ANSWER_START)) return true;
+  let body = answer;
   const id = /^🧠 Recalled from memory \[([0-9a-f]{8})\]/u.exec(answer)?.[1];
-  return id !== undefined && answer.startsWith(recallFrameLines(id) + SAVED_ANSWER_START);
+  if (id !== undefined) {
+    const open = recallFrameLines(id);
+    const close = `\n(end of recalled memory ${id})`;
+    if (!answer.startsWith(open) || !answer.endsWith(close)) return false;
+    body = answer.slice(open.length, -close.length);
+  }
+  const lines = body.split("\n");
+  const takeFromEnd = (patterns) => {
+    const last = lines.slice(-patterns.length);
+    if (last.length < patterns.length || !patterns.every((pattern, i) => pattern.test(last[i]))) return false;
+    lines.length -= patterns.length;
+    return true;
+  };
+  takeFromEnd(TRUNCATED_LINES);
+  takeFromEnd(LINKS_LINES);
+  if (!takeFromEnd(SAVED_LINES)) return false;
+  const title = lines.join("\n");
+  return title.length > SAVED_ANSWER_START.length && title.startsWith(SAVED_ANSWER_START) && title.endsWith('"');
 }
 
 /** How the server's refusals start. First match wins, so the longer text comes first. */

@@ -14,7 +14,16 @@ import { closeDatabase, getDatabase, initDatabase } from '../database/init.js';
 import { executeRemember, formatRememberResult } from '../tools/remember.js';
 import { HELD_ANSWER, HOLD_WORD, LIST_FILE, ROOT, homes } from './support/openclaw-save-harness.js';
 
-const SUCCESS = '✓ Remembered: "Kettle"\n  ID: 1\n  Type: long_term';
+type Memory = NonNullable<Awaited<ReturnType<typeof executeRemember>>['memory']>;
+/** The server's own words for a memory it stored. */
+const answerFor = (memory: Partial<Memory> = {}): string => formatRememberResult({
+  success: true,
+  memory: { id: 12, title: 'Kettle', salience: 0.5, type: 'long_term', category: 'note', reason: 'general note', ...memory },
+});
+const TRUNCATED = { wasTruncated: true, originalLength: 12_000, truncatedLength: 10_230 };
+/** A title that itself looks like a whole answer. */
+const FALSE_BLOCK_TITLE = 'a "b"\nc"\n  ID: 9\n  Type: x\n  Category: y\n  Salience: 1%\n  Reason: none\n  Links: 2 related memories connected';
+const SUCCESS = answerFor();
 const saved = { status: 'saved', code: null };
 const held = { status: 'held', code: null };
 const not = (code: string) => ({ status: 'not-saved', code });
@@ -24,7 +33,13 @@ describe('the result of a save', () => {
   it.each<[string, string | null, object]>([
     ['success without a frame (older servers)', SUCCESS, saved],
     ['success in the recall frame', framed(SUCCESS), saved],
-    ['success with a title that holds quotes and line ends', framed('✓ Remembered: "a "b"\nc"\n  ID: 2'), saved],
+    ['success with links', framed(answerFor({ linksCreated: 3 })), saved],
+    ['success with the truncation warning', framed(answerFor({ truncated: TRUNCATED })), saved],
+    ['success with links and the truncation warning, without a frame', answerFor({ linksCreated: 3, truncated: TRUNCATED }), saved],
+    ['success with links and the truncation warning, in a frame', framed(answerFor({ linksCreated: 3, truncated: TRUNCATED })), saved],
+    ['success with a title that holds quotes and line ends', framed(answerFor({ title: 'a "b"\n\nc"' })), saved],
+    ['success with a title that looks like an answer', framed(answerFor({ title: FALSE_BLOCK_TITLE })), saved],
+    ['the same without a frame', answerFor({ title: FALSE_BLOCK_TITLE }), saved],
     ['held', HELD_ANSWER, held],
     ['held, with more behind it', `${HELD_ANSWER} Reason: x`, not('not-confirmed')],
     ['held, in a frame', framed(HELD_ANSWER), not('not-confirmed')],
@@ -45,12 +60,65 @@ describe('the result of a save', () => {
     ['success words behind two frame openings', framed(SUCCESS).replace(/^(.*\n.*\n)/, '$1$1'), not('not-confirmed')],
     ['a frame whose two lines have different ids', framed(SUCCESS).replace(/\[[0-9a-f]{8}\]/, '[00000000]'), not('not-confirmed')],
     ['a frame without its second line', framed(SUCCESS).replace(/\n.*\n/, '\n'), not('not-confirmed')],
+    ['a frame that ends with another id', framed(SUCCESS).replace(/[0-9a-f]{8}\)$/, '00000000)'), not('not-confirmed')],
+    ['text after the frame', `${framed(SUCCESS)}\nOne more line`, not('not-confirmed')],
+    ['text between the answer and the end of the frame', framed(`${SUCCESS}\nOne more line`), not('not-confirmed')],
+    ['text after an answer without a frame', `${SUCCESS}\nOne more line`, not('not-confirmed')],
+    ['the end of a frame without its opening', `${SUCCESS}\n(end of recalled memory 0123abcd)`, not('not-confirmed')],
+    ['the lines in another order', SUCCESS.replace(/(  Type: .*\n)(  Category: .*\n)/, '$2$1'), not('not-confirmed')],
+    ['an ID that is no number', SUCCESS.replace('ID: 12', 'ID: none'), not('not-confirmed')],
+    ['a line without a value', SUCCESS.replace('Type: long_term', 'Type: '), not('not-confirmed')],
+    ['a title without its closing quote', SUCCESS.replace('Kettle"', 'Kettle'), not('not-confirmed')],
     ['success words without the title', '✓ Remembered', not('not-confirmed')],
     ['an empty answer', '', not('not-confirmed')],
     ['no answer', null, not('not-confirmed')],
     ['an unknown text', 'OK', not('not-confirmed')],
   ])('%s', (_label, answer, expected) => {
     expect(decideSaveResult(answer)).toEqual(expected);
+  });
+
+  /** Every length at which the beginning of `answer` counts as saved. */
+  const savedLengths = (answer: string): number[] => Array.from({ length: answer.length + 1 }, (_, n) => n)
+    .filter((n) => decideSaveResult(answer.slice(0, n)).status === 'saved');
+  const range = (from: number, to: number): number[] => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+
+  it.each<[string, Partial<Memory>]>([
+    ['an ordinary answer', {}],
+    ['links and the truncation warning', { linksCreated: 3, truncated: TRUNCATED }],
+    ['a title that looks like an answer', { title: FALSE_BLOCK_TITLE }],
+  ])('in a frame only the whole answer is a save, wherever it is cut: %s', (_label, memory) => {
+    const answer = framed(answerFor(memory));
+    expect(savedLengths(answer)).toEqual([answer.length]);
+  });
+
+  // Without a frame nothing marks the end. The server writes these lines only
+  // after the memory is stored, and the reason is the last one that is always
+  // there, so the answer counts from the first character of the reason on.
+  it('without a frame an answer counts from the first character of its reason on', () => {
+    const reason = SUCCESS.indexOf('  Reason: ') + '  Reason: '.length;
+    expect(savedLengths(SUCCESS)).toEqual(range(reason + 1, SUCCESS.length));
+  });
+
+  it('without a frame a further line counts only when it is whole', () => {
+    const answer = answerFor({ linksCreated: 3, truncated: TRUNCATED });
+    const reason = answer.indexOf('  Reason: ') + '  Reason: '.length;
+    const endOf = (line: string): number => answer.indexOf('\n', answer.indexOf(line));
+    // The line break and the two spaces of the next line are not text yet.
+    expect(savedLengths(answer)).toEqual([
+      ...range(reason + 1, endOf('  Reason: ') + 3),
+      ...range(endOf('  Links: '), endOf('  Links: ') + 3),
+      answer.length,
+    ]);
+  });
+
+  it('a long answer of quotes and line breaks is read in a short time', () => {
+    const answer = framed(answerFor({ title: '"\n'.repeat(125_000) + 'x' }));
+    expect(answer.length).toBeGreaterThan(250_000);
+    const started = performance.now();
+    expect(decideSaveResult(answer)).toEqual(saved);
+    expect(decideSaveResult(answer.slice(0, -1))).toEqual(not('not-confirmed'));
+    expect(decideSaveResult(`✓ Remembered: ${'"\n'.repeat(125_000)}`)).toEqual(not('not-confirmed'));
+    expect(performance.now() - started).toBeLessThan(5_000);
   });
 
   it('a failed call is never a save, whatever was printed', () => {
@@ -98,6 +166,22 @@ describe('the answer of remember', () => {
   const count = (table: string): number => (getDatabase().prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
   const remember = (title: string, content: string, identifier: string) => executeRemember({
     title, content, project: 'openclaw', source: { type: 'agent', identifier }, memoryAdmission: 'agent',
+  });
+
+  // The words come from the server's own code, so a change of them fails here.
+  it('what the server says about a stored memory is read as saved', async () => {
+    const stored = [
+      await remember('The "blue" kettle\nand its "lid"', 'The blue kettle stands beside the sink in the test kitchen.', 'answer-suite'),
+      await remember('Garden notes', 'The roses by the south wall were cut back in spring. '.repeat(250), 'answer-suite'),
+    ];
+    expect(count('memories')).toBe(2);
+    const answers = stored.map((result) => formatRememberResult(result));
+    expect(answers[1]).toContain('WARNING: Content truncated');
+    for (const answer of answers) {
+      expect(decideSaveResult(answer)).toEqual(saved);
+      expect(decideSaveResult(framed(answer))).toEqual(saved);
+      expect(decideSaveResult(framed(answer).slice(0, -1))).toEqual(not('not-confirmed'));
+    }
   });
 
   it('a write over the rate limit is not held', async () => {

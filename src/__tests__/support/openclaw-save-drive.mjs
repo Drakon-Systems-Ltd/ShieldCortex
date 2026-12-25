@@ -7,7 +7,7 @@ import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { createRequire, register, syncBuiltinESMExports } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
 const root = process.env.SC_SAVE_TEST_ROOT;
@@ -17,13 +17,26 @@ if (os.homedir() !== home) throw new Error('the home folder of this process is n
 
 // One call may take 15 seconds, and each call here starts a real server. A busy
 // test machine can need longer, so the limit is 8 times as long, except in the
-// test of the limit itself.
+// test of the limit itself. The limit that was asked for is kept in `limits.jsonl`.
 if (process.env.SC_SAVE_TEST_REAL_LIMIT !== '1') {
   const { execFile } = childProcess;
-  childProcess.execFile = (program, args, options, done) => (
-    execFile(program, args, { ...options, timeout: options.timeout * 8 }, done)
-  );
+  childProcess.execFile = (program, args, options, done) => {
+    fs.appendFileSync(path.join(home, 'limits.jsonl'), `${JSON.stringify(options.timeout)}\n`);
+    return execFile(program, args, { ...options, timeout: options.timeout * 8 }, done);
+  };
   syncBuiltinESMExports();
+}
+
+// The plugin looks up its candidate screen as "shieldcortex/defence". An
+// installed plugin finds that package; the one in the repository does not, so a
+// test of the screen has the name resolved to the built package.
+if (process.env.SC_SAVE_TEST_SCREEN === '1') {
+  const parentURL = JSON.stringify(pathToFileURL(path.join(root, 'package.json')).href);
+  register(`data:text/javascript,${encodeURIComponent(`
+    export const resolve = (id, context, next) => next(
+      id, id === 'shieldcortex/defence' ? { ...context, parentURL: ${parentURL} } : context,
+    );
+  `)}`);
 }
 
 const file = (...parts) => path.join(home, ...parts);

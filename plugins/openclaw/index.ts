@@ -4759,18 +4759,17 @@ export async function captureLlmOutput(event: LlmOutputEvent, ctx: AgentCtx): Pr
       );
       if (refusal) {
         refused++;
+        // The indicator and the pattern names only. The title here is the
+        // candidate's own first 80 characters, i.e. the refused text.
         if (refusal.indicator === 'memory_directive') {
-          // SCN-010: pattern names only. The title here is the candidate's own
-          // first 80 characters, i.e. the refused text, so it is not printed.
           console.warn(
             `[shieldcortex] ⚠️ auto-memory candidate refused under memory_candidate ` +
             `(${refusal.indicator}: ${refusal.patterns.join(', ')})`,
           );
         } else {
-          // Pre-existing L2 refusal line, unchanged: names and the title.
           console.warn(
             `[shieldcortex] ⚠️ auto-memory candidate refused (${refusal.indicator}: ` +
-            `${refusal.patterns.join(', ')}): "${mem.title.slice(0, 80)}"`,
+            `${refusal.patterns.join(', ')})`,
           );
         }
         // One durable record per refused candidate, attributed to

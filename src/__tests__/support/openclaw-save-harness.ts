@@ -38,7 +38,7 @@ export interface StubSettings {
   override?: Record<string, unknown>;
   behave?: 'hang' | 'die' | 'print';
   text?: string;
-  lingerMs?: number;
+  requestsDone?: boolean;
   serverImport?: string;
 }
 
@@ -178,6 +178,11 @@ export class SaveHome {
 
   calls(tool = 'remember'): Array<{ tool: string; args: Row }> {
     return this.lines(this.file('calls.jsonl')).map((l) => JSON.parse(l)).filter((c) => c.tool === tool);
+  }
+
+  /** The time limit of each call, in milliseconds, as the hook or the plugin gave it. */
+  limits(): number[] {
+    return this.lines(this.file('limits.jsonl')).map((l) => JSON.parse(l));
   }
 
   auditRows(type = 'memory'): Row[] {

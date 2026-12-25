@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, it } from '@jest/globals';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import { frameRecallBlock } from '../../scripts/lib/recall-frame.mjs';
 import {
   CALLERS, CALLER_TAGS, LIST_FILE, OLD_LIST_FILE, homes, startReceiver, storedText, type Caller, type SaveHome, type Step,
 } from './support/openclaw-save-harness.js';
@@ -24,17 +25,20 @@ const SAVED_LINE: Record<Exclude<Caller, 'plugin'>, RegExp> = {
   keyword: /^✅ Saved to Cortex memory \([a-z]+\)\.$/,
 };
 
-function expectNothingSaved(home: SaveHome, caller: Caller, messages: string[][], tries: number): void {
+function expectNothingSaved(
+  home: SaveHome, caller: Caller, messages: string[][], tries: number,
+  code = 'input-refused', reason = 'ShieldCortex did not accept the request',
+): void {
   if (caller === 'plugin') {
     expect(home.auditRows()).toEqual(Array.from({ length: tries }, () => (
-      expect.objectContaining({ hook: 'llm_output', count: 0, held: 0, notSaved: 1, codes: ['input-refused'] })
+      expect.objectContaining({ hook: 'llm_output', count: 0, held: 0, notSaved: 1, codes: [code] })
     )));
     return;
   }
   expect(messages).toHaveLength(tries);
   for (const lines of messages) {
     expect(lines).toEqual([caller === 'keyword'
-      ? '❌ Not saved to Cortex memory: ShieldCortex did not accept the request.'
+      ? `❌ Not saved to Cortex memory: ${reason}.`
       : '🧠 ShieldCortex: 1 not saved.']);
   }
 }
@@ -92,6 +96,32 @@ function expectNothingSaved(home: SaveHome, caller: Caller, messages: string[][]
       expect(home.list()).toHaveLength(1);
     }, 240_000);
   });
+
+  it.each(CALLERS)('%s: an answer that was cut off is not a save, and the next try is sent again', async (caller) => {
+    const home = make();
+    const whole = frameRecallBlock(
+      '✓ Remembered: "Kettle"\n  ID: 1\n  Type: long_term\n  Category: note\n  Salience: 50%\n  Reason: general note',
+    )!;
+    const print = (text: string): Step => ({ stub: { exit: 0, behave: 'print', text } });
+    const cut = await home.run([
+      { init: true }, print(whole.slice(0, whole.indexOf('  Category: '))), home.step(caller, TEXT), home.step(caller, TEXT),
+    ]);
+    expect(home.calls()).toHaveLength(2);
+    expect(home.list()).toEqual([]);
+    expect(`${cut.output}${cut.messages.join()}`).not.toContain('Saved');
+    expectNothingSaved(home, caller, cut.messages, 2, 'not-confirmed', 'ShieldCortex did not confirm the save');
+
+    await home.run([print(whole), home.step(caller, TEXT)]);
+    expect(home.calls()).toHaveLength(3);
+    expect(home.list()).toHaveLength(1);
+  }, 240_000);
+
+  it('every save gets 15 seconds', async () => {
+    const home = make();
+    await home.run([{ init: true }, { stub: { behave: 'print', text: '' } }, ...CALLERS.map((caller) => home.step(caller, TEXT))]);
+    expect(home.calls()).toHaveLength(CALLERS.length);
+    expect(home.limits()).toEqual(CALLERS.map(() => 15_000));
+  }, 240_000);
 
   it('counts the saves of one session in one line', async () => {
     const home = make();

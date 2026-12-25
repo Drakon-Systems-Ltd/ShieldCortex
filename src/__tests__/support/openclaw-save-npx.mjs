@@ -9,13 +9,14 @@
  *   override   arguments to replace, so that the server itself refuses the call
  *   behave     "hang": never answers; "die": exits 1 and prints its own
  *              command line; "print": prints `text` without calling the server
- *   lingerMs   how long the server stays up after the answer
+ *   requestsDone  true: the server stays up until its Cloud requests are over
  *   serverImport  a module the server process loads first
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
+import { requestsDone } from './openclaw-save-requests.mjs';
 
 const root = process.env.SC_SAVE_TEST_ROOT;
 const home = process.env.HOME;
@@ -63,7 +64,7 @@ if (stub.behave === 'hang') {
     text = err.message;
     refused = true;
   }
-  if (stub.lingerMs) await new Promise((resolve) => setTimeout(resolve, stub.lingerMs));
+  if (stub.requestsDone) await requestsDone(home);
   // What the server stored was committed before it answered: no need to wait for its exit.
   if (transport.pid) process.kill(transport.pid);
   await client.close();

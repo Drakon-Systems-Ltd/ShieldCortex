@@ -12,6 +12,7 @@ import {
 } from './support/openclaw-save-harness.js';
 
 const LICENCE = path.join(ROOT, 'src', '__tests__', 'support', 'openclaw-save-cloud-licence.mjs');
+const REQUESTS = path.join(ROOT, 'src', '__tests__', 'support', 'openclaw-save-requests.mjs');
 const TOKEN = 'zanzibar7731';
 const ORDINARY = `We decided to keep the ${TOKEN} teapot on the top shelf because the lower one shakes when the door shuts.`;
 const CONFIDENTIAL = `We decided to keep the ${TOKEN} prescription in the top drawer because the lower one sticks in summer.`;
@@ -32,7 +33,7 @@ function cloudHome(settings: Record<string, unknown> = {}): SaveHome {
 }
 
 const save = (home: SaveHome, caller: Caller, text: string): Step[] => [
-  { init: true }, holdPattern, { stub: { serverImport: LICENCE, lingerMs: 1200 } }, home.step(caller, text),
+  { init: true }, holdPattern, { stub: { serverImport: LICENCE, requestsDone: true } }, home.step(caller, text),
 ];
 
 /** Run code of the built package in the test home, with its database open. */
@@ -46,7 +47,8 @@ async function inPackage(home: SaveHome, code: string): Promise<void> {
     const quarantine = await import(${url('cloud/quarantine-sync.js')});
     const store = await import(${url('memory/store.js')});
     ${code}
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    const { requestsDone } = await import(${JSON.stringify(pathToFileURL(REQUESTS).href)});
+    await requestsDone(process.env.HOME);
     closeDatabase();
     process.exit(0);
   `]);

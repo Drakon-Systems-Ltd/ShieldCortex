@@ -565,7 +565,12 @@ export function parseDistillResponseText(text) {
     // try trim trailing junk after last } or ]
     const lastBrace = Math.max(raw.lastIndexOf('}'), raw.lastIndexOf(']'));
     if (lastBrace < 0) throw new Error('invalid-json');
-    parsed = JSON.parse(raw.slice(0, lastBrace + 1));
+    try {
+      parsed = JSON.parse(raw.slice(0, lastBrace + 1));
+    } catch {
+      // The parser's own message quotes the text, and the caller logs it.
+      throw new Error('invalid-json');
+    }
   }
   if (Array.isArray(parsed)) return parsed;
   if (parsed && typeof parsed === 'object') {

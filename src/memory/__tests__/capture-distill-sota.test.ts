@@ -146,6 +146,24 @@ describe('extractCaptureMemories', () => {
     expect(r.memories).toEqual([]);
   });
 
+  it('names an answer that is not valid JSON without quoting it', async () => {
+    const lines: string[] = [];
+    const r = await extractCaptureMemories(transcript, {
+      mode: 'distill',
+      env: { OPENAI_API_KEY: 'sk-test', SHIELDCORTEX_DISTILL_OAUTH: '0' },
+      config: {},
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: '{"memories":[zanzibar7731 {"title":"T"}]} and more' } }] }),
+      }),
+      regexExtract: () => [],
+      log: (line: string) => { lines.push(line); },
+    });
+    expect(lines).toEqual(['[capture-distill] skip: invalid-json']);
+    expect(r).toEqual({ memories: [], path: 'skip', reason: 'invalid-json' });
+  });
+
   it('distills via mock openai response', async () => {
     const fetchImpl = async () => ({
       ok: true,
