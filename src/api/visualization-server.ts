@@ -924,6 +924,7 @@ export function startVisualizationServer(dbPath?: string): void {
           findings: r.findings,
           scanDurationMs: r.scanDurationMs,
           trusted: trusted.includes(fp),
+          ...(r.notScanned && { notScanned: r.notScanned }),
         };
       });
 
@@ -932,7 +933,7 @@ export function startVisualizationServer(dbPath?: string): void {
 
       res.json({
         files: results,
-        totalScanned: results.length,
+        totalScanned: results.filter((r) => !r.notScanned).length,
         threatCount,
         scannedAt,
       });

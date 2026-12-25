@@ -169,6 +169,10 @@ export interface ToolGuardVerdictLike {
     line?: number;
     chain?: string;
   }>;
+  /** Rule names the call's further scripts added to the verdict on its first
+   *  ones. Record only: nothing that releases or holds a call reads it. Absent
+   *  on an older dist and when no name was added. */
+  extraSignals?: string[];
   /** Files the reviewed-script allowlist exempted from folding (#189). */
   reviewedScripts?: string[];
   /** Files a `$(cat …)` substitution spliced into the scanned command (#517). */
@@ -457,6 +461,8 @@ export interface InterceptAuditEntry {
   severity: Severity;
   firewallResult: string;
   threats: string[];
+  /** Rule names the call's further scripts added, `threats` or not. Names only. */
+  extraSignals?: string[];
   anomalyScore: number;
   trustScore: number;                 // from the pipeline result's trust score
   sensitivityLevel: string;           // from the pipeline result's sensitivity level
@@ -1327,7 +1333,7 @@ function isSelfProtectionVerdict(signals: readonly string[] | undefined): boolea
 // human answer — never by `autoApprove`, a broker pre-clear, or the broker's
 // auto-approve when the operator does not answer in time.
 // SCN-010 PR B adds `memory-directive` (a standing order stored in agent memory).
-export const PROMPT_ONLY_SIGNALS: readonly string[] = ['reverse-shell', 'memory-directive'];
+export const PROMPT_ONLY_SIGNALS: readonly string[] = ['reverse-shell', 'memory-directive', 'script-check-time-limit'];
 
 function isPromptOnlyVerdict(signals: readonly string[] | undefined): boolean {
   return Array.isArray(signals) && signals.some(s => PROMPT_ONLY_SIGNALS.includes(s));
@@ -2115,6 +2121,12 @@ function ruleNamesOnly(signals: unknown): string[] {
   return [...new Set(signals.filter((s): s is string => typeof s === 'string' && RULE_NAME_SHAPE.test(s)))].slice(0, 25);
 }
 
+/** `extraSignals` for a row: rule names only, absent when there are none. */
+function extraSignalsField(v: { extraSignals?: unknown }): { extraSignals?: string[] } {
+  const extraSignals = ruleNamesOnly(v.extraSignals);
+  return extraSignals.length > 0 ? { extraSignals } : {};
+}
+
 /** #1032: `contractDrift` rebuilt from its known fields. Same data the core
  *  minted (contract id, dropped key NAMES, host revision) — any other field
  *  an evaluator attached stays off the row. */
@@ -2183,7 +2195,7 @@ function isFinalShape(decision: unknown, severity: unknown, signals: unknown, re
 /** The verdict fields read by name, kept even when they are inherited. */
 const VERDICT_FIELDS = [
   'decision', 'severity', 'family', 'action', 'reason', 'signals', 'contractDrift', 'readOrigin', 'matches',
-  'reviewedScripts', 'expandedSubstitutions', 'packageVetting', 'nativeExec', 'persistenceLift',
+  'extraSignals', 'reviewedScripts', 'expandedSubstitutions', 'packageVetting', 'nativeExec', 'persistenceLift',
 ] as const;
 
 /** #1273: a plain copy of a verdict, so a final verdict is never read through
@@ -2458,7 +2470,7 @@ export function createInterceptor(
     return {
       type: 'intercept', tool: toolName,
       severity: v.severity === 'catastrophic' ? 'critical' : v.decision === 'allow' ? 'low' : 'high',
-      firewallResult: 'ACTION_GUARD', threats: v.signals,
+      firewallResult: 'ACTION_GUARD', threats: v.signals, ...extraSignalsField(v),
       anomalyScore: v.decision === 'block' ? 1 : v.decision === 'allow' ? 0.1 : 0.6,
       trustScore: 0, sensitivityLevel: 'INTERNAL', fragmentationScore: null, pipelineDurationMs: 0,
       preview: preview.slice(0, 200), ts: new Date().toISOString(),
@@ -2487,6 +2499,7 @@ export function createInterceptor(
       // Names only: the verdict's rule names plus the pre-lift ones.
       firewallResult: 'ACTION_GUARD',
       threats: ruleNamesOnly([...new Set([...(v.signals ?? []), ...(v.persistenceLift?.signals ?? [])])]),
+      ...extraSignalsField(v),
       anomalyScore: v.decision === 'block' ? 1 : v.decision === 'allow' ? 0.1 : 0.6,
       trustScore: 0, sensitivityLevel: 'INTERNAL', fragmentationScore: null, pipelineDurationMs: 0,
       preview: `${toolName} :: persistence`.slice(0, 200), ts: new Date().toISOString(),
@@ -2505,7 +2518,7 @@ export function createInterceptor(
   function benignObservationEntry(toolName: string, v: ToolGuardVerdictLike, drift: ContractDriftLike | undefined): InterceptAuditEntry {
     return {
       type: 'intercept', tool: toolName, severity: 'low',
-      firewallResult: 'ACTION_GUARD', threats: ruleNamesOnly(v.signals),
+      firewallResult: 'ACTION_GUARD', threats: ruleNamesOnly(v.signals), ...extraSignalsField(v),
       anomalyScore: 0.1, trustScore: 0, sensitivityLevel: 'INTERNAL', fragmentationScore: null, pipelineDurationMs: 0,
       preview: `${toolName} :: ${drift ? 'contract-drift' : 'native-exec'}`.slice(0, 200), ts: new Date().toISOString(),
       ...(drift ? { contractDrift: contractDriftField(drift) } : {}),

@@ -28,6 +28,7 @@ import { describe, expect, it } from '@jest/globals';
 import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { expectGoalpostGuardContract } from './support/goalpost-guard-contract.js';
 import {
   executableSurface,
   invokesScanner,
@@ -318,6 +319,9 @@ describe('#466 — the reader can read this repository’s real workflows', () =
   it.each(files.map((f) => f.name))('extracts real steps from %s', (name) => {
     const file = files.find((f) => f.name === name);
     if (!file) throw new Error(`missing fixture ${name}`);
+    // The report-only guard checks out but does not install. Pin its entire
+    // decoded contract instead of passing it through the subset reader.
+    if (name === 'goalpost-guard.yml') return expectGoalpostGuardContract(file.text);
     const values = executableSurface(parseWorkflow(file.text)).map((step) => step.value);
     if (/^approval-policy/.test(name)) {
       // The approval-policy workflows (review-protocol P10) never check out or npm-install anything.

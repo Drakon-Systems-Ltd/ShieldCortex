@@ -47,7 +47,7 @@ function parseStoredSource(stored: string): DefenceSource {
 export function checkAccess(
   memory: AccessCheckMemory,
   source: DefenceSource,
-  operation: 'read' | 'write' | 'delete' | 'revoke',
+  operation: 'read' | 'write' | 'delete' | 'revoke' | 'operator-delete',
 ): AccessPolicy {
   const trust = scoreSource(source).score;
   const memorySource = memory.source || '__system:unattributed';
@@ -105,6 +105,23 @@ export function checkAccess(
       return { canRead: true, canWrite: false, canDelete: true, writeRequiresQuarantine: false, reason: 'Owner deletion' };
     }
     return deny('Can only delete own memories (trust ≥0.5)');
+  }
+
+  if (operation === 'operator-delete') {
+    // Only for the dashboard delete of a single row. The server
+    // attributes authenticated dashboard requests to the dashboard operator.
+    // Iron Dome checks the action when it is on; the API token controls access.
+    // Cross-owner by design, so it is reachable only through this explicit op —
+    // plain 'delete' stays own-only for every caller, `user` included, and no
+    // tool/CLI surface passes this op. Only the `user` type qualifies, and a
+    // claim-stamped identifier is a declaration, not the operator.
+    if (source.type !== 'user') {
+      return deny('Operator delete denied: only the dashboard operator (user) may delete across owners');
+    }
+    if (isClaimStampedIdentifier(source.identifier)) {
+      return deny('Operator delete denied: self-declared identity is not the operator (unattested claim)');
+    }
+    return { canRead: true, canWrite: false, canDelete: true, writeRequiresQuarantine: false, reason: 'Operator deletion' };
   }
 
   if (operation === 'revoke') {
