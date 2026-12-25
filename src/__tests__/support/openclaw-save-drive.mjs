@@ -39,6 +39,17 @@ if (process.env.SC_SAVE_TEST_SCREEN === '1') {
   `)}`);
 }
 
+// A plugin that finds no runtime: every runtime file it tries fails to load,
+// also one of a package that is installed on the test machine.
+if (process.env.SC_SAVE_TEST_NO_RUNTIME === '1') {
+  register(`data:text/javascript,${encodeURIComponent(`
+    export const resolve = (id, context, next) => {
+      if (id.endsWith('/cortex-memory/runtime.mjs')) throw new Error('this runtime does not load');
+      return next(id, context);
+    };
+  `)}`);
+}
+
 const file = (...parts) => path.join(home, ...parts);
 const dist = (rel) => import(pathToFileURL(path.join(root, 'dist', rel)).href);
 const steps = JSON.parse(fs.readFileSync(file('steps.json'), 'utf8'));
@@ -70,6 +81,15 @@ for (const step of steps) {
   } else if (step.load) {
     if (step.load === 'hook') handler ??= (await import(pathToFileURL(file('hook', 'handler.mjs')).href)).default;
     else plugin ??= await import(pathToFileURL(path.join(root, 'plugins/openclaw/dist/index.js')).href);
+  } else if (step.pluginConfig) {
+    // The plugin's own entry in openclaw.json, given as the gateway gives it.
+    plugin ??= await import(pathToFileURL(path.join(root, 'plugins/openclaw/dist/index.js')).href);
+    plugin.default.register({
+      config: { plugins: { entries: { [plugin.default.id]: { config: step.pluginConfig } } } },
+      logger: { info() {}, warn() {} },
+      registerCommand() {},
+      on() {},
+    });
   } else if (step.event) {
     handler ??= (await import(pathToFileURL(file('hook', 'handler.mjs')).href)).default;
     const event = { messages: [], ...step.event };

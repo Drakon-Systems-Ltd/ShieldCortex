@@ -48,6 +48,7 @@ export type Step =
   | { mode: 'active' | 'paused' | 'kill_switch' }
   | { sql: string }
   | { load: 'hook' | 'plugin' }
+  | { pluginConfig: Record<string, unknown> }
   | { event: Record<string, unknown> }
   | { capture: string[] };
 

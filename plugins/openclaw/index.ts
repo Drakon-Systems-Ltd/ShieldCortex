@@ -2558,14 +2558,19 @@ async function callCortex(tool: string, args: Record<string, unknown> = {}): Pro
 /**
  * Save one memory. The runtime decides from the server's answer whether it was
  * stored. A runtime that cannot decide that never counts as a save.
+ *
+ * Never rejects: without a runtime, or when the call rejects, the save is not
+ * confirmed. The error is not printed, because it can hold the text of the memory.
  */
 async function saveMemory(args: Record<string, unknown>): Promise<SaveResult> {
-  const runtime = await getRuntime();
-  if (typeof runtime.confirmSave !== 'function') {
+  try {
+    const runtime = await getRuntime();
+    if (typeof runtime.confirmSave === 'function') {
+      return await runtime.confirmSave((onFailure) => runtime.callCortex("remember", args, { onFailure }));
+    }
     await runtime.callCortex("remember", args);
-    return { status: 'not-saved', code: 'not-confirmed' };
-  }
-  return runtime.confirmSave((onFailure) => runtime.callCortex("remember", args, { onFailure }));
+  } catch { /* not confirmed */ }
+  return { status: 'not-saved', code: 'not-confirmed' };
 }
 
 // ==================== REMOTE SCANNING ====================
@@ -4801,7 +4806,7 @@ export async function captureLlmOutput(event: LlmOutputEvent, ctx: AgentCtx): Pr
       }
     }
     // Counts and codes only: no title, no text, no words of the server.
-    if (saved || held || notSaved) {
+    if (saved || held || notSaved || refused) {
       console.log(
         `[shieldcortex] Memories from LLM output: ${saved} saved, ${held} held for review, ` +
         `${notSaved} not saved${codes.size ? ` (${[...codes].join(', ')})` : ''}, ` +
