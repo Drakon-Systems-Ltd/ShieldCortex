@@ -7,7 +7,7 @@
 import { z } from 'zod';
 import { strictObject } from '../lib/zod-strict.js';
 import {
-  addMemory, updateMemory, searchMemories, detectRelationships, createMemoryLink, getLastTruncationInfo,
+  addMemory, updateMemory, searchMemoriesReadOnly, detectRelationships, createMemoryLink, getLastTruncationInfo,
   MemoryBlockedError, MemoryPausedError, wasMovedToQuarantine,
 } from '../memory/store.js';
 import { calculateSalience, analyzeSalienceFactors, explainSalience } from '../memory/salience.js';
@@ -126,8 +126,8 @@ export async function executeRemember(input: RememberInput): Promise<{
       };
     }
 
-    // Asked before the search for similar memories: the search itself writes to
-    // the rows it finds, and a very similar one is updated instead of added.
+    // Asked first, and again before a similar memory is updated: Pause can be
+    // set while the search waits. `addMemory` asks for itself.
     if (isPaused()) throw new MemoryPausedError();
 
     // Resolve project (auto-detect if not provided)
@@ -157,8 +157,8 @@ export async function executeRemember(input: RememberInput): Promise<{
       salienceOverride = importanceMap[input.importance];
     }
 
-    // Check for duplicates (use trimmed title)
-    const existing = await searchMemories({
+    // Check for duplicates (use trimmed title). The search before a save only reads.
+    const existing = await searchMemoriesReadOnly({
       query: title,
       project: resolvedProject ?? undefined,
       limit: 3,
@@ -172,6 +172,7 @@ export async function executeRemember(input: RememberInput): Promise<{
     if (existing.length > 0 && existing[0].relevanceScore > 0.9) {
       const existingMemory = existing[0].memory;
       const contentChanged = existingMemory.content !== content;
+      if (contentChanged && isPaused()) throw new MemoryPausedError();
       // SCN-010 M3: the update is an admission too. Under the agent flag the
       // re-scan runs the memory-directive screen; a hit fails closed exactly as
       // any other non-ALLOW update does (refused, not merged).

@@ -10,7 +10,7 @@ import { beforeEach, describe, expect, it, jest } from '@jest/globals';
  * report claimed an update. The dedupe branch must now genuinely update the
  * existing memory with the new content.
  *
- * This drives the exact branch by mocking searchMemories to force the >0.9
+ * This drives the exact branch by mocking the search before a save to force the >0.9
  * dedupe hit (deterministic; the composite relevance score is hard to push
  * past 0.9 without an embedding model present).
  */
@@ -39,12 +39,14 @@ async function loadRemember() {
   jest.unstable_mockModule('../memory/store.js', () => ({
     addMemory: addMemoryMock,
     updateMemory: updateMemoryMock,
-    searchMemories: searchMemoriesMock,
+    searchMemoriesReadOnly: searchMemoriesMock,
     detectRelationships: jest.fn(() => []),
     createMemoryLink: jest.fn(),
     getLastTruncationInfo: jest.fn(() => undefined),
     MemoryBlockedError: class MemoryBlockedError extends Error {},
-    MemoryPausedError: class MemoryPausedError extends Error {},
+    MemoryPausedError: class MemoryPausedError extends Error {
+      constructor() { super('Memory creation is currently paused.'); }
+    },
     wasMovedToQuarantine: () => false,
   }));
   jest.unstable_mockModule('../context/project-context.js', () => ({
@@ -115,6 +117,25 @@ describe('remember dedupe genuinely updates the existing memory', () => {
       expect((await executeRemember(input)).success).toBe(true);
       expect(updateMemoryMock).toHaveBeenCalledTimes(1);
       expect(updateMemoryMock.mock.calls[0][1]).toEqual({ title: input.title, content: input.content });
+    } finally {
+      resume();
+      log.mockRestore();
+    }
+  });
+
+  it('when Pause is set while the search waits, the similar memory is not updated', async () => {
+    const { executeRemember } = await loadRemember();
+    const { pause, resume } = await import('../api/control.js');
+    const log = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const found = await searchMemoriesMock();
+    searchMemoriesMock.mockClear();
+    searchMemoriesMock.mockImplementationOnce(async () => { pause(); return found; });
+    try {
+      const result = await executeRemember({ title: 'Postgres connection pool sizing', content: 'Use a pool size of 40 for the API service.' });
+      expect(searchMemoriesMock).toHaveBeenCalledTimes(1);
+      expect(updateMemoryMock).not.toHaveBeenCalled();
+      expect(addMemoryMock).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ success: false, error: expect.stringContaining('Memory creation is currently paused.') });
     } finally {
       resume();
       log.mockRestore();

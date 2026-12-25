@@ -2459,7 +2459,7 @@ export {
 // MEMORY SEARCH / RECALL — moved to ./search-recall.ts
 // ============================================================================
 // Phase 3 of the store.ts split. The search/recall group (the public
-// `searchMemories`, `searchMemoriesExplained`, `recallWithEmbeddings`
+// `searchMemories`, `searchMemoriesReadOnly`, `searchMemoriesExplained`, `recallWithEmbeddings`
 // entry points plus the internal `searchMemoriesInternal` pipeline and
 // the module-level `searchCount` activation-cache pruner) lives in
 // src/memory/search-recall.ts. Re-exported here so every existing
@@ -2469,6 +2469,7 @@ export {
 // cycle pattern used by links.ts and lifecycle.ts.
 export {
   searchMemories,
+  searchMemoriesReadOnly,
   searchMemoriesExplained,
   recallWithEmbeddings,
 } from './search-recall.js';
