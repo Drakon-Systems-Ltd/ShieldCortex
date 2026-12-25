@@ -7,6 +7,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.31.1] - 2026-12-26
+
+Patch release on 5.31.0: the OpenClaw hook and plugin count a memory as saved only when ShieldCortex confirms it. Earlier versions could report a memory as saved when it was not stored; see the first entry under Fixed. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
+
 ### Changed
 - **`remember` says when a memory is held for review.** When ShieldCortex puts a new memory in the quarantine list, the answer of the `remember` tool is `Held for review, not stored.` The reason is in the quarantine list.
 
