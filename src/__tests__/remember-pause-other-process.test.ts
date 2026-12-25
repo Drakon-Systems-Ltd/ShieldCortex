@@ -277,6 +277,21 @@ describe('a Pause set by another process', () => {
     expect(stored()).toEqual(before);
   });
 
+  it('a mode this version does not know, when the save starts: counts as paused', async () => {
+    const before = stored();
+    // The table refuses such a value, so only this connection leaves its check out.
+    other.pragma('ignore_check_constraints = ON');
+    duringFilter = () => { other.prepare("UPDATE control_state SET mode = 'locked' WHERE id = 1").run(); };
+    expect(await executeRemember(NEXT)).toMatchObject(PAUSED);
+    expect(stored()).toEqual(before);
+  });
+
+  it('no stored control state when the save starts: saving is active, as before', async () => {
+    duringFilter = () => { other.prepare('DELETE FROM control_state').run(); };
+    expect(await executeRemember(NEXT)).toMatchObject({ success: true });
+    expect(rows()).toHaveLength(2);
+  });
+
   it('other callers of addMemory ask as before, and their save does not start with a lock', () => {
     const seen = watch({ beforeInsert: () => otherSets('active') });
     store.addMemory(NEXT);

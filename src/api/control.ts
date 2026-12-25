@@ -68,7 +68,8 @@ let killSwitchMeta: KillSwitchMeta | null = null;
 // (through a short TTL cache so we don't hit SQLite on every gated op). The
 // in-memory `mode` / `killSwitchMeta` stay as the cache. Every DB access here
 // is best-effort: a missing / uninitialised DB or any error falls back to the
-// current in-memory behaviour and NEVER throws into callers.
+// current in-memory behaviour and NEVER throws into callers. The one exception
+// is `isPausedInDatabase`, which throws so that a save fails instead.
 //
 // Worst-case propagation delay of another process's change to this process is
 // `cacheTtlMs` (~1s) — acceptable for memory-write gating, not for sub-second
