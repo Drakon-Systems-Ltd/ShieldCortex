@@ -47,8 +47,11 @@ changes the machine or contacts a local service. From the repo root:
 ```bash
 H="$(mktemp -d)"; CLI="$PWD/dist/index.js"
 (cd "$H" && env -i PATH="$PATH" HOME="$H" NO_COLOR=1 SHIELDCORTEX_SKIP_EMBEDDINGS=1 \
-  npm_config_update_notifier=false node "$CLI" <command>)
+  CLAUDE_MEMORY_DB="$H/db/memories.db" npm_config_update_notifier=false node "$CLI" <command>)
 ```
+
+Keep `CLAUDE_MEMORY_DB`, and don't point it at the default path. From a folder named
+`ShieldCortex` the CLI refuses the default database, to protect a real one.
 
 ## 3. Run the checks your change needs
 
