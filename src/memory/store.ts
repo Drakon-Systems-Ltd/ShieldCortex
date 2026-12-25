@@ -1926,20 +1926,58 @@ export function mergeMemories(
   });
 }
 
+interface DeleteMemoryCallbacks {
+  /** Called with the reason when the access check refuses the delete. */
+  onDenied?: (reason: string) => void;
+  /**
+   * Receives the publication step (cloud dispatches and the in-process delete
+   * event) instead of deleteMemory running it. For a caller that holds an outer
+   * transaction: run it once that transaction has committed, drop it otherwise.
+   */
+  deferPublish?: (publish: () => void) => void;
+}
+
 /**
  * Delete a memory
  */
 export function deleteMemory(
   id: number,
+  source: DefenceSource,
+  opts: DeleteMemoryCallbacks & { mode: 'operator-delete' },
+  attested?: boolean,
+): boolean;
+export function deleteMemory(
+  id: number,
   source?: DefenceSource,
-  opts?: { mode?: 'delete' | 'revoke' },
+  opts?: DeleteMemoryCallbacks & { mode?: 'delete' | 'revoke' },
+  attested?: boolean,
+): boolean;
+export function deleteMemory(
+  id: number,
+  source?: DefenceSource,
+  opts?: DeleteMemoryCallbacks & { mode?: 'delete' | 'revoke' | 'operator-delete' },
   attested?: boolean,
 ): boolean {
   const db = getDatabase();
   const aclOp = opts?.mode ?? 'delete';
+  // Operator deletes of existing rows require a qualifying source; a first-read
+  // miss returns false. A missing source is checked as an unattributed caller.
+  if (aclOp === 'operator-delete' && !source) source = UNATTRIBUTED_SOURCE;
+  // The ledger has no operator discriminator; the operator's source identifier
+  // already records who did it.
+  const auditOp: AuditOperation = aclOp === 'operator-delete' ? 'delete' : aclOp;
+
+  // Graph cleanup, the audit append and the event write log their errors and go
+  // on. SQLite can end the whole transaction on such an error, and what follows
+  // would then be stored outside the caller's transaction: stop instead.
+  const nested = db.inTransaction;
+  const assertCallerTransactionOpen = (step: string): void => {
+    if (nested && !db.inTransaction) throw new Error(`SQLite ended the transaction during ${step}`);
+  };
 
   // ACCESS CONTROL: Check delete permission. mode 'revoke' uses the
-  // trust-hierarchy rule (own OR outrank); 'delete' (default) stays own-only.
+  // trust-hierarchy rule (own OR outrank); 'operator-delete' is the dashboard
+  // operator (user-type only); 'delete' (default) stays own-only.
   if (source) {
     const row = db.prepare('SELECT id, source, sensitivity_level FROM memories WHERE id = ?').get(id) as Record<string, unknown> | undefined;
     if (row) {
@@ -1949,9 +1987,14 @@ export function deleteMemory(
         aclOp,
       );
       if (!policy.canDelete) {
-        logAccessDenial(id, source, policy.reason, aclOp, attested);
+        logAccessDenial(id, source, policy.reason, auditOp, attested);
+        assertCallerTransactionOpen('the audit write');
+        opts?.onDenied?.(policy.reason);
         return false;
       }
+    } else if (aclOp === 'operator-delete') {
+      // The access check needs a row; without one there is nothing to delete.
+      return false;
     }
   }
 
@@ -1963,6 +2006,7 @@ export function deleteMemory(
       removeMemoryGraph(id);
     } catch (e) {
       console.error('[shieldcortex] Graph cleanup before delete failed:', e);
+      assertCallerTransactionOpen('graph cleanup');
     }
   }
 
@@ -2001,19 +2045,25 @@ export function deleteMemory(
     // caller is attributed. Internal source-less deletes (merge/consolidation)
     // are machinery, not user actions, so they're not audited here.
     if (source) {
-      logAllowedDelete(id, source, (memory.project as string | undefined) ?? null, aclOp, attested);
+      logAllowedDelete(id, source, (memory.project as string | undefined) ?? null, auditOp, attested);
+      assertCallerTransactionOpen('the audit write');
     }
-    if (isFeatureEnabled('cloud_sync')) {
-      if (deleteMemoryRecord) {
-        cloudMemorySync().dispatchMemoryOutboxBestEffort(deleteMemoryRecord, deleteMemoryKey ?? undefined);
+    const publish = (): void => {
+      if (isFeatureEnabled('cloud_sync')) {
+        if (deleteMemoryRecord) {
+          cloudMemorySync().dispatchMemoryOutboxBestEffort(deleteMemoryRecord, deleteMemoryKey ?? undefined);
+        }
+        if (deleteGraphEnvelope && deleteGraphDeliveryKey) {
+          cloudGraphSync().dispatchGraphOutboxBestEffort(deleteGraphEnvelope, deleteGraphDeliveryKey);
+        }
       }
-      if (deleteGraphEnvelope && deleteGraphDeliveryKey) {
-        cloudGraphSync().dispatchGraphOutboxBestEffort(deleteGraphEnvelope, deleteGraphDeliveryKey);
-      }
-    }
-    emitMemoryDeleted(id, memory.title);
+      emitMemoryDeleted(id, memory.title);
+    };
+    if (opts?.deferPublish) opts.deferPublish(publish);
+    else publish();
     // Persist event for cross-process IPC (MCP → Dashboard)
     persistEvent('memory_deleted', { memoryId: id, title: memory.title });
+    assertCallerTransactionOpen('the event write');
   }
 
   return deleted;
