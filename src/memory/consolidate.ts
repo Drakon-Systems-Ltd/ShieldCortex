@@ -12,7 +12,7 @@ import type Database from 'better-sqlite3';
 import { getDatabase, withTransaction } from '../database/init.js';
 import { resolveMemoryConfig } from './config.js';
 import { expireQuarantineItems } from '../defence/quarantine/auto-expire.js';
-import { guardReadRows } from '../defence/trust/read-guard.js';
+import { guardReadBySensitivity, guardReadRows } from '../defence/trust/read-guard.js';
 import type { DefenceSource, MemoryAdmission } from '../defence/types.js';
 import {
   Memory,
@@ -986,6 +986,10 @@ export function mergeSimilarMemories(
 /**
  * Generate a context summary for session start
  * Provides a high-level view of relevant memories
+ *
+ * The summary is shared context: only memories that `guardReadBySensitivity`
+ * lets through get an access count. Callers that show it as shared context apply
+ * the same guard; the dashboard shows the same rows and redacts them.
  */
 export async function generateContextSummary(
   project?: string,
@@ -1001,7 +1005,7 @@ export async function generateContextSummary(
     category: 'architecture',
     minSalience: 0.6,
     limit: 5,
-  }, config)).map(r => r.memory);
+  }, config, undefined, undefined, guardReadBySensitivity)).map(r => r.memory);
 
   // Get active patterns
   const activePatterns = (await searchMemories({
@@ -1010,7 +1014,7 @@ export async function generateContextSummary(
     category: 'pattern',
     minSalience: 0.5,
     limit: 5,
-  }, config)).map(r => r.memory);
+  }, config, undefined, undefined, guardReadBySensitivity)).map(r => r.memory);
 
   // Get pending items
   const pendingItems = (await searchMemories({
@@ -1018,7 +1022,7 @@ export async function generateContextSummary(
     project,
     category: 'todo',
     limit: 10,
-  }, config)).map(r => r.memory);
+  }, config, undefined, undefined, guardReadBySensitivity)).map(r => r.memory);
 
   return {
     project,
@@ -1131,7 +1135,8 @@ export function endSession(
 
 /**
  * Get suggested context for the current query
- * Returns memories that might be relevant to what the user is working on
+ * Returns memories that might be relevant to what the user is working on.
+ * Access counts as in `generateContextSummary`.
  */
 export async function getSuggestedContext(
   currentContext: string,
@@ -1145,7 +1150,7 @@ export async function getSuggestedContext(
     minSalience: 0.4,
     limit,
     includeDecayed: false,
-  });
+  }, undefined, undefined, undefined, guardReadBySensitivity);
 
   return results.map(r => r.memory);
 }

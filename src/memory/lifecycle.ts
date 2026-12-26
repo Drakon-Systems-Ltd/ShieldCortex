@@ -15,9 +15,10 @@
  * MAX_CONTENT_SIZE) form a module cycle. Both directions only invoke
  * the imported symbols inside function bodies — ESM live bindings
  * handle this correctly at runtime. As of phase 3, reinforceFromSearch
- * and enrichMemory are consumed by search-recall.ts (not store.ts);
- * that import is non-cyclic since search-recall.ts is a leaf consumer
- * of lifecycle.ts.
+ * is consumed by search-recall.ts (not store.ts); that import is
+ * non-cyclic since search-recall.ts is a leaf consumer of lifecycle.ts.
+ * enrichMemory is called by the dashboard's enrich route; no search or
+ * recall calls it.
  */
 
 import { getDatabase } from '../database/init.js';
@@ -40,13 +41,14 @@ import {
 } from '../api/events.js';
 import { createMemoryLink } from './links.js';
 import type { DefenceSource } from '../defence/types.js';
+import { guardReadMemory, guardReadRows } from '../defence/trust/read-guard.js';
 import { runDefencePipeline } from '../defence/index.js';
 import { detectMemoryDirective } from '../defence/firewall/memory-directive-policy.js';
 import { createContentHash } from '../defence/audit/logger.js';
 import { redactForPersistence } from '../defence/sensitivity/pii.js';
 
-// Enrichment text is recall-query / caller-derived (attacker-influenced); scan
-// it before persisting. Trust doesn't matter here (the row keeps its own) — we
+// Enrichment text is caller-derived (attacker-influenced); scan it before
+// persisting. Trust doesn't matter here (the row keeps its own) — we
 // only act on the firewall verdict, so a low-trust web source is fine.
 const ENRICH_SOURCE: DefenceSource = { type: 'web', identifier: 'enrichment' };
 // Cyclic import — see header. getMemoryById/rowToMemory/getMemoriesByType
@@ -59,8 +61,35 @@ import {
   MAX_CONTENT_SIZE,
 } from './store.js';
 
+/** How many recently opened memories one access is linked with. */
+const CO_ACCESS_PARTNERS = 10;
+
+/**
+ * Memories opened in the last 5 minutes, without `id`. With a caller, the ones
+ * it may not read are left out before the limit.
+ */
+function recentPartners(id: number, source: DefenceSource | undefined): { id: number }[] {
+  const db = getDatabase();
+  const from = "FROM memories WHERE last_accessed > datetime('now', '-5 minutes') AND id != ?";
+  if (!source) {
+    return db.prepare(`SELECT id ${from} LIMIT ${CO_ACCESS_PARTNERS}`).all(id) as { id: number }[];
+  }
+  const partners: { id: number }[] = [];
+  const rows = db.prepare(`SELECT id, source, sensitivity_level, trust_score ${from}`).iterate(id);
+  for (const row of rows as IterableIterator<Record<string, unknown>>) {
+    if (guardReadRows([row], source).length === 0) continue;
+    partners.push({ id: row.id as number });
+    if (partners.length === CO_ACCESS_PARTNERS) break;
+  }
+  return partners;
+}
+
 /**
  * Access a memory (updates access count and timestamp, returns reinforced memory)
+ *
+ * With `source`, a memory that access control does not let that caller read is
+ * left as it is (null), and this one is linked only with memories the caller
+ * may read. If this one is quarantined, no link is made and none changes.
  */
 export function accessMemory(
   id: number,
@@ -74,6 +103,7 @@ export function accessMemory(
   // caller must be able to accrue.
   const memory = getMemoryById(id, source, attested);
   if (!memory) return null;
+  const mayLink = !source || guardReadMemory(memory, source) !== null;
 
   // Calculate new salience with reinforcement
   const newSalience = calculateReinforcementBoost(memory, config);
@@ -110,14 +140,7 @@ export function accessMemory(
   // If memory A and B are both accessed within 5 minutes, strengthen their link
   // This mimics Hebbian learning: "neurons that fire together, wire together"
   try {
-    const recentlyAccessed = db.prepare(`
-      SELECT id FROM memories
-      WHERE last_accessed > datetime('now', '-5 minutes')
-        AND id != ?
-      LIMIT 10
-    `).all(id) as { id: number }[];
-
-    for (const recent of recentlyAccessed) {
+    for (const recent of mayLink ? recentPartners(id, source) : []) {
       // Check if link exists in either direction
       const existingLink = db.prepare(`
         SELECT id, strength FROM memory_links
@@ -237,7 +260,7 @@ function enrichmentDirective(appended: string): string[] | null {
       enrichmentDirectiveUnavailableNoted = true;
       process.stderr.write(
         '[shieldcortex] memory_directive_screen_unavailable — the memory-directive screen threw; '
-        + 'recall enrichment continues without it (logged once per process)\n',
+        + 'enrichment continues without it (logged once per process)\n',
       );
     }
     return null;
@@ -314,9 +337,8 @@ export function enrichMemory(
     return { enriched: false, reason: 'Content size limit reached' };
   }
 
-  // SCN-010: the appended text is agent-supplied (an MCP recall query reaches
-  // here through searchMemories' side effect), so appending it is a memory
-  // admission. Screen ONLY the appended text — the stored row is not
+  // SCN-010: the appended text is supplied by the caller, so appending it is a
+  // memory admission. Screen ONLY the appended text — the stored row is not
   // re-judged — and on a hit drop the enrichment, leaving the row unchanged.
   const directive = enrichmentDirective(truncatedContext);
   if (directive) {
@@ -324,9 +346,9 @@ export function enrichMemory(
     return { enriched: false, reason: `Enrichment refused: ${directive.join(', ')}` };
   }
 
-  // DEFENCE: re-scan the merged content before persisting — the read-path
-  // analogue of mergeMemories. The appended text comes from a recall query /
-  // caller and could straddle an injection or credential into a clean stored
+  // DEFENCE: re-scan the merged content before persisting — the append-path
+  // analogue of mergeMemories. The appended text comes from the caller and
+  // could straddle an injection or credential into a clean stored
   // row. Skip (don't poison) on a non-ALLOW verdict.
   // ENRICH_SOURCE is a code constant (attested by construction). Keep the
   // deliberate low-trust scan for the VERDICT (see the source note above) but

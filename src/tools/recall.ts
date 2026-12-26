@@ -92,7 +92,7 @@ export async function executeRecall(input: RecallInput & { sourceAttested?: bool
           limit: input.limit,
           includeDecayed: input.includeDecayed,
           includeGlobal: input.includeGlobal,
-        }, undefined, source, input.sourceAttested);
+        }, undefined, source, input.sourceAttested, (found) => guardReadMemories(found, source));
         memories = results.map(r => r.memory);
 
         // If FTS5 returned few results, try embedding fallback for additional matches
@@ -103,6 +103,8 @@ export async function executeRecall(input: RecallInput & { sourceAttested?: bool
               project: projectFilter,
               threshold: 0.3,
               existingResults: results,
+              source,
+              sourceAttested: input.sourceAttested,
             });
             // Merge: keep FTS results, add new embedding results
             const existingIds = new Set(memories.map(m => m.id));

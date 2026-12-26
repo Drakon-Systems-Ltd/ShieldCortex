@@ -1,5 +1,5 @@
 /**
- * SCN-010 review (Sol P3) — recall enrichment (`src/memory/lifecycle.ts`
+ * SCN-010 review (Sol P3) — enrichment (`src/memory/lifecycle.ts`
  * `enrichMemory`) must not fail SILENTLY when the memory-directive screen
  * throws.
  *

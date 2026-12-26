@@ -6,7 +6,7 @@
 
 import { z } from 'zod';
 import { strictObject } from '../lib/zod-strict.js';
-import { deleteMemory, searchMemories, getMemoryById } from '../memory/store.js';
+import { deleteMemory, searchMemoriesReadOnly, getMemoryById } from '../memory/store.js';
 import { getDatabase, withTransaction } from '../database/init.js';
 import {
   MemoryNotFoundError,
@@ -117,8 +117,9 @@ export async function executeForget(input: ForgetInput & { sourceAttested?: bool
     const params: unknown[] = [];
 
     if (input.query) {
-      // Get IDs from FTS search
-      const results = await searchMemories({
+      // Get IDs from the search. It only reads, so a dry run and a call that
+      // still needs `confirm` change nothing.
+      const results = await searchMemoriesReadOnly({
         query: input.query,
         limit: 100,
         includeDecayed: true,
@@ -147,6 +148,7 @@ export async function executeForget(input: ForgetInput & { sourceAttested?: bool
     }
 
     if (input.belowSalience !== undefined) {
+      // The limit is compared with the stored value; the search does not change it.
       conditions.push('salience < ?');
       params.push(input.belowSalience);
     }
