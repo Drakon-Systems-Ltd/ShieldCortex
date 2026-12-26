@@ -654,7 +654,15 @@ export function formatDoctorReport(
   const verbose = opts.verbose === true;
   // #970: `--verbose` lists every posture record; the default folds stale ones.
   const results = verbose ? allResults : collapseStalePostureRows(allResults);
-  const style = opts.color ? (opts.style ?? defaultColorStyle()) : (opts.style ?? NO_STYLE);
+  // #1307: doctor always passes a coloured style. An explicit color:false
+  // (NO_COLOR, or stdout that is not a terminal) must win over that style.
+  // Omitting color keeps the old fallback so callers that pass their own style
+  // without a flag are unchanged.
+  const style = opts.color === false
+    ? NO_STYLE
+    : opts.color
+      ? (opts.style ?? defaultColorStyle())
+      : (opts.style ?? NO_STYLE);
   const version = opts.version?.trim() || '';
   const target = opts.target?.trim() || '';
 

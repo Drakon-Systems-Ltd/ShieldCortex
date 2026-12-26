@@ -54,6 +54,7 @@ Minor release on 5.30.1: one check decides which quarantine items are prepared f
 - **Doctor: a shorter legend, and failed checks by name.** When a host row shows an Action Guard setting, `shieldcortex doctor` explains only the Guard words shown under HOSTS; `shieldcortex doctor --verbose` prints the full legend. When checks fail, doctor names them after the exit line, with a next step for at least the first three. These display changes do not affect the checks, the exit codes or the `--json` output.
 
 ### Fixed
+- **`shieldcortex doctor` stays plain when colour is off.** With `NO_COLOR` set, or when the report is sent to a file, the report and its closing line no longer print colour codes. The checks are the same, and Action Guard is unchanged.
 - **Dashboard delete.** The dashboard API answers with success when the memory is deleted, not found when there is no such memory, and the reason when the delete is refused.
 
 ## [5.30.1] - 2026-12-24

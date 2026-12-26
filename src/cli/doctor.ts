@@ -11508,8 +11508,12 @@ export async function runDoctor(
     }
   }
 
+  // #1307: the report style is plain when colour is off. These trailing lines
+  // used the module colour constants directly, so a redirected doctor still
+  // printed escape codes after the report was fixed.
+  const trail = shouldColorDoctor() ? { dim, reset } : { dim: '', reset: '' };
   if (suppressed.length > 0) {
-    console.log(`${dim}(${suppressed.map(r => r.label).join(', ')} checked once the database exists)${reset}`);
+    console.log(`${trail.dim}(${suppressed.map(r => r.label).join(', ')} checked once the database exists)${trail.reset}`);
   }
 
   // (The Pro upsell footer that used to render here was removed with the
@@ -11539,7 +11543,7 @@ export async function runDoctor(
     const reason = failures > 0
       ? `${failures} failed check${failures !== 1 ? 's' : ''}`
       : `${warnings} warning${warnings !== 1 ? 's' : ''} (--strict)`;
-    console.log(`${dim}exit ${exitCode} \u2014 ${reason}${reset}`);
+    console.log(`${trail.dim}exit ${exitCode} — ${reason}${trail.reset}`);
     if (failures > 0) for (const line of failedCheckLines(displayRows, reportWidth)) console.log(line);
   }
 

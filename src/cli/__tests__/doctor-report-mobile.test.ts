@@ -382,3 +382,37 @@ describe('formatDoctorReport — full-screen terminals', () => {
     expect(text).toContain('$ shieldcortex memories repair-project-keys --execute');
   });
 });
+
+describe('formatDoctorReport — colour off wins over a coloured style (#1307)', () => {
+  const coloured = {
+    bold: '\x1b[1m',
+    reset: '\x1b[0m',
+    green: '\x1b[32m',
+    yellow: '\x1b[33m',
+    red: '\x1b[31m',
+    cyan: '\x1b[36m',
+    dim: '\x1b[2m',
+  };
+
+  it('prints no escape codes when color is false even if style is coloured', () => {
+    const text = formatDoctorReport(EDITH, {
+      width: 80,
+      color: false,
+      style: coloured,
+      verbose: true,
+      version: '5.29.0',
+    }).join('\n');
+    expect(text).not.toMatch(/\x1b\[/);
+    expect(text).toMatch(/ShieldCortex Doctor\s+v5\.29\.0/);
+    expect(text).toMatch(/NEEDS ATTENTION|WARN|fail|Database/);
+  });
+
+  it('keeps escape codes when color is true', () => {
+    const text = formatDoctorReport(EDITH, {
+      width: 80,
+      color: true,
+      style: coloured,
+    }).join('\n');
+    expect(text).toMatch(/\x1b\[/);
+  });
+});
