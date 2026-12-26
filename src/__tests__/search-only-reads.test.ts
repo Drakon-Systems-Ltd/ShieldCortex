@@ -83,6 +83,25 @@ describe('forget with a query', () => {
     expect(s.rowsOf('memories')).toEqual([before]);
   });
 
+  it('belowSalience keeps a memory exactly at the limit', async () => {
+    const below = [s.add(STORED, { salience: 0.49 }), s.add(STORED, { salience: 0.49 })];
+    const at = s.add(STORED, { salience: 0.5 });
+    const before = s.rowOf(at);
+    const result = await s.forget({ query: QUERY, belowSalience: 0.5, confirm: true });
+    expect(s.ids(result.memories).sort((a, b) => a - b)).toEqual(below);
+    expect(s.rowsOf('memories')).toEqual([before]);
+  });
+
+  it('a single match below the limit is deleted without confirm', async () => {
+    const below = s.add(STORED, { salience: 0.49 });
+    const above = s.add(STORED, { salience: 0.51 });
+    const before = s.rowOf(above);
+    const result = await s.forget({ query: QUERY, belowSalience: 0.5 });
+    expect(result).toMatchObject({ success: true, deleted: 1 });
+    expect(s.ids(result.memories)).toEqual([below]);
+    expect(s.rowsOf('memories')).toEqual([before]);
+  });
+
   it('a confirmed run deletes what it found, and leaves the rest as it is', async () => {
     const { found, other } = addThree();
     const before = s.rowOf(other);
