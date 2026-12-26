@@ -11,6 +11,11 @@ export interface SearchExecutionOptions {
    * field on the caller-suppliable source — it rides the resolved identity.
    */
   attested?: boolean;
+  /**
+   * Which of the found memories get an access count. Left out: with a caller,
+   * those the caller may read; without one, all of them.
+   */
+  counted?: (found: Memory[]) => Memory[];
 }
 
 export interface SearchScoringContext {

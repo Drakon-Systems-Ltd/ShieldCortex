@@ -41,6 +41,7 @@ import {
 } from '../api/events.js';
 import { createMemoryLink } from './links.js';
 import type { DefenceSource } from '../defence/types.js';
+import { guardReadRows } from '../defence/trust/read-guard.js';
 import { runDefencePipeline } from '../defence/index.js';
 import { detectMemoryDirective } from '../defence/firewall/memory-directive-policy.js';
 import { createContentHash } from '../defence/audit/logger.js';
@@ -60,8 +61,35 @@ import {
   MAX_CONTENT_SIZE,
 } from './store.js';
 
+/** How many recently opened memories one access is linked with. */
+const CO_ACCESS_PARTNERS = 10;
+
+/**
+ * Memories opened in the last 5 minutes, without `id`. With a caller, the ones
+ * it may not read are left out before the limit.
+ */
+function recentPartners(id: number, source: DefenceSource | undefined): { id: number }[] {
+  const db = getDatabase();
+  const from = "FROM memories WHERE last_accessed > datetime('now', '-5 minutes') AND id != ?";
+  if (!source) {
+    return db.prepare(`SELECT id ${from} LIMIT ${CO_ACCESS_PARTNERS}`).all(id) as { id: number }[];
+  }
+  const partners: { id: number }[] = [];
+  const rows = db.prepare(`SELECT id, source, sensitivity_level, trust_score ${from}`).iterate(id);
+  for (const row of rows as IterableIterator<Record<string, unknown>>) {
+    if (guardReadRows([row], source).length === 0) continue;
+    partners.push({ id: row.id as number });
+    if (partners.length === CO_ACCESS_PARTNERS) break;
+  }
+  return partners;
+}
+
 /**
  * Access a memory (updates access count and timestamp, returns reinforced memory)
+ *
+ * With `source`, a memory that access control does not let that caller read is
+ * left as it is (null), and this one is linked only with memories the caller
+ * may read.
  */
 export function accessMemory(
   id: number,
@@ -111,14 +139,7 @@ export function accessMemory(
   // If memory A and B are both accessed within 5 minutes, strengthen their link
   // This mimics Hebbian learning: "neurons that fire together, wire together"
   try {
-    const recentlyAccessed = db.prepare(`
-      SELECT id FROM memories
-      WHERE last_accessed > datetime('now', '-5 minutes')
-        AND id != ?
-      LIMIT 10
-    `).all(id) as { id: number }[];
-
-    for (const recent of recentlyAccessed) {
+    for (const recent of recentPartners(id, source)) {
       // Check if link exists in either direction
       const existingLink = db.prepare(`
         SELECT id, strength FROM memory_links
