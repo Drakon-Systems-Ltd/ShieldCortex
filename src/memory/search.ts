@@ -172,6 +172,15 @@ export function vectorSearch(
     .slice(0, limit);
 }
 
+/** The line that says how many contradiction links a result has. */
+export function contradictionLinksReason(count: number): string {
+  return `${count} contradiction link${count === 1 ? '' : 's'} attached`;
+}
+
+export function isContradictionLinksReason(reason: string): boolean {
+  return /^\d+ contradiction links? attached$/.test(reason);
+}
+
 export function buildSearchExplanation(
   memory: Memory,
   context: SearchScoringContext,

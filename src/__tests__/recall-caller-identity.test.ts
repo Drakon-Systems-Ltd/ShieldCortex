@@ -7,7 +7,8 @@ import { afterEach, beforeEach, describe, expect, it } from '@jest/globals';
 import type { DefenceSource } from '../defence/types.js';
 
 const s = await import('./search-reads-harness.js');
-const { executeGetMemory } = await import('../tools/recall.js');
+const { executeGetMemory, formatRecallResult } = await import('../tools/recall.js');
+const { DEFAULT_CONFIG } = await import('../memory/types.js');
 const { executeStartSession } = await import('../tools/context.js');
 type Row = Record<string, unknown>;
 
@@ -246,6 +247,116 @@ describe('an access links a memory only with memories the caller may read', () =
     for (let i = 0; i < 12; i++) s.add(OTHER_WORDS);
     expect(executeGetMemory({ id: opened })).toMatchObject({ success: true });
     expect(links()).toHaveLength(10);
+  });
+});
+
+describe('recall can list fewer contradictions', () => {
+  const RESTRICTED = { sensitivity_level: 'RESTRICTED' };
+  const ENGINES = ['legacy', 'rrf'] as const;
+  const LINE = /contradiction link/;
+  /** All its words are in `STORED`. */
+  const WORDS = 'Kettle schema model';
+  let found: number;
+  /** Let exactly these memories contradict the one the query finds. */
+  function link(...others: number[]): void {
+    db().prepare('DELETE FROM memory_links').run();
+    for (const id of others) s.store.createMemoryLink(id, found, 'contradicts', 0.9);
+  }
+  function contradicting(title: string, columns: Row = {}): number {
+    const id = s.add({ ...OTHER_WORDS, title }, columns);
+    link(id);
+    return id;
+  }
+  const named = (id: number, title: string) => ({ memoryId: id, title, score: 0.9 });
+  const recalled = async (source?: DefenceSource) => {
+    const result = await s.recall({ query: WORDS, source });
+    expect(s.ids(result.memories)).toContain(found);
+    return { contradictions: result.contradictions?.get(found), text: formatRecallResult(result) };
+  };
+  /** What a direct caller of the search gets for the memory, with its explanation. */
+  const explained = async (engine: (typeof ENGINES)[number], source?: DefenceSource) => {
+    const ranker = { engine, weights: { fts: 0.4, vector: 0.6, graph: 0.3 }, rrfK: 60 };
+    const results = await s.store.searchMemoriesExplained({ query: WORDS, project: s.PROJECT }, { ...DEFAULT_CONFIG, ranker }, source);
+    const result = results.find(({ memory }) => memory.id === found)!;
+    expect(result.explanation!.eligibility).toBe(result.recallEligibility);
+    return {
+      contradictions: result.contradictions,
+      eligibility: result.recallEligibility,
+      lines: result.explanation!.reasons.filter((reason) => LINE.test(reason)),
+    };
+  };
+
+  beforeEach(() => { found = s.add(STORED, HIGH); });
+
+  describe.each<[string, Row]>([
+    ['case 1', RESTRICTED],
+    ['case 2', { ...ownedBy(PEER), ...QUARANTINED }],
+  ])('a shorter list, %s', (_label, columns) => {
+    it('recall lists none', async () => {
+      contradicting('Violet anchor', columns);
+      const { contradictions, text } = await recalled(PEER);
+      expect(contradictions).toBeUndefined();
+      expect(text).not.toMatch(/CONTRADICTS|Violet|Unknown/);
+    });
+
+    it.each(ENGINES)('the search counts none (%s)', async (engine) => {
+      contradicting('Violet anchor', columns);
+      expect(await explained(engine, PEER)).toMatchObject({
+        contradictions: undefined, eligibility: { eligible: true, reasons: [] }, lines: [],
+      });
+    });
+
+    it('recall lists one of two', async () => {
+      const hidden = contradicting('Violet anchor', columns);
+      const readable = contradicting('Amber anchor');
+      link(hidden, readable);
+      const { contradictions, text } = await recalled(PEER);
+      expect(contradictions).toEqual([named(readable, 'Amber anchor')]);
+      expect(text).toContain(`CONTRADICTS: "Amber anchor" (ID ${readable})`);
+      expect(text).not.toMatch(/Violet|Unknown/);
+    });
+  });
+
+  it('a contradiction is listed with its id, title and score', async () => {
+    const readable = contradicting('Amber anchor');
+    expect((await recalled(PEER)).contradictions).toEqual([named(readable, 'Amber anchor')]);
+  });
+
+  it.each(ENGINES)('the count is that of the listed ones (%s)', async (engine) => {
+    const hidden = copies(contradicting('Violet anchor', RESTRICTED), 14);
+    const readable = contradicting('Amber anchor');
+    link(...hidden, readable);
+    expect(await explained(engine, PEER)).toMatchObject({
+      contradictions: [named(readable, 'Amber anchor')],
+      eligibility: { eligible: false, reasons: ['1 contradiction link attached'] },
+      lines: ['1 contradiction link attached'],
+    });
+  });
+
+  it.each(ENGINES)('without a source the list and the count are the same as before (%s)', async (engine) => {
+    const hidden = contradicting('Violet anchor', RESTRICTED);
+    const readable = contradicting('Amber anchor');
+    link(hidden, readable);
+    const both = [named(hidden, 'Violet anchor'), named(readable, 'Amber anchor')];
+    expect(await explained(engine)).toMatchObject({
+      contradictions: both,
+      eligibility: { eligible: false, reasons: ['2 contradiction links attached'] },
+      lines: ['2 contradiction links attached'],
+    });
+    expect((await recalled()).contradictions).toEqual(both);
+  });
+
+  it('a shorter list writes no more denials', async () => {
+    const hidden = contradicting('Violet anchor', RESTRICTED);
+    const denialsOfARecall = async (): Promise<number> => {
+      const before = denials();
+      await recalled(PEER);
+      return denials() - before;
+    };
+    link();
+    const unlinked = await denialsOfARecall();
+    link(hidden);
+    expect(await denialsOfARecall()).toBe(unlinked);
   });
 });
 

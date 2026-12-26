@@ -48,8 +48,10 @@ import {
   buildSearchExplanation,
   calculateLinkBoost,
   calculateTagScore,
+  contradictionLinksReason,
   detectQueryCategory,
   extractQueryTags,
+  isContradictionLinksReason,
   SearchExecutionOptions,
   SearchScoringContext,
   vectorSearch,
@@ -290,13 +292,18 @@ async function searchMemoriesInternal(
     const ids = [...counterpartIds];
     const placeholders = ids.map(() => '?').join(',');
     const titleRows = db.prepare(
-      `SELECT id, title FROM memories WHERE id IN (${placeholders})`,
-    ).all(...ids) as Array<{ id: number; title?: string }>;
-    for (const tr of titleRows) counterpartTitles.set(tr.id, tr.title);
+      `SELECT id, title${source ? ', source, sensitivity_level, trust_score' : ''} FROM memories WHERE id IN (${placeholders})`,
+    ).all(...ids) as Array<{ id: number; title?: string } & Record<string, unknown>>;
+    for (const tr of source ? guardReadRows(titleRows, source) : titleRows) counterpartTitles.set(tr.id, tr.title);
   }
 
   for (const result of finalResults) {
-    const contradictions = contradictionsByResult.get(result.memory.id);
+    let contradictions = contradictionsByResult.get(result.memory.id);
+    if (source) {
+      // With a source, a result can list fewer contradictions.
+      contradictions = contradictions?.filter((contradiction) => counterpartTitles.has(contradiction.other_id));
+      countContradictionLinks(result, contradictions?.length ?? 0);
+    }
     if (contradictions && contradictions.length > 0) {
       result.contradictions = contradictions.map((contradiction) => ({
         memoryId: contradiction.other_id,
@@ -304,7 +311,7 @@ async function searchMemoriesInternal(
         score: contradiction.strength,
       }));
       if (result.explanation) {
-        result.explanation.reasons.push(`${contradictions.length} contradiction link${contradictions.length === 1 ? '' : 's'} attached`);
+        result.explanation.reasons.push(contradictionLinksReason(contradictions.length));
       }
     }
   }
@@ -321,6 +328,20 @@ async function searchMemoriesInternal(
   }
 
   return finalResults;
+}
+
+/**
+ * Make the eligibility of a result count this many contradiction links; without
+ * any, the line is left out. The explanation holds the same object.
+ */
+function countContradictionLinks(result: SearchResult, count: number): void {
+  const eligibility = result.recallEligibility;
+  if (!eligibility) return;
+  eligibility.reasons = eligibility.reasons.flatMap((reason) => {
+    if (!isContradictionLinksReason(reason)) return [reason];
+    return count > 0 ? [contradictionLinksReason(count)] : [];
+  });
+  eligibility.eligible = eligibility.reasons.length === 0;
 }
 
 // ── Scoring backends ─────────────────────────────────────────────────────
@@ -373,7 +394,7 @@ function scoreLegacy(input: ScoreLegacyInput): SearchResult[] {
     if (memory.status === 'suppressed') eligibilityReasons.push('Suppressed memories are excluded from normal recall');
     if (memory.cloudExcluded) eligibilityReasons.push('Excluded from cloud sync');
     if (memory.trustScore < 0.7) eligibilityReasons.push(`Low trust source (${memory.trustScore.toFixed(2)})`);
-    if (contradictionCount > 0) eligibilityReasons.push(`${contradictionCount} contradiction link${contradictionCount === 1 ? '' : 's'} attached`);
+    if (contradictionCount > 0) eligibilityReasons.push(contradictionLinksReason(contradictionCount));
     const relevanceScore = (
       ftsScore * 0.25 +
       vectorBoost +
