@@ -41,7 +41,7 @@ import {
 } from '../api/events.js';
 import { createMemoryLink } from './links.js';
 import type { DefenceSource } from '../defence/types.js';
-import { guardReadRows } from '../defence/trust/read-guard.js';
+import { guardReadMemory, guardReadRows } from '../defence/trust/read-guard.js';
 import { runDefencePipeline } from '../defence/index.js';
 import { detectMemoryDirective } from '../defence/firewall/memory-directive-policy.js';
 import { createContentHash } from '../defence/audit/logger.js';
@@ -89,7 +89,7 @@ function recentPartners(id: number, source: DefenceSource | undefined): { id: nu
  *
  * With `source`, a memory that access control does not let that caller read is
  * left as it is (null), and this one is linked only with memories the caller
- * may read.
+ * may read. If this one is quarantined, no link is made and none changes.
  */
 export function accessMemory(
   id: number,
@@ -103,6 +103,7 @@ export function accessMemory(
   // caller must be able to accrue.
   const memory = getMemoryById(id, source, attested);
   if (!memory) return null;
+  const mayLink = !source || guardReadMemory(memory, source) !== null;
 
   // Calculate new salience with reinforcement
   const newSalience = calculateReinforcementBoost(memory, config);
@@ -139,7 +140,7 @@ export function accessMemory(
   // If memory A and B are both accessed within 5 minutes, strengthen their link
   // This mimics Hebbian learning: "neurons that fire together, wire together"
   try {
-    for (const recent of recentPartners(id, source)) {
+    for (const recent of mayLink ? recentPartners(id, source) : []) {
       // Check if link exists in either direction
       const existingLink = db.prepare(`
         SELECT id, strength FROM memory_links
@@ -259,7 +260,7 @@ function enrichmentDirective(appended: string): string[] | null {
       enrichmentDirectiveUnavailableNoted = true;
       process.stderr.write(
         '[shieldcortex] memory_directive_screen_unavailable — the memory-directive screen threw; '
-        + 'recall enrichment continues without it (logged once per process)\n',
+        + 'enrichment continues without it (logged once per process)\n',
       );
     }
     return null;

@@ -8,11 +8,19 @@ import type { Memory } from '../memory/types.js';
 
 process.env.SHIELDCORTEX_SKIP_EMBEDDINGS = '1';
 export const VECTOR = new Float32Array(384).fill(0.05);
+let onQueryVector = (): void => {};
+/** Run `change` whenever the vector of a query is asked for, until `close`. */
+export function whenQueryVectorIsRead(change: () => void): void {
+  onQueryVector = change;
+}
 const actualEmbedding = await import('../memory/embedding.js');
 jest.unstable_mockModule('../memory/embedding.js', () => ({
   ...actualEmbedding,
   initEmbeddings: async () => true,
-  getCachedQueryEmbedding: async () => VECTOR,
+  getCachedQueryEmbedding: async () => {
+    onQueryVector();
+    return VECTOR;
+  },
 }));
 
 const { closeDatabase, getDatabase, initDatabase } = await import('../database/init.js');
@@ -46,6 +54,7 @@ export function open(): void {
 }
 
 export function close(): void {
+  onQueryVector = () => {};
   resume();
   closeDatabase();
   jest.restoreAllMocks();

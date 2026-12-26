@@ -148,6 +148,7 @@ export async function executeForget(input: ForgetInput & { sourceAttested?: bool
     }
 
     if (input.belowSalience !== undefined) {
+      // The limit is compared with the stored value; the search does not change it.
       conditions.push('salience < ?');
       params.push(input.belowSalience);
     }

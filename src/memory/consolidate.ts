@@ -988,8 +988,8 @@ export function mergeSimilarMemories(
  * Provides a high-level view of relevant memories
  *
  * The summary is shared context: only memories that `guardReadBySensitivity`
- * lets through get an access count. The caller applies the same guard to what
- * it shows.
+ * lets through get an access count. Callers that show it as shared context apply
+ * the same guard; the dashboard shows the same rows and redacts them.
  */
 export async function generateContextSummary(
   project?: string,

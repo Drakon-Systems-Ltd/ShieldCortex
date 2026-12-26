@@ -70,6 +70,19 @@ describe('forget with a query', () => {
     expect(everything()).toEqual(before);
   });
 
+  it('belowSalience is compared with the stored salience, in every run', async () => {
+    const below = Array.from({ length: 7 }, () => s.add(STORED, { salience: 0.49 }));
+    const above = s.add(STORED, { salience: 0.51 });
+    const before = s.rowOf(above);
+    const run = async (input: Row): Promise<number[]> =>
+      s.ids((await s.forget({ query: QUERY, belowSalience: 0.5, ...input })).memories).sort((a, b) => a - b);
+
+    expect(await run({ dryRun: true })).toEqual(below);
+    expect(await run({ dryRun: true })).toEqual(below);
+    expect(await run({ confirm: true })).toEqual(below);
+    expect(s.rowsOf('memories')).toEqual([before]);
+  });
+
   it('a confirmed run deletes what it found, and leaves the rest as it is', async () => {
     const { found, other } = addThree();
     const before = s.rowOf(other);

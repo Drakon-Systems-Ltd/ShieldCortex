@@ -140,6 +140,38 @@ describe('the vector step of recall uses the caller\'s identity', () => {
   });
 });
 
+describe('the vector step checks the rows it returns', () => {
+  /** The vector step alone; `change` runs after it picked its candidates and before it loads the rows. */
+  async function recallWhile(change: () => void, source?: DefenceSource): Promise<number[]> {
+    let runs = 0;
+    s.whenQueryVectorIsRead(() => { runs += 1; change(); });
+    const found = await s.store.recallWithEmbeddings(QUERY, { project: s.PROJECT, source, existingResults: [] });
+    // The vector is only asked for when there is a candidate.
+    expect(runs).toBe(1);
+    return s.ids(found);
+  }
+  const giveAway = (id: number) => (): void => {
+    db().prepare("UPDATE memories SET source = 'user:other' WHERE id = ?").run(id);
+  };
+
+  it('a memory that changes owner in between is left out for a caller', async () => {
+    const id = s.add(OTHER_WORDS, ownedBy(AGENT));
+    expect(await recallWhile(giveAway(id), AGENT)).toEqual([]);
+  });
+
+  it('without a caller it is returned', async () => {
+    const id = s.add(OTHER_WORDS, ownedBy(AGENT));
+    expect(await recallWhile(giveAway(id))).toEqual([id]);
+    expect(s.rowOf(id).source).toBe('user:other');
+  });
+
+  it('the other memories are still returned', async () => {
+    const changed = s.add(OTHER_WORDS, ownedBy(AGENT));
+    const kept = s.add(OTHER_WORDS, ownedBy(AGENT));
+    expect(await recallWhile(giveAway(changed), AGENT)).toEqual([kept]);
+  });
+});
+
 describe('shared context counts only the memories it may show', () => {
   /** A category of the summary each, and the same words for the query. */
   const CATEGORIES = ['architecture', 'pattern', 'todo'] as const;
@@ -184,6 +216,29 @@ describe('an access links a memory only with memories the caller may read', () =
     const strength = new Map(links().map(([from, to, value]) => [from === opened ? to : from, Number(value)]));
     expect(strength.get(other)).toBe(0.4);
     expect(strength.get(own)).toBeGreaterThan(0.4);
+  });
+
+  it('a quarantined memory gets no link', () => {
+    const opened = s.add(STORED, { ...ownedBy(AGENT), ...QUARANTINED });
+    s.add(OTHER_WORDS, ownedBy(AGENT));
+    expect(executeGetMemory({ id: opened, source: AGENT })).toEqual({ success: false, error: expect.stringContaining('not found') });
+    expect(links()).toEqual([]);
+  });
+
+  it('a link of a quarantined memory keeps its strength', () => {
+    const opened = s.add(STORED, { ...ownedBy(AGENT), ...QUARANTINED });
+    const own = s.add(OTHER_WORDS, ownedBy(AGENT));
+    s.store.createMemoryLink(opened, own, 'related', 0.4);
+    const before = s.rowsOf('memory_links');
+    expect(executeGetMemory({ id: opened, source: AGENT })).toEqual({ success: false, error: expect.stringContaining('not found') });
+    expect(s.rowsOf('memory_links')).toEqual(before);
+  });
+
+  it('a readable memory is linked with a readable one', () => {
+    const opened = s.add(STORED, ownedBy(AGENT));
+    const own = s.add(OTHER_WORDS, ownedBy(AGENT));
+    expect(executeGetMemory({ id: opened, source: AGENT })).toMatchObject({ success: true });
+    expect(links()).toEqual([[opened, own, 0.2]]);
   });
 
   it('without a caller, up to 10 recently opened memories are linked', () => {

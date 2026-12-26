@@ -583,15 +583,14 @@ export async function searchMemoriesExplained(
 }
 
 /**
- * The memories the vector step compares, highest score first. With a caller,
- * the ones it may not read are left out before the limit, and only the others
- * have their text read.
+ * The ids of the memories the vector step compares, highest score first. With a
+ * caller, the ones it may not read are left out before the limit. No text is
+ * read here.
  */
 function vectorCandidates(
   project: string | undefined,
   source: DefenceSource | undefined,
-): Array<{ id: number; title: string; content: string }> {
-  type Candidate = { id: number; title: string; content: string };
+): Array<{ id: number }> {
   const db = getDatabase();
   const params = project ? [project] : [];
   // Prefilter the candidate pool on the persisted decayed score (COALESCE to raw
@@ -601,22 +600,17 @@ function vectorCandidates(
     + ' ORDER BY COALESCE(decayed_score, salience) DESC, last_accessed DESC';
 
   if (!source) {
-    return db.prepare(`SELECT id, title, content ${from} LIMIT ${VECTOR_CANDIDATES}`).all(...params) as Candidate[];
+    return db.prepare(`SELECT id ${from} LIMIT ${VECTOR_CANDIDATES}`).all(...params) as Array<{ id: number }>;
   }
 
-  const readable: number[] = [];
+  const readable: Array<{ id: number }> = [];
   const rows = db.prepare(`SELECT id, source, sensitivity_level, trust_score ${from}`).iterate(...params);
   for (const row of rows as IterableIterator<Record<string, unknown>>) {
     if (guardReadRows([row], source).length === 0) continue;
-    readable.push(row.id as number);
+    readable.push({ id: row.id as number });
     if (readable.length === VECTOR_CANDIDATES) break;
   }
-  if (readable.length === 0) return [];
-  const texts = db.prepare(
-    `SELECT id, title, content FROM memories WHERE id IN (${readable.map(() => '?').join(',')})`,
-  ).all(...readable) as Candidate[];
-  const byId = new Map(texts.map((text) => [text.id, text]));
-  return readable.flatMap((id) => byId.get(id) ?? []);
+  return readable;
 }
 
 /**
@@ -632,7 +626,8 @@ function vectorCandidates(
  * With `source`, both steps return only memories that caller may read.
  * `sourceAttested` says whether the host vouches for it. Without `source` there
  * is no caller to check: that is for trusted use as a library, where the code
- * that calls it decides who sees the result.
+ * that calls it decides who sees the result. `existingResults` are used without
+ * a check, so they must already be right for the same caller.
  */
 export async function recallWithEmbeddings(
   query: string,
@@ -716,7 +711,10 @@ export async function recallWithEmbeddings(
       const fetched = db.prepare(
         `SELECT * FROM memories WHERE id IN (${placeholders})`,
       ).all(...hitIds) as Record<string, unknown>[];
-      for (const row of fetched) rowsById.set(row.id as number, row);
+      // With a caller, the check and the answer use the same row: it may have
+      // changed since the candidates were picked.
+      const readable = source ? guardReadRows(fetched, source) : fetched;
+      for (const row of readable) rowsById.set(row.id as number, row);
       for (const id of hitIds) {
         const row = rowsById.get(id);
         if (row) embeddingMemories.push(rowToMemory(row));
