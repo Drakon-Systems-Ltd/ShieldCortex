@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Searching no longer changes the text of your memories.** Until now, a search could add its own words to the best match. Searches still count how often a memory is found. A `forget` dry run now changes nothing.
+
 ## [5.31.1] - 2026-12-26
 
 Patch release on 5.31.0: the OpenClaw hook and plugin count a memory as saved only when ShieldCortex confirms it. Earlier versions could report a memory as saved when it was not stored; see the first entry under Fixed. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
