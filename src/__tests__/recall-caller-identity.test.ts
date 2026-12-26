@@ -350,6 +350,22 @@ describe('recall can list fewer contradictions', () => {
     expect((await recalled()).contradictions).toEqual(both);
   });
 
+  it('a memory that is not in the answer has no entry of its own', async () => {
+    const readable = contradicting('Amber anchor');
+    db().prepare('UPDATE memories SET trust_score = 0 WHERE id = ?').run(found);
+    const withCaller = await s.recall({ query: WORDS, source: PEER });
+    expect(s.ids(withCaller.memories)).toEqual([readable]);
+    expect(withCaller.contradictions).toBeUndefined();
+  });
+
+  it('without a source its entry stays', async () => {
+    const readable = contradicting('Amber anchor');
+    db().prepare('UPDATE memories SET trust_score = 0 WHERE id = ?').run(found);
+    const { memories, contradictions } = await s.recall({ query: WORDS });
+    expect(s.ids(memories)).toEqual([readable]);
+    expect(contradictions?.get(found)).toEqual([named(readable, 'Amber anchor')]);
+  });
+
   it('a shorter list writes no more denials', async () => {
     const hidden = contradicting('Violet anchor', RESTRICTED);
     const denialsOfARecall = async (): Promise<number> => {

@@ -140,6 +140,13 @@ export async function executeRecall(input: RecallInput & { sourceAttested?: bool
     // recall mode uniform and never reinforces a row the caller can't see.
     memories = guardReadMemories(memories, source);
 
+    // With a source, the contradictions are those of the memories in this answer.
+    if (source && contradictions) {
+      const answered = new Set(memories.map(m => m.id));
+      const entries = [...contradictions].filter(([id]) => answered.has(id));
+      contradictions = entries.length > 0 ? new Map(entries) : undefined;
+    }
+
     // Access each memory to reinforce it
     memories = memories.map(m => accessMemory(m.id, undefined, source, input.sourceAttested) || m);
 
