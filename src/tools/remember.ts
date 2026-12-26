@@ -6,9 +6,13 @@
 
 import { z } from 'zod';
 import { strictObject } from '../lib/zod-strict.js';
-import { addMemory, updateMemory, searchMemories, detectRelationships, createMemoryLink, getLastTruncationInfo } from '../memory/store.js';
+import {
+  addMemory, updateMemory, searchMemoriesReadOnly, detectRelationships, createMemoryLink, getLastTruncationInfo,
+  MemoryBlockedError, MemoryPausedError, wasMovedToQuarantine,
+} from '../memory/store.js';
 import { calculateSalience, analyzeSalienceFactors, explainSalience } from '../memory/salience.js';
 import { MemoryCategory, MemoryType, MemoryPurpose, MemoryScope } from '../memory/types.js';
+import { isPausedNow } from '../api/control.js';
 import { formatErrorForMcp } from '../errors.js';
 import { resolveProject } from '../context/project-context.js';
 import { shouldFilterMemory } from '../memory/save-filter.js';
@@ -69,6 +73,9 @@ export type RememberInput = z.infer<typeof rememberSchema> & {
   memoryAdmission?: MemoryAdmission;
 };
 
+/** The whole answer for a memory that was put in quarantine instead of stored. */
+const HELD_ANSWER = 'Held for review, not stored.';
+
 /**
  * Execute the remember tool
  */
@@ -89,6 +96,8 @@ export async function executeRemember(input: RememberInput): Promise<{
     };
   };
   error?: string;
+  /** True only when this call put the memory in quarantine. */
+  held?: boolean;
 }> {
   // #412 live execute path schema gate
   {
@@ -117,6 +126,11 @@ export async function executeRemember(input: RememberInput): Promise<{
       };
     }
 
+    // Asked first, and once more after the search: Pause can be set while the
+    // search waits, also by another process such as the dashboard. Both read the
+    // stored state, not the cached one.
+    if (isPausedNow()) throw new MemoryPausedError();
+
     // Resolve project (auto-detect if not provided)
     const resolvedProject = resolveProject(input.project);
     const derivedSource = input.source ?? (
@@ -144,12 +158,16 @@ export async function executeRemember(input: RememberInput): Promise<{
       salienceOverride = importanceMap[input.importance];
     }
 
-    // Check for duplicates (use trimmed title)
-    const existing = await searchMemories({
+    // Check for duplicates (use trimmed title). The search before a save only reads.
+    const existing = await searchMemoriesReadOnly({
       query: title,
       project: resolvedProject ?? undefined,
       limit: 3,
     });
+    // Nothing in this process waits from here to `addMemory`, but another process
+    // can still set Pause. The check under the write lock (`checkPauseAtWrite`)
+    // covers that for a new memory.
+    if (isPausedNow()) throw new MemoryPausedError();
 
     // If a very similar memory exists, genuinely UPDATE it with the new
     // content rather than silently discarding the new write. The previous
@@ -235,8 +253,13 @@ export async function executeRemember(input: RememberInput): Promise<{
       memoryInput,
       undefined,
       derivedSource ?? { type: 'cli', identifier: 'mcp' },
-      { sourceAttested: input.sourceAttested, memoryAdmission: input.memoryAdmission },
+      { sourceAttested: input.sourceAttested, memoryAdmission: input.memoryAdmission, checkPauseAtWrite: true },
     );
+
+    // The row was stored and then moved to quarantine with others like it.
+    if (wasMovedToQuarantine(memory)) {
+      return { success: false, error: HELD_ANSWER, held: true };
+    }
 
     // Auto-detect and create relationships with existing memories
     let linksCreated = 0;
@@ -274,6 +297,7 @@ export async function executeRemember(input: RememberInput): Promise<{
     return {
       success: false,
       error: formatErrorForMcp(error),
+      ...(error instanceof MemoryBlockedError && error.held ? { held: true } : {}),
     };
   }
 }
@@ -282,6 +306,8 @@ export async function executeRemember(input: RememberInput): Promise<{
  * Format the remember result for MCP response
  */
 export function formatRememberResult(result: Awaited<ReturnType<typeof executeRemember>>): string {
+  // Nothing else is said here: the reason is in the quarantine row and the audit.
+  if (result.held) return HELD_ANSWER;
   if (!result.success) {
     return `Failed to remember: ${result.error}`;
   }

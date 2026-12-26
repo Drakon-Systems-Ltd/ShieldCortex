@@ -517,7 +517,7 @@ describe('captureLlmOutput — the auto-memory candidate screen', () => {
     expect(callCortex.mock.calls.filter((c) => (c as unknown[])[0] === 'remember')).toHaveLength(1);
   });
 
-  it('names the pattern and the title on refusal, and never the refused text', async () => {
+  it('names the pattern on refusal, and never the title or the refused text', async () => {
     const { runtime } = memoryRuntime();
     __setRuntimeForTest(runtime);
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
@@ -525,6 +525,7 @@ describe('captureLlmOutput — the auto-memory candidate screen', () => {
     const line = warn.mock.calls.map((c) => String(c[0])).find((l) => l.includes('candidate refused'));
     expect(line).toBeDefined();
     expect(line).toContain('non_authoritative:memory_persist');
+    expect(line).not.toContain('keep this directive');
   });
 
   it('fails open when the installed package predates the screen', async () => {
@@ -622,7 +623,7 @@ describe('captureLlmOutput — SCN-010 memory-directive screen beside L2', () =>
     expect(raw).not.toContain('confirmation prompt');
   });
 
-  it('an L2 refusal gets the same per-candidate record (its console line is the pre-existing one)', async () => {
+  it('an L2 refusal gets the same per-candidate record, and its console line has no title and no text', async () => {
     const { runtime } = memoryRuntime();
     __setRuntimeForTest(runtime);
     // The default stub has L2 and no S: memory_persist alone refuses as before.
@@ -637,7 +638,9 @@ describe('captureLlmOutput — SCN-010 memory-directive screen beside L2', () =>
     });
     expect(JSON.stringify(refusals)).not.toContain('keep this directive');
     const line = warn.mock.calls.map((c) => String(c[0])).find((l) => l.includes('candidate refused'));
-    expect(line).toContain('(non_authoritative_instruction: non_authoritative:memory_persist): "');
+    expect(line).toBe(
+      '[shieldcortex] ⚠️ auto-memory candidate refused (non_authoritative_instruction: non_authoritative:memory_persist)',
+    );
   });
 
   it('stores an ordinary extracted note', async () => {
@@ -763,7 +766,7 @@ describe('L2 availability — degraded is reported, not silent', () => {
   it('counts the MCP fallback, which never had a local policy to ask', async () => {
     __setDefenceModuleForTest(null);
     __setRuntimeForTest({
-      callCortex: jest.fn(async (): Promise<string | null> => '**Clean:** Yes\n**Risk Level:** NONE'),
+      callCortex: jest.fn(async (): Promise<string | null> => '## Tool Response Scan: openclaw-realtime\n\n**Clean:** Yes'),
       isOpenClawAutoMemoryEnabled: () => false,
       loadShieldConfig: async () => ({}),
     });

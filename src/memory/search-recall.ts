@@ -3,7 +3,7 @@
  *
  * Phase 3 of the audit-recommended store.ts split. The "search/recall"
  * group is the hybrid FTS5 + vector pipeline (`searchMemoriesInternal`)
- * and its three public entry points (`searchMemories`,
+ * and its public entry points (`searchMemories`, `searchMemoriesReadOnly`,
  * `searchMemoriesExplained`, `recallWithEmbeddings`). Lifted out of
  * store.ts (1,564 lines after phase 2) so the search pipeline can be
  * read on its own without scrolling past every CRUD helper. No
@@ -557,6 +557,18 @@ export async function searchMemories(
     enableSideEffects: true,
     includeExplanation: false,
     attested,
+  });
+}
+
+/** The same results in the same order as `searchMemories`, and no memory is changed. */
+export async function searchMemoriesReadOnly(
+  options: SearchOptions,
+  config: MemoryConfig = DEFAULT_CONFIG,
+  source?: DefenceSource,
+): Promise<SearchResult[]> {
+  return searchMemoriesInternal(options, config, source, {
+    enableSideEffects: false,
+    includeExplanation: false,
   });
 }
 
