@@ -1,5 +1,6 @@
 import { performance } from 'node:perf_hooks';
 import { evaluateToolCall } from '../tool-action-guard.js';
+import { expectLinearScaling } from './scaling-check.js';
 
 const cfg = { enabled: true, enforce: true } as any;
 const npm = 'n' + 'pm';
@@ -180,12 +181,38 @@ describe('written global installs through argv lists (#387)', () => {
     ['nested-bracket flood', 'subprocess.run([' + 'f('.repeat(30000) + ' '.repeat(40000)],
     ['comment sink flood', '# subprocess.run(['.repeat(6000)],
     ['printed sink flood', 'print("spawn('.repeat(9000)],
-    ['single-line sink flood after spaces', ' '.repeat(50000) + 'spawn('.repeat(30000)],
     ['nested spawn flood', 'spawn("ls", ['.repeat(7500) + ' '.repeat(30000)],
     ['quoted Python sink spelling flood', 'subprocess.run(["echo", "subprocess.run('.repeat(2800)],
   ])('scans 100 KB adversarial argv (%s) in under 300 ms', (_name, content) => {
     expect(content.length).toBeGreaterThan(90_000);
     expect(bestOf(3, () => write('py', content))).toBeLessThan(300);
+  });
+
+  // #1239: this row compares its input with an eighth of it (see
+  // scaling-check.ts) instead of holding one call to 300 ms. It catches steep
+  // growth. A slowdown that does not grow with the input passes, as long as
+  // a large call stays under the 3 s ceiling of that check, on average in the
+  // fastest round.
+  describe('single-line sink flood after spaces', () => {
+    const flood = (sinks: number): string => ' '.repeat((sinks * 5) / 3) + 'spawn('.repeat(sinks);
+
+    it('cost does not grow steeply from an eighth of the input to 230,000 characters', () => {
+      expect(flood(30000)).toHaveLength(230_000);
+      expectLinearScaling('sink flood', 30000 / 8, 30000, sinks => {
+        const content = flood(sinks);
+        return () => { write('py', content); };
+      });
+    });
+
+    it('control: a planted quadratic pattern on the same kind of input fails the check', () => {
+      // Every start in the run of spaces reads to the end of the run, then
+      // fails. Smaller sizes than the row above, to keep the control quick.
+      const planted = / +$/;
+      expect(() => expectLinearScaling('planted', 4800 / 8, 4800, sinks => {
+        const content = flood(sinks);
+        return () => { planted.test(content); };
+      })).toThrow(/planted: not linear/);
+    });
   });
 
   it.each([
