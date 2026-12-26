@@ -1496,6 +1496,20 @@ function isNativeProcessTool(toolName: string): boolean {
   return String(toolName || '').trim().toLowerCase() === 'process';
 }
 
+/** The names the guard judges by the native `process` contract. Kept in sync
+ *  with `OPENCLAW_PROCESS_ALIASES` in `tool-input-schema.ts`. */
+const PROCESS_CONTRACT_NAMES = new Set(['process', 'gateway_process', 'openclawgateway_process']);
+
+/** What the gateway log and the denial say about a block. For text typed
+ *  through the native `process` tool: fixed wording and the rule names. */
+function blockWording(toolName: string, v: ToolGuardVerdictLike): string {
+  const typedText = PROCESS_CONTRACT_NAMES.has(String(toolName || '').trim().toLowerCase())
+    && v.signals.includes('write-content-catastrophic');
+  return typedText
+    ? `text typed through the OpenClaw process tool is a catastrophic command [rule: ${ruleNamesOnly(v.signals).join(', ')}]`
+    : v.reason;
+}
+
 /**
  * #600: the card's subject. It used to say "Jarvis" on every OpenClaw host,
  * whatever the agent was called (and on every customer install). The
@@ -3295,8 +3309,8 @@ export function createInterceptor(
         // Surface the block to the gateway log (journald). Blocks are recorded in
         // the ShieldCortex audit jsonl, but were otherwise invisible to an operator
         // tailing the gateway; a denial — especially a false positive — must be seen.
-        after: () => log.warn(`[shieldcortex] action-guard BLOCKED ${context.toolName}: ${v.reason} [${v.signals.join(", ")}]`),
-        denial: () => `ShieldCortex: tool call blocked — ${v.reason}`,
+        after: () => log.warn(`[shieldcortex] action-guard BLOCKED ${context.toolName}: ${blockWording(context.toolName, v)} [${v.signals.join(", ")}]`),
+        denial: () => `ShieldCortex: tool call blocked — ${blockWording(context.toolName, v)}`,
       });
     }
     // #1273: on the unattended self-protection floor the refusal is already
