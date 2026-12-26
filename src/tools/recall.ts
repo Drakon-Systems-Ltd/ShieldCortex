@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { strictObject } from '../lib/zod-strict.js';
 import { searchMemories, recallWithEmbeddings, accessMemory, getRecentMemories, getHighPriorityMemories, getRelatedMemories, logAllowedRead } from '../memory/store.js';
 import { formatTimeSinceAccess } from '../memory/decay.js';
-import { Memory, SearchResult } from '../memory/types.js';
+import { Memory, SearchOptions } from '../memory/types.js';
 import { MemoryNotFoundError, formatErrorForMcp } from '../errors.js';
 import { resolveProject } from '../context/project-context.js';
 import { memoryFreshnessWarning } from '../memory/staleness.js';
@@ -83,7 +83,8 @@ export async function executeRecall(input: RecallInput & { sourceAttested?: bool
       case 'search':
       default:
         // Use embedding-enhanced recall: FTS5 first, vector fallback if < 3 results
-        const results = await searchMemories({
+        // With a source, both steps get the same options.
+        const options: SearchOptions = {
           query: input.query || '',
           category: input.category,
           type: input.type,
@@ -92,7 +93,8 @@ export async function executeRecall(input: RecallInput & { sourceAttested?: bool
           limit: input.limit,
           includeDecayed: input.includeDecayed,
           includeGlobal: input.includeGlobal,
-        }, undefined, source, input.sourceAttested, (found) => guardReadMemories(found, source));
+        };
+        const results = await searchMemories(options, undefined, source, input.sourceAttested, (found) => guardReadMemories(found, source));
         memories = results.map(r => r.memory);
 
         // If FTS5 returned few results, try embedding fallback for additional matches
@@ -100,7 +102,8 @@ export async function executeRecall(input: RecallInput & { sourceAttested?: bool
           try {
             const embeddingMemories = await recallWithEmbeddings(input.query, {
               limit: input.limit,
-              project: projectFilter,
+              // Without one (use as a library) only the project narrows the second step.
+              ...(source ? { filters: options } : { project: projectFilter }),
               threshold: 0.3,
               existingResults: results,
               source,
@@ -136,6 +139,13 @@ export async function executeRecall(input: RecallInput & { sourceAttested?: bool
     // store helpers + search already apply access control, but this keeps every
     // recall mode uniform and never reinforces a row the caller can't see.
     memories = guardReadMemories(memories, source);
+
+    // With a source, the contradictions are those of the memories in this answer.
+    if (source && contradictions) {
+      const answered = new Set(memories.map(m => m.id));
+      const entries = [...contradictions].filter(([id]) => answered.has(id));
+      contradictions = entries.length > 0 ? new Map(entries) : undefined;
+    }
 
     // Access each memory to reinforce it
     memories = memories.map(m => accessMemory(m.id, undefined, source, input.sourceAttested) || m);

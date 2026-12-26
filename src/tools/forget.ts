@@ -6,8 +6,8 @@
 
 import { z } from 'zod';
 import { strictObject } from '../lib/zod-strict.js';
-import { deleteMemory, searchMemoriesReadOnly, getMemoryById } from '../memory/store.js';
-import { getDatabase, withTransaction } from '../database/init.js';
+import { checkDeleteAccess, deleteMemory, searchMemoriesReadOnly } from '../memory/store.js';
+import { getDatabase } from '../database/init.js';
 import {
   MemoryNotFoundError,
   BulkDeleteSafetyError,
@@ -15,7 +15,9 @@ import {
 } from '../errors.js';
 import { resolveProject } from '../context/project-context.js';
 import { isRevokeBySourceEnabled } from '../cloud/config.js';
+import { flushPendingAuditLoss, noteAuditWriteFailure } from '../defence/ledger/chain.js';
 import type { DefenceSource } from '../defence/types.js';
+import { guardReadRows } from '../defence/trust/read-guard.js';
 
 /**
  * Upper bound on rows a single revoke-by-source call may delete. Caps the blast
@@ -23,6 +25,38 @@ import type { DefenceSource } from '../defence/types.js';
  * project/category/etc.) or paged.
  */
 const MAX_REVOKE_ROWS = 500;
+
+/** Stands in an answer for a title that is not shown. */
+const TITLE_NOT_SHOWN = '(title not shown)';
+
+/** The columns that `forCaller` needs, read in one statement with the match itself. */
+const MATCH_COLUMNS = 'id, title, source, sensitivity_level, trust_score';
+type MatchedRow = {
+  id: number;
+  title: string;
+  source: string | null;
+  sensitivity_level: string | null;
+  trust_score: number | null;
+};
+
+interface Match {
+  /** What an answer says about the memory. */
+  shown: { id: number; title: string };
+  mayDelete: boolean;
+  mayRead: boolean;
+}
+
+/** The view that this call has of a matched memory. */
+function forCaller(row: MatchedRow, source: DefenceSource | undefined, mode: 'delete' | 'revoke'): Match {
+  const { id, title } = row;
+  if (!source) return { shown: { id, title }, mayDelete: true, mayRead: true };
+  const mayRead = guardReadRows([row], source).length > 0;
+  return {
+    shown: { id, title: mayRead ? title : TITLE_NOT_SHOWN },
+    mayDelete: checkDeleteAccess(row, source, mode).canDelete,
+    mayRead,
+  };
+}
 
 // Input schema for the forget tool
 export const forgetSchema = strictObject({
@@ -50,17 +84,29 @@ export const forgetSchema = strictObject({
 
 export type ForgetInput = z.infer<typeof forgetSchema>;
 
-/**
- * Execute the forget tool
- */
-export async function executeForget(input: ForgetInput & { sourceAttested?: boolean }): Promise<{
+interface ForgetResult {
   success: boolean;
   deleted?: number;
   denied?: number;
   wouldDelete?: number;
   memories?: { id: number; title: string }[];
   error?: string;
-}> {
+}
+
+/** The answer of a bulk run that got to its end. */
+function finished(memories: { id: number; title: string }[], denied: number): ForgetResult {
+  return { success: true, deleted: memories.length, ...(denied > 0 ? { denied } : {}), memories };
+}
+
+/** Another connection kept the write lock for the whole waiting time. */
+function isLockedOut(error: unknown): boolean {
+  return String((error as { code?: unknown } | null)?.code).startsWith('SQLITE_BUSY');
+}
+
+/**
+ * Execute the forget tool
+ */
+export async function executeForget(input: ForgetInput & { sourceAttested?: boolean }): Promise<ForgetResult> {
   try {
     const db = getDatabase();
 
@@ -81,34 +127,27 @@ export async function executeForget(input: ForgetInput & { sourceAttested?: bool
 
     // Single ID deletion
     if (input.id !== undefined) {
-      const memory = getMemoryById(input.id);
-      if (!memory) {
-        const error = new MemoryNotFoundError(input.id);
-        return {
-          success: false,
-          error: error.toUserMessage(),
-        };
-      }
+      const notFound = { success: false, error: new MemoryNotFoundError(input.id).toUserMessage() };
+      const row = db.prepare(`SELECT ${MATCH_COLUMNS} FROM memories WHERE id = ?`).get(input.id) as MatchedRow | undefined;
+      if (!row) return notFound;
+
+      const match = forCaller(row, source, 'delete');
+      // The answer when this call does not delete the memory.
+      const refused = match.mayDelete || match.mayRead
+        ? { success: false, error: `Access denied: insufficient permissions to delete memory ${input.id}` }
+        : notFound;
 
       if (input.dryRun) {
-        return {
-          success: true,
-          wouldDelete: 1,
-          memories: [{ id: memory.id, title: memory.title }],
-        };
+        return match.mayDelete ? { success: true, wouldDelete: 1, memories: [match.shown] } : refused;
       }
 
+      // Called in every case: deleteMemory makes the final check and writes the audit row.
       const deleted = deleteMemory(input.id, source, undefined, input.sourceAttested);
-      if (!deleted && source) {
-        return {
-          success: false,
-          error: `Access denied: insufficient permissions to delete memory ${input.id}`,
-        };
-      }
+      if (!deleted && source) return refused;
       return {
         success: true,
         deleted: 1,
-        memories: [{ id: memory.id, title: memory.title }],
+        memories: [match.shown],
       };
     }
 
@@ -184,72 +223,100 @@ export async function executeForget(input: ForgetInput & { sourceAttested?: bool
 
     const whereClause = conditions.join(' AND ');
 
-    // Get affected memories
-    const affected = db.prepare(
-      `SELECT id, title FROM memories WHERE ${whereClause}`
-    ).all(...params) as { id: number; title: string }[];
-
-    if (affected.length === 0) {
-      return { success: true, deleted: 0, memories: [] };
-    }
-
-    // Blast-radius cap on revoke-by-source: refuse a single call that would
-    // delete more than MAX_REVOKE_ROWS — narrow it (by project/category/etc.).
-    if (input.fromSource !== undefined && affected.length > MAX_REVOKE_ROWS) {
-      return {
-        success: false,
-        wouldDelete: affected.length,
-        error: `revoke-by-source matched ${affected.length} memories (cap ${MAX_REVOKE_ROWS}). Narrow the scope (project/category/query) and re-run.`,
-      };
-    }
-
-    // Dry run - just show what would be deleted
-    if (input.dryRun) {
-      return {
-        success: true,
-        wouldDelete: affected.length,
-        memories: affected.slice(0, 20), // Limit preview
-      };
-    }
-
-    // Require confirmation for bulk deletes
-    if (affected.length > 1 && !input.confirm) {
-      const error = new BulkDeleteSafetyError(affected.length);
-      return {
-        success: false,
-        wouldDelete: affected.length,
-        memories: affected.slice(0, 10),
-        error: error.toUserMessage(),
-      };
-    }
-
-    // Execute deletion within a transaction for atomicity. Route every
-    // affected id through deleteMemory(id, source) — NOT a raw bulk DELETE —
-    // so each row gets the same enforcement as the single-ID path: delete-ACL
-    // check (+ access-denial audit on refusal), graph cleanup, cloud-sync
-    // delete, and the dashboard `memory_deleted` event. A low-trust / non-owner
-    // caller therefore can't mass-delete protected memories. better-sqlite3 is
-    // synchronous, so the per-row loop stays inside one transaction atomically.
-    // revoke-by-source uses the trust-hierarchy revoke ACL (own OR outrank);
-    // every other bulk forget stays own-only.
+    // The same check for the preview and for the real run.
     const deleteMode = input.fromSource !== undefined ? 'revoke' : 'delete';
-    const deletedMemories: { id: number; title: string }[] = [];
-    withTransaction(() => {
-      for (const memory of affected) {
-        if (deleteMemory(memory.id, source, { mode: deleteMode }, input.sourceAttested)) {
-          deletedMemories.push(memory);
+
+    // Only reads: the matches for `remove`, or the answer of a call that stops here.
+    const decide = (): Match[] | ForgetResult => {
+      // Get affected memories
+      const affected = (db.prepare(
+        `SELECT ${MATCH_COLUMNS} FROM memories WHERE ${whereClause}`
+      ).all(...params) as MatchedRow[]).map((row) => forCaller(row, source, deleteMode));
+
+      // Lists, counts, the cap and `confirm` are about these only.
+      const deletable = affected.filter((match) => match.mayDelete).map((match) => match.shown);
+
+      if (affected.length === 0 || (input.dryRun && deletable.length === 0)) {
+        return { success: true, deleted: 0, memories: [] };
+      }
+
+      // Blast-radius cap on revoke-by-source: refuse a single call that would
+      // delete more than MAX_REVOKE_ROWS — narrow it (by project/category/etc.).
+      if (input.fromSource !== undefined && deletable.length > MAX_REVOKE_ROWS) {
+        return {
+          success: false,
+          wouldDelete: deletable.length,
+          error: `revoke-by-source matched ${deletable.length} memories (cap ${MAX_REVOKE_ROWS}). Narrow the scope (project/category/query) and re-run.`,
+        };
+      }
+
+      // Dry run - just show what would be deleted
+      if (input.dryRun) {
+        return {
+          success: true,
+          wouldDelete: deletable.length,
+          memories: deletable.slice(0, 20), // Limit preview
+        };
+      }
+
+      // Require confirmation for bulk deletes
+      if (deletable.length > 1 && !input.confirm) {
+        const error = new BulkDeleteSafetyError(deletable.length);
+        return {
+          success: false,
+          wouldDelete: deletable.length,
+          memories: deletable.slice(0, 10),
+          error: error.toUserMessage(),
+        };
+      }
+
+      return affected;
+    };
+
+    const remove = (affected: Match[]): ForgetResult => {
+      // Every matched id goes through deleteMemory, not through one DELETE, so each gets
+      // everything that a single delete does. better-sqlite3 is synchronous, so the
+      // loop stays inside the transaction.
+      const deletedMemories: { id: number; title: string }[] = [];
+      // The number that the result gives as `denied`.
+      let denied = 0;
+      for (const { shown, mayRead } of affected) {
+        if (deleteMemory(shown.id, source, { mode: deleteMode }, input.sourceAttested)) {
+          deletedMemories.push(shown);
+        } else if (mayRead) {
+          denied++;
         }
       }
-    });
 
-    const denied = affected.length - deletedMemories.length;
-
-    return {
-      success: true,
-      deleted: deletedMemories.length,
-      ...(denied > 0 ? { denied } : {}),
-      memories: deletedMemories,
+      return finished(deletedMemories, denied);
     };
+
+    // A call that stops here does not wait for another connection that writes.
+    const first = decide();
+    if (!Array.isArray(first)) return first;
+
+    // Read again under the write lock: what is matched and counted here is what gets
+    // deleted. The text search of a `query` ran before that and is not repeated.
+    let ran = false;
+    const run = db.transaction((): ForgetResult => {
+      const matches = decide();
+      if (!Array.isArray(matches)) return matches;
+      ran = true;
+      return remove(matches);
+    });
+    let result: ForgetResult;
+    try {
+      result = run.immediate();
+    } catch (error) {
+      if (!isLockedOut(error) || first.some((match) => match.mayDelete)) throw error;
+      // Nothing to delete: only the audit rows needed the lock. As in logAudit, a row
+      // that cannot be written is counted as lost and does not change the answer.
+      for (let i = 0; i < first.length; i++) noteAuditWriteFailure(error);
+      console.error('[audit] Failed to log the refusals of a forget:', error);
+      return finished([], first.filter((match) => match.mayRead).length);
+    }
+    if (ran) flushPendingAuditLoss(db);
+    return result;
   } catch (error) {
     return {
       success: false,

@@ -7,6 +7,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.31.3] - 2026-12-26
+
+Patch release on 5.31.2: `forget` lists and counts only the memories the call can delete, and the similarity search of `recall` applies the same filters as its text search. A recall can return fewer memories than before; see Changed. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
+
+### Changed
+- **`forget` lists and counts only the memories the call can delete.** This applies to `dryRun`, to the request for `confirm` and to the limit of `fromSource`. `confirm` is needed when there is more than one such memory. A dry run for a single ID is refused when the call could not delete that memory. Some entries show an ID and `(title not shown)`. The `denied` count can be lower than before.
+- **The similarity search of `recall` applies the same filters as its text search:** category, type, tags, project, `includeGlobal` and `includeDecayed`. It also leaves out archived and suppressed memories. A recall can return fewer memories than before. To get decayed memories, set `includeDecayed` to true.
+- `recall` can list fewer contradictions than before.
+- These changes apply to calls made with a `source`, which the MCP server always sets. Code that calls these functions without one gets the same results as before, with one exception: a bulk `forget` now reads its matches again just before it deletes them. Its answer can differ if the matches have changed by then, or if another connection holds the write lock during the call.
+
 ## [5.31.2] - 2026-12-26
 
 Patch release on 5.31.1: searching no longer changes the text of your memories. `forget` with a query and `belowSalience` can delete more memories than before; see Changed. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
