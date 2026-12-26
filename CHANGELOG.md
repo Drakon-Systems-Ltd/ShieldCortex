@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- `forget` with a query and `belowSalience` now compares the limit with the stored salience, so it can delete more memories than before. Until now, the search raised its best matches first, and some memories just below the limit were kept. Use `dryRun` to preview the matches.
+
 ### Fixed
 - **Searching no longer changes the text of your memories.** Until now, a search could add its own words to the best match. Searches still count how often a memory is found. A `forget` dry run now changes nothing.
 
