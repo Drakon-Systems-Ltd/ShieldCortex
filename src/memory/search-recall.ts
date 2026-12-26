@@ -73,6 +73,67 @@ let searchCount = 0;
 /** How many memories the vector step of `recallWithEmbeddings` compares. */
 const VECTOR_CANDIDATES = 200;
 
+/**
+ * The stored tags for the vector step: none when they are not JSON. That step
+ * reads rows that have nothing to do with the query, so one that cannot be read
+ * must not end it.
+ */
+const VECTOR_TAGS = "CASE WHEN json_valid(m.tags) THEN m.tags ELSE '[]' END";
+
+/**
+ * The filters of a search as SQL conditions on `memories m`, each with its
+ * leading AND. The text search and the vector step of `recallWithEmbeddings`
+ * both use it. `includeDecayed` is not here: that rule needs the current time,
+ * see `isAboveDecayThreshold`. `tags` is the SQL for the stored tags of a row.
+ */
+function filterConditions(options: SearchOptions, tags = 'm.tags'): { sql: string; params: unknown[] } {
+  const includeGlobal = options.includeGlobal ?? true;
+  let sql = '';
+  const params: unknown[] = [];
+
+  if (options.project) {
+    if (includeGlobal) {
+      sql += ` AND (m.project = ? OR m.scope = 'global')`;
+    } else {
+      sql += ' AND m.project = ?';
+    }
+    params.push(options.project);
+  }
+  if (options.category) {
+    sql += ' AND m.category = ?';
+    params.push(options.category);
+  }
+  if (options.type) {
+    sql += ' AND m.type = ?';
+    params.push(options.type);
+  }
+  if (!options.includeArchived) {
+    sql += ` AND m.status != 'archived'`;
+  }
+  if (!options.includeSuppressed) {
+    sql += ` AND m.status != 'suppressed'`;
+  }
+  if (options.minSalience) {
+    sql += ' AND m.salience >= ?';
+    params.push(options.minSalience);
+  }
+  if (options.tags && options.tags.length > 0) {
+    const tagPlaceholders = options.tags.map(() => '?').join(',');
+    sql += ` AND EXISTS (
+      SELECT 1 FROM json_each(${tags})
+      WHERE json_each.value IN (${tagPlaceholders})
+    )`;
+    params.push(...options.tags);
+  }
+
+  return { sql, params };
+}
+
+/** The rule of `includeDecayed: false`, on a row with the columns that decay is calculated from. */
+function isAboveDecayThreshold(row: Record<string, unknown>): boolean {
+  return calculateDecayedScore(rowToMemory(row)) >= DEFAULT_CONFIG.salienceThreshold;
+}
+
 async function searchMemoriesInternal(
   options: SearchOptions,
   config: MemoryConfig,
@@ -124,40 +185,9 @@ async function searchMemoriesInternal(
     sql = `SELECT *, 0 as rank FROM memories m WHERE 1=1`;
   }
 
-  if (options.project) {
-    if (includeGlobal) {
-      sql += ` AND (m.project = ? OR m.scope = 'global')`;
-    } else {
-      sql += ' AND m.project = ?';
-    }
-    params.push(options.project);
-  }
-  if (options.category) {
-    sql += ' AND m.category = ?';
-    params.push(options.category);
-  }
-  if (options.type) {
-    sql += ' AND m.type = ?';
-    params.push(options.type);
-  }
-  if (!options.includeArchived) {
-    sql += ` AND m.status != 'archived'`;
-  }
-  if (!options.includeSuppressed) {
-    sql += ` AND m.status != 'suppressed'`;
-  }
-  if (options.minSalience) {
-    sql += ' AND m.salience >= ?';
-    params.push(options.minSalience);
-  }
-  if (options.tags && options.tags.length > 0) {
-    const tagPlaceholders = options.tags.map(() => '?').join(',');
-    sql += ` AND EXISTS (
-      SELECT 1 FROM json_each(m.tags)
-      WHERE json_each.value IN (${tagPlaceholders})
-    )`;
-    params.push(...options.tags);
-  }
+  const filters = filterConditions(options);
+  sql += filters.sql;
+  params.push(...filters.params);
 
   // #407 — When FTS is active, order by FTS5 rank (bm25) BEFORE LIMIT so the
   // candidate window is true top-k lexical relevance, not salience insertion
@@ -604,34 +634,37 @@ export async function searchMemoriesExplained(
 }
 
 /**
- * The ids of the memories the vector step compares, highest score first. With a
- * caller, the ones it may not read are left out before the limit. No text is
- * read here.
+ * The ids of the memories the vector step compares, highest score first. The
+ * ones that the filters or the checks of the call leave out are dropped before
+ * the limit. No text is read here.
  */
 function vectorCandidates(
-  project: string | undefined,
+  filters: SearchOptions,
   source: DefenceSource | undefined,
 ): Array<{ id: number }> {
   const db = getDatabase();
-  const params = project ? [project] : [];
+  const { sql, params } = filterConditions(filters, VECTOR_TAGS);
   // Prefilter the candidate pool on the persisted decayed score (COALESCE to raw
   // salience for rows not yet scored — see the FTS prefilter above for the NULL
   // rationale).
-  const from = `FROM memories WHERE 1=1${project ? " AND (project = ? OR scope = 'global')" : ''}`
-    + ' ORDER BY COALESCE(decayed_score, salience) DESC, last_accessed DESC';
+  const from = `FROM memories m WHERE 1=1${sql}`
+    + ' ORDER BY COALESCE(m.decayed_score, m.salience) DESC, m.last_accessed DESC';
 
-  if (!source) {
-    return db.prepare(`SELECT id ${from} LIMIT ${VECTOR_CANDIDATES}`).all(...params) as Array<{ id: number }>;
+  if (!source && filters.includeDecayed) {
+    return db.prepare(`SELECT m.id ${from} LIMIT ${VECTOR_CANDIDATES}`).all(...params) as Array<{ id: number }>;
   }
 
-  const readable: Array<{ id: number }> = [];
-  const rows = db.prepare(`SELECT id, source, sensitivity_level, trust_score ${from}`).iterate(...params);
+  const candidates: Array<{ id: number }> = [];
+  const rows = db.prepare(
+    `SELECT m.id, m.source, m.sensitivity_level, m.trust_score, m.type, m.salience, m.access_count, m.last_accessed ${from}`,
+  ).iterate(...params);
   for (const row of rows as IterableIterator<Record<string, unknown>>) {
-    if (guardReadRows([row], source).length === 0) continue;
-    readable.push({ id: row.id as number });
-    if (readable.length === VECTOR_CANDIDATES) break;
+    if (source && guardReadRows([row], source).length === 0) continue;
+    if (!filters.includeDecayed && !isAboveDecayThreshold(row)) continue;
+    candidates.push({ id: row.id as number });
+    if (candidates.length === VECTOR_CANDIDATES) break;
   }
-  return readable;
+  return candidates;
 }
 
 /**
@@ -648,7 +681,13 @@ function vectorCandidates(
  * `sourceAttested` says whether the host vouches for it. Without `source` there
  * is no caller to check: that is for trusted use as a library, where the code
  * that calls it decides who sees the result. `existingResults` are used without
- * a check, so they must already be right for the same caller.
+ * a check, so they must already be right for the same caller and the same filters.
+ *
+ * `filters` are the options of the search that this recall belongs to. What the
+ * two steps look up then fits them as in `searchMemories`: `includeGlobal` has an
+ * effect only with a `project`, and `memoryPurpose` and `memoryScope` do not
+ * filter. Its `query` and `limit` are not used here. Without `filters`, only
+ * `project` narrows the vector step.
  */
 export async function recallWithEmbeddings(
   query: string,
@@ -660,21 +699,23 @@ export async function recallWithEmbeddings(
     queryEmbedding?: Float32Array | null;
     source?: DefenceSource;
     sourceAttested?: boolean;
+    filters?: SearchOptions;
   },
 ): Promise<Memory[]> {
   const limit = options?.limit ?? 15;
   const threshold = options?.threshold ?? 0.3;
   const source = options?.source;
+  const filters = options?.filters && { ...options.filters, project: options.filters.project ?? options.project };
 
   // Step 1: Try FTS5 search first
   let ftsMemories: Memory[] = options?.existingResults?.map((result) => result.memory) ?? [];
   if (!options?.existingResults) {
     try {
       const results = await searchMemories({
-        query,
-        project: options?.project,
-        limit,
         includeGlobal: true,
+        ...(filters ?? { project: options?.project }),
+        query,
+        limit,
       }, undefined, source, options?.sourceAttested);
       ftsMemories = results.map((result) => result.memory);
       if (source) ftsMemories = guardReadMemories(ftsMemories, source);
@@ -702,7 +743,10 @@ export async function recallWithEmbeddings(
     const ftsIds = new Set(ftsMemories.map(m => m.id));
     const db = getDatabase();
 
-    const candidates = vectorCandidates(options?.project, source);
+    const candidates = vectorCandidates(
+      filters ?? { query, project: options?.project, includeArchived: true, includeSuppressed: true, includeDecayed: true },
+      source,
+    );
 
     // Filter out memories already returned by FTS
     const newCandidates = candidates.filter(c => !ftsIds.has(c.id));
@@ -729,11 +773,13 @@ export async function recallWithEmbeddings(
     if (hitIds.length > 0) {
       const placeholders = hitIds.map(() => '?').join(',');
       const rowsById = new Map<number, Record<string, unknown>>();
-      const fetched = db.prepare(
-        `SELECT * FROM memories WHERE id IN (${placeholders})`,
-      ).all(...hitIds) as Record<string, unknown>[];
-      // With a caller, the check and the answer use the same row: it may have
-      // changed since the candidates were picked.
+      const conditions = filters ? filterConditions(filters, VECTOR_TAGS) : { sql: '', params: [] };
+      let fetched = db.prepare(
+        `SELECT * FROM memories${filters ? ' m' : ''} WHERE id IN (${placeholders})${conditions.sql}`,
+      ).all(...hitIds, ...conditions.params) as Record<string, unknown>[];
+      // The filters, the check of a caller and the answer use the same row: it
+      // may have changed since the candidates were picked.
+      if (filters && !filters.includeDecayed) fetched = fetched.filter(isAboveDecayThreshold);
       const readable = source ? guardReadRows(fetched, source) : fetched;
       for (const row of readable) rowsById.set(row.id as number, row);
       for (const id of hitIds) {

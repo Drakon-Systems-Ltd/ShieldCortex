@@ -120,10 +120,14 @@ describe('the vector step of recall uses the caller\'s identity', () => {
   });
 
   it('recall finds a readable memory that the text search leaves out', async () => {
-    const id = s.add(OTHER_WORDS, { salience: 0.05, decayed_score: 0.05 });
-    expect(await s.store.searchMemories({ query: QUERY, project: s.PROJECT }, undefined, PEER)).toEqual([]);
+    // Two archived ones are more similar and take its places in the text search.
+    for (let i = 0; i < 2; i++) s.add(OTHER_WORDS, { status: 'archived' });
+    const id = s.add(OTHER_WORDS, {
+      embedding: Buffer.from(new Float32Array(384).map((_value, at) => (at < 300 ? 0.05 : 0)).buffer),
+    });
+    expect(await s.store.searchMemories({ query: QUERY, project: s.PROJECT, limit: 1 }, undefined, PEER)).toEqual([]);
     expect(count(id)).toBe(0);
-    expect(s.ids((await s.recall({ query: QUERY, source: PEER })).memories)).toEqual([id]);
+    expect(s.ids((await s.recall({ query: QUERY, source: PEER, limit: 1 })).memories)).toEqual([id]);
     expect(count(id)).toBe(1);
   });
 
