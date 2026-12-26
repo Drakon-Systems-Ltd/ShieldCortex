@@ -7,11 +7,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.32.0] - 2026-12-26
+
+Minor release on 5.31.3: with Action Guard on, some calls may be asked about, denied or blocked where they were not before. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
+
 ### Changed
 - **Action Guard: text typed through the OpenClaw `process` tool is checked the same way in a rejected call.** Action Guard is off by default. The input of a `process` call can be rejected, for example for a field of the wrong type. If such a call would need approval and its `data`, `text` or `literal` holds a command that is blocked in an accepted call, it is blocked, with the signals and reason of the accepted call. A block has no approval. Any other typed text leaves the approval in place. A call that is blocked for another field keeps that block. For a block on typed text, accepted or rejected call, the OpenClaw gateway log and the denial give fixed wording and the rule names. This is not full coverage.
 
 ### Fixed
-- **Action Guard: a verdict lists the approval signals of tied findings.** Action Guard is off by default. When one call has two findings of the same severity, the verdict also lists the self-protection and prompt-only signals of the second one, and keeps a persistence signal. This includes text typed through the OpenClaw `process` tool; for an accepted call that changes a running command, the reason can name its prompt-only finding. With an `autoApprove` entry, a call with one of these signals may ask, or be denied where nobody can answer. In advisory mode the same is true of a self-protection signal. This is not full coverage.
+- **Action Guard: a verdict lists the approval signals of tied findings.** Action Guard is off by default. When one call has two findings of the same severity, the verdict also lists the self-protection and prompt-only signals of the second one, and keeps a persistence signal. This includes text typed through the OpenClaw `process` tool; for an accepted call that changes a running command, the reason can name its prompt-only finding. With an `autoApprove` entry, a call with one of these signals may ask, or be denied where nobody can answer. In advisory mode the same is true of a self-protection signal. On OpenClaw, a held call with a self-protection signal is denied where nobody can answer or where asking for approval fails. The same is true of a held call with a prompt-only signal when `failurePolicy.high` is `deny` or when the approval broker returns a decision. The broker does not release a call with either signal by itself. This is not full coverage.
 
 ## [5.31.3] - 2026-12-26
 
