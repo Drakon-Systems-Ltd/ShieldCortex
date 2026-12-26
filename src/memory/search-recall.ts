@@ -18,9 +18,12 @@
  * cycle artifact; it is not intended as public API (same precedent
  * as `MAX_CONTENT_SIZE` in phase 2).
  *
- * Imports from lifecycle.ts (`reinforceFromSearch`, `enrichMemory`)
- * are not cyclic — phase 2 added them to store.ts specifically for
- * the search pipeline; in phase 3 they move with the consumer.
+ * The import from lifecycle.ts (`reinforceFromSearch`) is not cyclic —
+ * phase 2 added it to store.ts specifically for the search pipeline; in
+ * phase 3 it moves with the consumer.
+ *
+ * A search only reads the text of memories. What `searchMemories` changes
+ * is the access count, the access time and the salience of its top results.
  */
 
 import { getDatabase } from '../database/init.js';
@@ -54,7 +57,7 @@ import {
 import { escapeFts5Query } from './fts.js';
 import { checkAccess } from '../defence/trust/access-control.js';
 import type { DefenceSource } from '../defence/types.js';
-import { reinforceFromSearch, enrichMemory } from './lifecycle.js';
+import { reinforceFromSearch } from './lifecycle.js';
 // Cyclic import — see header. rowToMemory and logAccessDenial live in store.ts;
 // both are only invoked inside function bodies below, never at module load.
 import { rowToMemory, logAccessDenial } from './store.js';
@@ -230,8 +233,8 @@ async function searchMemoriesInternal(
   }
 
   // #410 — ACL-filter the scored candidate set BEFORE slicing to `limit`, so
-  // unauthorized high-rank rows cannot starve authorized matches. Then enrich
-  // only the authorized top-k (keeps contradiction fan-out bounded).
+  // unauthorized high-rank rows cannot starve authorized matches. Then attach
+  // contradictions to the authorized top-k only (keeps their fan-out bounded).
   let authorizedResults = sortedResults;
   if (source) {
     const db2 = getDatabase();
@@ -308,22 +311,7 @@ async function searchMemoriesInternal(
     for (const result of topResults) {
       reinforceFromSearch(result.memory.id);
     }
-
     // NOTE (Phase 17 B2): automatic all-pairs co-access linking removed.
-    if (finalResults.length > 0 && options.query && options.query.length > 30) {
-      const topResult = finalResults[0];
-      const queryWords = new Set(options.query.toLowerCase().split(/\s+/).filter(w => w.length > 3));
-      const contentWords = new Set(topResult.memory.content.toLowerCase().split(/\s+/));
-      const newWords = [...queryWords].filter(w => !contentWords.has(w));
-
-      if (newWords.length > queryWords.size * 0.3 && options.query.length > 50) {
-        try {
-          enrichMemory(topResult.memory.id, options.query, 'search');
-        } catch {
-          // enrichment is best-effort
-        }
-      }
-    }
   }
 
   return finalResults;

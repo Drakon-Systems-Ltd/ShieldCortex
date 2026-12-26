@@ -15,9 +15,10 @@
  * MAX_CONTENT_SIZE) form a module cycle. Both directions only invoke
  * the imported symbols inside function bodies — ESM live bindings
  * handle this correctly at runtime. As of phase 3, reinforceFromSearch
- * and enrichMemory are consumed by search-recall.ts (not store.ts);
- * that import is non-cyclic since search-recall.ts is a leaf consumer
- * of lifecycle.ts.
+ * is consumed by search-recall.ts (not store.ts); that import is
+ * non-cyclic since search-recall.ts is a leaf consumer of lifecycle.ts.
+ * enrichMemory is called by the dashboard's enrich route; no search or
+ * recall calls it.
  */
 
 import { getDatabase } from '../database/init.js';
@@ -45,8 +46,8 @@ import { detectMemoryDirective } from '../defence/firewall/memory-directive-poli
 import { createContentHash } from '../defence/audit/logger.js';
 import { redactForPersistence } from '../defence/sensitivity/pii.js';
 
-// Enrichment text is recall-query / caller-derived (attacker-influenced); scan
-// it before persisting. Trust doesn't matter here (the row keeps its own) — we
+// Enrichment text is caller-derived (attacker-influenced); scan it before
+// persisting. Trust doesn't matter here (the row keeps its own) — we
 // only act on the firewall verdict, so a low-trust web source is fine.
 const ENRICH_SOURCE: DefenceSource = { type: 'web', identifier: 'enrichment' };
 // Cyclic import — see header. getMemoryById/rowToMemory/getMemoriesByType
@@ -314,9 +315,8 @@ export function enrichMemory(
     return { enriched: false, reason: 'Content size limit reached' };
   }
 
-  // SCN-010: the appended text is agent-supplied (an MCP recall query reaches
-  // here through searchMemories' side effect), so appending it is a memory
-  // admission. Screen ONLY the appended text — the stored row is not
+  // SCN-010: the appended text is supplied by the caller, so appending it is a
+  // memory admission. Screen ONLY the appended text — the stored row is not
   // re-judged — and on a hit drop the enrichment, leaving the row unchanged.
   const directive = enrichmentDirective(truncatedContext);
   if (directive) {
@@ -324,9 +324,9 @@ export function enrichMemory(
     return { enriched: false, reason: `Enrichment refused: ${directive.join(', ')}` };
   }
 
-  // DEFENCE: re-scan the merged content before persisting — the read-path
-  // analogue of mergeMemories. The appended text comes from a recall query /
-  // caller and could straddle an injection or credential into a clean stored
+  // DEFENCE: re-scan the merged content before persisting — the append-path
+  // analogue of mergeMemories. The appended text comes from the caller and
+  // could straddle an injection or credential into a clean stored
   // row. Skip (don't poison) on a non-ALLOW verdict.
   // ENRICH_SOURCE is a code constant (attested by construction). Keep the
   // deliberate low-trust scan for the VERDICT (see the source note above) but
