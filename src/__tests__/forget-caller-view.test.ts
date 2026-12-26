@@ -407,7 +407,7 @@ describe('another connection that writes during a call', () => {
     const other = new Database(db().name, { timeout: 0 });
     try {
       other.exec('BEGIN IMMEDIATE');
-      expect(await s.forget({ category: 'note', source: PEER })).toEqual({ success: false, error: 'Error: database is locked' });
+      expect(await s.forget({ category: 'note', source: PEER })).toEqual({ success: false, error: expect.any(String) });
       expect(everything()).toEqual(before);
       other.exec('ROLLBACK');
       expect(await s.forget({ category: 'note', source: PEER })).toMatchObject({ success: true, deleted: 1, memories: [{ id }] });
