@@ -74,7 +74,8 @@ describe('bulk forget — access control enforcement', () => {
 
     // Nothing the caller is not allowed to delete should be gone.
     expect(result.deleted).toBe(0);
-    expect(result.denied).toBe(3);
+    // This result has no `denied` count.
+    expect(result).not.toHaveProperty('denied');
     expect(result.memories ?? []).toHaveLength(0);
 
     // The protected rows must still exist (the old raw DELETE would have wiped them).

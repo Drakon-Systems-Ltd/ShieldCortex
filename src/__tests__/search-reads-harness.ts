@@ -45,11 +45,12 @@ export const forget = (input: Partial<ForgetInput>): ReturnType<typeof executeFo
 export const getContext = (query?: string): ReturnType<typeof executeGetContext> =>
   executeGetContext({ project: PROJECT, format: 'summary', ...(query === undefined ? {} : { query }) });
 
-export function open(): void {
+/** A database in memory, or the given file. */
+export function open(file = ':memory:'): void {
   jest.spyOn(console, 'log').mockImplementation(() => {});
   jest.spyOn(console, 'error').mockImplementation(() => {});
   jest.spyOn(console, 'warn').mockImplementation(() => {});
-  initDatabase(':memory:');
+  initDatabase(file);
   resume();
 }
 

@@ -89,7 +89,7 @@ import type {
   MemoryAdmission,
   SensitivityLevel,
 } from '../defence/types.js';
-import { checkAccess } from '../defence/trust/access-control.js';
+import { checkAccess, type AccessPolicy } from '../defence/trust/access-control.js';
 import { scoreSource } from '../defence/trust/source-scorer.js';
 import { logAudit, createContentHash, createAuditContentHash, attestedFlag } from '../defence/audit/logger.js';
 import { dispatchWebhook } from '../events/webhooks.js';
@@ -2047,6 +2047,19 @@ interface DeleteMemoryCallbacks {
 }
 
 /**
+ * The access check of a delete, on the columns of one row. `deleteMemory`
+ * enforces it and `forget` previews with it, so both come to the same answer.
+ * It writes no audit row.
+ */
+export function checkDeleteAccess(
+  row: { id: number; source: string | null; sensitivity_level: string | null },
+  source: DefenceSource,
+  mode: 'delete' | 'revoke' | 'operator-delete' = 'delete',
+): AccessPolicy {
+  return checkAccess(row, source, mode);
+}
+
+/**
  * Delete a memory
  */
 export function deleteMemory(
@@ -2090,7 +2103,7 @@ export function deleteMemory(
   if (source) {
     const row = db.prepare('SELECT id, source, sensitivity_level FROM memories WHERE id = ?').get(id) as Record<string, unknown> | undefined;
     if (row) {
-      const policy = checkAccess(
+      const policy = checkDeleteAccess(
         { id: row.id as number, source: row.source as string | null, sensitivity_level: row.sensitivity_level as string | null },
         source,
         aclOp,
