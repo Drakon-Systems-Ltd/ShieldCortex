@@ -138,6 +138,8 @@ describe('malformed connection requests', () => {
     expect(await until(() => event.closeCode() !== undefined)).toBe(true);
     event.socket.end();
     expect(await until(() => lines(log(), 'Client disconnected').length > 0)).toBe(true);
+    // The error line arrives on a different stream.
+    expect(await until(() => lines(log(), '[WS] Error').length > 0)).toBe(true);
     await expectAnswers(server);
 
     expect(lines(log(), '[WS] Error')).toHaveLength(1);
