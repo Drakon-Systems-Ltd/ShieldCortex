@@ -6,6 +6,7 @@ import readline from 'readline';
 import Database from 'better-sqlite3';
 import { deriveProjectKey } from '../context/derive-project-key.js';
 import { redactForPersistence } from '../defence/sensitivity/pii.js';
+import { readStoredTags } from '../memory/stored-tags.js';
 import { planBackup, pruneOldBackups } from './backup-budget.js';
 import { getDiskBudget } from '../cloud/config.js';
 import { COMMAND_HELP_SPECS, commandWantsHelp } from './wants-help.js';
@@ -52,6 +53,8 @@ interface SourceReport {
   exists: boolean;
   memoriesFound: number;
   memoriesImported: number;
+  /** Memories whose stored tags are damaged: what can be read is kept, the rest left out. */
+  tagsDropped: number;
   linksFound: number;
   linksImported: number;
   linksSkipped: number;
@@ -73,6 +76,27 @@ const DEFAULT_LEGACY_SOURCES = [
 
 const DEFAULT_TARGET = path.join(os.homedir(), '.shieldcortex', 'memories.db');
 
+/**
+ * The tags to store for an imported memory. A good list is stored as the
+ * redaction gives it back. Of a damaged value only the entries stay that were
+ * text in the source, each at its place in the redacted list: the redaction can
+ * put a marker where an object was, and that is not a tag.
+ */
+function tagsToImport(source: string | null, redacted: string | null): string {
+  if (!readStoredTags(source).damaged) return readStoredTags(redacted).stored;
+  const list = (value: unknown): unknown[] => {
+    if (typeof value !== 'string') return [];
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+  const before = list(source);
+  return JSON.stringify(list(redacted).filter((entry, i) => typeof entry === 'string' && typeof before[i] === 'string'));
+}
+
 function migrateOne(
   sourcePath: string,
   target: Database.Database,
@@ -83,6 +107,7 @@ function migrateOne(
     exists: false,
     memoriesFound: 0,
     memoriesImported: 0,
+    tagsDropped: 0,
     linksFound: 0,
     linksImported: 0,
     linksSkipped: 0,
@@ -110,6 +135,7 @@ function migrateOne(
       .all() as LegacyLinkRow[];
 
     report.memoriesFound = memories.length;
+    report.tagsDropped = memories.filter((row) => readStoredTags(row.tags).damaged).length;
     report.linksFound = links.length;
 
     if (dryRun) return report;
@@ -162,7 +188,8 @@ function migrateOne(
           title: safe.title,
           content: safe.content,
           project: row.project,
-          tags: safe.tags,
+          // Damaged tags are left out only here: the redaction sees them as they are.
+          tags: tagsToImport(row.tags, safe.tags),
           salience: row.salience ?? 0.5,
           decayed_score: row.decayed_score,
           access_count: row.access_count ?? 0,
@@ -267,6 +294,9 @@ function printReport(report: MigrationReport): void {
     const verb = report.dryRun ? 'would import' : 'imported';
     console.log(`  ${src.path}:`);
     console.log(`    memories: ${src.memoriesFound} found, ${verb} ${src.memoriesImported}`);
+    if (src.tagsDropped > 0) {
+      console.log(`    tags:     ${src.tagsDropped} ${src.tagsDropped === 1 ? 'memory' : 'memories'} had damaged tags; readable tags ${report.dryRun ? 'would be kept' : 'kept'}, the rest left out`);
+    }
     console.log(`    links:    ${src.linksFound} found, ${verb} ${src.linksImported}, skipped ${src.linksSkipped}`);
   }
   console.log('');
