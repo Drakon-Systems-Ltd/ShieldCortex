@@ -8,7 +8,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Changed
-- **Clearer approval card wording.** When ShieldCortex cannot fully summarise a command, the card says which steps it understands and what it can't tell. A command that only mentions the settings that control ShieldCortex is described that way; a detected change keeps the stronger wording. Which calls raise a card does not change. (#875, #815)
+- **Clearer approval card wording.** When ShieldCortex cannot fully summarise a command, the card says which steps it understands and what it can't tell. A disk format, a download that is run or a recursive delete is named first. A plain read that raises a card because it names the settings that control ShieldCortex says so; everything else, scripts included, keeps the stronger wording. Which calls raise a card does not change. (#875, #815)
 
 ## [5.32.2] - 2026-12-27
 

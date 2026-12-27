@@ -3128,52 +3128,21 @@ const MENTIONS_CONTROL = 'mentions settings that control ShieldCortex';
 const controlSettings = (text: string) => CONTROL_SETTINGS.find(([re]) => text.search(re) !== -1)?.[1] ?? null;
 /** Programs that only print what they are given, whatever their options. */
 const PLAIN_READERS = new Set(sw('cat head tail ls grep egrep fgrep jq wc stat cut nl du cmp md5sum sha1sum sha256sum'));
-/** The only words an inline script may call or import and still be a mention. */
-const READING_WORDS = new Set(sw(`open read readlines load loads dumps print len list dict set str int bool range enumerate isinstance type sorted
-  get keys items values join split strip startswith endswith lower upper append expanduser exists isfile Path home read_text exit
-  readFileSync existsSync parse stringify log homedir require toString isArray slice includes console if elif for while in not and or return catch
-  import as json os sys re path pathlib`));
-/** Text no reading script needs: a write mode, a writer's name, a dynamic call. */
-const SCRIPT_MIGHT_CHANGE = /["'][rbtU]{0,3}[wax+][rwaxbtU+]{0,3}\\*["']|writ|remov|unlink|renam|replac|delet|trunc|creat|exec|eval|system|spawn|popen|chmod|copy|move|__|[`@]|\$\(|[\])]\s*\(/i;
-
-/** Does all of this script's text use `READING_WORDS` only? */
-function scriptOnlyNamesReads(text: string): boolean {
-  if (SCRIPT_MIGHT_CHANGE.test(text)) return false;
-  const called = [...text.matchAll(/([\w$]+)\s*\(/g)].map((m) => m[1]);
-  const imported = [...text.matchAll(/\b(?:import|from)\b([^\n;'"]*)/g)].flatMap((m) => m[1].match(/\w+/g) ?? []);
-  const required = [...text.matchAll(/\brequire\b(.{0,24})/g)].every((m) => /^\(\\?["'](?:node:)?(?:fs|os|path)\\?["']\)/.test(m[1]));
-  // A reading word given a new meaning is not that word any more.
-  const renamed = [...text.matchAll(/([\w$]+)\s*=(?!=)/g)].some((m) => READING_WORDS.has(m[1]));
-  return required && !renamed && [...called, ...imported].every((w) => READING_WORDS.has(w));
-}
 
 /**
- * True when all the guard matched for `CONTROL_SIGNALS` is the name of a
- * settings file. A list of what IS known, never of what looks bad: every step
- * reads, prints or loops, or is an inline script built from `READING_WORDS`,
- * and with the settings names blanked out the guard raises none of those
- * signals. Anything else keeps the stronger reason. It is no proof, so the card still says it can't tell.
+ * True when every step is one of `PLAIN_READERS`, with nothing set, looped over
+ * or left to work out, and the guard raises none of `CONTROL_SIGNALS` once the
+ * settings names are blanked out. Anything else, every script included, keeps the stronger reason.
  */
 function onlyMentionsControl(command: string): boolean {
   try {
     if (!controlSettings(command) || command.length > MAX_COMMAND_CHARS) return false;
-    const { text, bodies } = splitHeredocs(command);
-    const { segments, doubts } = parseShell(text);
-    if (['ansi-c-quoting', 'command-substitution', 'process-substitution', 'unsupported-redirect'].some((d) => doubts.has(d as ShellDoubt))) return false;
-    let script = false;
-    for (const seg of segments) {
-      const words = [...seg.words];
-      while (LEADING_SYNTAX.has(words[0] ?? '')) words.shift();
-      const step = { ...seg, words };
-      const u = unwrap(step);
-      if (seg.writes.some((w) => !isBitBucket(w)) || !isTrustedProgram(u.argv0)) return false;
-      if (['python3', 'python', 'node'].includes(u.prog)) {
-        script = true;
-        if (!(u.prog === 'node' ? ['-e', '-p'] : ['-c']).includes(u.args[0] ?? '') && !(bodies.length === 1 && (u.args[0] ?? '-') === '-')) return false;
-      } else if (u.prog && !PLAIN_READERS.has(u.prog) && !QUIET_STEPS.has(u.prog)) return false;
-      if (stepDoubts(step, u, false, false).some((d) => d !== 'shell-syntax' && d !== 'inline-code')) return false;
-    }
-    if (script ? !scriptOnlyNamesReads(command) : bodies.length > 0) return false;
+    const { segments, doubts } = parseShell(command);
+    if (doubts.size > 0 || !segments.every((seg) => {
+      const u = unwrap(seg);
+      return PLAIN_READERS.has(u.prog) && isTrustedProgram(u.argv0) && u.assigns.length === 0
+        && seg.writes.every(isBitBucket) && stepDoubts(seg, u, false, false).length === 0;
+    })) return false;
     const blanked = CONTROL_SETTINGS.reduce((t, [re]) => t.replace(re, '/notes.txt'), command);
     return !(evaluateToolCall('Bash', { command: blanked }).signals ?? []).some((s) => CONTROL_SIGNALS.includes(s));
   } catch {
@@ -3188,6 +3157,12 @@ const CATEGORY_FACTS: ReadonlyArray<readonly [Category, string]> = [
   ['scheduler', 'view or change scheduled jobs'], ['perms', 'change who can access files'], ['system', 'restart or shut down this machine'],
   ['network', 'contact another machine'], ['write', 'change files'], ['move', 'move or copy files'], ['git', 'use git'],
   ['script', 'run a program or script'], ['read', 'read or list files'],
+];
+/** The steps that lead the WHAT whatever else is there, by the guard's own signal. */
+const DANGER_LEADS: ReadonlyArray<readonly [Category, RegExp]> = [
+  ['fetch-run', /^pipe-download-/],
+  ['disk', /^(?:format-filesystem|raw-disk-write|redirect-to-block-device|disk-partition-tool|shred-device)$/],
+  ['delete', /^(?:recursive-(?:force|find)-delete|delete-(?:root-or-home|critical-path))$/],
 ];
 const SCRIPT_LANGUAGES: Readonly<Record<string, string>> = {
   python: 'Python', python2: 'Python', python3: 'Python', node: 'JavaScript', nodejs: 'JavaScript', deno: 'JavaScript', tsx: 'TypeScript',
@@ -3221,9 +3196,11 @@ function splitHeredocs(command: string): { text: string; bodies: Array<number | 
 
 /** The settings file this step changes, named in its own words, or null. */
 function stepChangesControl(seg: Segment, u: Unwrapped, category: Category | undefined): string | null {
-  const last = ['mv', 'cp', 'ln', 'install'].includes(u.prog) ? u.args.slice(-1) : [];
+  const last = ['cp', 'ln', 'install'].includes(u.prog) ? u.args.slice(-1) : [];
+  // A move or rename changes the file it takes away too, also written `name{,.new}`.
+  const moved = ['mv', 'rename'].includes(u.prog) ? u.args.map((w) => w.replace(/\{.*$/, '')) : [];
   const own = seg.writes.length === 0 && ['write', 'delete', 'perms'].includes(category ?? '') ? u.args : [];
-  const changed = [...seg.writes, ...(writerOutputs(u.prog, u.args)?.outputs ?? []), ...last, ...own];
+  const changed = [...seg.writes, ...(writerOutputs(u.prog, u.args)?.outputs ?? []), ...last, ...moved, ...own];
   // The whole name: a backup beside the settings (`….json.bak`) is not the settings.
   return changed.filter((w) => !/\.json.+$/.test(w)).map(controlSettings).find((name) => name !== null) ?? null;
 }
@@ -3234,7 +3211,7 @@ function stepChangesControl(seg: Segment, u: Unwrapped, category: Category | und
  * count, so nothing in the command can put its own words on the card, and it
  * never says that a step is all the command does. Reading stops where the parse may go wrong.
  */
-function explainShell(command: string, known: readonly ShellDoubt[], guardNamedSettings: boolean, max: number): string {
+function explainShell(command: string, known: readonly ShellDoubt[], signals: readonly string[], max: number): string {
   if (!command.trim()) return 'Run a shell command. ShieldCortex was not given the command';
   const { text, bodies } = splitHeredocs(command);
   const { segments, doubts } = parseShell(text);
@@ -3242,7 +3219,9 @@ function explainShell(command: string, known: readonly ShellDoubt[], guardNamedS
   const cut = lost ? text.search(/\$[('"]|`|[<>]\(/) : text.length;
   // The summariser's own doubts, unless it read a heredoc body as commands.
   if (bodies.length === 0) for (const d of known) doubts.add(d);
-  const found = new Set<Category>();
+  const danger = DANGER_LEADS.filter(([, re]) => signals.some((s) => re.test(s))).map(([c]) => c);
+  const found = new Set<Category>(danger);
+  let fed = -1; // The pipeline a download feeds: running it is one action with it.
   let script: { language: string; lines: number | null } | null = null;
   let changes: string | null = null;
   let loops = false;
@@ -3254,8 +3233,10 @@ function explainShell(command: string, known: readonly ShellDoubt[], guardNamedS
     const words = [...seg.words];
     while (LEADING_SYNTAX.has(words[0] ?? '')) words.shift();
     const u = unwrap({ ...seg, words });
+    if (HTTP_CLIENTS.has(u.prog)) fed = seg.pipeline;
     if (INTERPRETERS.has(u.prog) && isTrustedProgram(u.argv0)) {
       const run = interpreterRun(u.prog, u.args);
+      if (run.stdin && fed === seg.pipeline && danger.includes('fetch-run')) continue;
       if (run.stdin || run.doubts.some((d) => d === 'inline-code' || d === 'exec-wrapper')) {
         const lines = lost ? null : bodies.length === 0 ? (run.stdin ? null : seg.raw.split('\n').length) : bodies.length === 1 && run.stdin ? bodies[0] : null;
         script ??= { language: SCRIPT_LANGUAGES[u.prog] ?? 'shell', lines };
@@ -3265,7 +3246,7 @@ function explainShell(command: string, known: readonly ShellDoubt[], guardNamedS
     if (QUIET_STEPS.has(u.prog) && seg.writes.length === 0) continue;
     // A socket path is another machine, never a file (#648 r6 B2).
     const socket = [...seg.writes, ...seg.reads, ...u.args].some((w) => /\/dev\/(?:tcp|udp)\//.test(w));
-    const category = socket ? 'network' : ['ls', 'tree', 'du'].includes(u.prog) ? 'read' : describeStep({ seg: { ...seg, words }, u }, { signals: [], dropGitHost: true })?.category;
+    const category = socket ? 'network' : ['ls', 'tree', 'du'].includes(u.prog) ? 'read' : describeStep({ seg: { ...seg, words }, u }, { signals, dropGitHost: true })?.category;
     if (category === 'system' && !['reboot', 'shutdown', 'halt', 'poweroff'].includes(u.prog)) unnamed = true;
     else if (CATEGORY_FACTS.some(([c]) => c === category)) found.add(category!);
     else unnamed = true;
@@ -3273,11 +3254,15 @@ function explainShell(command: string, known: readonly ShellDoubt[], guardNamedS
   }
   const place = placeOf(command);
   // The settings lead only when they are what the guard matched.
-  const settings = guardNamedSettings || !place ? controlSettings(command) : null;
+  const settings = !place || signals.some((s) => CONTROL_SIGNALS.includes(s)) ? controlSettings(command) : null;
   if (changes) found.delete('write');
-  const steps = [...(changes ? [`change ${changes}`] : []), ...CATEGORY_FACTS.filter(([c]) => found.has(c)).map(([, words]) => words)];
+  // A danger, then a change to the settings, comes before anything else.
+  const facts = (lead: boolean) => CATEGORY_FACTS.filter(([c]) => found.has(c) && danger.includes(c) === lead).map(([, words]) => words);
+  const lead = [...facts(true), ...(changes ? [`change ${changes}`] : [])];
+  const others = facts(false);
+  const steps = [...lead, ...others];
   // Every step is understood, but not which one the guard's reasons are about.
-  const allKnown = !script && !unnamed && steps.length > 0 && [...doubts].every((d) => d === 'uncovered-signal');
+  const allKnown = !script && !unnamed && danger.length === 0 && steps.length > 0 && [...doubts].every((d) => d === 'uncovered-signal');
   const rest = allKnown ? 'which step is risky' : script ? (steps.length > 0 ? 'what the script does' : 'what it does') : steps.length > 0 ? 'what the rest does' : 'what it does';
   if (!loops) doubts.delete('shell-syntax');
   const why = command.length > MAX_COMMAND_CHARS ? 'it is too long' : script ? undefined : DOUBT_REASONS.find(([ids]) => ids.some((d) => doubts.has(d)))?.[1];
@@ -3286,14 +3271,17 @@ function explainShell(command: string, known: readonly ShellDoubt[], guardNamedS
     : [...(place ? [`Can't tell how it uses files ${CARD_PLACES[place]}`] : []), ...(why ? [`Can't tell ${rest}: ${why}`] : []), `Can't tell ${rest}`];
   const said: string[] = [];
   const scripts = script ? [...(script.lines ? [`run a ${script.language} script (${script.lines} line${script.lines === 1 ? '' : 's'})`] : []), `run a ${script.language} script`] : [''];
-  for (let n = steps.length; n >= (changes ? 1 : 0); n -= 1) {
+  for (let n = others.length; n >= 0; n -= 1) {
     for (const s of scripts) {
-      const list = [s, ...steps.slice(0, n)].filter(Boolean).join(', ');
-      if (list) said.push(n < steps.length || unnamed ? `${list} and more` : list);
+      const list = [...lead, s, ...others.slice(0, n)].filter(Boolean).join(', ');
+      if (list) said.push(n < others.length || unnamed ? `${list} and more` : list);
     }
   }
-  said.push(changes ? `${steps[0]} and more` : script ? 'run a script' : 'run a shell command', ...(changes || script ? [] : ['run a command']));
-  const lines = said.flatMap((k) => unknown.map((q) => `${k[0].toUpperCase()}${k.slice(1)}. ${q}`));
+  for (let n = lead.length; n > 0; n -= 1) said.push(`${lead.slice(0, n).join(', ')} and more`);
+  if (lead.length === 0) said.push(...(script ? ['run a script'] : ['run a shell command', 'run a command']));
+  const capital = (k: string) => `${k[0].toUpperCase()}${k.slice(1)}`;
+  const lines = said.flatMap((k) => unknown.map((q) => `${capital(k)}. ${q}`));
+  if (lead.length > 0) lines.push(`${capital(lead[0])} and more`);
   return lines.find((l) => l.length <= max) ?? lines[lines.length - 1];
 }
 
@@ -3313,15 +3301,15 @@ function cardActionAndReason(input: ApprovalCardInput): { action: string; reason
   if (described.actionClass === undefined || classifyFamily(String(input.tool ?? '')) !== 'exec') return { action: described.text, reason };
   const command = extractCommand(args);
   let shown = reason;
-  const control = Array.isArray(input.signals) && CONTROL_SIGNALS.some((id) => input.signals.includes(id));
-  if (control && onlyMentionsControl(command)) {
+  const signals = Array.isArray(input.signals) ? input.signals.map(String) : [];
+  if (CONTROL_SIGNALS.some((id) => signals.includes(id)) && onlyMentionsControl(command)) {
     const strong = CONTROL_SIGNALS.map(describeSignal);
     const mention = described.confident ? `${MENTIONS_CONTROL}, can't tell if it changes them` : MENTIONS_CONTROL;
     shown = [...new Set(reason.split(REASON_SEPARATOR).map((r) => (strong.includes(r) ? mention : r)))].join(REASON_SEPARATOR);
   }
   let action = described.text;
   try {
-    if (!described.confident) action = explainShell(command, described.doubts, control, explainRoom(shown));
+    if (!described.confident) action = explainShell(command, described.doubts, signals, explainRoom(shown));
   } catch { /* the summariser's own line */ }
   return { action, reason: shown };
 }
