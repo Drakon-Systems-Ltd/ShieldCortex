@@ -5,72 +5,10 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import {
-  freePort,
-  send,
-  startServer,
-  UPGRADE_HEADERS,
-  type RawAnswer,
-  type RawRequest,
-  type RunningServer,
-} from './support/raw-http.js';
+import { AUTHED, EVENTS, startApi, TOKEN, type ApiServer } from './support/api-server.js';
+import { UPGRADE_HEADERS, type RawAnswer, type RawRequest } from './support/raw-http.js';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = join(HERE, '..', '..', '..');
-const BOOT_SCRIPT = join(HERE, 'support', 'boot-auth-server.ts');
-const TSX_LOADER = pathToFileURL(join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs')).href;
-
-const TOKEN = 'host-name-test-value-0123456789abcdef';
-const AUTHED = ['Connection: close', `Authorization: Bearer ${TOKEN}`];
-const EVENTS = `/ws/events?token=${TOKEN}`;
 const PAGE_ORIGIN = 'Origin: http://localhost:3030';
-
-interface ApiServer {
-  ask: (request: RawRequest) => Promise<RawAnswer>;
-  log: () => string;
-  stop: () => Promise<void>;
-}
-
-async function startApi(settings: NodeJS.ProcessEnv, address?: string): Promise<ApiServer> {
-  const port = await freePort();
-  const home = mkdtempSync(join(tmpdir(), 'sc-host-names-'));
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    HOME: home,
-    SHIELDCORTEX_CONFIG_DIR: join(home, 'config'),
-    SHIELDCORTEX_AUDIT_DIR: join(home, 'audit'),
-    SHIELDCORTEX_SKIP_EMBEDDINGS: '1',
-    SHIELDCORTEX_API_TOKEN: TOKEN,
-    PORT: String(port),
-    NODE_OPTIONS: '',
-  };
-  for (const name of ['SHIELDCORTEX_ALLOWED_HOSTS', 'SHIELDCORTEX_HOST', 'SHIELDCORTEX_ALLOW_NON_LOOPBACK', 'CORTEX_CORS_ORIGINS']) {
-    delete env[name];
-  }
-  let server: RunningServer;
-  try {
-    server = await startServer(port, process.execPath, ['--import', TSX_LOADER, BOOT_SCRIPT, join(home, 'test.db')], {
-      cwd: REPO_ROOT,
-      env: { ...env, ...settings },
-      address,
-    });
-  } catch (error) {
-    rmSync(home, { recursive: true, force: true });
-    throw error;
-  }
-  return {
-    ask: (request) => send(port, request, address),
-    log: server.log,
-    stop: async () => {
-      await server.stop();
-      rmSync(home, { recursive: true, force: true });
-    },
-  };
-}
 
 function expectRefused(answer: RawAnswer, name: string, method = 'GET'): void {
   expect(answer.status).toBe(403);
