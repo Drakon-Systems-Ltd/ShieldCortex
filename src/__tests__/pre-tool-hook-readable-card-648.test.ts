@@ -211,7 +211,7 @@ describe('#648 — readable approval card through the real Claude Code hook', ()
     expect(description).toMatch(/Who: Claude Code on [A-Za-z0-9_…-]+ · session sc-[0-9a-f]{16}/);
     // Kept: short hash, allow-once|deny, expiry.
     expect(title).toMatch(/\[[0-9a-f]{12}\]$/);
-    expect(description).toContain('Allow once or deny · expires in 10 min');
+    expect(description).toContain("Didn't ask for this? Deny it · expires in 10 min");
     expect(description.length).toBeLessThanOrEqual(256);
     expect(title.length).toBeLessThanOrEqual(80);
   });
@@ -220,7 +220,7 @@ describe('#648 — readable approval card through the real Claude Code hook', ()
     writeConfig({ openclaw: true });
     expect(runHook({ command: 'echo $(cat ~/.ssh/config)' }).decision).toBe('ask');
     const { description } = cards()[0].card;
-    expect(description.split('\n')[0]).toBe("Run a complex shell command (couldn't summarise it safely)");
+    expect(description.split('\n')[0]).toBe("Run a shell command. Can't tell how it uses files in your SSH folder");
     expect(description).toMatch(/^Why: touches a sensitive file/m);
     expect(description).toMatch(/Who: Claude Code on [A-Za-z0-9_…-]+ · session sc-[0-9a-f]{16}/);
   });

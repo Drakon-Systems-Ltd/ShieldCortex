@@ -36,7 +36,7 @@ import { existsSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { redactCredentials, scanForCredentials } from '../credential-leak/index.js';
-import { classifyFamily, evaluateToolCall, extractCommand, extractPath, extractUrl, normaliseToolName } from './tool-action-guard.js';
+import { classifyFamily, detectScriptInvocation, evaluateToolCall, extractCommand, extractPath, extractUrl, normaliseToolName } from './tool-action-guard.js';
 
 /** What the card shows in place of a target that looks like a credential. */
 export const WITHHELD_SECRET = '(withheld: looks like a secret)';
@@ -3112,6 +3112,190 @@ export function describeWho(w: ApprovalCardWhoInput): string {
   return `${agent} on ${host} · ${label} #${tag}`;
 }
 
+// ── #875: a command the card cannot fully summarise ─────────────────────────
+
+/** Settings that control ShieldCortex. A copy of the guard's own path rules: one
+ *  that is narrower than the guard's only keeps the stronger wording. */
+const CONTROL_SETTINGS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\.openclaw[\\/]+openclaw\.json\b/gi, "OpenClaw's settings"],
+  [/\.claude[\\/]+settings(?:\.local)?\.json\b/gi, "Claude's settings"],
+  [/\.shieldcortex[\\/]+config\.json\b/gi, "ShieldCortex's settings"],
+  [/\/etc\/shieldcortex(?:\.conf\b|[\\/]|(?![\w.-]))/gi, "ShieldCortex's lock"],
+];
+const CONTROL_SIGNALS: readonly string[] = ['disable-action-guard', 'touch-guard-config'];
+const MENTIONS_CONTROL = 'mentions settings that control ShieldCortex';
+const CANNOT_TELL = "can't tell if it changes them";
+
+/** Anything that might write, run other code or hide what it does. Loose on
+ *  purpose: a hit only keeps the stronger reason, and no hit proves nothing. */
+const MIGHT_CHANGE = new RegExp([
+  '>', String.raw`['"](?:[wax][bt]?\+?|r[bt]?\+[bt]?)['"]`, String.raw`\bset\s+(?!-)`, String.raw`\s-\w*i\b(?=.*openclaw|.*claude|.*shieldcortex)`,
+  String.raw`\b(?:tee|cp|mv|rm|ln|dd|ed|ex|vim?|nvim|nano|emacs|patch|sponge|touch|install|rsync|scp|tar|unzip|git|wget|chmod|chown|chattr|shred|trash|ssh|xargs|source|unset|dump|put|exec\w*)\b`,
+  'writ|append|truncat|unlink|remov|delet|renam|replac|copy|move|save|updat|edit|enabl|disabl|in-?place|creat|output|link',
+  'spawn|popen|system|subprocess|child_process|eval|import_|getattr|base64|b64|atob|decode|fromhex|fromcharcode|chr\\(',
+].join('|'), 'is');
+
+/** The settings a command names, or null. */
+const controlSettings = (text: string) => CONTROL_SETTINGS.find(([re]) => text.search(re) !== -1)?.[1] ?? null;
+
+/**
+ * True when all the guard matched for `CONTROL_SIGNALS` is the name of a
+ * settings file: with those names blanked out it raises none of them, nothing
+ * in the text looks like a change, and no script file is run whose text is not
+ * on the card's side. Any doubt or failure is false: the stronger reason stays.
+ */
+function onlyMentionsControl(command: string): boolean {
+  try {
+    if (!controlSettings(command) || detectScriptInvocation(command).some((path) => !controlSettings(path))) return false;
+    if (MIGHT_CHANGE.test(command.replace(/\d?>&\d|&?\d?>\s*\/dev\/null\b/g, ' '))) return false;
+    const blanked = CONTROL_SETTINGS.reduce((text, [re]) => text.replace(re, '/notes.txt'), command);
+    return !(evaluateToolCall('Bash', { command: blanked }).signals ?? []).some((s) => CONTROL_SIGNALS.includes(s));
+  } catch {
+    return false;
+  }
+}
+
+/** What a step does, in fixed words, the riskiest first. */
+const CATEGORY_FACTS: ReadonlyArray<readonly [Category, string]> = [
+  ['fetch-run', 'download code and run it'], ['disk', 'change or erase a disk'], ['delete', 'delete files'],
+  ['stop', 'stop or restart a program'], ['install', 'install software'], ['firewall', 'change network rules'],
+  ['scheduler', 'change scheduled jobs'], ['perms', 'change who can access files'], ['system', 'change a system service'],
+  ['network', 'contact another machine'], ['write', 'change files'], ['move', 'move or copy files'], ['git', 'use git'],
+  ['script', 'run a program or script'], ['read', 'read or list files'],
+];
+const SCRIPT_LANGUAGES: Readonly<Record<string, string>> = {
+  python: 'Python', python2: 'Python', python3: 'Python', node: 'JavaScript', nodejs: 'JavaScript', deno: 'JavaScript', tsx: 'TypeScript',
+  'ts-node': 'TypeScript', ruby: 'Ruby', perl: 'Perl', php: 'PHP', pwsh: 'PowerShell', powershell: 'PowerShell', osascript: 'AppleScript', lua: 'Lua', Rscript: 'R',
+};
+/** Why the rest is not understood, by the parser's own doubts. */
+const DOUBT_REASONS: ReadonlyArray<readonly [readonly ShellDoubt[], string]> = [
+  [['command-substitution', 'process-substitution'], 'part of it is built as it runs'],
+  [['exec-wrapper', 'remote-shell', 'eval-or-source'], 'it runs another command'],
+  [['shell-syntax'], 'it has a loop or a test'],
+  [['variable-expansion', 'brace-expansion'], 'some names are filled in as it runs'],
+];
+const LEADING_SYNTAX = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'time']);
+/** Steps that say nothing worth a line: syntax, printing, shell state. */
+const QUIET_STEPS = new Set([...sw('for case select function done fi esac } [[ ]] [ test echo printf cd pushd popd true false : set export local read sleep exit return break continue wait')]);
+
+/** The command without its heredoc bodies, and how long each body is (null
+ *  when one has no end, so nothing about its length is said). */
+function splitHeredocs(command: string): { text: string; bodies: Array<number | null> } {
+  const lines = command.slice(0, MAX_COMMAND_CHARS).split('\n');
+  const kept: string[] = [];
+  const bodies: Array<number | null> = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    kept.push(lines[i]);
+    for (const m of lines[i].matchAll(/(?<!<)<<(?!<)-?\s*['"\\]?([A-Za-z_]\w*)/g)) {
+      const end = lines.findIndex((l, j) => j > i && l.trim() === m[1]);
+      bodies.push(end === -1 ? null : end - i - 1);
+      i = end === -1 ? lines.length : end;
+    }
+  }
+  return { text: kept.join('\n'), bodies };
+}
+
+/** Does this step change a settings file named in its own words? */
+function stepChangesControl(seg: Segment, u: Unwrapped, category: Category | undefined): boolean {
+  const names = (w: string | undefined) => w !== undefined && controlSettings(w) !== null;
+  if ([...seg.writes, ...(writerOutputs(u.prog, u.args)?.outputs ?? [])].some(names)) return true;
+  if (['mv', 'cp', 'ln', 'install'].includes(u.prog)) return names(u.args[u.args.length - 1]);
+  return seg.writes.length === 0 && ['write', 'delete', 'perms'].includes(category ?? '') && u.args.some(names);
+}
+
+/**
+ * WHAT for a command `describeShell` will not summarise: the steps that are
+ * understood, then the part that is not. Every word is fixed text or a line
+ * count, so nothing in the command can put its own words on the card, and it
+ * never says that a step is all the command does. Steps are read only up to
+ * the first construct after which the parse may no longer match the shell's.
+ */
+function explainShell(command: string, known: readonly ShellDoubt[], max: number): string {
+  if (!command.trim()) return 'Run a shell command. ShieldCortex was not given the command';
+  const { text, bodies } = splitHeredocs(command);
+  const { segments, doubts } = parseShell(text);
+  const lost = (['ansi-c-quoting', 'command-substitution', 'process-substitution'] as const).some((d) => doubts.has(d));
+  const cut = lost ? text.search(/\$[('"]|`|[<>]\(/) : text.length;
+  // The summariser's own doubts, unless it read a heredoc body as commands.
+  if (bodies.length === 0) for (const d of known) doubts.add(d);
+  const found = new Set<Category>();
+  let script: { language: string; lines: number | null } | null = null;
+  let changes = false;
+  // A step the card cannot name is never left out silently: it reads "and more".
+  let unnamed = false;
+  for (const seg of segments.slice(0, MAX_STEPS)) {
+    if (text.indexOf(seg.raw) >= cut) { unnamed = true; break; }
+    if (RESERVED_WORDS.has(seg.words[0] ?? '')) doubts.add('shell-syntax');
+    const words = [...seg.words];
+    while (LEADING_SYNTAX.has(words[0] ?? '')) words.shift();
+    const u = unwrap({ ...seg, words });
+    if (INTERPRETERS.has(u.prog) && isTrustedProgram(u.argv0)) {
+      const run = interpreterRun(u.prog, u.args);
+      if (run.stdin || run.doubts.some((d) => d === 'inline-code' || d === 'exec-wrapper')) {
+        const lines = lost ? null : bodies.length === 0 ? (run.stdin ? null : seg.raw.split('\n').length) : bodies.length === 1 && run.stdin ? bodies[0] : null;
+        script ??= { language: SCRIPT_LANGUAGES[u.prog] ?? 'shell', lines };
+        continue;
+      }
+    }
+    if (QUIET_STEPS.has(u.prog) && seg.writes.length === 0) continue;
+    // A socket path is another machine, never a file (#648 r6 B2).
+    const socket = [...seg.writes, ...seg.reads, ...u.args].some((w) => /\/dev\/(?:tcp|udp)\//.test(w));
+    const category = socket ? 'network' : ['ls', 'tree', 'du'].includes(u.prog) ? 'read' : describeStep({ seg: { ...seg, words }, u }, { signals: [], dropGitHost: true })?.category;
+    if (CATEGORY_FACTS.some(([c]) => c === category)) found.add(category!);
+    else unnamed = true;
+    if (stepChangesControl(seg, u, category)) changes = true;
+  }
+  const settings = controlSettings(command);
+  if (changes) found.delete('write');
+  const steps = [...(changes ? [`change ${settings}`] : []), ...CATEGORY_FACTS.filter(([c]) => found.has(c)).map(([, words]) => words)];
+  const place = placeOf(command);
+  // Every step is understood, but not which one the guard's reasons are about.
+  const allKnown = !script && !unnamed && steps.length > 0 && [...doubts].every((d) => d === 'uncovered-signal');
+  const rest = allKnown ? 'which part is risky' : script ? (steps.length > 0 ? 'what the script does' : 'what it does') : steps.length > 0 ? 'what the rest does' : 'what it does';
+  const why = command.length > MAX_COMMAND_CHARS ? 'it is too long' : script ? undefined : DOUBT_REASONS.find(([ids]) => ids.some((d) => doubts.has(d)))?.[1];
+  const unknown = settings && !changes
+    ? [`Can't tell if it changes ${settings}`]
+    : [...(place ? [`Can't tell how it uses files ${CARD_PLACES[place]}`] : []), ...(why ? [`Can't tell ${rest}: ${why}`] : []), `Can't tell ${rest}`];
+  const said: string[] = [];
+  const scripts = script ? [...(script.lines ? [`run a ${script.language} script (${script.lines} line${script.lines === 1 ? '' : 's'})`] : []), `run a ${script.language} script`] : [''];
+  for (const s of scripts) {
+    for (let n = steps.length; n >= (changes ? 1 : 0); n -= 1) {
+      const list = [s, ...steps.slice(0, n)].filter(Boolean).join(', ');
+      if (list) said.push(n < steps.length || unnamed ? `${list} and more` : list);
+    }
+  }
+  said.push(changes ? `${steps[0]} and more` : script ? 'run a script' : 'run a shell command');
+  const lines = said.flatMap((k) => unknown.map((q) => `${k[0].toUpperCase()}${k.slice(1)}. ${q}`));
+  return lines.find((l) => l.length <= max) ?? lines[lines.length - 1];
+}
+
+/** WHAT the 256-character card always has room for, and what it can have when
+ *  WHY is short: 256 less the labels, the footer and the shortest WHO. */
+const EXPLAIN_MIN = 64;
+const EXPLAIN_MAX = 88;
+const EXPLAIN_ROOM = 151;
+
+/** WHAT and the guard's reasons for the interactive card (#875). */
+function cardActionAndReason(input: ApprovalCardInput): { action: string; reason: string } {
+  const described = describeAction(input);
+  const reason = describeSignals(input.signals);
+  const args = input.input && typeof input.input === 'object' && !Array.isArray(input.input) ? input.input as Record<string, unknown> : {};
+  if (described.actionClass === undefined || classifyFamily(String(input.tool ?? '')) !== 'exec') return { action: described.text, reason };
+  const command = extractCommand(args);
+  let shown = reason;
+  if (CONTROL_SIGNALS.some((id) => input.signals?.includes(id)) && onlyMentionsControl(command)) {
+    const strong = CONTROL_SIGNALS.map(describeSignal);
+    const mention = described.confident ? `${MENTIONS_CONTROL}, ${CANNOT_TELL}` : MENTIONS_CONTROL;
+    shown = [...new Set(reason.split(REASON_SEPARATOR).map((r) => (strong.includes(r) ? mention : r)))].join(REASON_SEPARATOR);
+  }
+  if (described.confident) return { action: described.text, reason: shown };
+  try {
+    return { action: explainShell(command, described.doubts, Math.max(EXPLAIN_MIN, Math.min(EXPLAIN_MAX, EXPLAIN_ROOM - fitReasons(shown, EXPLAIN_ROOM - EXPLAIN_MIN).length))), reason: shown };
+  } catch {
+    return { action: described.text, reason: shown };
+  }
+}
+
 // ── The card ────────────────────────────────────────────────────────────────
 
 /** What a decision card carries in place of the values-free alert surface. */
@@ -3131,14 +3315,14 @@ const MAX_EXTRA_REASONS = 4;
 const MAX_EXTRA_REASON_LEN = 110;
 
 export function buildApprovalCard(input: ApprovalCardInput): ApprovalCardSummary {
-  const base = describeSignals(input.signals);
+  const { action, reason: base } = cardActionAndReason(input);
   const extra = (Array.isArray(input.extraReasons) ? input.extraReasons : [])
     .map((r) => flattenCardText(r).replace(/;/g, ','))
     .filter(Boolean)
     .slice(0, MAX_EXTRA_REASONS)
     .map((r) => (r.length > MAX_EXTRA_REASON_LEN ? `${r.slice(0, MAX_EXTRA_REASON_LEN - 1).trimEnd()}…` : r));
   return {
-    action: describeAction(input).text,
+    action,
     // The package findings lead: they are the new information on an install card.
     reason: extra.length ? [...extra, base].join(REASON_SEPARATOR) : base,
     who: describeWho(input),
@@ -3415,6 +3599,10 @@ export function withholdSecretCardLine(text: unknown): string {
   return text;
 }
 
+/** The one suggestion on every card: fixed, so nothing in a call can change it.
+ *  The plugin's `CARD_FOOTER` says the same. */
+const CARD_ADVICE = "Didn't ask for this? Deny it";
+
 function expiryText(ms: number): string {
   const minutes = Math.round(ms / 60_000);
   return minutes >= 1 ? `${minutes} min` : `${Math.max(1, Math.round(ms / 1000))} s`;
@@ -3433,7 +3621,7 @@ export function formatApprovalCardLines(
 ): string[] {
   const budget = opts.budget ?? 256;
   const sep = opts.separatorLength ?? 1;
-  const footer = `${opts.decisions ?? 'Allow once or deny'} · expires in ${expiryText(opts.expiresInMs)}`;
+  const footer = `${opts.decisions ?? CARD_ADVICE} · expires in ${expiryText(opts.expiresInMs)}`;
   const prefix = opts.actionPrefix ?? '';
   // The action keeps the room the generic WHAT needs whole.
   const want = Math.min(WHAT_FLOOR, flattenCardText(card.action).length);
@@ -3452,8 +3640,11 @@ export function formatApprovalCardLines(
       why = more;
     }
   }
-  const used = size(why) + who.length + footer.length + 3 * sep + prefix.length;
-  const room = Math.max(40, Math.min(120, budget - used));
+  const roomFor = (whoLine: string) => budget - (size(why) + whoLine.length + footer.length + 3 * sep + prefix.length);
+  // #875: WHO also gives way to a WHAT that would otherwise be cut.
+  const missing = Math.min(120, flattenCardText(card.action).length) - roomFor(who);
+  if (missing > 0) who = clipLine(`Who: ${card.who}`, Math.max(WHO_FLOOR, who.length - missing));
+  const room = Math.max(40, Math.min(120, roomFor(who)));
   return [`${prefix}${clipLine(card.action, room)}`, ...why, who, footer];
 }
 
