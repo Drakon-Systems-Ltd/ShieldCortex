@@ -3136,12 +3136,12 @@ const PLAIN_READERS = new Set(sw('cat head tail ls grep egrep fgrep jq wc stat c
  */
 function onlyMentionsControl(command: string): boolean {
   try {
-    if (!controlSettings(command) || command.length > MAX_COMMAND_CHARS) return false;
+    if (!controlSettings(command) || command.length > MAX_COMMAND_CHARS || /[\\${}`<]/.test(command)) return false;
     const { segments, doubts } = parseShell(command);
     if (doubts.size > 0 || !segments.every((seg) => {
       const u = unwrap(seg);
-      return PLAIN_READERS.has(u.prog) && isTrustedProgram(u.argv0) && u.assigns.length === 0
-        && seg.writes.every(isBitBucket) && stepDoubts(seg, u, false, false).length === 0;
+      return PLAIN_READERS.has(u.prog) && isTrustedProgram(u.argv0) && seg.words[seg.words[0] === 'sudo' ? 1 : 0] === u.argv0
+        && seg.writes.every((w) => w === '/dev/null') && stepDoubts(seg, u, false, false).length === 0;
     })) return false;
     const blanked = CONTROL_SETTINGS.reduce((t, [re]) => t.replace(re, '/notes.txt'), command);
     return !(evaluateToolCall('Bash', { command: blanked }).signals ?? []).some((s) => CONTROL_SIGNALS.includes(s));
@@ -3196,11 +3196,13 @@ function splitHeredocs(command: string): { text: string; bodies: Array<number | 
 
 /** The settings file this step changes, named in its own words, or null. */
 function stepChangesControl(seg: Segment, u: Unwrapped, category: Category | undefined): string | null {
-  const last = ['cp', 'ln', 'install'].includes(u.prog) ? u.args.slice(-1) : [];
-  // A move or rename changes the file it takes away too, also written `name{,.new}`.
-  const moved = ['mv', 'rename'].includes(u.prog) ? u.args.map((w) => w.replace(/\{.*$/, '')) : [];
-  const own = seg.writes.length === 0 && ['write', 'delete', 'perms'].includes(category ?? '') ? u.args : [];
-  const changed = [...seg.writes, ...(writerOutputs(u.prog, u.args)?.outputs ?? []), ...last, ...moved, ...own];
+  // A move changes the file it takes away too: `name{,.new}`. A copy changes only where it lands: `name{.old,}`.
+  const moves = ['mv', 'rename'].includes(u.prog);
+  const args = u.args.map((w) => w.replace(moves ? /\{.*$/ : /\{[^{},]*,\}$/, '')).filter((w) => !w.startsWith('if='));
+  const p = parseArgs(u.prog, args);
+  const last = ['cp', 'ln', 'install'].includes(u.prog) && !hasOption(p, ['-t', '--target-directory']) ? p.operands.slice(-1) : [];
+  const own = moves || (seg.writes.every(isBitBucket) && ['write', 'delete', 'perms'].includes(category ?? '')) ? args : [];
+  const changed = [...seg.writes, ...(writerOutputs(u.prog, u.args)?.outputs ?? []), ...last, ...own];
   // The whole name: a backup beside the settings (`….json.bak`) is not the settings.
   return changed.filter((w) => !/\.json.+$/.test(w)).map(controlSettings).find((name) => name !== null) ?? null;
 }
@@ -3233,6 +3235,7 @@ function explainShell(command: string, known: readonly ShellDoubt[], signals: re
     const words = [...seg.words];
     while (LEADING_SYNTAX.has(words[0] ?? '')) words.shift();
     const u = unwrap({ ...seg, words });
+    changes ??= stepChangesControl(seg, u, undefined);
     if (HTTP_CLIENTS.has(u.prog)) fed = seg.pipeline;
     if (INTERPRETERS.has(u.prog) && isTrustedProgram(u.argv0)) {
       const run = interpreterRun(u.prog, u.args);
