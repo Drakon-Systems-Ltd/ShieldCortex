@@ -78,8 +78,8 @@ function linksIn(at: string): Array<[string, string, number]> {
   }
 }
 /** The links that a memory with the tag must get when it is saved. A recall links the memories that it finds by itself. */
-function expectLinksOfNew(): void {
-  expect(linksIn(file).filter(([from]) => from === NEW.title)).toEqual(TAGGED.map((title) => [NEW.title, title, 0.5]));
+function expectLinksOfNew(at = file): void {
+  expect(linksIn(at).filter(([from]) => from === NEW.title)).toEqual(TAGGED.map((title) => [NEW.title, title, 0.5]));
 }
 const titlesIn = (text: string): string[] => EVERY.filter((title) => text.includes(title));
 
@@ -94,11 +94,12 @@ async function recallByTag(): Promise<void> {
     .toEqual(new Map([[GOOD.title, GOOD.kept], [NESTED.title, NESTED.kept]]));
 }
 
-/** Run a script of the package until it ends. */
-function run(args: string[], input = ''): Promise<{ code: unknown; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    const child = execFile(process.execPath, args, { cwd: home, env: { ...process.env }, timeout: 60_000 }, (error, stdout, stderr) => {
-      resolve({ code: error ? error.code ?? error.signal : 0, stdout, stderr });
+/** Run a script of the package until it ends, and give its output. An error, or no output, fails the test with the exit code and the error text. */
+function run(args: string[], { input = '', env = {} }: { input?: string; env?: Record<string, string> } = {}): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, args, { cwd: home, env: { ...process.env, ...env }, timeout: 60_000 }, (error, stdout, stderr) => {
+      if (!error && stdout) resolve(stdout);
+      else reject(new Error(`${path.basename(args[0])} ended with ${error ? error.code ?? error.signal : 0}\nstderr: ${stderr}\nstdout: ${stdout}`));
     });
     child.stdin!.on('error', () => { /* it ended before it read its input */ });
     child.stdin!.end(input);
@@ -214,27 +215,28 @@ describe('in this process', () => {
 
 describe('as a process of its own', () => {
   it('the command line: the links of a memory that `remember` saves', async () => {
-    const { code, stdout } = await run([
+    // From a source checkout the command line refuses the database at the default path, so it gets one with another name.
+    const other = path.join(configDir, 'other.db');
+    createFile(other);
+    const stdout = await run([
       path.join(root, 'dist', 'index.js'), 'remember', NEW.title, '--content', NEW.content, '--tags', SHARED_TAG, '--project', PROJECT, '--json',
-    ]);
-    expect({ code, success: (JSON.parse(stdout) as { success: boolean }).success }).toEqual({ code: 0, success: true });
-    expectLinksOfNew();
+    ], { env: { CLAUDE_MEMORY_DB: other } });
+    expect(JSON.parse(stdout)).toMatchObject({ success: true });
+    expectLinksOfNew(other);
   }, 90_000);
 
   it('the hook that recalls for a prompt', async () => {
     fs.writeFileSync(path.join(configDir, 'config.json'), JSON.stringify({ proactiveRecall: true }));
-    const { code, stdout } = await run([path.join(root, 'scripts', 'prompt-recall-hook.mjs')],
-      JSON.stringify({ prompt: 'who keeps the lantern rota for the pier in the blue folder', cwd: home, session_id: null }));
-    expect(code).toBe(0);
+    const stdout = await run([path.join(root, 'scripts', 'prompt-recall-hook.mjs')],
+      { input: JSON.stringify({ prompt: 'who keeps the lantern rota for the pier in the blue folder', cwd: home, session_id: null }) });
     expect(stdout).toContain(GOOD.content);
   }, 90_000);
 
   it('the hook at the start of a session', async () => {
     // Its two background checks would go on after the hook has ended, on the file of the next test.
     fs.writeFileSync(path.join(configDir, 'config.json'), JSON.stringify({ sessionStart: { agentConfigWatch: false, mcpToolCheck: false } }));
-    const { code, stdout } = await run([path.join(root, 'scripts', 'session-start-hook.mjs')],
-      JSON.stringify({ source: 'startup', cwd: home, session_id: 'suite' }));
-    expect(code).toBe(0);
+    const stdout = await run([path.join(root, 'scripts', 'session-start-hook.mjs')],
+      { input: JSON.stringify({ source: 'startup', cwd: home, session_id: 'suite' }) });
     for (const { title } of ROWS) expect(stdout).toContain(title);
   }, 90_000);
 
@@ -255,16 +257,26 @@ describe('as a process of its own', () => {
     });
     let stderr = '';
     child.stderr!.on('data', (chunk) => { stderr += String(chunk); });
-    const ended = new Promise<void>((resolve) => { child.once('close', () => resolve()); });
+    const ended = new Promise<unknown>((resolve) => { child.once('close', (code, signal) => resolve(code ?? signal)); });
     try {
       const port = await new Promise<number>((resolve, reject) => {
         child.once('message', (message) => resolve((message as { port: number }).port));
         child.once('error', reject);
-        void ended.then(() => reject(new Error(`the server ended: ${stderr}`)));
+        void ended.then((how) => reject(new Error(`the server ended with ${how}: ${stderr}`)));
       });
       const ask = async (route: string, options: RequestInit = {}): Promise<{ status: number; body: any }> => {
-        const response = await fetch(`http://127.0.0.1:${port}${route}`, { ...options, signal: AbortSignal.timeout(30_000) });
-        return { status: response.status, body: await response.json() };
+        let reply = 'no reply';
+        try {
+          const response = await fetch(`http://127.0.0.1:${port}${route}`, { ...options, signal: AbortSignal.timeout(30_000) });
+          reply = `${response.status}`;
+          const text = await response.text();
+          reply += `: ${text}`;
+          if (!response.ok) throw new Error('not an OK reply');
+          return { status: response.status, body: JSON.parse(text) };
+        } catch (error) {
+          const how = await Promise.race([ended.then((end) => `ended with ${end}`), new Promise((resolve) => { setTimeout(resolve, 1_000, 'still runs'); })]);
+          throw new Error(`${route} gave ${reply}\n${error}\nthe server ${how}\nstderr: ${stderr}`);
+        }
       };
       const headers = { authorization: `Bearer ${(await ask('/api/auth/session-token')).body.token}`, 'content-type': 'application/json' };
 
