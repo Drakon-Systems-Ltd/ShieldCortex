@@ -44,7 +44,7 @@ or set `SHIELDCORTEX_SKIP_UPDATE_CHECK=1` for the dashboard/API process. The das
 
 ### Dashboard host names
 
-From 5.32.2, the local dashboard page (port 3030) and its API (port 3001) answer under `localhost`, `127.0.0.1` and `[::1]`. Any other name gets a 403 answer that names the setting below. To add names, set them where the dashboard is started, then restart it. `shieldcortex dashboard` uses an API that is already running, so restart that one too:
+From 5.32.2, the local dashboard page (port 3030) and its API (port 3001) answer by default under `localhost`, `127.0.0.1` and `[::1]`. These are names in a request, not addresses to listen on: the page listens on 127.0.0.1. Any other name gets a 403 answer that names the setting below. To add names, set them where the dashboard is started, then restart it. `shieldcortex dashboard` uses an API that is already running, so restart that one too:
 
 ```bash
 SHIELDCORTEX_ALLOWED_HOSTS=dash.example,my-box shieldcortex dashboard
@@ -53,10 +53,11 @@ SHIELDCORTEX_ALLOWED_HOSTS=dash.example,my-box shieldcortex dashboard
 Use exact names, separated by commas, without a scheme, port, path or wildcard. A name does not include its subdomains. If one entry is not a plain host name, the whole list is ignored and the start log says so.
 
 - **SSH tunnel to localhost:** nothing to do.
+- **What to add:** only names that a request to 127.0.0.1 really arrives with. The list decides which names are answered. It does not make the page or the API reachable from another machine or a container.
 - **Proxy:** a proxy that passes on the name you typed needs that name in the list. A proxy that sends `localhost` or `127.0.0.1` needs nothing.
-- **Container:** a program that reaches the API on its host under a name such as `host.docker.internal` needs that name in the list.
-- **`CORTEX_CORS_ORIGINS`** is a different setting: it lists page addresses with scheme and port. If you open the page under another name, you need both.
-- **API on a network address** (`SHIELDCORTEX_HOST` with `SHIELDCORTEX_ALLOW_NON_LOOPBACK=1`): answers as before.
+- **Container:** if your set-up forwards a container's requests to 127.0.0.1 on the host, and they arrive with a name such as `host.docker.internal`, add that name.
+- **`CORTEX_CORS_ORIGINS`** is a different setting: it lists the page addresses, with scheme and port, from which a browser may call the API. If you open the page under another address, set it for the API. Whether you also need the list above depends on the name your proxy sends.
+- **API that listens on a network address** (set with `SHIELDCORTEX_HOST` and `SHIELDCORTEX_ALLOW_NON_LOOPBACK=1`): answers as before.
 - **Background service:** it does not see the settings of your shell. On Linux, run `systemctl --user edit shieldcortex-dashboard.service`, add `[Service]` and `Environment=SHIELDCORTEX_ALLOWED_HOSTS=dash.example`, and restart the service. On macOS, add it to `EnvironmentVariables` in `~/Library/LaunchAgents/com.shieldcortex.dashboard.plist` and load the file again; `service install` and `service repair` write that file new, so add it again afterwards.
 - **`npm run start` in `dashboard/`** (source checkout): run `npm run build` in the project folder first.
 
