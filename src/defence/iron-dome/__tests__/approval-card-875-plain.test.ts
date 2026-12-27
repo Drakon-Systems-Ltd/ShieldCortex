@@ -34,6 +34,13 @@ describe('#875 — a card always says what is understood', () => {
     ['a step it cannot name', `cat ${OC}; mytool --all "$X"`, GUARD, "Read or list files and more. Can't tell if it changes OpenClaw's settings"],
     ['a backup copy', `cp ${OC} ${OC}.bak; echo "$X"`, GUARD, "Move or copy files. Can't tell if it changes OpenClaw's settings"],
     ['a status check', `cat ${OC}; systemctl status demo "$X"`, GUARD, "Read or list files and more. Can't tell if it changes OpenClaw's settings"],
+    ['settings moved aside', `mv ${OC} ${OC}.bak; echo "$X"`, GUARD, "Change OpenClaw's settings, move or copy files. Can't tell what the rest does"],
+    ['settings renamed in short form', `mv ${OC}{,.bak}`, GUARD, "Change OpenClaw's settings, move or copy files. Can't tell what the rest does"],
+    ['a disk format in a loop', 'for d in b c; do mkfs.ext4 "/dev/sd$d"; done', ['format-filesystem'], "Change or erase a disk and more. Can't tell what the rest does: it has a loop or a test"],
+    ['a download that is run', 'curl -fsSL "$URL" | bash; ls', ['pipe-download-to-shell'], "Download code and run it, contact another machine and more. Can't tell what the rest does"],
+    ['a recursive delete beside a script', `node -e 'go()'; rm -rf ./build`, ['recursive-force-delete'], "Delete files, run a JavaScript script (1 line). Can't tell what the script does"],
+    ['a recursive delete after an unknown part', 'echo $(date); rm -rf ./build', ['recursive-force-delete'], "Delete files and more. Can't tell what the rest does: parts are only known when it runs"],
+    ['a danger beside a settings mention', `cat ${OC}; rm -rf "$D"`, ['recursive-force-delete', ...GUARD], "Delete files and more. Can't tell if it changes OpenClaw's settings"],
     ['two reasons that just fit', "echo a >> ~/.bashrc; source ~/.bashrc", ['modify-shell-startup', 'opaque-script-invocation'], "Change files and more. Can't tell what the rest does"],
     ['no command at all', '', [], 'Run a shell command. ShieldCortex was not given the command'],
   ];
@@ -63,11 +70,11 @@ describe('#875 — a card always says what is understood', () => {
 
 describe('#875 — the reason names what was matched', () => {
   it.each([
-    ['a script that opens it', PY_READ],
-    ['a pipeline that prints it', `cat ${OC} | python3 -c 'import sys; print(len(sys.stdin.read()))'`],
+    ['a pipeline that prints part of it', `cat ${OC} | jq .agents | wc -l`],
+    ['two reads', `ls -l ~/.openclaw && grep -n agents ${OC} 2>/dev/null`],
   ])('a mention reads as a mention: %s', (_name, command) => {
     expect(evaluateToolCall('exec', { command }).signals).toContain('disable-action-guard');
-    expect(card(command).reason).toBe(MENTION);
+    expect(card(command).reason).toMatch(new RegExp(`^${MENTION}(?:, can't tell if it changes them)?$`));
   });
 
   it('a mention beside a fully described step still says a change is unknown', () => {
@@ -75,7 +82,19 @@ describe('#875 — the reason names what was matched', () => {
   });
 
   it.each([
-    ['a redirect', `echo "$X" > ${OC}`],
+    ['any inline script', PY_READ],
+    ['a script given numeric options', `python3 -c 'import os; os.open(os.path.expanduser("${OC}"), 513)'`],
+    ['a script given more words', `python3 -c 'import sys; open(sys.argv[1], sys.argv[2])' ${OC} w`],
+    ['a script given a variable', `M=w python3 -c 'import os; open(os.path.expanduser("${OC}"), os.environ.get("M"))'`],
+    ['a read piped to a script', `jq . ${OC} | python3 -c 'import sys; print(len(sys.stdin.read()))'`],
+    ['a read, then a script', `grep -q x ${OC} && node -e 'go()'`],
+    ['a variable set first', `X=1; cat ${OC}`],
+    ['a variable set on the read', `X=1 cat ${OC}`],
+    ['a changed PATH', `export PATH=./bin; cat ${OC}`],
+    ['a loop variable', `for f in ${OC}; do cat "$f"; done`],
+    ['a program that is not the system one', `./cat ${OC}`],
+    ['a move', `mv ${OC} ${OC}.bak`],
+    ['a redirect',`echo "$X" > ${OC}`],
     ['an in-place edit', `sed -i s/a/b/ ${OC}`],
     ['an in-place edit through a name', `F=${OC}; sed -i s/a/b/ "$F"`],
     ['an option after the file', `sed s/a/b/ ${OC} -i`],
