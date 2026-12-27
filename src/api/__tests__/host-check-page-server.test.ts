@@ -9,6 +9,7 @@
 
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -41,14 +42,20 @@ interface PageServer {
   stop: () => Promise<void>;
 }
 
-/** `npm run start` in dashboard/, on a local address and a free port: the last `-p` counts. */
+/** `npm run start` in dashboard/, on a free port: the last `-p` counts. */
 function npmStart(port: string): PageServerCommand {
-  return {
-    command: 'npm',
-    args: ['run', 'start', '--', '-H', '127.0.0.1', '-p', port],
-    cwd: DASHBOARD,
-    env: { ...process.env },
-  };
+  return { command: 'npm', args: ['run', 'start', '--', '-p', port], cwd: DASHBOARD, env: { ...process.env } };
+}
+
+/** On Linux a server on all addresses also accepts a connection to 127.0.0.2. */
+function acceptsOnOtherAddress(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect(port, '127.0.0.2');
+    socket.setTimeout(3_000, () => socket.destroy());
+    socket.on('connect', () => { resolve(true); socket.destroy(); });
+    socket.on('error', () => resolve(false));
+    socket.on('close', () => resolve(false));
+  });
 }
 
 function startPages(standaloneDir: string | null, settings: NodeJS.ProcessEnv = {}): Promise<PageServer> {
@@ -170,6 +177,17 @@ describeSourceBuilt(`dashboard page server from a source checkout${sourceBuilt ?
       await pages.stop();
     }
   }, 60_000);
+
+  it('listens on 127.0.0.1 only, whatever SHIELDCORTEX_HOST says', async () => {
+    const pages = await startPages(null, { SHIELDCORTEX_HOST: '0.0.0.0' });
+    try {
+      expect((await pages.ask({ path: '/overview', host: 'localhost' })).status).toBe(200);
+      expectRefused(await pages.ask({ path: '/overview', host: 'other.example' }), 'other.example');
+      expect(await acceptsOnOtherAddress(pages.port)).toBe(false);
+    } finally {
+      await pages.stop();
+    }
+  }, 60_000);
 });
 
 describeSourceBuilt(`npm run start in dashboard/${sourceBuilt ? '' : MISSING}`, () => {
@@ -185,5 +203,16 @@ describeSourceBuilt(`npm run start in dashboard/${sourceBuilt ? '' : MISSING}`, 
 
   it('answers under localhost', async () => {
     expect((await pages.ask({ path: '/overview', host: 'localhost:3030' })).status).toBe(200);
+  });
+
+  it('listens on 127.0.0.1 only', async () => {
+    expect(await acceptsOnOtherAddress(pages.port)).toBe(false);
+  });
+});
+
+describe('the start command of a source checkout', () => {
+  it('names the address 127.0.0.1', () => {
+    const { args } = pageServerCommand(null, DASHBOARD);
+    expect(args.slice(args.indexOf('start'))).toEqual(['start', '-H', '127.0.0.1', '-p', '3030']);
   });
 });

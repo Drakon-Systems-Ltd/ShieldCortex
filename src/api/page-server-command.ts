@@ -43,6 +43,8 @@ export function pageServerCommand(
       HOST_CHECK_URL,
       path.join(dashboardDir, 'node_modules', 'next', 'dist', 'bin', 'next'),
       'start',
+      '-H',
+      '127.0.0.1',
       '-p',
       port,
     ],
