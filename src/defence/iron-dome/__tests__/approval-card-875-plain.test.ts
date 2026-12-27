@@ -30,7 +30,7 @@ describe('#875 — a card always says what is understood', () => {
     ['a delete beside a script', `node -e 'go()'; ${['r', 'm'].join('')} -r ./build`, ['file-delete'], "Run a JavaScript script (1 line), delete files. Can't tell what the script does"],
     ['a protected folder', 'echo $(cat ~/.ssh/config)', ['touch-sensitive-path'], "Run a shell command. Can't tell how it uses files in your SSH folder"],
     ['a detected change', `echo "$X" > ${OC}`, GUARD, "Change OpenClaw's settings. Can't tell what the rest does"],
-    ['no loop where there is none', `sed -i s/a/b/ ${OC} && echo $(date)`, GUARD, "Change OpenClaw's settings. Can't tell what the rest does: parts are only known when it runs"],
+    ['no loop where there is none', `sed -i s/a/b/ ${OC} && echo $(date)`, GUARD, "Change OpenClaw's settings. Can't tell what the rest does"],
     ['a step it cannot name', `cat ${OC}; mytool --all "$X"`, GUARD, "Read or list files and more. Can't tell if it changes OpenClaw's settings"],
     ['a backup copy', `cp ${OC} ${OC}.bak; echo "$X"`, GUARD, "Move or copy files. Can't tell if it changes OpenClaw's settings"],
     ['a status check', `cat ${OC}; systemctl status demo "$X"`, GUARD, "Read or list files and more. Can't tell if it changes OpenClaw's settings"],

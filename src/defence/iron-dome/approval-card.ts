@@ -3152,8 +3152,7 @@ function scriptOnlyNamesReads(text: string): boolean {
  * settings file. A list of what IS known, never of what looks bad: every step
  * reads, prints or loops, or is an inline script built from `READING_WORDS`,
  * and with the settings names blanked out the guard raises none of those
- * signals. Anything else keeps the stronger reason. It proves nothing about
- * the command, so the card still says it can't tell.
+ * signals. Anything else keeps the stronger reason. It is no proof, so the card still says it can't tell.
  */
 function onlyMentionsControl(command: string): boolean {
   try {
@@ -3233,8 +3232,7 @@ function stepChangesControl(seg: Segment, u: Unwrapped, category: Category | und
  * WHAT for a command `describeShell` will not summarise: the steps that are
  * understood, then the part that is not. Every word is fixed text or a line
  * count, so nothing in the command can put its own words on the card, and it
- * never says that a step is all the command does. Steps are read only up to
- * the first construct after which the parse may no longer match the shell's.
+ * never says that a step is all the command does. Reading stops where the parse may go wrong.
  */
 function explainShell(command: string, known: readonly ShellDoubt[], guardNamedSettings: boolean, max: number): string {
   if (!command.trim()) return 'Run a shell command. ShieldCortex was not given the command';
@@ -3247,10 +3245,12 @@ function explainShell(command: string, known: readonly ShellDoubt[], guardNamedS
   const found = new Set<Category>();
   let script: { language: string; lines: number | null } | null = null;
   let changes: string | null = null;
+  let loops = false;
   let unnamed = false; // A step the card cannot name reads "and more", never nothing.
   for (const seg of segments.slice(0, MAX_STEPS)) {
     if (text.indexOf(seg.raw) >= cut) { unnamed = true; break; }
     if (RESERVED_WORDS.has(seg.words[0] ?? '')) doubts.add('shell-syntax');
+    loops ||= /^(?:for|while|until|select|if|case|\[\[)$/.test(seg.words[0] ?? '');
     const words = [...seg.words];
     while (LEADING_SYNTAX.has(words[0] ?? '')) words.shift();
     const u = unwrap({ ...seg, words });
@@ -3279,6 +3279,7 @@ function explainShell(command: string, known: readonly ShellDoubt[], guardNamedS
   // Every step is understood, but not which one the guard's reasons are about.
   const allKnown = !script && !unnamed && steps.length > 0 && [...doubts].every((d) => d === 'uncovered-signal');
   const rest = allKnown ? 'which step is risky' : script ? (steps.length > 0 ? 'what the script does' : 'what it does') : steps.length > 0 ? 'what the rest does' : 'what it does';
+  if (!loops) doubts.delete('shell-syntax');
   const why = command.length > MAX_COMMAND_CHARS ? 'it is too long' : script ? undefined : DOUBT_REASONS.find(([ids]) => ids.some((d) => doubts.has(d)))?.[1];
   const unknown = settings && !changes
     ? [`Can't tell if it changes ${settings}`]
@@ -3297,9 +3298,7 @@ function explainShell(command: string, known: readonly ShellDoubt[], guardNamedS
 }
 
 /** 256 less the labels, the footer and the shortest WHO, for WHAT and WHY. */
-const EXPLAIN_MIN = 58;
-const EXPLAIN_MAX = 88;
-const EXPLAIN_ROOM = 151;
+const [EXPLAIN_MIN, EXPLAIN_MAX, EXPLAIN_ROOM] = [58, 88, 151];
 /** The room left by the reasons that will be shown. A WHAT over 64 characters
  *  is only promised 64, so a WHY too long to show whole still leaves it that. */
 const explainRoom = (reason: string) => (reason.length <= EXPLAIN_ROOM - EXPLAIN_MIN
@@ -3630,8 +3629,7 @@ export function withholdSecretCardLine(text: unknown): string {
   return text;
 }
 
-/** The one suggestion on every card: fixed, so nothing in a call can change it.
- *  The plugin's `CARD_FOOTER` says the same. */
+/** The one suggestion on every card, always these words. The plugin's `CARD_FOOTER` says the same. */
 const CARD_ADVICE = "Didn't ask for this? Deny it";
 
 function expiryText(ms: number): string {
