@@ -18,6 +18,7 @@ import {
   isLoopbackHost,
   NON_LOOPBACK_ALLOW_ENV,
 } from './bind-policy.js';
+import { allowedHostsFromEnv, HOST_NOT_ALLOWED_MESSAGE, installHostCheck, type HostRefusal } from './host-check.js';
 import { WebSocketServer, WebSocket } from 'ws';
 import { getDatabase, initDatabase, checkpointWal } from '../database/init.js';
 import { MemoryConfig, DEFAULT_CONFIG } from '../memory/types.js';
@@ -266,6 +267,12 @@ function apiAuthoredResponse(err: unknown): ApiErrorResponse | undefined {
   if (typeof error !== 'string' || typeof code !== 'string') return undefined;
   return { status, error, code };
 }
+
+/** What a request under a host name that is not allowed is told. */
+const HOST_NOT_ALLOWED_RESPONSE: HostRefusal = {
+  contentType: 'application/json; charset=utf-8',
+  body: JSON.stringify({ error: HOST_NOT_ALLOWED_MESSAGE, code: 'HOST_NOT_ALLOWED' }),
+};
 
 /** What a caller whose origin is not allowed is told. A literal, deliberately. */
 const CORS_DENIED_RESPONSE: ApiErrorResponse = {
@@ -620,6 +627,9 @@ export function startVisualizationServer(dbPath?: string): void {
   // moot here because the server registers no views.
   app.set('env', 'production');
   const server = createServer(app);
+  // Before every listener of this server, so also before CORS, body parsing,
+  // the routes and upgrades.
+  installHostCheck(server, allowedHostsFromEnv(), HOST_NOT_ALLOWED_RESPONSE);
 
   // Middleware — CORS restricted to localhost by default
   const allowedOrigins = process.env.CORTEX_CORS_ORIGINS
@@ -1220,8 +1230,21 @@ export function startVisualizationServer(dbPath?: string): void {
   const wsHeartbeatInterval = setupWebSocketHeartbeat(wss);
 
   wss.on('connection', (ws: HeartbeatSocket, req) => {
+    // The one error handler of this connection. It comes first, so it is there
+    // whichever way this function is left.
+    let accepted = false;
+    ws.on('error', (error) => {
+      if (!accepted) {
+        try { ws.terminate(); } catch { /* already closed */ }
+        return;
+      }
+      console.error('[WS] Error:', error);
+      clients.delete(ws);
+      try { ws.close(); } catch { /* already closing */ }
+    });
+
     // Validate auth token from query string: ws://localhost:3001/ws/events?token=<token>
-    const url = new URL(req.url ?? '', `http://${req.headers.host}`);
+    const url = new URL(req.url ?? '', 'http://localhost');
     const token = url.searchParams.get('token');
     if (!token || !validateSessionToken(token)) {
       ws.close(4401, 'Unauthorized');
@@ -1241,6 +1264,7 @@ export function startVisualizationServer(dbPath?: string): void {
     ws.on('pong', () => { ws.isAlive = true; });
 
     clients.add(ws);
+    accepted = true;
     console.log(`[WS] Client connected. Total: ${clients.size}`);
 
     // Send initial state. The WS feed renders in the same browser surface as the
@@ -1269,12 +1293,6 @@ export function startVisualizationServer(dbPath?: string): void {
     ws.on('close', () => {
       clients.delete(ws);
       console.log(`[WS] Client disconnected. Total: ${clients.size}`);
-    });
-
-    ws.on('error', (error) => {
-      console.error('[WS] Error:', error);
-      clients.delete(ws);
-      try { ws.close(); } catch { /* already closing */ }
     });
   });
 

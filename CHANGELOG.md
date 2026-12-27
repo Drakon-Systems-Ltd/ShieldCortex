@@ -7,6 +7,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.32.2] - 2026-12-27
+
+Patch release on 5.32.1: the local dashboard answers only under local host names and the names you add. If you open it under another name, for example through a proxy, see Changed before you upgrade. No database schema change. Other standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
+
+### Changed
+- **The local dashboard now by default only answers under the names localhost, 127.0.0.1 and [::1].** If requests reach it under another name, for example through a proxy that passes on the name you typed, add that name to `SHIELDCORTEX_ALLOWED_HOSTS` and restart the dashboard. An SSH tunnel to localhost works as before. This covers the dashboard page and the local API. Use exact names, separated by commas, without a scheme, port, path or wildcard. If one entry is not a plain host name, the whole list is ignored and the start log says so. An API that listens on a network address answers as before.
+- When started from a source checkout with `shieldcortex dashboard`, or with `npm run start` in `dashboard/`, the dashboard page listens on 127.0.0.1.
+
+### Fixed
+- **The local API handles malformed connection requests more robustly.**
+
 ## [5.32.1] - 2026-12-27
 
 Patch release on 5.32.0: damaged tags on a stored memory no longer make `recall` fail. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
