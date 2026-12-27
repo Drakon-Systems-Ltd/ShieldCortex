@@ -4,7 +4,8 @@
  * Starts the real page server with the command `startDashboard()` uses, and with
  * `npm run start` in dashboard/, on a free port. This needs the dashboard build.
  * Without it these cases are skipped and the suite says so; host-check.test.ts
- * covers the same check in front of a plain HTTP server.
+ * covers the same check in front of a plain HTTP server. With
+ * SHIELDCORTEX_TEST_REQUIRE_DASHBOARD_BUILD=1 a missing build fails the suite.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
@@ -31,6 +32,7 @@ const STANDALONE = join(DASHBOARD, '.next', 'standalone', 'dashboard');
 const built = existsSync(join(STANDALONE, 'server.js')) && existsSync(join(STANDALONE, '.next', 'static', 'chunks'));
 const sourceBuilt = existsSync(join(DASHBOARD, '.next', 'BUILD_ID')) && existsSync(join(DASHBOARD, 'node_modules', 'next'));
 const MISSING = ' [SKIPPED: the dashboard build is missing, run "npm run build:dashboard"]';
+const buildRequired = process.env.SHIELDCORTEX_TEST_REQUIRE_DASHBOARD_BUILD === '1';
 const describeBuilt = built ? describe : describe.skip;
 const describeSourceBuilt = sourceBuilt ? describe : describe.skip;
 
@@ -106,6 +108,12 @@ function expectRefused(answer: RawAnswer, name: string, method = 'GET'): void {
   expect(answer.head).not.toMatch(/^(access-control-|location:)/im);
   expect(answer.head + answer.body).not.toContain(name);
   expect(answer.body).toBe(method === 'HEAD' ? '' : REFUSAL);
+}
+
+if (buildRequired) {
+  it('finds the dashboard build', () => {
+    expect({ built, sourceBuilt }).toEqual({ built: true, sourceBuilt: true });
+  });
 }
 
 describeBuilt(`dashboard page server${built ? '' : MISSING}`, () => {

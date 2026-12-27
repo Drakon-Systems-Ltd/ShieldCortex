@@ -159,12 +159,16 @@ describe('malformed connection requests while other connections are open', () =>
     const others = Array.from({ length: WS_MAX_CONNECTIONS }, () => open(server, EVENTS));
     const full = `Client connected. Total: ${WS_MAX_CONNECTIONS}`;
     expect(await until(() => server.log().slice(before).includes(full))).toBe(true);
-    expect(others.filter((other) => other.status() !== 101 || other.closed())).toEqual([]);
+    // The log and the answers arrive on different streams.
+    expect(await until(() => others.every((other) => other.status() === 101))).toBe(true);
+    expect(others.filter((other) => other.closed())).toEqual([]);
   }, 60_000);
   afterEach(async () => {
     const before = server.log().length;
     closeSockets();
-    if (server.running()) await until(() => server.log().slice(before).includes('Client disconnected. Total: 0'));
+    if (server.running()) {
+      expect(await until(() => server.log().slice(before).includes('Client disconnected. Total: 0'))).toBe(true);
+    }
   });
   afterAll(stopApi);
 

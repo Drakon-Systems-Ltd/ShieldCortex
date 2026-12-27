@@ -178,6 +178,7 @@ jobs:
         run: node scripts/run-jest.mjs src/api/__tests__/host-check-page-server.test.ts
         env:
           SHIELDCORTEX_SKIP_TEST_BUILD: '1'
+          SHIELDCORTEX_TEST_REQUIRE_DASHBOARD_BUILD: '1'
 
       - name: Lint dashboard
         run: cd dashboard && npm run lint
