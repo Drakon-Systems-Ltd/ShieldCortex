@@ -53,12 +53,12 @@ SHIELDCORTEX_ALLOWED_HOSTS=dash.example,my-box shieldcortex dashboard
 Use exact names, separated by commas, without a scheme, port, path or wildcard. A name does not include its subdomains. If one entry is not a plain host name, the whole list is ignored and the start log says so.
 
 - **SSH tunnel to localhost:** nothing to do.
-- **What to add:** only names that a request to 127.0.0.1 really arrives with. The list decides which names are answered. It does not make the page or the API reachable from another machine or a container.
+- **What to add:** only names that requests really arrive with at the page, or at an API on a loopback address. A name you type can be changed by a proxy on the way. The list decides which names are answered. It does not make the page or the API reachable from another machine or a container.
 - **Proxy:** a proxy that passes on the name you typed needs that name in the list. A proxy that sends `localhost` or `127.0.0.1` needs nothing.
-- **Container:** if your set-up forwards a container's requests to 127.0.0.1 on the host, and they arrive with a name such as `host.docker.internal`, add that name.
-- **`CORTEX_CORS_ORIGINS`** is a different setting: it lists the page addresses, with scheme and port, from which a browser may call the API. If you open the page under another address, set it for the API. Whether you also need the list above depends on the name your proxy sends.
+- **Container:** if your set-up forwards a container's requests to a loopback address on the host, and they arrive with a name such as `host.docker.internal`, add that name.
+- **`CORTEX_CORS_ORIGINS`** is a different setting: it lists the page addresses, with scheme and port, from which a browser may call the API. Set it only if the API receives a browser origin that it doesn't already allow. The setting replaces the built-in origins, so include every one you still use, for example `http://localhost:3030`.
 - **API that listens on a network address** (set with `SHIELDCORTEX_HOST` and `SHIELDCORTEX_ALLOW_NON_LOOPBACK=1`): answers as before.
-- **Background service:** it does not see the settings of your shell. On Linux, run `systemctl --user edit shieldcortex-dashboard.service`, add `[Service]` and `Environment=SHIELDCORTEX_ALLOWED_HOSTS=dash.example`, and restart the service. On macOS, add it to `EnvironmentVariables` in `~/Library/LaunchAgents/com.shieldcortex.dashboard.plist` and load the file again; `service install` and `service repair` write that file new, so add it again afterwards.
+- **Background service:** it does not see the settings of your shell. On Linux, run `systemctl --user edit shieldcortex-dashboard.service`, add `[Service]` and `Environment=SHIELDCORTEX_ALLOWED_HOSTS=dash.example`, and restart the service. On macOS, add it to `EnvironmentVariables` in `~/Library/LaunchAgents/com.shieldcortex.dashboard.plist` then unload the file and load it again; `service install` and `service repair` write that file new, so add it again afterwards.
 - **`npm run start` in `dashboard/`** (source checkout): run `npm run build` in the project folder first.
 
 ### Updating by hand
