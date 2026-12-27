@@ -61,6 +61,7 @@ import { checkAccess } from '../defence/trust/access-control.js';
 import { guardReadMemories, guardReadRows } from '../defence/trust/read-guard.js';
 import type { DefenceSource } from '../defence/types.js';
 import { reinforceFromSearch } from './lifecycle.js';
+import { storedTagsSql } from './stored-tags.js';
 // Cyclic import — see header. rowToMemory and logAccessDenial live in store.ts;
 // both are only invoked inside function bodies below, never at module load.
 import { rowToMemory, logAccessDenial } from './store.js';
@@ -74,19 +75,14 @@ let searchCount = 0;
 const VECTOR_CANDIDATES = 200;
 
 /**
- * The stored tags for the vector step: none when they are not JSON. That step
- * reads rows that have nothing to do with the query, so one that cannot be read
- * must not end it.
- */
-const VECTOR_TAGS = "CASE WHEN json_valid(m.tags) THEN m.tags ELSE '[]' END";
-
-/**
  * The filters of a search as SQL conditions on `memories m`, each with its
  * leading AND. The text search and the vector step of `recallWithEmbeddings`
  * both use it. `includeDecayed` is not here: that rule needs the current time,
- * see `isAboveDecayThreshold`. `tags` is the SQL for the stored tags of a row.
+ * see `isAboveDecayThreshold`. A row whose stored tags are damaged must not end
+ * a search, so the tag filter reads them through `storedTagsSql`. `db` is the
+ * connection that runs the query.
  */
-function filterConditions(options: SearchOptions, tags = 'm.tags'): { sql: string; params: unknown[] } {
+function filterConditions(db: ReturnType<typeof getDatabase>, options: SearchOptions): { sql: string; params: unknown[] } {
   const includeGlobal = options.includeGlobal ?? true;
   let sql = '';
   const params: unknown[] = [];
@@ -120,7 +116,7 @@ function filterConditions(options: SearchOptions, tags = 'm.tags'): { sql: strin
   if (options.tags && options.tags.length > 0) {
     const tagPlaceholders = options.tags.map(() => '?').join(',');
     sql += ` AND EXISTS (
-      SELECT 1 FROM json_each(${tags})
+      SELECT 1 FROM json_each(${storedTagsSql(db, 'm.tags')})
       WHERE json_each.value IN (${tagPlaceholders})
     )`;
     params.push(...options.tags);
@@ -185,7 +181,7 @@ async function searchMemoriesInternal(
     sql = `SELECT *, 0 as rank FROM memories m WHERE 1=1`;
   }
 
-  const filters = filterConditions(options);
+  const filters = filterConditions(db, options);
   sql += filters.sql;
   params.push(...filters.params);
 
@@ -643,7 +639,7 @@ function vectorCandidates(
   source: DefenceSource | undefined,
 ): Array<{ id: number }> {
   const db = getDatabase();
-  const { sql, params } = filterConditions(filters, VECTOR_TAGS);
+  const { sql, params } = filterConditions(db, filters);
   // Prefilter the candidate pool on the persisted decayed score (COALESCE to raw
   // salience for rows not yet scored — see the FTS prefilter above for the NULL
   // rationale).
@@ -773,7 +769,7 @@ export async function recallWithEmbeddings(
     if (hitIds.length > 0) {
       const placeholders = hitIds.map(() => '?').join(',');
       const rowsById = new Map<number, Record<string, unknown>>();
-      const conditions = filters ? filterConditions(filters, VECTOR_TAGS) : { sql: '', params: [] };
+      const conditions = filters ? filterConditions(db, filters) : { sql: '', params: [] };
       let fetched = db.prepare(
         `SELECT * FROM memories${filters ? ' m' : ''} WHERE id IN (${placeholders})${conditions.sql}`,
       ).all(...hitIds, ...conditions.params) as Record<string, unknown>[];

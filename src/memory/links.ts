@@ -18,6 +18,7 @@ import type { Memory } from './types.js';
 import { jaccardSimilarity } from './similarity.js';
 import { escapeFts5Query } from './fts.js';
 import { getMemoryById, rowToMemory } from './store.js';
+import { parseStoredTags, storedTagsSql } from './stored-tags.js';
 
 export type RelationshipType = 'references' | 'extends' | 'contradicts' | 'related';
 
@@ -165,14 +166,14 @@ function detectTagLinks(
     const tagPlaceholders = memory.tags.map(() => '?').join(',');
     const tagMatches = db.prepare(`
       SELECT DISTINCT m.id, m.tags
-      FROM memories m, json_each(m.tags)
+      FROM memories m, json_each(${storedTagsSql(db, 'm.tags')})
       WHERE json_each.value IN (${tagPlaceholders})
         AND m.id != ?
       LIMIT ?
     `).all(...memory.tags, memory.id, maxResults) as { id: number; tags: string }[];
 
     for (const match of tagMatches) {
-      const matchTags = JSON.parse(match.tags) as string[];
+      const matchTags = parseStoredTags(match.tags);
       const sharedCount = memory.tags.filter((t) => matchTags.includes(t)).length;
       const strength = Math.min(0.9, 0.3 + (sharedCount * 0.2));
       results.push({ targetId: match.id, relationship: 'related', strength });
