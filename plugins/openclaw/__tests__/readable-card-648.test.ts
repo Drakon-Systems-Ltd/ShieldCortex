@@ -100,7 +100,7 @@ describe('#648 — OpenClaw card through the real plugin hook', () => {
     expect(parts[1]).toMatch(/^Why: touches a sensitive file/);
     expect(parts[1]).not.toMatch(/more reason/);
     // r5 R1: WHO gives way before WHY; the session tag survives the clip.
-    expect(parts[2]).toMatch(/^Who: OpenClaw agent .*#[0-9a-f]{8}$/);
+    expect(parts[2]).toMatch(/^Who: Agent "main" .*#[0-9a-f]{8}$/);
     expect(result?.requireApproval?.description.length).toBeLessThanOrEqual(256);
   });
 
@@ -307,7 +307,7 @@ describe('#648 r5 — the bounded OpenClaw card: hostname pinned, WHO gives way 
       const description = __buildTypedApprovalRequestForTest(formatActionGuardPrompt('exec', v, {}, summary), { card }).description;
       expect(description.length).toBeLessThanOrEqual(256);
       expect(card.why).toBe('sends data off this machine; touches a sensitive file (keys, passwords or credentials)');
-      expect(card.what === "Contact another machine and more. Can't tell which part is risky" || /^Send a file \(".+"\) to example\.(?:com|org)$/.test(card.what)).toBe(true);
+      expect(card.what === "Contact another machine and more. Can't tell which step is risky" || /^Send a file \(".+"\) to example\.(?:com|org)$/.test(card.what)).toBe(true);
     }
   });
 

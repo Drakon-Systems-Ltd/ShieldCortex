@@ -34,11 +34,15 @@ describe('#875 — a card always says what is understood', () => {
     ['a protected folder', 'echo $(cat ~/.ssh/config)', ['touch-sensitive-path'], "Run a shell command. Can't tell how it uses files in your SSH folder"],
     ['a detected change', `echo "$X" > ${OC}`, GUARD, "Change OpenClaw's settings. Can't tell what the rest does"],
     ['a step it cannot name', `cat ${OC}; mytool --all "$X"`, GUARD, "Read or list files and more. Can't tell if it changes OpenClaw's settings"],
+    ['a backup copy', `cp ${OC} ${OC}.bak; echo "$X"`, GUARD, "Move or copy files. Can't tell if it changes OpenClaw's settings"],
+    ['a status check', `cat ${OC}; systemctl status demo "$X"`, GUARD, "Read or list files and more. Can't tell if it changes OpenClaw's settings"],
+    ['two reasons that just fit', "echo a >> ~/.bashrc; source ~/.bashrc", ['modify-shell-startup', 'opaque-script-invocation'], "Change files and more. Can't tell what the rest does"],
     ['no command at all', '', [], 'Run a shell command. ShieldCortex was not given the command'],
   ];
   it.each(CASES)('%s', (_name, command, signals, what) => {
     const c = card(command, signals);
     expect(c.action).toBe(what);
+    expect(plainApprovalCard(c)!.why).toBe(c.reason);
     for (const text of layouts(c)) {
       expect(text.length).toBeLessThanOrEqual(256);
       expect(text).toContain(what);
@@ -75,6 +79,17 @@ describe('#875 — the reason names what was matched', () => {
   it.each([
     ['a redirect', `echo "$X" > ${OC}`],
     ['an in-place edit', `sed -i s/a/b/ ${OC}`],
+    ['an in-place edit through a name', `F=${OC}; sed -i s/a/b/ "$F"`],
+    ['an option after the file', `sed s/a/b/ ${OC} -i`],
+    ['a download onto it', `curl -o ${OC} https://example.com/a.json`],
+    ['an editor', `code ${OC}`],
+    ['a formatter that writes', `python3 -m json.tool ./a.json ${OC}`],
+    ['escaped quotes', `python3 -c "open(\\"${OC}\\", \\"w\\").close()"`],
+    ['a delete call', `node -e 'require("fs").rmSync("${OC}")'`],
+    ['a call under another name', `python3 -c 'from shutil import rmtree as read; read("${OC}")'`],
+    ['a Ruby script', `ruby -e 'puts File.read("${OC}")'`],
+    ['a program it does not know', `cat ${OC} | mytool`],
+    ['a stopped guard', `cat ${OC}; pkill -f shieldcortex`],
     ['a file opened for writing', heredoc(`f = open("${OC}", "w")`, 'f.close()')],
     ['a write call', `node -e 'require("fs").writeFileSync("${OC}", "")'`],
     ['a copy onto it', `cp ./new.json ${OC}`],

@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Clearer approval card wording.** When ShieldCortex cannot fully summarise a command, the card says which steps it understands and what it can't tell. A command that only mentions the settings that control ShieldCortex is described that way; a detected change keeps the stronger wording. Which calls raise a card does not change. (#875, #815)
+
 ## [5.32.0] - 2026-12-26
 
 Minor release on 5.31.3: with Action Guard on, some calls may be asked about, denied or blocked where they were not before. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.

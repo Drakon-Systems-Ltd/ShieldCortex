@@ -1656,7 +1656,8 @@ export function plainApprovalCard(card: ApprovalCardText | undefined): PlainAppr
   }
   // #875: WHO also gives way to a WHAT that would otherwise be cut.
   const missing = Math.min(120, flattenPromptField(card.action).length) - (256 - (fixed + why.length + who.length));
-  if (missing > 0) who = clipCardLine(card.who, Math.max(WHO_FLOOR, who.length - missing));
+  // Its filler words go before any part of a name.
+  if (missing > 0) who = clipCardLine(String(card.who).replace(/^OpenClaw agent "/, 'Agent "').replace(' chat #', ' #'), Math.max(WHO_FLOOR, who.length - missing));
   const room = Math.max(40, Math.min(120, 256 - (fixed + why.length + who.length)));
   return { what: clipCardLine(card.action, room), why, who, footer: CARD_FOOTER };
 }
