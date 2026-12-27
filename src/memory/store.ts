@@ -94,6 +94,7 @@ import { scoreSource } from '../defence/trust/source-scorer.js';
 import { logAudit, createContentHash, createAuditContentHash, attestedFlag } from '../defence/audit/logger.js';
 import { dispatchWebhook } from '../events/webhooks.js';
 import { safeJsonParse } from './fts.js';
+import { parseStoredTags, storedTagsForEdit, storedTagsForMerge } from './stored-tags.js';
 // Internal use of the link API. links.ts also imports from store.ts (getMemoryById,
 // rowToMemory) — the cycle is safe because both directions only invoke the imported
 // symbols inside function bodies, never at module load. ESM live bindings handle it.
@@ -296,7 +297,7 @@ export function rowToMemory(row: Record<string, unknown>): Memory {
     title: row.title as string,
     content: row.content as string,
     project: row.project as string | undefined,
-    tags: safeJsonParse(row.tags as string, []),
+    tags: parseStoredTags(row.tags),
     salience: row.salience as number,
     accessCount: row.access_count as number,
     lastAccessed: new Date(row.last_accessed as string),
@@ -1557,9 +1558,6 @@ function refreshEmbeddingAsync(memoryId: number, title: string, content: string)
 }
 
 /**
- * Update a memory
- */
-/**
  * Provenance for triples re-extracted on an update/merge (Phase E). Uses the
  * memory's own stored source/trust, always treated as unattested — the update
  * re-scan runs unattributed, so writer_trust is conservatively capped. Returns
@@ -1570,16 +1568,18 @@ function updateProvenance(memory: Memory): TripleProvenance | undefined {
   return { writerSource: memory.source, writerTrust: memory.trustScore, attested: false };
 }
 
-export function updateMemory(
-  id: number,
-  updates: Partial<MemoryInput>,
-  /** SCN-010 M3: the MCP remember dedupe branch passes the agent admission flag. */
-  options?: { memoryAdmission?: MemoryAdmission },
-): Memory | null {
-  const db = getDatabase();
-  const existing = getMemoryById(id);
-  if (!existing) return null;
+/** The `tags` column as it is stored, for a write that keeps the tags. */
+function storedTagsColumn(db: ReturnType<typeof getDatabase>, id: number): unknown {
+  return db.prepare('SELECT tags FROM memories WHERE id = ?').pluck().get(id);
+}
 
+/** The defence scan of an edit. Throws when the edit is refused. */
+function scanUpdate(
+  db: ReturnType<typeof getDatabase>,
+  existing: Memory,
+  updates: Partial<MemoryInput>,
+  options?: { memoryAdmission?: MemoryAdmission },
+): void {
   // DEFENCE: re-scan when content/title changes — the UPDATE path is otherwise
   // an unscanned write (reachable via remember-dedup + the dashboard PATCH).
   // Mirror mergeMemories: fail closed on a non-ALLOW verdict so a poison content
@@ -1588,7 +1588,7 @@ export function updateMemory(
     const scanContent = updates.content !== undefined ? updates.content : existing.content;
     const scanTitle = updates.title !== undefined ? updates.title : existing.title;
     const defenceResult = runDefencePipeline(scanContent, scanTitle, UNATTRIBUTED_SOURCE, undefined, existing.project ?? undefined, {
-      redactionSiblings: { tags: updates.tags ?? existing.tags, metadata: updates.metadata ?? existing.metadata },
+      redactionSiblings: { tags: updates.tags ?? storedTagsForEdit(storedTagsColumn(db, existing.id)).seen, metadata: updates.metadata ?? existing.metadata },
       // This scan sends no quarantined text.
       quarantineSync: { mayBeSent: false },
       ...(options?.memoryAdmission ? { memoryAdmission: options.memoryAdmission } : {}),
@@ -1597,7 +1597,28 @@ export function updateMemory(
       throw new MemoryBlockedError(defenceResult.firewall.reason);
     }
   }
+}
 
+/** True when an edit touches a field that the redaction looks at. */
+const editsRedactedField = (updates: Partial<MemoryInput>): boolean =>
+  updates.content !== undefined || updates.title !== undefined || updates.tags !== undefined || updates.metadata !== undefined;
+
+/**
+ * Redact and write an edit. Runs in one transaction. For an edit that is redacted,
+ * `existing` is the memory as it was read in that transaction, so that the
+ * redaction sees the row that is written. Returns the updates as they were
+ * written, or null when there was nothing to write.
+ */
+function writeUpdate(
+  db: ReturnType<typeof getDatabase>,
+  existing: Memory,
+  updates: Partial<MemoryInput>,
+): {
+  updates: Partial<MemoryInput>;
+  outboxRecord: import('../cloud/memory-sync.js').SyncedMemoryRecord | null;
+  outboxKey: string | null;
+} | null {
+  const id = existing.id;
   const fields: string[] = [];
   const values: unknown[] = [];
 
@@ -1606,11 +1627,12 @@ export function updateMemory(
   // of every submitted text field — a repeat of an already-redacted input must
   // not fall through as raw text. Untouched fields are rewritten only when
   // redaction changes them (legacy plaintext, or contacts next to a new identifier).
-  if (updates.content !== undefined || updates.title !== undefined || updates.tags !== undefined || updates.metadata !== undefined) {
+  if (editsRedactedField(updates)) {
+    const stored = storedTagsForEdit(storedTagsColumn(db, id));
     const effective = {
       title: updates.title ?? existing.title,
       content: updates.content ?? existing.content,
-      tags: updates.tags ?? existing.tags,
+      tags: updates.tags ?? stored.seen,
       metadata: updates.metadata ?? existing.metadata,
     };
     const redaction = redactForPersistence(effective);
@@ -1620,7 +1642,9 @@ export function updateMemory(
         ...updates,
         ...(updates.title !== undefined || redaction.fields.title !== existing.title ? { title: redaction.fields.title } : {}),
         ...(updates.content !== undefined || redaction.fields.content !== existing.content ? { content: redaction.fields.content } : {}),
-        ...(updates.tags !== undefined || changed(redaction.fields.tags, existing.tags) ? { tags: redaction.fields.tags } : {}),
+        ...(updates.tags !== undefined || changed(redaction.fields.tags, stored.seen)
+          ? { tags: updates.tags ? redaction.fields.tags as string[] : stored.toStore(redaction.fields.tags) }
+          : {}),
         ...(updates.metadata !== undefined || changed(redaction.fields.metadata, existing.metadata) ? { metadata: redaction.fields.metadata } : {}),
       };
       // Never let the row sit below CONFIDENTIAL while it names an identifier.
@@ -1727,8 +1751,7 @@ export function updateMemory(
   // mirroring addMemory's fire-and-forget embedding write. Cleared-but-not-yet-
   // recomputed rows are simply absent from vector recall until the recompute
   // lands (FTS still covers them); a stale match is the unacceptable outcome.
-  const embeddedTextChanged = updates.title !== undefined || updates.content !== undefined;
-  if (embeddedTextChanged) {
+  if (updates.title !== undefined || updates.content !== undefined) {
     fields.push('embedding = NULL');
   }
 
@@ -1746,23 +1769,56 @@ export function updateMemory(
     values.push(classifyContentForm(updates.content));
   }
 
-  if (fields.length === 0) return existing;
+  if (fields.length === 0) return null;
 
   values.push(id);
   // #409 — UPDATE + memory outbox in one transaction.
-  let updateOutboxRecord: import('../cloud/memory-sync.js').SyncedMemoryRecord | null = null;
-  let updateOutboxKey: string | null = null;
-  db.transaction(() => {
-    db.prepare(`UPDATE memories SET ${fields.join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(...values);
-    if (isFeatureEnabled('cloud_sync')) {
-      updateOutboxRecord = cloudMemorySync().buildMemoryUpsertOutboxRecord(id);
-      if (updateOutboxRecord) {
-        updateOutboxKey = cloudMemorySync().writeMemorySyncOutbox(updateOutboxRecord, { op: 'upsert', db }).deliveryKey;
-      }
+  db.prepare(`UPDATE memories SET ${fields.join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(...values);
+  let outboxRecord: import('../cloud/memory-sync.js').SyncedMemoryRecord | null = null;
+  let outboxKey: string | null = null;
+  if (isFeatureEnabled('cloud_sync')) {
+    outboxRecord = cloudMemorySync().buildMemoryUpsertOutboxRecord(id);
+    if (outboxRecord) {
+      outboxKey = cloudMemorySync().writeMemorySyncOutbox(outboxRecord, { op: 'upsert', db }).deliveryKey;
     }
-  })();
+  }
+  return { updates, outboxRecord, outboxKey };
+}
 
-  const updatedMemory = getMemoryById(id)!;
+/**
+ * Update a memory
+ */
+export function updateMemory(
+  id: number,
+  requested: Partial<MemoryInput>,
+  /** SCN-010 M3: the MCP remember dedupe branch passes the agent admission flag. */
+  options?: { memoryAdmission?: MemoryAdmission },
+): Memory | null {
+  const db = getDatabase();
+  const existing = getMemoryById(id);
+  if (!existing) return null;
+
+  scanUpdate(db, existing, requested, options);
+
+  // A write that reads first takes the write lock before it reads, so it waits
+  // for another writer as a plain UPDATE does. It then works on the memory as it
+  // is after that wait: another connection may have changed or removed it.
+  // Any other edit writes only what the caller sent, and has to start with its
+  // UPDATE: with a read before it, it fails beside another writer and does not wait.
+  const readsFirst = editsRedactedField(requested);
+  const write = db.transaction(() => {
+    const current = readsFirst ? getMemoryById(id) : existing;
+    return current && writeUpdate(db, current, requested);
+  });
+  const written = readsFirst ? write.immediate() : write();
+  // Nothing to write, or the memory is gone.
+  if (!written) return getMemoryById(id);
+  const { updates, outboxRecord, outboxKey } = written;
+
+  const embeddedTextChanged = updates.title !== undefined || updates.content !== undefined;
+  const updatedMemory = getMemoryById(id);
+  // The UPDATE found no row, or the memory was removed right after it.
+  if (!updatedMemory) return null;
 
   if (embeddedTextChanged) {
     refreshEmbeddingAsync(updatedMemory.id, updatedMemory.title, updatedMemory.content);
@@ -1819,8 +1875,8 @@ export function updateMemory(
   persistEvent('memory_updated', { memory: updatedMemory });
 
   if (isFeatureEnabled('cloud_sync')) {
-    if (updateOutboxRecord) {
-      cloudMemorySync().dispatchMemoryOutboxBestEffort(updateOutboxRecord, updateOutboxKey ?? undefined);
+    if (outboxRecord) {
+      cloudMemorySync().dispatchMemoryOutboxBestEffort(outboxRecord, outboxKey ?? undefined);
     } else {
       syncMemoryUpsertToCloud(updatedMemory);
     }
@@ -1859,6 +1915,7 @@ export function mergeMemories(
     const removed = getMemoryById(removedId);
 
     if (!kept || !removed) return null;
+    const storedTags = storedTagsForMerge(storedTagsColumn(db, keptId), storedTagsColumn(db, removedId));
 
     const mergedSnippets = uniqueSentencesFrom(removed.content, kept.content);
     const rawMergedContent = mergedSnippets.length > 0
@@ -1885,7 +1942,7 @@ export function mergeMemories(
         // #510: everything the merged row will carry beside its content, so the
         // audit hash is taken over the text the row stores.
         redactionSiblings: {
-          tags: [...(kept.tags ?? []), ...(removed.tags ?? [])],
+          tags: storedTags.seen,
           metadata: { ...kept.metadata, mergedFrom: [removed.title] },
         },
         // This scan sends no quarantined text.
@@ -1896,7 +1953,6 @@ export function mergeMemories(
       throw new MemoryBlockedError(defenceResult.firewall.reason);
     }
 
-    const rawMergedTags = Array.from(new Set([...(kept.tags ?? []), ...(removed.tags ?? [])]));
     const mergedFrom = Array.isArray(kept.metadata?.mergedFrom)
       ? [...kept.metadata.mergedFrom as unknown[]]
       : [];
@@ -1912,7 +1968,7 @@ export function mergeMemories(
     const mergeRedaction = redactForPersistence({
       title: kept.title,
       content: rawMergedContent,
-      tags: rawMergedTags,
+      tags: storedTags.seen,
       metadata: {
         ...kept.metadata,
         mergedFrom,
@@ -1921,7 +1977,7 @@ export function mergeMemories(
     });
     const mergedTitle = mergeRedaction.fields.title;
     const mergedContent = mergeRedaction.fields.content;
-    const mergedTags = mergeRedaction.fields.tags;
+    const mergedTags = storedTags.toStore(mergeRedaction.fields.tags);
     const mergedMetadata = mergeRedaction.fields.metadata;
 
     const mergedStatus: MemoryStatus =

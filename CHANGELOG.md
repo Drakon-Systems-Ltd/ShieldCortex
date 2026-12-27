@@ -7,6 +7,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.32.1] - 2026-12-27
+
+Patch release on 5.32.0: damaged tags on a stored memory no longer make `recall` fail. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
+
+### Fixed
+- **Damaged tags no longer make `recall` fail.** The tags of a memory are stored as a JSON list of text. If the stored value was something else, a recall could fail. Now the text entries of a list count, and anything else counts as no tags. The tag filter and the links by tag may still miss a tag with broken characters in it, as before. A new memory also gets its links by tag when another memory has damaged tags. The upgrade does not rewrite stored memories.
+- **`shieldcortex memories migrate-legacy` leaves damaged tags out.** Tags that can be read are kept, and the command says how many memories had damaged tags. The memories in the old database are not changed.
+- **The automatic clean-up of duplicate memories no longer stops at a memory with damaged tags.**
+
 ## [5.32.0] - 2026-12-26
 
 Minor release on 5.31.3: with Action Guard on, some calls may be asked about, denied or blocked where they were not before. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
