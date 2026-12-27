@@ -42,6 +42,25 @@ shieldcortex config --dashboard-update-check false   # writes "dashboardUpdateCh
 
 or set `SHIELDCORTEX_SKIP_UPDATE_CHECK=1` for the dashboard/API process. The dashboard then reports the check as off instead of looking up a newer release; installed and running versions are still shown. This turns off that one lookup only. It is not an offline mode: `shieldcortex update`, the dashboard's Update button, cloud sync and other features that use the network behave as before.
 
+### Dashboard host names
+
+From 5.32.2, the local dashboard page (port 3030) and its API (port 3001) answer by default under `localhost`, `127.0.0.1` and `[::1]`. These are names in a request, not addresses to listen on: the page listens on 127.0.0.1. Any other name gets a 403 answer that names the setting below. To add names, set them where the dashboard is started, then restart it. `shieldcortex dashboard` uses an API that is already running, so restart that one too:
+
+```bash
+SHIELDCORTEX_ALLOWED_HOSTS=dash.example,my-box shieldcortex dashboard
+```
+
+Use exact names, separated by commas, without a scheme, port, path or wildcard. A name does not include its subdomains. If one entry is not a plain host name, the whole list is ignored and the start log says so.
+
+- **SSH tunnel to localhost:** nothing to do.
+- **What to add:** only names that requests really arrive with at the page, or at an API on a loopback address. A name you type can be changed by a proxy on the way. The list decides which names are answered. It does not make the page or the API reachable from another machine or a container.
+- **Proxy:** a proxy that passes on the name you typed needs that name in the list. A proxy that sends `localhost` or `127.0.0.1` needs nothing.
+- **Container:** if your set-up forwards a container's requests to a loopback address on the host, and they arrive with a name such as `host.docker.internal`, add that name.
+- **`CORTEX_CORS_ORIGINS`** is a different setting: it lists the page addresses, with scheme and port, from which a browser may call the API. Set it only if the API receives a browser origin that it doesn't already allow. The setting replaces the built-in origins, so include every one you still use, for example `http://localhost:3030`.
+- **API that listens on a network address** (set with `SHIELDCORTEX_HOST` and `SHIELDCORTEX_ALLOW_NON_LOOPBACK=1`): answers as before.
+- **Background service:** it does not see the settings of your shell. On Linux, run `systemctl --user edit shieldcortex-dashboard.service`, add `[Service]` and `Environment=SHIELDCORTEX_ALLOWED_HOSTS=dash.example`, and restart the service. On macOS, add it to `EnvironmentVariables` in `~/Library/LaunchAgents/com.shieldcortex.dashboard.plist` then unload the file and load it again; `service install` and `service repair` write that file new, so add it again afterwards.
+- **`npm run start` in `dashboard/`** (source checkout): run `npm run build` in the project folder first.
+
 ### Updating by hand
 
 1. **Package** — `npm install -g shieldcortex@latest`. On a box with an earlier OpenClaw hook or plugin, npm's postinstall refreshes it and can restart the gateway (see Restart controls). How it decides what to refresh: [install-time refresh](openclaw-integration.md#install-time-refresh-postinstall).

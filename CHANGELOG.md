@@ -10,6 +10,26 @@ All notable changes to this project will be documented in this file.
 ### Changed
 - **Clearer approval card wording.** When ShieldCortex cannot fully summarise a command, the card says which steps it understands and what it can't tell. A command that only mentions the settings that control ShieldCortex is described that way; a detected change keeps the stronger wording. Which calls raise a card does not change. (#875, #815)
 
+## [5.32.2] - 2026-12-27
+
+Patch release on 5.32.1: the local dashboard answers only under local host names and the names you add. If you open it under another name, for example through a proxy, see Changed before you upgrade. No database schema change. Other standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
+
+### Changed
+- **The local dashboard now by default only answers under the names localhost, 127.0.0.1 and [::1].** If requests reach it under another name, for example through a proxy that passes on the name you typed, add that name to `SHIELDCORTEX_ALLOWED_HOSTS` and restart the dashboard. An SSH tunnel to localhost works as before. This covers the dashboard page and the local API. Use exact names, separated by commas, without a scheme, port, path or wildcard. If one entry is not a plain host name, the whole list is ignored and the start log says so. An API that listens on a network address answers as before.
+- When started from a source checkout with `shieldcortex dashboard`, or with `npm run start` in `dashboard/`, the dashboard page listens on 127.0.0.1.
+
+### Fixed
+- **The local API handles malformed connection requests more robustly.**
+
+## [5.32.1] - 2026-12-27
+
+Patch release on 5.32.0: damaged tags on a stored memory no longer make `recall` fail. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
+
+### Fixed
+- **Damaged tags no longer make `recall` fail.** The tags of a memory are stored as a JSON list of text. If the stored value was something else, a recall could fail. Now the text entries of a list count, and anything else counts as no tags. The tag filter and the links by tag may still miss a tag with broken characters in it, as before. A new memory also gets its links by tag when another memory has damaged tags. The upgrade does not rewrite stored memories.
+- **`shieldcortex memories migrate-legacy` leaves damaged tags out.** Tags that can be read are kept, and the command says how many memories had damaged tags. The memories in the old database are not changed.
+- **The automatic clean-up of duplicate memories no longer stops at a memory with damaged tags.**
+
 ## [5.32.0] - 2026-12-26
 
 Minor release on 5.31.3: with Action Guard on, some calls may be asked about, denied or blocked where they were not before. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.

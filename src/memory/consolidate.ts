@@ -45,6 +45,7 @@ import {
   linkContradictions,
 } from './contradiction.js';
 import { jaccardSimilarity } from './similarity.js';
+import { isJsonButNoListOrText, storedTagsForMerge } from './stored-tags.js';
 import { hasRedactionToken, redactForPersistence } from '../defence/sensitivity/pii.js';
 
 /**
@@ -392,9 +393,8 @@ export function findDuplicateMemoryPairs(options?: {
 function mergeCurrentTags(keptRow: Record<string, unknown>, removedRow: Record<string, unknown>): string[] {
   // Pair snapshots predate earlier merges in this pass. Both rows may have
   // already absorbed tags that must survive even if their owner is now removed.
-  return redactForPersistence({
-    tags: [...new Set([...rowToMemory(keptRow).tags, ...rowToMemory(removedRow).tags])],
-  }).fields.tags;
+  const tags = storedTagsForMerge(keptRow.tags, removedRow.tags);
+  return tags.toStore(redactForPersistence({ tags: tags.seen }).fields.tags);
 }
 
 /**
@@ -419,6 +419,8 @@ function mergeCurrentTags(keptRow: Record<string, unknown>, removedRow: Record<s
  *     (re-measured vs the kept row) ≥ 0.85 → DELETE; below → DOWNVOTE (reversible).
  *   - Tags are unioned onto the kept row (metadata only, non-lossy). The kept
  *     content and salience are untouched.
+ *   - A pair is left alone when the tags of one are JSON but neither a list nor
+ *     text (isJsonButNoListOrText), also in a dry run. Neither row changes.
  *
  * Defence re-scan removed (B11): the old re-scan existed ONLY to validate the
  * SYNTHESIZED concatenated merged body before persisting it (two individually-
@@ -460,6 +462,7 @@ export function deduplicateMemories(options?: { dryRun?: boolean }): {
       const rowA = rawRow(pair.memoryA.id);
       const rowB = rawRow(pair.memoryB.id);
       if (!rowA || !rowB) continue; // already gone (e.g. deleted earlier this pass)
+      if (isJsonButNoListOrText(rowA.tags) || isJsonButNoListOrText(rowB.tags)) continue;
 
       // KEEP the higher-effective-salience member (tie → keep A, the older row
       // by findDuplicateMemoryPairs' created_at ASC ordering).
@@ -927,15 +930,7 @@ export function mergeSimilarMemories(
         // Merge tags onto the kept row (union — metadata only, non-lossy) and
         // accumulate the losers' access counts so reinforcement history isn't
         // lost. The kept content and salience stay exactly as they were.
-        const allTags = new Set<string>();
-        for (const m of clusterMems) {
-          try {
-            const tags = JSON.parse((m.tags as string) || '[]') as string[];
-            for (const t of tags) allTags.add(t);
-          } catch {
-            // skip invalid tags
-          }
-        }
+        const allTags = storedTagsForMerge(...clusterMems.map((m) => m.tags));
         const totalAccessCount = clusterMems.reduce(
           (sum, m) => sum + ((m.access_count as number) || 0),
           0
@@ -951,7 +946,7 @@ export function mergeSimilarMemories(
               access_count = ?
           WHERE id = ?
         `).run(
-          JSON.stringify(redactForPersistence({ tags: [...allTags] }).fields.tags),
+          JSON.stringify(allTags.toStore(redactForPersistence({ tags: allTags.seen }).fields.tags)),
           totalAccessCount,
           kept.id as number
         );
@@ -1396,6 +1391,9 @@ export interface DreamModeResult {
  * survives is consistent across all three dedup sites. Effective salience also
  * discriminates where the pair's raw `recommendedKeepId` (raw salience + recency)
  * ties at 1.0.
+ *
+ * Like deduplicateMemories, this leaves a pair alone when the tags of one are JSON
+ * but neither a list nor text (isJsonButNoListOrText).
  */
 export function consolidateMemories(): DreamModeResult {
   // Wrap the dedup delete loop in a transaction for atomicity: previously each
@@ -1428,6 +1426,7 @@ export function consolidateMemories(): DreamModeResult {
         const rowA = rawRow(memA.id);
         const rowB = rawRow(memB.id);
         if (!rowA || !rowB) continue; // already gone (deleted earlier this pass)
+        if (isJsonButNoListOrText(rowA.tags) || isJsonButNoListOrText(rowB.tags)) continue;
 
         // Tie → keep A (the older row by findDuplicateMemoryPairs' created_at ASC).
         const keepA = effectiveSalienceOfRow(rowA) >= effectiveSalienceOfRow(rowB);

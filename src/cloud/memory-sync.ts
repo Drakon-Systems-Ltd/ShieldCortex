@@ -19,6 +19,7 @@ import {
   type CloudSendOutcome,
   type SendFailureTally,
 } from './send-outcome.js';
+import { parseStoredTags } from '../memory/stored-tags.js';
 import type { Memory } from '../memory/types.js';
 
 export interface SyncedMemoryRecord {
@@ -70,7 +71,7 @@ function rowToSyncRecord(row: Record<string, unknown>): SyncedMemoryRecord {
     title: row.title as string,
     content: row.content as string,
     project: (row.project as string | null) ?? null,
-    tags: safeJsonParse(row.tags as string, []),
+    tags: parseStoredTags(row.tags),
     salience: Number(row.salience ?? 0),
     scope: (row.scope as string) ?? 'project',
     transferable: Boolean(row.transferable),
