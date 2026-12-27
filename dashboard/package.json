@@ -6,7 +6,7 @@
     "predev": "node scripts/ensure-api.mjs",
     "dev": "next dev -p 3030",
     "build": "next build && node scripts/copy-static.mjs",
-    "start": "next start -p 3030",
+    "start": "node --import ../dist/api/page-server-host-check.js node_modules/next/dist/bin/next start -p 3030",
     "lint": "eslint",
     "test": "jest"
   },

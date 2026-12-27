@@ -42,6 +42,23 @@ shieldcortex config --dashboard-update-check false   # writes "dashboardUpdateCh
 
 or set `SHIELDCORTEX_SKIP_UPDATE_CHECK=1` for the dashboard/API process. The dashboard then reports the check as off instead of looking up a newer release; installed and running versions are still shown. This turns off that one lookup only. It is not an offline mode: `shieldcortex update`, the dashboard's Update button, cloud sync and other features that use the network behave as before.
 
+### Dashboard host names
+
+From 5.32.2, the local dashboard page (port 3030) and its API (port 3001) answer under `localhost`, `127.0.0.1` and `[::1]`. Any other name gets a 403 answer that names the setting below. To add names, set them where the dashboard is started, then restart it:
+
+```bash
+SHIELDCORTEX_ALLOWED_HOSTS=dash.example,my-box shieldcortex dashboard
+```
+
+Use exact names, separated by commas, without a scheme, port, path or wildcard. A name does not include its subdomains. If one entry is not a plain host name, the whole list is ignored and the start log says so.
+
+- **SSH tunnel to localhost:** nothing to do.
+- **Proxy:** a proxy that passes on the name you typed needs that name in the list. A proxy that sends `localhost` or `127.0.0.1` needs nothing.
+- **Container:** a program that reaches the API on its host under a name such as `host.docker.internal` needs that name in the list.
+- **`CORTEX_CORS_ORIGINS`** is a different setting: it lists page addresses with scheme and port. If you open the page under another name, you need both.
+- **API on a network address** (`SHIELDCORTEX_HOST` with `SHIELDCORTEX_ALLOW_NON_LOOPBACK=1`): answers as before.
+- **Background service:** it does not see the settings of your shell. On Linux, run `systemctl --user edit shieldcortex-dashboard.service`, add `[Service]` and `Environment=SHIELDCORTEX_ALLOWED_HOSTS=dash.example`, and restart the service. On macOS, add it to `EnvironmentVariables` in `~/Library/LaunchAgents/com.shieldcortex.dashboard.plist` and load the file again; `service install` and `service repair` write that file new, so add it again afterwards.
+
 ### Updating by hand
 
 1. **Package** — `npm install -g shieldcortex@latest`. On a box with an earlier OpenClaw hook or plugin, npm's postinstall refreshes it and can restart the gateway (see Restart controls). How it decides what to refresh: [install-time refresh](openclaw-integration.md#install-time-refresh-postinstall).

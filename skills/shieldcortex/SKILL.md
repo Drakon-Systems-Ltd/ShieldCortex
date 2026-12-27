@@ -76,7 +76,8 @@ permissions:
     - SHIELDCORTEX_SKIP_EMBEDDINGS: Disable embedding generation
     - SHIELDCORTEX_SKIP_SELF_HEAL: Set to 1 to make the cortex-memory hook's bootstrap self-heal warn-only (writes nothing)
     - SHIELDCORTEX_SKIP_UPDATE_CHECK: Set to 1 to stop the dashboard's automatic npm registry version lookup (that lookup only — not an offline mode)
-    - SHIELDCORTEX_HOST: Override dashboard/API bind host
+    - SHIELDCORTEX_ALLOWED_HOSTS: Extra host names the local dashboard answers under (exact names, comma-separated)
+    - SHIELDCORTEX_HOST: Override API bind host
     - PORT: Override dashboard/API port
 ---
 

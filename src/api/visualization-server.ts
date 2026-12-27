@@ -18,6 +18,7 @@ import {
   isLoopbackHost,
   NON_LOOPBACK_ALLOW_ENV,
 } from './bind-policy.js';
+import { allowedHostsFromEnv, HOST_NOT_ALLOWED_MESSAGE, installHostCheck, type HostRefusal } from './host-check.js';
 import { WebSocketServer, WebSocket } from 'ws';
 import { getDatabase, initDatabase, checkpointWal } from '../database/init.js';
 import { MemoryConfig, DEFAULT_CONFIG } from '../memory/types.js';
@@ -266,6 +267,12 @@ function apiAuthoredResponse(err: unknown): ApiErrorResponse | undefined {
   if (typeof error !== 'string' || typeof code !== 'string') return undefined;
   return { status, error, code };
 }
+
+/** What a request under a host name that is not allowed is told. */
+const HOST_NOT_ALLOWED_RESPONSE: HostRefusal = {
+  contentType: 'application/json; charset=utf-8',
+  body: JSON.stringify({ error: HOST_NOT_ALLOWED_MESSAGE, code: 'HOST_NOT_ALLOWED' }),
+};
 
 /** What a caller whose origin is not allowed is told. A literal, deliberately. */
 const CORS_DENIED_RESPONSE: ApiErrorResponse = {
@@ -620,6 +627,9 @@ export function startVisualizationServer(dbPath?: string): void {
   // moot here because the server registers no views.
   app.set('env', 'production');
   const server = createServer(app);
+  // Before every listener of this server, so also before CORS, body parsing,
+  // the routes and upgrades.
+  installHostCheck(server, allowedHostsFromEnv(), HOST_NOT_ALLOWED_RESPONSE);
 
   // Middleware — CORS restricted to localhost by default
   const allowedOrigins = process.env.CORTEX_CORS_ORIGINS

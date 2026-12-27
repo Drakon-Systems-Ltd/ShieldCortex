@@ -75,6 +75,7 @@ import path from 'path';
 import fs from 'fs';
 import { createRequire } from 'module';
 import { execSync } from 'child_process';
+import { pageServerCommand } from './api/page-server-command.js';
 import { SCAN_EXIT, formatScanToolFailure } from './cli/scan-exit.js';
 import { argvWantsHelp } from './cli/wants-help.js';
 import { ENV_HELP, SCAN_SKILL_HELP, dispatchHelp } from './cli/dispatch-help.js';
@@ -409,18 +410,8 @@ function startDashboard(): DashboardController {
 
   const spawnChild = (): ChildProcess => {
     lastSpawnAt = Date.now();
-    if (useStandalone && dashboardPath) {
-      return spawn(process.execPath, ['server.js'], {
-        cwd: dashboardPath.cwd,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, PORT: '3030', HOSTNAME: '127.0.0.1' },
-      });
-    }
-    const npmPath = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    return spawn(npmPath, ['run', 'start'], {
-      cwd: dashboardDir,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    const { command, args, cwd, env } = pageServerCommand(dashboardPath?.cwd ?? null, dashboardDir);
+    return spawn(command, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
   };
 
   const attach = (child: ChildProcess): void => {
