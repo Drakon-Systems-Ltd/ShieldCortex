@@ -13,7 +13,7 @@ Patch release on 5.32.1: the local dashboard answers only under local host names
 
 ### Changed
 - **The local dashboard now only answers under the names localhost, 127.0.0.1 and [::1].** If you reach it under another name, for example through a proxy, add that name to `SHIELDCORTEX_ALLOWED_HOSTS` and restart the dashboard. An SSH tunnel to localhost works as before. This covers the dashboard page and the local API. Use exact names, separated by commas, without a scheme, port, path or wildcard. If one entry is not a plain host name, the whole list is ignored and the start log says so. An API that listens on a network address answers as before.
-- When run from a source checkout, the dashboard page now listens on 127.0.0.1, also with `npm run start`.
+- When started from a source checkout with `shieldcortex dashboard` or `npm run start`, the dashboard page listens on 127.0.0.1.
 
 ### Fixed
 - **The local API handles malformed connection requests more robustly.**

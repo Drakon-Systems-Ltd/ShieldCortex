@@ -44,7 +44,7 @@ or set `SHIELDCORTEX_SKIP_UPDATE_CHECK=1` for the dashboard/API process. The das
 
 ### Dashboard host names
 
-From 5.32.2, the local dashboard page (port 3030) and its API (port 3001) answer under `localhost`, `127.0.0.1` and `[::1]`. Any other name gets a 403 answer that names the setting below. To add names, set them where the dashboard is started, then restart it:
+From 5.32.2, the local dashboard page (port 3030) and its API (port 3001) answer under `localhost`, `127.0.0.1` and `[::1]`. Any other name gets a 403 answer that names the setting below. To add names, set them where the dashboard is started, then restart it. `shieldcortex dashboard` uses an API that is already running, so restart that one too:
 
 ```bash
 SHIELDCORTEX_ALLOWED_HOSTS=dash.example,my-box shieldcortex dashboard
@@ -58,6 +58,7 @@ Use exact names, separated by commas, without a scheme, port, path or wildcard. 
 - **`CORTEX_CORS_ORIGINS`** is a different setting: it lists page addresses with scheme and port. If you open the page under another name, you need both.
 - **API on a network address** (`SHIELDCORTEX_HOST` with `SHIELDCORTEX_ALLOW_NON_LOOPBACK=1`): answers as before.
 - **Background service:** it does not see the settings of your shell. On Linux, run `systemctl --user edit shieldcortex-dashboard.service`, add `[Service]` and `Environment=SHIELDCORTEX_ALLOWED_HOSTS=dash.example`, and restart the service. On macOS, add it to `EnvironmentVariables` in `~/Library/LaunchAgents/com.shieldcortex.dashboard.plist` and load the file again; `service install` and `service repair` write that file new, so add it again afterwards.
+- **`npm run start` in `dashboard/`** (source checkout): run `npm run build` in the project folder first.
 
 ### Updating by hand
 
