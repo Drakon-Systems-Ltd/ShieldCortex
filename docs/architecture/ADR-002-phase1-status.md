@@ -98,6 +98,35 @@ Two independent checks on #1210. They are separate checks and need different evi
 - No parity conclusion is drawn. The numbers above are a readout of one run.
 - Nothing here bears on Watch mode, a release or any host.
 
+## Stage E2 report (added 28 Dec 2026)
+
+The report that Gap A above calls "not started" now exists: `src/defence/iron-dome/__tests__/adr002-coverage-report-1065.test.ts`. It is a test file only. It changes no runtime file, verdict, default or block list, and it does not change the word-parity test. Both gaps stay open. This section was written against `6f727588`, not the commit named at the top of this file.
+
+**What it covers.** Every committed fixture, in exactly one named class: compared, or not compared with a reason. It makes two comparisons and counts them separately:
+
+- **Words (Gap B).** The live statement tokeniser against the comparison-view words, for every fixture whose call has a command key, whatever its decision. The `LOG` part uses the same row rule as the word-parity test, so its match, mismatch and unresolved counts can be checked against that test's own summary line in the same run. The `notLog` part is new. Every mismatch and every unresolved row has a reason class.
+- **Effects (Gap A).** The command model's effect record against the effect kinds the corpus lists. The model records one effect kind today and gives no target and no decision, so only a row where it records an effect is compared. Every other row is counted under the reason it could not be compared.
+
+**How to read it.** The CI log of the test job has one line that starts `ADR002_COVERAGE_SUMMARY `, followed by JSON:
+
+| Field | Meaning |
+|---|---|
+| `total` | Committed fixtures, read from the phase files. The denominator for the whole report. |
+| `compared`, `comparedBy` | Fixtures where words, effects or both reached a match or a mismatch. |
+| `notCompared`, `notComparedByReason` | All the others, one reason each. This includes the rows whose words are unresolved, as `words-unresolved:` and the reason class. |
+| `words.all`, `words.LOG`, `words.notLog` | The word comparison, whole and split by decision. |
+| `effects` | The effect comparison. `byDecision` counts what the model returned, or `not-run`, beside the corpus decision. It is not a score. |
+| `rows` (in each section) | Fixtures in that section. For `words.LOG` and `words.notLog` this is only that decision's share of `total`. |
+| `measured` (in each section) | Rows compared or left unresolved: the denominator for `match`, `mismatch` and `unresolved`. |
+| `notCompared` (in each section) | Rows neither compared nor unresolved. Unlike the top-level field, it does not include unresolved rows. |
+| `unreadable` | Rows the test could not read. Any value but 0 fails the test. |
+
+At the top level `compared + notCompared` is `total`. In each section `compared + unresolved + notCompared` is `rows`, and each `...ByReason` list adds up to its own count. The test asserts those sums, that no fixture is unclassified, and that every row was readable. It does not assert match, mismatch or unresolved, and it fixes no total.
+
+**What it does not show.** `no-effect-recorded` is neither agreement nor disagreement. A word match says the two readings agree, not that either is right. The word mismatch count is still a floor. The test file's header lists the other limits, what each reason class means and which classes cannot be told apart.
+
+**Where the numbers come from.** None are given here. They come from the summary line of the hosted CI run on the merged E2 commit, and the verifier enters them in the table below with the run id and the commit.
+
 ## E3 verified readout
 
 To be filled by the verifier, not by the author of this file or of the E2 report.
