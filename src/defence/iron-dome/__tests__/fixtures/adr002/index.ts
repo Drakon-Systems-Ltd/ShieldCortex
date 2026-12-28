@@ -7,10 +7,11 @@
  * fixture, and `FROZEN_CORPUS` is all of them.
  *
  * STATE AT THIS COMMIT: complete. All 27 lines (20 frozen, 7 added later) are
- * covered by 226 fixtures: 148 settled, 50 known-gap, 21 pending-decision and
- * 7 notes (the read-secret-file Option B change, DECISIONS 2026-12-06 09:13Z,
- * settled one pending row and added its control). Every status except those
- * two Option B rows (`1005/exfil-read-secret-no-egress-control`,
+ * covered by 234 fixtures: 160 settled, 50 known-gap, 17 pending-decision and
+ * 7 notes (Phase 2 slice 8 settled four rows and added eight controls; the read-secret-file Option B change, DECISIONS 2026-12-06 09:13Z,
+ * settled one pending row and added its control). Every status except the four
+ * slice 8 rows (settled on that change's verdict; its controls hold on main
+ * too) and those two Option B rows (`1005/exfil-read-secret-no-egress-control`,
  * `1005/read-nonsecret-config-control`) is main's baseline: it was set from the
  * verdict `main` (6a5e8f1f) returned
  * under ADR002_CORPUS_REPORT=1, not from issue text, and re-verified at the

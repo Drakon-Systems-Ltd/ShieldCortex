@@ -376,9 +376,10 @@ describe('#1077 r1 — a directory invocation is still opaque', () => {
 /**
  * Review r1 follow-up: argparse prints `description=__doc__` on `-h`, so a
  * docstring blanked under the argparse exemption reached a shell through the
- * command's own stdout. Review r2 removed the exemption outright, so EVERY
- * invocation of such a script, stdout consumed or not, keeps its docstring
- * on the scan surface.
+ * command's own stdout. Review r2 removed the exemption outright. Since #1065
+ * Phase 2 slice 8 one form is relieved again: the bare run, with no option, of
+ * a program docstring-display.ts proves whole. Every invocation below keeps
+ * the docstring on the scan surface.
  */
 describe('#1077 r1 — argparse help text never reaches a consumer unscanned', () => {
   const X = '/ws/x.py';

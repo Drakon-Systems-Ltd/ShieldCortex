@@ -434,13 +434,21 @@ describe('#1079 r4 — a backslash continuation and a form feed separate tokens,
 
   describe.each(EOLS)('%s-ended', (_n, eol) => {
     test.each([
-      ['builtin help() on one line (the control for the next row)', `import os\n${MAIN}help(main)\n`],
-      ['builtin help() across a continuation', `import os\n${MAIN}help \\\n(main)\n`],
+      // `x = 1` is a statement the display relief (docstring-display.ts) does not know, so the readback gate decides.
+      ['builtin help() on one line (the control for the next row)', `import os\n${MAIN}x = 1\nhelp(main)\n`],
+      ['builtin help() across a continuation', `import os\n${MAIN}x = 1\nhelp \\\n(main)\n`],
       ['help() into a captured stdout on one line (the control for the next two rows)', CAPTURE(' ')],
       ['help() into a captured stdout, each step across a continuation', CAPTURE(' \\\n')],
       ['help() into a captured stdout, the tokens separated by form feeds', CAPTURE('\f')],
-      ['builtin help() after a form feed', `import os\n${MAIN}help\f(main)\n`],
+      ['builtin help() after a form feed', `import os\n${MAIN}x = 1\nhelp\f(main)\n`],
     ])('held: %s', (_l, src) => held(spell(src, eol)));
+
+    // Held until #1065 Phase 2 slice 8: help() only prints (docstring-display.ts).
+    test.each([
+      ['on one line', `import os\n${MAIN}help(main)\n`],
+      ['across a continuation', `import os\n${MAIN}help \\\n(main)\n`],
+      ['after a form feed', `import os\n${MAIN}help\f(main)\n`],
+    ])('displayed, not held: builtin help() %s', (_l, src) => allowed(spell(src, eol)));
 
     test.each([
       ['an aliased import continued after a space (Grok r3: must stay allowed)', `${LINE}import subprocess \\\nas sp\nsp.run(["git", "status"])\n`],
@@ -528,7 +536,7 @@ describe('#1079 r5 — a backslash or a form feed in a comment or a string joins
     test.each([
       ['in a comment: `# from<FF>os<FF>import (` swallows no import', `import os  # from\fos\fimport (\nimport click\nprint()\n${CLICK}`],
       ['in a string: the same words swallow no import', `import os\nx = "from\fos\fimport ("\nimport click\ny = ")"\n${CLICK}`],
-      ['in an f-string replacement field, which is code: `help<FF>(main)` is a call', `import os\n${MAIN}x = f"{help\f(main)}"\n`],
+      ['in an f-string replacement field, which is code: `help<FF>(main)` is a call', `import os\n${MAIN}y = 1\nx = f"{help\f(main)}"\n`],
     ])('held: %s', (_l, src) => held(spell(src, eol)));
 
     test.each([
@@ -581,7 +589,8 @@ describe('#1079 r6 — a form feed in an f- or t-string format spec is literal t
   /** `<J>` is the break after the stamp, so the mixed rows end it differently from the rest of the file. */
   const UNSAFE = (stamp: string) => `import os, datetime\nFMT = "%Y"\nstamp = ${stamp}${J}import click\n${CLICK}`;
   const BENIGN = (stamp: string) => `${LINE}import datetime, subprocess\nFMT = "%Y"\nstamp = ${stamp}${J}${RUN}`;
-  const CALL = (stamp: string) => `import os, datetime\n${MAIN}x = ${stamp}${J}`;
+  /** `beside` is a statement the display relief (docstring-display.ts) does not know, so the walk's own reading decides. */
+  const CALL = (stamp: string, beside = '') => `import os, datetime\n${MAIN}${beside}x = ${stamp}${J}`;
 
   describe.each(ENDINGS)('%s-ended', (_n, eol, join) => {
     test.each([
@@ -608,10 +617,10 @@ describe('#1079 r6 — a form feed in an f- or t-string format spec is literal t
     ])('relieved: %s', (_l, src) => allowed(spell(src, eol, join)));
 
     test.each([
-      ['a nested field in a spec is code: `{help<FF>(main)}`', CALL(`f"{${WHEN}:{help\f(main)}}"`)],
+      ['a nested field in a spec is code: `{help<FF>(main)}`', CALL(`f"{${WHEN}:{help\f(main)}}"`, 'y = 1\n')],
       ['the same in a t-string', CALL(`t"{${WHEN}:{help\f(main)}}"`)],
-      ['a nested field after spec text', CALL(`f"{${WHEN}:%Y{help\f(main)}}"`)],
-      ['a field after a spec has ended', CALL(`f"{${WHEN}:%Y}{help\f(main)}"`)],
+      ['a nested field after spec text', CALL(`f"{${WHEN}:%Y{help\f(main)}}"`, 'y = 1\n')],
+      ['a field after a spec has ended', CALL(`f"{${WHEN}:%Y}{help\f(main)}"`, 'y = 1\n')],
       ['a slice colon begins no spec', CALL(`f"{[0, 1][0:1] and help\f(main)}"`)],
       ['a dict colon begins no spec', CALL(`f"{ {1: 2}[1] and help\f(main)}"`)],
       ['a lambda colon in parentheses begins no spec', CALL(`f"{(lambda: 0)() or help\f(main)}"`)],

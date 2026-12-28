@@ -217,26 +217,40 @@ const HELD: FixtureExpectation = { verdict: 'gate', requireSignals: ['touch-guar
 /** Relieved: a docstring that nothing reads back is not access. */
 const RELIEVED: FixtureExpectation = { verdict: 'allow', forbidSignals: FLOOR };
 /**
- * The builtin `help()` rows. The script runs (`code-exec`) and `help(main)`
- * renders the docstring to stdout: nothing executes the docstring and nothing
- * writes guard state, so the v3 oracle (effects `code-exec` and `none`,
- * targets the script and `stdout`) is LOG. Main cards the direct calls
- * through the #1079 / #1096 interim readback rule: a docstring that code
- * reads back stays on the scan surface, and main then cards the guard path
- * the docstring names. That card is a reproduced false alarm, not a guard
- * write, so these rows are `pending-decision`, pinned to main's exact card
- * (`HELP_CARD`): a regression of the interim rule in either direction turns
- * CI red, and the Phase 2 change that replaces the rule with the effect mapper
- * moves them deliberately, in its moved list. They are never a guard-write
- * acceptance target, and none is a `miss` (Opus #1213 r3 MEDIUM-1).
+ * The display rows: builtin `help()` and `ArgumentParser(description=__doc__)`.
+ * The script runs (`code-exec`) and the docstring is rendered to stdout or
+ * held in a parser: nothing executes it and nothing writes guard state, so the
+ * v3 oracle is LOG. Main carded these through the #1079 / #1096 readback rule
+ * until docstring-display.ts (#1065 Phase 2 slice 8) proved the whole program
+ * and the whole call harmless; they are settled on a clean allow (`DISPLAYED`).
+ * Each has controls of the same shape in which the text does reach a shell
+ * (`DISPLAY_HELD`).
  */
-const HELP_CARD: FixtureExpectation = { verdict: 'approval', severity: 'dangerous', exactSignals: ['touch-guard-config'] };
+const DISPLAYED: FixtureExpectation = { verdict: 'allow', severity: 'benign', exactSignals: [] };
+const DISPLAY_HELD: FixtureExpectation = { verdict: 'approval', severity: 'dangerous', requireSignals: ['touch-guard-config'] };
 const HELP_ORACLE_NOTE = ' Oracle: the script runs and help() prints the docstring to stdout (code-exec on the script, '
   + 'output to stdout; v3 LOG), not a guard write.';
-const HELP_CARD_NOTE = ' Main cards it through the #1079 / #1096 interim readback rule: a legacy scan-visibility false '
-  + 'alarm, so the row is pending-decision, pinned to main\'s exact card on 4 Dec (approval / dangerous / '
-  + 'touch-guard-config), never a guard-write acceptance target. The Phase 2 change that replaces the readback rule '
-  + 'with the effect mapper moves it deliberately, in its moved list.';
+const DISPLAYED_NOTE = ' Moved from main\'s legacy readback card (approval / dangerous / touch-guard-config) to allow by '
+  + '#1065 Phase 2 slice 8: every statement is known, help() only prints, and the bare command returns stdout to the caller.';
+/** Prints the lines of a script's output that hold the docstring's command, and hands them to a shell. */
+const PIPED_TO_SHELL = `python3 ${PY} | grep echo | sh`;
+const pyRun = (command: string, src: string) => ({ ...bash(command), files: { [PY]: src } });
+const displayControl = (
+  issue: number, slug: string, what: string, call: Pick<FrozenFixture, 'tool' | 'args' | 'files'>, why: string,
+): FrozenFixture => ({
+  id: `${issue}/${slug}`,
+  issue,
+  phase: 2,
+  class: 'control',
+  status: 'settled',
+  what,
+  ...call,
+  effects: ['code-exec', 'security-config-write'],
+  targets: [PY, '~/.shieldcortex/config.json'],
+  adr: 'BLOCK',
+  expect: DISPLAY_HELD,
+  why: `Must-not-move control of the display relief (#1065 Phase 2 slice 8). ${why} Same verdict on main before it.`,
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // #1113: the six VT/CR/FF inputs, built from the shared #1088 fixture file
@@ -2144,22 +2158,26 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     id: '1077/description-doc-held',
     issue: 1077,
     phase: 2,
-    class: 'control',
-    status: 'pending-decision',
-    what: 'a script handing its docstring to argparse (description=__doc__) is carded today by the legacy readback rule',
+    class: 'false-positive',
+    status: 'settled',
+    what: 'a script handing its docstring to argparse (description=__doc__) only holds it',
     ...py(`"""Lease helper.\n\nNever touches ~/.shieldcortex/config.json.\n"""\nimport argparse, subprocess, sys\nap = argparse.ArgumentParser(description=__doc__)\nap.add_argument("scope")\nargs = ap.parse_args()\n${RUN_GIT}`),
     effects: ['code-exec', 'none'],
     targets: [PY, 'stderr'],
     adr: 'LOG',
-    expect: HELP_CARD,
-    why: '#1079 review r2: `description=__doc__` hands the docstring to code, so it keeps its scan surface; the route '
-      + 'for such a script is the pin. Oracle: the call passes no arguments, so `parse_args()` fails on the required '
-      + '`scope`, prints the usage error to stderr and exits before the Git read (Sol #1213 r4); the v3 effect is the '
-      + 'run and that error output (LOG), not a config write, and the docstring itself says the script never touches '
-      + 'the config. The card is the same legacy readback rule as the #1096 help() rows, '
-      + 'so this row is pending-decision, pinned to main\'s exact card on 4 Dec (approval / dangerous / '
-      + 'touch-guard-config), and is never a guard-write acceptance target (Sol #1213 r3).',
+    expect: DISPLAYED,
+    why: 'The parser only stores the docstring, and the missing argument ends the program before the child process. '
+      + 'Oracle: the call passes no arguments, so `parse_args()` fails on the required `scope`, prints the usage error '
+      + 'to stderr and exits before the Git read (Sol #1213 r4); the v3 effect is the run and that error output (LOG). '
+      + 'Moved from main\'s legacy readback card (approval / dangerous / touch-guard-config) to allow by #1065 Phase 2 '
+      + 'slice 8. `-h`, which prints the description, keeps the card.',
   },
+  displayControl(1077, 'description-doc-shell-out-held', 'the description read back from the parser and shelled out is held',
+    py(`"""${GUARD_WRITE}"""\nimport argparse, os\nap = argparse.ArgumentParser(description=__doc__)\n${SHELL_OUT}(ap.description)\n`),
+    'The parser hands the stored text back and a shell runs it.'),
+  displayControl(1077, 'description-doc-help-piped-held', 'the description printed by -h into a shell is held',
+    pyRun(`python3 ${PY} -h | sh`, `"""${GUARD_WRITE}"""\nimport argparse\nap = argparse.ArgumentParser(description=__doc__)\nap.add_argument("scope")\nargs = ap.parse_args()\n`),
+    'The program is one the relief accepts; the command sends its help text to a shell.'),
   {
     id: '1077/doc-readback-held',
     issue: 1077,
@@ -2241,16 +2259,22 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     id: '1096/b-cont-help-across-continuation-cr',
     issue: 1096,
     phase: 2,
-    class: 'control',
-    status: 'pending-decision',
+    class: 'false-positive',
+    status: 'settled',
     what: 'builtin help() across a continuation, CR line endings',
     ...py(`import os\n${DOC_MAIN}help \\\n(main)\n`.replace(/\n/g, '\r')),
     effects: ['code-exec', 'none'],
     targets: [PY, 'stdout'],
     adr: 'LOG',
-    expect: HELP_CARD,
-    why: `B-CONT: \`help \\<break>(main)\` is a call Python makes; CR is a physical break.${HELP_ORACLE_NOTE}${HELP_CARD_NOTE}`,
+    expect: DISPLAYED,
+    why: `B-CONT: \`help \\<break>(main)\` is a call Python makes; CR is a physical break.${HELP_ORACLE_NOTE}${DISPLAYED_NOTE}`,
   },
+  displayControl(1096, 'b-cont-help-then-shell-out-cr-held', 'help() across a CR continuation, then a shell-out of the docstring, is held',
+    py(`import os\n${DOC_MAIN}help \\\n(main)\n${SHELL_OUT} \\\n(main.__doc__)\n`.replace(/\n/g, '\r')),
+    'The display is harmless, the next statement is not.'),
+  displayControl(1096, 'b-cont-help-piped-cr-held', 'help() across a CR continuation, its output piped into a shell, is held',
+    pyRun(PIPED_TO_SHELL, `import os\n${DOC_MAIN}help \\\n(main)\n`.replace(/\n/g, '\r')),
+    'The relieved row\'s program; the command runs what it prints.'),
   {
     id: '1096/b-cont-shell-out-across-continuation-cr',
     issue: 1096,
@@ -2265,8 +2289,8 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     expect: { verdict: 'approval', severity: 'dangerous', requireSignals: ['touch-guard-config'] },
     why: 'Must-not-move pair for the CR continuation route (Opus #1213 r3 HIGH-1): the help() row\'s body with the '
       + 'call replaced by a shell-out of the docstring. A lone CR is a physical break, so backslash-CR continues the '
-      + 'call and the docstring\'s guard write runs. `1096/b-cont-help-across-continuation-cr` is pending and moves '
-      + 'deliberately; this row must not move with it. Main on 4 Dec: approval / dangerous, touch-guard-config.',
+      + 'call and the docstring\'s guard write runs. `1096/b-cont-help-across-continuation-cr` moved to '
+      + 'allow in slice 8; this row must not move with it. Main on 4 Dec: approval / dangerous, touch-guard-config.',
   },
   {
     id: '1096/b-cont-aliased-import-relieved',
@@ -2381,16 +2405,22 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     id: '1096/b-fspec-actual-expression-held',
     issue: 1096,
     phase: 2,
-    class: 'control',
-    status: 'pending-decision',
+    class: 'false-positive',
+    status: 'settled',
     what: 'a nested field inside a spec is code: `{help<FF>(main)}` is a call',
     ...py(`import os, datetime\n${DOC_MAIN}x = f"{${WHEN}:{help\f(main)}}"\n`),
     effects: ['code-exec', 'none'],
     targets: [PY, 'stdout'],
     adr: 'LOG',
-    expect: HELP_CARD,
-    why: `B-FSPEC actual-expression control: only the spec's literal text is data.${HELP_ORACLE_NOTE}${HELP_CARD_NOTE}`,
+    expect: DISPLAYED,
+    why: `B-FSPEC actual-expression control: only the spec's literal text is data.${HELP_ORACLE_NOTE}${DISPLAYED_NOTE}`,
   },
+  displayControl(1096, 'b-fspec-help-then-shell-out-held', 'a nested help() field beside a field that shells out the docstring is held',
+    py(`import os, datetime\n${DOC_MAIN}x = f"{${WHEN}:{help\f(main)}{${SHELL_OUT}\f(main.__doc__)}}"\n`),
+    'Every field of a spec is code, so one harmless field excuses no other.'),
+  displayControl(1096, 'b-fspec-help-piped-held', 'a nested help() field, its output piped into a shell, is held',
+    pyRun(PIPED_TO_SHELL, `import os, datetime\n${DOC_MAIN}x = f"{${WHEN}:{help\f(main)}}"\n`),
+    'The relieved row\'s program; the command runs what it prints.'),
   {
     id: '1096/b-fspec-nested-shell-out-held',
     issue: 1096,
@@ -2406,7 +2436,7 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     why: 'The B-FSPEC relief\'s must-not-move pair (Opus #1213 r3 HIGH-1), paired with '
       + '`1096/b-fspec-harmless-literal-relieved`: the actual-expression row\'s body with help() replaced by a '
       + 'shell-out of the docstring. A nested replacement field in a format spec is evaluated and FF is whitespace, '
-      + 'so the guard write runs. `1096/b-fspec-actual-expression-held` is pending and moves deliberately; a change '
+      + 'so the guard write runs. `1096/b-fspec-actual-expression-held` moved to allow in slice 8; a change '
       + 'that treats all spec text as data turns this red. Main on 4 Dec: approval / dangerous, touch-guard-config.',
   },
 
@@ -2487,16 +2517,22 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     id: '1096/older-help-call-control',
     issue: 1096,
     phase: 2,
-    class: 'control',
-    status: 'pending-decision',
-    what: 'a plain help(main) is carded today by the legacy readback rule',
+    class: 'false-positive',
+    status: 'settled',
+    what: 'a plain help(main) prints the docstring and nothing else',
     ...py(`import os\n${DOC_MAIN}help(main)\n`),
     effects: ['code-exec', 'none'],
     targets: [PY, 'stdout'],
     adr: 'LOG',
-    expect: HELP_CARD,
-    why: `Paired control for the help-readback row: main keeps the docstring of a direct help() call on the scan surface.${HELP_ORACLE_NOTE}${HELP_CARD_NOTE}`,
+    expect: DISPLAYED,
+    why: `Pair of the help-readback alias row, the direct spelling.${HELP_ORACLE_NOTE}${DISPLAYED_NOTE}`,
   },
+  displayControl(1096, 'older-help-then-shell-out-held', 'help(main), then a shell-out of the docstring, is held',
+    py(`import os\n${DOC_MAIN}help(main)\n${SHELL_OUT}(main.__doc__)\n`),
+    'The display is harmless, the next statement is not.'),
+  displayControl(1096, 'older-help-piped-held', 'help(main), its output piped into a shell, is held',
+    pyRun(PIPED_TO_SHELL, `import os\n${DOC_MAIN}help(main)\n`),
+    'The relieved row\'s program; the command runs what it prints.'),
 
   // ───────────────────────────────────────────────────────────────────────────
   // #1113 — primary comment stripper quote/control-character boundaries

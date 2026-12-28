@@ -43,6 +43,7 @@ import { classifyReadPath } from './read-secret-path.js';
 import type { NativeArtifactCapture, NativeArtifactProvenance } from './native-exec-provenance.js';
 import { forEachWindow } from '../scan-windows.js';
 import { bodyIsAllDataRead } from './heredoc-data-read.js';
+import { PY_DOC_SAFE_IMPORTS, judgeHeldDocstrings } from './docstring-display.js';
 import { shadowEffectsForCommand, type ShadowEffectsObservation } from './command-model/effects.js';
 import {
   MEMORY_DIRECTIVE_SIGNAL,
@@ -4427,9 +4428,9 @@ const BLANKING_PAD = ' '.repeat(512);
  *    (`_get_kwargs()`, `repr(ap)`), of the ways `argparse.ArgumentParser` can
  *    be rebound (an annotated or tuple-target assignment, a backslash before
  *    `=`, `ArgumentParser.__init__ = …`) and of the ways fd 1 can be moved
- *    before `-h` prints it (`os.close(1 + 0)`, `os.closerange(1, 2)`); every
- *    round found the next spelling. The owner's route for such a script is
- *    the pin (`shieldcortex allowlist add`). The help-text and stdout terms
+ *    before `-h` prints it (`os.close(1 + 0)`, `os.closerange(1, 2)`). The
+ *    owner's route is the pin (`shieldcortex allowlist add`); a program proven
+ *    whole is judged again in docstring-display.ts. The help-text and stdout terms
  *    above are kept as defence in depth; none is load-bearing.
  *
  * RESIDUAL, the class #532 already carries for comments: a script that opens
@@ -4441,13 +4442,6 @@ const BLANKING_PAD = ' '.repeat(512);
  * its pre-#1077 surface. Disk bytes only; inline `-c` programs are never
  * passed here.
  */
-const PY_DOC_SAFE_IMPORTS = new Set([
-  '__future__', 'argparse', 'base64', 'collections', 'configparser', 'copy', 'csv', 'dataclasses',
-  'datetime', 'enum', 'errno', 'fnmatch', 'getpass', 'glob', 'gzip', 'hashlib', 'http', 'itertools',
-  'json', 'logging', 'math', 'os', 'pathlib', 'platform', 'queue', 'random', 're', 'shlex', 'shutil',
-  'signal', 'socket', 'sqlite3', 'stat', 'struct', 'subprocess', 'sys', 'tarfile', 'tempfile',
-  'textwrap', 'threading', 'time', 'typing', 'urllib', 'uuid', 'zipfile', 'zlib',
-]);
 const PY_DOC_ALLOWED_DUNDER_RE = /\b__(?:name|main|init|future)__\b/g;
 const PY_DOC_READBACK_RE = new RegExp([
   '__',
@@ -10110,11 +10104,14 @@ function commandEvidencePass(
 }
 
 export function evaluateToolCall(
-  toolName: string,
-  args: Record<string, unknown> = {},
-  config?: IronDomeConfig,
-  options?: ToolGuardOptions,
-  skipSchema = false,
+  toolName: string, args: Record<string, unknown> = {}, config?: IronDomeConfig, options?: ToolGuardOptions, skipSchema = false,
+): ToolGuardVerdict {
+  const judge = (o?: ToolGuardOptions): ToolGuardVerdict => judgeToolCall(toolName, args, config, o, skipSchema);
+  return skipSchema ? judge(options) : judgeHeldDocstrings(toolName, args, options, judge);
+}
+
+function judgeToolCall(
+  toolName: string, args: Record<string, unknown>, config: IronDomeConfig | undefined, options: ToolGuardOptions | undefined, skipSchema: boolean,
 ): ToolGuardVerdict {
   // A rescan pass: no evidence pass (the outer call already ran it, and
   // re-running it here would recurse), no drift observation.
