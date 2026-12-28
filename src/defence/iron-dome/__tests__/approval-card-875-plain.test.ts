@@ -35,7 +35,15 @@ describe('#875 — a card always says what is understood', () => {
     ['a backup copy', `cp ${OC} ${OC}.bak; echo "$X"`, GUARD, "Move or copy files. Can't tell if it changes OpenClaw's settings"],
     ['settings moved aside', `mv ${OC} ${OC}.bak; echo "$X"`, GUARD, "Change OpenClaw's settings, move or copy files. Can't tell what the rest does"],
     ['settings renamed in short form', `mv ${OC}{,.bak}`, GUARD, "Change OpenClaw's settings, move or copy files. Can't tell what the rest does"],
-    ['script output saved over them', `node -e 'go()' > ${OC}`, GUARD, "Change OpenClaw's settings, run a JavaScript script. Can't tell what the script does"],
+    ['settings renamed with a date', `mv ${OC}{,.$(date +%F)}`, GUARD, "Change OpenClaw's settings, move or copy files. Can't tell what the rest does"],
+    ['settings restored in short form', `cp ${OC}{.old,}`, GUARD, "Change OpenClaw's settings, move or copy files. Can't tell what the rest does"],
+    ['a backup made with dd', `dd if=${OC} of=./a.bak; echo "$X"`, GUARD, "Change files. Can't tell if it changes OpenClaw's settings"],
+    ['a moved neighbour with a quoted name', `mv "${OC}{,.old}" ./a; echo "$X"`, GUARD, "Move or copy files. Can't tell if it changes OpenClaw's settings"],
+    ['a moved neighbour with a plain name', `mv ${OC}{old} ./a; echo "$X"`, GUARD, "Move or copy files. Can't tell if it changes OpenClaw's settings"],
+    ['two neighbours in short form', `mv ${OC}{.a,.b}`, GUARD, "Move or copy files. Can't tell if it changes OpenClaw's settings"],
+    ['a copy onto a quoted neighbour', `cp ./a "${OC}{.old,}"; echo "$X"`, GUARD, "Move or copy files. Can't tell if it changes OpenClaw's settings"],
+    ['a neighbour of the lock', `mv "/etc/shieldcortex.conf{old}" ./a; echo "$X"`, GUARD, "Move or copy files. Can't tell if it changes ShieldCortex's lock"],
+    ['script output saved over them',`node -e 'go()' > ${OC}`, GUARD, "Change OpenClaw's settings, run a JavaScript script. Can't tell what the script does"],
     ['an in-place edit with a quiet redirect', `sed -i s/a/b/ ${OC} 2>/dev/null; echo "$X"`, GUARD, "Change OpenClaw's settings. Can't tell what the rest does"],
     ['a backup into a folder', `cp -t ./bak ${OC}; echo "$X"`, GUARD, "Move or copy files. Can't tell if it changes OpenClaw's settings"],
     ['a disk format in a loop', 'for d in b c; do mkfs.ext4 "/dev/sd$d"; done', ['format-filesystem'], "Change or erase a disk. Can't tell what the rest does: it has a loop or a test"],
@@ -74,13 +82,12 @@ describe('#875 — the reason names what was matched', () => {
   it.each([
     ['a pipeline of plain reads', `cut -c1-80 ${OC} 2>/dev/null | head -5`],
     ['two plain reads', `ls -l ./a && cmp ${OC} ./b.json`],
+    ['a read as admin', `sudo cut -c1-80 ${OC}`],
   ])('a mention reads as a mention: %s', (_name, command) => {
     expect(evaluateToolCall('exec', { command }).signals).toContain('disable-action-guard');
-    expect(card(command).reason).toMatch(new RegExp(`^${MENTION}(?:, can't tell if it changes them)?$`));
-  });
-
-  it('a mention beside a fully described step still says a change is unknown', () => {
-    expect(card(`sudo cat ${OC}`).reason).toBe(`${MENTION}, can't tell if it changes them`);
+    expect(card(command).reason).toBe(`${MENTION}, can't tell if it changes them`);
+    // Said once: a WHAT that already can't tell leaves the WHY short.
+    expect(card(command, ['external-egress', ...GUARD]).reason).toBe(`${describeSignal('external-egress')}; ${MENTION}`);
   });
 
   it.each([
