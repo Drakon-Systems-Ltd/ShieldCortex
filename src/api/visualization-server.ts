@@ -61,7 +61,8 @@ import { registerDigestRoutes } from './routes/digest.js';
 import { registerSessionRoutes } from './routes/sessions.js';
 import { createIronDomeRouteGuard } from './iron-dome-route-guard.js';
 import { isLateBlock } from './action-guard-refusals.js';
-import { ActionGuardWorkers } from './action-guard-workers.js';
+import { readActionGuardRequest, readRequest } from './action-guard-request.js';
+import { ActionGuardWorkers, answerWithoutVerdict } from './action-guard-workers.js';
 import { installRequestClock, requestStart } from './request-clock.js';
 import { readAndClearDetectionEvents } from '../xray/activity.js';
 import { classifySqlQuery } from './sql-classifier.js';
@@ -581,6 +582,14 @@ export function handleV1ScanBatch(req: Request, res: Response): void {
 export function createActionGuardHandler(workers: ActionGuardWorkers) {
   return async (req: Request, res: Response): Promise<void> => {
     try {
+      const read = readRequest(req);
+      if (read?.fields) {
+        // The body was read, but not held: there is nothing to judge.
+        const { tool, args, incomplete } = read.fields;
+        const refused = incomplete || isLateBlock(tool, args);
+        res.json(answerWithoutVerdict({ tool, startedAt: requestStart(req), bytes: read.bytes, refused }));
+        return;
+      }
       const { tool, args } = req.body ?? {};
       if (!tool || typeof tool !== 'string') {
         res.status(400).json({ error: 'tool (string) is required' });
@@ -595,7 +604,7 @@ export function createActionGuardHandler(workers: ActionGuardWorkers) {
         tool,
         args: given,
         startedAt: requestStart(req),
-        bytes: Number(req.headers?.['content-length'] ?? 0),
+        bytes: read?.bytes ?? Number(req.headers?.['content-length'] ?? 0),
         refused: isLateBlock(tool, given),
       };
       await new Promise<void>((done) => {
@@ -619,6 +628,21 @@ const actionGuardWorkers = new ActionGuardWorkers();
 
 /** Exported for unit tests. */
 export const handleV1ActionGuard = createActionGuardHandler(actionGuardWorkers);
+
+/** Hands a request on only when it carries the session token. */
+function requireSessionToken(req: Request, res: Response, next: () => void): void {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Unauthorized', code: 'AUTH_REQUIRED' });
+    return;
+  }
+  const token = authHeader.slice(7);
+  if (!validateSessionToken(token)) {
+    res.status(401).json({ error: 'Invalid token', code: 'AUTH_INVALID' });
+    return;
+  }
+  next();
+}
 
 /**
  * Start the visualization API server
@@ -668,6 +692,8 @@ export function startVisualizationServer(dbPath?: string): void {
       }
     },
   }));
+  // This route has its own parser, and reads no body without a token.
+  app.post('/api/v1/action-guard', requireSessionToken, readActionGuardRequest);
   app.use(express.json());
   // #466 — immediately after the last body parser, so every handler below sees
   // `req.body` as the `{}` express 4 guaranteed rather than express 5's
@@ -713,17 +739,7 @@ export function startVisualizationServer(dbPath?: string): void {
     if (isPublicApiPath(req.path, publicPaths)) {
       return next();
     }
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Unauthorized', code: 'AUTH_REQUIRED' });
-      return;
-    }
-    const token = authHeader.slice(7);
-    if (!validateSessionToken(token)) {
-      res.status(401).json({ error: 'Invalid token', code: 'AUTH_INVALID' });
-      return;
-    }
-    next();
+    requireSessionToken(req, res, next);
   });
 
   // ── RESTRICTED content redaction ────────────────────────

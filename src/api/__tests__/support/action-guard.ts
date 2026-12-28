@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Worker } from 'node:worker_threads';
 import express from 'express';
+import { readActionGuardRequest } from '../../action-guard-request.js';
 import { ActionGuardWorkers } from '../../action-guard-workers.js';
 import { installRequestClock } from '../../request-clock.js';
 import { createActionGuardHandler } from '../../visualization-server.js';
@@ -93,6 +94,7 @@ export interface LocalRoute {
 /** The route alone, with the workers of the test. */
 export async function startRoute(workers: ActionGuardWorkers): Promise<LocalRoute> {
   const app = express();
+  app.post(ROUTE, readActionGuardRequest);
   app.use(express.json());
   app.post(ROUTE, createActionGuardHandler(workers));
   app.get(OTHER_ROUTE, (_req, res) => { res.json({}); });
