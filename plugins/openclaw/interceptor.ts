@@ -1564,8 +1564,7 @@ export interface ApprovalCardText {
 
 /** The card's pending window (OpenClaw's own ceiling; see index.ts). */
 const CARD_EXPIRY_TEXT = 'expires in 10 min';
-/** The one suggestion on every card: fixed, so nothing in a call can change it
- *  (#875). The buttons already say that a yes is for one call. */
+/** The one suggestion on every card: fixed, so nothing in a call can change it (#875). */
 const CARD_FOOTER = `Didn't ask for this? Deny it · ${CARD_EXPIRY_TEXT}`;
 
 /** Trailing markers a clipped card line always keeps — the same regex as
@@ -1654,9 +1653,8 @@ export function plainApprovalCard(card: ApprovalCardText | undefined): PlainAppr
       why = more;
     }
   }
-  // #875: WHO also gives way to a WHAT that would otherwise be cut.
+  // #875: WHO also gives way to a WHAT that would otherwise be cut, its filler words before any part of a name.
   const missing = Math.min(120, flattenPromptField(card.action).length) - (256 - (fixed + why.length + who.length));
-  // Its filler words go before any part of a name.
   if (missing > 0) who = clipCardLine(String(card.who).replace(/^OpenClaw agent "/, 'Agent "').replace(' chat #', ' #'), Math.max(WHO_FLOOR, who.length - missing));
   const room = Math.max(40, Math.min(120, 256 - (fixed + why.length + who.length)));
   return { what: clipCardLine(card.action, room), why, who, footer: CARD_FOOTER };

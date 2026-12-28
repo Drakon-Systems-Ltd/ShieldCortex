@@ -869,6 +869,7 @@ function own<T>(table: Readonly<Record<string, T>>, key: string): T | undefined 
 
 interface Segment {
   words: string[];
+  masks: string[]; // Each word, quoted and escaped characters masked; longer than the word where `$(` cut it.
   /** Files named by `>`, `>>`, `>|`, `&>`, `<>` and `>& file` in this segment. */
   writes: string[];
   /** Files named by `<` in this segment. */
@@ -906,6 +907,7 @@ function parseShell(command: string): ParsedShell {
   const segments: Segment[] = [];
   const pipelines: string[] = [];
   let words: string[] = [];
+  let masks: string[] = [];
   let writes: string[] = [];
   let reads: string[] = [];
   let word = '';
@@ -926,6 +928,7 @@ function parseShell(command: string): ParsedShell {
     if (!inWord) return;
     if (/\{[^{}]*(?:,|\.\.)[^{}]*\}/.test(mask)) doubts.add('brace-expansion');
     const w = clipWord(word);
+    if (!redirect) masks.push(clipWord(mask));
     if (redirect === 'write') writes.push(w);
     else if (redirect === 'read') reads.push(w);
     else if (redirect === 'dup') { if (!/^(?:\d+-?|-)$/.test(word)) writes.push(w); }
@@ -940,9 +943,10 @@ function parseShell(command: string): ParsedShell {
     if (redirect) doubts.add('unsupported-redirect');
     redirect = null;
     if (words.length > 0 || writes.length > 0 || reads.length > 0) {
-      segments.push({ words, writes, reads, raw: text.slice(segStart, end).trim(), pipeline });
+      segments.push({ words, masks, writes, reads, raw: text.slice(segStart, end).trim(), pipeline });
     }
     words = [];
+    masks = [];
     writes = [];
     reads = [];
     segStart = end + 1;
@@ -1019,6 +1023,8 @@ function parseShell(command: string): ParsedShell {
     }
     if (ch === '(' || ch === ')') {
       doubts.add('shell-syntax');
+      // The word goes on after a simple `$(…)`: its mask keeps that end, or shows it is unknown.
+      if (ch === '(' && mask.endsWith('$')) mask += text.slice(i).match(/^\((?:[^()]|\([^()]*\))*\)((?:[^\s'"\\`;&|()<>]|\$\([^()]*\))*)(?=[\s;&|)]|$)/)?.[1] ?? '(';
       endWord();
       continue;
     }
@@ -3130,9 +3136,8 @@ const controlSettings = (text: string) => CONTROL_SETTINGS.find(([re]) => text.s
 const PLAIN_READERS = new Set(sw('cat head tail ls grep egrep fgrep jq wc stat cut nl du cmp md5sum sha1sum sha256sum'));
 
 /**
- * True when every step is one of `PLAIN_READERS`, with nothing set, looped over
- * or left to work out, and the guard raises none of `CONTROL_SIGNALS` once the
- * settings names are blanked out. Anything else, every script included, keeps the stronger reason.
+ * True when every step is one of `PLAIN_READERS`, with nothing set, looped over or left to work out, and the guard raises
+ * none of `CONTROL_SIGNALS` once the settings names are blanked out. Anything else, scripts included, keeps the stronger reason.
  */
 function onlyMentionsControl(command: string): boolean {
   try {
@@ -3145,9 +3150,7 @@ function onlyMentionsControl(command: string): boolean {
     })) return false;
     const blanked = CONTROL_SETTINGS.reduce((t, [re]) => t.replace(re, '/notes.txt'), command);
     return !(evaluateToolCall('Bash', { command: blanked }).signals ?? []).some((s) => CONTROL_SIGNALS.includes(s));
-  } catch {
-    return false;
-  }
+  } catch { return false; }
 }
 
 /** What a step does, in fixed words, the riskiest first. */
@@ -3194,11 +3197,20 @@ function splitHeredocs(command: string): { text: string; bodies: Array<number | 
   return { text: kept.join('\n'), bodies };
 }
 
+/** An unquoted short form that also stands for the bare name: `name{,.new}`, `name{.old,}`. */
+const BARE_NAME = /\{(?:,(?:[^{}]|\$\{[^{}]*\})*(?:\}|`[^`}]*)|(?:[^{}]|\$\{[^{}]*\})*,(?:,(?:[^{}]|\$\{[^{}]*\})*)?\})$/;
+
 /** The settings file this step changes, named in its own words, or null. */
 function stepChangesControl(seg: Segment, u: Unwrapped, category: Category | undefined): string | null {
-  // A move changes the file it takes away too: `name{,.new}`. A copy changes only where it lands: `name{.old,}`.
+  // A move changes the file it takes away too, a copy only where it lands (last).
   const moves = ['mv', 'rename'].includes(u.prog);
-  const args = u.args.map((w) => w.replace(moves ? /\{.*$/ : /\{[^{},]*,\}$/, '')).filter((w) => !w.startsWith('if='));
+  const short = moves ? BARE_NAME : /\{(?:[^{}]|\$\{[^{}]*\})*,\}$/;
+  const args = u.args.map((w, i) => {
+    const mask = seg.masks.at(i - u.args.length) ?? '';
+    const at = mask.match(short)?.index;
+    // A brace the shell leaves alone is a letter of some other file's name.
+    return /\{.*(?:,|\.\.).*\}/.test(mask.slice(0, at)) ? w.slice(0, at) : w.slice(0, at).replace(/\{/g, '_');
+  }).filter((w) => !w.startsWith('if='));
   const p = parseArgs(u.prog, args);
   const last = ['cp', 'ln', 'install'].includes(u.prog) && !hasOption(p, ['-t', '--target-directory']) ? p.operands.slice(-1) : [];
   const own = moves || (seg.writes.every(isBitBucket) && ['write', 'delete', 'perms'].includes(category ?? '')) ? args : [];
@@ -3208,10 +3220,9 @@ function stepChangesControl(seg: Segment, u: Unwrapped, category: Category | und
 }
 
 /**
- * WHAT for a command `describeShell` will not summarise: the steps that are
- * understood, then the part that is not. Every word is fixed text or a line
- * count, so nothing in the command can put its own words on the card, and it
- * never says that a step is all the command does. Reading stops where the parse may go wrong.
+ * WHAT for a command `describeShell` will not summarise: the steps that are understood, then the part
+ * that is not. Every word is fixed text or a line count, so nothing in the command can put its own words on
+ * the card, and it never says that a step is all the command does. Reading stops where the parse may go wrong.
  */
 function explainShell(command: string, known: readonly ShellDoubt[], signals: readonly string[], max: number): string {
   if (!command.trim()) return 'Run a shell command. ShieldCortex was not given the command';
@@ -3250,9 +3261,8 @@ function explainShell(command: string, known: readonly ShellDoubt[], signals: re
     // A socket path is another machine, never a file (#648 r6 B2).
     const socket = [...seg.writes, ...seg.reads, ...u.args].some((w) => /\/dev\/(?:tcp|udp)\//.test(w));
     const category = socket ? 'network' : ['ls', 'tree', 'du'].includes(u.prog) ? 'read' : describeStep({ seg: { ...seg, words }, u }, { signals, dropGitHost: true })?.category;
-    if (category === 'system' && !['reboot', 'shutdown', 'halt', 'poweroff'].includes(u.prog)) unnamed = true;
-    else if (CATEGORY_FACTS.some(([c]) => c === category)) found.add(category!);
-    else unnamed = true;
+    const vague = category === 'system' && !['reboot', 'shutdown', 'halt', 'poweroff'].includes(u.prog);
+    if (!vague && CATEGORY_FACTS.some(([c]) => c === category)) found.add(category!); else unnamed = true;
     changes ??= stepChangesControl(seg, u, category);
   }
   const place = placeOf(command);
@@ -3269,52 +3279,42 @@ function explainShell(command: string, known: readonly ShellDoubt[], signals: re
   const rest = allKnown ? 'which step is risky' : script ? (steps.length > 0 ? 'what the script does' : 'what it does') : steps.length > 0 ? 'what the rest does' : 'what it does';
   if (!loops) doubts.delete('shell-syntax');
   const why = command.length > MAX_COMMAND_CHARS ? 'it is too long' : script ? undefined : DOUBT_REASONS.find(([ids]) => ids.some((d) => doubts.has(d)))?.[1];
-  const unknown = settings && !changes
-    ? [`Can't tell if it changes ${settings}`]
+  const unknown = settings && !changes ? [`Can't tell if it changes ${settings}`]
     : [...(place ? [`Can't tell how it uses files ${CARD_PLACES[place]}`] : []), ...(why ? [`Can't tell ${rest}: ${why}`] : []), `Can't tell ${rest}`];
   const said: string[] = [];
   const scripts = script ? [...(script.lines ? [`run a ${script.language} script (${script.lines} line${script.lines === 1 ? '' : 's'})`] : []), `run a ${script.language} script`] : [''];
-  for (let n = others.length; n >= 0; n -= 1) {
-    for (const s of scripts) {
-      const list = [...lead, s, ...others.slice(0, n)].filter(Boolean).join(', ');
-      if (list) said.push(n < others.length || unnamed ? `${list} and more` : list);
-    }
+  for (let n = others.length; n >= 0; n -= 1) for (const s of scripts) {
+    const list = [...lead, s, ...others.slice(0, n)].filter(Boolean).join(', ');
+    if (list) said.push(n < others.length || unnamed ? `${list} and more` : list);
   }
   for (let n = lead.length; n > 0; n -= 1) said.push(`${lead.slice(0, n).join(', ')} and more`);
   if (lead.length === 0) said.push(...(script ? ['run a script'] : ['run a shell command', 'run a command']));
   const capital = (k: string) => `${k[0].toUpperCase()}${k.slice(1)}`;
   const lines = said.flatMap((k) => unknown.map((q) => `${capital(k)}. ${q}`));
-  if (lead.length > 0) lines.push(`${capital(lead[0])} and more`);
-  return lines.find((l) => l.length <= max) ?? lines[lines.length - 1];
+  return lines.find((l) => l.length <= max) ?? (lead.length > 0 ? `${capital(lead[0])} and more` : lines[lines.length - 1]);
 }
 
 /** 256 less the labels, the footer and the shortest WHO, for WHAT and WHY. */
 const [EXPLAIN_MIN, EXPLAIN_MAX, EXPLAIN_ROOM] = [58, 88, 151];
-/** The room left by the reasons that will be shown. A WHAT over 64 characters
- *  is only promised 64, so a WHY too long to show whole still leaves it that. */
-const explainRoom = (reason: string) => (reason.length <= EXPLAIN_ROOM - EXPLAIN_MIN
-  ? Math.min(EXPLAIN_MAX, EXPLAIN_ROOM - reason.length)
-  : Math.min(EXPLAIN_MAX, EXPLAIN_ROOM - fitReasons(reason, EXPLAIN_ROOM - WHAT_FLOOR).length));
+/** The room left by the reasons that will be shown. A WHY too long to show whole still leaves the WHAT 64. */
+const explainRoom = (reason: string) => Math.min(EXPLAIN_MAX, EXPLAIN_ROOM - (reason.length <= EXPLAIN_ROOM - EXPLAIN_MIN ? reason : fitReasons(reason, EXPLAIN_ROOM - WHAT_FLOOR)).length);
 
 /** WHAT and the guard's reasons for the interactive card (#875). */
 function cardActionAndReason(input: ApprovalCardInput): { action: string; reason: string } {
   const described = describeAction(input);
   const reason = describeSignals(input.signals);
-  const args = input.input && typeof input.input === 'object' && !Array.isArray(input.input) ? input.input as Record<string, unknown> : {};
   if (described.actionClass === undefined || classifyFamily(String(input.tool ?? '')) !== 'exec') return { action: described.text, reason };
-  const command = extractCommand(args);
+  const command = extractCommand(input.input && typeof input.input === 'object' && !Array.isArray(input.input) ? input.input as Record<string, unknown> : {});
   let shown = reason;
   const signals = Array.isArray(input.signals) ? input.signals.map(String) : [];
   if (CONTROL_SIGNALS.some((id) => signals.includes(id)) && onlyMentionsControl(command)) {
-    const strong = CONTROL_SIGNALS.map(describeSignal);
     const mention = described.confident ? `${MENTIONS_CONTROL}, can't tell if it changes them` : MENTIONS_CONTROL;
-    shown = [...new Set(reason.split(REASON_SEPARATOR).map((r) => (strong.includes(r) ? mention : r)))].join(REASON_SEPARATOR);
+    shown = [...new Set(reason.split(REASON_SEPARATOR).map((r) => (CONTROL_SIGNALS.map(describeSignal).includes(r) ? mention : r)))].join(REASON_SEPARATOR);
   }
-  let action = described.text;
   try {
-    if (!described.confident) action = explainShell(command, described.doubts, signals, explainRoom(shown));
+    if (!described.confident) return { action: explainShell(command, described.doubts, signals, explainRoom(shown)), reason: shown };
   } catch { /* the summariser's own line */ }
-  return { action, reason: shown };
+  return { action: described.text, reason: shown };
 }
 
 // ── The card ────────────────────────────────────────────────────────────────
@@ -3620,9 +3620,6 @@ export function withholdSecretCardLine(text: unknown): string {
   return text;
 }
 
-/** The one suggestion on every card, always these words. The plugin's `CARD_FOOTER` says the same. */
-const CARD_ADVICE = "Didn't ask for this? Deny it";
-
 function expiryText(ms: number): string {
   const minutes = Math.round(ms / 60_000);
   return minutes >= 1 ? `${minutes} min` : `${Math.max(1, Math.round(ms / 1000))} s`;
@@ -3641,7 +3638,7 @@ export function formatApprovalCardLines(
 ): string[] {
   const budget = opts.budget ?? 256;
   const sep = opts.separatorLength ?? 1;
-  const footer = `${opts.decisions ?? CARD_ADVICE} · expires in ${expiryText(opts.expiresInMs)}`;
+  const footer = `${opts.decisions ?? "Didn't ask for this? Deny it"} · expires in ${expiryText(opts.expiresInMs)}`;
   const prefix = opts.actionPrefix ?? '';
   // The action keeps the room the generic WHAT needs whole.
   const want = Math.min(WHAT_FLOOR, flattenCardText(card.action).length);
