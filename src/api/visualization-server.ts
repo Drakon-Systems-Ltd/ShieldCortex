@@ -38,7 +38,6 @@ import { BrainWorker } from '../worker/brain-worker.js';
 import { isPaused, isKillSwitchActive, getKillSwitchMeta, activateKillSwitch, deactivateKillSwitch } from './control.js';
 import { getRunningVersion } from './version.js';
 import { runDefencePipeline } from '../defence/pipeline.js';
-import { evaluateToolCall } from '../defence/iron-dome/tool-action-guard.js';
 import { DEFAULT_DEFENCE_CONFIG } from '../defence/types.js';
 import type { DefenceSource, DefenceConfig } from '../defence/types.js';
 import { queryAgentOperations } from '../defence/audit/queries.js';
@@ -61,6 +60,10 @@ import { registerXRayFindingRoutes } from './routes/xray-findings.js';
 import { registerDigestRoutes } from './routes/digest.js';
 import { registerSessionRoutes } from './routes/sessions.js';
 import { createIronDomeRouteGuard } from './iron-dome-route-guard.js';
+import { isLateBlock } from './action-guard-refusals.js';
+import { readActionGuardRequest, readRequest } from './action-guard-request.js';
+import { ActionGuardWorkers, answerWithoutVerdict } from './action-guard-workers.js';
+import { installRequestClock, requestStart } from './request-clock.js';
 import { readAndClearDetectionEvents } from '../xray/activity.js';
 import { classifySqlQuery } from './sql-classifier.js';
 
@@ -572,31 +575,73 @@ export function handleV1ScanBatch(req: Request, res: Response): void {
  * name + args in, the same decision + signal set the Claude hook and OpenClaw
  * interceptor already share. Content scanning stays on `/api/v1/scan`.
  *
- * Exported for unit tests.
+ * The call is judged in a worker thread, with a time limit: see
+ * action-guard-workers.ts. The promise settles when the answer has been sent,
+ * or when the client is gone.
  */
-export function handleV1ActionGuard(req: Request, res: Response): void {
-  try {
-    const { tool, args } = req.body ?? {};
-    if (!tool || typeof tool !== 'string') {
-      res.status(400).json({ error: 'tool (string) is required' });
-      return;
+export function createActionGuardHandler(workers: ActionGuardWorkers) {
+  return async (req: Request, res: Response): Promise<void> => {
+    try {
+      const read = readRequest(req);
+      if (read?.fields) {
+        // The body was read, but not held: there is nothing to judge.
+        const { tool, args, incomplete } = read.fields;
+        const refused = incomplete || isLateBlock(tool, args);
+        res.json(answerWithoutVerdict({ tool, startedAt: requestStart(req), bytes: read.bytes, refused }));
+        return;
+      }
+      const { tool, args } = req.body ?? {};
+      if (!tool || typeof tool !== 'string') {
+        res.status(400).json({ error: 'tool (string) is required' });
+        return;
+      }
+      if (args != null && (typeof args !== 'object' || Array.isArray(args))) {
+        res.status(400).json({ error: 'args must be an object' });
+        return;
+      }
+      const given = (args ?? {}) as Record<string, unknown>;
+      const call = {
+        tool,
+        args: given,
+        startedAt: requestStart(req),
+        bytes: read?.bytes ?? Number(req.headers?.['content-length'] ?? 0),
+        refused: isLateBlock(tool, given),
+      };
+      await new Promise<void>((done) => {
+        const forget = workers.judge(call, (answer) => {
+          // First, so that a failure to send does not leave the request open.
+          done();
+          res.json(answer);
+        });
+        res.once?.('close', () => {
+          forget();
+          done();
+        });
+      });
+    } catch (error) {
+      res.status(500).json({ error: (error as Error).message });
     }
-    if (args != null && (typeof args !== 'object' || Array.isArray(args))) {
-      res.status(400).json({ error: 'args must be an object' });
-      return;
-    }
-    const verdict = evaluateToolCall(tool, (args ?? {}) as Record<string, unknown>);
-    res.json({
-      decision: verdict.decision,
-      signals: verdict.signals,
-      severity: verdict.severity,
-      family: verdict.family,
-      action: verdict.action,
-      reason: verdict.reason,
-    });
-  } catch (error) {
-    res.status(500).json({ error: (error as Error).message });
+  };
+}
+
+const actionGuardWorkers = new ActionGuardWorkers();
+
+/** Exported for unit tests. */
+export const handleV1ActionGuard = createActionGuardHandler(actionGuardWorkers);
+
+/** Hands a request on only when it carries the session token. */
+function requireSessionToken(req: Request, res: Response, next: () => void): void {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Unauthorized', code: 'AUTH_REQUIRED' });
+    return;
   }
+  const token = authHeader.slice(7);
+  if (!validateSessionToken(token)) {
+    res.status(401).json({ error: 'Invalid token', code: 'AUTH_INVALID' });
+    return;
+  }
+  next();
 }
 
 /**
@@ -630,6 +675,7 @@ export function startVisualizationServer(dbPath?: string): void {
   // Before every listener of this server, so also before CORS, body parsing,
   // the routes and upgrades.
   installHostCheck(server, allowedHostsFromEnv(), HOST_NOT_ALLOWED_RESPONSE);
+  installRequestClock(server);
 
   // Middleware — CORS restricted to localhost by default
   const allowedOrigins = process.env.CORTEX_CORS_ORIGINS
@@ -646,6 +692,8 @@ export function startVisualizationServer(dbPath?: string): void {
       }
     },
   }));
+  // This route has its own parser, and reads no body without a token.
+  app.post('/api/v1/action-guard', requireSessionToken, readActionGuardRequest);
   app.use(express.json());
   // #466 — immediately after the last body parser, so every handler below sees
   // `req.body` as the `{}` express 4 guaranteed rather than express 5's
@@ -691,17 +739,7 @@ export function startVisualizationServer(dbPath?: string): void {
     if (isPublicApiPath(req.path, publicPaths)) {
       return next();
     }
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Unauthorized', code: 'AUTH_REQUIRED' });
-      return;
-    }
-    const token = authHeader.slice(7);
-    if (!validateSessionToken(token)) {
-      res.status(401).json({ error: 'Invalid token', code: 'AUTH_INVALID' });
-      return;
-    }
-    next();
+    requireSessionToken(req, res, next);
   });
 
   // ── RESTRICTED content redaction ────────────────────────
@@ -1429,6 +1467,9 @@ export function startVisualizationServer(dbPath?: string): void {
     // Stop the brain worker
     brainWorker.stop();
 
+    // Stop the Action Guard workers; a call that is still open gets its answer
+    actionGuardWorkers.stop();
+
     // Clear polling intervals
     clearInterval(decayTickInterval);
     clearInterval(eventPollInterval);
@@ -1502,6 +1543,9 @@ export function startVisualizationServer(dbPath?: string): void {
     cleanupSessionToken();
     process.exit(1);
   }
+
+  // Before the first request, so that it does not wait for them.
+  actionGuardWorkers.start();
 
   server.listen(Number(PORT), HOST, () => {
     console.log(`

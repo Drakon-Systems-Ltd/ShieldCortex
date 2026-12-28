@@ -7,6 +7,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.32.3] - 2026-12-28
+
+Patch release on 5.32.2: the local API checks tool calls in separate worker threads, with a time limit. While enforcing, a call whose check takes too long may need approval or be stopped. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
+
+### Changed
+- **The local API now checks tool calls in separate worker threads, with a time limit.** While enforcing, when the API reports that a check didn't finish in time, the call needs approval, or is stopped where there is no approval prompt. Some calls are stopped instead, in advisory mode too.
+
 ## [5.32.2] - 2026-12-27
 
 Patch release on 5.32.1: the local dashboard answers only under local host names and the names you add. If you open it under another name, for example through a proxy, see Changed before you upgrade. No database schema change. Other standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
