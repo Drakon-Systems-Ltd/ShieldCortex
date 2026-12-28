@@ -78,6 +78,15 @@ describe('#875 — a card always says what is understood', () => {
       expect(layouts(c)[0]).toContain(`What: ${c.action} | Why: ${c.reason} | `);
     }
   });
+
+  it('takes about as long for a long input in many parts as for one in a single part', () => {
+    const time = (parts: number) => Math.min(...[1, 2, 3].map(() => {
+      const start = performance.now();
+      card(`echo ${'$()'.repeat(parts)}{`.padEnd(8192, ','));
+      return performance.now() - start;
+    }));
+    expect(time(64) / time(0)).toBeLessThan(20);
+  }, 120_000);
 });
 
 describe('#875 — the reason names what was matched', () => {
