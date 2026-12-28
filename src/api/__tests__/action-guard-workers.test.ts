@@ -258,6 +258,42 @@ ${READY}`);
     }
   });
 
+  it('uses a verdict that was ready at the time limit, and none that was ready 1 ms later', async () => {
+    // A copy of the pool that is loaded at a made-up time, so the test knows where the clock of the workers starts.
+    const [loadedAt, clockStart] = [5_000, 1_000_000];
+    const clocks = [
+      jest.spyOn(performance, 'now').mockReturnValue(loadedAt),
+      jest.spyOn(process.hrtime, 'bigint').mockReturnValue(BigInt(clockStart + loadedAt) * 1_000_000n),
+    ];
+    let Pool = ActionGuardWorkers;
+    try {
+      await jest.isolateModulesAsync(async () => { Pool = (await import('../action-guard-workers.js')).ActionGuardWorkers; });
+    } finally {
+      for (const clock of clocks) clock.mockRestore();
+    }
+    expect(Pool).not.toBe(ActionGuardWorkers);
+    const pool = new Pool(files.file(HOLDING_WORKER));
+    running.push(pool);
+    await allReady(pool);
+
+    // The time stands still and nothing else runs in between, so a pause of the machine does not count.
+    const asked = 9_000;
+    const time = jest.spyOn(performance, 'now').mockReturnValue(asked);
+    try {
+      const given: Record<string, string> = {};
+      for (const [name, ms] of [['1 ms before', -1], ['at the limit', 0], ['1 ms after', 1]] as const) {
+        pool.judge(call({ args: { hold: true } }), (answer) => { given[name] = answer.decision; });
+        const { job, worker } = [...inside(pool).slots].find((slot) => slot.job)!;
+        const answer = { decision: 'allow', signals: ['from-the-worker'], severity: 'benign', family: 'exec', action: 'x', reason: '' };
+        worker.emit('message', { type: 'verdict', id: job!.id, answer, at: clockStart + asked + JUDGE_LIMIT_MS + ms });
+      }
+      expect(given).toEqual({ '1 ms before': 'allow', 'at the limit': 'allow', '1 ms after': 'require_approval' });
+      expect(warnings).toHaveLength(1);
+    } finally {
+      time.mockRestore();
+    }
+  });
+
   it('ignores a message that comes after the answer', async () => {
     // The worker is not ended here, and it sends its verdict when the test lets it: after the late answer.
     const gate = new Int32Array(new SharedArrayBuffer(4));
