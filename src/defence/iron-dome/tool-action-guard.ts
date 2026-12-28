@@ -44,6 +44,7 @@ import type { NativeArtifactCapture, NativeArtifactProvenance } from './native-e
 import { forEachWindow } from '../scan-windows.js';
 import { bodyIsAllDataRead } from './heredoc-data-read.js';
 import { shadowEffectsForCommand, type ShadowEffectsObservation } from './command-model/effects.js';
+import { stripHashTails, stripShellComments, type HeredocLang } from './command-model/comments.js';
 import {
   MEMORY_DIRECTIVE_SIGNAL,
   memoryDirectiveHoldReason,
@@ -7512,20 +7513,73 @@ function isPurePrint(cmd: string): boolean {
   return /^(?:echo|printf)\b/.test(body);
 }
 
+/** An interpreter named as a whole word, on a heredoc's own line. */
+const HEREDOC_READER_WORD = /(?:^|[\s/])(bash|sh|zsh|ksh|dash|python[\d.]{0,12}|node|nodejs|ruby|perl|php)(?=\s|$)/g;
+
+/**
+ * The likely reader of a heredoc body, for its comment rules only: the interpreter in
+ * its own statement, else the language of the file it is written to, else an
+ * interpreter it is piped into. `null`: data. Whatever it names, the comment
+ * reader removes no more than `stripHashTails`.
+ */
+function heredocCommentLang(before: string, after: string): HeredocLang {
+  const last = (part: string): HeredocLang => {
+    const word = [...part.matchAll(HEREDOC_READER_WORD)].at(-1)?.[1];
+    return word === undefined ? null : langFromInterpreter(word);
+  };
+  const own = after.split(/[;|&]/, 1)[0]!;
+  const direct = last(`${before} ${own}`);
+  if (direct !== null) return direct;
+  const file = heredocOutputFile(`${before} ${own}`) ?? heredocOutputFile(after);
+  if (file !== null) {
+    const ext = /\.(\w{1,12})$/.exec(file)?.[1]?.toLowerCase();
+    if (ext === undefined || /^(?:sh|bash|zsh|ksh)$/.test(ext)) return 'sh';
+    const lang = langFromPath(file);
+    return lang === 'sh' ? null : lang;              // `sh` here is only the default for an unknown suffix
+  }
+  return after[own.length] === '|' ? last(after.slice(own.length + 1).split(/[;&]/, 1)[0]!) : null;
+}
+
+/**
+ * How one evaluation reads `#` in shell text. `quoted` is the comment reader
+ * (`command-model/comments.ts`); `line` is `stripHashTails`.
+ * `texts` holds the texts the `line` reading shortened, and what the comment
+ * reader made of each text once it walked it. The `line` reading only notes a
+ * text, so no walk takes from its time.
+ */
+interface CommentReading { mode: 'line' | 'quoted'; texts: Map<string, string | undefined>; }
+
+function walkComments(text: string): string {
+  if (text.includes('#')) __furtherJudgingForTest.walked?.(text);
+  return stripShellComments(text, heredocCommentLang);
+}
+
+/** `text` as the comment reader gives it, walked once for both readings. */
+function walkedOnce(text: string, texts: CommentReading['texts']): string {
+  const known = texts.get(text);
+  if (known !== undefined) return known;
+  const read = walkComments(text);
+  texts.set(text, read);
+  return read;
+}
+
 /**
  * Strip `#` comments so a token mentioned only in a comment is not an action.
  *
- * Unchanged since 5.5.0, deliberately (#713 review round 3). An earlier #713
- * round kept any comment holding a lone CR, U+2028 or U+2029 so the heredoc
- * data-read relief could see the terminator; but a kept comment reaches
- * discovery, whose list is capped at `MAX_DETECTED_SCRIPTS`, so eight
- * ordinary CRLF comments of the form `# ; python3 /tmp/fake.py` filled the list
- * before the file the interpreter really runs was reached. The relief now
- * judges the ORIGINAL command (`dataReadHeredocDiscoverySurface`), so this
- * function never has to carry evidence for it.
+ * A `#` is a comment only where the shell starts one, or, in a here-document for
+ * another language, where that language does. The two readings can
+ * give different text, and script discovery works to a fixed list size
+ * (`MAX_DETECTED_SCRIPTS`, `MAX_FURTHER_SCRIPTS`), so when they differ
+ * `evaluateToolCall` can judge a call a second time, and the stronger verdict
+ * stands.
  */
-function stripComments(cmd: string): string {
-  return cmd.replace(/(^|\s)#[^\n]*/g, '$1 ');
+function stripComments(cmd: string, reading?: CommentReading): string {
+  if (!reading) return walkComments(cmd);
+  if (reading.mode === 'quoted') return walkedOnce(cmd, reading.texts);
+  // The comment reader removes no more than this, so a text left whole is not compared.
+  const line = stripHashTails(cmd);
+  if (line !== cmd) reading.texts.set(cmd, undefined);
+  return line;
 }
 
 // Interpreters that EXECUTE a heredoc body they read. If one of these introduces
@@ -7679,10 +7733,10 @@ function stripQuotedHeredocs(cmd: string): string {
  * otherwise; never trusts quote removal (see note above) so it cannot be evaded
  * by quoting a command name.
  */
-export function commandScanText(cmd: string): string {
+export function commandScanText(cmd: string, reading?: CommentReading): string {
   if (!cmd) return '';
   if (isPurePrint(cmd)) return '';
-  return stripComments(stripQuotedHeredocs(cmd));
+  return stripComments(stripQuotedHeredocs(cmd), reading);
 }
 
 // ── Script-file invocation (issue #4) ────────────────────────────────────────
@@ -8212,12 +8266,13 @@ function keepFinished(v: ToolGuardVerdict, options: CoreOptions | undefined): To
 }
 
 /** @internal Test seam: the clock of the time limit, and what is told of each
- *  evaluation, of the first verdict and of each further group as it is judged.
- *  Not exported from the package entry. */
+ *  evaluation, of the first verdict, of each further group as it is judged and
+ *  of each text the comment reader walks. Not exported from the package entry. */
 export const __furtherJudgingForTest: {
   now: () => number;
   evaluated?: () => void;
   first?: (v: ToolGuardVerdict) => void;
+  walked?: (text: string) => void;
   judged?: (scripts: string[], group: { surface: string; index: number; of: number }) => void;
 } = { now: () => performance.now() };
 
@@ -8242,6 +8297,8 @@ function hasUnjudgedGroup(f: CallFold): boolean {
 /** The options the core evaluator reads, plus this call's shared script reads. */
 type CoreOptions = Pick<ToolGuardOptions, 'resolveScriptSource' | 'isReviewedScript'> & {
   scriptReads?: ScriptReads;
+  /** How this evaluation reads `#`; set by `evaluateToolCall`. */
+  comments?: CommentReading;
   /** Every finding of this call, for `keepTighteningSignals`. */
   findings?: ToolGuardVerdict[];
 };
@@ -8311,6 +8368,7 @@ function foldScriptSources(
   subst?: SubstitutionState,
   reads?: ScriptReads,
 ): ScriptFoldParts {
+  const comments = subst?.comments;
   const narrowRoots = scanScriptInvocations(execCommand, 0, false, FIRST_SCAN);
   const roots = narrowRoots.found;
   // With no reader there is nothing further to read: the narrow answer stands.
@@ -8464,8 +8522,8 @@ function foldScriptSources(
     const reviewedScan = next.lang !== 'sh'
       ? blankPythonDocstrings(blankInterpreterComments(plainSrc, next.lang), next.lang, src)
       : expandedSrc === plainSrc
-        ? commandScanText(plainSrc)
-        : `${commandScanText(plainSrc)}\n${commandScanText(expandedSrc)}`;
+        ? commandScanText(plainSrc, comments)
+        : `${commandScanText(plainSrc, comments)}\n${commandScanText(expandedSrc, comments)}`;
     if (isReviewed) {
       // #522 (GPT-6 round-6) residual, NAMED rather than closed: a reviewed
       // entry skips this file's body — catastrophic scan included — before
@@ -8715,6 +8773,8 @@ interface SubstitutionState {
   total: number;
   /** Files already spliced on the current path — a file that reads itself terminates. */
   visited: Set<string>;
+  /** How the evaluation this state belongs to reads `#` in the scripts it folds. */
+  comments?: CommentReading;
 }
 
 function newSubstitutionState(): SubstitutionState {
@@ -8759,11 +8819,10 @@ function fileReadSubstitutionTargets(body: string): string[] | null {
  * Inside double quotes the shell's four active characters (`\` `"` `$` `` ` ``)
  * are made literal; unquoted, every operator the shell would otherwise parse
  * is too (`'` `;` `&` `|` `<` `>` `(` `)`). In BOTH contexts `#` and `<` are
- * escaped as well: `stripComments` and `stripQuotedHeredocs` do not track
- * quotes, so an unescaped `# …` or `<<'EOF'` inside the splice would erase the
- * typed command's tail from the surface (review r1 of #548). An escaped byte
- * is still on the surface for every rule that reads text, so this is never
- * less scanning — only never more syntax.
+ * escaped as well: spliced text is data, so it starts no comment and no heredoc
+ * on the surface, also for the readers that do not track quotes (the `line`
+ * comment reading and `stripQuotedHeredocs`). An escaped byte is still on the
+ * surface for every rule that reads text (review r1 of #548).
  */
 function escapeSpliced(content: string, inDoubleQuotes: boolean): string {
   return inDoubleQuotes
@@ -9251,7 +9310,7 @@ function dataReadHeredocRelief(rawCommand: string): boolean {
  * loader behind a comment the classifier then accepted; keeping such comments
  * instead let them saturate discovery's bounded list. Judging the original
  * body needs neither: the classifier sees every terminator as the interpreter
- * does, and `stripComments` stays exactly as 5.5.0 scanned.
+ * does, whichever way `stripComments` reads the command.
  *
  * `rawCommand` must also predate `deobfuscateIfs` (N1, #732 review round 4),
  * not only comment-stripping: that pass erases every `${IFS...}`/`$IFS`
@@ -9276,7 +9335,7 @@ function dataReadHeredocDiscoverySurface(rawCommand: string, execCommand: string
 }
 
 /**
- * The exact text `evaluateToolCall` hands to script discovery for `command`:
+ * The text script discovery gets for `command` on the `quoted` comment reading:
  * `commandScanText` with the #713 relief applied. Exported so tests exercise
  * the production composition rather than `detectScriptInvocations` alone,
  * which never relieves anything by itself.
@@ -9647,12 +9706,12 @@ function openclawProcessAction(args: Record<string, unknown>): string | null {
  * not send, and answering `allow` to it would rest on ShieldCortex guessing
  * which fields that host ignores.
  */
-function openclawProcessVerdict(args: Record<string, unknown>): ToolGuardVerdict {
+function openclawProcessVerdict(args: Record<string, unknown>, comments?: CommentReading): ToolGuardVerdict {
   const block = openclawProcessTextBlock(args);
   if (block) return block;
 
   const byVerb = openclawProcessVerbVerdict(args);
-  const { floors, holds } = openclawProcessTextFindings(args);
+  const { floors, holds } = openclawProcessTextFindings(args, comments);
   // An inspect verb keeps its allow unless a payload is on the floor.
   if (floors.length === 0 && byVerb.decision === 'allow') return byVerb;
   // An unknown verb keeps its own answer unless a payload is on the floor.
@@ -9694,9 +9753,11 @@ function openclawProcessTextBlock(args: Record<string, unknown>): ToolGuardVerdi
 /**
  * Classify typed text as shell input. Self-protection findings take priority
  * in the approval reason; otherwise a prompt-only finding supplies the reason
- * for a mutating verb.
+ * for a mutating verb. The text is judged on the comment reading of the call.
  */
-function openclawProcessTextFindings(args: Record<string, unknown>): { floors: ToolGuardVerdict[]; holds: ToolGuardVerdict[] } {
+function openclawProcessTextFindings(
+  args: Record<string, unknown>, comments?: CommentReading,
+): { floors: ToolGuardVerdict[]; holds: ToolGuardVerdict[] } {
   const floors: ToolGuardVerdict[] = [];
   const holds: ToolGuardVerdict[] = [];
   for (const key of OPENCLAW_PROCESS_PAYLOAD_KEYS) {
@@ -9704,7 +9765,10 @@ function openclawProcessTextFindings(args: Record<string, unknown>): { floors: T
     if (typeof payload !== 'string' || payload === '') continue;
     let inner: ToolGuardVerdict;
     try {
-      inner = evaluateToolCall('Bash', { command: payload });
+      const findings: ToolGuardVerdict[] = [];
+      // With no resolver there are no further scripts, so the start time is not used.
+      inner = findings.reduce(keepTighteningSignals, withFurtherScripts(0, undefined, o =>
+        gatedVerdict('Bash', { command: payload }, undefined, { ...o, comments, findings })));
     } catch {
       continue;
     }
@@ -10109,6 +10173,84 @@ function commandEvidencePass(
   return best;
 }
 
+/**
+ * Judge the whole call on the `line` comment reading, further scripts included,
+ * and then, when the comment reader gives another text for something read, on
+ * the `quoted` one. The first answer is complete before the comment reader
+ * walks any text, and the second can only add to it (`mergeReadings`). A block
+ * is the answer at once. So is a first reading that ran out of time: the call
+ * is held, and nothing is judged again.
+ *
+ * The first reading asks the caller's resolver; the second judges the text it
+ * handed back, and asks only for paths the first did not reach.
+ *
+ * With a resolver the second reading has a FURTHER_TIME_LIMIT_MS of its own, from
+ * the end of the first; comparing the texts counts towards it. The limit stops
+ * further scripts, not the first batch. Without a resolver the second reading
+ * starts only when no more than half of FURTHER_TIME_LIMIT_MS is used, else the
+ * call is held. Once started, nothing here cuts it short.
+ *
+ * `settle` is applied to the answer of each reading: a check outside the scripts
+ * that can still make it a block.
+ */
+function inBothReadings(
+  startedAt: number,
+  options: ToolGuardOptions | undefined,
+  judge: (options: CoreOptions) => ToolGuardVerdict,
+  settle: (v: ToolGuardVerdict, comments: CommentReading) => ToolGuardVerdict = v => v,
+): ToolGuardVerdict {
+  const resolve = options?.resolveScriptSource;
+  const handedBack = new Map<string, string | null>();
+  let second = false;
+  const shared: ToolGuardOptions | undefined = typeof resolve !== 'function' ? options : {
+    ...options,
+    resolveScriptSource: (path) => {
+      if (second && handedBack.has(path)) return handedBack.get(path)!;
+      handedBack.set(path, null);                        // what a resolver that throws leaves behind
+      const text = resolve(path);
+      handedBack.set(path, text);
+      return text;
+    },
+  };
+  const texts: CommentReading['texts'] = new Map();
+  const line: CommentReading = { mode: 'line', texts };
+  const first = settle(withFurtherScripts(startedAt, shared, o => judge({ ...o, comments: line })), line);
+  if (first.decision === 'block' || first.signals.includes(TIME_LIMIT_SIGNAL) || texts.size === 0) return first;
+  const firstEnded = __furtherJudgingForTest.now();
+  if (![...texts.keys()].some(text => walkedOnce(text, texts) !== stripHashTails(text))) return first;
+  if (typeof resolve !== 'function' && 2 * (__furtherJudgingForTest.now() - startedAt) > FURTHER_TIME_LIMIT_MS) {
+    return heldForTime(first, [TIME_LIMIT_SIGNAL],
+      `not all of this command was checked in the time allowed [rule: ${TIME_LIMIT_SIGNAL}; fix: split it into shorter commands]`);
+  }
+  second = true;
+  const quoted: CommentReading = { mode: 'quoted', texts };
+  return mergeReadings(first, settle(withFurtherScripts(firstEnded, shared, o => judge({ ...o, comments: quoted })), quoted));
+}
+
+/**
+ * The complete answers of the two comment readings as one. The stronger wins, and
+ * ties go by the rules of `decideWithFurther`: a name that only `quoted` has
+ * joins the signals of a held call when it makes release harder, and goes on the
+ * record when it could release it.
+ */
+function mergeReadings(line: ToolGuardVerdict, quoted: ToolGuardVerdict): ToolGuardVerdict {
+  const merged = decideWithFurther(line, quoted);
+  // That merge describes a find in a further script. Here both answers are about
+  // the same call, so its fixed texts are replaced.
+  const given = new Set([...(line.matches ?? []), ...(quoted.matches ?? [])]);
+  const matches = merged.matches?.map(m => (given.has(m) || OPAQUE_SIGNALS.has(m.signal) ? m : { ...m, span: 'found in this command' }));
+  const note = `${line.reason} [further scripts: `;
+  const reason = merged.reason !== quoted.reason && merged.reason.startsWith(note)
+    ? `${line.reason} [also: ${merged.reason.slice(note.length)}` : merged.reason;
+  const extraSignals = [...new Set([...(line.extraSignals ?? []), ...(quoted.extraSignals ?? [])])].sort();
+  return {
+    ...merged,
+    reason,
+    ...(matches ? { matches } : {}),
+    ...(extraSignals.length > 0 ? { extraSignals } : {}),
+  };
+}
+
 export function evaluateToolCall(
   toolName: string,
   args: Record<string, unknown> = {},
@@ -10121,27 +10263,29 @@ export function evaluateToolCall(
   // The rescan path is intentionally unobserved: it skips `withShadowEffects`,
   // so its verdict carries no shadow record (absent = not observed, #1065).
   const startedAt = __furtherJudgingForTest.now();
-  if (skipSchema) return withFurtherScripts(startedAt, options, o => evaluateToolCallCore(toolName, args, config, o, true));
+  if (skipSchema) return inBothReadings(startedAt, options, o => evaluateToolCallCore(toolName, args, config, o, true));
 
   // The findings are read after every stage and merge below, which choose by
   // `signals`: what they return stays as it is, with names added at the end.
   const findings: ToolGuardVerdict[] = [];
-  let judged = withFurtherScripts(startedAt, options, o => gatedVerdict(toolName, args, config, { ...o, findings }));
+  const rejectedProcessCall = (v: ToolGuardVerdict): boolean => v.severity === 'dangerous'
+    && exactSpecialContractName(toolName) === 'openclaw.process' && !validateToolInput(toolName, args, 'enforce').ok;
   // Typed text of a rejected `process` call that ends at the dangerous tier. It
-  // is judged once and only here, so it takes no time from the scripts of the
-  // call. A text that blocks an accepted call blocks this one, also when the
-  // time of the scripts has run out. A call that is a block already stays as
-  // it is.
-  if (judged.severity === 'dangerous' && exactSpecialContractName(toolName) === 'openclaw.process'
-    && !validateToolInput(toolName, args, 'enforce').ok) {
+  // is judged once per reading and only here, so it takes no time from the
+  // scripts of the call. A text that blocks an accepted call blocks this one,
+  // also when the time of the scripts has run out. A call that is a block
+  // already stays as it is.
+  const withTypedText = (v: ToolGuardVerdict, comments: CommentReading): ToolGuardVerdict => {
+    if (!rejectedProcessCall(v)) return v;
     const block = openclawProcessTextBlock(args);
-    if (block) {
-      judged = block;
-    } else {
-      const { floors, holds } = openclawProcessTextFindings(args);
-      findings.push(...floors, ...holds);
-    }
-  }
+    if (block) return block;
+    const { floors, holds } = openclawProcessTextFindings(args, comments);
+    findings.push(...floors, ...holds);
+    return v;
+  };
+  const judged = inBothReadings(
+    startedAt, options, o => gatedVerdict(toolName, args, config, { ...o, findings }), withTypedText,
+  );
   let v = findings.reduce(keepTighteningSignals, judged);
   // Contract drift rides ALONGSIDE the verdict and cannot change it. The
   // recursive rescan passes (`skipSchema`) never re-observe: the outer call
@@ -10308,10 +10452,13 @@ function scriptlessGroupVerdict(first: ToolGuardVerdict, g: ScriptFold, subst: S
 /** `v` for a call the clock cut short: at least an ask, never weaker than `v`,
  *  with the time-limit signal and the unread mark. While the guard enforces, no
  *  `autoApprove` entry and no broker releases it (GUARD_PROMPT_ONLY_SIGNALS),
- *  so every name stays in `signals`. */
-function heldForTime(v: ToolGuardVerdict): ToolGuardVerdict {
-  const added = [TIME_LIMIT_SIGNAL, 'opaque-script-invocation'];
-  const why = buildReason('not every script this command runs was checked in the time allowed', added);
+ *  so every name stays in `signals`. `added` and `why` are given for a call that
+ *  is held for its own text and not for its scripts. */
+function heldForTime(
+  v: ToolGuardVerdict,
+  added: string[] = [TIME_LIMIT_SIGNAL, 'opaque-script-invocation'],
+  why = buildReason('not every script this command runs was checked in the time allowed', added),
+): ToolGuardVerdict {
   const signals = [...new Set([...v.signals, ...added])];
   if (v.decision !== 'allow') {
     const severity = SEVERITY_RANK[v.severity] > SEVERITY_RANK.dangerous ? v.severity : 'dangerous';
@@ -10791,7 +10938,7 @@ function evaluateToolCallCore(
   // smuggled onto this name under an undeclared key, which is the one thing
   // that path exists to catch.
   if (!skipSchema && exactSpecialContractName(toolName) === 'openclaw.process') {
-    return openclawProcessVerdict(args);
+    return openclawProcessVerdict(args, options?.comments);
   }
 
   // read-secret-file (Option B, DECISIONS 2026-12-06 09:13Z): the read-path
@@ -10902,7 +11049,7 @@ function evaluateToolCallCore(
   // docs/data writes (a message body, runbook prose). #93 carves out script /
   // memory / shebang write targets above. See commandScanText for the
   // printed/commented-token suppression within a shell command.
-  const scannedCommand = commandScanText(command);
+  const scannedCommand = commandScanText(command, options?.comments);
   // #629: read-only inspection statements (search/print/list) are blanked so
   // their arguments are not rated as commands. Exec family only, and never
   // when the remaining text can still reach the network. EXTERNAL_EGRESS only
@@ -10925,6 +11072,7 @@ function evaluateToolCallCore(
   // merely *is* a script is untouched, preserving the field discipline above.
   // An oversized command is already flagged (and already anomalous); skip the
   // work rather than tokenise 50k+ chars of it.
+  subst.comments = options?.comments;
   const fold: ScriptFold = command.length > OVERSIZED_COMMAND_LENGTH
     ? EMPTY_FOLD
     : foldForEvaluation(dataReadHeredocDiscoverySurface(rawCommand, execCommand), execSurface.length, options, subst);
