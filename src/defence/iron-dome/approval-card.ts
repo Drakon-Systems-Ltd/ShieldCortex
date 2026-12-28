@@ -926,7 +926,7 @@ function parseShell(command: string): ParsedShell {
   };
   const endWord = () => {
     if (!inWord) return;
-    if (/\{[^{}]*(?:,|\.\.)[^{}]*\}/.test(mask)) doubts.add('brace-expansion');
+    if (/\{(?:[^{},.]|\.(?!\.))*(?:,|\.\.)[^{}]*\}/.test(mask)) doubts.add('brace-expansion');
     const w = clipWord(word);
     if (!redirect) masks.push(clipWord(mask));
     if (redirect === 'write') writes.push(w);
@@ -1023,8 +1023,8 @@ function parseShell(command: string): ParsedShell {
     }
     if (ch === '(' || ch === ')') {
       doubts.add('shell-syntax');
-      // The word goes on after a simple `$(…)`: its mask keeps that end, or shows it is unknown.
-      if (ch === '(' && mask.endsWith('$')) mask += text.slice(i).match(/^\((?:[^()]|\([^()]*\))*\)((?:[^\s'"\\`;&|()<>]|\$\([^()]*\))*)(?=[\s;&|)]|$)/)?.[1] ?? '(';
+      // The word goes on after a simple `$(…)`: its mask keeps that end, or shows it is unknown. The limit keeps many of them cheap.
+      if (ch === '(' && mask.endsWith('$')) mask += text.slice(i).match(/^\((?:[^()]|\([^()]*\))*\)((?:[^\s'"\\`;&|()<>]|\$\([^()]*\)){0,256})(?=[\s;&|)]|$)/)?.[1] ?? '(';
       endWord();
       continue;
     }
@@ -3184,8 +3184,7 @@ const QUIET_STEPS = new Set([...sw('for case select function done fi esac } [[ ]
 /** The command without its heredoc bodies, and each body's length (null: no end). */
 function splitHeredocs(command: string): { text: string; bodies: Array<number | null> } {
   const lines = command.slice(0, MAX_COMMAND_CHARS).split('\n');
-  const kept: string[] = [];
-  const bodies: Array<number | null> = [];
+  const [kept, bodies]: [string[], Array<number | null>] = [[], []];
   for (let i = 0; i < lines.length; i += 1) {
     kept.push(lines[i]);
     for (const m of lines[i].matchAll(/(?<!<)<<(?!<)-?\s*['"\\]?([A-Za-z_]\w*)/g)) {
@@ -3220,9 +3219,8 @@ function stepChangesControl(seg: Segment, u: Unwrapped, category: Category | und
 }
 
 /**
- * WHAT for a command `describeShell` will not summarise: the steps that are understood, then the part
- * that is not. Every word is fixed text or a line count, so nothing in the command can put its own words on
- * the card, and it never says that a step is all the command does. Reading stops where the parse may go wrong.
+ * WHAT for a command `describeShell` will not summarise: the steps that are understood, then the part that is not, never that a step is
+ * all it does. Every word is fixed text or a line count, never the command's own words. Reading stops where the parse may go wrong.
  */
 function explainShell(command: string, known: readonly ShellDoubt[], signals: readonly string[], max: number): string {
   if (!command.trim()) return 'Run a shell command. ShieldCortex was not given the command';
@@ -3237,8 +3235,7 @@ function explainShell(command: string, known: readonly ShellDoubt[], signals: re
   let fed = -1; // The pipeline a download feeds: running it is one action with it.
   let script: { language: string; lines: number | null } | null = null;
   let changes: string | null = null;
-  let loops = false;
-  let unnamed = false; // A step the card cannot name reads "and more", never nothing.
+  let [loops, unnamed] = [false, false]; // An unnamed step: one the card cannot name reads "and more", never nothing.
   for (const seg of segments.slice(0, MAX_STEPS)) {
     if (text.indexOf(seg.raw) >= cut) { unnamed = true; break; }
     if (RESERVED_WORDS.has(seg.words[0] ?? '')) doubts.add('shell-syntax');
@@ -3271,8 +3268,7 @@ function explainShell(command: string, known: readonly ShellDoubt[], signals: re
   if (changes) found.delete('write');
   // A danger, then a change to the settings, comes before anything else.
   const facts = (lead: boolean) => CATEGORY_FACTS.filter(([c]) => found.has(c) && danger.includes(c) === lead).map(([, words]) => words);
-  const lead = [...facts(true), ...(changes ? [`change ${changes}`] : [])];
-  const others = facts(false);
+  const [lead, others] = [[...facts(true), ...(changes ? [`change ${changes}`] : [])], facts(false)];
   const steps = [...lead, ...others];
   // Every step is understood, but not which one the guard's reasons are about.
   const allKnown = !script && !unnamed && danger.length === 0 && steps.length > 0 && [...doubts].every((d) => d === 'uncovered-signal');
@@ -3294,8 +3290,7 @@ function explainShell(command: string, known: readonly ShellDoubt[], signals: re
   return lines.find((l) => l.length <= max) ?? (lead.length > 0 ? `${capital(lead[0])} and more` : lines[lines.length - 1]);
 }
 
-/** 256 less the labels, the footer and the shortest WHO, for WHAT and WHY. */
-const [EXPLAIN_MIN, EXPLAIN_MAX, EXPLAIN_ROOM] = [58, 88, 151];
+const [EXPLAIN_MIN, EXPLAIN_MAX, EXPLAIN_ROOM] = [58, 88, 151]; // Room: 256 less the labels, the footer and the shortest WHO.
 /** The room left by the reasons that will be shown. A WHY too long to show whole still leaves the WHAT 64. */
 const explainRoom = (reason: string) => Math.min(EXPLAIN_MAX, EXPLAIN_ROOM - (reason.length <= EXPLAIN_ROOM - EXPLAIN_MIN ? reason : fitReasons(reason, EXPLAIN_ROOM - WHAT_FLOOR)).length);
 
