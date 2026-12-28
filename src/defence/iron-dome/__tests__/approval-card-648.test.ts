@@ -82,7 +82,7 @@ describe('#648 — the screenshot card', () => {
       'Read a file in your SSH folder: "~/.ssh/config"',
       'Why: touches a sensitive file (keys, passwords or credentials)',
       'Who: Claude Code on veronica-box · session sc-0123456789abcdef',
-      'Allow once or deny · expires in 10 min',
+      "Didn't ask for this? Deny it · expires in 10 min",
     ]);
   });
 
@@ -389,6 +389,6 @@ describe('#648 — layout fits the 256-character card', () => {
       { expiresInMs: 600_000 },
     );
     expect(lines.join('\n').length).toBeLessThanOrEqual(256);
-    expect(lines[3]).toBe('Allow once or deny · expires in 10 min');
+    expect(lines[3]).toBe("Didn't ask for this? Deny it · expires in 10 min");
   });
 });
