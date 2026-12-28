@@ -100,14 +100,14 @@ Two independent checks on #1210. They are separate checks and need different evi
 
 ## Stage E2 report (added 28 Dec 2026)
 
-The report that Gap A above calls "not started" now exists: `src/defence/iron-dome/__tests__/adr002-coverage-report-1065.test.ts`. It is a test file only. It changes no runtime file, verdict, default or block list, and it does not change the word-parity test. Both gaps stay open. This section was written against `6f727588`, not the commit named at the top of this file.
+The report that Gap A above calls "not started" now exists: `src/defence/iron-dome/__tests__/adr002-coverage-report-1065.test.ts`. It is a test file only. It changes no runtime file, verdict, default or block list, and it does not change the word-parity test. Both gaps stay open. This section was written against release 5.32.4, not the commit named at the top of this file.
 
 **What it covers.** Every committed fixture, in exactly one named class: compared, or not compared with a reason. It makes two comparisons and counts them separately:
 
 - **Words (Gap B).** The live statement tokeniser against the comparison-view words, for every fixture whose call has a command key, whatever its decision. The `LOG` part uses the same row rule as the word-parity test, so its match, mismatch and unresolved counts can be checked against that test's own summary line in the same run. The `notLog` part is new. Every mismatch and every unresolved row has a reason class.
 - **Effects (Gap A).** The command model's effect record against the effect kinds the corpus lists. The model records one effect kind today and gives no target and no decision, so only a row where it records an effect is compared. Every other row is counted under the reason it could not be compared.
 
-**How to read it.** The CI log of the test job has one line that starts `ADR002_COVERAGE_SUMMARY `, followed by JSON:
+**How to read it.** The CI log of each test job (macOS, and Linux on two Node versions) has one line that starts `ADR002_COVERAGE_SUMMARY `, followed by JSON. The verifier names the job read, and says whether the three lines are equal.
 
 | Field | Meaning |
 |---|---|

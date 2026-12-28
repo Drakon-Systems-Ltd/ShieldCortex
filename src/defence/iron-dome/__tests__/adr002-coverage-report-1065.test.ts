@@ -78,7 +78,7 @@
  *     For `expansion` and `compound-grammar` it names the character or word at
  *     the position the model reports, not what the author meant by it: `dollar`,
  *     `glob-character`, `tilde`, `hash-at-word-start`, `brace`, `redirect-form`,
- *     `reserved-word`, `append-assignment`. A `#` can be at a word start only
+ *     `reserved-word`, `append-assignment`. A `#` may be at a word start merely
  *     because the splitter cut there (it also cuts at a carriage return).
  *   - For `unterminated-quote` the suffix says what the model does with the
  *     whole, uncut command:
@@ -358,13 +358,15 @@ const expectSums = (s: Section, outcomes: readonly Outcome[]): void => {
 const rows = FROZEN_CORPUS.map(measure);
 const classes = partitionBy(rows, fixtureClass);
 
-/** Ids read from the phase files on disk, not through the corpus index, so a file the index leaves out is noticed. A name it does not know fails. */
+/** Ids read from the phase files on disk, not through the corpus index, so a file the index leaves out is noticed. A name it does not know fails, and so does a phase file without its own list or with an empty one. */
 async function committedIds(): Promise<string[]> {
   const files = readdirSync(new URL('./fixtures/adr002/', import.meta.url)).filter((n) => n.endsWith('.ts') && n !== 'index.ts' && n !== 'types.ts').sort();
   const ids: string[] = [];
   for (const file of files) {
     if (!/^phase\d+\.ts$/.test(file)) throw new Error(`unknown corpus file ${file}`);
     const mod = await import(`./fixtures/adr002/${file.replace(/\.ts$/, '.js')}`) as Record<string, unknown>;
+    const own = mod[`${file.replace(/\.ts$/, '').toUpperCase()}_FIXTURES`];
+    if (!Array.isArray(own) || own.length === 0) throw new Error(`no corpus list in ${file}`);
     for (const [name, value] of Object.entries(mod)) {
       if (!Array.isArray(value)) continue;
       if (!/^PHASE\d+_FIXTURES$/.test(name)) throw new Error(`unknown corpus list ${name}`);
@@ -388,7 +390,7 @@ describe('#1065 corpus coverage report (measurement only)', () => {
   const unreadable = rows.filter((r) => r.words.verdict === 'unreadable' || r.effects.verdict === 'unreadable');
   const compared = classes.get('compared')?.length ?? 0;
 
-  // Printed before anything is asserted, so a red run still carries the numbers.
+  // Printed before the results are asserted (not when a corpus file is not recognised), so a red run still carries the numbers.
   it('prints the summary line', async () => {
     const committed = await committedIds();
     if (REPORT) {
