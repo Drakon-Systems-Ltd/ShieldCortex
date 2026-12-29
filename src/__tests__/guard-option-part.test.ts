@@ -177,4 +177,33 @@ describe('each copy answers for shape A, B, C and D', () => {
       .toEqual({ copy, signal: null, status: 0, last: want.at(-1), stderr: '' });
     expect(lines).toEqual(want);
   }, 90_000);
+
+  // `isLateBlock` itself, for all three starts.
+  it('api: the rule answers for each start of the word', () => {
+    const PER = 8;
+    const asks = [25, 100, 400].flatMap((n) => [String.raw`\/env`, 'a=/env', '-/env'].flatMap((w, i) => [POSTURE, 'true']
+      .map((end) => ({ name: `D${i + 1} ${n} ${end === 'true' ? 'true' : 'posture'}`, command: `${Array<string>(n).fill(w).join(' ')} true; ${end}`, per: PER, gated: end !== 'true' }))));
+    // The control: the same call with `per` at 0 isn't found.
+    asks.push({ ...asks[0]!, name: 'control', per: 0, gated: false });
+    const child = spawnSync(process.execPath, ['--allow-natives-syntax', '--input-type=module', '-e', `
+      import { readFileSync } from 'node:fs';
+      const asks = JSON.parse(readFileSync(0, 'utf-8'));
+      ${SCANS.api}
+      const exec = RegExp.prototype.exec;
+      const bound = new Function('source', 'flags', 'n', 'return %NewRegExpWithBacktrackLimit(source, flags, n)');
+      let per = 0;
+      RegExp.prototype.exec = function (text) {
+        const re = bound(this.source, this.flags, per * String(text).length + 1);
+        re.lastIndex = this.lastIndex;
+        const found = exec.call(re, text);
+        if (this.global || this.sticky) this.lastIndex = re.lastIndex;
+        return found;
+      };
+      const seen = asks.map((a) => { per = a.per; return a.name + ': ' + scan(a.command); });
+      RegExp.prototype.exec = exec;
+      console.log(JSON.stringify(seen));
+    `], { input: JSON.stringify(asks), encoding: 'utf-8', cwd: home, env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, TMPDIR: home }, timeout: 60_000, killSignal: 'SIGKILL' });
+    expect({ signal: child.signal, status: child.status, stderr: child.status ? child.stderr.slice(-400) : '' }).toEqual({ signal: null, status: 0, stderr: '' });
+    expect(JSON.parse(child.stdout)).toEqual(asks.map((a) => `${a.name}: ${a.gated}`));
+  }, 90_000);
 });
