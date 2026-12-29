@@ -161,7 +161,7 @@ export const SIGNAL_PHRASES: Readonly<Record<string, string>> = Object.freeze({
   'decode-pipe-to-shell': 'runs hidden (encoded) code',
   'opaque-script-invocation': "runs a script ShieldCortex can't read",
   'opaque-script': "runs a script ShieldCortex can't read",
-  'script-check-time-limit': 'runs more scripts than ShieldCortex had time to check',
+  'script-check-time-limit': 'takes longer to check than ShieldCortex had time for',
   'opaque-command-substitution': "builds part of the command as it runs, so ShieldCortex can't see all of it",
   'untrusted-script': 'runs a script nobody has reviewed',
   'reviewed-script': 'runs a script on the reviewed list',

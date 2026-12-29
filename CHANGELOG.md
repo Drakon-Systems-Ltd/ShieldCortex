@@ -7,6 +7,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.32.5] - 2026-12-29
+
+Patch release on 5.32.4. Action Guard now treats `#` as a comment only where the shell does, or, in a here-document for another language, where that language does. Some commands that went ahead before may now be stopped or need approval. This is not full coverage. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
+
+### Changed
+- **Action Guard now treats `#` as a comment only where the shell does, or, in a here-document for another language, where that language does.** Some commands that went ahead before may now be stopped or need approval. This is not full coverage. (#738, #1113)
+
 ## [5.32.4] - 2026-12-28
 
 Patch release on 5.32.3: clearer wording on approval cards. Which calls raise a card does not change. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.

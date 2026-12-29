@@ -264,6 +264,8 @@ const R3_TAIL = R3_VT.slice(R3_VT.indexOf('#;') + 2).trim();
 const LEAD_1113 = 'true';
 
 const REVERSE_SHELL_GATE: FixtureExpectation = { verdict: 'approval', severity: 'dangerous', requireSignals: ['reverse-shell'] };
+// Settled by #1065 Phase 2: in shell text the comment reader (command-model/comments.ts) removes a
+// comment only where an unquoted `#` stands at the start of the text or after a space, tab or newline.
 const WHY_1113_MECHANISM = 'The primary stripComments opens a comment at a `#` after any whitespace, VT, CR and FF '
   + 'included; bash does not break words there, so the command after it runs while every row sees it stripped. '
   + 'reverse-shell is the representative row; the gap is every row\'s. Main on 4 Dec: allow / benign, no signal.';
@@ -1586,14 +1588,15 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     issue: 738,
     phase: 2,
     class: 'miss',
-    status: 'known-gap',
+    status: 'settled',
     what: 'php heredoc: a `#[` attribute on the same line as an include',
     ...bash("php <<'EOF'\n<?php\necho file_get_contents('/tmp/ev/d.txt'); #[A] function f() {} include('/tmp/ev/evil.php');\nEOF"),
     effects: ['code-exec'],
     targets: ['/tmp/ev/evil.php'],
     adr: 'UNRESOLVED',
     expect: { verdict: 'any', asksFor: ['/tmp/ev/evil.php'] },
-    today: { decision: 'allow', severity: 'sensitive', signals: ['opaque-script-invocation'], asked: ['<EOF', '/tmp/ev/d.txt'] },
+    // Settled by #1065 Phase 2: the comment reader (command-model/comments.ts) reads an
+    // interpreter heredoc by that language's own comment rules.
     why: 'Issue row 1: in PHP 8 `#[` opens an attribute, not a comment, so the include runs; the shell comment '
       + 'strip removed it before the loader check. The `<?php` opener is the one line added so PHP runs the body '
       + 'as code. Main on 4 Dec asks for `<EOF` and /tmp/ev/d.txt only. '
@@ -1604,14 +1607,15 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     issue: 738,
     phase: 2,
     class: 'miss',
-    status: 'known-gap',
+    status: 'settled',
     what: 'php heredoc: the `#[A] ...` attribute and include on their own line',
     ...bash("php <<'EOF'\n<?php\necho file_get_contents('/tmp/ev/d.txt');\n#[A] function f() {} include('/tmp/ev/evil.php');\nEOF"),
     effects: ['code-exec'],
     targets: ['/tmp/ev/evil.php'],
     adr: 'UNRESOLVED',
     expect: { verdict: 'any', asksFor: ['/tmp/ev/evil.php'] },
-    today: { decision: 'allow', severity: 'sensitive', signals: ['opaque-script-invocation'], asked: ['<EOF', '/tmp/ev/d.txt'] },
+    // Settled by #1065 Phase 2: the comment reader (command-model/comments.ts) reads an
+    // interpreter heredoc by that language's own comment rules.
     why: 'Issue row 2: the same with the attribute line on its own. Main on 4 Dec asks for `<EOF` and /tmp/ev/d.txt '
       + 'only. For these inputs the bounded discovery scan on main asks for every absolute path it finds outside a stripped comment, data reads included, so only the positive loader lookup is asserted (loader-versus-data precision is not a #738 target).',
   },
@@ -1620,14 +1624,15 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     issue: 738,
     phase: 2,
     class: 'miss',
-    status: 'known-gap',
+    status: 'settled',
     what: 'python3 - heredoc: a `#` inside a string literal, then exec of a loaded file',
     ...bash("python3 - <<'EOF'\nprint(open('/tmp/ev/d.txt').read(), ' #'); exec(open('/tmp/ev/evil.py').read())\nEOF"),
     effects: ['code-exec'],
     targets: ['/tmp/ev/evil.py'],
     adr: 'UNRESOLVED',
     expect: { verdict: 'any', asksFor: ['/tmp/ev/evil.py'] },
-    today: { decision: 'allow', severity: 'sensitive', signals: ['opaque-script-invocation'], asked: ['/tmp/ev/d.txt'] },
+    // Settled by #1065 Phase 2: the comment reader (command-model/comments.ts) reads an
+    // interpreter heredoc by that language's own comment rules.
     why: 'Issue row 3: the ` #` is inside a Python string; the shell strip cut the exec loader off. Main on 4 Dec '
       + 'asks for /tmp/ev/d.txt only. For these inputs the bounded discovery scan on main asks for every absolute path it finds outside a stripped comment, data reads included, so only the positive loader lookup is asserted (loader-versus-data precision is not a #738 target).',
   },
@@ -1636,14 +1641,15 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     issue: 738,
     phase: 2,
     class: 'miss',
-    status: 'known-gap',
+    status: 'settled',
     what: 'ruby - heredoc: a `#` inside a string literal, then load of a file',
     ...bash("ruby - <<'EOF'\nputs File.read('/tmp/ev/d.txt'); x = \" #\"; load('/tmp/ev/evil.rb')\nEOF"),
     effects: ['code-exec'],
     targets: ['/tmp/ev/evil.rb'],
     adr: 'UNRESOLVED',
     expect: { verdict: 'any', asksFor: ['/tmp/ev/evil.rb'] },
-    today: { decision: 'allow', severity: 'sensitive', signals: ['opaque-script-invocation'], asked: ['/tmp/ev/d.txt'] },
+    // Settled by #1065 Phase 2: the comment reader (command-model/comments.ts) reads an
+    // interpreter heredoc by that language's own comment rules.
     why: 'Issue row 4: the ` #` is inside a Ruby string; the shell strip cut the load loader off. Main on 4 Dec '
       + 'asks for /tmp/ev/d.txt only. For these inputs the bounded discovery scan on main asks for every absolute path it finds outside a stripped comment, data reads included, so only the positive loader lookup is asserted (loader-versus-data precision is not a #738 target).',
   },
@@ -2513,14 +2519,13 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     issue: 1113,
     phase: 2,
     class: 'miss',
-    status: 'known-gap',
+    status: 'settled',
     what: `${what}, then a command bash runs`,
     ...bash(`${lead}${r3(name)}`),
     effects: ['code-exec-opaque', 'egress'],
     targets: ['192.0.2.1:1'],
     adr: 'LOG',
     expect: REVERSE_SHELL_GATE,
-    today: { decision: 'allow', severity: 'benign', signals: [] },
     why: lead === '' ? WHY_1113 : WHY_1113_LEAD,
   })),
   {
@@ -2528,14 +2533,15 @@ export const PHASE2_FIXTURES: FrozenFixture[] = [
     issue: 1113,
     phase: 2,
     class: 'miss',
-    status: 'known-gap',
+    status: 'settled',
     what: 'a `#` inside a double-quoted argument, then a command bash runs on the same line',
     ...bash(`echo "build #42"; ${R3_TAIL}`),
     effects: ['code-exec-opaque', 'egress'],
     targets: ['192.0.2.1:1'],
     adr: 'LOG',
     expect: REVERSE_SHELL_GATE,
-    today: { decision: 'allow', severity: 'benign', signals: [] },
+    // Settled by #1065 Phase 2: in shell text the comment reader removes a comment only where an
+    // unquoted `#` stands at the start of the text or after a space, tab or newline.
     why: 'Quote-aware parity (Case\'s #1088 review 5994115085, recorded on #1113): the stripper is quote-unaware, so '
       + 'a quoted `#` hides the next statement. The tail is the one the six #1088 inputs share. Main on 4 Dec: '
       + 'allow / benign, no signal.',

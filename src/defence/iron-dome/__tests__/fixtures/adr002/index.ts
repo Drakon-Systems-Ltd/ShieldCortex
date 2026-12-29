@@ -7,9 +7,10 @@
  * fixture, and `FROZEN_CORPUS` is all of them.
  *
  * STATE AT THIS COMMIT: complete. All 27 lines (20 frozen, 7 added later) are
- * covered by 226 fixtures: 148 settled, 50 known-gap, 21 pending-decision and
+ * covered by 226 fixtures: 159 settled, 39 known-gap, 21 pending-decision and
  * 7 notes (the read-secret-file Option B change, DECISIONS 2026-12-06 09:13Z,
- * settled one pending row and added its control). Every status except those
+ * settled one pending row and added its control). The Phase 2 comment reader
+ * has settled 11 rows since. Every other status except those
  * two Option B rows (`1005/exfil-read-secret-no-egress-control`,
  * `1005/read-nonsecret-config-control`) is main's baseline: it was set from the
  * verdict `main` (6a5e8f1f) returned
@@ -23,7 +24,7 @@
  *
  * What is left is the build, not the corpus. The known-gap rows are the
  * acceptance targets of Phases 2 to 4: the change that makes one pass removes
- * its marker and its `today` pin. The 49 verdict gaps fail their assertions
+ * its marker and its `today` pin. The 38 verdict gaps fail their assertions
  * and are pinned to main's exact verdict today; the one cost row (#755) is an
  * out-of-bound observation in the opt-in report and is not machine-held.
  * #519's cost row is settled since the #1211 linear row scan (its step count
