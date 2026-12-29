@@ -43,6 +43,9 @@ import { classifyReadPath } from './read-secret-path.js';
 import type { NativeArtifactCapture, NativeArtifactProvenance } from './native-exec-provenance.js';
 import { forEachWindow } from '../scan-windows.js';
 import { bodyIsAllDataRead } from './heredoc-data-read.js';
+import { FilesByPath, LEADS, readTrail, scriptFile, type FilePath, type HereDocument, type ShellItem, type ShellPlace, type ShellTrail, type TextSpan, type TrailAnswer } from './here-document-readers.js';
+import { LOCAL_TEXT_RE, addressIsOutside } from './destination-host.js';
+import { APPEND_PART, ARRAY_PART, namesOutsideUrl, readSends, type SendStatement } from './send-destinations.js';
 import { shadowEffectsForCommand, type ShadowEffectsObservation } from './command-model/effects.js';
 import { stripHashTails, stripShellComments, type HeredocLang } from './command-model/comments.js';
 import {
@@ -2621,9 +2624,13 @@ function firewallArgvIsReadOnly(tool: string, args: readonly string[]): boolean 
 
 /** True when every firewall invocation on the surface only READS state. */
 function firewallCallsAreReadOnly(text: string): boolean {
+  return firewallCallsIn(plainArgvs(text)) === 'read';
+}
+
+/** What the firewall calls among `statements` do: `write` as soon as one may. */
+function firewallCallsIn(statements: Iterable<readonly string[]>): 'none' | 'read' | 'write' {
   let seen = false;
-  for (const stmt of splitCommandStatements(text)) {
-    const tokens = tokeniseStatement(stmt);
+  for (const tokens of statements) {
     if (tokens.length === 0) continue;
     const i = commandWordIndex(tokens);
     if (i >= tokens.length) continue;
@@ -2635,16 +2642,22 @@ function firewallCallsAreReadOnly(text: string): boolean {
       continue;
     }
     seen = true;
-    if (!firewallArgvIsReadOnly(base, tokens.slice(i + 1))) return false;
+    if (!firewallArgvIsReadOnly(base, tokens.slice(i + 1))) return 'write';
   }
-  return seen;
+  return seen ? 'read' : 'none';
 }
 
 function hasUnscopedPipInstall(text: string): boolean {
-  if (!/\bpip\d?\b/i.test(text) || !/\binstall\b/i.test(text)) return false;
-  const venvs = venvPrefixesCreatedIn(text);
-  for (const stmt of splitCommandStatements(text)) {
-    const tokens = tokeniseStatement(stmt);
+  return namesPipInstall(text) && installsWithPip(plainArgvs(text), venvPrefixesCreatedIn(text));
+}
+
+function namesPipInstall(text: string): boolean {
+  return /\bpip\d?\b/i.test(text) && /\binstall\b/i.test(text);
+}
+
+/** Whether one of `statements` is a pip install outside the given venvs. */
+function installsWithPip(statements: Iterable<readonly string[]>, venvs: readonly string[]): boolean {
+  for (const tokens of statements) {
     const start = commandWordIndex(tokens);
     if (start >= tokens.length) continue;
     // `pip install …` or `uv pip install …`.
@@ -3316,6 +3329,24 @@ const EXTERNAL_EGRESS = /\b(curl|wget|fetch|nc|netcat|scp|rsync|http\.post|reque
 // path like `/output` or `/put-item` cannot be mistaken for a write.
 const OUTBOUND_DATA_FLAGS =
   /(?:-X|--request)\s*(?:POST|PUT|PATCH|DELETE)\b|(?:^|\s)-d\b|--data(?:-\w+)?\b|--json\b|--form\b|(?:^|\s)-F\b|--upload-file\b|(?:^|\s)-T\b|\bupload\s+to\b/i;
+
+/** `-d` of `mktemp` and `date` where they are a command of a `$(…)`, or the first one
+ *  of backticks that are a value: a folder and a day. */
+const LOCAL_D_RE = /((?:\$\((?:[^()`'"\\\n]{0,80}[;&|])?|="?`)[ \t]*(?:mktemp|date)[ \t]+(?:(?!-d\b)[\w./%+:-]+[ \t]+)*)-d\b(?:[ \t]+-t\b)?/g;
+/** What can make another command of these two names.
+ *  A `PATH` of system folders alone does not. */
+const DEFINES_LOCAL_RE = new RegExp([
+  /\b(?:mktemp|date)\s*\(/, /\bfunction\s+(?:mktemp|date)\b/, /\b(?:alias|hash|BASH_ALIASES|cp|mv|ln|install|tee)\b[^\n;&|]{0,200}\b(?:mktemp|date)\b/,
+  /(?:^|[\s;&|(){}])(?:\.|source|eval)[ \t]+[\w.~/"'$]/, /(?<![\w$.{])PATH(?!=(?:\/usr(?:\/local)?)?\/s?bin(?::(?:\/usr(?:\/local)?)?\/s?bin)*(?:[\s;&|)]|$))(?:\+?=|[ \t])/,
+  />[|\s"']*(?:[^\s"';&|<>]{0,200}\/)?(?:mktemp|date)(?![\w./-])/,
+].map(r => r.source).join('|'));
+
+/** `text` without the `-d` that sends nothing. Only what the here-documents of a
+ *  call add is read this way: the call itself has its answer before them. */
+function withoutLocalD(text: string, shell: ShellReading | undefined): string {
+  // A backslash can join a name or keep a space in a folder: both readings count.
+  return shell?.documentsApart && ![text, text.replace(/\\\n?/g, '')].some(t => DEFINES_LOCAL_RE.test(t)) ? text.replace(LOCAL_D_RE, '$1') : text;
+}
 
 function hasOutboundData(args: Record<string, unknown>, execSurface: string): boolean {
   if (OUTBOUND_DATA_FLAGS.test(execSurface)) return true;
@@ -7030,8 +7061,12 @@ function commandWordIndex(tokens: readonly string[]): number {
  */
 function isGatedNpxBunx(text: string): boolean {
   if (!NPX_BUNX_COMMAND_RE.test(text) && !/\b(?:npx|bunx)\b/i.test(text)) return false;
-  for (const stmt of splitCommandStatements(text)) {
-    const tokens = tokeniseStatement(stmt);
+  return fetchesWithNpxBunx(plainArgvs(text));
+}
+
+/** Whether one of `statements` runs a package fetched from the registry. */
+function fetchesWithNpxBunx(statements: Iterable<readonly string[]>): boolean {
+  for (const tokens of statements) {
     let i = commandWordIndex(tokens);
     if (i >= tokens.length) continue;
     if (!/^(?:npx|bunx)$/i.test(commandBaseName(tokens[i]))) continue;
@@ -7483,7 +7518,7 @@ function p2CatReads(operands: readonly string[]): boolean {
 function looksExternal(url: string, text: string): boolean {
   const hay = `${url} ${text}`;
   // An external host that isn't localhost / private RFC1918.
-  if (/\b(localhost|127\.0\.0\.1|0\.0\.0\.0|::1|10\.\d|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)\b/i.test(hay)) return false;
+  if (LOCAL_TEXT_RE.test(hay)) return false;
   return /https?:\/\/[a-z0-9.-]+\.[a-z]{2,}/i.test(hay) || /[a-z0-9.-]+\.[a-z]{2,}\b/i.test(url);
 }
 
@@ -7547,7 +7582,14 @@ function heredocCommentLang(before: string, after: string): HeredocLang {
  * reader made of each text once it walked it. The `line` reading only notes a
  * text, so no walk takes from its time.
  */
-interface CommentReading { mode: 'line' | 'quoted'; texts: Map<string, string | undefined>; }
+interface CommentReading {
+  mode: 'line' | 'quoted';
+  texts: Map<string, string | undefined>;
+  /** A command without the here-documents of which all, or the substitutions in
+   *  them, are judged beside it as scripts;
+   *  set once they are, for the evaluations that judge them. */
+  without?: Map<string, string>;
+}
 
 function walkComments(text: string): string {
   if (text.includes('#')) __furtherJudgingForTest.walked?.(text);
@@ -7578,7 +7620,7 @@ function stripComments(cmd: string, reading?: CommentReading): string {
   if (reading.mode === 'quoted') return walkedOnce(cmd, reading.texts);
   // The comment reader removes no more than this, so a text left whole is not compared.
   const line = stripHashTails(cmd);
-  if (line !== cmd) reading.texts.set(cmd, undefined);
+  if (line !== cmd && !reading.texts.has(cmd)) reading.texts.set(cmd, undefined);
   return line;
 }
 
@@ -7599,6 +7641,50 @@ function heredocOutputFile(text: string): string | null {
   return null;
 }
 
+/** Names up to this length are found by one pattern; a pattern cannot hold much longer ones. */
+const MAX_PATTERN_NAME = 4096;
+
+/** An interpreter or `source` in command position, and the space after it. The
+ *  word is looked for first, so that long space is read only in front of one. */
+const RUNNER_RE = /(?=(?:bash|sh|zsh|ksh|dash|python\d?|perl|ruby|node|php|source|\.)\s)(?<=(?:^|[\n;|&(])\s*(?:sudo\s+)?)(?:bash|sh|zsh|ksh|dash|python\d?|perl|ruby|node|php|source|\.)\s+/g;
+
+/** Where the name of a file that `cmd` runs can start: first and last place. */
+function runnerSpans(cmd: string): Array<[first: number, last: number]> {
+  const spans: Array<[number, number]> = [];
+  const separator = /[\n;|&]/g;
+  let end = -1;
+  for (const m of cmd.matchAll(RUNNER_RE)) {
+    const from = m.index + m[0].length;
+    if (from > end) {
+      separator.lastIndex = from;
+      end = separator.exec(cmd)?.index ?? cmd.length;
+    }
+    spans.push([m.index + m[0].trimEnd().length + 1, end]);
+  }
+  return spans;
+}
+
+/** Whether `file` starts in one of `spans` of `cmd` and ends as a word does.
+ *  The text is passed once, also for a name that repeats itself. */
+function startsInSpan(cmd: string, file: string, spans: ReadonlyArray<[first: number, last: number]>): boolean {
+  const back = new Int32Array(file.length);
+  for (let i = 1, k = 0; i < file.length; i++) {
+    while (k > 0 && file[i] !== file[k]) k = back[k - 1]!;
+    if (file[i] === file[k]) k++;
+    back[i] = k;
+  }
+  let span = 0;
+  for (let i = 0, k = 0; i < cmd.length && span < spans.length; i++) {
+    while (k > 0 && (k === file.length || cmd[i] !== file[k])) k = back[k - 1]!;
+    if (cmd[i] === file[k]) k++;
+    if (k < file.length || /[\w.]/.test(cmd.charAt(i + 1))) continue;
+    const start = i - file.length + 1;
+    while (span < spans.length && spans[span]![1] < start) span++;
+    if (span < spans.length && spans[span]![0] <= start) return true;
+  }
+  return false;
+}
+
 /**
  * Which of `files` are invoked as an interpreter/`source` target somewhere in
  * `cmd` — `sh x.sh`, `bash ./run`, `. p.sh`, `python3 /tmp/p.py` — in command
@@ -7613,25 +7699,33 @@ function heredocOutputFile(text: string): string | null {
  * #86-redos measured 125-236ms for 789 heredocs over a 50k-char command
  * (2ms pre-#86), and evaluateToolCall is synchronous on every tool call, so
  * that stalled the event loop. This is O(length(cmd)) regardless of k.
+ *
+ * A name that is too long for the pattern takes one pass of its own; a text has
+ * room for few of them.
  */
 function findInterpreterRunFiles(cmd: string, files: readonly string[]): Set<string> {
   const found = new Set<string>();
-  const candidates = [...new Set(
+  const names = [...new Set(
     files
       .map(f => f.replace(/^['"]/, '').replace(/['"]$/, ''))
       .filter(f => f.length >= 2),
   )];
-  if (candidates.length === 0) return found;
+  const candidates = names.filter(f => f.length <= MAX_PATTERN_NAME);
+  if (candidates.length < names.length) {
+    const spans = runnerSpans(cmd);
+    for (const f of names) if (f.length > MAX_PATTERN_NAME && startsInSpan(cmd, f, spans)) found.add(f);
+  }
+  if (names.length === 0) return found;
 
   const alternation = candidates
     .map((f, i) => `(?<f${i}>${f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`)
     .join('|');
-  const re = new RegExp(
+  const re = candidates.length === 0 ? null : new RegExp(
     `(?:^|[\\n;|&(])\\s*(?:sudo\\s+)?(?:bash|sh|zsh|ksh|dash|python\\d?|perl|ruby|node|php|source|\\.)\\s+[^\\n;|&]*(?:${alternation})(?![\\w.])`,
     'g',
   );
   let m: RegExpExecArray | null;
-  while ((m = re.exec(cmd)) !== null) {
+  while (re && (m = re.exec(cmd)) !== null) {
     if (m.groups) {
       for (let i = 0; i < candidates.length; i++) {
         if (m.groups[`f${i}`] !== undefined) {
@@ -7848,6 +7942,106 @@ function isInstalledBinaryPath(tok: string): boolean {
   return INSTALLED_BIN_DIR_RE.test(tok) && !/\.[A-Za-z0-9]+$/.test(commandBaseName(tok));
 }
 
+/** How an interpreter reads the options before its program, as far as that
+ *  decides whether the program comes from stdin. */
+interface StdinOptions {
+  /** Letters that name another program or end the run: `-c`, `-e`, `-V`. */
+  ends: string;
+  /** Letters whose value is the rest of the word, or else the next word. */
+  value: string;
+  /** Letters whose value can only be the rest of the word. */
+  attached: string;
+  /** Whole words that do what `ends` and `value` say. */
+  endsWord: RegExp;
+  valueWord: RegExp;
+}
+
+const STDIN_OPTIONS: Record<ScriptLang, StdinOptions> = {
+  // A shell takes the value of `-o` and `-O` from the next word, always.
+  sh: {
+    ends: 'c', value: '', attached: '',
+    endsWord: /^--?(?:version|help)$/, valueWord: /^--?(?:rcfile|init-file)$/,
+  },
+  python: {
+    ends: 'cmhV?', value: 'WXQ', attached: '',
+    endsWord: /^--(?:version|help(?:-\w+)?)$/, valueWord: /^--check-hash-based-pycs$/,
+  },
+  node: {
+    ends: '', value: '', attached: '',
+    // A value attached to a switch is dropped: `--test=1` is `--test`. So `-p`
+    // and `--print=x` alone still run stdin; only a next word names the program.
+    endsWord: /^(?:-(?:[vhe]|pe)$|--(?:version|help|v8-options|completion-bash|eval|test|run|prof-process|build-snapshot|build-sea|experimental-sea-config)(?:=|$))/,
+    valueWord: /^(?:-[rC]|--(?:require|import|loader|experimental-loader|conditions|input-type|title|env-file(?:-if-exists)?|experimental-(?:package-map|test-(?:isolation|tag-filter))|heapsnapshot-near-heap-limit|max-old-space-size-percentage|network-family-autoselection-attempt-timeout|test-(?:concurrency|rerun-failures|coverage-(?:branches|exclude|functions|include|lines)|global-setup|isolation|name-pattern|random-seed|reporter(?:-destination)?|shard|skip-pattern|timeout)|v8-pool-size|disable-(?:warning|proto)|unhandled-rejections|redirect-warnings|dns-result-order|openssl-config|localstorage-file|max-http-header-size|(?:inspect|debug)-port|secure-heap(?:-min)?|(?:icu-data|diagnostic|cpu-prof|heap-prof)-dir|(?:cpu|heap)-prof-name|report-(?:filename|signal|dir(?:ectory)?)|trace-event-(?:categories|file-pattern)|tls-(?:cipher-list|keylog)|watch-path))$/,
+  },
+  ruby: {
+    ends: 'ehy', value: 'CEIrX', attached: 'FixT',
+    // `--dump` of a kind that ruby doesn't know is a warning, and the program runs.
+    endsWord: /^--(?:version|help|copyright|yydebug|dump(?:=(?:version|copyright|usage|help|yydebug|syntax|parsetree|insns).*)?)$/,
+    valueWord: /^--(?:encoding|external-encoding|internal-encoding|enable|disable|backtrace-limit|parser)$/,
+  },
+  perl: {
+    ends: 'eEhvV?', value: 'I', attached: 'MmFiDx',
+    endsWord: /^--./, valueWord: /^$/,
+  },
+  php: {
+    ends: 'rfFRBEShimv?', value: 'cdzt', attached: '',
+    endsWord: /^--(?:version|help|info|modules|ini|run|file|process-(?:begin|code|file|end)|server|r[fcezi]|zend-extension-info)(?:=|$)/,
+    valueWord: /^--(?:php-ini|define|docroot|zend-extension)$/,
+  },
+};
+/** A shell's long options, which it also takes with one dash. */
+const SHELL_LONG_OPTION_RE = /^-(?:-.*|login|no(?:editing|profile|rc)|posix|restricted|verbose|debug(?:ger)?|dump-(?:po-)?strings|pretty-print)$/;
+
+/**
+ * Whether the interpreter `base`, called with `args`, reads its program from
+ * stdin: nothing in `args` is a script operand, names the program some other
+ * way, or ends the run before one is read.
+ */
+function readsProgramFromStdin(base: string, args: readonly string[]): boolean {
+  const lang = langFromInterpreter(base);
+  const isShell = lang === 'sh';
+  const o = STDIN_OPTIONS[lang];
+  let asked = false;                                     // a shell's `-s`: the operands are arguments
+  let printsVersion = false;                             // `ruby -v`: ends the run unless a program is named
+  for (let j = 0; j < args.length; j++) {
+    const a = args[j]!;
+    const isLast = j + 1 === args.length;
+    if (a === '-' || a === '--') {                       // the end of the options
+      if (isShell) return asked || isLast;
+      if (a === '-' || lang === 'php') return true;      // `php --`: what follows are arguments
+      return args[j + 1] === '-' || (isLast && !printsVersion);
+    }
+    if (a === '' && lang === 'node') return true;        // no name: node runs stdin
+    if (!a.startsWith('-') && !(isShell && a.startsWith('+'))) return asked;
+    if (o.endsWord.test(a)) return false;
+    if (o.valueWord.test(a)) { j++; continue; }
+    if (lang === 'ruby' && a === '--verbose') printsVersion = true;
+    if (a.startsWith('--') || lang === 'node' || (isShell && SHELL_LONG_OPTION_RE.test(a))) continue;
+    let values = 0;
+    for (let k = 1; k < a.length; k++) {
+      const c = a[k]!;
+      if (o.ends.includes(c)) return false;
+      if (o.attached.includes(c)) break;
+      if (o.value.includes(c)) { if (k + 1 === a.length) values = 1; break; }
+      if (isShell) {
+        if (c === 's') asked = true;
+        else if (c === 'V' && base === 'bash') return false;
+        else if (c === 'o' || c === 'O') values++;
+      } else if (lang === 'ruby') {
+        if (c === 'v') printsVersion = true;
+        else if (c === 'K') k++;
+        else if (c === 'W' && a[k + 1] === ':') break;
+      } else if (lang === 'perl' && c === 'C') {
+        while (/[0-9SIOEioADLa]/.test(a[k + 1] ?? '')) k++;
+      } else if (lang === 'perl' && c === 'd' && a[k + 1] === ':') {
+        break;
+      }
+    }
+    j += values;
+  }
+  return !printsVersion;
+}
+
 /** Does an interpreter flag mean "the program is inline / on stdin", not a file? */
 function isInlineProgramFlag(interp: string, flag: string): boolean {
   const cluster = /^-[A-Za-z]+$/.test(flag) ? flag.slice(1) : '';
@@ -7892,6 +8086,602 @@ export function tokeniseStatement(stmt: string): string[] {
   }
   if (cur) out.push(cur);
   return out;
+}
+
+/** Stands in a word for text only the shell can know (a substitution's output). */
+const UNKNOWN_TEXT = '\0';
+/** Text the shell reading can read differently from `splitCommandStatements`. */
+const SHELL_READING_HINT_RE = /["'\\`<>]|\$[({]/;
+/** The word a process substitution leaves: a pipe, so no file to read. */
+const PROCESS_TEXT = `/dev/fd/${UNKNOWN_TEXT}`;
+/** A redirect operator, its descriptor aside (`2` or `{fd}`, see `SHELL_DESCRIPTOR_RE`). */
+const SHELL_REDIRECT_RE = /<<<|<<-?|<>|<&|<|&>>?|>>|>\||>&|>/y;
+const SHELL_DESCRIPTOR_RE = /^(?:\d+|\{\w+\})$/;
+/** An assignment, `X[0]=` and `X+=` too; the shell reading writes each as `X=`. */
+const ASSIGNMENT_WORD_RE = /^(\w+)(?:\[[^=]*\])?\+?=/;
+/** `${x#…}`, `${x%…}`, `${x/…}`, `${x^…}`, `${x,…}`: what follows is a pattern,
+ *  where a single quote quotes, also inside double quotes. */
+const PATTERN_EXPANSION_RE = /\$\{!?(?:\w+|[@*?$!-])(?:\[[^\]]{0,200}\])?[#%/^,]/y;
+
+/**
+ * Steps the shell reading may take in one outer call, for all of its texts and
+ * depths together: about one per character, and some for each word, statement
+ * and program. Several scripts of the largest size fit.
+ */
+export const SHELL_READING_STEPS = 2_000_000;
+
+/** @internal Test seam: told the steps as the shell reading takes them, and each
+ *  added reading as it starts, and another budget. Not exported from the package
+ *  entry. */
+export const __shellReadingForTest: {
+  read?: (steps: number) => void;
+  start?: (reading: AddedReading) => void;
+  limit?: number;
+} = {};
+
+/** Steps counted for a text, an inner program, a statement and an expansion, however short. */
+const TEXT_START_STEPS = 32;
+const PROGRAM_START_STEPS = 256;
+const STATEMENT_STEPS = 4;
+const EXPANSION_STEPS = 8;
+
+/** What the shell reading of one outer call shares. */
+interface ShellReading {
+  /** Steps left. Below zero the reading is cut short, and the call asks. */
+  left: number;
+  /** What each program names, by depth and text: none is read twice at one depth. */
+  programs: Map<string, ScriptScan>;
+  /** The statements of each text read in full, so that no text is read twice. */
+  texts: Map<string, ShellStatement[]>;
+  /** The texts whose here-documents have been looked at, each with the script it is. */
+  documentsOf: Set<string>;
+  /** From here on a here-document that may run is read as a script of its own. */
+  documentsApart?: boolean;
+}
+
+function newShellReading(): ShellReading {
+  return { left: __shellReadingForTest.limit ?? SHELL_READING_STEPS, programs: new Map(), texts: new Map(), documentsOf: new Set() };
+}
+
+/** Take `steps` from the budget; false once it is spent. */
+function takeSteps(reading: ShellReading, steps: number): boolean {
+  reading.left -= steps;
+  __shellReadingForTest.read?.(steps);
+  return reading.left >= 0;
+}
+
+const ANSI_C_ESCAPE_RE = /\\(?:x\{([\da-fA-F]*)\}?|x([\da-fA-F]{1,2})|([0-7]{1,3})|[uU]([\da-fA-F]{1,4})(?:(?<=U.{4})([\da-fA-F]{1,4}))?|c(\\\\|[^])|([abeEfnrtv\\'"?]))/g;
+const ANSI_C_LETTER: Record<string, string> = { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
+
+/**
+ * The text of `$'body'`. A NUL ends it, as in the shell; any other backslash
+ * stands for itself. Bytes that are no UTF-8, and a code point that is no
+ * character, are unknown text.
+ */
+function ansiCText(body: string): string {
+  let out = '';
+  let bytes: number[] = [];                              // consecutive bytes over 0x7f
+  const put = (part: string): void => {
+    if (bytes.length > 0) {
+      const chars = Buffer.from(bytes).toString('utf8');
+      out += chars.includes('\ufffd') ? UNKNOWN_TEXT : chars;
+      bytes = [];
+    }
+    out += part;
+  };
+  let last = 0;
+  for (const m of body.matchAll(ANSI_C_ESCAPE_RE)) {
+    if (m.index > last) put(body.slice(last, m.index));
+    last = m.index + m[0].length;
+    const [, braced, hex, octal, high, low, control, letter] = m;
+    if (letter !== undefined) { put(ANSI_C_LETTER[letter] ?? letter); continue; }
+    let code: number;
+    if (high !== undefined) {
+      code = parseInt(high + (low ?? ''), 16);
+      if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) { put(UNKNOWN_TEXT); continue; }
+    } else if (control !== undefined) {
+      if (control.charCodeAt(0) > 0x7f) { put(UNKNOWN_TEXT); continue; }
+      code = control === '?' ? 0x7f : control.toUpperCase().charCodeAt(0) & 0x1f;
+    } else {
+      code = (octal !== undefined ? parseInt(octal, 8) : parseInt((braced ?? hex)!.slice(-2) || '0', 16)) & 0xff;
+      if (code > 0x7f) { bytes.push(code); continue; }
+    }
+    if (code === 0) { put(''); return out; }
+    put(String.fromCodePoint(code));
+  }
+  put(body.slice(last));
+  return out;
+}
+
+/** One statement as the shell runs it: its words, quotes and redirects removed. */
+interface ShellStatement extends SendStatement {
+  words: string[];
+  /** The file its standard input is read from. */
+  stdin?: string;
+}
+
+/** A here-document whose body starts on a later line. */
+interface PendingHeredoc {
+  end: string;
+  /** `<<-`: tabs before a line do not count. */
+  tabs: boolean;
+  /** The delimiter was quoted: the shell expands nothing in the body. */
+  literal: boolean;
+  /** The words of the statement that reads it. */
+  reader: readonly string[];
+}
+
+/** An open command list while reading: the text itself, `(…)`, `$(…)`, `<(…)` or backticks. */
+interface ShellLevel {
+  /** What ends it: `)`, a backtick, or nothing. */
+  close: string;
+  /** `(…)` as a command: a statement of its own, not part of a word. */
+  group: boolean;
+  /** `X=(…)`: words, not commands. */
+  data: boolean;
+  /** `<(…)` or `>(…)`. */
+  process: boolean;
+  words: string[];
+  word: string | null;
+  /** The word under way has a quoted or escaped part. */
+  quoted: boolean;
+  /** Only keywords and assignments so far in this statement. */
+  leading: boolean;
+  /** `case` without its `esac` yet: a `)` ends a pattern. */
+  cases: number;
+  /** A substitution in backticks inside double quotes, where `\"` is a quote. */
+  quotedTicks: boolean;
+  /** Backticks written `\``, inside other backticks. */
+  innerTicks: boolean;
+  /** Quotes and `${…}` open in the word under way, innermost last. */
+  open: Array<'quote' | 'brace' | 'quotedBrace' | 'body'>;
+  /** After `((`: `<<` may shift, so it starts no here-document. */
+  arithmetic: boolean;
+  /** A redirect operator whose target is the next word, and whether it sets stdin. */
+  redirect: { op: string; stdin: boolean; stdout: boolean } | null;
+  stdin?: string;
+  /** See `ShellStatement`. */
+  chained?: 'and' | 'pipe';
+  writes?: string;
+  fed?: string;
+  /** The words of `X=(…)`. */
+  items: string[];
+  /** The first statement, for a substitution that names an interpreter. */
+  first: string[] | null;
+  /** Kept for a `ShellTrail` only: the list it is, the files its statement
+   *  prints to, and whether the next item reads the pipe, `<&N` or fills a `>(…)`. */
+  place?: ShellPlace;
+  outs: string[];
+  pipe?: boolean;
+  dup?: true;
+  feeds?: true;
+}
+
+/**
+ * The statements of `text` with the shell's own quoting: a separator that is
+ * quoted, escaped or inside a substitution does not end the statement it stands
+ * in, and the commands of a substitution are statements of their own.
+ *
+ * The text is read in one pass without backtracking. The body of a here-document
+ * is read again on its own, up to twice (see below), and so is one inside it, to
+ * `MAX_INLINE_RECURSION` levels: the same text can be read several times. What
+ * bounds the work is the budget of `reading`, which every pass draws on. Once it
+ * is spent the reading stops, and the statements before that point are returned.
+ *
+ * A redirect and its target are no words of the statement, wherever they stand.
+ * The body of a here-document is a text of its own: it is read as commands,
+ * unless another interpreter reads it, and for the substitutions the shell runs
+ * in it. `asBody` is that second reading: only the substitutions are commands.
+ * With `trail` it also records where each statement stands, and the
+ * here-documents, for `readTrail`, and does not read those as commands. `within`
+ * is the here-document that `text` is; what stands at `runBefore` was replaced by
+ * its output before this shell has the text.
+ *
+ * Only ever read BESIDE `splitCommandStatements`, so it can add a statement to
+ * what the guard reads and never take one away.
+ */
+function shellStatements(text: string, reading: ShellReading, depth = 0, asBody = false, trail?: ShellTrail, within?: HereDocument, runBefore: readonly TextSpan[] = []): ShellStatement[] {
+  const out: ShellStatement[] = [];
+  const level = (close: string, group = false, data = false, process = false): ShellLevel =>
+    ({ close, group, data, process, words: [], word: null, quoted: false, leading: true, cases: 0, quotedTicks: false, innerTicks: false, open: [], first: null, arithmetic: false, redirect: null, items: [], outs: [] });
+  const levels: ShellLevel[] = [level('')];
+  let at = levels[0]!;
+  const newPlace = (kind: ShellPlace['kind'], host?: readonly string[], parent?: ShellPlace): ShellPlace => {
+    const place: ShellPlace = { kind, items: [], ...(host ? { host } : {}), ...(parent ? { parent } : {}) };
+    trail!.places.push(place);
+    return place;
+  };
+  if (trail) at.place = within ? newPlace('document', within.reader) : newPlace('text');
+  const record = (item: Pick<ShellItem, 'words' | 'group' | 'defines'>): void => {
+    at.place?.items.push({
+      ...item, piped: at.pipe === true, writes: at.outs, ...(at.chained === 'and' ? { chained: true } : {}),
+      ...(at.stdin === undefined ? {} : { stdin: at.stdin }), ...(at.fed === undefined ? {} : { fed: at.fed }),
+      ...(at.dup ? { dup: true } : {}), ...(at.feeds ? { feeds: true } : {}),
+    });
+    at.pipe = false;
+  };
+  if (asBody) at.open.push('body');
+  const heredocs: PendingHeredoc[] = [];
+  const lines = new Map<string, Map<string, { starts: number[]; next: number }>>();
+  /** The program that reads a here-document, and whether it runs it as shell text. */
+  const readers = new Map<readonly string[], { base: string; isProgram: boolean }>();
+  let steps = TEXT_START_STEPS;                           // taken since `settle`
+  let i = 0;
+  const settle = (): void => { takeSteps(reading, steps); steps = 0; };
+  const put = (part: string): void => { at.word = (at.word ?? '') + part; };
+  const endWord = (): void => {
+    if (at.word === null) return;
+    let word = at.word;
+    if (at.redirect) {
+      const { op, stdin, stdout } = at.redirect;
+      if ((op === '<<' || op === '<<-') && !at.arithmetic) {
+        heredocs.push({ end: word, tabs: op === '<<-', literal: at.quoted, reader: at.words });
+      }
+      if (stdin) at.stdin = op === '<' || op === '<>' ? word : undefined;
+      if (op === '<&') at.dup = true;
+      else if (stdout && op.includes('>') && !(op === '>&' && /^(?:\d+|-)$/.test(word))) at.outs.push(word);
+      if (op === '<<<') at.fed = word;
+      else if (op.includes('>') && op !== '<>' && op !== '>&') at.writes ??= word;
+      at.redirect = null;
+      at.word = null;
+      at.quoted = false;
+      return;
+    }
+    if (at.leading) {
+      if (ASSIGNMENT_WORD_RE.test(word)) word = word.replace(ASSIGNMENT_WORD_RE, (m, name: string) => `${name}=${m.endsWith('+=') ? APPEND_PART : ''}`);
+      else if (at.quoted || !(SHELL_KEYWORD.test(word) || /^(?:if|while|until)$/.test(word))) {
+        at.leading = false;
+        if (!at.quoted && word === 'case') at.cases++;
+        else if (!at.quoted && word === 'esac' && at.cases > 0) at.cases--;
+      }
+    } else if (!at.quoted && word === 'esac' && at.cases > 0 && at.words.at(-1) === 'in') {
+      at.cases--;
+    }
+    at.words.push(word);
+    at.word = null;
+    at.quoted = false;
+  };
+  const endStatement = (): void => {
+    steps += STATEMENT_STEPS;
+    endWord();
+    if (trail && !at.data && (at.words.length > 0 || at.outs.length > 0 || at.stdin !== undefined)) record({ words: at.words });
+    if (at.words.length > 0) {
+      at.first ??= at.words;
+      if (!at.data) {
+        const { words, stdin, chained, writes, fed } = at;
+        out.push({
+          words, ...(stdin === undefined ? {} : { stdin }), ...(chained ? { chained } : {}), ...(levels.length > 1 ? { nested: true } : {}),
+          ...(writes === undefined ? {} : { writes }), ...(fed === undefined ? {} : { fed }),
+        });
+      } else for (const w of at.words) at.items.push(w);
+      at.chained = undefined;
+    }
+    at.words = [];                                         // a list of its own for each statement
+    at.leading = true;
+    at.redirect = null;
+    at.stdin = undefined;
+    at.writes = undefined;
+    at.fed = undefined;
+    at.outs = [];
+    at.dup = undefined;
+    at.feeds = undefined;
+  };
+  let liveFrom = 0;
+  const enter = (next: ShellLevel, op = '<'): void => {
+    if (levels.length === 1) liveFrom = i;
+    if (trail) {
+      next.place = newPlace(next.group ? 'group' : !next.process ? 'substitution' : op === '>' ? 'output' : 'input', at.words, at.place);
+      if (next.group) record({ words: [], group: next.place });
+      else if (next.process && op === '>') at.feeds = true;
+    }
+    levels.push(next);
+    at = next;
+  };
+  const leave = (): void => {
+    endStatement();
+    const done = levels.pop()!;
+    at = levels.at(-1)!;
+    if (levels.length === 1) within?.live.push({ start: liveFrom, end: i + 1 });
+    if (done.data) put(ARRAY_PART + done.items.join(ARRAY_PART));
+    if (done.group || done.data || done.process) return;
+    // `$(which python3)` is the interpreter it names; any other output is unknown.
+    const [verb, ...names] = done.first ?? [];
+    const name = verb === 'which' || verb === 'command' || verb === 'type' ? names.find(n => !n.startsWith('-')) : undefined;
+    put(name !== undefined && SCRIPT_INTERPRETER.test(commandBaseName(name)) ? name : UNKNOWN_TEXT);
+  };
+
+  /** The lines of `text` by content, as one kind of here-document compares them. */
+  const linesFor = (h: PendingHeredoc): Map<string, { starts: number[]; next: number }> => {
+    const kind = `${h.tabs}${h.literal}`;
+    let known = lines.get(kind);
+    if (known) return known;
+    lines.set(kind, known = new Map());
+    steps += text.length;
+    let joined = false;                                     // a backslash before the newline joins two lines
+    for (let start = 0; start <= text.length;) {
+      const nl = text.indexOf('\n', start);
+      const line = text.slice(start, nl < 0 ? text.length : nl);
+      const key = h.tabs ? line.replace(/^\t+/, '') : line;
+      if (!joined) {
+        const same = known.get(key);
+        if (same) same.starts.push(start);
+        else known.set(key, { starts: [start], next: 0 });
+      }
+      let slashes = 0;
+      while (slashes < line.length && line[line.length - 1 - slashes] === '\\') slashes++;
+      joined = !h.literal && slashes % 2 === 1;
+      start += line.length + 1;
+    }
+    return known;
+  };
+  /** Step over the here-documents that start at `from`. One without its last
+   *  line is left where it is, to be read as commands. */
+  const skipHeredocs = (from: number): number => {
+    let start = from;
+    const waiting = heredocs.splice(0);
+    // A carriage return before the newline is part of the last delimiter.
+    if (text[from - 2] === '\r') waiting.at(-1)!.end += '\r';
+    for (const h of waiting) {
+      if (steps > reading.left) break;
+      const found = linesFor(h).get(h.end);
+      while (found && found.next < found.starts.length && found.starts[found.next]! < start) { found.next++; steps++; }
+      const end = found?.starts[found.next];
+      if (end === undefined) continue;
+      const body = text.slice(start, end);
+      const document: HereDocument | undefined = trail && {
+        text: h.tabs ? body.replace(/^\t+/gm, '') : body, literal: h.literal, reader: h.reader, ...(within ? { within } : {}), start, end, live: [],
+      };
+      if (document) trail!.documents.push(document);
+      let by = readers.get(h.reader);
+      if (by === undefined) {
+        const word = commandWordIndex(h.reader);
+        const base = commandBaseName(h.reader[word] ?? '');
+        by = { base, isProgram: !SCRIPT_INTERPRETER.test(base) || langFromInterpreter(base) === 'sh' };
+        for (const w of h.reader) steps += 1 + w.length;
+        if (word < h.reader.length) readers.set(h.reader, by);          // else its command may still follow
+      }
+      if (depth < MAX_INLINE_RECURSION) {
+        settle();
+        if (by.isProgram && !trail && !reading.documentsApart) for (const s of shellStatements(body, reading, depth + 1)) out.push({ reader: by.base, ...s });
+        if (!h.literal) for (const s of shellStatements(document?.text ?? body, reading, depth + 1, true, trail, document)) out.push(s);
+      }
+      const nl = text.indexOf('\n', end);
+      start = nl < 0 ? text.length : nl + 1;
+    }
+    return start;
+  };
+
+  let ran = 0;
+  while (i < text.length && steps <= reading.left) {
+    steps++;
+    while (ran < runBefore.length && runBefore[ran]!.start < i) ran++;
+    if (runBefore[ran]?.start === i) { put(UNKNOWN_TEXT); i = runBefore[ran]!.end; continue; }
+    let c = text[i]!;
+    const next = text[i + 1];
+    const open = at.open.at(-1);
+    const inQuotes = open === 'quote' || open === 'quotedBrace' || open === 'body';
+    if (c === '\\' && next === '`' && at.close === '`') {
+      if (at.innerTicks) leave();
+      else { put(''); enter(level('`')); at.innerTicks = true; }
+      i += 2;
+      continue;
+    }
+    if (c === '\\' && next === '"' && at.quotedTicks) { c = next; i++; }
+    if (c === '\\') {
+      if (next === '\n') { i += 2; continue; }               // the shell deletes it
+      put(inQuotes && next !== undefined && !'"\\$`'.includes(next) ? c + next : next ?? c);
+      at.quoted = true;
+      i += 2;
+      continue;
+    }
+    if (c === '"' && open !== 'body') {
+      if (open === 'quote') at.open.pop();
+      else at.open.push('quote');
+      put('');
+      at.quoted = true;
+      i++;
+      continue;
+    }
+    if (c === "'" && !inQuotes) {
+      const end = text.indexOf("'", i + 1);
+      const stop = end < 0 ? text.length : end;
+      put(text.slice(i + 1, stop));
+      at.quoted = true;
+      steps += stop - i;
+      i = stop + 1;
+      continue;
+    }
+    if (c === '$' && next === '$') { put('$$'); i += 2; continue; }
+    if (c === '$' && next === "'" && !inQuotes) {
+      let j = i + 2;
+      while (j < text.length && text[j] !== "'") {
+        steps++;
+        j += text[j] === '\\' ? 2 : 1;
+      }
+      steps += 2 * EXPANSION_STEPS + 2 * (j - i);            // decoding costs more than reading on
+      put(ansiCText(text.slice(i + 2, j)));
+      at.quoted = true;
+      i = j + 1;
+      continue;
+    }
+    if (c === '$' && next === '"' && !inQuotes) { i++; continue; }
+    if (c === '$' && next === '(') {
+      put('');
+      enter(level(')'));
+      at.arithmetic = text[i + 2] === '(';
+      i += 2;
+      continue;
+    }
+    if (c === '$' && next === '{') {
+      steps += EXPANSION_STEPS;
+      PATTERN_EXPANSION_RE.lastIndex = i;
+      at.open.push(inQuotes && !PATTERN_EXPANSION_RE.test(text) ? 'quotedBrace' : 'brace');
+      put('${');
+      i += 2;
+      continue;
+    }
+    if (c === '`') {
+      if (at.innerTicks) leave();                           // unfinished inside the outer ones
+      if (at.close === '`') leave();
+      else { put(''); enter(level('`')); at.quotedTicks = inQuotes; }
+      i++;
+      continue;
+    }
+    if (open) {
+      if (c === '}' && (open === 'brace' || open === 'quotedBrace')) at.open.pop();
+      put(c);
+      i++;
+      continue;
+    }
+    if ((c === '<' || c === '>' || (c === '&' && next === '>'))) {
+      if (c !== '&' && next === '(') { put(PROCESS_TEXT); enter(level(')', false, false, true), c); i += 2; continue; }
+      const fd = at.word !== null && !at.quoted && c !== '&' && SHELL_DESCRIPTOR_RE.test(at.word) ? at.word : null;
+      if (fd !== null) at.word = null;
+      else endWord();
+      SHELL_REDIRECT_RE.lastIndex = i;
+      const op = SHELL_REDIRECT_RE.exec(text)![0];
+      at.redirect = { op, stdin: fd === null ? op.startsWith('<') : /^0+$/.test(fd), stdout: fd === null || /^0*1$/.test(fd) };
+      i += op.length;
+      continue;
+    }
+    if (c === '(') {
+      const { arithmetic } = at;
+      steps += at.word?.length ?? 0;
+      if (at.leading && at.word?.endsWith('=')) enter(level(')', false, true));
+      else {
+        // `name()`: the name is the only word, and no redirect target. For the
+        // trail, words that open a list can stand before it.
+        const named = at.redirect === null && /^\(\s*\)/.test(text.slice(i, i + 16));
+        const before = out.length;
+        endStatement();
+        const last = out.at(-1);
+        if (named && out.length > before && last && last.words.length > 0 && last.words.slice(0, -1).every(w => LEADS.has(w))) {
+          if (last.words.length === 1) last.defines = true;
+          const item = at.place?.items.at(-1);
+          if (item) item.defines = true;
+        }
+        enter(level(')', true));
+      }
+      at.arithmetic = arithmetic || next === '(';
+    } else if (c === ')') {
+      endWord();                                            // may be the `esac`
+      if (at.close === ')' && at.cases === 0) leave();
+      else endStatement();
+    } else if (c === ';' || c === '&' || c === '|' || c === '\n' || c === '\r') {
+      endStatement();
+      if (c === '&' && next === '&') at.chained = 'and';
+      else if (c === '|') {
+        at.chained = next === '|' || text[i - 1] === '|' ? 'and' : 'pipe';
+        if (at.chained === 'pipe') at.pipe = true;
+      }
+      else if (c === ';') at.chained = undefined;
+      if (c === '\n' && heredocs.length > 0) { i = skipHeredocs(i + 1); continue; }
+    } else if (c === ' ' || c === '\t') {
+      endWord();
+    } else if (c === '#' && at.word === null) {
+      while (i < text.length && text[i] !== '\n' && text[i] !== at.close) { i++; steps++; }
+      continue;
+    } else {
+      put(c);
+    }
+    i++;
+  }
+  settle();
+  // Whatever is still open at the end of the text is read as if it ended there.
+  // Where the budget ended instead, the statement under way is not complete.
+  if (reading.left >= 0) for (; levels.length > 0; levels.pop()) { at = levels.at(-1)!; endStatement(); }
+  return out;
+}
+
+/** The words of a statement with two wrapper arguments that name no program out
+ *  of the way: `exec`'s own `-a NAME`, and a `timeout` duration the shell computes. */
+function withPlainWrappers(words: string[]): string[] {
+  let k = words.indexOf('exec') + 1;
+  if (k > 0) {
+    while (words[k]?.startsWith('-') && !/^-[cl]*a$/.test(words[k]!)) k++;
+    if (/^-[cl]*a$/.test(words[k] ?? '')) words = [...words.slice(0, k), ...words.slice(k + 2)];
+  }
+  k = words.findIndex(w => commandBaseName(w) === 'timeout') + 1;
+  if (k > 0) {
+    while (words[k]?.startsWith('-')) k += WRAPPER_FLAG_TAKES_VALUE.timeout!.test(words[k]!) ? 2 : 1;
+    if (words[k]?.includes(UNKNOWN_TEXT) || words[k]?.includes('$')) words = [...words.slice(0, k), ...words.slice(k + 1)];
+  }
+  return words;
+}
+
+/** Options of `uv run` whose value is the next word. */
+const UV_NEXT_IS_VALUE_RE = /^(?:-[pPfiwC]|--(?:python|package|project|directory|env-file|with(?:-editable|-requirements)?|extra|no-extra|group|no-group|only-group|index(?:-url)?|default-index|extra-index-url|find-links|cache-dir|config-file|color|python-platform))$/;
+
+/** The words of a statement from its command on, and those of the command that
+ *  `uv run` starts, where a Python file or module is given to Python. */
+function argvPastUvRun(words: readonly string[]): readonly string[] {
+  while (/^(?:if|while|until)$/.test(words[0] ?? '')) words = words.slice(1);
+  const argv = words.slice(commandWordIndex(words));
+  if (commandBaseName(argv[0] ?? '') !== 'uv') return argv;
+  let i = 1;
+  const skipOptions = (): void => {
+    while (argv[i]?.startsWith('-') && !/^(?:-|--|-m|--module|-s|--script)$/.test(argv[i]!)) i += UV_NEXT_IS_VALUE_RE.test(argv[i]!) ? 2 : 1;
+  };
+  skipOptions();
+  if (argv[i++] !== 'run') return argv;
+  skipOptions();
+  if (/^(?:-|-m|--module)$/.test(argv[i] ?? '')) return ['python3', argv[i] === '-' ? '-' : '-m', ...argv.slice(i + 1)];
+  if (/^(?:-s|--script)$/.test(argv[i] ?? '')) return ['python3', ...argv.slice(i + 1)];
+  if (argv[i] === '--') i++;
+  const inner = argv.slice(i);
+  return langFromPath(inner[0] ?? '') === 'python' ? ['python3', ...inner] : inner.slice(commandWordIndex(inner));
+}
+
+/** `shellStatements` for a whole text, read once per call. */
+function statementsOf(text: string, reading: ShellReading): ShellStatement[] {
+  const known = reading.texts.get(text);
+  if (known) return known;
+  const statements = shellStatements(text, reading);
+  if (reading.left >= 0) reading.texts.set(text, statements);
+  return statements;
+}
+
+/** The argv of every statement as `splitCommandStatements` reads `text`. */
+function* plainArgvs(text: string): Generator<string[]> {
+  for (const stmt of splitCommandStatements(text)) yield tokeniseStatement(stmt);
+}
+
+/**
+ * The argv of every statement the shell reads in `text`. With `inline`, those
+ * of the program text given to a shell with `-c`, or to `ssh`, as well.
+ */
+function* shellArgvs(text: string, reading: ShellReading, inline = false, depth = 0): Generator<string[]> {
+  for (const { words } of statementsOf(text, reading)) {
+    if (!takeSteps(reading, words.length)) return;
+    const argv = withPlainWrappers(words);
+    yield argv;
+    if (!inline || depth >= MAX_INLINE_RECURSION) continue;
+    const at = commandWordIndex(argv);
+    const base = commandBaseName(argv[at] ?? '');
+    let program = '';
+    if (base === 'ssh') program = sshCommandText(argv.slice(at + 1));
+    else if (SCRIPT_INTERPRETER.test(base) && langFromInterpreter(base) === 'sh') {
+      const flag = argv.findIndex((w, i) => i > at && /^-[A-Za-z]*c[A-Za-z]*$/.test(w));
+      if (flag > 0) program = argv[flag + 1] ?? '';
+    }
+    if (program) yield* shellArgvs(program, reading, true, depth + 1);
+  }
+}
+
+/** An `ssh` option, or a cluster of them, whose value is the next word. */
+const SSH_NEXT_IS_VALUE_RE = /^-[46AaCfGgKkMNnqsTtVvXxYy]*[BbcDEeFIiJLlmOoPpQRSWw]$/;
+
+/** The text `ssh` runs on the other host: its words after the host name. */
+function sshCommandText(args: readonly string[]): string {
+  let i = 0;
+  const skipOptions = (): void => {
+    while (args[i]?.startsWith('-') && args[i] !== '--') i += SSH_NEXT_IS_VALUE_RE.test(args[i]!) ? 2 : 1;
+    if (args[i] === '--') i++;
+  };
+  skipOptions();
+  i++;                                                    // the host
+  skipOptions();
+  return args.slice(i).join(' ');
 }
 
 /** `/usr/bin/python3` → `python3`; quotes already stripped by the tokeniser. */
@@ -7963,19 +8753,26 @@ export function detectScriptInvocations(execSurface: string, depth = 0, foldedIn
   return scanScriptInvocations(execSurface, depth, foldedInterpreterSource, FIRST_SCAN).found;
 }
 
-/** The discovery itself, under explicit limits, saying when one was hit. */
+/**
+ * The discovery itself, under explicit limits, saying when one was hit. With
+ * `reading` the statements are the ones of `shellStatements`; see
+ * `shellOnlyScripts`, the only caller that asks for them.
+ */
 function scanScriptInvocations(
   execSurface: string,
   depth: number,
   foldedInterpreterSource: boolean,
   limits: ScriptScanLimits,
+  reading?: ShellReading,
 ): ScriptScan {
+  const asShell = reading !== undefined;
   const found: DetectedScript[] = [];
   if (!execSurface) return { found, cutShort: false };
   if (depth > limits.nesting) return { found, cutShort: true };
   const seen = new Set<string>();
   let full = false;                                     // a script was refused by the file limit
   let nestedCutShort = false;
+  const programs = new Set<ScriptScan>();               // shell reading: the inner programs already added
 
   // #713: the whole-command heredoc data-read relief is NOT applied here. It is
   // decided once, on the original command, by `dataReadHeredocDiscoverySurface`
@@ -7983,7 +8780,8 @@ function scanScriptInvocations(
   // with the body already blanked. Nested calls (script folds, `bash -c`
   // recursion, the #217 pass) therefore never relieve anything: strictly more
   // scanning, never less.
-  const surface = maskSinkFreeInlinePrograms(execSurface);
+  // The shell reading needs no mask: a quoted program is one word there.
+  const surface = asShell ? '' : maskSinkFreeInlinePrograms(execSurface);
 
   const add = (p: string, lang?: ScriptLang): void => {
     const clean = p.trim();
@@ -8009,10 +8807,13 @@ function scanScriptInvocations(
     found.push({ path: clean, lang: resolved });
   };
 
-  for (const stmt of splitCommandStatements(surface)) {
+  for (const stmt of reading ? statementsOf(execSurface, reading) : splitCommandStatements(surface)) {
     if (full) break;
-    if (!stmt.trim()) continue;
-    const tokens = tokeniseStatement(stmt);
+    if (typeof stmt === 'string' && !stmt.trim()) continue;
+    // A here-document is a text of its own then.
+    if (typeof stmt !== 'string' && reading?.documentsApart && stmt.reader !== undefined) continue;
+    const argv = typeof stmt === 'string' ? tokeniseStatement(stmt) : withPlainWrappers(stmt.words);
+    const tokens = reading?.documentsApart ? argvPastUvRun(argv) : argv;
 
     const i = commandWordIndex(tokens);
     if (i >= tokens.length) continue;
@@ -8029,24 +8830,32 @@ function scanScriptInvocations(
 
     if (SCRIPT_INTERPRETER.test(base)) {
       const lang = langFromInterpreter(base);
+      if (typeof stmt !== 'string' && stmt.stdin !== undefined && stmt.stdin !== '/dev/null'
+        && readsProgramFromStdin(base, tokens.slice(i + 1))) add(stmt.stdin, lang);
       for (let j = i + 1; j < tokens.length; j++) {
         const a = tokens[j];
         if (a === '-') break;                                   // program on stdin
-        if (a === '<') continue;                                // `bash < f.sh`
-        if (a.startsWith('<')) { add(a.slice(1), lang); break; }
-        if (a.startsWith('>')) break;                           // redirect target, not a program
+        if (!asShell && a === '<') continue;                                // `bash < f.sh`
+        if (!asShell && a.startsWith('<')) { add(a.slice(1), lang); break; }
+        if (!asShell && a.startsWith('>')) break;                           // redirect target, not a program
         if (a.startsWith('-')) {
           if (isInlineProgramFlag(base, a)) {
             // The inline program itself is already in the exec surface (and
             // already scanned); only follow a file invocation NESTED in it.
             if (/^(?:bash|sh|zsh|ksh|dash|ash)$/.test(base)) {
-              const inner = scanScriptInvocations(tokens[j + 1] ?? '', depth + 1, foldedInterpreterSource, limits);
+              const inner = reading
+                ? scanShellProgram(tokens[j + 1] ?? '', depth + 1, limits, reading)
+                : scanScriptInvocations(tokens[j + 1] ?? '', depth + 1, foldedInterpreterSource, limits);
               if (inner.cutShort) nestedCutShort = true;
-              for (const nested of inner.found) add(nested.path, nested.lang);
+              if (!programs.has(inner)) for (const nested of inner.found) add(nested.path, nested.lang);
+              if (reading) programs.add(inner);
             }
             break;
           }
           if (FLAG_TAKES_VALUE.test(a)) j++;
+          else if (reading?.documentsApart && a === '--import') {      // a module that runs first
+            if (looksLikePathToken(tokens[++j] ?? '')) add(tokens[j]!, lang);
+          }
           continue;
         }
         add(a, lang);
@@ -8063,7 +8872,135 @@ function scanScriptInvocations(
     // command, and the bare-name spelling of the same call never folds at all.
     if (looksLikePathToken(cmd) && !isInstalledBinaryPath(cmd)) add(cmd);
   }
-  return { found, cutShort: full || nestedCutShort };
+  return { found, cutShort: full || nestedCutShort || (reading !== undefined && reading.left < 0) };
+}
+
+/** An estimate of the steps for reading `text` the first way, with up to
+ *  `levels` of programs inside each other. It is on the high side for a long
+ *  text that may hold inline programs. */
+function firstReadingSteps(text: string, levels: number): number {
+  // A flag may only show once a level of quoting is gone.
+  const plain = text.replace(/[\\'"]/g, '');
+  let looked = 0;
+  // Without its quotes, a value may run on from the flag: `-p"x"`.
+  if (mayNameInlineProgram(plain, /\s-[cerp]|--eval|--print/)) {
+    looked = text.length * (plain.match(/\s-[A-Za-z-]/g)?.length ?? 0) / 8;
+    for (const [run] of text.matchAll(/\S+/g)) looked += run.length * (run.match(/[;&|(]/g)?.length ?? 0);
+  }
+  // Each shell with a flag may hold one more level.
+  const nested = Math.min(levels - 1, plain.match(/\b(?:ba|z|k|da|a)?sh\s+(?:<\s+)*-/g)?.length ?? 0);
+  return PROGRAM_START_STEPS + Math.ceil((text.length + looked / 100) * (1 + Math.max(0, nested)));
+}
+
+/** The scripts an inner `sh -c` program names, for the shell reading: those the
+ *  first reading finds in it, then those the shell's rules add. */
+function scanShellProgram(program: string, depth: number, limits: ScriptScanLimits, reading: ShellReading): ScriptScan {
+  const key = `${depth}${reading.documentsApart ? 'd' : ''}\0${program}`;
+  const known = reading.programs.get(key);
+  if (known) return known;
+  // The first reading follows the programs inside this one by itself.
+  if (!takeSteps(reading, firstReadingSteps(program, limits.nesting - depth + 1))) return { found: [], cutShort: true };
+  const plain = scanScriptInvocations(program, depth, false, limits);
+  const asRun = scanScriptInvocations(program, depth, false, limits, reading);
+  const scan = { found: [...plain.found, ...asRun.found], cutShort: plain.cutShort || asRun.cutShort };
+  reading.programs.set(key, scan);
+  return scan;
+}
+
+/**
+ * The scripts that only the shell reading of `text` names, for a text the shell
+ * runs. `known` is what the first reading found, which stays complete and
+ * first. `cutShort` says that a limit `known` did not reach was hit, or that a
+ * name holds text only the shell can know.
+ */
+function shellOnlyScripts(text: string, known: ScriptScan, reading: ShellReading): ScriptScan {
+  const key = `0${reading.documentsApart ? 'd' : ''}\0${text}`;
+  const scan = reading.programs.get(key) ?? scanScriptInvocations(text, 0, false, FURTHER_SCAN, reading);
+  reading.programs.set(key, scan);
+  const had = new Set(known.found.map(s => scriptKey(s.path, s.lang)));
+  const added = scan.found.filter(s => !had.has(scriptKey(s.path, s.lang)) && !s.path.startsWith(PROCESS_TEXT));
+  const found = added.filter(s => !s.path.includes(UNKNOWN_TEXT));
+  return { found, cutShort: (scan.cutShort && !known.cutShort) || found.length < added.length };
+}
+
+/** The here-documents of `text`, each with whether a shell may run it. `typed` says
+ *  that the text is the whole call. */
+function documentsIn(text: string, reading: ShellReading, typed: boolean, runBefore?: readonly TextSpan[]): TrailAnswer {
+  const trail: ShellTrail = { places: [], documents: [] };
+  shellStatements(text, reading, 0, false, trail, undefined, runBefore);
+  return readTrail(trail, {
+    argvOf: words => argvPastUvRun(withPlainWrappers([...words])),
+    interpreter: base => (!SCRIPT_INTERPRETER.test(base) ? null : langFromInterpreter(base) === 'sh' ? 'shell' : 'other'),
+    unknown: UNKNOWN_TEXT,
+    process: PROCESS_TEXT,
+    spend: steps => takeSteps(reading, steps),
+    // Another descriptor than the output is no file of a statement.
+    allInView: () => typed && takeSteps(reading, text.length >> 2)
+      && !/[\d\n}]>|>&|<>/.test(withoutDocuments(text, trail.documents).replace(/\b2>(?:&1\b|[ \t]*\/dev\/null\b)/g, '')),
+  });
+}
+
+/** The words of every statement whose output goes to a pipe or a file. */
+function wordsHandedOn(text: string, reading: ShellReading): Set<string> {
+  const words = new Set<string>();
+  let next: ShellStatement | undefined;
+  let outer: ShellStatement | undefined;                  // the next one outside any substitution
+  for (const s of [...statementsOf(text, reading)].reverse()) {
+    takeSteps(reading, s.words.length);
+    if ((s.writes !== undefined && s.writes !== '/dev/null') || next?.chained === 'pipe' || (!s.nested && outer?.chained === 'pipe')) {
+      for (const w of s.words) words.add(w);
+    }
+    next = s;
+    if (!s.nested) outer = s;
+  }
+  return words;
+}
+
+function holdsDocumentOperator(texts: Iterable<string>): boolean {
+  return [...texts].some(t => t.includes('<<'));
+}
+
+/** `text` with nothing left of `documents` but the lines around them. */
+function withoutDocuments(text: string, documents: readonly HereDocument[]): string {
+  let out = '';
+  let kept = 0;
+  for (const { start, end, within } of documents) {
+    if (within || start < kept) continue;
+    out += `${text.slice(kept, start)}\n`;
+    kept = end;
+  }
+  return out + text.slice(kept);
+}
+
+/** What a shell reads of a here-document it expands first: one backslash less. */
+function asExpanded(text: string): string {
+  return text.replace(/\\([\\`$\n])/g, (_, c: string) => (c === '\n' ? '' : c));
+}
+
+/** The text of a here-document its reader gets. The substitutions in it are run
+ *  before that: `live` is where each now stands, and the documents in them that
+ *  a shell may run, `apart`, are judged on their own. */
+function expandedDocument({ text, live }: HereDocument, apart: readonly HereDocument[]): { text: string; live: TextSpan[] } {
+  let out = '';
+  let at = 0;
+  let next = 0;
+  const spans: TextSpan[] = [];
+  for (const { start, end } of live) {
+    out += asExpanded(text.slice(at, start));
+    let inner = '';
+    let kept = start;
+    for (; next < apart.length && apart[next]!.start < end; next++) {
+      const d = apart[next]!;
+      if (d.start < kept || d.end > end) continue;
+      inner += `${text.slice(kept, d.start)}\n`;
+      kept = d.end;
+    }
+    inner = asExpanded(inner + text.slice(kept, end));
+    spans.push({ start: out.length, end: out.length + inner.length });
+    out += inner;
+    at = end;
+  }
+  return { text: out + asExpanded(text.slice(at)), live: spans };
 }
 
 /** One script read as one language. The same file run by two interpreters is two of these. */
@@ -8189,7 +9126,21 @@ const EMPTY_FOLD: ScriptFold = { content: '', opaque: false, regions: [], review
 
 /** A script waiting to be read. #184: `chain` carries the invocation chain so
  *  a nested match can name every hop. */
-interface QueuedScript { path: string; lang: ScriptLang; depth: number; chain: string[]; }
+interface QueuedScript {
+  path: string; lang: ScriptLang; depth: number; chain: string[];
+  /** The text itself, for a here-document; nothing is asked of the resolver. */
+  text?: string;
+  /** The file that text is written to, where a program of another language runs it. */
+  file?: string;
+  /** What that program prints is run, or written to a file. */
+  handedOn?: boolean;
+  /** What another shell ran in that text before, in order. */
+  live?: readonly TextSpan[];
+  /** Each line of it may be a program of its own. */
+  byLine?: boolean;
+  /** A text judged before, here only beside its here-documents. */
+  beside?: true;
+}
 
 /** The two parts of one fold. */
 interface ScriptFoldParts {
@@ -8200,6 +9151,18 @@ interface ScriptFoldParts {
    *  `foldScriptSources`), always at least one. Called at most once, with the
    *  length of the text the groups are evaluated beside. */
   readFurther?: (surfaceLength: number) => ScriptFold[];
+  /** Set only when a text of the fold can read differently as the shell reads
+   *  it: finds the scripts only that reading names (`shellOnlyScripts`) and
+   *  returns them the same way, or no group when there is nothing to add. The
+   *  finding too runs only here, once everything before it is judged, so it
+   *  takes no room or time from that. */
+  readShellOnly?: (surfaceLength: number) => ScriptFold[];
+  /** Set when a text of the fold may hold here-documents: returns those that a
+   *  shell may run the same way, each as a script of its own, or no group. It
+   *  runs after `readShellOnly`, once that too is judged. */
+  readDocuments?: (surfaceLength: number) => ScriptFold[];
+  /** Whether a text of the fold has the operator of one at all. */
+  mayHoldDocuments?: () => boolean;
 }
 
 /**
@@ -8224,6 +9187,10 @@ interface ScriptReads {
   outOfTime: boolean;
   /** Verdicts of the surfaces the evaluation under way has finished. */
   finished: ToolGuardVerdict[];
+  /** The shell reading of every fold of the call. */
+  shell: ShellReading;
+  /** What the evaluations judged, for `withAddedReadings`. */
+  judged: JudgedSurface[];
 }
 
 /** One fold of a call, and how far its groups have been judged. A fold moves
@@ -8238,6 +9205,8 @@ interface CallFold extends ScriptFoldParts {
   at: number;
   /** The evaluation that last moved `at`. */
   round: number;
+  /** The command, as written, of each surface that shares this fold. */
+  typed: Set<string>;
 }
 
 /** Thrown when the clock stops a further group between two stages; caught in
@@ -8341,7 +9310,8 @@ function callScopedResolver(
  * contents for scanning. Bounded on every axis: depth, file count, per-file
  * size, total size, and a visited set that makes a source-cycle terminate.
  *
- * Read in two parts. The first part has the narrow limits (8 scripts per
+ * Read in two parts, and a third for the scripts only the shell reading names,
+ * which starts once the others are judged. The first part has the narrow limits (8 scripts per
  * text, `sh -c` nesting 2, 12 per call, one language per path) and is judged
  * on its own. Everything those limits leave behind is kept, in `deferred`, for
  * the further part: up to 256 scripts per command text, nesting 6, and a path
@@ -8367,23 +9337,62 @@ function foldScriptSources(
   isReviewedScript?: (scriptPath: string, source: string) => boolean,
   subst?: SubstitutionState,
   reads?: ScriptReads,
+  typed: ReadonlySet<string> = new Set(),
 ): ScriptFoldParts {
   const comments = subst?.comments;
   const narrowRoots = scanScriptInvocations(execCommand, 0, false, FIRST_SCAN);
   const roots = narrowRoots.found;
-  // With no reader there is nothing further to read: the narrow answer stands.
+  const shell = reads?.shell ?? newShellReading();
+  const mayReadAsShell = SHELL_READING_HINT_RE.test(execCommand);
+  // With no reader nothing is read: the narrow answer stands, and the shell
+  // reading can only add that a script was named.
   if (typeof resolveScriptSource !== 'function') {
-    return { first: roots.length > 0 ? { ...EMPTY_FOLD, opaque: true } : EMPTY_FOLD };
+    const documents = {
+      mayHoldDocuments: () => holdsDocumentOperator(typed),
+      readDocuments: (surfaceLength: number): ScriptFold[] =>
+        foldScriptSources('', () => null, undefined, subst, reads, typed).readDocuments!(surfaceLength),
+    };
+    if (roots.length > 0) return { first: { ...EMPTY_FOLD, opaque: true }, ...documents };
+    if (!mayReadAsShell) return { first: EMPTY_FOLD, ...documents };
+    return {
+      first: EMPTY_FOLD,
+      ...documents,
+      readShellOnly: () => {
+        const wide = narrowRoots.cutShort && takeSteps(shell, firstReadingSteps(execCommand, FURTHER_SCAN.nesting + 1));
+        const named = shellOnlyScripts(execCommand, wide
+          ? scanScriptInvocations(execCommand, 0, false, FURTHER_SCAN) : narrowRoots, shell);
+        return named.found.length > 0 || named.cutShort ? [{ ...EMPTY_FOLD, opaque: true }] : [];
+      },
+    };
   }
   const furtherRoots = narrowRoots.cutShort ? scanScriptInvocations(execCommand, 0, false, FURTHER_SCAN) : null;
-  if (roots.length === 0 && !furtherRoots?.found.length && !furtherRoots?.cutShort) return { first: EMPTY_FOLD };
-
   const visited = new Set<string>();
   const done = new Set<string>();                       // `scriptKey`s this fold has dealt with
+  const readScripts: DetectedScript[] = [];             // the same, in order
   const queue: QueuedScript[] =
     roots.map(r => ({ path: r.path, lang: r.lang, depth: 1, chain: [r.path] }));
   const deferred: QueuedScript[] =
     (furtherRoots?.found ?? []).map(r => ({ path: r.path, lang: r.lang, depth: 1, chain: [r.path] }));
+  /** Texts the shell runs that are still to be read by its own rules, with what
+   *  the first reading found in each; `from` is the script a text comes from. */
+  type ShellText = { text: string; known: ScriptScan; from?: QueuedScript };
+  const shellTexts: ShellText[] = mayReadAsShell ? [{ text: execCommand, known: furtherRoots ?? narrowRoots }] : [];
+  let readAsShell = (t: ShellText): void => { shellTexts.push(t); };
+  /** The shell texts of the fold as written, whose here-documents are read last. */
+  type WrittenText = { text: string; from?: QueuedScript };
+  const written: WrittenText[] = [];
+  /** Takes such a text, and gives back what is to be scanned of it. */
+  let noteWritten = (t: WrittenText): string => { written.push(t); return t.text; };
+  /** Told of each script file, as it is read. */
+  let onScript = (_: QueuedScript): void => {};
+  /** The added phase is reading: it runs once, so a script it finds is read here
+   *  on both comment readings. Each reading takes its turn with every script, so
+   *  that they are judged together; `unlike` says that they differ. The groups of
+   *  a turn start at the parts in `apart`. */
+  let inAddedPhase = false;
+  let otherTurn = false;
+  let inTurn: Array<{ other: string; of: QueuedScript; unlike: boolean }> = [];
+  const apart = new Set<number>();
   const parts: string[] = [];
   const regions: ScanRegion[] = [];
   const reviewed: string[] = [];
@@ -8413,6 +9422,7 @@ function foldScriptSources(
     const narrow = scanScriptInvocations(text, 0, from.lang !== 'sh', FIRST_SCAN);
     const wide = narrow.cutShort ? scanScriptInvocations(text, 0, from.lang !== 'sh', FURTHER_SCAN) : null;
     if (wide?.cutShort) leftUnread(false);
+    if (from.lang === 'sh' && SHELL_READING_HINT_RE.test(text)) readAsShell({ text, known: wide ?? narrow, from });
     if (from.depth >= MAX_SCRIPT_DEPTH) {               // depth exceeded — say so
       if (narrow.found.length > 0) leftUnread();
       else if (wide && wide.found.length > 0) leftUnread(false);
@@ -8423,7 +9433,9 @@ function foldScriptSources(
   };
 
   const foldOne = (next: QueuedScript): void => {
+    if (!done.has(scriptKey(next.path, next.lang))) readScripts.push({ path: next.path, lang: next.lang });
     done.add(scriptKey(next.path, next.lang));
+    if (next.text === undefined) onScript(next);
     // #702: a sensitive path is never READ, on any plane. Recorded as opaque
     // (the invocation is known and its contents were not scanned). The access
     // is gated by `touch-sensitive-path` on the text that named the path —
@@ -8438,16 +9450,20 @@ function foldScriptSources(
       return;
     }
 
-    let src: string | null = null;
-    try {
-      src = resolveScriptSource(next.path);
-    } catch {
-      src = null;                                       // a resolver must never break the call
+    let src: string | null = next.text ?? null;
+    if (src === null) {
+      try {
+        src = resolveScriptSource(next.path);
+      } catch {
+        src = null;                                     // a resolver must never break the call
+      }
     }
     if (typeof src !== 'string') { leftUnread(); return; }   // missing / unreadable
     if (src.length === 0) return;                       // empty file — nothing to scan
     if (src.includes('\0')) { leftUnread(); return; }        // binary
-    if (src.length > MAX_SCRIPT_BYTES || total + src.length > MAX_FOLDED_BYTES) { leftUnread(); return; }
+    // A here-document is part of a text already counted: it draws on the steps.
+    if (next.text !== undefined) { if (!takeSteps(shell, src.length)) return; }
+    else if (src.length > MAX_SCRIPT_BYTES || total + src.length > MAX_FOLDED_BYTES) { leftUnread(); return; }
 
     // Reviewed-script allowlist (#189): checked HERE, against the exact bytes
     // just resolved — hash-then-fold on the same read, so there is no window
@@ -8477,7 +9493,7 @@ function foldScriptSources(
     // not a scan gap — but it is recorded, so an audit row can never show a
     // clean scan that silently omitted a file.
     let isReviewed = false;
-    if (typeof isReviewedScript === 'function') {
+    if (typeof isReviewedScript === 'function' && next.text === undefined) {
       try {
         isReviewed = isReviewedScript(next.path, src) === true;
       } catch {
@@ -8519,11 +9535,19 @@ function foldScriptSources(
     const expandedSrc = next.lang === 'sh' && subst && !isReviewed
       ? expandFileSubstitutions(plainSrc, resolveScriptSource, subst, 1)
       : plainSrc;
+    // A reviewed file is exempt with all that stands in it.
+    const asWritten = (text: string): string =>
+      (next.lang === 'sh' && !next.beside && !isReviewed ? noteWritten({ text, from: next }) : text);
+    const plainText = asWritten(plainSrc);
+    const expandedText = expandedSrc === plainSrc ? plainText : asWritten(expandedSrc);
+    const shellScan = (reading: CommentReading | undefined): string => expandedSrc === plainSrc
+      ? commandScanText(plainText, reading)
+      : `${commandScanText(plainText, reading)}\n${commandScanText(expandedText, reading)}`;
     const reviewedScan = next.lang !== 'sh'
       ? blankPythonDocstrings(blankInterpreterComments(plainSrc, next.lang), next.lang, src)
-      : expandedSrc === plainSrc
-        ? commandScanText(plainSrc, comments)
-        : `${commandScanText(plainSrc, comments)}\n${commandScanText(expandedSrc, comments)}`;
+      : shellScan(comments);
+    const otherScan = inAddedPhase && comments && next.lang === 'sh'
+      ? shellScan({ ...comments, mode: comments.mode === 'line' ? 'quoted' : 'line' }) : reviewedScan;
     if (isReviewed) {
       // #522 (GPT-6 round-6) residual, NAMED rather than closed: a reviewed
       // entry skips this file's body — catastrophic scan included — before
@@ -8532,25 +9556,37 @@ function foldScriptSources(
       // of entries that can reach here is bounded by the root-owned lock's
       // ceiling rather than by the same-UID config alone.
       if (next.lang === 'sh' || hasShellOutSink(reviewedScan, next.lang, true)) follow(reviewedScan, next);
+      if (otherScan !== reviewedScan) follow(otherScan, next);
       return;
     }
 
-    const scan = reviewedScan;
-    const hasSink = hasShellOutSink(scan, next.lang, true);
-    total += src.length;
+    if (next.text === undefined) total += src.length;
+    const [scan, other] = otherTurn ? [otherScan, reviewedScan] : [reviewedScan, otherScan];
+    foldScan(scan, next);
+    if (inAddedPhase) inTurn.push({ other, of: next, unlike: other !== scan });
+  };
+
+  /** Put one scan text of a script on the fold, and follow what it invokes. */
+  const foldScan = (scan: string, next: QueuedScript): void => {
+    // The text of a here-document stands in a text of the call, not in a file of
+    // its own: as a program it is judged like that of `python3 -c`.
+    const folded = next.file === undefined;
+    const hasSink = hasShellOutSink(scan, next.lang, folded) || next.handedOn === true || (!folded && fileWriteIsSink(scan));
     if (parts.length > 0) cursor += 1;                  // the '\n' join separator
     regions.push({
       start: cursor,
       end: cursor + scan.length,
       lang: next.lang,
       hasSink,
-      folded: true,
+      folded,
       // #184: path + chain so a match inside this region names its origin.
-      sourcePath: next.path,
+      sourcePath: next.file ?? next.path,
       chain: next.chain.join(' → '),
     });
     cursor += scan.length;
     parts.push(scan);
+    // A quote that is still open at the end of a here-document ends there.
+    if (next.text !== undefined && ["'", '"'].some(q => scan.split(q).length % 2 === 0)) apart.add(parts.length);
 
     // A non-shell script's own text is not a shell command line, so a SINK-FREE
     // interpreter region names nothing to follow: it cannot start a process
@@ -8561,7 +9597,7 @@ function foldScriptSources(
     // on an unmasked sink-bearing program, so the three planes agree. Comments
     // are already blanked from `scan`, so a path mentioned in a docstring is
     // not followed.
-    if (next.lang === 'sh' || hasSink) follow(scan, next);
+    if ((next.lang === 'sh' || hasSink) && !next.beside) follow(scan, next);
   };
 
   const snapshot = (isOpaque: boolean): ScriptFold => ({
@@ -8584,7 +9620,7 @@ function foldScriptSources(
     for (let i = from.parts; i < parts.length; i++) {
       const cur = cuts.at(-1);
       const grown = size + 1 + parts[i]!.length;
-      if (cur && cur.to - cur.from < MAX_DETECTED_SCRIPTS && grown <= room) {
+      if (cur && cur.to - cur.from < MAX_DETECTED_SCRIPTS && grown <= room && !apart.has(i)) {
         cur.to = i + 1;
         size = grown;
       } else {
@@ -8618,13 +9654,11 @@ function foldScriptSources(
     foldOne(next);
   }
   const first = snapshot(opaque);
-  const firstPart = { parts: parts.length, reviewed: reviewed.length, unreadSensitive: unreadSensitive.length };
   const leftBehind = deferred.some(d => !done.has(scriptKey(d.path, d.lang)));
-  if (!leftBehind && unread === opaque) return { first };
-
-  return {
-    first,
-    readFurther: (surfaceLength) => {
+  const nothingFurther = !leftBehind && unread === opaque;
+  const further = {
+    readFurther: (surfaceLength: number, listed: readonly QueuedScript[] = deferred): ScriptFold[] => {
+      const before = { parts: parts.length, reviewed: reviewed.length, unreadSensitive: unreadSensitive.length };
       // One list per script depth, shallowest first, so a file reached by
       // several routes is read where the most of its children can follow.
       // `depthOf` bounds the lists and the reads together: a script it has no
@@ -8635,21 +9669,203 @@ function foldScriptSources(
         const key = scriptKey(n.path, n.lang);
         const at = depthOf.get(key);
         if (at !== undefined && at <= n.depth) return;
-        if (at === undefined && depthOf.size >= FURTHER_SCAN.files) { leftUnread(); return; }
+        if (at === undefined && depthOf.size >= FURTHER_SCAN.files) {
+          leftUnread();
+          if (n.text !== undefined) shell.left = -1;       // the call asks
+          return;
+        }
         depthOf.set(key, n.depth);
         waiting[n.depth]!.push(n);
       };
       deferFurther = enqueue;
-      for (const n of deferred) enqueue(n);
-      for (const level of waiting) {
-        for (const n of level) {
-          if (done.has(scriptKey(n.path, n.lang))) continue;
-          // Folding takes time even when the text was read for another surface.
-          if (reads && readTimeIsUp(reads)) leftUnread();
-          else foldOne(n);
+      for (const n of listed) enqueue(n);
+      const readWaiting = (): void => {
+        for (const level of waiting) {
+          for (const n of level) {
+            if (done.has(scriptKey(n.path, n.lang))) continue;
+            // Folding takes time even when the text was read for another surface.
+            if (reads && readTimeIsUp(reads)) leftUnread();
+            else foldOne(n);
+          }
         }
+      };
+      readWaiting();
+      while (inTurn.some(t => t.unlike)) {
+        const last = inTurn;
+        inTurn = [];
+        otherTurn = !otherTurn;
+        apart.add(parts.length);
+        for (const { other, of } of last) {
+          if (reads && readTimeIsUp(reads)) leftUnread();
+          else foldScan(other, of);
+        }
+        readWaiting();
       }
-      return groupsAfter(firstPart, surfaceLength);
+      inTurn = [];
+      otherTurn = false;
+      return groupsAfter(before, surfaceLength);
+    },
+  };
+  /** The here-documents of a text that a shell may run, each a script as deep as
+   *  the text it stands in, and one script with the substitutions in those that
+   *  are data. `rest` is the text without either kind. */
+  const names = new Map<string, string>();
+  const byFile = new FilesByPath<{ body: string; from: string }>(steps => takeSteps(shell, steps));
+  /** The scripts read so far, taken from `readScripts` when a text writes files. */
+  const ran = new FilesByPath<DetectedScript>(steps => takeSteps(shell, steps));
+  let ranNoted = 0;
+  let writesFiles = false;                               // one of the texts so far does
+  /** The texts, each by the path of the script it is, that run a script; none
+   *  when a shell only checks it. */
+  const runBy = new Map<string, Set<string>>();
+  /** Whether another text than `from` runs the script `path`. `readTrail` has the
+   *  answer for the text itself. */
+  const isRunElsewhere = (path: string, from: string): boolean => {
+    const by = runBy.get(path);
+    return !by || by.size > (by.has(from) ? 1 : 0);
+  };
+  const documentScript = (
+    text: string, depth: number, chain: readonly string[],
+    how: Partial<Pick<QueuedScript, 'live' | 'byLine' | 'lang' | 'file' | 'handedOn'>> = {},
+  ): QueuedScript => {
+    takeSteps(shell, text.length >> 2);
+    const key = JSON.stringify([how.byLine === true, how.handedOn === true, how.lang, how.file, how.live, text]);
+    if (!names.has(key)) names.set(key, `here-document ${names.size + 1}`);
+    const path = names.get(key)!;
+    return { path, lang: 'sh', depth, chain: [...chain, path], text, ...how };
+  };
+  /** A document as the program that `run` starts from its file. */
+  const programScript = (text: string, run: DetectedScript, depth: number, chain: readonly string[], handedOn = false): QueuedScript =>
+    documentScript(text, depth, chain, { lang: run.lang, file: run.path, handedOn });
+  const documentsOf = ({ text, from }: WrittenText): { found: QueuedScript[]; rest: string } => {
+    const key = `${from?.path ?? ''}\0${text}`;
+    if (!text.includes('<<') || shell.documentsOf.has(key)) return { found: [], rest: text };
+    shell.documentsOf.add(key);
+    const depth = from?.depth ?? 0;
+    const chain = from?.chain ?? [];
+    const origin = from?.path ?? '';
+    const { documents, programs, scripts, filesNamed } = documentsIn(text, shell, typed.has(text), text === from?.text ? from.live : undefined);
+    for (const [path, runs] of scripts) {
+      if (!runBy.has(path)) runBy.set(path, new Set());
+      if (runs) runBy.get(path)!.add(origin);
+    }
+    const writes = documents.some(d => d.files.length > 0);
+    writesFiles ||= writes;
+    // What the text itself runs with a program of another language.
+    const own = writesFiles
+      ? shellOnlyScripts(text, { found: [], cutShort: false }, shell).found.filter(r => r.lang !== 'sh') : [];
+    for (const { path } of own) runBy.set(path, (runBy.get(path) ?? new Set()).add(origin));
+    for (; writes && ranNoted < readScripts.length; ranNoted++) {
+      const script = readScripts[ranNoted]!;
+      if (takeSteps(shell, 1 + (script.path.length >> 2))) ran.add(script, scriptFile(script.path));
+    }
+    /** The scripts of another text that can be `file`. */
+    const ranAs = (file: FilePath): DetectedScript[] => (ran.find(file) ?? []).filter(({ path }) => isRunElsewhere(path, origin));
+    const found: QueuedScript[] = [];
+    const runs: HereDocument[] = [];
+    const data = new Set<HereDocument>();
+    const live: string[] = [];                             // what the shell runs in those
+    const apart = new Map<HereDocument, HereDocument[]>();
+    for (const { document, mayRun } of documents) {
+      if (!mayRun || !document.within) continue;
+      if (!apart.has(document.within)) apart.set(document.within, []);
+      apart.get(document.within)!.push(document);
+    }
+    for (const { document, mayRun, byLine, otherLanguage, files } of documents) {
+      if (shell.left < 0) break;                           // the call asks
+      const body = document.literal ? document.text : asExpanded(document.text);
+      for (const file of body.trim() ? files : []) {
+        if (!byFile.add({ body, from: origin }, file)) break;
+        for (const run of ranAs(file)) if (run.lang !== 'sh') found.push(programScript(body, run, depth, chain));
+      }
+      const lines = byLine || from?.byLine === true;
+      if (mayRun && !lines) {
+        runs.push(document);
+        const read = expandedDocument(document, apart.get(document) ?? []);
+        if (body.trim()) found.push(document.literal ? documentScript(body, depth, chain) : documentScript(read.text, depth, chain, { live: read.live }));
+        // What a program prints stands in its strings.
+        if (otherLanguage) found.push(documentScript(body.replace(/\\n|['"`]+/g, '\n'), depth, chain));
+      } else if (lines || files.some(f => ranAs(f).some(s => s.lang === 'sh'))) {
+        runs.push(document);
+        if (body.trim()) found.push(documentScript(body, depth, chain, lines ? { byLine: true } : {}));
+      } else {
+        data.add(document);
+        if (document.live.length === 0 || (document.within && data.has(document.within))) continue;
+        // Its reader has what these print, as a value; the shell runs the commands in them.
+        runs.push(document);
+        for (const { start, end } of document.live) live.push(`: ${document.text.slice(start, end)}`);
+      }
+    }
+    if (live.length > 0) found.push(documentScript(live.join('\n'), depth, chain));
+    const handsOn = own.length > 0 ? wordsHandedOn(text, shell) : new Set<string>();
+    for (const run of own) {
+      // In one text the folders are known.
+      const here = filesNamed(run.path);
+      const files = new Set(here.flatMap(file => byFile.find(file) ?? []).filter(w => w.from === origin));
+      for (const w of byFile.find(scriptFile(run.path)) ?? []) if (w.from !== origin || here.length === 0) files.add(w);
+      for (const { body } of files) found.push(programScript(body, run, depth, chain, handsOn.has(run.path)));
+    }
+    for (const program of programs) found.push(...documentsOf({ text: program, ...(from ? { from } : {}) }).found);
+    return { found, rest: withoutDocuments(text, runs) };
+  };
+
+  /** The scripts that only the shell reading names in a text. */
+  const named = ({ text, known, from }: ShellText): QueuedScript[] => {
+    const scan = shellOnlyScripts(text, known, shell);
+    const tooDeep = from !== undefined && from.depth >= MAX_SCRIPT_DEPTH;
+    if (scan.cutShort || (tooDeep && scan.found.length > 0)) leftUnread(false);
+    return tooDeep ? [] : scan.found.map(n =>
+      ({ path: n.path, lang: n.lang, depth: (from?.depth ?? 0) + 1, chain: [...(from?.chain ?? []), n.path] }));
+  };
+
+  return {
+    first,
+    ...(nothingFurther ? {} : further),
+    mayHoldDocuments: () => holdsDocumentOperator([...typed, ...written.map(t => t.text)]),
+    readDocuments: (surfaceLength) => {
+      const alreadyUnread = unread;
+      unread = false;
+      inAddedPhase = true;
+      shell.documentsApart = true;
+      readAsShell = (t) => { for (const n of named(t)) enqueue(n); };
+      noteWritten = (t) => {
+        const { found, rest } = documentsOf(t);
+        for (const n of found) enqueue(n);
+        return rest;
+      };
+      // A script can be a file that one of the documents is written to.
+      onScript = ({ path, lang, depth, chain }) => {
+        for (const { body, from } of byFile.find(scriptFile(path)) ?? []) {
+          if (!isRunElsewhere(path, from)) continue;
+          enqueue(lang === 'sh' ? documentScript(body, depth, chain) : programScript(body, { path, lang }, depth, chain));
+        }
+      };
+      // These texts have been judged, documents and all: here each is what its
+      // documents are judged beside.
+      const roots = [...[...typed].map((text): WrittenText => ({ text })), ...written].flatMap((t): QueuedScript[] => {
+        const { found, rest } = documentsOf(t);
+        if (found.length === 0) return [];
+        if (t.from) return [{ ...t.from, path: `${t.from.path} (beside its here-documents)`, text: rest, beside: true }, ...found];
+        if (comments) (comments.without ??= new Map()).set(t.text, rest);
+        return found;
+      });
+      if (roots.length === 0) return [];
+      const groups = further.readFurther(surfaceLength, roots);
+      return groups.some(g => holdsScripts(g) || (g.opaque && !alreadyUnread)) ? groups : [];
+    },
+    // Asked for even when no text is waiting yet: the further part may add one.
+    readShellOnly: nothingFurther && shellTexts.length === 0 ? undefined : (surfaceLength) => {
+      // From here on the marks are this part's own: an earlier one is on record
+      // with the scripts it belongs to.
+      const alreadyUnread = unread;
+      unread = false;
+      inAddedPhase = true;
+      const roots = shellTexts.flatMap(named);
+      if (roots.length === 0 && !unread) return [];
+      readAsShell = (t) => { for (const n of named(t)) enqueue(n); };
+      const groups = further.readFurther(surfaceLength, roots);
+      const adds = groups.some(g => holdsScripts(g) || g.reviewed.length > 0 || (g.opaque && !alreadyUnread));
+      return adds ? groups : [];
     },
   };
 }
@@ -8663,20 +9879,25 @@ function foldScriptSources(
  */
 function foldForEvaluation(
   execCommand: string,
+  written: string,
   surfaceLength: number,
   options: CoreOptions | undefined,
   subst: SubstitutionState,
 ): ScriptFold {
   const reads = options?.scriptReads;
   const key = `${surfaceLength}\0${subst.total}\0${subst.opaque}\0${subst.expanded.join('\0')}\0\0${execCommand}`;
-  let entry = reads?.further ? reads.folds.get(key) : undefined;
+  let entry = !reads?.further ? undefined
+    : options?.comments?.without?.has(written) ? [...reads.folds.values()].find(f => f.typed.has(written)) : reads.folds.get(key);
   if (!entry) {
+    // Two surfaces can differ in a here-document alone, and then share this key.
+    const typed = new Set(reads?.folds.get(key)?.typed);
     entry = {
-      ...foldScriptSources(execCommand, options?.resolveScriptSource, options?.isReviewedScript, subst, reads),
-      subst, surfaceLength, at: -1, round: 0,
+      ...foldScriptSources(execCommand, options?.resolveScriptSource, options?.isReviewedScript, subst, reads, typed),
+      subst, surfaceLength, at: -1, round: 0, typed,
     };
     reads?.folds.set(key, entry);
   }
+  entry.typed.add(written);
   if (!reads?.further) return entry.first;
   if (entry.readFurther && entry.round !== reads.round) {
     // Read already for every fold the first evaluation reached. For one it did
@@ -9461,23 +10682,59 @@ function interpreterHeredocRegions(text: string): ScanRegion[] {
  *
  * `bash -c '…'` is deliberately absent: that program IS shell.
  */
-const INLINE_PROGRAM_RE =
-  /(?:^|[\s;&|(])((?:\S*\/)?(?:python[\d.]*|node|nodejs|ruby|perl|php))((?:\s+-\S+)*?)\s+(-\S+)\s+/g;
+// An interpreter name with a flag and more text after it.
+const INLINE_PROGRAM_RE = /(python[\d.]*|node|nodejs|ruby|perl|php)(?=(\s+(-\S+)\s+))/g;
+const COMMAND_SEPARATOR_RE = /[\s;&|(]/;
 
+/** @internal Test seam: the search for inline programs and what is masked with
+ *  it, and told the characters the search looks at. Not exported from the
+ *  package entry. */
+export const __inlineProgramSearchForTest: {
+  regions: (text: string) => Array<{ start: number; end: number; lang: ScriptLang; hasSink: boolean }>;
+  masked: (text: string) => string;
+  looked?: (characters: number) => void;
+} = { regions: text => inlineProgramRegions(text), masked: text => maskSinkFreeInlinePrograms(text) };
+
+/** Whether `text` can hold an inline program: a flag that names a program, and
+ *  an interpreter with a flag after it. */
+function mayNameInlineProgram(text: string, flag = /\s-[cerp]\b|--eval\b|--print\b/): boolean {
+  return flag.test(text)
+    && /(?:python[\d.]*|node|nodejs|ruby|perl|php)\s+-/.test(text);
+}
+
+/** Whether the interpreter name at `name` starts a command, or ends the path
+ *  that does, in the text not searched before `from`. A name with a flag after
+ *  it ends its run of non-space characters, so no run is read back twice. */
+function startsCommand(text: string, name: number, from: number): boolean {
+  let at = name - 1;
+  if (at >= from && text[at] === '/') {
+    do at--; while (at >= from && !COMMAND_SEPARATOR_RE.test(text[at]));
+  }
+  __inlineProgramSearchForTest.looked?.(name - at);
+  return at < from ? from === 0 : COMMAND_SEPARATOR_RE.test(text[at]);
+}
+
+/** The inline programs in `text`, in order and apart from each other. The
+ *  search takes time in proportion to the length of the text. */
 function inlineProgramRegions(text: string): ScanRegion[] {
-  if (!/\s-[cerp]\b|--eval\b|--print\b/.test(text)) return [];
+  if (!mayNameInlineProgram(text)) return [];
+  __inlineProgramSearchForTest.looked?.(text.length);
   const out: ScanRegion[] = [];
+  let from = 0;
   INLINE_PROGRAM_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = INLINE_PROGRAM_RE.exec(text)) !== null) {
-    const base = commandBaseName(m[1]);
+    const base = m[1];
+    const progStart = m.index + base.length + m[2].length;
+    __inlineProgramSearchForTest.looked?.(progStart - m.index);
+    if (!startsCommand(text, m.index, from)) continue;
+    INLINE_PROGRAM_RE.lastIndex = from = progStart;
     const lang = langFromInterpreter(base);
     if (lang === 'sh' || !isInlineProgramFlag(base, m[3])) continue;
     // The program starts right after the flag. It is normally ONE shell-quoted
     // argument; take that quote's contents when so, otherwise the rest of the
     // line. Offsets are computed against `text` directly — never against a
     // rewritten copy — so a region can never drift off its source bytes.
-    const progStart = m.index + m[0].length;
     const q = text[progStart];
     let progEnd: number;
     if (q === '"' || q === "'") {
@@ -9494,7 +10751,7 @@ function inlineProgramRegions(text: string): ScanRegion[] {
       progEnd = nl < 0 ? text.length : nl;
       out.push({ start: progStart, end: progEnd, lang, hasSink: hasShellOutSink(text.slice(progStart, progEnd), lang), folded: false });
     }
-    INLINE_PROGRAM_RE.lastIndex = Math.max(progEnd, m.index + m[0].length);
+    INLINE_PROGRAM_RE.lastIndex = from = Math.max(progEnd, progStart);
   }
   return out;
 }
@@ -9525,9 +10782,14 @@ function inlineProgramRegions(text: string): ScanRegion[] {
 function maskSinkFreeInlinePrograms(text: string): string {
   const regions = inlineProgramRegions(text).filter(r => !r.hasSink);
   if (regions.length === 0) return text;
-  let out = text;
-  for (const r of regions) out = out.slice(0, r.start) + ' '.repeat(r.end - r.start) + out.slice(r.end);
-  return out;
+  const parts: string[] = [];
+  let at = 0;
+  for (const r of regions) {
+    parts.push(text.slice(at, r.start), ' '.repeat(r.end - r.start));
+    at = r.end;
+  }
+  parts.push(text.slice(at));
+  return parts.join('');
 }
 
 /**
@@ -9570,9 +10832,12 @@ function withShellComplement(carved: readonly ScanRegion[], length: number): Sca
 function scanWriteContentPayload(content: string, path?: string): {
   catastrophic: Array<{ signal: string; span: string }>;
   dangerous: Array<{ signal: string; span: string }>;
+  /** A firewall call was let through because it only reads. */
+  firewallRead: boolean;
 } {
   const catastrophic: Array<{ signal: string; span: string }> = [];
   const dangerous: Array<{ signal: string; span: string }> = [];
+  let firewallRead = false;
   const seen = new Set<string>();
   const argvContext = argvReliefContext(content, path);
   forEachWindow(content, (w) => {
@@ -9587,7 +10852,7 @@ function scanWriteContentPayload(content: string, path?: string): {
       if (m.signal === 'file-delete' && deleteTargetsAreWorkspaceConfined(text)) continue;
       if (m.signal === 'git-force-push' && !gitForcePushInvoked(text)) continue;
       if (m.signal === 'git-delete-branch' && !gitDeleteBranchInvoked(text)) continue;
-      if (m.signal === 'modify-network-firewall' && firewallCallsAreReadOnly(text)) continue;
+      if (m.signal === 'modify-network-firewall' && firewallCallsAreReadOnly(text)) { firewallRead = true; continue; }
       if (m.signal === 'install-package' && installsAreContainerConfined(text)) continue;
       // #505 (Option A): the startup-file write shape is judged on the exec
       // surface, not in written content. Regex reading could not tell a
@@ -9628,7 +10893,7 @@ function scanWriteContentPayload(content: string, path?: string): {
   if (!seen.has('install-package-global') && globalInstallArgvInvoked(content, argvContext)) {
     dangerous.push({ signal: 'install-package-global', span: 'global package install' });
   }
-  return { catastrophic, dangerous };
+  return { catastrophic, dangerous, firewallRead };
 }
 
 // ── OpenClaw native `process` control plane (#524) ──────────────────────
@@ -10191,21 +11456,23 @@ function commandEvidencePass(
  * call is held. Once started, nothing here cuts it short.
  *
  * `settle` is applied to the answer of each reading: a check outside the scripts
- * that can still make it a block.
+ * that can still make it a block. `phase` is given each reading as it ends, for
+ * `withAddedPhase`, which starts after both.
  */
 function inBothReadings(
   startedAt: number,
   options: ToolGuardOptions | undefined,
   judge: (options: CoreOptions) => ToolGuardVerdict,
+  phase: AddedPhase,
   settle: (v: ToolGuardVerdict, comments: CommentReading) => ToolGuardVerdict = v => v,
 ): ToolGuardVerdict {
   const resolve = options?.resolveScriptSource;
   const handedBack = new Map<string, string | null>();
-  let second = false;
+  let firstDone = false;
   const shared: ToolGuardOptions | undefined = typeof resolve !== 'function' ? options : {
     ...options,
     resolveScriptSource: (path) => {
-      if (second && handedBack.has(path)) return handedBack.get(path)!;
+      if (firstDone && handedBack.has(path)) return handedBack.get(path)!;
       handedBack.set(path, null);                        // what a resolver that throws leaves behind
       const text = resolve(path);
       handedBack.set(path, text);
@@ -10214,7 +11481,8 @@ function inBothReadings(
   };
   const texts: CommentReading['texts'] = new Map();
   const line: CommentReading = { mode: 'line', texts };
-  const first = settle(withFurtherScripts(startedAt, shared, o => judge({ ...o, comments: line })), line);
+  const first = settle(withFurtherScripts(startedAt, shared, o => judge({ ...o, comments: line }), phase), line);
+  firstDone = true;
   if (first.decision === 'block' || first.signals.includes(TIME_LIMIT_SIGNAL) || texts.size === 0) return first;
   const firstEnded = __furtherJudgingForTest.now();
   if (![...texts.keys()].some(text => walkedOnce(text, texts) !== stripHashTails(text))) return first;
@@ -10222,9 +11490,8 @@ function inBothReadings(
     return heldForTime(first, [TIME_LIMIT_SIGNAL],
       `not all of this command was checked in the time allowed [rule: ${TIME_LIMIT_SIGNAL}; fix: split it into shorter commands]`);
   }
-  second = true;
   const quoted: CommentReading = { mode: 'quoted', texts };
-  return mergeReadings(first, settle(withFurtherScripts(firstEnded, shared, o => judge({ ...o, comments: quoted })), quoted));
+  return mergeReadings(first, settle(withFurtherScripts(firstEnded, shared, o => judge({ ...o, comments: quoted }), phase), quoted));
 }
 
 /**
@@ -10263,7 +11530,8 @@ export function evaluateToolCall(
   // The rescan path is intentionally unobserved: it skips `withShadowEffects`,
   // so its verdict carries no shadow record (absent = not observed, #1065).
   const startedAt = __furtherJudgingForTest.now();
-  if (skipSchema) return inBothReadings(startedAt, options, o => evaluateToolCallCore(toolName, args, config, o, true));
+  const phase: AddedPhase = { shell: newShellReading(), readings: [] };
+  if (skipSchema) return withAddedPhase(inBothReadings(startedAt, options, o => evaluateToolCallCore(toolName, args, config, o, true), phase), phase);
 
   // The findings are read after every stage and merge below, which choose by
   // `signals`: what they return stays as it is, with names added at the end.
@@ -10284,9 +11552,11 @@ export function evaluateToolCall(
     return v;
   };
   const judged = inBothReadings(
-    startedAt, options, o => gatedVerdict(toolName, args, config, { ...o, findings }), withTypedText,
+    startedAt, options, o => gatedVerdict(toolName, args, config, { ...o, findings }), phase, withTypedText,
   );
-  let v = findings.reduce(keepTighteningSignals, judged);
+  const complete = findings.reduce(keepTighteningSignals, judged);
+  // The evaluations of the added phase have findings too.
+  let v = findings.reduce(keepTighteningSignals, withAddedPhase(complete, phase, added => withExecPersistence(toolName, args, added)));
   // Contract drift rides ALONGSIDE the verdict and cannot change it. The
   // recursive rescan passes (`skipSchema`) never re-observe: the outer call
   // already did, and a doubled row would double-count in every summary.
@@ -10366,34 +11636,332 @@ function gatedVerdict(
  * the slowest one so far. A group still under way when the time is used up is
  * stopped at its next check and counts as not judged; what the other groups
  * found is kept. When the clock leaves a script unread or unjudged, the answer
- * is the strongest one found, and at least an ask. With no reader the first
- * evaluation is the whole answer.
+ * is the strongest one found, and at least an ask. With `phase`, what was judged
+ * is kept there for `withAddedPhase`.
  */
 function withFurtherScripts(
   startedAt: number,
   options: ToolGuardOptions | undefined,
   judge: (options: CoreOptions) => ToolGuardVerdict,
+  phase?: AddedPhase,
 ): ToolGuardVerdict {
   const evaluate = (o: CoreOptions): ToolGuardVerdict => {
     __furtherJudgingForTest.evaluated?.();
     return judge(o);
   };
   const resolve = options?.resolveScriptSource;
-  if (typeof resolve !== 'function') return evaluate({ isReviewedScript: options?.isReviewedScript });
   const elapsed = (): number => __furtherJudgingForTest.now() - startedAt;
   const reads: ScriptReads = {
     further: false, folds: new Map(), round: 0, progressed: false, elapsed, outOfTime: false, finished: [],
+    shell: phase?.shell ?? newShellReading(), judged: [],
   };
   const scoped: CoreOptions = {
-    resolveScriptSource: callScopedResolver(resolve, reads),
+    ...(typeof resolve === 'function' ? { resolveScriptSource: callScopedResolver(resolve, reads) } : {}),
     isReviewedScript: options?.isReviewedScript,
     scriptReads: reads,
   };
   const first = evaluate(scoped);
   __furtherJudgingForTest.first?.(first);
+  const again = (): ToolGuardVerdict => evaluate(scoped);
+  const answer = judgeFurtherPart(first, reads, again);
+  phase?.readings.push({ reads, again, took: elapsed() });
+  return reads.outOfTime ? heldForTime(answer) : answer;
+}
+
+/** What the added phase of one outer call works on: its one step budget, and
+ *  each comment reading that was judged, with how to evaluate it again. */
+interface AddedPhase {
+  shell: ShellReading;
+  readings: Array<{ reads: ScriptReads; again: () => ToolGuardVerdict; took: number }>;
+}
+
+/**
+ * `complete`, the answer of both comment readings, with what the shell's own
+ * rules read in the texts of both: the scripts only they name, then
+ * `withAddedReadings`. It runs once per call, on the steps of `phase.shell`
+ * (`SHELL_READING_STEPS`) and the time that is left of the slower reading. A block
+ * or a time stop is the answer already, and nothing is added to it. A fault, or
+ * a spent budget, costs `complete` nothing: the rest counts as unread, and the
+ * call asks. `settle` is applied to what `withAddedReadings` found.
+ */
+function withAddedPhase(
+  complete: ToolGuardVerdict,
+  { shell, readings }: AddedPhase,
+  settle: (added: ToolGuardVerdict) => ToolGuardVerdict = v => v,
+): ToolGuardVerdict {
+  if (complete.decision === 'block' || complete.signals.includes(TIME_LIMIT_SIGNAL)) return complete;
+  const last = readings.at(-1)!;
+  const sinceLast = last.reads.elapsed;
+  const ahead = Math.max(...readings.map(r => r.took)) - last.took;
+  const elapsed = (): number => sinceLast() + ahead;
+  const outOfTime = (): boolean => readings.some(({ reads }) => reads.outOfTime);
+  let answer = complete;
+  addReading('scripts', shell, () => {
+    for (const { reads, again } of readings) {
+      reads.elapsed = elapsed;
+      // The scripts of one round are judged in full before the next are found.
+      for (;;) {
+        if (outOfTime()) return;
+        const part = [...reads.folds.values()].filter(f => f.readShellOnly !== undefined);
+        if (part.length === 0) break;
+        for (const f of part) {
+          Object.assign(f, { readFurther: f.readShellOnly, readShellOnly: undefined, groups: undefined, at: -1, round: 0 });
+        }
+        answer = judgeFurtherPart(answer, reads, again);
+      }
+    }
+  });
+  if (outOfTime()) return heldForTime(withNamesOf(complete, answer));
+  try {
+    const added = withAddedReadings(answer, shell, readings.flatMap(({ reads }) => reads.judged));
+    if (added) answer = mergeFurtherVerdict(answer, [settle(added)]);
+  } catch {
+    shell.left = -1;
+  }
+  answer = withNamesOf(complete, answer);
+  if (shell.left < 0) return heldForTime(answer);
+  return withDocuments(answer, { shell, readings }, elapsed, settle);
+}
+
+/**
+ * `before`, the answer of everything above, with the here-documents that a shell
+ * may run (`readTrail`), judged as scripts beside the call. It has only the time
+ * and the steps the rest left over, so it can take nothing from `before`, and it
+ * can only add to it. The `quoted` reading, when there is one, is the last and
+ * goes first: it holds all the text the other one holds.
+ */
+function withDocuments(
+  before: ToolGuardVerdict,
+  { shell, readings }: AddedPhase,
+  elapsed: () => number,
+  settle: (added: ToolGuardVerdict) => ToolGuardVerdict,
+): ToolGuardVerdict {
+  if (before.decision === 'block') return before;
+  let answer = before;
+  for (const { reads, again } of [...readings].reverse()) {
+    reads.elapsed = elapsed;
+    const judgedBefore = reads.judged.length;
+    for (;;) {
+      const part = [...reads.folds.values()].filter(f => f.readDocuments !== undefined);
+      if (part.length === 0 || shell.left < 0 || reads.outOfTime) break;
+      const holding = part.filter(f => f.mayHoldDocuments!());
+      for (const f of holding) Object.assign(f, { readFurther: f.readDocuments, groups: undefined, at: -1, round: 0 });
+      for (const f of part) f.readDocuments = undefined;
+      if (holding.length > 0) addReading('documents', shell, () => { answer = judgeFurtherPart(answer, reads, again); });
+    }
+    try {
+      const added = withAddedReadings(answer, shell, reads.judged.slice(judgedBefore));
+      if (added) answer = mergeFurtherVerdict(answer, [settle(added)]);
+    } catch {
+      shell.left = -1;
+    }
+    answer = withNamesOf(before, answer);
+    if (reads.outOfTime || shell.left < 0) return heldForTime(answer);
+  }
+  return answer;
+}
+
+/** `v`, and when it is a block, with every signal and every row of `before`: a
+ *  block has no release, so no name on it can weaken it. */
+function withNamesOf(before: ToolGuardVerdict, v: ToolGuardVerdict): ToolGuardVerdict {
+  if (v.decision !== 'block') return v;
+  const block = { ...v, signals: [...new Set([...v.signals, ...before.signals])] };
+  return withRows(block, (before.matches ?? []).map(m => m.signal), before.matches, 'found in the first scripts');
+}
+
+/** The readings that only add to the answer the guard already has. */
+type AddedReading = 'scripts' | 'pip' | 'npx' | 'firewall' | 'sends' | 'documents';
+
+/** Run one added reading while the budget lasts. A fault in it ends the budget:
+ *  the call asks, and every answer found so far stays. */
+function addReading(name: AddedReading, shell: ShellReading, read: () => void): void {
+  if (shell.left < 0) return;
+  try {
+    __shellReadingForTest.start?.(name);
+    read();
+  } catch {
+    shell.left = -1;
+  }
+}
+
+/** A file whose first line says that a shell runs it, whatever its name. */
+const SHELL_SHEBANG_RE = /^#![^\n]{0,200}\b(?:ba|z|k|da|a)?sh\b/;
+
+/** What one evaluation judged, kept as it was so that keeping it costs nothing. */
+interface JudgedSurface {
+  family: ToolFamily;
+  args: Record<string, unknown>;
+  url: string;
+  /** What the call itself says (command, path and url), and its command alone. */
+  typed: string;
+  command: string;
+  /** The scripts judged beside it. */
+  fold: ScriptFold;
+  /** Both together, and the program texts in it. */
+  surface: string;
+  regions: readonly ScanRegion[];
+  /** The content of a file the call writes. */
+  written?: true;
+  egress: boolean;
+  secretSighted: boolean;
+  /** The dangerous signals the evaluation found. */
+  asked: readonly string[];
+  /** It let a firewall call through because it only reads. */
+  firewallRead: boolean;
+}
+
+/** A question about a text, answered once per text. */
+function oncePerText<T>(shell: ShellReading, answer: (text: string) => T): (text: string) => T {
+  const known = new Map<string, T>();
+  return text => {
+    if (!known.has(text)) { takeSteps(shell, text.length >> 2); known.set(text, answer(text)); }
+    return known.get(text)!;
+  };
+}
+
+/** Every text of `surfaces` that a shell runs, each once: what the call itself
+ *  says, and the shell scripts judged beside it. */
+function shellTextsOf(surfaces: readonly JudgedSurface[], shell: ShellReading): string[] {
+  const texts = [...new Set(surfaces.flatMap(s =>
+    [s.typed, ...s.fold.regions.filter(r => r.lang === 'sh').map(r => s.fold.content.slice(r.start, r.end))]))];
+  return texts.filter(t => takeSteps(shell, 1 + (t.length >> 4)));
+}
+
+/**
+ * Whether the shell reading agrees that the firewall calls of `s` only read.
+ * Where it finds no call at all, the tool is named in text: that agrees when
+ * each word that names it only reads as well, taken as commands.
+ */
+function onlyReadsFirewall(s: JudgedSurface, shell: ShellReading): boolean {
+  const texts = shellTextsOf([s], shell);
+  const calls = firewallCallsIn(texts.flatMap(t => [...shellArgvs(t, shell, true)]));
+  if (calls !== 'none') return calls === 'read';
+  const row = DANGEROUS.find(d => d.signal === 'modify-network-firewall')!.re;
+  return texts.every(t => !row.test(t) || statementsOf(t, shell).every(({ words }) => words.every(w =>
+    !takeSteps(shell, w.length >> 2) || !row.test(w) || firewallCallsIn(plainArgvs(w)) === 'read')));
+}
+
+/**
+ * What the shell's own reading of the judged texts adds to `answer`, or null:
+ * package runs, pip installs, firewall changes, and data sent to an outside
+ * address (`send-destinations.ts`). Each text is read once for the whole call,
+ * on its one step budget. A block needs nothing added.
+ */
+function withAddedReadings(answer: ToolGuardVerdict, shell: ShellReading, judged: readonly JudgedSurface[]): ToolGuardVerdict | null {
+  if (answer.decision === 'block' || judged.length === 0) return null;
+  const { family } = judged[0]!;
+  const found: ClassifiedMatch[] = [];
+  const add = (signal: string, span: string): void => { found.push({ signal, span: fmtSpan(span), tier: 'executed' }); };
+
+  addReading('pip', shell, () => {
+    const texts = shellTextsOf(judged.filter(s => !s.asked.includes('install-package')), shell)
+      .filter(t => namesPipInstall(t) && SHELL_READING_HINT_RE.test(t));
+    if (texts.length === 0) return;
+    const venvs = [...new Set(judged.flatMap(s => [s.typed, s.fold.content]))].flatMap(venvPrefixesCreatedIn);
+    if (texts.some(t => installsWithPip(shellArgvs(t, shell), venvs) && !installsAreContainerConfined(t))) add('install-package', 'pip install');
+  });
+  addReading('npx', shell, () => {
+    const texts = shellTextsOf(judged.filter(s => !s.written && !s.asked.includes('registry-code-exec')), shell);
+    const name = /\b(?:npx|bunx)\b/i;
+    const text = texts.find(t => name.test(t) && SHELL_READING_HINT_RE.test(t) && fetchesWithNpxBunx(shellArgvs(t, shell)));
+    if (text !== undefined) add('registry-code-exec', name.exec(text)![0]);
+  });
+  // Letting a firewall call through takes an ask away, so this reading has to
+  // agree. It judges the calls in shell text.
+  addReading('firewall', shell, () => {
+    if (judged.some(s => s.firewallRead && !onlyReadsFirewall(s, shell)) && shell.left >= 0) add('modify-network-firewall', 'firewall change');
+  });
+  let secretSent = false;
+  addReading('sends', shell, () => {
+    const sent = sentOutside(judged.filter(s => s.egress), shell);
+    secretSent = sent.secret;
+    if (sent.data) add('external-egress', sent.to || 'external host');
+  });
+
+  if (secretSent) {
+    return verdict('block', 'catastrophic', family, 'data_exfiltration',
+      'blocked likely secret exfiltration (credential bound for an external host)', ['secret-egress']);
+  }
+  if (found.length === 0) return null;
+  const signals = found.map(m => m.signal);
+  return verdict('require_approval', 'dangerous', family, dangerActionFor(signals, family),
+    buildReason('recognised dangerous operation requires approval', signals, found[0]!.span), signals, matchEvidence(found));
+}
+
+/** The environment a call sets for its command in an argument of its own. */
+function givenEnvironment(args: Record<string, unknown>): Record<string, unknown> | undefined {
+  const env = args['env'];
+  return typeof env === 'object' && env !== null && !Array.isArray(env) ? env as Record<string, unknown> : undefined;
+}
+
+/**
+ * Whether the judged surfaces send data, or a credential, to an outside
+ * address, decided from each destination. A credential for an address that
+ * cannot be read counts as data: it is asked about, not blocked.
+ */
+function sentOutside(surfaces: readonly JudgedSurface[], shell: ShellReading): { data: boolean; secret: boolean; to: string } {
+  const out = { data: false, secret: false, to: '' };
+  const isLocal = oncePerText(shell, t => LOCAL_TEXT_RE.test(t));
+  const namesOutside = oncePerText(shell, namesOutsideUrl);
+  const carriesData = oncePerText(shell, t => OUTBOUND_DATA_FLAGS.test(withoutLocalD(t, shell)));
+  const urlIsOutside = oncePerText(shell, addressIsOutside);
+  const hasData = (s: JudgedSurface): boolean =>
+    carriesData(s.typed) || carriesData(s.fold.content) || hasOutboundData(s.args, '');
+
+  /** The surfaces to read, by the command they share. */
+  const byCommand = new Map<string, JudgedSurface[]>();
+  for (const s of surfaces) {
+    const local = isLocal(s.typed) || isLocal(s.fold.content);
+    const to = local && s.url !== '' && urlIsOutside(s.url) ? s.url : recipientDestinations(s.args).find(urlIsOutside);
+    if (to !== undefined) {
+      if (s.secretSighted) out.secret = true;
+      if (hasData(s)) { out.data = true; out.to ||= to; }
+    }
+    // Each destination is read where the text names both a local and an outside one.
+    if (!local || !(namesOutside(s.typed) || namesOutside(s.fold.content))) continue;
+    const same = byCommand.get(s.command);
+    if (same) same.push(s); else byCommand.set(s.command, [s]);
+  }
+  for (const [command, same] of byCommand) {
+    const scripts = new Map<string, { path: string; text: string }>();
+    const code = new Map<string, { path?: string; text: string }>();
+    const add = (text: string, path?: string): void => { code.set(`${path ?? ''}\0${text}`, { path, text }); };
+    for (const s of same) {
+      for (const r of s.fold.regions) {
+        const text = s.fold.content.slice(r.start, r.end);
+        if (r.lang !== 'sh') add(text, r.sourcePath);
+        else scripts.set(`${r.sourcePath}\0${text}`, { path: r.sourcePath ?? '', text });
+      }
+      for (const r of s.regions) if (r.lang !== 'sh' && !r.folded && !r.sourcePath) add(s.surface.slice(r.start, r.end));
+    }
+    // The comment readings can give a script more than one text: each is read,
+    // beside the same one of the other scripts.
+    const byPath = new Map<string, Array<{ path: string; text: string }>>();
+    for (const s of scripts.values()) byPath.set(s.path, [...(byPath.get(s.path) ?? []), s]);
+    const texts = [...byPath.values()];
+    const most = texts.reduce((n, t) => Math.max(n, t.length), 1);
+    for (let i = 0; i < most; i++) {
+      const sends = readSends({
+        command, scripts: texts.map(t => t[Math.min(i, t.length - 1)]!), code: [...code.values()], given: givenEnvironment(same[0]!.args),
+        statements: t => statementsOf(t, shell),
+        commandAt: commandWordIndex,
+        holdsSecret: t => SECRET_HINT.test(t),
+        spend: n => takeSteps(shell, n),
+      });
+      if (sends.secretOutside && same.some(s => s.secretSighted)) out.secret = true;
+      if (sends.secretUnread || ((sends.outside || sends.unread) && same.some(hasData))) out.data = true;
+    }
+  }
+  return out;
+}
+
+/** The further groups every fold of the call has now, judged and merged with `first`. */
+function judgeFurtherPart(first: ToolGuardVerdict, reads: ScriptReads, evaluate: () => ToolGuardVerdict): ToolGuardVerdict {
   const unjudged = (): boolean => [...reads.folds.values()].some(hasUnjudgedGroup);
   if (!unjudged()) return first;
   reads.further = true;
+  reads.round = 0;
+  const { elapsed } = reads;
   for (const f of [...reads.folds.values()]) readGroups(f, reads);
   const groups: ToolGuardVerdict[] = [];
   const finished: ToolGuardVerdict[] = [];              // every surface of every further evaluation, for the record
@@ -10421,7 +11989,7 @@ function withFurtherScripts(
     reads.progressed = false;
     reads.finished = [];
     try {
-      groups.push(evaluate(scoped));
+      groups.push(evaluate());
     } catch (e) {
       if (e !== GROUP_STOPPED) throw e;
       groups.push(...reads.finished);
@@ -10430,8 +11998,7 @@ function withFurtherScripts(
     finished.push(...reads.finished);
     slowest = Math.max(slowest, elapsed() - started);
   }
-  const merged = groups.length > 0 ? mergeFurtherVerdict(first, groups, finished) : first;
-  return reads.outOfTime ? heldForTime(merged) : merged;
+  return groups.length > 0 ? mergeFurtherVerdict(first, groups, finished) : first;
 }
 
 /** What evaluating a group with no script text would say: only what is on
@@ -10668,7 +12235,8 @@ function mergeFurtherVerdict(
 ): ToolGuardVerdict {
   const merged = decideWithFurther(first, groups.reduce(mergeGroupVerdicts));
   const had = new Set(carriedNames(first));
-  const extraSignals = [...new Set([...groups, ...finished].flatMap(carriedNames))].filter(s => !had.has(s)).sort();
+  const added = [...groups, ...finished].flatMap(carriedNames).filter(s => !had.has(s));
+  const extraSignals = [...new Set([...(first.extraSignals ?? []), ...added])].sort();
   const reviewedScripts = [...new Set([merged, ...finished].flatMap(v => v.reviewedScripts ?? []))];
   return {
     ...merged,
@@ -10903,12 +12471,14 @@ function evaluateToolCallCore(
   // the end is monotone, so the expansion can only ever add to the answer.
   // The recursive pass carries its surface in and does not expand again.
   const subst = surface?.subst ?? newSubstitutionState();
-  const command = surface?.command ?? typedCommand;
+  const written = surface?.command ?? typedCommand;
+  const beside = options?.comments?.without?.get(written);
+  const command = beside ?? written;
   // N1 (#732): `rawCommand` is `command`'s pre-`deobfuscateIfs` counterpart,
   // carried alongside it purely for heredoc-relief eligibility (see
   // `ExpandedSurface`). The general scan below keeps using `command`
   // (deobfuscated) exactly as before — only the relief judgment changes.
-  const rawCommand = surface?.rawCommand ?? originalCommand;
+  const rawCommand = beside ?? surface?.rawCommand ?? originalCommand;
   const expandedCommand = (surface || typedCommand.length > OVERSIZED_COMMAND_LENGTH)
     ? command
     : expandFileSubstitutions(typedCommand, options?.resolveScriptSource, subst);
@@ -10983,6 +12553,12 @@ function evaluateToolCallCore(
         ? neutralizeMarkdownCommandMentions(writeContent)
         : writeContent;
       const hits = scanWriteContentPayload(scanBody, path);
+      if (!memoryProse && (langFromPath(path) === 'sh' || SHELL_SHEBANG_RE.test(scanBody))) {
+        options?.scriptReads?.judged.push({
+          family, args, url: '', typed: scanBody, command: '', fold: EMPTY_FOLD, surface: scanBody, regions: [], written: true,
+          egress: false, secretSighted: false, asked: hits.dangerous.map(m => m.signal), firewallRead: hits.firewallRead,
+        });
+      }
       if (hits.catastrophic.length > 0) {
         const signals = ['write-content-catastrophic', ...hits.catastrophic.map(m => m.signal)];
         const span = hits.catastrophic[0]?.span;
@@ -11039,7 +12615,7 @@ function evaluateToolCallCore(
   // (`openclaw.process`, exact-special read tools) have either returned
   // already or do not apply to this tool name.
   if (!surface && expandedCommand !== typedCommand) {
-    const typed = keepFinished(evaluateToolCallCore(toolName, args, config, options, true, { command: typedCommand, rawCommand, subst }), options);
+    const typed = keepFinished(evaluateToolCallCore(toolName, args, config, options, true, { command: typedCommand, rawCommand: originalCommand, subst }), options);
     const expanded = keepFinished(evaluateToolCallCore(toolName, args, config, options, true, { command: expandedCommand, rawCommand: expandedRawCommand, subst: newSubstitutionState() }), options);
     return mergeSurfaceVerdicts(typed, expanded);
   }
@@ -11075,7 +12651,7 @@ function evaluateToolCallCore(
   subst.comments = options?.comments;
   const fold: ScriptFold = command.length > OVERSIZED_COMMAND_LENGTH
     ? EMPTY_FOLD
-    : foldForEvaluation(dataReadHeredocDiscoverySurface(rawCommand, execCommand), execSurface.length, options, subst);
+    : foldForEvaluation(dataReadHeredocDiscoverySurface(rawCommand, execCommand), written, execSurface.length, options, subst);
 
   // #189: every verdict minted past this point records which files the
   // reviewed-script allowlist exempted from folding — including a `block`
@@ -11375,7 +12951,8 @@ function evaluateToolCallCore(
   }
   // Reading the firewall's state changes nothing (issue #193). The rule matched
   // the tool and never the verb, so a status sweep gated as hard as a flush.
-  if (dangerSignals.includes('modify-network-firewall') && firewallCallsAreReadOnly(scanSurface)) {
+  const firewallRead = dangerSignals.includes('modify-network-firewall') && firewallCallsAreReadOnly(scanSurface);
+  if (firewallRead) {
     dangerSignals = dangerSignals.filter(sig => sig !== 'modify-network-firewall');
   }
   // #89: pure inspection of the approval store / decisions ledger is not a
@@ -11414,7 +12991,7 @@ function evaluateToolCallCore(
   // a payload OFF-host. A read-only GET (docs / releases fetch) leaves nothing
   // behind and is not egress (issue #73.2). Secret-bearing egress already hard
   // blocked at step 1b above regardless of method.
-  if (egress && externalDestination && hasOutboundData(args, scanSurface)) {
+  if (egress && externalDestination && hasOutboundData(args, withoutLocalD(scanSurface, reads?.shell))) {
     // Name the destination that actually made this external, so an operator
     // reading the card sees the external `cc` rather than the internal `to`
     // that happens to sort first.
@@ -11532,6 +13109,10 @@ function evaluateToolCallCore(
         || matchSpansClassified(DANGEROUS.filter(p => p.signal === sig), rm.surface, regions).length > 0);
     }
   }
+  reads?.judged.push({
+    family, args, url, typed: execSurface, command: execCommand, fold, surface: scanSurface, regions: scriptRegions,
+    egress, secretSighted, asked: dangerSignals, firewallRead,
+  });
   if (dangerSignals.length > 0) {
     const action = dangerActionFor(dangerSignals, family);
     const surviving = [...new Set(dangerSignals)]

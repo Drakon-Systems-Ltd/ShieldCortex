@@ -360,7 +360,7 @@ export function isCredentialName(name: string): boolean {
  * SHORT value-taking letter makes its value look like an operand: a known
  * gap, on the safe side for a shadow record (it can only add an effect).
  */
-const SHORT_WITH_VALUE: Record<ShadowSink, string> = {
+export const SHORT_WITH_VALUE: Record<ShadowSink, string> = {
   curl: 'AbCcDdEeFHhKmoPQrTtUuwXxYyz',
   wget: 'aABDeIilOoPQRTtUwX',
 };
@@ -369,7 +369,7 @@ const LONG_URL: Record<ShadowSink, ReadonlySet<string>> = {
   curl: new Set(['--url', '--request-target']),
   wget: new Set([]),
 };
-const LONG_WITH_VALUE: Record<ShadowSink, ReadonlySet<string>> = {
+export const LONG_WITH_VALUE: Record<ShadowSink, ReadonlySet<string>> = {
   curl: new Set([
     '--abstract-unix-socket', '--alt-svc', '--aws-sigv4', '--cacert', '--capath', '--cert', '--cert-type',
     '--ciphers', '--config', '--connect-timeout', '--connect-to', '--continue-at', '--cookie', '--cookie-jar',

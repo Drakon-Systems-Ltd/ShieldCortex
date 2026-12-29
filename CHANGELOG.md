@@ -7,6 +7,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.32.6] - 2026-12-29
+
+Patch release on 5.32.5. Action Guard reads shell text more like the shell does: quoting, redirects, here-documents and the address a command sends data to. Some commands that went ahead before may now be stopped or need approval. This is not full coverage. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
+
+Sending data to `http://host.docker.internal` can need approval, also when the call names a local address. When a call names an outside URL as well, sending data to an address that is only known when the command runs can need approval too, for example one from `docker inspect` or from a script argument.
+
+### Changed
+- **Action Guard finds the script a command runs with the shell's own quoting and redirect rules.**
+- **Action Guard reads package runs, pip installs and firewall calls with the shell's own quoting and redirect rules**, and firewall calls also in command text given to `ssh`.
+- **Action Guard decides whether data is sent outside from each destination's own host name or address.**
+- **Action Guard follows a here-document through functions, files, copies, launchers and host tools**, and judges it as shell text when a shell may run it. It also judges the commands that a shell runs inside a here-document that is data.
+- **Action Guard compares files by their whole path**, so a document with the same name in another folder stays data.
+- **Action Guard judges a program that a call writes and then runs as it judges the same program given directly**, also behind an assignment, `env`, `timeout`, `nohup`, `nice`, `time`, `sudo` or `uv run`, and after a `cd` to a named folder.
+- **Action Guard judges the rest of a call that names a file with a very long name.**
+
 ## [5.32.5] - 2026-12-29
 
 Patch release on 5.32.4. Action Guard now treats `#` as a comment only where the shell does, or, in a here-document for another language, where that language does. Some commands that went ahead before may now be stopped or need approval. This is not full coverage. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
