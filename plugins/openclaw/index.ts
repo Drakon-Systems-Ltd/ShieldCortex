@@ -52,8 +52,17 @@ import { testedPath, writePostureSelfReport, type PostureReportInput } from './p
 // Resolves runtime.mjs from multiple locations so the plugin works both
 // inside the npm package tree AND when copied to ~/.openclaw/extensions/
 
+/** What became of one `remember` call. `code` is set only for "not-saved". */
+type SaveResult = { status: 'saved' | 'held' | 'not-saved'; code: string | null };
+
 type OpenClawRuntime = {
-  callCortex: (tool: string, args?: Record<string, string>) => Promise<string | null>;
+  callCortex: (
+    tool: string,
+    args?: Record<string, unknown>,
+    options?: { retries?: number; timeout?: number; onFailure?: (code: string) => void },
+  ) => Promise<string | null>;
+  /** Optional: absent on the runtime of an older installed package. */
+  confirmSave?: (send: (onFailure: (code: string) => void) => Promise<string | null>) => Promise<SaveResult>;
   isOpenClawAutoMemoryEnabled: (config: any) => boolean;
   loadShieldConfig: () => Promise<any>;
 };
@@ -2542,21 +2551,47 @@ function isAutoMemoryDedupeEnabled(config: SCConfig): boolean {
   return config.openclawAutoMemoryDedupe !== false;
 }
 
-async function callCortex(tool: string, args: Record<string, string> = {}): Promise<string | null> {
+async function callCortex(tool: string, args: Record<string, unknown> = {}): Promise<string | null> {
   return (await getRuntime()).callCortex(tool, args);
+}
+
+/**
+ * Save one memory. The runtime decides from the server's answer whether it was
+ * stored. A runtime that cannot decide that never counts as a save.
+ *
+ * Never rejects: without a runtime, or when the call rejects, the save is not
+ * confirmed. The error is not printed, because it can hold the text of the memory.
+ */
+async function saveMemory(args: Record<string, unknown>): Promise<SaveResult> {
+  try {
+    const runtime = await getRuntime();
+    if (typeof runtime.confirmSave === 'function') {
+      return await runtime.confirmSave((onFailure) => runtime.callCortex("remember", args, { onFailure }));
+    }
+    await runtime.callCortex("remember", args);
+  } catch { /* not confirmed */ }
+  return { status: 'not-saved', code: 'not-confirmed' };
 }
 
 // ==================== REMOTE SCANNING ====================
 
-// Build the `{ clean, summary }` contract from the parsed MCP text response.
-// Kept identical to the historical regex parse so the fallback degrades to the
-// exact behaviour callers depended on before in-process scanning landed.
-function parseScanResponse(response: string): { clean: boolean; summary: string } {
-  const cleanMatch = response.match(/\*\*Clean:\*\*\s*(Yes|No)/i);
+/** The name the fallback scan is asked under; the report's header repeats it. */
+const FALLBACK_SCAN_NAME = "openclaw-realtime";
+
+// Build the `{ clean, summary }` contract from the text report of the MCP tool
+// `scan_tool_response`. The verdict is read at its place only: the header is the
+// first line, and the next line that is not blank is the verdict line. Lines
+// after that are never read as a verdict. Null when there is no verdict there.
+function parseScanResponse(response: string): { clean: boolean; summary: string } | null {
+  const [header, ...rest] = response.split("\n");
+  if (header !== `## Tool Response Scan: ${FALLBACK_SCAN_NAME}`) return null;
+  const verdict = rest.find((line) => line.trim() !== "");
+  if (verdict !== "**Clean:** Yes" && verdict !== "**Clean:** No") return null;
+
   const riskMatch = response.match(/\*\*Risk Level:\*\*\s*([A-Za-z]+)/i);
   const detectionsMatch = response.match(/\*\*Detections:\*\*\s*(\d+)/i);
 
-  const clean = cleanMatch ? /yes/i.test(cleanMatch[1]) : true;
+  const clean = verdict === "**Clean:** Yes";
   const risk = riskMatch?.[1] ?? "unknown";
   const detections = detectionsMatch?.[1];
   const summary = detections ? `${risk} (${detections} detections)` : risk;
@@ -2726,7 +2761,7 @@ export async function scanRealtimeContent(
   let response: string | null = null;
   try {
     response = await callCortex("scan_tool_response", {
-      toolName: "openclaw-realtime",
+      toolName: FALLBACK_SCAN_NAME,
       content: text,
       mode: "advisory",
     });
@@ -2735,7 +2770,10 @@ export async function scanRealtimeContent(
     return { clean: false, available: false, errored: true, error: `scan fallback failed: ${detail}`, summary: "scan unavailable", provenance };
   }
 
-  if (!response) {
+  // An answer without a verdict and an empty answer give the same result. The
+  // error text is fixed, so it cannot quote the answer.
+  const parsed = response ? parseScanResponse(response) : null;
+  if (!parsed) {
     return {
       clean: false,
       available: false,
@@ -2746,7 +2784,6 @@ export async function scanRealtimeContent(
     };
   }
 
-  const parsed = parseScanResponse(response);
   return { ...parsed, available: true, provenance };
 }
 
@@ -2849,7 +2886,10 @@ function auditDir(): string {
   if (override && override.trim()) return override.trim();
   return path.join(homedir(), ".shieldcortex", "audit");
 }
-const NOVELTY_CACHE_FILE = path.join(homedir(), ".shieldcortex", "openclaw-memory-cache.json");
+// Texts that the server confirmed as saved; the cortex-memory hook uses the same
+// file. An older list, openclaw-memory-cache.json, can hold texts that were never
+// stored: it is not read, changed or deleted.
+const NOVELTY_CACHE_FILE = path.join(homedir(), ".shieldcortex", "openclaw-saved-memories.json");
 const DEFAULT_NOVELTY_THRESHOLD = 0.88;
 const DEFAULT_MAX_RECENT = 300;
 const MIN_NOVELTY_CHARS = 40;
@@ -4699,6 +4739,9 @@ export async function captureLlmOutput(event: LlmOutputEvent, ctx: AgentCtx): Pr
 
     const noveltyGate = await createNoveltyGate(config);
     let saved = 0;
+    let held = 0;
+    let notSaved = 0;
+    const codes = new Set<string>();
     let skipped = 0;
     let refused = 0;
     for (const mem of memories) {
@@ -4721,18 +4764,17 @@ export async function captureLlmOutput(event: LlmOutputEvent, ctx: AgentCtx): Pr
       );
       if (refusal) {
         refused++;
+        // The indicator and the pattern names only. The title here is the
+        // candidate's own first 80 characters, i.e. the refused text.
         if (refusal.indicator === 'memory_directive') {
-          // SCN-010: pattern names only. The title here is the candidate's own
-          // first 80 characters, i.e. the refused text, so it is not printed.
           console.warn(
             `[shieldcortex] ⚠️ auto-memory candidate refused under memory_candidate ` +
             `(${refusal.indicator}: ${refusal.patterns.join(', ')})`,
           );
         } else {
-          // Pre-existing L2 refusal line, unchanged: names and the title.
           console.warn(
             `[shieldcortex] ⚠️ auto-memory candidate refused (${refusal.indicator}: ` +
-            `${refusal.patterns.join(', ')}): "${mem.title.slice(0, 80)}"`,
+            `${refusal.patterns.join(', ')})`,
           );
         }
         // One durable record per refused candidate, attributed to
@@ -4746,25 +4788,39 @@ export async function captureLlmOutput(event: LlmOutputEvent, ctx: AgentCtx): Pr
         continue;
       }
 
-      const r = await callCortex("remember", {
+      const result = await saveMemory({
         title: mem.title, content: mem.content, category: mem.category,
         project: ctx.agentId || "openclaw", scope: "global",
-        importance: "normal", tags: "auto-extracted,realtime-plugin,llm-output",
+        importance: "normal", tags: ["auto-extracted", "realtime-plugin", "llm-output"],
         sourceType: "agent", sourceIdentifier: `openclaw-plugin:${event.sessionId}`,
         sessionId: event.sessionId, agentId: ctx.agentId || "openclaw", workspaceDir: ctx.workspaceDir || "",
       });
-      if (r) {
+      if (result.status === 'saved') {
         saved++;
         noveltyGate.remember(mem, novelty);
+      } else if (result.status === 'held') {
+        held++;
+      } else {
+        notSaved++;
+        codes.add(result.code ?? 'not-confirmed');
       }
     }
+    // Counts and codes only: no title, no text, no words of the server.
+    if (saved || held || notSaved || refused) {
+      console.log(
+        `[shieldcortex] Memories from LLM output: ${saved} saved, ${held} held for review, ` +
+        `${notSaved} not saved${codes.size ? ` (${[...codes].join(', ')})` : ''}, ` +
+        `${skipped} duplicates skipped, ${refused} refused`,
+      );
+    }
+    if (saved || held || notSaved || refused) {
+      await auditLog({
+        type: "memory", hook: "llm_output", sessionId: event.sessionId,
+        count: saved, held, notSaved, ...(codes.size ? { codes: [...codes] } : {}),
+        skipped, refused, ts: new Date().toISOString(),
+      });
+    }
     await noveltyGate.flush();
-    if (saved) {
-      console.log(`[shieldcortex] Extracted ${saved} memor${saved === 1 ? "y" : "ies"} from LLM output (${skipped} duplicates skipped, ${refused} refused)`);
-    }
-    if (saved || refused) {
-      auditLog({ type: "memory", hook: "llm_output", sessionId: event.sessionId, count: saved, skipped, refused, ts: new Date().toISOString() });
-    }
   } catch (e) {
     console.error("[shieldcortex] llm_output error:", e instanceof Error ? e.message : String(e));
   }

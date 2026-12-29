@@ -20,6 +20,8 @@ export interface SkillScanFileResult {
   findings: SkillThreatFinding[];
   scanDurationMs: number;
   trusted?: boolean;
+  /** Set when the file was not there or could not be read. Not in `totalScanned`. */
+  notScanned?: 'missing' | 'failed';
 }
 
 export interface SkillScanAllResponse {

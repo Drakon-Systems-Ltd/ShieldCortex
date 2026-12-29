@@ -30,8 +30,9 @@ export function attestedFlag(attested: boolean | undefined): number | null {
  * (see src/defence/ledger/chain.ts). Every caller decides its verdict BEFORE
  * calling this, and a failed write never throws back into it: a DENY stays a
  * DENY and an ALLOW is not blocked when the disk is full or the ledger write
- * throws. The failure is counted and, on the next successful write, recorded
- * as a chained lost-coverage marker. The lost rows are not reconstructed.
+ * throws. The failure is counted and recorded as a chained lost-coverage marker
+ * by the next successful write that owns its transaction, or by
+ * flushPendingAuditLoss(). The lost rows are not reconstructed.
  */
 export function logAudit(entry: Omit<AuditEntry, 'id'>): number {
   if (!isDatabaseInitialized()) return -1;

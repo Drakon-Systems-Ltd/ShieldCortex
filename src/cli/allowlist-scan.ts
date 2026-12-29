@@ -15,11 +15,14 @@
  *   - Non-interactive runs LIST ONLY. They exit 3 when there is something a
  *     human should look at, so automation can detect "review needed" without
  *     being able to perform the review.
- *   - Pinning happens only per-item, on a TTY, through `pinReviewedScript` —
- *     the exact write path `add` uses. No env-var escape hatch.
- *   - `--yes` is refused outright without a TTY, and even with one it demands
+ *   - Pinning goes through `pinReviewedScript`, the exact write path `add`
+ *     uses, after the same operator check as `add` (operator-check.ts). No
+ *     env-var escape hatch. When the check refuses a plain `scan`, the list is
+ *     still printed and the exit code is 3 if something needs review.
+ *   - `--yes` asks for the operator check before discovery, and then demands
  *     the operator TYPE the word "approve" — a batch pin must cost more than
- *     a reflex keystroke.
+ *     a reflex keystroke. With `--json` it needs a terminal and only reports.
+ *     `--json` without `--yes` reports with or without a terminal.
  *
  * The network sniff is advisory colour for the reviewer ("this thing talks to
  * the outside world"), never a gate: a script that hides its networking from
@@ -44,6 +47,7 @@ import {
 } from './term-ui.js';
 import { isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { isInteractive } from './approve.js';
+import { provenanceOnce, requireOperator } from './operator-check.js';
 import { pinReviewedScript, MAX_REVIEWABLE_BYTES, type AllowlistDeps } from './allowlist.js';
 import { hashScriptSource, normaliseReviewedScripts } from '../defence/iron-dome/reviewed-scripts.js';
 import { getReviewedScriptsRaw } from '../cloud/config.js';
@@ -640,9 +644,10 @@ export interface ReviewResult {
 }
 
 /**
- * Per-item human review of every `new`/`changed` item. TTY-gated HERE, not
- * only in the CLI wrapper, so no caller (update hook included) can reach a
- * write without a human at the keyboard.
+ * Per-item human review of every `new`/`changed` item. The operator check runs
+ * HERE as well as in the CLI wrapper, so it holds for each caller (update hook
+ * included). A caller that already asked passes its verdict on in
+ * `deps.provenance`.
  */
 export async function reviewScanItems(items: ScanItem[], deps: ScanDeps = {}): Promise<ReviewResult> {
   const log = deps.log ?? ((m: string) => console.log(m));
@@ -652,12 +657,17 @@ export async function reviewScanItems(items: ScanItem[], deps: ScanDeps = {}): P
   const reviewable = items.filter((i) => i.status === 'new' || i.status === 'changed');
   if (reviewable.length === 0) return result;
 
-  const interactive = deps.interactive ?? isInteractive();
-  if (!interactive) {
-    err('shieldcortex allowlist scan review must be run by a human in an interactive terminal.');
-    err('Refusing: stdin/stdout are not TTYs, so this could be the agent pinning its own payload as "reviewed".');
-    return result;
-  }
+  const operator = requireOperator({
+    command: 'shieldcortex allowlist scan',
+    notTerminal: [
+      'shieldcortex allowlist scan review must be run by a human in an interactive terminal.',
+      'Refusing: stdin/stdout are not TTYs, so this could be the agent pinning its own payload as "reviewed".',
+    ],
+    interactive: deps.interactive ?? isInteractive(),
+    provenance: deps.provenance,
+    err,
+  });
+  if (!operator) return result;
 
   const ask = deps.prompt ?? ttyPrompt;
   const style = supportsColor() ? defaultColorStyle() : NO_STYLE;
@@ -741,8 +751,8 @@ const SCAN_USAGE =
 
 /**
  * Exit codes: 0 nothing needs review (or review completed), 3 new/changed
- * found but not reviewable here (non-interactive — automation's "a human
- * should look" signal), 1 hard error.
+ * found but not reviewable here (no terminal, or the operator check refused —
+ * automation's "a human should look" signal), 1 hard error.
  */
 export async function runAllowlistScan(argv: string[], deps: ScanDeps = {}): Promise<number> {
   const log = deps.log ?? ((m: string) => console.log(m));
@@ -778,13 +788,25 @@ export async function runAllowlistScan(argv: string[], deps: ScanDeps = {}): Pro
   }
 
   const interactive = deps.interactive ?? isInteractive();
-  if (yes && !interactive) {
-    err('shieldcortex allowlist scan --yes must be run by a human in an interactive terminal.');
-    err('Refusing: stdin/stdout are not TTYs, so this could be the agent batch-pinning its own payloads as "reviewed".');
+  const provenance = provenanceOnce(deps.provenance);
+  // `--json` only reports, so with a terminal `--json --yes` has no one to ask.
+  const reportOnly = json && interactive;
+  if (
+    yes && !reportOnly && !requireOperator({
+      command: 'shieldcortex allowlist scan --yes',
+      notTerminal: [
+        'shieldcortex allowlist scan --yes must be run by a human in an interactive terminal.',
+        'Refusing: stdin/stdout are not TTYs, so this could be the agent batch-pinning its own payloads as "reviewed".',
+      ],
+      interactive,
+      provenance,
+      err,
+    })
+  ) {
     return 1;
   }
 
-  const scanDeps: ScanDeps = { ...deps, hermesCronPath, openclawCronPath, openclawDbPath, globs };
+  const scanDeps: ScanDeps = { ...deps, provenance, hermesCronPath, openclawCronPath, openclawDbPath, globs };
   let items: ScanItem[];
   let sourceReport: CronSources;
   try {
@@ -852,13 +874,18 @@ export async function runAllowlistScan(argv: string[], deps: ScanDeps = {}): Pro
   }
   if (needsReview.length === 0) return 0;
 
-  if (!interactive) {
-    log('');
-    log(
+  const operator = requireOperator({
+    command: 'shieldcortex allowlist scan',
+    notTerminal: [
+      '',
       `${needsReview.length} new/changed need human review — run: ${BOLD}shieldcortex allowlist scan${RESET} in an interactive terminal.`,
-    );
-    return 3;
-  }
+    ],
+    interactive,
+    provenance,
+    // Without a terminal this is part of the report, so it goes to stdout.
+    err: interactive ? err : log,
+  });
+  if (!operator) return 3;
 
   if (yes) {
     // First-backfill guard (#375). The SQLite migration hands `scan` a whole
@@ -926,10 +953,10 @@ export async function runAllowlistScan(argv: string[], deps: ScanDeps = {}): Pro
 // ── `shieldcortex update` hook ──────────────────────────────
 
 /**
- * Called near the end of `runUpdate`. Interactive terminals get the same
- * per-item review the CLI offers; headless runs get ONE dim pointer line and
- * no writes. Never throws — an update must not fail because a cron file was
- * strange.
+ * Called near the end of `runUpdate`. When the operator check passes, this is
+ * the same per-item review the CLI offers; otherwise, when something needs
+ * review, ONE dim line says so and nothing is reviewed. Never throws — an
+ * update must not fail because a cron file was strange.
  */
 /**
  * One plain line: how many scheduled scripts are not reviewed yet.
@@ -975,23 +1002,31 @@ export async function maybeReviewAllowlistAfterUpdate(deps: ScanDeps = {}): Prom
       // Still offer review for whatever we *did* find when interactive.
     }
 
-    if (needsReview.length === 0 && !incomplete) return;
-
-    const interactive = deps.interactive ?? isInteractive();
-    if (!interactive) {
-      if (needsReview.length > 0) {
-        log(DIM + scriptsNeedAYes(needsReview.length) + ' Review: shieldcortex allowlist scan' + RESET);
-      }
-      return;
-    }
     if (needsReview.length === 0) return;
+
+    const provenance = provenanceOnce(deps.provenance);
+    const operator = requireOperator({
+      command: 'shieldcortex allowlist scan',
+      notTerminal: [DIM + scriptsNeedAYes(needsReview.length) + ' Review: shieldcortex allowlist scan' + RESET],
+      interactive: deps.interactive ?? isInteractive(),
+      provenance,
+      err: log,
+      describeRefusal: () => [
+        DIM + 'Script review skipped: the operator check refused. ' +
+          (needsReview.length === 1
+            ? '1 new or changed scheduled script is still unreviewed.'
+            : needsReview.length + ' new or changed scheduled scripts are still unreviewed.') +
+          ' Run shieldcortex allowlist scan at the prompt of a terminal you opened yourself (over ssh: plain `ssh host` first).' + RESET,
+      ],
+    });
+    if (!operator) return;
     if (deps.updateFlow && !deps.verbose) {
       log(scriptsNeedAYes(needsReview.length));
       log('');
     } else {
       log(renderSummary(items, discovered.sources));
     }
-    await reviewScanItems(items, deps);
+    await reviewScanItems(items, { ...deps, provenance });
   } catch (e) {
     log(`${DIM}Scheduled-script check skipped — ${sanitiseDisplayField(e instanceof Error ? e.message : String(e))}${RESET}`);
   }

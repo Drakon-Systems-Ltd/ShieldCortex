@@ -3,7 +3,7 @@
  *
  * Phase 3 of the audit-recommended store.ts split. The "search/recall"
  * group is the hybrid FTS5 + vector pipeline (`searchMemoriesInternal`)
- * and its three public entry points (`searchMemories`,
+ * and its public entry points (`searchMemories`, `searchMemoriesReadOnly`,
  * `searchMemoriesExplained`, `recallWithEmbeddings`). Lifted out of
  * store.ts (1,564 lines after phase 2) so the search pipeline can be
  * read on its own without scrolling past every CRUD helper. No
@@ -18,9 +18,12 @@
  * cycle artifact; it is not intended as public API (same precedent
  * as `MAX_CONTENT_SIZE` in phase 2).
  *
- * Imports from lifecycle.ts (`reinforceFromSearch`, `enrichMemory`)
- * are not cyclic — phase 2 added them to store.ts specifically for
- * the search pipeline; in phase 3 they move with the consumer.
+ * The import from lifecycle.ts (`reinforceFromSearch`) is not cyclic —
+ * phase 2 added it to store.ts specifically for the search pipeline; in
+ * phase 3 it moves with the consumer.
+ *
+ * A search only reads the text of memories. What `searchMemories` changes
+ * is the access count, the access time and the salience of its top results.
  */
 
 import { getDatabase } from '../database/init.js';
@@ -45,16 +48,20 @@ import {
   buildSearchExplanation,
   calculateLinkBoost,
   calculateTagScore,
+  contradictionLinksReason,
   detectQueryCategory,
   extractQueryTags,
+  isContradictionLinksReason,
   SearchExecutionOptions,
   SearchScoringContext,
   vectorSearch,
 } from './search.js';
 import { escapeFts5Query } from './fts.js';
 import { checkAccess } from '../defence/trust/access-control.js';
+import { guardReadMemories, guardReadRows } from '../defence/trust/read-guard.js';
 import type { DefenceSource } from '../defence/types.js';
-import { reinforceFromSearch, enrichMemory } from './lifecycle.js';
+import { reinforceFromSearch } from './lifecycle.js';
+import { storedTagsSql } from './stored-tags.js';
 // Cyclic import — see header. rowToMemory and logAccessDenial live in store.ts;
 // both are only invoked inside function bodies below, never at module load.
 import { rowToMemory, logAccessDenial } from './store.js';
@@ -63,6 +70,65 @@ import { graphRankFromQuery } from './ranker/graph-rank.js';
 import { getRankerConfig } from '../cloud/config.js';
 
 let searchCount = 0;
+
+/** How many memories the vector step of `recallWithEmbeddings` compares. */
+const VECTOR_CANDIDATES = 200;
+
+/**
+ * The filters of a search as SQL conditions on `memories m`, each with its
+ * leading AND. The text search and the vector step of `recallWithEmbeddings`
+ * both use it. `includeDecayed` is not here: that rule needs the current time,
+ * see `isAboveDecayThreshold`. A row whose stored tags are damaged must not end
+ * a search, so the tag filter reads them through `storedTagsSql`. `db` is the
+ * connection that runs the query.
+ */
+function filterConditions(db: ReturnType<typeof getDatabase>, options: SearchOptions): { sql: string; params: unknown[] } {
+  const includeGlobal = options.includeGlobal ?? true;
+  let sql = '';
+  const params: unknown[] = [];
+
+  if (options.project) {
+    if (includeGlobal) {
+      sql += ` AND (m.project = ? OR m.scope = 'global')`;
+    } else {
+      sql += ' AND m.project = ?';
+    }
+    params.push(options.project);
+  }
+  if (options.category) {
+    sql += ' AND m.category = ?';
+    params.push(options.category);
+  }
+  if (options.type) {
+    sql += ' AND m.type = ?';
+    params.push(options.type);
+  }
+  if (!options.includeArchived) {
+    sql += ` AND m.status != 'archived'`;
+  }
+  if (!options.includeSuppressed) {
+    sql += ` AND m.status != 'suppressed'`;
+  }
+  if (options.minSalience) {
+    sql += ' AND m.salience >= ?';
+    params.push(options.minSalience);
+  }
+  if (options.tags && options.tags.length > 0) {
+    const tagPlaceholders = options.tags.map(() => '?').join(',');
+    sql += ` AND EXISTS (
+      SELECT 1 FROM json_each(${storedTagsSql(db, 'm.tags')})
+      WHERE json_each.value IN (${tagPlaceholders})
+    )`;
+    params.push(...options.tags);
+  }
+
+  return { sql, params };
+}
+
+/** The rule of `includeDecayed: false`, on a row with the columns that decay is calculated from. */
+function isAboveDecayThreshold(row: Record<string, unknown>): boolean {
+  return calculateDecayedScore(rowToMemory(row)) >= DEFAULT_CONFIG.salienceThreshold;
+}
 
 async function searchMemoriesInternal(
   options: SearchOptions,
@@ -115,40 +181,9 @@ async function searchMemoriesInternal(
     sql = `SELECT *, 0 as rank FROM memories m WHERE 1=1`;
   }
 
-  if (options.project) {
-    if (includeGlobal) {
-      sql += ` AND (m.project = ? OR m.scope = 'global')`;
-    } else {
-      sql += ' AND m.project = ?';
-    }
-    params.push(options.project);
-  }
-  if (options.category) {
-    sql += ' AND m.category = ?';
-    params.push(options.category);
-  }
-  if (options.type) {
-    sql += ' AND m.type = ?';
-    params.push(options.type);
-  }
-  if (!options.includeArchived) {
-    sql += ` AND m.status != 'archived'`;
-  }
-  if (!options.includeSuppressed) {
-    sql += ` AND m.status != 'suppressed'`;
-  }
-  if (options.minSalience) {
-    sql += ' AND m.salience >= ?';
-    params.push(options.minSalience);
-  }
-  if (options.tags && options.tags.length > 0) {
-    const tagPlaceholders = options.tags.map(() => '?').join(',');
-    sql += ` AND EXISTS (
-      SELECT 1 FROM json_each(m.tags)
-      WHERE json_each.value IN (${tagPlaceholders})
-    )`;
-    params.push(...options.tags);
-  }
+  const filters = filterConditions(db, options);
+  sql += filters.sql;
+  params.push(...filters.params);
 
   // #407 — When FTS is active, order by FTS5 rank (bm25) BEFORE LIMIT so the
   // candidate window is true top-k lexical relevance, not salience insertion
@@ -230,8 +265,8 @@ async function searchMemoriesInternal(
   }
 
   // #410 — ACL-filter the scored candidate set BEFORE slicing to `limit`, so
-  // unauthorized high-rank rows cannot starve authorized matches. Then enrich
-  // only the authorized top-k (keeps contradiction fan-out bounded).
+  // unauthorized high-rank rows cannot starve authorized matches. Then attach
+  // contradictions to the authorized top-k only (keeps their fan-out bounded).
   let authorizedResults = sortedResults;
   if (source) {
     const db2 = getDatabase();
@@ -283,13 +318,18 @@ async function searchMemoriesInternal(
     const ids = [...counterpartIds];
     const placeholders = ids.map(() => '?').join(',');
     const titleRows = db.prepare(
-      `SELECT id, title FROM memories WHERE id IN (${placeholders})`,
-    ).all(...ids) as Array<{ id: number; title?: string }>;
-    for (const tr of titleRows) counterpartTitles.set(tr.id, tr.title);
+      `SELECT id, title${source ? ', source, sensitivity_level, trust_score' : ''} FROM memories WHERE id IN (${placeholders})`,
+    ).all(...ids) as Array<{ id: number; title?: string } & Record<string, unknown>>;
+    for (const tr of source ? guardReadRows(titleRows, source) : titleRows) counterpartTitles.set(tr.id, tr.title);
   }
 
   for (const result of finalResults) {
-    const contradictions = contradictionsByResult.get(result.memory.id);
+    let contradictions = contradictionsByResult.get(result.memory.id);
+    if (source) {
+      // With a source, a result can list fewer contradictions.
+      contradictions = contradictions?.filter((contradiction) => counterpartTitles.has(contradiction.other_id));
+      countContradictionLinks(result, contradictions?.length ?? 0);
+    }
     if (contradictions && contradictions.length > 0) {
       result.contradictions = contradictions.map((contradiction) => ({
         memoryId: contradiction.other_id,
@@ -297,36 +337,37 @@ async function searchMemoriesInternal(
         score: contradiction.strength,
       }));
       if (result.explanation) {
-        result.explanation.reasons.push(`${contradictions.length} contradiction link${contradictions.length === 1 ? '' : 's'} attached`);
+        result.explanation.reasons.push(contradictionLinksReason(contradictions.length));
       }
     }
   }
 
-  // Side effects only on authorized top-k (post-ACL), never on denied candidates.
+  // Side effects only on authorized top-k (post-ACL), never on denied candidates,
+  // and of those only on the memories that get an access count.
   if (execution.enableSideEffects) {
-    const topResults = finalResults.slice(0, 5);
-    for (const result of topResults) {
-      reinforceFromSearch(result.memory.id);
+    const top = finalResults.slice(0, 5).map((result) => result.memory);
+    const counted = execution.counted?.(top) ?? (source ? guardReadMemories(top, source) : top);
+    for (const memory of counted) {
+      reinforceFromSearch(memory.id);
     }
-
     // NOTE (Phase 17 B2): automatic all-pairs co-access linking removed.
-    if (finalResults.length > 0 && options.query && options.query.length > 30) {
-      const topResult = finalResults[0];
-      const queryWords = new Set(options.query.toLowerCase().split(/\s+/).filter(w => w.length > 3));
-      const contentWords = new Set(topResult.memory.content.toLowerCase().split(/\s+/));
-      const newWords = [...queryWords].filter(w => !contentWords.has(w));
-
-      if (newWords.length > queryWords.size * 0.3 && options.query.length > 50) {
-        try {
-          enrichMemory(topResult.memory.id, options.query, 'search');
-        } catch {
-          // enrichment is best-effort
-        }
-      }
-    }
   }
 
   return finalResults;
+}
+
+/**
+ * Make the eligibility of a result count this many contradiction links; without
+ * any, the line is left out. The explanation holds the same object.
+ */
+function countContradictionLinks(result: SearchResult, count: number): void {
+  const eligibility = result.recallEligibility;
+  if (!eligibility) return;
+  eligibility.reasons = eligibility.reasons.flatMap((reason) => {
+    if (!isContradictionLinksReason(reason)) return [reason];
+    return count > 0 ? [contradictionLinksReason(count)] : [];
+  });
+  eligibility.eligible = eligibility.reasons.length === 0;
 }
 
 // ── Scoring backends ─────────────────────────────────────────────────────
@@ -379,7 +420,7 @@ function scoreLegacy(input: ScoreLegacyInput): SearchResult[] {
     if (memory.status === 'suppressed') eligibilityReasons.push('Suppressed memories are excluded from normal recall');
     if (memory.cloudExcluded) eligibilityReasons.push('Excluded from cloud sync');
     if (memory.trustScore < 0.7) eligibilityReasons.push(`Low trust source (${memory.trustScore.toFixed(2)})`);
-    if (contradictionCount > 0) eligibilityReasons.push(`${contradictionCount} contradiction link${contradictionCount === 1 ? '' : 's'} attached`);
+    if (contradictionCount > 0) eligibilityReasons.push(contradictionLinksReason(contradictionCount));
     const relevanceScore = (
       ftsScore * 0.25 +
       vectorBoost +
@@ -546,17 +587,34 @@ function candidatePassesFilters(memory: Memory, options: SearchOptions): boolean
 /**
  * Search memories using full-text search, vector similarity, and filters
  * Now uses hybrid search combining FTS5 keywords with semantic vector matching
+ *
+ * The top results get an access count. `counted` picks which of them do, for a
+ * caller that does not show every result; the results are the same either way.
  */
 export async function searchMemories(
   options: SearchOptions,
   config: MemoryConfig = DEFAULT_CONFIG,
   source?: DefenceSource,
   attested?: boolean,
+  counted?: (found: Memory[]) => Memory[],
 ): Promise<SearchResult[]> {
   return searchMemoriesInternal(options, config, source, {
     enableSideEffects: true,
     includeExplanation: false,
     attested,
+    counted,
+  });
+}
+
+/** The same results in the same order as `searchMemories`, and no memory is changed. */
+export async function searchMemoriesReadOnly(
+  options: SearchOptions,
+  config: MemoryConfig = DEFAULT_CONFIG,
+  source?: DefenceSource,
+): Promise<SearchResult[]> {
+  return searchMemoriesInternal(options, config, source, {
+    enableSideEffects: false,
+    includeExplanation: false,
   });
 }
 
@@ -572,13 +630,60 @@ export async function searchMemoriesExplained(
 }
 
 /**
+ * The ids of the memories the vector step compares, highest score first. The
+ * ones that the filters or the checks of the call leave out are dropped before
+ * the limit. No text is read here.
+ */
+function vectorCandidates(
+  filters: SearchOptions,
+  source: DefenceSource | undefined,
+): Array<{ id: number }> {
+  const db = getDatabase();
+  const { sql, params } = filterConditions(db, filters);
+  // Prefilter the candidate pool on the persisted decayed score (COALESCE to raw
+  // salience for rows not yet scored — see the FTS prefilter above for the NULL
+  // rationale).
+  const from = `FROM memories m WHERE 1=1${sql}`
+    + ' ORDER BY COALESCE(m.decayed_score, m.salience) DESC, m.last_accessed DESC';
+
+  if (!source && filters.includeDecayed) {
+    return db.prepare(`SELECT m.id ${from} LIMIT ${VECTOR_CANDIDATES}`).all(...params) as Array<{ id: number }>;
+  }
+
+  const candidates: Array<{ id: number }> = [];
+  const rows = db.prepare(
+    `SELECT m.id, m.source, m.sensitivity_level, m.trust_score, m.type, m.salience, m.access_count, m.last_accessed ${from}`,
+  ).iterate(...params);
+  for (const row of rows as IterableIterator<Record<string, unknown>>) {
+    if (source && guardReadRows([row], source).length === 0) continue;
+    if (!filters.includeDecayed && !isAboveDecayThreshold(row)) continue;
+    candidates.push({ id: row.id as number });
+    if (candidates.length === VECTOR_CANDIDATES) break;
+  }
+  return candidates;
+}
+
+/**
  * Recall with embedding-based vector similarity fallback.
  *
- * 1. First tries FTS5 search (existing searchMemories)
+ * 1. First tries FTS5 search (existing searchMemories), unless `existingResults`
+ *    is given: those are used as they are, also when there are none
  * 2. If FTS5 returns < 3 results, also runs embedding similarity search
  * 3. Merges results (FTS5 first, then embedding results not already in FTS5 set)
  * 4. Caps at `limit` (default 15)
  * 5. The `threshold` (default 0.3) filters out low-similarity embedding results
+ *
+ * With `source`, both steps return only memories that caller may read.
+ * `sourceAttested` says whether the host vouches for it. Without `source` there
+ * is no caller to check: that is for trusted use as a library, where the code
+ * that calls it decides who sees the result. `existingResults` are used without
+ * a check, so they must already be right for the same caller and the same filters.
+ *
+ * `filters` are the options of the search that this recall belongs to. What the
+ * two steps look up then fits them as in `searchMemories`: `includeGlobal` has an
+ * effect only with a `project`, and `memoryPurpose` and `memoryScope` do not
+ * filter. Its `query` and `limit` are not used here. Without `filters`, only
+ * `project` narrows the vector step.
  */
 export async function recallWithEmbeddings(
   query: string,
@@ -588,28 +693,33 @@ export async function recallWithEmbeddings(
     threshold?: number;
     existingResults?: SearchResult[];
     queryEmbedding?: Float32Array | null;
+    source?: DefenceSource;
+    sourceAttested?: boolean;
+    filters?: SearchOptions;
   },
 ): Promise<Memory[]> {
   const limit = options?.limit ?? 15;
   const threshold = options?.threshold ?? 0.3;
+  const source = options?.source;
+  const filters = options?.filters && { ...options.filters, project: options.filters.project ?? options.project };
 
   // Step 1: Try FTS5 search first
-  let ftsResults: SearchResult[] = options?.existingResults ?? [];
-  if (ftsResults.length === 0) {
+  let ftsMemories: Memory[] = options?.existingResults?.map((result) => result.memory) ?? [];
+  if (!options?.existingResults) {
     try {
-      ftsResults = await searchMemories({
-        query,
-        project: options?.project,
-        limit,
+      const results = await searchMemories({
         includeGlobal: true,
-      });
+        ...(filters ?? { project: options?.project }),
+        query,
+        limit,
+      }, undefined, source, options?.sourceAttested);
+      ftsMemories = results.map((result) => result.memory);
+      if (source) ftsMemories = guardReadMemories(ftsMemories, source);
     } catch (e) {
       // FTS search failed — continue to embedding fallback
       console.warn('[shieldcortex] FTS search failed in recallWithEmbeddings:', (e as Error).message);
     }
   }
-
-  const ftsMemories = ftsResults.map(r => r.memory);
 
   // Step 2: If FTS5 returns >= 3 results, no need for embedding fallback
   if (ftsMemories.length >= 3) {
@@ -629,20 +739,10 @@ export async function recallWithEmbeddings(
     const ftsIds = new Set(ftsMemories.map(m => m.id));
     const db = getDatabase();
 
-    let sql = 'SELECT id, title, content FROM memories WHERE 1=1';
-    const params: unknown[] = [];
-
-    if (options?.project) {
-      sql += ` AND (project = ? OR scope = 'global')`;
-      params.push(options.project);
-    }
-
-    // Prefilter the embedding-fallback candidate pool on the persisted decayed
-    // score (COALESCE to raw salience for rows not yet scored — see the FTS
-    // prefilter above for the NULL rationale).
-    sql += ' ORDER BY COALESCE(decayed_score, salience) DESC, last_accessed DESC LIMIT 200';
-
-    const candidates = db.prepare(sql).all(...params) as Array<{ id: number; title: string; content: string }>;
+    const candidates = vectorCandidates(
+      filters ?? { query, project: options?.project, includeArchived: true, includeSuppressed: true, includeDecayed: true },
+      source,
+    );
 
     // Filter out memories already returned by FTS
     const newCandidates = candidates.filter(c => !ftsIds.has(c.id));
@@ -669,10 +769,15 @@ export async function recallWithEmbeddings(
     if (hitIds.length > 0) {
       const placeholders = hitIds.map(() => '?').join(',');
       const rowsById = new Map<number, Record<string, unknown>>();
-      const fetched = db.prepare(
-        `SELECT * FROM memories WHERE id IN (${placeholders})`,
-      ).all(...hitIds) as Record<string, unknown>[];
-      for (const row of fetched) rowsById.set(row.id as number, row);
+      const conditions = filters ? filterConditions(db, filters) : { sql: '', params: [] };
+      let fetched = db.prepare(
+        `SELECT * FROM memories${filters ? ' m' : ''} WHERE id IN (${placeholders})${conditions.sql}`,
+      ).all(...hitIds, ...conditions.params) as Record<string, unknown>[];
+      // The filters, the check of a caller and the answer use the same row: it
+      // may have changed since the candidates were picked.
+      if (filters && !filters.includeDecayed) fetched = fetched.filter(isAboveDecayThreshold);
+      const readable = source ? guardReadRows(fetched, source) : fetched;
+      for (const row of readable) rowsById.set(row.id as number, row);
       for (const id of hitIds) {
         const row = rowsById.get(id);
         if (row) embeddingMemories.push(rowToMemory(row));

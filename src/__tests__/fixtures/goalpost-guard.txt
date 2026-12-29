@@ -1,0 +1,39 @@
+name: goalpost-guard
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+    # Pilot scope: PRs into the default branch only; other bases have no vendored guard.
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  goalpost-guard:
+    name: goalpost-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Inspect PR using the base branch's guard
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          path=.github/goalpost-guard/goalpost_guard.py
+          trusted_guard="$RUNNER_TEMP/goalpost_guard.py"
+          entry=$(git ls-tree "$BASE_SHA" -- "$path" || true)
+          if [[ -z "$entry" ]]; then
+            echo "::warning::goalpost-guard NOT INSPECTED: the base commit has no vendored guard or it could not be looked up, so this PR was not checked. Report-only pilot; this does not fail the PR."
+            exit 0
+          fi
+          git show "$BASE_SHA:$path" > "$trusted_guard" || { echo "::warning::goalpost-guard NOT INSPECTED: could not read the base guard. Report-only pilot, not failing the PR."; exit 0; }
+          # Report-only pilot: this step must never fail a PR (policy findings or inspection errors).
+          # NOTE: when enforcing is enabled, remove BOTH --report-only and the "|| echo" fallback below; the fallback swallows the exit code.
+          python3 -I "$trusted_guard" "$BASE_SHA" "$HEAD_SHA" --report-only || echo "::warning::goalpost-guard step errored; report-only pilot, not failing the PR."

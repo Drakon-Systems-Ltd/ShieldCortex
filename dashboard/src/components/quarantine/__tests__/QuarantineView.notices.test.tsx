@@ -144,6 +144,64 @@ describe('QuarantineView approval notices (#824, #828)', () => {
   });
 });
 
+describe('QuarantineView notices for items stored as excluded from Cloud', () => {
+  const EXCLUDED = 'It was stored as excluded from Cloud. You can include it again.';
+  const approved = (id: number, more = {}) => ({ id, status: 'approved', memoryId: id + 10, ...more });
+  const excluded = (id: number, more = {}) => approved(id, { cloudExcluded: true, notice: EXCLUDED, ...more });
+  const bulkAnswer = (items: unknown[] | undefined, rejected = 0) => (
+    { success: true, updated: 2, total: 2, promoted: 2 - rejected, rejected, ...(items ? { items } : {}) });
+
+  it('a single approval with a notice shows it, without the look of a refusal', () => {
+    const id = 1;
+    setup({ single: [{ success: true, ...excluded(id) }] });
+    approveOne(1);
+    const notice = screen.queryByRole('status');
+    expect(notice?.textContent).toBe(`Item #${id} was approved. ${EXCLUDED}`);
+    expect(notice?.className).not.toContain('--sc-warn');
+  });
+
+  it('a single approval without a notice shows none', () => {
+    setup({ single: [{ success: true, ...approved(1) }] });
+    approveOne(1);
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['one excluded item', [excluded(1), approved(2)],
+      '1 approved item was stored as excluded from Cloud. You can include it again.'],
+    ['several excluded items', [excluded(1), excluded(2)],
+      '2 approved items were stored as excluded from Cloud. You can include them again.'],
+    ['an unknown level', [excluded(1, { levelUnknown: true }), excluded(2)],
+      '2 approved items were stored as excluded from Cloud. You can include them again. The original sensitivity level of 1 is not known.'],
+  ])('a bulk approval with %s says so', (_name, items, text) => {
+    setup({ bulk: [bulkAnswer(items)] });
+    approveAll();
+    const notice = screen.queryByRole('status');
+    expect(notice?.textContent).toBe(text);
+    expect(notice?.className).not.toContain('--sc-warn');
+  });
+
+  it('a bulk approval with refused and excluded items says the refusal first', () => {
+    setup({ bulk: [bulkAnswer([{ id: 1, status: 'rejected', reason: 'held' }, excluded(2, { levelUnknown: true })], 1)] });
+    approveAll();
+    const notice = screen.getByRole('status');
+    expect(notice.textContent).toBe(
+      '1 of 2 selected items was not approved: it could not be admitted. It is now rejected, not added to memory. '
+      + '1 approved item was stored as excluded from Cloud. You can include it again. The original sensitivity level of 1 is not known.',
+    );
+    expect(notice.className).toContain('--sc-warn');
+  });
+
+  it.each([
+    ['without items', undefined],
+    ['with no excluded item', [approved(1), approved(2)]],
+  ])('a bulk answer %s shows no notice', (_name, items) => {
+    setup({ bulk: [bulkAnswer(items)] });
+    approveAll();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+});
+
 // #831: the bulk count, dialog copy and submitted ids only cover selected items that
 // are still pending, after the list refreshes or an item is reviewed on its own.
 describe('QuarantineView bulk selection after the pending list changes (#831)', () => {

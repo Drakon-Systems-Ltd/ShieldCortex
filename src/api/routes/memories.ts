@@ -4,6 +4,7 @@ import { join } from 'path';
 import { existsSync, readdirSync, readFileSync } from 'fs';
 import { getDatabase, withTransaction } from '../../database/init.js';
 import { Memory } from '../../memory/types.js';
+import type { DefenceSource } from '../../defence/types.js';
 import {
   searchMemories,
   getRecentMemories,
@@ -35,6 +36,7 @@ import { emitConsolidation } from '../events.js';
 import { guardDashboardContextSummary, RESTRICTED_CONTENT_PLACEHOLDER } from '../../defence/trust/read-guard.js';
 import type { IronDomeRouteGuardOptions, Middleware as IronDomeMiddleware } from '../iron-dome-route-guard.js';
 import { redactForPersistence } from '../../defence/sensitivity/pii.js';
+import { flushPendingAuditLoss } from '../../defence/ledger/chain.js';
 
 type Middleware = (_req: Request, res: Response, next: (err?: unknown) => void) => void;
 
@@ -70,6 +72,61 @@ function buildReviewUpdates(action: string, opts: ReviewActionOptions): Record<s
   const updates = map[action];
   if (!updates) return null;
   return { ...updates, ...(opts.scope ? { scope: opts.scope } : {}) };
+}
+
+/**
+ * Run a delete's publication step. The delete has committed by now, so a failure
+ * here is logged and must not become an error answer about the delete itself.
+ */
+function publishCommittedDelete(publish: () => void): void {
+  try {
+    publish();
+  } catch (error) {
+    console.error('[shieldcortex] Publishing a committed delete failed:', error);
+  }
+}
+
+type OperatorDeleteResult = { outcome: 'deleted' | 'missing' } | { outcome: 'refused'; reason: string };
+
+/**
+ * Delete one memory as the dashboard operator, in one transaction. It is
+ * IMMEDIATE because it reads before it writes: the write lock is waited for up
+ * front, and no other connection can change the memory in between.
+ *
+ * A refused delete leaves the memory in place and tries to append its audit
+ * row. Publication (cloud dispatch, in-process event) follows the commit.
+ */
+function deleteAsOperator(
+  id: number,
+  source: DefenceSource,
+): OperatorDeleteResult {
+  const db = getDatabase();
+  let publish = (): void => {};
+  const result = db.transaction((): OperatorDeleteResult => {
+    const memory = getMemoryById(id);
+    if (!memory) return { outcome: 'missing' };
+    let refusal: string | null = null;
+    const deleted = deleteMemory(id, source, {
+      mode: 'operator-delete',
+      onDenied: (reason) => { refusal = reason; },
+      deferPublish: (step) => { publish = step; },
+    });
+    if (!deleted) {
+      if (refusal === null) throw new Error('The memory could not be deleted');
+      return { outcome: 'refused', reason: refusal };
+    }
+    return { outcome: 'deleted' };
+  }).immediate();
+  flushPendingAuditLoss(db);
+  if (result.outcome === 'deleted') publishCommittedDelete(publish);
+  return result;
+}
+
+/** The id a path token names: the whole token is a decimal number from 1, or null. */
+function wholeId(token: unknown): number | null {
+  if (typeof token !== 'string' || !/^[1-9][0-9]*$/.test(token)) return null;
+  const id = Number(token);
+  return Number.isSafeInteger(id) ? id : null;
 }
 
 export function registerMemoryRoutes(app: Express, deps: MemoryRouteDeps): void {
@@ -783,12 +840,15 @@ export function registerMemoryRoutes(app: Express, deps: MemoryRouteDeps): void 
     sourceIdentifier: (req: Request) => `dashboard:memory-delete:${req.params.id ?? 'unknown'}`,
   }), (req: Request, res: Response) => {
     try {
-      const id = parseInt(req.params.id as string, 10);
-      // Attribute the dashboard delete so it lands on the provenance ledger
-      // (the primary human-initiated delete — the source-less exemption is only
-      // for internal consolidate/merge machinery).
-      const success = deleteMemory(id, { type: 'api', identifier: `dashboard:memory-delete:${id}` });
-      if (!success) {
+      const id = wholeId(req.params.id);
+      if (id === null) return res.status(404).json({ error: 'Memory not found' });
+      // Record authenticated dashboard deletes as operator actions. The API
+      // token controls access; Iron Dome checks the action when enabled.
+      const result = deleteAsOperator(id, { type: 'user', identifier: `dashboard:delete:${id}` });
+      if (result.outcome === 'refused') {
+        return res.status(403).json({ error: 'Delete denied', reason: result.reason });
+      }
+      if (result.outcome === 'missing') {
         return res.status(404).json({ error: 'Memory not found' });
       }
       res.json({ success: true });

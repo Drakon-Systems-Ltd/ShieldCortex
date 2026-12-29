@@ -343,7 +343,10 @@ describe('M3 — the agent-facing quarantine review cannot release a memory_dire
     expect(left.status).toBe('pending');
     expect(describeBulkApproveResult('batch-src', result)).toBe(
       'Batch reviewed 1 of 2 items from "batch-src": 1 approved (1 promoted to memory); 1 skipped '
-      + "(memory_directive holds stay pending: releasing them is the operator's decision, in the ShieldCortex dashboard quarantine review).",
+      + "(memory_directive holds stay pending: releasing them is the operator's decision, in the ShieldCortex dashboard quarantine review)."
+      // The approved row has no marker of new text and no audit row.
+      + ` Stored as excluded from Cloud: ${result.items[0].id}. You can include them again.`
+      + ` Original sensitivity level not known: ${result.items[0].id}.`,
     );
   });
 

@@ -52,7 +52,7 @@ describe('#405 cloud delete tombstone privacy', () => {
   let tempDir: string;
   let posted: unknown[];
 
-  beforeEach(() => {
+  beforeEach(async () => {
     jest.resetModules();
     posted = [];
     tempDir = mkdtempSync(join(tmpdir(), 'sc-405-'));
@@ -76,9 +76,15 @@ describe('#405 cloud delete tombstone privacy', () => {
       if (init?.body) posted.push(JSON.parse(init.body));
       return { ok: true } as Response;
     });
+
+    // The direct send looks the memory up in the local table.
+    const { initDatabase } = await import('../../database/init.js');
+    initDatabase(join(tempDir, 'memories.db'));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    const { closeDatabase } = await import('../../database/init.js');
+    closeDatabase();
     rmSync(tempDir, { recursive: true, force: true });
     if (originalConfigDir === undefined) delete process.env.SHIELDCORTEX_CONFIG_DIR;
     else process.env.SHIELDCORTEX_CONFIG_DIR = originalConfigDir;
@@ -130,8 +136,8 @@ describe('#405 cloud delete tombstone privacy', () => {
     expect(body).not.toMatch(/password/);
     expect(body).not.toMatch(/secret-tag/);
     const mem = (posted[0] as { memories: Array<Record<string, unknown>> }).memories[0];
-    expect(mem.title).toBe('');
-    expect(mem.content).toBe('');
+    expect(mem.title).toBe('[Deleted memory]');
+    expect(mem.content).toBe('[Deleted memory]');
     expect(mem.deleted_at).toBeTruthy();
     expect(mem.external_id).toBe('11111111-1111-4111-8111-111111111111');
   });

@@ -36,6 +36,8 @@ declare module 'js-yaml' {
     YAMLException: typeof YAMLException;
     /** Plain strings, sequences and mappings only; no implicit typing. */
     FAILSAFE_SCHEMA: unknown;
+    /** Adds JSON-style typing: null, booleans and numbers. */
+    JSON_SCHEMA: unknown;
   };
   export default yaml;
 }

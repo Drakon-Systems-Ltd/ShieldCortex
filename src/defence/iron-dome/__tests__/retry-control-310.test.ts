@@ -25,8 +25,10 @@ import {
   canonicaliseCwd,
   claimCardLaunch,
   consumeRetryGrant,
+  EXACT_CALL_DIGEST_VERSION,
   drainLostActionIds,
   exactCallDigest,
+  exactDigestForAction,
   restoreLostActionIds,
   fingerprintId,
   formatBudgetExhaustedNotice,
@@ -1055,6 +1057,59 @@ describe('#310 retry control — the one lock plane', () => {
       expect(grantRetry({ hash: MCP_HASH, cwd }, { isInteractive: true }, { home, now: t0 + 1_000 }))
         .toMatchObject({ ok: false, reason: 'no-exact-record' });
       expect(grantRetry({ hash: MCP_HASH, cwd, actionId: Y }, { isInteractive: true }, { home, now: t0 + 1_000 }))
+        .toMatchObject({ ok: false, reason: 'no-exact-record' });
+      expect(liveGrant()).toBeUndefined();
+    });
+
+    // ── #1216: a per-action record counts only while its alias is listed ──
+
+    /** The row as an older binary's alias rotation leaves it: `actionIds`
+     *  moved on to Y, the record written for X stayed in `actionDigests`. */
+    function rotateOutX() {
+      const file = fencedStateFile(retryControlPath(home));
+      const state = JSON.parse(readFileSync(file, 'utf8'));
+      state.rows[0].actionIds = [Y];
+      writeFileSync(file, JSON.stringify(state));
+      const row = getRetryRow({ hash: MCP_HASH, cwd }, { home })!;
+      expect(row.actionIds).toEqual([Y]);
+      expect(row.actionDigests?.map((d) => d.actionId)).toEqual([X]);
+    }
+
+    it('#1216 exactDigestForAction returns a record only for an alias still in actionIds', () => {
+      const D = 'd'.repeat(64);
+      const rec = { actionId: X, exactDigest: D, exactDigestVersion: EXACT_CALL_DIGEST_VERSION };
+      // Control: listed, current, one record.
+      expect(exactDigestForAction({ actionIds: [X], actionDigests: [rec] }, X)).toBe(D);
+      expect(exactDigestForAction({ actionIds: [Y, X], actionDigests: [rec] }, X)).toBe(D);
+      // The alias has left the list, or there is no list to be on.
+      expect(exactDigestForAction({ actionIds: [Y], actionDigests: [rec] }, X)).toBeNull();
+      expect(exactDigestForAction({ actionIds: [], actionDigests: [rec] }, X)).toBeNull();
+      expect(exactDigestForAction({ actionDigests: [rec] }, X)).toBeNull();
+      expect(exactDigestForAction({ actionIds: X, actionDigests: [rec] }, X)).toBeNull();
+    });
+
+    it('#1216 removed alias: no card is claimed for it and the budget is not debited', () => {
+      mcpDenial({ now: t0, actionId: X });
+      rotateOutX();
+      expect(claimFor(X, t0 + 10)).toMatchObject({ ok: false, reason: 'no-exact-record' });
+      expect(getRetryRow({ hash: MCP_HASH, cwd }, { home })?.claim).toBeUndefined();
+      expect(readCardBudget({ home })?.cards ?? 0).toBe(0);
+    });
+
+    it('#1216 removed alias: a terminal approval naming it binds nothing', () => {
+      mcpDenial({ now: t0, actionId: X });
+      rotateOutX();
+      expect(grantRetry({ hash: MCP_HASH, cwd, actionId: X }, { isInteractive: true }, { home, now: t0 + 1_000 }))
+        .toMatchObject({ ok: false, reason: 'no-exact-record' });
+      expect(liveGrant()).toBeUndefined();
+    });
+
+    it('#1216 removed alias: a card claimed while it was listed is refused at grant', () => {
+      mcpDenial({ now: t0, actionId: X });
+      const c = claimFor(X, t0 + 10);
+      expect(c.ok).toBe(true);
+      rotateOutX();
+      expect(grantRetry({ hash: MCP_HASH, cwd }, { nonce: c.ok ? c.nonce : '' }, { home, now: t0 + 1_000 }))
         .toMatchObject({ ok: false, reason: 'no-exact-record' });
       expect(liveGrant()).toBeUndefined();
     });

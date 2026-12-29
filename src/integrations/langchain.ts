@@ -215,6 +215,8 @@ export class ShieldCortexGuard {
       title ?? 'Untitled',
       source ?? this.source,
       this.config,
+      undefined,
+      { quarantineSync: { mayBeSent: true, memories: [] } },
     );
   }
 

@@ -2,19 +2,18 @@
  * ADR-002 Phase 3 (#1065): extra surfaces for the always-block list.
  *
  * The fixed block list matches command TEXT. A shell reads text through
- * quoting, escaping and its own output plumbing, so the same command can be
- * spelled in ways the list never sees (#504), or arrive as the output of a
- * program the guard reads as data (#703). This module derives, from one exec
- * command, candidate execution surfaces. `evaluateToolCall`
+ * quoting, escaping and its own output plumbing. This module derives, from one
+ * exec command, candidate execution surfaces for selected forms of both (#504,
+ * #703). `evaluateToolCall`
  * classifies each with the unchanged classifier and merges a result ONLY when
  * it gates (block or approval) and matches or outranks what the typed command already
  * earned. So:
  *
  *   - it can only ever ADD a gate; an allow verdict is bit-for-bit unchanged;
  *   - no program is exempt by name, and nothing is relieved by spelling;
- *   - when a shape cannot be read (a decode that is not clean text, a write
- *     that is not a literal, a consumer that cannot be placed), no surface is
- *     derived and today's treatment stands.
+ *   - the answer for the command itself stands in every case;
+ *   - text that a limit of this module leaves out is reported to the caller
+ *     (`leftOut`), which holds the call.
  *
  * Four derivations, each pure and synchronous, with an input length cap:
  *
@@ -24,8 +23,8 @@
  *    (`r''m`, `""/`), and an unquoted backslash before an ASCII letter or
  *    digit removed (`r\m`). These are selected shell forms; the
  *    first is the fail-closed reading of an executable word (ADR-002 v3 §3.7).
- *    Confusable code points are NOT folded (operand normalisation is an open
- *    owner decision: `504/fullwidth-solidus-target`).
+ *    Confusable code points are left as written: a shell reads them as
+ *    themselves (`504/fullwidth-solidus-target`).
  * 2. `decodedLiteralPrograms` (#504 B16): a literal base64 payload decoded in
  *    the same command that also runs `eval`, `source` or a shell. The decoded
  *    text, when it is clean printable text, is a surface.
@@ -35,11 +34,13 @@
  *    bytes the command itself wrote.
  * 4. `routedProgramSurfaces` (#703): an inline interpreter program (`-c`/`-e`
  *    plane) or interpreter heredoc whose stdout is consumed by anything other
- *    than a pure filter, or by `eval` / `sh -c` / command position through a
- *    command substitution. The program's string literals become shell lines,
+ *    than a pure filter or a passive tool, or by `eval` / `sh -c` / command
+ *    position through a command substitution. The program's string literals become shell lines,
  *    and each path-like literal becomes `sh <path>`, so the resolver folds
  *    what a program that prints that file would hand the shell. A program
- *    piped only into pure filters (#190) derives nothing.
+ *    piped only into pure filters (#190) derives nothing, and neither does one
+ *    piped into a tool that only shows, formats or saves text, unless the call
+ *    can run that text afterwards.
  */
 
 /** Default-ignorable code points: zero-width, direction controls, variation selectors. */
@@ -168,37 +169,45 @@ export function normaliseCommandText(text: string): string {
 }
 
 const EXECUTING_CONSUMER_RE = /(?:^|[\s;&|(`"'])(?:eval|source|exec|(?:[\w./-]*\/)?(?:ba|z|da|k|mk|a)?sh)(?=$|[\s;&|)`"'])/;
-const LITERAL_DECODE_RE = /\b(?:echo|printf)\s+(?:-[neE]+\s+|(['"]?)%s\1\s+)?(['"]?)([A-Za-z0-9+/]{8,4096}={0,2})\2\s*\|\s*base64\s+(?:-d|-D|--decode)\b/g;
+const LITERAL_DECODE_RE = /\b(?:echo|printf)\s+(?:-[neE]+\s+|(['"]?)%s\1\s+)?(['"]?)([A-Za-z0-9+/]+={0,2})\2\s*\|\s*base64\s+(?:-d|-D|--decode)\b/y;
+/** What may stand before the decode: blanks, or a named capture that is evaluated after it. */
+const DECODE_START_RE = /^\s*(?:(?:cd[ \t]+[./\w-]+[ \t]*;[ \t]*)?([A-Za-z_]\w*)=\$\(\s*)?/;
 
-/** Clean text: printable, tab and newline only. */
+/** Range of a payload's encoded length, its padding not counted, for which the decoded text is a surface. */
+const DECODED_LENGTH = { least: 8, most: 4096 };
+
+/** Not empty; no ASCII control character except tab and newline, and no replacement character. */
 const isCleanText = (s: string): boolean => s.length > 0 && !/[\u0000-\u0008\u000B-\u001F\u007F\uFFFD]/.test(s);
 
 /**
  * #504 B16: literal base64 payloads decoded in a command that also evaluates
- * or runs a shell. Strict: the payload must re-encode to itself and decode to
- * clean UTF-8 text; anything else derives nothing (today's treatment).
+ * or runs a shell. A payload is read when it re-encodes to itself and decodes
+ * to clean UTF-8 text. The
+ * decode and its consumer are the whole command, so there is one place to look
+ * and at most one text. `leftOut` is called for a payload that is like this in
+ * everything but its length, unless its text is blank.
  */
-export function decodedLiteralPrograms(text: string): string[] {
+export function decodedLiteralPrograms(text: string, leftOut: () => void = () => {}): string[] {
   if (text.length > BLOCK_SURFACE_MAX_LENGTH || !text.includes('base64') || !EXECUTING_CONSUMER_RE.test(text)) return [];
-  const out: string[] = [];
-  LITERAL_DECODE_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = LITERAL_DECODE_RE.exec(text)) !== null && out.length < 16) {
-    // Restrict to a direct pipeline or a named capture immediately evaluated.
-    const before = text.slice(0, m.index).trim();
-    const after = text.slice(LITERAL_DECODE_RE.lastIndex).trim();
-    const capture = /^(?:cd[ \t]+[./\w-]+[ \t]*;[ \t]*)?([A-Za-z_]\w*)=\$\($/.exec(before);
-    if (capture) {
-      const consumer = /^\)\s*(?:;|&&)\s*eval\s+(?:"\$(\w+)"|\$(\w+))\s*;?$/.exec(after);
-      if (!consumer || (consumer[1] ?? consumer[2]) !== capture[1]) continue;
-    } else if (before || !/^\|\s*(?:\/bin\/)?(?:ba|da|z|k)?sh\s*;?$/.test(after)) continue;
-    const b64 = m[3]!;
-    const bytes = Buffer.from(b64, 'base64');
-    if (bytes.toString('base64') !== b64) continue;
-    const decoded = bytes.toString('utf8');
-    if (isCleanText(decoded)) out.push(decoded);
-  }
-  return out;
+  // Restrict to a direct pipeline or a named capture immediately evaluated.
+  const start = DECODE_START_RE.exec(text)!;
+  LITERAL_DECODE_RE.lastIndex = start[0].length;
+  const m = LITERAL_DECODE_RE.exec(text);
+  if (!m) return [];
+  const after = text.slice(LITERAL_DECODE_RE.lastIndex).trim();
+  if (start[1] !== undefined) {
+    const consumer = /^\)\s*(?:;|&&)\s*eval\s+(?:"\$(\w+)"|\$(\w+))\s*;?$/.exec(after);
+    if (!consumer || (consumer[1] ?? consumer[2]) !== start[1]) return [];
+  } else if (!/^\|\s*(?:\/bin\/)?(?:ba|da|z|k)?sh\s*;?$/.test(after)) return [];
+  const b64 = m[3]!;
+  const bytes = Buffer.from(b64, 'base64');
+  if (bytes.toString('base64') !== b64) return [];
+  const decoded = bytes.toString('utf8');
+  if (!isCleanText(decoded)) return [];
+  const { length } = b64.replace(/=+$/, '');
+  if (length >= DECODED_LENGTH.least && length <= DECODED_LENGTH.most) return [decoded];
+  if (decoded.trim() !== '') leftOut();
+  return [];
 }
 
 /** Quote-aware statement split on `;`, `&&`, `||`, `|`, `&` and newlines (operators outside quotes only). */
@@ -276,8 +285,7 @@ export interface ScriptWrite { content: string; append: boolean }
 /**
  * #504 B29 / P12: files the same command writes from a literal `echo` /
  * `printf` with a stdout redirect, keyed by path as written (a leading `./`
- * dropped). Only fully literal statements are read: an expansion, a
- * substitution or any other redirect makes the statement unread.
+ * dropped). It reads fully literal statements.
  */
 export function sameCommandScriptWrites(text: string): Map<string, ScriptWrite> {
   const out = new Map<string, ScriptWrite>();
@@ -312,8 +320,9 @@ export function sameCommandScriptWrites(text: string): Map<string, ScriptWrite> 
   return out;
 }
 
-/** Only replay a later literal shell invocation, not the entire command.
- * No replay across pipelines, background jobs, or here documents. */
+/** The later literal shell invocations, in a plain sequence of statements,
+ * that run a file the command wrote. At most nine: one more than a call
+ * judges, so the caller sees that some are left out. */
 export function writtenRuns(text: string): { command: string; writes: Map<string, ScriptWrite> }[] {
   if (!text.includes('>') || text.includes('<<') || /\||&(?!&)/.test(text.replace(/&&/g, ';'))) return [];
   const writes = new Map<string, ScriptWrite>();
@@ -340,7 +349,7 @@ export function writtenRuns(text: string): { command: string; writes: Map<string
       if (seen.has(identity)) continue;
       seen.add(identity);
       runs.push({ command: stmt.trim(), writes: new Map([[key, w]]) });
-      if (runs.length === 8) break;
+      if (runs.length === 9) break;
     } else if (stmt.includes('>')) {
       for (const [key, w] of sameCommandScriptWrites(stmt)) {
         const prev = writes.get(key);
@@ -367,7 +376,7 @@ export function overlayResolver(
   };
 }
 
-/** Pure filters: they read their input as data and run nothing from it (#703 / #190). Not sed, awk, xargs, tee or any interpreter. */
+/** Pure filters treat their input as data (#703 / #190). See `PASSIVE_TOOLS` for related tools. */
 export const PURE_FILTERS: ReadonlySet<string> = new Set(['grep', 'egrep', 'fgrep', 'head', 'tail', 'wc', 'sort', 'uniq', 'cut', 'jq', 'less']);
 
 const SHELLS: ReadonlySet<string> = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'mksh', 'ash']);
@@ -535,7 +544,7 @@ function groupOutputExecuted(text: string, g: Group): boolean {
     for (let i = 1; i < rest.length; i++) {
       const opt = rest[i]!;
       if (opt === '-o' || opt === '-O') { i++; continue; }
-      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(opt)) {
+      if (/^-[A-Za-z]+$/.test(opt) && opt.includes('c')) {
         return i === rest.length - 1 || (i === rest.length - 2 && rest[i + 1] === '--');
       }
       if (!/^-[A-Za-z]+$/.test(opt)) break;
@@ -544,15 +553,59 @@ function groupOutputExecuted(text: string, g: Group): boolean {
   return false;
 }
 
-/** A region of `text` holding an interpreter program: an inline `-c`/`-e` body or a heredoc body. */
-export interface ProgramRegion { start: number; end: number; plane: 'inline' | 'heredoc' }
+/** A region of `text` holding an interpreter program: an inline `-c`/`-e` body or a heredoc body. `hasSink`: it can start a command itself. */
+export interface ProgramRegion { start: number; end: number; plane: 'inline' | 'heredoc'; hasSink?: boolean }
 
-const STRING_LITERAL_RE = /'((?:[^'\\\n]|\\.){1,4096})'|"((?:[^"\\\n]|\\.){1,4096})"|`((?:[^`\\]|\\.){1,4096})`/g;
 const PATH_LIKE_RE = /^(?:~|\.{1,2})?\/[^\s'"`;|&<>]*$|^[\w.-]+\.(?:sh|bash|zsh|ksh|command)$/;
 const shellQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
 
 /** Undo the shell's double-quote escapes on an inline program written inside double quotes. */
 const unescapeDoubleQuoted = (s: string): string => s.replace(/\\(["\\$`])/g, '$1');
+
+/**
+ * The string literals of a program, in order. A literal is not empty, and no
+ * line ends in one unless it stands in backticks. A quote that nothing closes is
+ * passed over. Two passes: one from the end, that finds where a literal opened at
+ * each quote would close, and one that reads them.
+ */
+function stringLiterals(body: string): string[] {
+  /** For each quote in `body`: where the literal it opens closes, or -1. */
+  const closes = new Map<number, number>();
+  // For each kind: the quote that closes a literal read from the next
+  // character, and from the one after it. -1: none does.
+  const quotes = ["'", '"', '`'].map(quote => ({ quote, next: -1, second: -1 }));
+  for (let i = body.length - 1; i >= 0; i--) {
+    const c = body[i]!;
+    for (const q of quotes) {
+      let here = q.next;
+      if (c === q.quote) { closes.set(i, q.next); here = i; }
+      else if (c === '\\') here = /[\n\r\u2028\u2029]/.test(body[i + 1] ?? '') ? -1 : q.second;
+      else if (c === '\n' && q.quote !== '`') here = -1;
+      q.second = q.next;
+      q.next = here;
+    }
+  }
+  const literals: string[] = [];
+  for (let i = 0; i < body.length; i++) {
+    const close = closes.get(i) ?? -1;
+    if (close <= i + 1) continue;
+    literals.push(body.slice(i + 1, close));
+    i = close;
+  }
+  return literals;
+}
+
+/** The string literals of a program as shell lines, plus `sh <path>` for each path-like one. */
+function programLines(body: string): string[] {
+  const lines: string[] = [];
+  for (const raw of stringLiterals(body)) {
+    const literal = raw.replace(/\\n/g, '\n');
+    if (literal.trim() === '') continue;
+    lines.push(literal);
+    if (PATH_LIKE_RE.test(literal)) lines.push(`sh ${shellQuote(literal)}`);
+  }
+  return lines;
+}
 
 /** Where the producer statement of a region ends (the inline program's closing quote, or the heredoc operator). */
 function producerTail(text: string, r: ProgramRegion): number {
@@ -565,13 +618,199 @@ function producerTail(text: string, r: ProgramRegion): number {
 }
 
 /**
+ * Tools that only pass on, format or save what they read, next to the pure
+ * filters above. `plainTool` says with which arguments, and also reads a JSON
+ * formatter (`python3 -m json.tool`) and `sed` with one plain script. Behind
+ * them a text is routed all the same when the call can run what they show or
+ * save; `keptPrograms` decides that.
+ */
+const PASSIVE_TOOLS: ReadonlySet<string> = new Set(['cat', 'tee', 'column']);
+
+/** Builtins and tools that run nothing from a file. Any other command of a call may run a text that the call saved. */
+const QUIET_BUILTINS: ReadonlySet<string> = new Set(['cd', 'echo', 'printf', 'true', ':', 'pwd', 'set', 'export', 'test', '[', 'wait', 'exit', 'umask']);
+const QUIET_TOOLS: ReadonlySet<string> = new Set(['ls', 'mkdir', 'date', 'sleep', 'stat', 'du', 'diff', 'touch']);
+/** Words that change what a later command word means, or where its output goes, or that begin a compound command. */
+const SHELL_CHANGES: ReadonlySet<string> = new Set([
+  'eval', 'source', '.', 'exec', 'alias', 'trap', 'enable', 'hash', 'command', 'builtin', 'coproc', 'function', 'autoload', 'fc', 'time',
+  'if', 'then', 'else', 'elif', 'fi', 'for', 'while', 'until', 'do', 'done', 'case', 'esac', 'select',
+]);
+/** A variable that decides which program, library or startup file is loaded. */
+const LOADER_VARIABLE_RE = /^(?:\w*PATH|IFS|ENV|BASH_ENV|PROMPT_COMMAND|LD_\w+|DYLD_\w+|PYTHON(?:HOME|STARTUP))(?:\+?=|$)/;
+/** A file that something may run later without another command of the call: a script, a hidden or a system file, a hook. */
+const RUNNABLE_NAME_RE = /\.(?:sh|bash|zsh|ksh|command|desktop|service|timer|py\w*|pth|so|pl|pm|rb|ts|[cm]?js)$|(?:^|\/)\.(?!\.?\/)[^/]|^\/(?:etc|proc|sys|dev|boot|lib|usr|bin|sbin|opt)\/|cron|hooks?\//i;
+/** A file name without a variable, a pattern or a quoted special character. */
+const READABLE_NAME_RE = /^[\w./~:%+@,-]+$/;
+const SHOWN_DEVICE_RE = /^\/dev\/(?:null|stdout|stderr|tty)$/;
+
+/** Stands for one program in the text `plainStages` reads, and for a quoted character that is not part of a plain word. */
+const PROGRAM = '\u0001';
+const OPAQUE = '\u0002';
+
+/** One command of a call that `plainStages` can read: its words without quotes, assignments and redirects, and the files it writes. */
+interface Stage { name: string; args: string[]; prefixed: boolean; files: string[]; programs: number }
+
+/** Options only, `-` once for the input, and a number only as the value of an option in `valued`. A number that stands alone can be a file name. */
+function optionsOnly(args: readonly string[], valued: RegExp): boolean {
+  return args.every((a, i) => /^-(?:[^-]|-.)/.test(a) || (a === '-' && args.indexOf(a) === i)
+    || (/^\d+$/.test(a) && valued.test(args[i - 1] ?? '')));
+}
+
+/**
+ * A plain tool: it runs nothing it reads, and `files` gets each file it saves
+ * to. In doubt it is not one.
+ */
+function plainTool({ name, args, prefixed }: Stage, files: string[]): boolean {
+  const tool = /^(?:(?:\/usr(?:\/local)?)?\/bin\/)?([\w.-]+)$/.exec(name)?.[1];
+  if (!tool || prefixed) return false;
+  if (tool === 'tee') {
+    if (args.includes('--')) return false;
+    files.push(...args.filter(a => !a.startsWith('-')));
+    return true;
+  }
+  // A variable among these arguments could name a file that is written.
+  if (/^(?:python[\d.]*|sed|sort|uniq)$/.test(tool) && args.some(a => a.includes('$'))) return false;
+  if (/^python[\d.]*$/.test(tool)) return args[0] === '-m' && args[1] === 'json.tool' && optionsOnly(args.slice(2), /^--indent$/);
+  if (tool === 'sed') {
+    // A line range that is printed or dropped, or one substitution without `e` or `w`.
+    const script = args.filter(a => !/^-[nEr]$/.test(a));
+    return script.length === 1 && /^(?:(?:\d+(?:,\d+)?)?[pdq]|s\/[^/]*\/[^/]*\/[gIp\d]*)$/.test(script[0]!);
+  }
+  if (tool === 'less') return false;
+  if (tool === 'sort') return !args.some(a => /^(?:-\w*o|--[oc])/.test(a));
+  if (tool === 'uniq') return optionsOnly(args, /^(?:-\w*[fsw]|--(?:skip-fields|skip-chars|check-chars))$/);
+  return PASSIVE_TOOLS.has(tool) || PURE_FILTERS.has(tool);
+}
+
+/**
+ * `text` as pipelines of commands, each program of `regions` as one mark.
+ * Null when it is more than a plain list of pipelines: a group, a substitution,
+ * another here-document, a comment, a quote that does not close, or a character
+ * outside ASCII that is not quoted. One pass.
+ */
+function plainStages(text: string, regions: readonly ProgramRegion[]): Stage[][] | null {
+  if (text.includes(PROGRAM) || text.includes(OPAQUE)) return null;
+  const pieces: string[] = [];
+  let at = 0;
+  for (const r of regions) {
+    // The shell runs what is substituted inside a program it expands.
+    const expands = (): boolean => /\$\(|`/.test(text.slice(r.start, r.end));
+    if (r.plane === 'inline') {
+      const quote = text[r.start - 1];
+      if (r.start - 1 < at || (quote !== '"' && quote !== "'") || text[r.end] !== quote || (quote === '"' && expands())) return null;
+      pieces.push(text.slice(at, r.start - 1), PROGRAM);
+      at = r.end + 1;
+    } else {
+      const operator = producerTail(text, r);
+      const m = /^<<(?!<)-?[ \t]*(?:'[\w.-]+'|"[\w.-]+"|([\w.-]+))/.exec(text.slice(operator, r.start));
+      if (operator < at || !m || (m[1] !== undefined && expands())) return null;
+      pieces.push(text.slice(at, operator), PROGRAM, text.slice(operator + m[0].length, r.start));
+      const close = text.indexOf('\n', r.end + 1);
+      at = close < 0 ? text.length : close + 1;
+    }
+  }
+  const rest = pieces.join('') + text.slice(at);
+
+  const plain = (c: string): string => (/[\w./~:%+=@,$-]/.test(c) ? c : OPAQUE);
+  const out: string[] = [];
+  let quote = '';
+  for (let i = 0; i < rest.length; i++) {
+    const c = rest[i]!;
+    if (c === quote) quote = '';
+    else if (quote === '"' && (c === '`' || (c === '$' && rest[i + 1] === '('))) return null;
+    else if (c === '\\' && quote !== "'") {
+      const next = rest[++i];
+      if (next === undefined) return null;
+      if (next !== '\n') out.push(plain(next));
+    } else if (quote) out.push(plain(c));
+    else if (c === "'" || c === '"') {
+      if (rest[i - 1] === '$') return null;
+      quote = c;
+    } else out.push(c);
+  }
+  if (quote) return null;
+  let shell = out.join('').replace(/\$\{\w+\}/g, '$');
+  if (/[(){}`]|<<(?!<)|(?:^|[\s;&|])#|[^\u0001\u0002\t\n -~]/.test(shell.replace(/<<</g, '<'))) return null;
+  shell = shell
+    .replace(/(?:(?<=\s)\d+)?[<>]&(?:\d+-?|-)(?=[\s;&|]|$)/g, ' ')         // one descriptor copied to another
+    .replace(/&>>?|>&|<>|>\||>>/g, '>')
+    .replace(/\|&/g, '|')
+    .replace(/\|\s*\n/g, '|');
+  return shell.split(/\|\||&&|[;&\n]/).map(pipeline => pipeline.split('|').map(command => {
+    const files: string[] = [];
+    const words = command.replace(/(?:(?<=\s)\d+)?(<<<|<|>)\s*([^\s<>]*)/g, (_all, op: string, target: string) => {
+      if (op === '>' && !SHOWN_DEVICE_RE.test(target)) files.push(target);
+      return ' ';
+    }).split(/\s+/).filter(Boolean);
+    let k = 0;
+    while (k < words.length && /^\w+\+?=/.test(words[k]!)) k++;
+    // An assignment before a command is for that command; one that stands alone is for the shell.
+    const args = k < words.length ? words.slice(k + 1) : words;
+    return { name: words[k] ?? '', args, prefixed: k > 0, files, programs: command.split(PROGRAM).length - 1 };
+  }));
+}
+
+/**
+ * The programs whose output only reaches plain tools, in a call that cannot run
+ * it afterwards. Shown text needs a shell that means what it says. Saved text
+ * also needs every other command of the call to be one that runs nothing from a
+ * file, a file that is not itself run by one, and a program that does not both
+ * start commands and name that file. In doubt a program is not here.
+ */
+function keptPrograms(text: string, regions: readonly ProgramRegion[]): ReadonlySet<ProgramRegion> {
+  const kept = new Set<ProgramRegion>();
+  // A module that is named (`python3 -m json.tool`) is a word of the command. A
+  // program that stands inside another one is part of its text.
+  let end = -1;
+  const inOrder = regions.filter(r => r.plane === 'heredoc' || !/-\w*m\s+$/.test(text.slice(Math.max(0, r.start - 40), r.start)))
+    .sort((a, b) => a.start - b.start).filter(r => r.end > end && (end = r.end) > 0);
+  const pipelines = plainStages(text, inOrder);
+  if (!pipelines) return kept;
+  const stages = pipelines.flat();
+  if (stages.reduce((n, s) => n + s.programs, 0) !== inOrder.length) return kept;
+  if (stages.some(s => (s.name !== '' && !/^(?:[\w./~:%+@,-]+|\[)$/.test(s.name)) || SHELL_CHANGES.has(wordBase(s.name))
+    || s.args.some(a => LOADER_VARIABLE_RE.test(a)))) return kept;
+
+  const plain = new Set<Stage>();
+  let others = 0;                                         // commands that may run a file, the programs themselves included
+  const tools: string[] = [];
+  for (const s of stages) {
+    if (s.programs === 0 && plainTool(s, s.files)) plain.add(s);
+    if (s.programs > 0 || !(plain.has(s) || s.name === '' || QUIET_BUILTINS.has(s.name) || QUIET_TOOLS.has(s.name))) others++;
+    else if (s.name !== '' && !QUIET_BUILTINS.has(s.name)) tools.push(wordBase(s.name));
+  }
+  const files = stages.flatMap(s => s.files);
+  const toolNames = new Set(tools);
+  // With one tool nothing starts after the text is saved, so its name does not matter.
+  const canRunSaved = others > 1 || files.some(f => RUNNABLE_NAME_RE.test(f)
+    || (tools.length > 1 && (!READABLE_NAME_RE.test(f) || toolNames.has(wordBase(f)))));
+
+  /** Can the program run the file that its own output goes to? */
+  const runs = (r: ProgramRegion, file: string): boolean => r.hasSink === true
+    && (!READABLE_NAME_RE.test(file) || text.slice(r.start, r.end).includes(wordBase(file)));
+
+  let next = 0;
+  for (const pipeline of pipelines) {
+    for (const [i, s] of pipeline.entries()) {
+      const mine = inOrder.slice(next, next += s.programs);
+      if (mine.length !== 1) continue;
+      const after = pipeline.slice(i + 1);
+      if (after.length > 0 && after.every(t => plain.has(t)) && !pipeline.some(t => t.files.length > 0 && (canRunSaved || t.files.some(f => runs(mine[0]!, f))))) kept.add(mine[0]!);
+    }
+  }
+  return kept;
+}
+
+/**
  * #703: shell surfaces for interpreter programs whose output a shell (or any
  * non-filter consumer) runs. Each routed program contributes its string
- * literals as shell lines, plus `sh <path>` for each path-like literal.
+ * literals as shell lines, plus `sh <path>` for each path-like literal. `whole`
+ * is false when the call has more commands than `text`; no tool is then taken
+ * as passive.
  */
-export function routedProgramSurfaces(text: string, regions: readonly ProgramRegion[]): string[] {
+export function routedProgramSurfaces(text: string, regions: readonly ProgramRegion[], whole = true): string[] {
   if (regions.length === 0 || text.length > BLOCK_SURFACE_MAX_LENGTH) return [];
   const groups = substitutionGroups(text);
+  let kept: ReadonlySet<ProgramRegion> | undefined;
   const out: string[] = [];
   for (const r of regions) {
     if (r.end <= r.start) continue;
@@ -584,18 +823,10 @@ export function routedProgramSurfaces(text: string, regions: readonly ProgramReg
     const routed = pipedIntoNonFilter(pipeline, producerTail(text, r))
       || groups.some(g => g.open < r.start && r.end <= g.close && groupOutputExecuted(text, g)
         && pipedIntoNonFilter(text, producerTail(text, r), true));
-    if (!routed) continue;
+    if (!routed || (whole && (kept ??= keptPrograms(text, regions)).has(r))) continue;
     let body = text.slice(r.start, r.end);
     if (r.plane === 'inline' && text[r.start - 1] === '"') body = unescapeDoubleQuoted(body);
-    const lines: string[] = [];
-    STRING_LITERAL_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = STRING_LITERAL_RE.exec(body)) !== null && lines.length < 128) {
-      const literal = (m[1] ?? m[2] ?? m[3] ?? '').replace(/\\n/g, '\n');
-      if (literal.trim() === '') continue;
-      lines.push(literal);
-      if (PATH_LIKE_RE.test(literal)) lines.push(`sh ${shellQuote(literal)}`);
-    }
+    const lines = programLines(body);
     if (lines.length > 0) out.push(lines.join('\n'));
   }
   return out;

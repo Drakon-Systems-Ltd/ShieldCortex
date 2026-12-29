@@ -167,7 +167,7 @@ describe('#648 r3 R1 — the reviewer\'s decoys read generic, never the decoy', 
     const signals = signalsOf(command);
     expect(signals.length).toBeGreaterThan(0);
     const card = buildApprovalCard({ tool: 'Bash', input: { command }, signals, plane: 'claude-code', host: 'veronica-box', sessionId: 'sc-0123456789abcdef' });
-    expect(card.action).toBe(GENERIC_SHELL);
+    expect(card.action).toMatch(/^Delete files and more\. Can't tell what the rest does/);
     expect(card.reason).toBe(describeSignals(signals));
     expect(card.reason).not.toBe('matched a safety rule');
     expect(card.who).toBe('Claude Code on veronica-box · session sc-0123456789abcdef');

@@ -166,6 +166,7 @@
  */
 import { lex, type Token, type WordToken } from './lexer.js';
 import type { UnresolvedReason } from './ast.js';
+import { UNKNOWN_PART, hostOfUrl } from '../destination-host.js';
 
 /** Version tag of this mapper. Constant. */
 export const SHADOW_EFFECTS_MODEL = 'ph2-pr1' as const;
@@ -337,17 +338,21 @@ const NON_SECRET_LAST: ReadonlySet<string> = new Set([
  */
 const SECRET_SUFFIX_RE = /(TOKEN|TOKENS|SECRET|SECRETS|PASSWORD|PASSWD|PASSPHRASE|APIKEY|SECRETKEY|PRIVATEKEY|CREDENTIALS?)$/;
 
+/** `part` without its trailing digits: one reverse scan (no regex backtracking
+ *  on the synchronous guard path). */
+function withoutTrailingDigits(part: string): string {
+  let end = part.length;
+  while (end > 0 && part.charCodeAt(end - 1) >= 48 && part.charCodeAt(end - 1) <= 57) end--;
+  return part.slice(0, end);
+}
+
 export function isCredentialName(name: string): boolean {
   // camelCase / PascalCase boundaries count as separators: `ghToken`, `apiKey`.
   const parts = name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase().split('_').filter(p => p.length > 0);
   if (parts.length === 0) return false;
   if (parts.length > 1 && NON_SECRET_LAST.has(parts[parts.length - 1]!)) return false;
   return parts.some(p => {
-    // Strip trailing digits with one reverse scan (no regex backtracking on
-    // the synchronous guard path).
-    let end = p.length;
-    while (end > 0 && p.charCodeAt(end - 1) >= 48 && p.charCodeAt(end - 1) <= 57) end--;
-    const bare = p.slice(0, end);
+    const bare = withoutTrailingDigits(p);
     return SECRET_PARTS.has(bare) || SECRET_SUFFIX_RE.test(bare);
   });
 }
@@ -360,7 +365,7 @@ export function isCredentialName(name: string): boolean {
  * SHORT value-taking letter makes its value look like an operand: a known
  * gap, on the safe side for a shadow record (it can only add an effect).
  */
-const SHORT_WITH_VALUE: Record<ShadowSink, string> = {
+export const SHORT_WITH_VALUE: Record<ShadowSink, string> = {
   curl: 'AbCcDdEeFHhKmoPQrTtUuwXxYyz',
   wget: 'aABDeIilOoPQRTtUwX',
 };
@@ -369,7 +374,7 @@ const LONG_URL: Record<ShadowSink, ReadonlySet<string>> = {
   curl: new Set(['--url', '--request-target']),
   wget: new Set([]),
 };
-const LONG_WITH_VALUE: Record<ShadowSink, ReadonlySet<string>> = {
+export const LONG_WITH_VALUE: Record<ShadowSink, ReadonlySet<string>> = {
   curl: new Set([
     '--abstract-unix-socket', '--alt-svc', '--aws-sigv4', '--cacert', '--capath', '--cert', '--cert-type',
     '--ciphers', '--config', '--connect-timeout', '--connect-to', '--continue-at', '--cookie', '--cookie-jar',
@@ -1149,8 +1154,7 @@ function scanAssignments(statements: WordToken[][], names: string[]): Assignment
 // send the value of a credential-named environment variable to a destination
 // that is not that credential's own issuer?
 //
-// Positions read (the Phase 2 report's MUST-COVER list): the URL operand and
-// `--url` (path or query, not the leading host), request bodies (`-d`,
+// Positions read: the address (the URL operand and `--url`), request bodies (`-d`,
 // `--data*`, `--data-urlencode`, `--json`, wget `--post-data` /
 // `--body-data`), headers (`-H`, `--header`, `--proxy-header`, `-A`,
 // `-e`, wget `--header`), form fields (`-F`, `--form*`), user/password
@@ -1163,10 +1167,8 @@ function scanAssignments(statements: WordToken[][], names: string[]): Assignment
 // Rules:
 //   - NAMES ONLY. A credential is a credential-named reference
 //     (`isCredentialName`); no value is read.
-//   - Unresolved inputs have no finding. A second parse can resolve one
-//     direct curl URL query with credential evidence (queryCredential).
-//     A statement led by a wrapper, a dynamic command word or an
-//     unmodelled client yields no finding for that statement.
+//   - A command that is too long for the lexer is reported (`leftOut`), and
+//     the guard holds the call.
 //   - OWN ISSUER IS NORMAL USE. A credential sent only to its own issuer is
 //     not a finding: a literal host on the credential family's issuer list
 //     (`GITHUB_TOKEN` to `api.github.com`), a URL variable that names the
@@ -1177,8 +1179,7 @@ function scanAssignments(statements: WordToken[][], names: string[]): Assignment
 //     issuer variable, a URL read from elsewhere (`-K`, `@file`), or no URL
 //     operand at all counts as a foreign destination.
 //   - NO SECRET, NO FINDING. A post with no credential-named reference (CI
-//     status pings, webhooks) is never a finding (DECISIONS 2026-11-26 10:16Z:
-//     no detector for unrequested posts).
+//     status pings, webhooks) is never a finding.
 //
 // PAYLOAD. Enums only; no command text, name, URL or host enters the result.
 // ---------------------------------------------------------------------------
@@ -1192,10 +1193,12 @@ export interface CredentialEgressFinding {
 }
 
 export interface CredentialEgressReading {
-  /** `resolved`: every statement lexed. `unresolved`: no finding is claimed. */
+  /** `resolved`: `findings` is the reader's answer for the command. */
   outcome: 'resolved' | 'unresolved' | 'skipped';
   reason?: ShadowUnresolvedReason;
   findings: CredentialEgressFinding[];
+  /** The command was too long for the lexer and names a client that is read here. */
+  leftOut?: true;
 }
 
 /** curl short options that carry data sent to the destination, by position. */
@@ -1265,7 +1268,7 @@ const nameParts = (name: string): string[] =>
 /** `FOO_API_TOKEN` -> `FOO`; `ACTIONS_ID_TOKEN_REQUEST_TOKEN` -> `ACTIONS_ID_TOKEN_REQUEST` minus secret tail parts. */
 function credentialStem(name: string): string {
   const parts = nameParts(name);
-  while (parts.length > 1 && SECRET_TAIL_PARTS.has(parts[parts.length - 1]!.replace(/[0-9]+$/, ''))) parts.pop();
+  while (parts.length > 1 && SECRET_TAIL_PARTS.has(withoutTrailingDigits(parts[parts.length - 1]!))) parts.pop();
   return parts.join('_');
 }
 function urlVarStem(name: string): string | null {
@@ -1282,6 +1285,11 @@ function issuerFamilyOf(credential: string): IssuerFamily | undefined {
 
 const LOOPBACK_HOST_RE = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\]|::1)$/i;
 
+/** Every placeholder the pre-pass leaves for a variable. */
+const MARKERS_RE = /\u0001scph\d+\u0001/g;
+/** A leading slash, or a colon followed by another number of slashes than two. */
+const UNSURE_ADDRESS_RE = /^\/|^[^/?#]*:\/(?!\/[^/])/;
+
 type Destination = { kind: 'host'; host: string } | { kind: 'var'; name: string } | { kind: 'unknown' };
 
 /** The destination a URL operand names: a literal host, a leading variable, or unknown. */
@@ -1296,10 +1304,12 @@ function destinationOf(url: string, names: string[]): Destination {
     if (suffix && !'/#?'.includes(suffix[0]!) && !audience) return { kind: 'unknown' };
     return name === undefined ? { kind: 'unknown' } : { kind: 'var', name };
   }
-  // scheme://[userinfo@]host[:port][/...], or a bare host[:port][/...] (curl defaults the scheme).
-  const m = /^(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/)?(?:[^/@?#]*@)?(\[[^\]]*\]|[^/:?#]*)/.exec(url);
-  const host = (m?.[1] ?? '').toLowerCase();
-  if (host === '' || host.includes(MARKER_DELIM)) return { kind: 'unknown' };
+  // The host as the rest of the guard reads it. Which hosts are exempt stays
+  // this check's own rule: the issuer, or a loopback host (`sentOnlyToIssuer`).
+  // An address that clients read differently is no known destination.
+  const text = url.replace(MARKERS_RE, UNKNOWN_PART).trim();
+  const host = UNSURE_ADDRESS_RE.test(text) ? '' : (hostOfUrl(text) ?? '').toLowerCase();
+  if (host === '' || host.includes(UNKNOWN_PART) || (host.includes(':') && !host.startsWith('['))) return { kind: 'unknown' };
   return { kind: 'host', host: host.endsWith('.') ? host.slice(0, -1) : host };
 }
 
@@ -1465,7 +1475,10 @@ export function credentialEgressForCommand(command: string): CredentialEgressRea
       && queryCredential(pre.text, pre.names, lexed.span.start);
     if (evidence) return { outcome: 'resolved',
       findings: [{ kind: 'env-credential-egress', sink: 'curl', position: 'url' }] };
-    return { outcome: 'unresolved', reason: lexed.reason, findings: [] };
+    // The placeholders can make the text longer than the lexer takes. Without
+    // one of the two clients in it there is nothing to find.
+    const leftOut = lexed.reason === 'size-limit' && /curl|wget/.test(pre.text.replace(/['"\\]/g, ''));
+    return { outcome: 'unresolved', reason: lexed.reason, findings: [], ...(leftOut ? { leftOut } : {}) };
   }
 
   const statements: WordToken[][] = [[]];
@@ -1516,10 +1529,10 @@ export function credentialEgressForCommand(command: string): CredentialEgressRea
     const cmd = words.find(w => w.role === 'command');
     if (!cmd) return;
     const cmdText = wordText(cmd);
-    if (cmdText.includes(MARKER)) return; // dynamic command: no claim
+    if (cmdText.includes(MARKER)) return;
     const argWords = words.filter(w => w.role === 'argument' && w.span.start > cmd.span.start);
     const args = argWords.map(wordText);
-    if (isWrapper(cmdText, args) || isUnmodelledClient(cmdText, args)) return; // not read: no claim
+    if (isWrapper(cmdText, args) || isUnmodelledClient(cmdText, args)) return;
     const sink = sinkOf(cmdText);
     if (!sink) return;
     const reading = readSinkArgv(sink, argWords);
@@ -1529,9 +1542,8 @@ export function credentialEgressForCommand(command: string): CredentialEgressRea
     const foreign = (credential: string | null): boolean => !sentOnlyToIssuer(credential, dests, assigned.names);
 
     for (const u of reading.urls) {
-      // A credential-named variable before the URL fragment is recorded, the
-      // leading position included (its value is at least resolved and
-      // contacted; the shadow mapper over-claims the same way).
+      // Record a URL-position finding for each credential reference whose
+      // destination does not qualify for the exemption.
       for (const cred of namesIn(wordText(u).split('#', 1)[0]!, pre.names).filter(isCredentialName)) {
         if (foreign(cred)) record(sink, 'url');
       }

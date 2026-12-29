@@ -17,10 +17,9 @@ import os from 'os';
 
 import { requireFeature } from '../license/gate.js';
 import type { XRayResult } from './types.js';
-import { scanFile } from './file-scanner.js';
-import { scanDirectory } from './dir-scanner.js';
+import { scanDirectory, scanSingleFile } from './dir-scanner.js';
 import { inspectNpmPackage } from './npm-inspector.js';
-import { calculateTrustScore } from './trust-score.js';
+import { readErrorLine, scanSummary } from './coverage.js';
 import { formatXRayReport, formatXRayMarkdown } from './report.js';
 import { toSarif } from './sarif.js';
 import { watchDirectory } from './watch.js';
@@ -29,7 +28,7 @@ import { stringifyJsonTerminalSafe } from '../cli/term-ui.js';
 
 // ── Re-exports ──────────────────────────────────────────────
 
-export type { XRayTarget, XRayFinding, XRayCategory, XRayResult } from './types.js';
+export type { XRayTarget, XRayFinding, XRayCategory, XRayResult, XRayCoverage, XRaySkipReason } from './types.js';
 export { calculateTrustScore } from './trust-score.js';
 export { detectPatterns, detectFilenameDirectives } from './patterns.js';
 export { scanFile } from './file-scanner.js';
@@ -164,17 +163,7 @@ export async function handleXRayCommand(args: string[]): Promise<void> {
       result = await scanDirectory(resolved, deep);
     } else if (stat.isFile()) {
       targetType = 'file';
-      const findings = await scanFile(resolved, deep);
-      const { score, riskLevel } = calculateTrustScore(findings);
-      result = {
-        target: resolved,
-        trustScore: score,
-        riskLevel,
-        findings,
-        filesScanned: 1,
-        scannedAt: new Date(),
-        deepScan: deep,
-      };
+      result = await scanSingleFile(resolved, deep);
     } else {
       console.error(`Target is not a file or directory: ${resolved}`);
       process.exit(1);
@@ -195,9 +184,7 @@ export async function handleXRayCommand(args: string[]): Promise<void> {
     filesScanned: result.filesScanned,
     findingCount: result.findings.length,
     scannedAt: result.scannedAt.toISOString(),
-    summary: result.findings.length === 0
-      ? 'No findings detected'
-      : `${result.findings.length} findings across ${result.filesScanned} files`,
+    summary: scanSummary(result),
   });
 
   // Output
@@ -213,8 +200,14 @@ export async function handleXRayCommand(args: string[]): Promise<void> {
     console.log(formatXRayReport(result));
   }
 
-  // CI/CD gate: exit 1 if risk level meets or exceeds threshold
+  // CI/CD gate: exit 1 if risk level meets or exceeds threshold, or if a file
+  // that a check depends on could not be read. Standard output is the report's.
   if (ciMode) {
+    const readErrors = readErrorLine(result.coverage);
+    if (readErrors) {
+      console.error(readErrors);
+      process.exit(1);
+    }
     const levels: Record<string, number> = { SAFE: 0, LOW: 1, MEDIUM: 2, HIGH: 3, CRITICAL: 4 };
     const resultLevel = levels[result.riskLevel] ?? 0;
     const thresholdLevel = levels[ciThreshold] ?? 3;

@@ -162,7 +162,7 @@ export function clearQueryEmbeddingCache(): void {
  */
 export async function findSimilarMemories(
   query: string,
-  memories: Array<{ id: number; title: string; content: string }>,
+  memories: Array<{ id: number }>,
   topK: number = 10,
   queryEmbedding?: Float32Array | null,
 ): Promise<Array<{ id: number; score: number }>> {

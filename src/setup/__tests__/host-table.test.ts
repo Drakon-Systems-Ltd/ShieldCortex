@@ -145,7 +145,7 @@ describe('host table', () => {
       claudeWired: false,
       openclaw: 'observe-only',
     };
-    const lines = formatHostTable(table, '5.4.0', planes);
+    const lines = formatHostTable(table, '5.4.0', planes, { verbose: true });
     const text = lines.join('\n');
     expect(text).toContain('Guard off');
     expect(text).toMatch(/OpenClaw.*observe-only/);
@@ -176,7 +176,7 @@ describe('host table', () => {
       openclaw: 'unknown',
     };
     expect(guardHeadlineFromPlanes(planes)).toBe('advisory');
-    const text = formatHostTable(scanHostTable(h), '5.10.7', planes).join('\n');
+    const text = formatHostTable(scanHostTable(h), '5.10.7', planes, { verbose: true }).join('\n');
     expect(text).toContain('Guard advisory');
     expect(text).not.toContain('Guard off');
     expect(text).toMatch(/Claude Code.*advisory/);

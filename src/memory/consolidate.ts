@@ -12,7 +12,7 @@ import type Database from 'better-sqlite3';
 import { getDatabase, withTransaction } from '../database/init.js';
 import { resolveMemoryConfig } from './config.js';
 import { expireQuarantineItems } from '../defence/quarantine/auto-expire.js';
-import { guardReadRows } from '../defence/trust/read-guard.js';
+import { guardReadBySensitivity, guardReadRows } from '../defence/trust/read-guard.js';
 import type { DefenceSource, MemoryAdmission } from '../defence/types.js';
 import {
   Memory,
@@ -45,6 +45,7 @@ import {
   linkContradictions,
 } from './contradiction.js';
 import { jaccardSimilarity } from './similarity.js';
+import { isJsonButNoListOrText, storedTagsForMerge } from './stored-tags.js';
 import { hasRedactionToken, redactForPersistence } from '../defence/sensitivity/pii.js';
 
 /**
@@ -392,9 +393,8 @@ export function findDuplicateMemoryPairs(options?: {
 function mergeCurrentTags(keptRow: Record<string, unknown>, removedRow: Record<string, unknown>): string[] {
   // Pair snapshots predate earlier merges in this pass. Both rows may have
   // already absorbed tags that must survive even if their owner is now removed.
-  return redactForPersistence({
-    tags: [...new Set([...rowToMemory(keptRow).tags, ...rowToMemory(removedRow).tags])],
-  }).fields.tags;
+  const tags = storedTagsForMerge(keptRow.tags, removedRow.tags);
+  return tags.toStore(redactForPersistence({ tags: tags.seen }).fields.tags);
 }
 
 /**
@@ -419,6 +419,8 @@ function mergeCurrentTags(keptRow: Record<string, unknown>, removedRow: Record<s
  *     (re-measured vs the kept row) ≥ 0.85 → DELETE; below → DOWNVOTE (reversible).
  *   - Tags are unioned onto the kept row (metadata only, non-lossy). The kept
  *     content and salience are untouched.
+ *   - A pair is left alone when the tags of one are JSON but neither a list nor
+ *     text (isJsonButNoListOrText), also in a dry run. Neither row changes.
  *
  * Defence re-scan removed (B11): the old re-scan existed ONLY to validate the
  * SYNTHESIZED concatenated merged body before persisting it (two individually-
@@ -441,7 +443,7 @@ export function deduplicateMemories(options?: { dryRun?: boolean }): {
 } {
   const dryRun = options?.dryRun ?? false;
 
-  return withTransaction(() => {
+  const pass = () => {
     const db = getDatabase();
     const pairs: Array<{ kept: number; removed: number; similarity: string }> = [];
     const disposed = new Set<number>();
@@ -460,6 +462,7 @@ export function deduplicateMemories(options?: { dryRun?: boolean }): {
       const rowA = rawRow(pair.memoryA.id);
       const rowB = rawRow(pair.memoryB.id);
       if (!rowA || !rowB) continue; // already gone (e.g. deleted earlier this pass)
+      if (isJsonButNoListOrText(rowA.tags) || isJsonButNoListOrText(rowB.tags)) continue;
 
       // KEEP the higher-effective-salience member (tie → keep A, the older row
       // by findDuplicateMemoryPairs' created_at ASC ordering).
@@ -491,7 +494,10 @@ export function deduplicateMemories(options?: { dryRun?: boolean }): {
     }
 
     return { merged: pairs.length, pairs };
-  });
+  };
+  // A dry run writes nothing. withTransaction would also write a pending
+  // lost-coverage note to the audit ledger.
+  return dryRun ? getDatabase().transaction(pass)() : withTransaction(pass);
 }
 
 /**
@@ -924,15 +930,7 @@ export function mergeSimilarMemories(
         // Merge tags onto the kept row (union — metadata only, non-lossy) and
         // accumulate the losers' access counts so reinforcement history isn't
         // lost. The kept content and salience stay exactly as they were.
-        const allTags = new Set<string>();
-        for (const m of clusterMems) {
-          try {
-            const tags = JSON.parse((m.tags as string) || '[]') as string[];
-            for (const t of tags) allTags.add(t);
-          } catch {
-            // skip invalid tags
-          }
-        }
+        const allTags = storedTagsForMerge(...clusterMems.map((m) => m.tags));
         const totalAccessCount = clusterMems.reduce(
           (sum, m) => sum + ((m.access_count as number) || 0),
           0
@@ -948,7 +946,7 @@ export function mergeSimilarMemories(
               access_count = ?
           WHERE id = ?
         `).run(
-          JSON.stringify(redactForPersistence({ tags: [...allTags] }).fields.tags),
+          JSON.stringify(allTags.toStore(redactForPersistence({ tags: allTags.seen }).fields.tags)),
           totalAccessCount,
           kept.id as number
         );
@@ -983,6 +981,10 @@ export function mergeSimilarMemories(
 /**
  * Generate a context summary for session start
  * Provides a high-level view of relevant memories
+ *
+ * The summary is shared context: only memories that `guardReadBySensitivity`
+ * lets through get an access count. Callers that show it as shared context apply
+ * the same guard; the dashboard shows the same rows and redacts them.
  */
 export async function generateContextSummary(
   project?: string,
@@ -998,7 +1000,7 @@ export async function generateContextSummary(
     category: 'architecture',
     minSalience: 0.6,
     limit: 5,
-  }, config)).map(r => r.memory);
+  }, config, undefined, undefined, guardReadBySensitivity)).map(r => r.memory);
 
   // Get active patterns
   const activePatterns = (await searchMemories({
@@ -1007,7 +1009,7 @@ export async function generateContextSummary(
     category: 'pattern',
     minSalience: 0.5,
     limit: 5,
-  }, config)).map(r => r.memory);
+  }, config, undefined, undefined, guardReadBySensitivity)).map(r => r.memory);
 
   // Get pending items
   const pendingItems = (await searchMemories({
@@ -1015,7 +1017,7 @@ export async function generateContextSummary(
     project,
     category: 'todo',
     limit: 10,
-  }, config)).map(r => r.memory);
+  }, config, undefined, undefined, guardReadBySensitivity)).map(r => r.memory);
 
   return {
     project,
@@ -1128,7 +1130,8 @@ export function endSession(
 
 /**
  * Get suggested context for the current query
- * Returns memories that might be relevant to what the user is working on
+ * Returns memories that might be relevant to what the user is working on.
+ * Access counts as in `generateContextSummary`.
  */
 export async function getSuggestedContext(
   currentContext: string,
@@ -1142,7 +1145,7 @@ export async function getSuggestedContext(
     minSalience: 0.4,
     limit,
     includeDecayed: false,
-  });
+  }, undefined, undefined, undefined, guardReadBySensitivity);
 
   return results.map(r => r.memory);
 }
@@ -1388,6 +1391,9 @@ export interface DreamModeResult {
  * survives is consistent across all three dedup sites. Effective salience also
  * discriminates where the pair's raw `recommendedKeepId` (raw salience + recency)
  * ties at 1.0.
+ *
+ * Like deduplicateMemories, this leaves a pair alone when the tags of one are JSON
+ * but neither a list nor text (isJsonButNoListOrText).
  */
 export function consolidateMemories(): DreamModeResult {
   // Wrap the dedup delete loop in a transaction for atomicity: previously each
@@ -1420,6 +1426,7 @@ export function consolidateMemories(): DreamModeResult {
         const rowA = rawRow(memA.id);
         const rowB = rawRow(memB.id);
         if (!rowA || !rowB) continue; // already gone (deleted earlier this pass)
+        if (isJsonButNoListOrText(rowA.tags) || isJsonButNoListOrText(rowB.tags)) continue;
 
         // Tie → keep A (the older row by findDuplicateMemoryPairs' created_at ASC).
         const keepA = effectiveSalienceOfRow(rowA) >= effectiveSalienceOfRow(rowB);

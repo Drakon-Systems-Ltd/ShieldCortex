@@ -86,6 +86,7 @@ const baseEntry = {
   anomaly_score: 0.9,
   firewall_result: 'QUARANTINE',
   project: 'proj-a',
+  memories: [],
 };
 
 const originalPIIFlag = process.env.SHIELDCORTEX_PII_REDACTION;

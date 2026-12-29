@@ -385,7 +385,7 @@ describe('#651 r2 — HOSTS legend matches the configuration that produced the r
     // #922: the header doctor prints carries the posture row's verdict.
     const planes = readHostGatePlanesWithPosture(home);
     const table = scanHostTable(home, { openclawBinaryPresent: () => true });
-    return formatHostTable(table, '0.0.0', planes).join('\n');
+    return formatHostTable(table, '0.0.0', planes, { verbose: true }).join('\n');
   }
 
   it.each([

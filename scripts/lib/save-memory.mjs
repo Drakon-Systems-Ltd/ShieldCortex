@@ -225,6 +225,9 @@ export async function saveAutoExtractedMemory(db, memory, project, opts = {}) {
     return;
   }
 
+  // Read once: the scan and the held row below get the same exclusion value.
+  const cloudExcluded = Boolean(memory.cloudExcluded);
+
   let result;
   try {
     result = defence.runDefencePipeline(memory.content, memory.title, source, undefined, project ?? undefined, {
@@ -232,6 +235,8 @@ export async function saveAutoExtractedMemory(db, memory, project, opts = {}) {
       // SCN-010: this is a memory admission. The pipeline applies the same
       // screen under the hook's own label (an older dist ignores it).
       memoryAdmission: 'auto_capture',
+      // New text that belongs to no stored memory. Excluded text is not sent.
+      quarantineSync: cloudExcluded ? { mayBeSent: false } : { mayBeSent: true, memories: [] },
     });
   } catch (err) {
     const msg = err && typeof err === 'object' && 'message' in err ? String(err.message) : String(err);
@@ -290,7 +295,7 @@ export async function saveAutoExtractedMemory(db, memory, project, opts = {}) {
   const quarantineDb = (typeof _getDatabase === 'function' && defence.isDatabaseInitialized && defence.isDatabaseInitialized())
     ? _getDatabase()
     : db;
-  insertQuarantineRow(quarantineDb, memory, project, source, result);
+  insertQuarantineRow(quarantineDb, memory, project, source, result, defence.newTextMarker, cloudExcluded);
   process.stderr.write(`[shieldcortex save-memory] ${disposition.firewallResult.toLowerCase()} (held): ${memory.title} — ${disposition.reason}\n`);
 }
 
@@ -591,16 +596,18 @@ function insertMemoryRow(db, memory, project, sourceIdentifier, trustScore, sens
   }
 }
 
-function insertQuarantineRow(db, memory, project, source, result) {
+function insertQuarantineRow(db, memory, project, source, result, newTextMarker, cloudExcluded) {
   // Mirrors the canonical SQL used by src/memory/store.ts:quarantineMemory
   // so QUARANTINE decisions from any path produce schema-identical rows.
   const firewallResult = result.firewall.result === 'ALLOW' ? 'BLOCK' : result.firewall.result;
+  // The audit id is NULL when the audit row was not written.
+  const auditId = result.auditId > 0 ? result.auditId : null;
   db.prepare(`
     INSERT INTO quarantine (
       original_title, original_content, project,
       source_type, source_identifier, reason,
-      threat_indicators, anomaly_score, firewall_result, audit_id, status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+      threat_indicators, anomaly_score, firewall_result, audit_id, reviewed_by, status
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
   `).run(
     memory.title,
     memory.content,
@@ -611,7 +618,9 @@ function insertQuarantineRow(db, memory, project, source, result) {
     JSON.stringify(result.firewall.threatIndicators),
     result.firewall.anomalyScore,
     firewallResult,
-    result.auditId ?? null,
+    auditId,
+    // New text that is not excluded gets the marker. The bulk sync does not send a row without it.
+    typeof newTextMarker === 'function' ? newTextMarker(auditId, cloudExcluded) : null,
   );
 }
 
@@ -1276,6 +1285,10 @@ async function loadDefenceModules(db) {
     // module loader (Jest: "module not been linked"), which would silently
     // disable the screen. Sequential costs nothing once the graph is linked.
     const directiveMod = await import(directiveUrl).catch(() => ({}));
+    // The marker of a held row with new text, imported in turn for the same reason.
+    const markerMod = await import(
+      pathToFileURL(resolve(distRoot, 'defence', 'quarantine', 'new-text-marker.js')).href
+    ).catch(() => ({}));
 
     if (typeof pipelineMod.runDefencePipeline !== 'function') return null;
     if (typeof initMod.initDatabase !== 'function') return null;
@@ -1294,6 +1307,7 @@ async function loadDefenceModules(db) {
           ? directiveMod.detectMemoryDirective
           : null,
       redactForPersistence: typeof piiMod.redactForPersistence === 'function' ? piiMod.redactForPersistence : null,
+      newTextMarker: typeof markerMod.newTextMarker === 'function' ? markerMod.newTextMarker : null,
       initDatabase: initMod.initDatabase,
       isDatabaseInitialized: initMod.isDatabaseInitialized,
       getDatabase: initMod.getDatabase,

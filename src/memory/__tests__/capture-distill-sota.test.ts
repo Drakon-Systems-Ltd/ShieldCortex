@@ -146,6 +146,43 @@ describe('extractCaptureMemories', () => {
     expect(r.memories).toEqual([]);
   });
 
+  it('names an answer that is not valid JSON without quoting it', async () => {
+    const lines: string[] = [];
+    const r = await extractCaptureMemories(transcript, {
+      mode: 'distill',
+      env: { OPENAI_API_KEY: 'sk-test', SHIELDCORTEX_DISTILL_OAUTH: '0' },
+      config: {},
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ choices: [{ message: { content: '{"memories":[zanzibar7731 {"title":"T"}]} and more' } }] }),
+      }),
+      regexExtract: () => [],
+      log: (line: string) => { lines.push(line); },
+    });
+    expect(lines).toEqual(['[capture-distill] skip: invalid-json']);
+    expect(r).toEqual({ memories: [], path: 'skip', reason: 'invalid-json' });
+  });
+
+  it.each<[string, Record<string, string>]>([
+    ['openai', { OPENAI_API_KEY: 'sk-test' }],
+    ['anthropic', { ANTHROPIC_API_KEY: 'sk-ant-test' }],
+  ])('names a response body that is not valid JSON without quoting it: %s', async (_label, key) => {
+    const lines: string[] = [];
+    const run = (json: () => Promise<unknown>) => extractCaptureMemories(transcript, {
+      mode: 'distill',
+      env: { ...key, SHIELDCORTEX_DISTILL_OAUTH: '0' },
+      config: {},
+      fetchImpl: async () => ({ ok: true, status: 200, json }),
+      regexExtract: () => [],
+      log: (line: string) => { lines.push(line); },
+    });
+    await run(async () => JSON.parse('zanzibar7731 is no JSON'));
+    // Another failure while the body is read keeps its own name.
+    await run(async () => { throw Object.assign(new Error('aborted'), { name: 'AbortError' }); });
+    expect(lines).toEqual(['[capture-distill] skip: invalid-json', '[capture-distill] skip: timeout']);
+  });
+
   it('distills via mock openai response', async () => {
     const fetchImpl = async () => ({
       ok: true,

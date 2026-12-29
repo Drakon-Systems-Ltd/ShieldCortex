@@ -3,10 +3,11 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
+import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import {
   readDecisionsLedger,
   acquireOrRefreshLease,
+  listLeases,
   releaseLease,
   evaluateToolCallLease,
   isHolderPidAlive,
@@ -210,6 +211,68 @@ describe('acquire / refresh / release / crash recovery', () => {
     writeFileSync(join(dir, 'leases', 'leases.json'), '{ not json');
     const r = acquireOrRefreshLease({ dir, scope: 'install', self: 'session-a', nowMs: NOW });
     expect(r.acquired).toBe(true);
+  });
+});
+
+describe('lease timestamps with a live holder', () => {
+  const ttlMs = 1000;
+  const deadline = NOW + ttlMs;
+  const original = { holder: 'session-a', acquiredAtMs: NOW, expiresAtMs: deadline };
+
+  beforeEach(() => { jest.useFakeTimers({ now: NOW }); });
+  afterEach(() => { jest.useRealTimers(); });
+
+  function acquire(self: string, scope: 'install' | 'fleet-broadcast' = 'install') {
+    return acquireOrRefreshLease({ dir, scope, self, nowMs: Date.now(), ttlMs, holderPid: process.pid });
+  }
+
+  it('reads and activity on another scope leave the original deadline in force', () => {
+    expect(acquire('session-a')).toMatchObject({ acquired: true, record: original });
+    expect(listLeases(dir).install).toMatchObject(original);
+
+    for (const instant of [NOW + 100, NOW + 200]) {
+      jest.setSystemTime(instant);
+      expect(listLeases(dir).install).toMatchObject(original);
+    }
+    jest.setSystemTime(NOW + 500);
+    expect(acquire('session-a', 'fleet-broadcast').acquired).toBe(true);
+    expect(listLeases(dir).install).toMatchObject(original);
+
+    for (const instant of [deadline - 1, deadline]) {
+      jest.setSystemTime(instant);
+      expect(listLeases(dir).install).toMatchObject(original);
+      expect(acquire('session-b')).toMatchObject({ acquired: false, record: original });
+    }
+
+    jest.setSystemTime(deadline + 1);
+    // The expired row is still visible until the competing acquire replaces it.
+    expect(listLeases(dir).install).toMatchObject(original);
+    const replacement = { holder: 'session-b', acquiredAtMs: deadline + 1, expiresAtMs: deadline + 1 + ttlMs };
+    expect(acquire('session-b')).toMatchObject({ acquired: true, record: replacement });
+    expect(listLeases(dir).install).toMatchObject(replacement);
+  });
+
+  it('explicit refresh keeps the acquisition time and moves expiry to one TTL after refresh', () => {
+    expect(acquire('session-a')).toMatchObject({ acquired: true, record: original });
+    expect(listLeases(dir).install).toMatchObject(original);
+
+    const refreshTime = NOW + 500;
+    const renewedDeadline = refreshTime + ttlMs;
+    const renewed = { ...original, expiresAtMs: renewedDeadline };
+    jest.setSystemTime(refreshTime);
+    expect(acquire('session-a')).toMatchObject({ acquired: true, record: renewed });
+    expect(listLeases(dir).install).toMatchObject(renewed);
+
+    jest.setSystemTime(deadline + 1);
+    expect(listLeases(dir).install).toMatchObject(renewed);
+    expect(acquire('session-b')).toMatchObject({ acquired: false, record: renewed });
+
+    const takeover = renewedDeadline + 1;
+    jest.setSystemTime(takeover);
+    expect(listLeases(dir).install).toMatchObject(renewed);
+    const replacement = { holder: 'session-b', acquiredAtMs: takeover, expiresAtMs: takeover + ttlMs };
+    expect(acquire('session-b')).toMatchObject({ acquired: true, record: replacement });
+    expect(listLeases(dir).install).toMatchObject(replacement);
   });
 });
 

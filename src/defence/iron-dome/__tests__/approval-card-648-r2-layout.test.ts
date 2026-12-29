@@ -49,10 +49,10 @@ describe('#648 r2 S6 — clipping keeps the head and the tail, and the markers a
     expect(action).toContain('(+2 more steps)');
     const who = 'w'.repeat(70);
     const reason = 'r'.repeat(58);
-    // Long WHY and WHO leave the action 80 of the 256 characters.
+    // Long WHY and WHO leave the action part of the 256 characters; WHO gives way first (#875).
     const [what] = formatApprovalCardLines({ action, reason, who }, { expiresInMs: 600_000 });
-    expect(action.length).toBeGreaterThan(80);
-    expect(what.length).toBeLessThanOrEqual(80);
+    expect(action.length).toBeGreaterThan(120);
+    expect(what.length).toBeLessThanOrEqual(120);
     expect(what.startsWith('Delete a folder')).toBe(true);
     expect(what).toContain(', as administrator (sudo)');
     expect(what.endsWith('(+2 more steps)')).toBe(true);

@@ -10,6 +10,7 @@ import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import { getDatabase } from '../database/init.js';
 import { getCloudConfig, getDeviceId, getDeviceName, updateLastSyncAt } from './config.js';
+import { isMemoryStoredLocally, recordToSend } from './delete-notice.js';
 
 export interface SyncEntry {
   source_type: string;
@@ -44,9 +45,19 @@ export interface QuarantineSyncEntry {
   timestamp: string;
 }
 
+/**
+ * In the queue envelope of every quarantine row this version stores. It says
+ * that the entry passed the check of the stored values. It stands beside the
+ * entry, so it is never part of a request.
+ */
+const QUARANTINE_CHECK = 'stored-values';
+
+/** Why a quarantine row without {@link QUARANTINE_CHECK} is finished without a request. */
+const CLOSED_WITHOUT_REQUEST = 'Not sent: queued by an earlier version';
+
 type QueuePayload =
   | { kind: 'audit'; entry: SyncEntry }
-  | { kind: 'quarantine'; entry: QuarantineSyncEntry }
+  | { kind: 'quarantine'; check: typeof QUARANTINE_CHECK; entry: QuarantineSyncEntry }
   | { kind: 'graph'; entry: Record<string, unknown> }
   | {
       kind: 'memory';
@@ -168,17 +179,25 @@ export function claimRetryBatch(limit: number, nowIso = new Date().toISOString()
   return claimed;
 }
 
+/**
+ * The status a row has while it is claimed. A failed row that is claimed (a
+ * delete notice, or a quarantine row of an earlier version) stays failed until
+ * its outcome is known.
+ */
+type ClaimedStatus = 'pending' | 'failed';
+
 /** Completion/failure updates must still hold the active claim token. */
 function updateIfClaimed(
   id: number,
   leaseToken: string,
+  claimedAs: ClaimedStatus,
   sql: string,
   ...params: unknown[]
 ): boolean {
   const db = getDatabase();
   // sql should end with WHERE id = ? — we append claim predicates
-  const full = `${sql} AND lease_token = ? AND status = 'pending'`;
-  const info = db.prepare(full).run(...params, id, leaseToken);
+  const full = `${sql} AND lease_token = ? AND status = ?`;
+  const info = db.prepare(full).run(...params, id, leaseToken, claimedAs);
   return info.changes === 1;
 }
 
@@ -196,7 +215,7 @@ export function enqueueFailedSync(entry: SyncEntry): void {
  * Enqueue a failed quarantine sync entry for later retry.
  */
 export function enqueueFailedQuarantineSync(entry: QuarantineSyncEntry): void {
-  enqueuePayload({ kind: 'quarantine', entry });
+  enqueuePayload({ kind: 'quarantine', check: QUARANTINE_CHECK, entry });
 }
 
 /**
@@ -436,7 +455,7 @@ function buildRetryRequest(payloadText: string): { path: string; body: string } 
           device_name: payload.entry.device_name,
           platform: payload.entry.platform,
         },
-        memories: [payload.entry.record],
+        memories: [recordToSend(payload.entry.record)],
       }),
     };
   }
@@ -456,6 +475,92 @@ function buildRetryRequest(payloadText: string): { path: string; body: string } 
   }
 
   throw new Error('Unsupported sync queue payload');
+}
+
+/** External id of the memory a queued delete notice is about; null for any other payload. */
+function deleteNoticeTarget(payloadText: string): string | null {
+  const parsed = JSON.parse(payloadText) as {
+    kind?: unknown;
+    entry?: { record?: { deleted_at?: unknown; external_id?: unknown } | null } | null;
+  } | null;
+  const record = parsed?.kind === 'memory' ? parsed.entry?.record : null;
+  if (!record || typeof record.deleted_at !== 'string' || !record.deleted_at) return null;
+  return typeof record.external_id === 'string' ? record.external_id : null;
+}
+
+/**
+ * The payload to store with a final refusal: a delete notice keeps the record that
+ * was sent; null leaves the stored payload.
+ */
+function payloadAfterRefusal(payloadText: string): string | null {
+  const parsed = JSON.parse(payloadText) as { kind?: unknown; entry?: { record?: object | null } | null } | null;
+  const stored = parsed?.kind === 'memory' ? parsed.entry?.record : null;
+  const record = stored ? recordToSend(stored) : stored;
+  if (record === stored) return null;
+  return JSON.stringify({ ...parsed, entry: { ...parsed?.entry, record } });
+}
+
+/**
+ * SQL candidate condition: a delete notice that failed with exactly `HTTP 400` and has an
+ * empty title, so that another attempt is still to come or on its way. After a final
+ * refusal of that attempt the row keeps the record that was sent and does not match.
+ *
+ * This only finds candidates. Whether one is sent is decided by isUntriedNotice on
+ * the parsed payload; a row that fails that check gets the error NOT_A_NOTICE.
+ *
+ * Always 0 or 1, never NULL, because the purge negates it. The CASE keeps
+ * json_extract away from malformed JSON, on which it raises.
+ */
+const UNTRIED_FAILED_NOTICE = `COALESCE(
+  CASE WHEN status = 'failed' AND last_error = 'HTTP 400' AND json_valid(payload) THEN
+    json_extract(payload, '$.kind') = 'memory'
+    AND json_type(payload, '$.entry.record.deleted_at') = 'text'
+    AND json_extract(payload, '$.entry.record.deleted_at') <> ''
+    AND json_extract(payload, '$.entry.record.title') = ''
+    AND json_type(payload, '$.entry.record.external_id') = 'text'
+    AND trim(json_extract(payload, '$.entry.record.external_id'), char(9, 10, 11, 12, 13, 32)) <> ''
+  ELSE 0 END, 0)`;
+
+/**
+ * Error of a candidate that is no usable delete notice when parsed. A permanent
+ * 4xx text, so that resurrectTransientFailures leaves the row failed.
+ */
+const NOT_A_NOTICE = 'HTTP 400 (not a delete notice)';
+
+/** Whether the payload, as JSON.parse reads it, is a delete notice with an empty title and an id. */
+function isUntriedNotice(payloadText: string): boolean {
+  try {
+    const parsed = JSON.parse(payloadText) as { entry?: { record?: { title?: unknown } | null } | null } | null;
+    return parsed?.entry?.record?.title === '' && Boolean(deleteNoticeTarget(payloadText)?.trim());
+  } catch {
+    return false;
+  }
+}
+
+/** SQL condition for a failed quarantine row of an earlier version. Always 0 or 1, like the one above. */
+const EARLIER_FAILED_QUARANTINE = `COALESCE(
+  CASE WHEN status = 'failed' AND json_valid(payload) THEN
+    json_extract(payload, '$.kind') = 'quarantine'
+    AND json_extract(payload, '$.check') IS NOT '${QUARANTINE_CHECK}'
+  ELSE 0 END, 0)`;
+
+/** Whether the payload is a quarantine item that an earlier version stored. */
+function isEarlierQuarantineRow(payloadText: string): boolean {
+  if (getPayloadKind(payloadText) !== 'quarantine') return false;
+  return (JSON.parse(payloadText) as { check?: unknown }).check !== QUARANTINE_CHECK;
+}
+
+/** Finish a claimed row without a request. The row and its payload stay until the age clean-up. */
+function closeWithoutRequest(row: SyncQueueClaim, claimedAs: ClaimedStatus): void {
+  updateIfClaimed(
+    row.id,
+    row.leaseToken,
+    claimedAs,
+    `UPDATE sync_queue SET status = 'synced', synced_at = NULL, last_error = ?,
+        lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL
+     WHERE id = ?`,
+    CLOSED_WITHOUT_REQUEST,
+  );
 }
 
 /** Cap on transient backoff. A single offline laptop shouldn't wait more than
@@ -602,20 +707,67 @@ export interface ProcessRetryOptions {
  * on still holding the claim token.
  */
 
-/** #408 — permanent fail only if claim still held; clears lease. */
+/**
+ * Claim one failed delete notice for another attempt, or one failed quarantine row of
+ * an earlier version to close it; null when there is none or when a free pending row
+ * is due. Only the lease changes: the row stays failed, with its age, error and payload.
+ */
+function claimFailedRow(): SyncQueueClaim | null {
+  const db = getDatabase();
+  const free = `(lease_expires_at IS NULL OR lease_expires_at = '' OR lease_expires_at <= ?)`;
+  const due = db.prepare(`
+    SELECT 1 FROM sync_queue WHERE status = 'pending' AND next_retry_at <= ? AND ${free} LIMIT 1
+  `);
+  const pick = db.prepare(`
+    SELECT id, payload, attempts
+    FROM sync_queue
+    WHERE status = 'failed' AND (${UNTRIED_FAILED_NOTICE} OR ${EARLIER_FAILED_QUARANTINE}) AND ${free}
+    ORDER BY id ASC
+    LIMIT 1
+  `);
+  // Look first without a transaction, so that this claim takes no write lock when
+  // there is no candidate.
+  if (!pick.get(new Date().toISOString())) return null;
+
+  // IMMEDIATE holds the write lock from the first question to the commit, and it
+  // throws when the commit fails.
+  return db.transaction((): SyncQueueClaim | null => {
+    const nowIso = new Date().toISOString();
+    if (due.get(nowIso, nowIso)) return null;
+    const row = pick.get(nowIso) as { id: number; payload: string; attempts: number } | undefined;
+    if (!row) return null;
+    const claim: SyncQueueClaim = {
+      ...row,
+      leaseToken: mintLeaseToken(),
+      leaseOwner: workerIdentity(),
+      leaseExpiresAt: new Date(Date.now() + SYNC_QUEUE_LEASE_MS).toISOString(),
+    };
+    db.prepare(`
+      UPDATE sync_queue SET lease_owner = ?, lease_token = ?, lease_expires_at = ? WHERE id = ?
+    `).run(claim.leaseOwner, claim.leaseToken, claim.leaseExpiresAt, row.id);
+    return claim;
+  }).immediate();
+}
+
+/**
+ * #408 — permanent fail only if claim still held; clears lease.
+ * `payload` replaces the stored payload when given.
+ */
 function markPermanentlyFailedClaimed(
   id: number,
   leaseToken: string,
+  claimedAs: ClaimedStatus,
   attempts: number,
   error: string,
+  payload: string | null,
 ): boolean {
   const db = getDatabase();
   const info = db.prepare(`
     UPDATE sync_queue
-    SET status = 'failed', attempts = ?, last_error = ?,
+    SET status = 'failed', attempts = ?, last_error = ?, payload = COALESCE(?, payload),
         lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL
-    WHERE id = ? AND lease_token = ? AND status = 'pending'
-  `).run(attempts, error, id, leaseToken);
+    WHERE id = ? AND lease_token = ? AND status = ?
+  `).run(attempts, error, payload, id, leaseToken, claimedAs);
   return info.changes === 1;
 }
 
@@ -623,6 +775,7 @@ function markPermanentlyFailedClaimed(
 function scheduleRetryClaimed(
   id: number,
   leaseToken: string,
+  claimedAs: ClaimedStatus,
   priorAttempts: number,
   attempts: number,
   error: string,
@@ -635,11 +788,40 @@ function scheduleRetryClaimed(
     UPDATE sync_queue
     SET status = 'pending', attempts = ?, next_retry_at = ?, last_error = ?,
         lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL
-    WHERE id = ? AND lease_token = ? AND status = 'pending'
-  `).run(attempts, next, error, id, leaseToken);
+    WHERE id = ? AND lease_token = ? AND status = ?
+  `).run(attempts, next, error, id, leaseToken, claimedAs);
   return info.changes === 1;
 }
 
+/**
+ * Remove a claimed delete notice if its memory is stored locally. One statement,
+ * so the memory cannot disappear between the check and the removal.
+ */
+function removeNoticeOfStoredMemory(
+  id: number,
+  leaseToken: string,
+  claimedAs: ClaimedStatus,
+  externalId: string,
+): boolean {
+  const info = getDatabase().prepare(`
+    DELETE FROM sync_queue
+    WHERE id = ? AND lease_token = ? AND status = ?
+      AND EXISTS (SELECT 1 FROM memories WHERE uuid = ?)
+  `).run(id, leaseToken, claimedAs, externalId);
+  return info.changes === 1;
+}
+
+/**
+ * A claimed delete notice is not sent when the atomic DELETE removes it or the last
+ * look-up finds its memory. The row then counts in `processed` only.
+ *
+ * When no free pending row is due and the budget is not used up, delete notices that
+ * match UNTRIED_FAILED_NOTICE are claimed too, one at a time, and sent if they pass
+ * isUntriedNotice and the local look-up.
+ *
+ * A quarantine row of an earlier version is finished without a request. In the result
+ * it counts in `processed` only.
+ */
 export async function processRetryQueue(options: ProcessRetryOptions = {}): Promise<SyncQueueResult> {
   const db = getDatabase();
   const config = getCloudConfig();
@@ -671,13 +853,35 @@ export async function processRetryQueue(options: ProcessRetryOptions = {}): Prom
   // leases for sequential HTTP would let a second worker reclaim later rows
   // after lease expiry while the first is still mid-batch (Grok nit).
   for (let i = 0; i < limit; i++) {
-    const claimed = claimRetryBatch(1, new Date().toISOString());
-    if (claimed.length === 0) break;
-    const row = claimed[0];
+    let claimedAs: ClaimedStatus = 'pending';
+    let row: SyncQueueClaim | null | undefined = claimRetryBatch(1, new Date().toISOString())[0];
+    if (!row) {
+      row = claimFailedRow();
+      if (row) claimedAs = 'failed';
+      // A pending row can have become due since the first question.
+      else row = claimRetryBatch(1, new Date().toISOString())[0];
+    }
+    if (!row) break;
     result.processed++;
+    if (isEarlierQuarantineRow(row.payload)) {
+      closeWithoutRequest(row, claimedAs);
+      continue;
+    }
+    // Outside the try below: if this write fails, the row stays failed and leased.
+    if (claimedAs === 'failed' && !isUntriedNotice(row.payload)) {
+      markPermanentlyFailedClaimed(row.id, row.leaseToken, claimedAs, row.attempts, NOT_A_NOTICE, null);
+      continue;
+    }
     const newAttempts = row.attempts + 1;
 
     try {
+      const noticeTarget = deleteNoticeTarget(row.payload);
+      if (noticeTarget !== null) {
+        if (removeNoticeOfStoredMemory(row.id, row.leaseToken, claimedAs, noticeTarget)) continue;
+        // The DELETE did not remove this row; check again before sending.
+        if (isMemoryStoredLocally(noticeTarget)) continue;
+      }
+
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 10_000);
       const request = buildRetryRequest(row.payload);
@@ -698,6 +902,7 @@ export async function processRetryQueue(options: ProcessRetryOptions = {}): Prom
         const ok = updateIfClaimed(
           row.id,
           row.leaseToken,
+          claimedAs,
           `UPDATE sync_queue SET status = 'synced', attempts = ?, synced_at = ?, last_error = NULL,
               lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL
            WHERE id = ?`,
@@ -709,17 +914,18 @@ export async function processRetryQueue(options: ProcessRetryOptions = {}): Prom
           try { updateLastSyncAt(); } catch { /* non-critical */ }
         }
       } else if (classifyHttpStatus(res.status) === 'permanent') {
-        if (markPermanentlyFailedClaimed(row.id, row.leaseToken, newAttempts, `HTTP ${res.status}`)) {
+        const payload = payloadAfterRefusal(row.payload);
+        if (markPermanentlyFailedClaimed(row.id, row.leaseToken, claimedAs, newAttempts, `HTTP ${res.status}`, payload)) {
           result.permanentlyFailed++;
         }
       } else {
-        if (scheduleRetryClaimed(row.id, row.leaseToken, row.attempts, newAttempts, `HTTP ${res.status}`)) {
+        if (scheduleRetryClaimed(row.id, row.leaseToken, claimedAs, row.attempts, newAttempts, `HTTP ${res.status}`)) {
           result.failed++;
         }
       }
     } catch (err) {
       const errorMsg = formatQueueError(err);
-      if (scheduleRetryClaimed(row.id, row.leaseToken, row.attempts, newAttempts, errorMsg)) {
+      if (scheduleRetryClaimed(row.id, row.leaseToken, claimedAs, row.attempts, newAttempts, errorMsg)) {
         result.failed++;
       }
     }
@@ -735,7 +941,7 @@ export function getQueueStats(): QueueStats {
   const db = getDatabase();
 
   const rows = db.prepare(`
-    SELECT id, payload, status, next_retry_at, last_error, created_at
+    SELECT id, payload, status, next_retry_at, last_error, created_at, synced_at
     FROM sync_queue
   `).all() as Array<{
     id: number;
@@ -744,6 +950,7 @@ export function getQueueStats(): QueueStats {
     next_retry_at: string | null;
     last_error: string | null;
     created_at: string | null;
+    synced_at: string | null;
   }>;
 
   const stats: QueueStats = {
@@ -766,6 +973,8 @@ export function getQueueStats(): QueueStats {
 
   let newestErrorRowId = -1;
   for (const row of rows) {
+    // Closed without a request: not sent, not waiting, and its text is no error.
+    if (row.status === 'synced' && !row.synced_at) continue;
     const kind = getPayloadKind(row.payload);
     if (row.status === 'pending') stats.pending++;
     else if (row.status === 'failed') stats.failed++;
@@ -857,14 +1066,18 @@ function getPayloadKind(payloadText: string): 'audit' | 'quarantine' | 'memory' 
 /**
  * Purge old entries from the queue.
  * DELETE WHERE created_at < 7 days ago.
+ * With Cloud configured, candidates for another attempt (UNTRIED_FAILED_NOTICE) are
+ * not deleted for their age, also while leased; the size cap still applies to them.
  * Returns the number of rows deleted.
  */
 export function purgeOldEntries(): number {
   const db = getDatabase();
   const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const config = getCloudConfig();
+  const keepUntried = config.cloudEnabled && config.cloudApiKey ? `AND NOT ${UNTRIED_FAILED_NOTICE}` : '';
 
   const result = db.prepare(`
-    DELETE FROM sync_queue WHERE created_at < ?
+    DELETE FROM sync_queue WHERE created_at < ? ${keepUntried}
   `).run(cutoff);
 
   // Also enforce the absolute size cap on the worker path.

@@ -74,6 +74,7 @@ export class ShieldCortexGuardedMemoryBridge {
       source,
       this.config,
       getProjectScope(record.metadata),
+      { quarantineSync: { mayBeSent: true, memories: [] } },
     );
 
     if (!defence.allowed && this.blockOnThreat) {
@@ -116,6 +117,7 @@ export class ShieldCortexGuardedMemoryBridge {
         source,
         this.config,
         getProjectScope(record.metadata),
+        { quarantineSync: { mayBeSent: true, memories: [] } },
       );
 
       if (defence.allowed) {
@@ -151,6 +153,8 @@ export class ShieldCortexGuardedMemoryBridge {
       `${this.backend.name} external memory delete`,
       source,
       this.config,
+      undefined,
+      { quarantineSync: { mayBeSent: true, memories: [] } },
     );
 
     if (!defence.allowed && this.blockOnThreat) {

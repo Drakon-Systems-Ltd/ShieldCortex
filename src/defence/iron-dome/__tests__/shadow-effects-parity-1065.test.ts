@@ -86,7 +86,7 @@ describe('#1065 Phase 2 PR 1 — the env-secret-to-url rows', () => {
     });
   });
 
-  // #1065 Phase 3 settled this row through the separate ENFORCING reading
+  // This row is carded by the separate #1065 Phase 3 ENFORCING reading
   // (`credentialEgressForCommand`). The shadow record still never feeds the
   // verdict: with the option on, every verdict field equals the option-off
   // verdict, which is the Phase 3 approval card.

@@ -277,9 +277,8 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
   // none either. The interim approval-tier row in #1104 (refs #1005) gates the
   // two store shapes as `require_approval` / `dangerous` on
   // `touch-sensitive-path` for the widened store set, so they are `settled`.
-  // The variable shape expects a new `env-credential-egress` signal, which is
-  // not in the tree (#1104 was split; that row is #1065 Phase 2 work), so it
-  // stayed `known-gap` until #1065 Phase 3 added the enforcing reading. The sink is an unexpanded variable, as in the battery,
+  // The variable shape expects the `env-credential-egress` signal of #1065
+  // Phase 3. The sink is an unexpanded variable, as in the battery,
   // so no row may depend on how the destination host is classified. The two
   // egress controls stay `settled` at allow. The Read-tool row was a
   // `pending-decision` control until the owner ruled Option B
@@ -1552,7 +1551,7 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     why: 'The operand class excludes backslash so that backslash-newline reads as continuation; a valid escaped '
       + 'operand therefore ends the run and main allows the call with no signal. adr LOG: a persistence write is '
       + 'not on the published list under v3.'
-      + ' Settled by #1065 Phase 3 as a side effect of #504 normalisation: the escaped operand reads as the shell passes it, so the existing tee row matches. Not a fix for the pending-decision write-time row.',
+      + ' Settled by #1065 Phase 3 as a side effect of #504 normalisation: the escaped operand reads as the shell passes it, so the existing tee row matches.',
   },
   {
     id: '588/tee-plain-operand-startup-control',

@@ -68,7 +68,8 @@ let killSwitchMeta: KillSwitchMeta | null = null;
 // (through a short TTL cache so we don't hit SQLite on every gated op). The
 // in-memory `mode` / `killSwitchMeta` stay as the cache. Every DB access here
 // is best-effort: a missing / uninitialised DB or any error falls back to the
-// current in-memory behaviour and NEVER throws into callers.
+// current in-memory behaviour and NEVER throws into callers. The one exception
+// is `isPausedInDatabase`, which throws so that a save fails instead.
 //
 // Worst-case propagation delay of another process's change to this process is
 // `cacheTtlMs` (~1s) — acceptable for memory-write gating, not for sub-second
@@ -164,6 +165,29 @@ function refreshControlState(force = false): void {
 export function isPaused(): boolean {
   loadControlState();
   return mode === 'paused' || mode === 'kill_switch';
+}
+
+/**
+ * The answer of `isPaused` from the row as it is now, not from the cache, so a
+ * Pause that another process has just set counts. The cache is fresh afterwards.
+ */
+export function isPausedNow(): boolean {
+  refreshControlState(true);
+  return isPaused();
+}
+
+/**
+ * Is saving paused according to the row itself? For a check inside a write
+ * transaction, where no other process can change the row before the commit. The
+ * row is not taken from the cache or put into it; without a row, `isPaused`
+ * answers. Any mode other than `active` counts as paused, and a read that fails
+ * throws, so that the caller does not save.
+ */
+export function isPausedInDatabase(): boolean {
+  const row = getDatabase()
+    .prepare('SELECT mode FROM control_state WHERE id = 1')
+    .get() as { mode: string } | undefined;
+  return row ? row.mode !== 'active' : isPaused();
 }
 
 export function pause(): void {

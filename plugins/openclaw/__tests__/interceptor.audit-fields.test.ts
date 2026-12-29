@@ -103,6 +103,29 @@ describe('InterceptAuditEntry — full pipeline metadata', () => {
   });
 });
 
+describe('the options the interceptor gives to the pipeline', () => {
+  it('declares an attested source and new text that may be sent', async () => {
+    const calls: unknown[][] = [];
+    const { handleToolCall } = createInterceptor(
+      DEFAULT_CONFIG,
+      ((...args: unknown[]) => {
+        calls.push(args);
+        return makeStubPipeline()();
+      }) as never,
+      { onAuditEntry: () => {} },
+    );
+
+    await handleToolCall({
+      toolName: 'remember',
+      arguments: { title: 'note', content: 'some benign memory content' },
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toHaveLength(6);
+    expect(calls[0][5]).toStrictEqual({ sourceAttested: true, quarantineSync: { mayBeSent: true, memories: [] } });
+  });
+});
+
 describe('#224 InterceptAuditEntry is bound when bindAudit is injected', () => {
   it('stamps plane, hook, nonce, seq and an action key on a gated Bash call', async () => {
     const { mkdtempSync, rmSync } = await import('node:fs');

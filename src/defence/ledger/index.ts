@@ -20,6 +20,7 @@ export {
   resetLedgerEpoch,
   recordPrunedAuditRows,
   noteAuditWriteFailure,
+  flushPendingAuditLoss,
   __setLedgerFaultForTests,
   __resetLedgerStateForTests,
 } from './chain.js';

@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import { memoryEvents, type MemoryEvent } from '../../api/events.js';
 import { runNativeImportCli, parseNativeImportArgs } from '../../cli/import-native.js';
 import { closeDatabase, getDatabase, initDatabase } from '../../database/init.js';
+import { __resetLedgerStateForTests, noteAuditWriteFailure } from '../../defence/ledger/chain.js';
 import { runDefencePipeline } from '../../defence/pipeline.js';
 import { scoreSource } from '../../defence/trust/index.js';
 // The exact module server.ts imports as `resolveToolSourceImpl` and wraps in
@@ -210,6 +211,50 @@ describe('A3 defended native import-once (#395)', () => {
     expect(fs.existsSync(safe)).toBe(true);
     expect(fs.existsSync(poison)).toBe(true);
     for (const table of tables) expect(count(table)).toBe(before[table]);
+  });
+
+  it('a pending lost-coverage note is written by an apply, once, and not by a dry run or a failed validation', () => {
+    const ledger = () => ['ledger_marker', 'ledger_meta'].map((table) => (
+      getDatabase().prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()
+    ));
+    const lostCoverage = () => (getDatabase()
+      .prepare("SELECT COUNT(*) AS count FROM ledger_marker WHERE kind = 'lost-coverage'")
+      .get() as { count: number }).count;
+    const file = source('pending-note.md');
+    __resetLedgerStateForTests();
+    try {
+      noteAuditWriteFailure(new Error('ledger write failed (test)'));
+      const before = ledger();
+
+      expect(run(file)).toMatchObject({ success: true, applied: false });
+      expect(run(source('denied.md', POISON)).success).toBe(false);
+      expect(run(path.join(root, 'missing.md')).success).toBe(false);
+      expect(run(path.join(root, 'missing.md'), { apply: true }).success).toBe(false);
+      expect(ledger()).toEqual(before);
+
+      expect(run(file, { apply: true })).toMatchObject({ success: true, applied: true });
+      expect(lostCoverage()).toBe(1);
+      expect(run(source('second.md', '# Second\n\nThe backup job runs every night at two.'), { apply: true }).success).toBe(true);
+      expect(lostCoverage()).toBe(1);
+    } finally {
+      __resetLedgerStateForTests();
+    }
+  });
+
+  it('an apply that rolls back writes a pending lost-coverage note after the rollback', () => {
+    __resetLedgerStateForTests();
+    try {
+      noteAuditWriteFailure(new Error('ledger write failed (test)'));
+      const result = run(source('rolled-back.md'), { apply: true }, {
+        beforeArchive: () => { throw new Error('archive failed (test)'); },
+      });
+      expect(result).toMatchObject({ success: false, applied: false });
+      expect(count('memories')).toBe(0);
+      expect(getDatabase().prepare("SELECT COUNT(*) AS count FROM ledger_marker WHERE kind = 'lost-coverage'").get())
+        .toEqual({ count: 1 });
+    } finally {
+      __resetLedgerStateForTests();
+    }
   });
 
   it('apply admits through full defence with durable ceilings, honest disposition, and stable source identity', () => {

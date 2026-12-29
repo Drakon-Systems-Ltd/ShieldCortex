@@ -45,6 +45,7 @@ export type { ScanVerdict } from './verdict-store.js';
 
 export {
   generateWarningsMarkdown,
+  summaryInMarkdown,
   writeWarningsFile,
   WARNINGS_FILENAME,
 } from './report.js';

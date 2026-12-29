@@ -106,8 +106,11 @@ describe('openclaw cortex-memory handler — SCN-010 refusal lines (source)', ()
     expect(sLine![0]).not.toContain('mem.content');
   });
 
-  it('the pre-existing L2 refusal line is unchanged (names and the title)', () => {
-    expect(refusalBlock).toContain('console.log(`[cortex-memory] Candidate refused (${indicator}: ${patterns.join(", ")}): "${mem.title}"`);');
+  it('every other refusal line is names-only too: no title and no text', () => {
+    expect(refusalBlock).toContain('console.log(`[cortex-memory] Candidate refused (${indicator}: ${patterns.join(", ")})`);');
+    const lines = refusalBlock.match(/console\.[a-z]+\([^\n]*/g) ?? [];
+    expect(lines).toHaveLength(2);
+    for (const line of lines) expect(line).not.toMatch(/mem\b|title|content/);
   });
 });
 

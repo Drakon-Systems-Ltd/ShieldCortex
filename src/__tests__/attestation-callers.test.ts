@@ -26,8 +26,10 @@ const pipelinePath = join(repoRoot, 'src', 'defence', 'pipeline.ts');
  * src/defence/pipeline.ts (derived below with the TypeScript compiler, never
  * by importing the pipeline), so adding or removing an export without a row
  * here fails. `optionsPosition` is the 1-based position of the `options`
- * parameter that carries `sourceAttested`; a NEVER-ATTEST caller may pass at
- * most `optionsPosition - 1` positional arguments to that entry point.
+ * parameter that carries `sourceAttested`; a NEVER-ATTEST caller may pass there
+ * only an inline literal whose single key is `quarantineSync` (what the text
+ * is, for the quarantine sync), and otherwise at most `optionsPosition - 1`
+ * positional arguments.
  */
 const PIPELINE_ENTRY_POINTS: Readonly<Record<string, { optionsPosition: number }>> = {
   runDefencePipeline: { optionsPosition: 6 },
@@ -36,6 +38,8 @@ const PIPELINE_ENTRY_POINTS: Readonly<Record<string, { optionsPosition: number }
   runDefencePipelineWithVerify: { optionsPosition: 6 },
 };
 const ENTRY_PREFIX = 'runDefencePipeline';
+/** The one options literal a NEVER-ATTEST caller passes, at the end of its argument text. */
+const TEXT_DECLARATION = /\{ quarantineSync: \{ mayBeSent: true, memories: \[\] \} \},?\s*$/;
 
 /**
  * Phase 3 of the attestation gap: the remaining runDefencePipeline callers.
@@ -168,8 +172,9 @@ describe('phase 3 — remaining pipeline callers', () => {
   describe('NEVER-ATTEST pins — caller-influenceable identities stay unplumbed (NULL)', () => {
     // These surfaces let the CALLER pick the identity (REST body, host-app
     // declarations). Attesting them is trust elevation; an explicit false is a
-    // mute lever. The correct state is UNPLUMBED — no 6th options argument at
-    // all. STRUCTURAL pin (top-level argument count of each call expression),
+    // mute lever. The correct state is UNPLUMBED — no 6th options argument
+    // except the literal that only declares what the text is for the quarantine
+    // sync. STRUCTURAL pin (top-level argument count of each call expression),
     // not a text search: a whole-file not.toContain('sourceAttested') both
     // breaks on innocent comments and misses an imported-constant 6th arg.
     const files = [
@@ -178,12 +183,12 @@ describe('phase 3 — remaining pipeline callers', () => {
       'src/integrations/langchain.ts',
     ];
 
-    it.each(files)('%s passes at most 5 args to runDefencePipeline (no options)', (rel) => {
+    it.each(files)('%s passes at most 5 args to runDefencePipeline, beside the text declaration', (rel) => {
       const src = readFileSync(join(repoRoot, rel), 'utf8');
       const calls = extractCallArgs(src, 'runDefencePipeline(');
       expect(calls.length).toBeGreaterThan(0);
       for (const args of calls) {
-        expect(countTopLevelArgs(args)).toBeLessThanOrEqual(5);
+        expect(countTopLevelArgs(args.replace(TEXT_DECLARATION, ''))).toBeLessThanOrEqual(5);
       }
     });
 
@@ -192,7 +197,7 @@ describe('phase 3 — remaining pipeline callers', () => {
     // every classified entry point by provenance, with that entry's own
     // positional limit, and fails closed on any route it cannot pin.
     let program: ts.Program | undefined;
-    it.each(files)('%s calls only classified pipeline entry points, each without options', (rel) => {
+    it.each(files)('%s calls only classified pipeline entry points, none with an attesting option', (rel) => {
       program ??= callerProgram(files.map(f => join(repoRoot, f)));
       const scan = scanPipelineEntryCalls(program, join(repoRoot, rel), pipelinePath, rel);
       expect(scan.problems).toEqual([]);
@@ -200,7 +205,8 @@ describe('phase 3 — remaining pipeline callers', () => {
       for (const call of scan.calls) {
         expect(Object.keys(PIPELINE_ENTRY_POINTS)).toContain(call.entry);
         expect(call.spread).toBe(false);
-        expect(call.argCount).toBeLessThanOrEqual(PIPELINE_ENTRY_POINTS[call.entry].optionsPosition - 1);
+        expect(call.argCount).toBeLessThanOrEqual(
+          PIPELINE_ENTRY_POINTS[call.entry].optionsPosition - (call.declaresText ? 0 : 1));
       }
     }, 60_000);
 
@@ -350,16 +356,16 @@ describe('#861 — the pipeline entry-point table is exhaustive', () => {
 
   // B1/B2 (#886 review): an options-bearing call must not vanish from the scan
   // while a safe call survives. Each fixture is the REAL REST caller with one
-  // indirect route added; (a) rewrites one of its two safe four-argument calls,
+  // indirect route added; (a) rewrites one of its two safe calls,
   // every other fixture keeps both and asserts it did.
   describe('the caller scan fails closed on indirect routes (copies of the real REST caller)', () => {
     const rel = 'src/api/visualization-server.ts';
     const restPath = join(repoRoot, rel);
     const real = readFileSync(restPath, 'utf8');
-    const safeCall = { entry: 'runDefencePipeline', argCount: 4, spread: false };
+    const safeCall = { entry: 'runDefencePipeline', argCount: 6, spread: false, declaresText: true };
     const attestingCall = { entry: 'runDefencePipelineWithVerify', argCount: 6, spread: false };
     const sixArgs = "(content, 'note', source, undefined, undefined, { sourceAttested: true })";
-    const firstCall = /runDefencePipeline\(\s*content,\s*title \?\? 'Untitled',\s*defenceSource,\s*defenceConfig,\s*\)/;
+    const firstCall = /runDefencePipeline\(\s*content,\s*title \?\? 'Untitled',\s*defenceSource,\s*defenceConfig,\s*undefined,\s*\{ quarantineSync: \{ mayBeSent: true, memories: \[\] \} \},\s*\)/;
     const passesGate = (scan: { calls: unknown[]; problems: string[] }) => scan.problems.length === 0 && scan.calls.length > 0;
     /** Scan a copy of the REST caller, with optional extra in-memory modules in the program. */
     function scanRest(src: string, extra: Record<string, string> = {}) {
@@ -381,6 +387,22 @@ describe('#861 — the pipeline entry-point table is exhaustive', () => {
       const src = `import { runDefencePipeline as reviewScan } from '../defence/index.js';\n${real.replace(firstCall,
         "reviewScan(content, title ?? 'Untitled', defenceSource, defenceConfig, undefined, { sourceAttested: true })")}`;
       const scan = scanRest(src);
+      expect(scan.calls).toEqual([{ entry: 'runDefencePipeline', argCount: 6, spread: false }, safeCall]);
+      expect(scan.problems).toEqual([`${rel}: runDefencePipeline called with 6 args (options at 6)`]);
+      expect(passesGate(scan)).toBe(false);
+    }, 60_000);
+
+    it.each([
+      ['a second key', '{ quarantineSync: { mayBeSent: true, memories: [] }, sourceAttested: true }'],
+      ['a spread beside the declaration', '{ quarantineSync: { mayBeSent: true, memories: [] }, ...extra }'],
+      ['only a spread', '{ ...extra }'],
+      ['a computed key', "{ ['quarantineSync']: { mayBeSent: true, memories: [] } }"],
+      ['a variable', 'extra'],
+      ['an empty literal', '{}'],
+    ])('options other than the bare text declaration are a problem: %s', (_name, options) => {
+      expect(real).toMatch(firstCall);
+      const scan = scanRest(`const extra = { sourceAttested: true };\n${real.replace(firstCall,
+        () => `runDefencePipeline(content, title ?? 'Untitled', defenceSource, defenceConfig, undefined, ${options})`)}`);
       expect(scan.calls).toEqual([{ entry: 'runDefencePipeline', argCount: 6, spread: false }, safeCall]);
       expect(scan.problems).toEqual([`${rel}: runDefencePipeline called with 6 args (options at 6)`]);
       expect(passesGate(scan)).toBe(false);
@@ -613,6 +635,15 @@ function diffEntryTable(exported: string[], tableKeys: string[]): { missing: str
  */
 const PIPELINE_DECLARING_FILE = /[\\/]defence[\\/]pipeline(\.d\.ts|\.ts|\.js)$/;
 
+interface PipelineEntryCall { entry: string; argCount: number; spread: boolean; declaresText?: true }
+
+/** An inline options literal whose only member is a plain `quarantineSync:` key. */
+function isTextDeclaration(node: ts.Expression): boolean {
+  if (!ts.isObjectLiteralExpression(node) || node.properties.length !== 1) return false;
+  const [only] = node.properties;
+  return ts.isPropertyAssignment(only) && ts.isIdentifier(only.name) && only.name.text === 'quarantineSync';
+}
+
 /**
  * Every reference to a pipeline entry point in `file`. An expression is an
  * entry when its symbol, its type or its call's resolved signature leads to a
@@ -620,7 +651,8 @@ const PIPELINE_DECLARING_FILE = /[\\/]defence[\\/]pipeline(\.d\.ts|\.ts|\.js)$/;
  * a barrel or renamed re-export, an `export * as ns` namespace, a computed key
  * and the package's own dist declarations all map back to the declared name.
  * Only a direct call (`f(...)`, `ns.f(...)`, `ns[key](...)`) is accepted, and
- * only within the entry's table limit; anything else is a problem — fail
+ * only within the entry's table limit (plus the bare `quarantineSync` literal
+ * at the options position); anything else is a problem — fail
  * closed, because its argument count could not be pinned:
  *   - any other use of an entry (escaped value, `.call/.apply/.bind`,
  *     destructuring, parenthesised or computed callee);
@@ -634,7 +666,7 @@ const PIPELINE_DECLARING_FILE = /[\\/]defence[\\/]pipeline(\.d\.ts|\.ts|\.js)$/;
  * Erased type positions (`import type`, `typeof X` in a type) are skipped.
  */
 function scanPipelineEntryCalls(program: ts.Program, file: string, pipelineFile: string, label: string): {
-  calls: Array<{ entry: string; argCount: number; spread: boolean }>;
+  calls: PipelineEntryCall[];
   problems: string[];
 } {
   const checker = program.getTypeChecker();
@@ -705,7 +737,7 @@ function scanPipelineEntryCalls(program: ts.Program, file: string, pipelineFile:
         : ts.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression.text : undefined;
     return name?.startsWith(ENTRY_PREFIX) ? name : undefined;
   };
-  const calls: Array<{ entry: string; argCount: number; spread: boolean }> = [];
+  const calls: PipelineEntryCall[] = [];
   const problems: string[] = [];
   const checkModule = (specifier: ts.Expression | undefined, form: string, allowNamed: boolean): void => {
     const text = specifier && ts.isStringLiteralLike(specifier) ? specifier.text : undefined;
@@ -753,7 +785,13 @@ function scanPipelineEntryCalls(program: ts.Program, file: string, pipelineFile:
       const call = ts.isCallExpression(expr.parent) && expr.parent.expression === expr ? expr.parent : undefined;
       const entry = entryOf(expr) ?? (call && entryDecl(checker.getResolvedSignature(call)?.declaration)) ?? lexicalEntry(expr);
       if (entry && call) {
-        calls.push({ entry, argCount: call.arguments.length, spread: call.arguments.some(ts.isSpreadElement) });
+        const options = call.arguments[(PIPELINE_ENTRY_POINTS[entry]?.optionsPosition ?? 0) - 1];
+        calls.push({
+          entry,
+          argCount: call.arguments.length,
+          spread: call.arguments.some(ts.isSpreadElement),
+          ...(options && isTextDeclaration(options) ? { declaresText: true as const } : {}),
+        });
       } else if (entry) {
         problems.push(`${label}: ${entry} referenced other than as a direct call`);
       }
@@ -768,7 +806,7 @@ function scanPipelineEntryCalls(program: ts.Program, file: string, pipelineFile:
     const row = PIPELINE_ENTRY_POINTS[call.entry];
     if (!row) problems.push(`${label}: ${call.entry} is not a classified entry point`);
     else if (call.spread) problems.push(`${label}: ${call.entry} called with a spread argument`);
-    else if (call.argCount > row.optionsPosition - 1) {
+    else if (call.argCount > row.optionsPosition - (call.declaresText ? 0 : 1)) {
       problems.push(`${label}: ${call.entry} called with ${call.argCount} args (options at ${row.optionsPosition})`);
     }
   }

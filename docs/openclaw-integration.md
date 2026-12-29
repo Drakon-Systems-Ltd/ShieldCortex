@@ -511,7 +511,37 @@ Permission denied during install:
 Auto-memory not saving:
 1. Confirm `openclawAutoMemory` is enabled
 2. Check `~/.shieldcortex/config.json` for expected values
-3. Check plugin/hook logs for `shieldcortex` or `cortex-memory` messages
+3. Check plugin/hook logs for `shieldcortex` or `cortex-memory` messages. The
+   hook and the plugin count a memory as saved only when the ShieldCortex server
+   confirms it, and they log how many were saved, held for review, not saved and
+   refused before sending. The plugin shows no message in the chat: it logs its
+   results in the gateway log, and also writes them to the audit file when it
+   can. A memory that was not saved is logged with a code, not with its title or
+   text:
+
+   | Code | Meaning |
+   |------|---------|
+   | `input-refused` | the server did not accept the call |
+   | `paused` | saving memories is paused; resume it in the dashboard. An emergency stop that was only just set can show this code too, and Resume does not end it |
+   | `emergency-stop` | the ShieldCortex emergency stop is active |
+   | `rate-limited` | too many memories were sent in a short time |
+   | `filtered` | the save filter does not keep this kind of text |
+   | `blocked` | ShieldCortex refused the memory |
+   | `timeout` | the server did not confirm the save in time |
+   | `unreachable` | a program needed to reach the server did not start; check that `npx` is available |
+   | `not-confirmed` | the server did not confirm the save: there was no answer, or one the hook or plugin does not know |
+
+4. A memory that is held for review is in quarantine, not in the active memory
+   store. Review it in the quarantine list in the dashboard
+5. A memory counted as not saved is not sent again by itself. A later capture
+   can pick up the same text. Save anything important again
+6. Duplicates are skipped by the list
+   `~/.shieldcortex/openclaw-saved-memories.json`, which holds only confirmed
+   saves. The older `openclaw-memory-cache.json` is no longer used, and it is
+   not changed or deleted. The new list starts empty, so a text that was saved
+   before the upgrade can be saved once more
+7. If the plugin logs `not-confirmed` for every memory, check that the plugin
+   and ShieldCortex are the same version
 
 ### `doctor` and a deliberately disabled plugin
 

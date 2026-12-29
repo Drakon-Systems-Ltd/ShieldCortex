@@ -16,6 +16,8 @@ import { findFreeze } from '../../defence/iron-dome/session-lease.js';
  *    fleet-wide reach it does not have.
  */
 
+const accepted = () => ({ ok: true, reason: null, detail: 'ok', chain: [] });
+
 let dir: string;
 let out: string[];
 let err: string[];
@@ -72,7 +74,7 @@ describe('freeze → enforcement parser round-trip', () => {
 describe('unfreeze — a lift is a rewrite that keeps history', () => {
   it('lifts the freeze so the parser no longer matches, keeping the record', () => {
     runFreezeCommand(['npm-publish', '--reason', 'hold for review'], { dir, streams: tty, user: 'michael' });
-    expect(runUnfreezeCommand(['npm-publish'], { dir, streams: tty, user: 'michael' })).toBe(0);
+    expect(runUnfreezeCommand(['npm-publish'], { dir, streams: tty, provenance: accepted, user: 'michael' })).toBe(0);
     const ledger = readFileSync(join(dir, 'DECISIONS.md'), 'utf-8');
     expect(findFreeze(ledger, 'npm-publish')).toBeNull();
     expect(ledger).toContain('| LIFTED |');
@@ -80,7 +82,7 @@ describe('unfreeze — a lift is a rewrite that keeps history', () => {
   });
 
   it('reports cleanly when nothing is frozen', () => {
-    expect(runUnfreezeCommand(['npm-publish'], { dir, streams: tty })).toBe(1);
+    expect(runUnfreezeCommand(['npm-publish'], { dir, streams: tty, provenance: accepted })).toBe(1);
     expect(err.join('\n')).toMatch(/not frozen|nothing is frozen/i);
   });
 });
@@ -100,7 +102,7 @@ describe('unfreeze — whitespace-tolerant markers (review minor-2)', () => {
   it('lifts a hand-written double-spaced FROZEN marker, and does not falsely claim success', () => {
     // Hand-authored ledger with a non-single-space marker.
     writeFileSync(join(dir, 'DECISIONS.md'), '|  FROZEN  | npm-publish | hand written hold |\n');
-    expect(runUnfreezeCommand(['npm-publish'], { dir, streams: tty, user: 'michael' })).toBe(0);
+    expect(runUnfreezeCommand(['npm-publish'], { dir, streams: tty, provenance: accepted, user: 'michael' })).toBe(0);
     const ledger = readFileSync(join(dir, 'DECISIONS.md'), 'utf-8');
     expect(findFreeze(ledger, 'npm-publish')).toBeNull();
     expect(ledger).toMatch(/\| LIFTED \|/);

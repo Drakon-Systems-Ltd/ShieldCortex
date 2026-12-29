@@ -289,7 +289,7 @@ describe('#310 — retry control through the real Claude Code hook', () => {
     expect(row.exactDigest).toBe(exactCallDigest('Bash', IRREVERSIBLE));
     const granted = grantRetry(
       { id: row.id },
-      { tap: { approver: 'telegram:42', exactDigest: row.exactDigest!, epoch: row.denyEpoch } },
+      { tap: { approver: 'telegram:42', exactDigest: row.exactDigest!, epoch: row.denyEpoch, actionId: row.actionIds[row.actionIds.length - 1] } },
       { home },
     );
     expect(granted).toMatchObject({ ok: true });
@@ -326,7 +326,7 @@ describe('#310 — retry control through the real Claude Code hook', () => {
     const row = store()!.rows[0];
     expect(grantRetry(
       { id: row.id },
-      { tap: { approver: 'telegram:42', exactDigest: row.exactDigest!, epoch: row.denyEpoch } },
+      { tap: { approver: 'telegram:42', exactDigest: row.exactDigest!, epoch: row.denyEpoch, actionId: row.actionIds[row.actionIds.length - 1] } },
       { home },
     )).toMatchObject({ ok: true });
 

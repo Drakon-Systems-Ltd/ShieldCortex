@@ -11,6 +11,11 @@ export interface SearchExecutionOptions {
    * field on the caller-suppliable source — it rides the resolved identity.
    */
   attested?: boolean;
+  /**
+   * Which of the found memories get an access count. Left out: with a caller,
+   * those the caller may read; without one, all of them.
+   */
+  counted?: (found: Memory[]) => Memory[];
 }
 
 export interface SearchScoringContext {
@@ -165,6 +170,15 @@ export function vectorSearch(
     .filter((result) => result.similarity > 0.3)
     .sort((a, b) => b.similarity - a.similarity)
     .slice(0, limit);
+}
+
+/** The line that says how many contradiction links a result has. */
+export function contradictionLinksReason(count: number): string {
+  return `${count} contradiction link${count === 1 ? '' : 's'} attached`;
+}
+
+export function isContradictionLinksReason(reason: string): boolean {
+  return /^\d+ contradiction links? attached$/.test(reason);
 }
 
 export function buildSearchExplanation(

@@ -429,7 +429,7 @@ describe('read/delete wrappers thread the caller attestation', () => {
  *
  * IMPORTANT: this attests the identity WITHOUT changing the scan trust. The
  * enrichment/merge/import re-scans keep their deliberately conservative
- * low-trust source (enrichment is attacker-influenced recall-query text —
+ * low-trust source (enrichment is caller-supplied text —
  * lifecycle.ts documents the low-trust choice as intentional). Attestation is
  * about who the row belongs to, not how strictly it was scanned.
  */

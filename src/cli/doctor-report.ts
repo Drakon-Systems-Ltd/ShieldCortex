@@ -44,6 +44,39 @@ export function nextCommandForFailures(displayRows: readonly DoctorReportItem[])
     ?? 'shieldcortex doctor --verbose';
 }
 
+/**
+ * Failed checks given their own lines beside the exit line; the rest are listed
+ * by name, except one marked `mayBeDeliberate`, which always keeps its lines.
+ */
+const NAMED_FAILURES = 3;
+
+/**
+ * #1014: which checks made doctor exit 1, printed beside that line. Reads the
+ * display copy (see `sanitiseDoctorRowsForDisplay`). A fix is always quoted
+ * whole: FAILURES may print only its commands, and a command lifted out of the
+ * prose can be one the fix warns against.
+ */
+export function failedCheckLines(displayRows: readonly DoctorReportItem[], width: number): string[] {
+  const w = clampWidth(width);
+  const fails = displayRows.filter((r) => r.status === 'fail');
+  const inFull = (r: DoctorReportItem, i: number): boolean =>
+    i < NAMED_FAILURES || r.failNote?.mayBeDeliberate === true;
+  const lines: string[] = [];
+  for (const r of fails.filter(inFull)) {
+    const fix = r.fix?.replace(/\s+/g, ' ').trim();
+    const next = r.failNote?.next
+      ?? (fix || 'see the reason for this check under FAILURES above.');
+    lines.push(...wrapLine(`Failed: ${r.label}.${r.failNote?.what ? ` ${r.failNote.what}` : ''}`, w, 0, 2));
+    if (r.failNote?.mayBeDeliberate) {
+      lines.push(...wrapLine('This may be on purpose; doctor cannot tell, and fails either way.', w, 2, 2));
+    }
+    lines.push(...wrapLine(`Next: ${next}`, w, 2, 2));
+  }
+  const rest = fails.filter((r, i) => !inFull(r, i)).map((r) => r.label);
+  if (rest.length > 0) lines.push(...wrapLine(`Also failed: ${rest.join(', ')}.`, w, 0, 2));
+  return lines;
+}
+
 /** Minimal input shape — matches CheckResult fields the renderer needs. */
 export interface DoctorReportItem {
   label: string;
@@ -83,6 +116,17 @@ export interface DoctorReportItem {
    * them, and `--json` emits `stale` / `staleReason` on each.
    */
   posture?: DoctorPostureRowMeta;
+  /** #1014: plain words for `failedCheckLines`. Human report only; never in `--json`. */
+  failNote?: DoctorFailNote;
+}
+
+export interface DoctorFailNote {
+  /** What is wrong, in plain words. */
+  what?: string;
+  /** A plainer next step to print instead of the row's own fix. */
+  next?: string;
+  /** The failing state can be one the operator chose. */
+  mayBeDeliberate?: true;
 }
 
 export interface DoctorPostureRowMeta {

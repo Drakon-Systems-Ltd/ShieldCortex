@@ -6,7 +6,9 @@
  * and src/cli/stats-banner.ts.
  */
 
-import type { XRayResult, XRayFinding } from './types.js';
+import type { XRayFinding, XRayResult } from './types.js';
+import { coverageLine, incompleteInMarkdown, markdownCode, nameInMarkdown } from './coverage.js';
+import { sanitiseDisplayField as safe } from '../cli/term-ui.js';
 
 // ── ANSI Colours ────────────────────────────────────────────
 
@@ -90,7 +92,7 @@ export function formatXRayReport(result: XRayResult): string {
   // Header
   lines.push(`${c.cyan}${XRAY_ART}${c.reset}`);
   lines.push('');
-  lines.push(`  ${c.bold}Target:${c.reset}  ${result.target}`);
+  lines.push(`  ${c.bold}Target:${c.reset}  ${safe(result.target)}`);
   lines.push(`  ${c.bold}Mode:${c.reset}    ${result.deepScan ? `${c.magenta}Deep Scan (Pro)${c.reset}` : 'Standard Scan'}`);
   lines.push('');
 
@@ -119,6 +121,8 @@ export function formatXRayReport(result: XRayResult): string {
   } else {
     lines.push(`  ${c.green}${c.bold}No risk indicators found.${c.reset}`);
   }
+  const notScanned = coverageLine(result.coverage);
+  if (notScanned) lines.push(`  ${notScanned}`);
   lines.push('');
 
   // Detailed findings grouped by severity
@@ -139,14 +143,14 @@ export function formatXRayReport(result: XRayResult): string {
         const categoryTag = `${c.dim}[${finding.category}]${c.reset}`;
 
         lines.push(`  ${sc2}[${icon}] ${finding.severity.toUpperCase().padEnd(8)}${c.reset} ${categoryTag} ${finding.title}`);
-        lines.push(`     ${c.dim}${finding.description}${c.reset}`);
+        lines.push(`     ${c.dim}${safe(finding.description)}${c.reset}`);
 
         if (finding.file) {
           const loc = finding.line ? `${finding.file}:${finding.line}` : finding.file;
-          lines.push(`     ${c.dim}File: ${loc}${c.reset}`);
+          lines.push(`     ${c.dim}File: ${safe(loc)}${c.reset}`);
         }
         if (finding.evidence) {
-          lines.push(`     ${c.dim}Evidence: ${finding.evidence}${c.reset}`);
+          lines.push(`     ${c.dim}Evidence: ${safe(finding.evidence)}${c.reset}`);
         }
         lines.push('');
       }
@@ -169,6 +173,15 @@ export function formatXRayReport(result: XRayResult): string {
 
 // ── Markdown Formatter ──────────────────────────────────────
 
+/** The text of a finding for markdown, with the file names it holds in code spans. */
+function descriptionInMarkdown(finding: XRayFinding, coverage: XRayResult['coverage']): string {
+  const description = safe(finding.description);
+  if (finding.category === 'incomplete-scan') return incompleteInMarkdown(description, coverage);
+  if (finding.title !== 'AI directive in filename') return description;
+  const name = safe(finding.file ?? '');
+  return description.replace(`"${name}"`, () => `"${nameInMarkdown(name)}"`);
+}
+
 /**
  * Format an X-Ray result as markdown.
  */
@@ -180,13 +193,15 @@ export function formatXRayMarkdown(result: XRayResult): string {
                     result.riskLevel === 'MEDIUM' ? '🟡' :
                     result.riskLevel === 'HIGH' ? '🟠' : '🔴';
 
-  lines.push(`## ${riskEmoji} ShieldCortex X-Ray — ${result.target}`);
+  lines.push(`## ${riskEmoji} ShieldCortex X-Ray — ${nameInMarkdown(safe(result.target))}`);
   lines.push('');
   lines.push(`**Trust Score:** ${result.trustScore}/100  `);
   lines.push(`**Risk Level:** ${result.riskLevel}  `);
   lines.push(`**Mode:** ${result.deepScan ? 'Deep Scan (Pro)' : 'Standard'}  `);
   lines.push(`**Files Scanned:** ${result.filesScanned}`);
   lines.push('');
+  const notScanned = coverageLine(result.coverage, true);
+  if (notScanned) lines.push(notScanned, '');
 
   const printable = result.findings.filter(f => f.severity !== 'info');
   if (printable.length > 0) {
@@ -198,15 +213,17 @@ export function formatXRayMarkdown(result: XRayResult): string {
                    finding.severity === 'high' ? '🟠' :
                    finding.severity === 'medium' ? '🟡' : '🔵';
       lines.push(`- ${icon} **[${finding.category}]** ${finding.title}`);
-      lines.push(`  ${finding.description}`);
+      lines.push(`  ${descriptionInMarkdown(finding, result.coverage)}`);
       if (finding.file) {
         const loc = finding.line ? `${finding.file}:${finding.line}` : finding.file;
-        lines.push(`  📄 \`${loc}\``);
+        lines.push(`  📄 ${markdownCode(safe(loc))}`);
       }
       lines.push('');
     }
   } else {
-    lines.push('**No risk indicators found.** All checks passed.');
+    lines.push(notScanned
+      ? '**No risk indicators found** in the files that were scanned.'
+      : '**No risk indicators found.** All checks passed.');
     lines.push('');
   }
 

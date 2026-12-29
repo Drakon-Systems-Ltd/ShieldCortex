@@ -40,6 +40,7 @@ import {
   buildSearchExplanation,
   calculateLinkBoost,
   calculateTagScore,
+  contradictionLinksReason,
   detectQueryCategory,
   extractQueryTags,
   type SearchScoringContext,
@@ -230,9 +231,7 @@ function scoreCandidate(input: ScoreCandidateInput): ScoredCandidate {
   if (memory.cloudExcluded) eligibilityReasons.push('Excluded from cloud sync');
   if (memory.trustScore < 0.7) eligibilityReasons.push(`Low trust source (${memory.trustScore.toFixed(2)})`);
   if (contradictionCount > 0) {
-    eligibilityReasons.push(
-      `${contradictionCount} contradiction link${contradictionCount === 1 ? '' : 's'} attached`,
-    );
+    eligibilityReasons.push(contradictionLinksReason(contradictionCount));
   }
 
   return {

@@ -513,7 +513,7 @@ describe('#768 service exit codes', () => {
       }
 
       expect(process.exitCode).toBe(previousExitCode);
-      const usage = stdout.filter((line) => line.startsWith('Usage: shieldcortex service <install|repair|uninstall|status>'));
+      const usage = stdout.filter((line) => line.startsWith('Usage: shieldcortex service <install|repair> '));
       expect(usage).toHaveLength(2);
     });
 

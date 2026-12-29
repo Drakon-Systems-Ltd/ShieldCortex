@@ -152,6 +152,15 @@ const GUIDANCE: Record<XRayCategory, { default: FindingGuidance; bySeverity?: Pa
       critical: { urgency: 'act-now', whatToDo: 'Strong AI directive patterns in a file that shouldn\'t contain them. This looks like a deliberate prompt injection. Quarantine immediately and do not let AI agents process this file.' },
     },
   },
+
+  'incomplete-scan': {
+    default: {
+      whatItMeans: 'Some files were not scanned, or could not be judged, so this result only covers part of the folder. The finding lists which ones and why: a file or folder limit, a file over 10 MB, something that could not be read, a link that leads out of the folder, or an archive, a compiled program or other data that is not text (not-text), where only the readable text was checked.',
+      whatToDo: 'Look at the listed files yourself before you trust the skill, plugin or folder. Fix what you can (permissions, very large files, links that leave the folder) and scan again, or scan a listed folder on its own. For an archive, unpack it into a separate folder and scan that; for a compiled program or other data, check where it comes from.',
+      falsePositiveNote: 'Not a sign of bad content by itself. Common with a Python virtual environment, whose links lead to the system Python, and with large bundled assets, archives and compiled tools.',
+      urgency: 'investigate',
+    },
+  },
 };
 
 /**

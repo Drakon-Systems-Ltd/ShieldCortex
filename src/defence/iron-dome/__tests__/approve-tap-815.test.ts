@@ -41,6 +41,7 @@ import {
   consumeRetryGrant,
   EXACT_CALL_DIGEST_VERSION,
   exactCallDigest,
+  exactDigestForAction,
   getRetryRow,
   grantRetry,
   hashToolCall,
@@ -416,7 +417,7 @@ describe('#815 B — single use', () => {
 describe('#815 B — grantRetry tap auth is exclusive', () => {
   it('a tap never carries a widener, never pairs with a card nonce, and must name the exact hash and epoch', () => {
     const row = getRetryRow({ actionId: ACTION }, { home })!;
-    const tap = { approver: APPROVER, exactDigest: EXACT, epoch: row.denyEpoch };
+    const tap = { approver: APPROVER, exactDigest: EXACT, epoch: row.denyEpoch, actionId: ACTION };
     expect(grantRetry({ id: row.id }, { tap, nonce: 'x'.repeat(64) }, { home, now: base })).toMatchObject({ ok: false, reason: 'not-authenticated' });
     expect(grantRetry({ id: row.id }, { tap: { ...tap, approver: 'mallory' } }, { home, now: base })).toMatchObject({ ok: false, reason: 'not-authenticated' });
     expect(grantRetry({ id: row.id }, { tap: { ...tap, exactDigest: exactCallDigest('Bash', { command: 'id' }) } }, { home, now: base })).toMatchObject({ ok: false, reason: 'hash-mismatch' });
@@ -690,7 +691,7 @@ describe('#815 B — tap grants bind an exact versioned call digest', () => {
     expect(mint(base + 200)).toMatchObject({ ok: false, reason: 'unbound' });
     // The grant store refuses it on its own too.
     const row = getRetryRow({ actionId: ACTION }, { home })!;
-    expect(grantRetry({ id: row.id }, { tap: { approver: APPROVER, exactDigest: EXACT, epoch: row.denyEpoch } }, { home, now: base + 300 }))
+    expect(grantRetry({ id: row.id }, { tap: { approver: APPROVER, exactDigest: EXACT, epoch: row.denyEpoch, actionId: ACTION } }, { home, now: base + 300 }))
       .toMatchObject({ ok: false, reason: 'hash-mismatch' });
     // A digest of another version is not this version's digest.
     seedDenial({ now: base + 400 });
@@ -740,6 +741,109 @@ describe('#1214 — a tap nonce binds the denial it was minted for, not the row\
     seedDenial({ tool: 'tool', hash, exactDigest: null, actionId: X, now: base + 50 });
     seedDenial({ tool: 'tool', hash, exactDigest: exactCallDigest(MCP, A2), actionId: Y, now: base + 60 });
     expect(mint(base + 100, undefined, X)).toMatchObject({ ok: false, reason: 'unbound' });
+  });
+});
+
+describe('#1216 — a tap is verified against the digest recorded for its own action id', () => {
+  type StoredRow = { actionIds: string[]; actionDigests?: Array<Record<string, unknown>> };
+  /** Rewrite the seeded row, as an older binary or a same-UID writer could. */
+  function editRow(edit: (row: StoredRow) => void): void {
+    const file = fencedStateFile(retryControlPath(home));
+    const raw = JSON.parse(readFileSync(file, 'utf8'));
+    delete raw.fence;
+    edit(raw.rows[0]);
+    writeFileSync(file, JSON.stringify(raw), { mode: 0o600 });
+  }
+  /** A well-formed digest no call in this file produces. */
+  const DUMMY = 'd'.repeat(64);
+  const row = () => getRetryRow({ hash: HASH, cwd }, { home })!;
+
+  /** The endpoint refuses before the nonce is spent: neither store changes. */
+  function expectVerifyRefused(m: { nonce: string; exp: number; argsHash: string }, reason: string): void {
+    const before = snapshot();
+    expect(verify(tapFor(m))).toMatchObject({ ok: false, reason });
+    expect(snapshot()).toEqual(before);
+    expect(row().grant).toBeUndefined();
+  }
+
+  /** The grant store, asked directly, refuses on its own under its lock. */
+  function expectGrantRefused(): void {
+    const r = row();
+    expect(grantRetry(
+      { id: r.id },
+      { tap: { approver: APPROVER, exactDigest: EXACT, epoch: r.denyEpoch, actionId: ACTION } },
+      { home, now: base + 300 },
+    )).toMatchObject({ ok: false, reason: 'hash-mismatch' });
+    expect(row().grant).toBeUndefined();
+  }
+
+  it('match: the alias is listed and its current record equals the tap, so the tap is granted', () => {
+    expect(row().actionIds).toEqual([ACTION]);
+    expect(exactDigestForAction(row(), ACTION)).toBe(EXACT);
+    const out = verify(tapFor(mintOk()));
+    expect(out).toMatchObject({ ok: true, grant: { via: 'tap', exactDigest: EXACT } });
+  });
+
+  it('match on a row with several aliases: the latest denial taps with its own record', () => {
+    const Y = 'act-1216000000000002';
+    const variant = { command: 'curl -sS  https://api.example.com/v1/report' };
+    expect(hashToolCall('Bash', variant)).toBe(HASH);
+    seedDenial({ actionId: Y, exactDigest: exactCallDigest('Bash', variant), now: base + 100 });
+    expect(row().actionIds).toEqual([ACTION, Y]);
+    const m = mint(base + 200, undefined, Y);
+    if (!m.ok) throw new Error(`mint refused: ${m.reason}`);
+    expect(m.argsHash).toBe(exactCallDigest('Bash', variant));
+    expect(verify(tapFor(m, { actionId: Y }))).toMatchObject({
+      ok: true, grant: { via: 'tap', exactDigest: exactCallDigest('Bash', variant) },
+    });
+  });
+
+  it('absence: a row with no per-action records (as written before #1214) refuses an outstanding nonce', () => {
+    const m = mintOk();
+    editRow((r) => { delete r.actionDigests; });
+    // The row's latest digest still matches; only the record for ACTION is gone.
+    expect(row().exactDigest).toBe(EXACT);
+    expect(exactDigestForAction(row(), ACTION)).toBeNull();
+    expectVerifyRefused(m, 'args-mismatch');
+    expectGrantRefused();
+    expect(mint(base + 400)).toMatchObject({ ok: false, reason: 'unbound' });
+  });
+
+  it.each([
+    ['another digest', (r: StoredRow) => { r.actionDigests![0].exactDigest = DUMMY; }],
+    ['another digest version', (r: StoredRow) => { r.actionDigests![0].exactDigestVersion = EXACT_CALL_DIGEST_VERSION - 1; }],
+  ])('mismatch: the record for the action id carries %s, so the tap is refused', (_label, edit) => {
+    const m = mintOk();
+    editRow(edit);
+    expect(row().exactDigest).toBe(EXACT);
+    expect(exactDigestForAction(row(), ACTION)).not.toBe(EXACT);
+    expectVerifyRefused(m, 'args-mismatch');
+    expectGrantRefused();
+  });
+
+  it('removed alias: a record whose action id left actionIds is not used, by the endpoint or the grant store', () => {
+    const m = mintOk();
+    // As an older binary's alias rotation leaves a row: the list moved on, the record stayed.
+    editRow((r) => { r.actionIds = ['act-1216000000000003']; });
+    expect(row().exactDigest).toBe(EXACT);
+    expect(row().actionDigests).toEqual([{ actionId: ACTION, exactDigest: EXACT, exactDigestVersion: EXACT_CALL_DIGEST_VERSION }]);
+    expect(exactDigestForAction(row(), ACTION)).toBeNull();
+    expectVerifyRefused(m, 'unknown-action');
+    expectGrantRefused();
+  });
+
+  it('the grant store needs the tap\'s action id: absent or malformed is unauthenticated, another row\'s is refused', () => {
+    const r = row();
+    const tap = { approver: APPROVER, exactDigest: EXACT, epoch: r.denyEpoch };
+    for (const actionId of [undefined, '', 'act-0123', 'ACT-0123456789ABCDEF', 42]) {
+      const auth = { tap: { ...tap, actionId } } as never;
+      expect(grantRetry({ id: r.id }, auth, { home, now: base })).toMatchObject({ ok: false, reason: 'not-authenticated' });
+    }
+    expect(grantRetry({ id: r.id }, { tap: { ...tap, actionId: OTHER_ACTION } }, { home, now: base }))
+      .toMatchObject({ ok: false, reason: 'hash-mismatch' });
+    expect(row().grant).toBeUndefined();
+    // Control: this row's own action id.
+    expect(grantRetry({ id: r.id }, { tap: { ...tap, actionId: ACTION } }, { home, now: base })).toMatchObject({ ok: true });
   });
 });
 
@@ -909,7 +1013,7 @@ describe('#815 B — terminal-only is enforced inside the grant transaction', ()
     const row = getRetryRow({ actionId: ACTION }, { home })!;
     expect(row.denyEpoch).toBe(row0.denyEpoch);
     const before = snapshot();
-    expect(grantRetry({ id: row.id }, { tap: { approver: APPROVER, exactDigest: EXACT, epoch: row.denyEpoch } }, { home, now: base + 200 }))
+    expect(grantRetry({ id: row.id }, { tap: { approver: APPROVER, exactDigest: EXACT, epoch: row.denyEpoch, actionId: ACTION } }, { home, now: base + 200 }))
       .toMatchObject({ ok: false, reason: 'terminal-only' });
     expect(snapshot()).toEqual(before);
     expect(getRetryRow({ actionId: ACTION }, { home })?.grant).toBeUndefined();

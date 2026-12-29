@@ -54,7 +54,7 @@ import {
 } from '../api/events.js';
 import { generateEmbedding, cosineSimilarity } from '../embeddings/index.js';
 import { isWorkerDisposedError } from '../embeddings/generator.js';
-import { isPaused } from '../api/control.js';
+import { isPaused, isPausedInDatabase } from '../api/control.js';
 import { extractFromMemory } from '../graph/extract.js';
 import { processExtractionResult, removeMemoryGraph, replaceMemoryGraph } from '../graph/resolve.js';
 import type { TripleProvenance } from '../graph/resolve.js';
@@ -63,10 +63,13 @@ import {
   runDefencePipeline,
   runDefencePipelinePreviewInternal,
   runDefencePipelineTransactionalInternal,
+  type QuarantineSyncOption,
 } from '../defence/pipeline.js';
 import { resolveDispositionV2, type DispositionV2 } from '../defence/disposition.js';
 import { classifyContentForm } from '../defence/form-classifier.js';
 import { redactForPersistence } from '../defence/sensitivity/pii.js';
+import { highestLevel } from '../defence/sensitivity/levels.js';
+import { heldAuditId, newTextMarker } from '../defence/quarantine/new-text-marker.js';
 import { sweepClusterQuarantine } from '../defence/cluster-quarantine.js';
 import type { SanitisationResult } from '../defence/input-sanitisation/index.js';
 import { syncQuarantineToCloud } from '../cloud/quarantine-sync.js';
@@ -79,12 +82,19 @@ import {
   syncMemoryUpsertToCloud,
 } from '../cloud/memory-sync.js';
 import { isFeatureEnabled } from '../license/gate.js';
-import type { DefenceSource, DefencePipelineResult, AuditOperation, MemoryAdmission } from '../defence/types.js';
-import { checkAccess } from '../defence/trust/access-control.js';
+import type {
+  DefenceSource,
+  DefencePipelineResult,
+  AuditOperation,
+  MemoryAdmission,
+  SensitivityLevel,
+} from '../defence/types.js';
+import { checkAccess, type AccessPolicy } from '../defence/trust/access-control.js';
 import { scoreSource } from '../defence/trust/source-scorer.js';
 import { logAudit, createContentHash, createAuditContentHash, attestedFlag } from '../defence/audit/logger.js';
 import { dispatchWebhook } from '../events/webhooks.js';
 import { safeJsonParse } from './fts.js';
+import { parseStoredTags, storedTagsForEdit, storedTagsForMerge } from './stored-tags.js';
 // Internal use of the link API. links.ts also imports from store.ts (getMemoryById,
 // rowToMemory) — the cycle is safe because both directions only invoke the imported
 // symbols inside function bodies, never at module load. ESM live bindings handle it.
@@ -287,7 +297,7 @@ export function rowToMemory(row: Record<string, unknown>): Memory {
     title: row.title as string,
     content: row.content as string,
     project: row.project as string | undefined,
-    tags: safeJsonParse(row.tags as string, []),
+    tags: parseStoredTags(row.tags),
     salience: row.salience as number,
     accessCount: row.access_count as number,
     lastAccessed: new Date(row.last_accessed as string),
@@ -540,11 +550,14 @@ export class MemoryPausedError extends Error {
 export class MemoryBlockedError extends Error {
   /** The firewall reason without the message prefix, for callers that explain it. */
   readonly reason: string;
+  /** True only when this write put a row in quarantine, where it can be reviewed. */
+  readonly held: boolean;
 
-  constructor(reason: string) {
+  constructor(reason: string, held = false) {
     super(`Memory blocked by defence firewall: ${reason}`);
     this.name = 'MemoryBlockedError';
     this.reason = reason;
+    this.held = held;
   }
 }
 
@@ -580,8 +593,16 @@ export class MemoryClusterAssemblyError extends MemoryBlockedError {
 }
 
 /**
- * Store a blocked memory in quarantine for later review
+ * Memories that were stored and then moved to quarantine within the same
+ * `addMemory` call, together with earlier ones from their source.
  */
+const movedToQuarantine = new WeakSet<Memory>();
+
+/** Did `addMemory` return this memory after moving its row to quarantine? */
+export function wasMovedToQuarantine(memory: Memory): boolean {
+  return movedToQuarantine.has(memory);
+}
+
 type DeferredMemoryEffect = () => void;
 
 function runMemoryEffect(deferredEffects: DeferredMemoryEffect[] | undefined, effect: DeferredMemoryEffect): void {
@@ -589,13 +610,18 @@ function runMemoryEffect(deferredEffects: DeferredMemoryEffect[] | undefined, ef
   else effect();
 }
 
+/**
+ * Store a blocked memory in quarantine for later review. Returns whether the
+ * row was written: a failed insert is logged, and nothing is held then.
+ */
 function quarantineMemory(
   input: MemoryInput,
   source: DefenceSource,
   result: DefencePipelineResult,
   deferredEffects?: DeferredMemoryEffect[],
   strict = false,
-): void {
+): boolean {
+  let written = false;
   try {
     const db = getDatabase();
     // Defensive: coerce firewall_result if content was blocked but result is still ALLOW
@@ -603,8 +629,9 @@ function quarantineMemory(
     // #510: the held copy is evidence of the ATTACK shape, not of the person in
     // it — PII identifiers are redacted here exactly as on an admitted row.
     const held = redactForPersistence({ title: input.title, content: input.content }).fields;
-    db.prepare(`INSERT INTO quarantine (original_title, original_content, project, source_type, source_identifier, reason, threat_indicators, anomaly_score, firewall_result, audit_id, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`)
-      .run(held.title, held.content, input.project ?? null, source.type, source.identifier, result.firewall.reason, JSON.stringify(result.firewall.threatIndicators), result.firewall.anomalyScore, firewallResult, result.auditId);
+    db.prepare(`INSERT INTO quarantine (original_title, original_content, project, source_type, source_identifier, reason, threat_indicators, anomaly_score, firewall_result, audit_id, reviewed_by, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`)
+      .run(held.title, held.content, input.project ?? null, source.type, source.identifier, result.firewall.reason, JSON.stringify(result.firewall.threatIndicators), result.firewall.anomalyScore, firewallResult, heldAuditId(result.auditId), newTextMarker(result.auditId, input.cloudExcluded));
+    written = true;
 
     // Webhook notification (fire-and-forget)
     runMemoryEffect(deferredEffects, () => {
@@ -618,6 +645,7 @@ function quarantineMemory(
     if (strict) throw e;
     console.error('[shieldcortex] Failed to quarantine memory:', e);
   }
+  return written;
 }
 
 export interface MemoryAdmissionAssessment {
@@ -627,6 +655,20 @@ export interface MemoryAdmissionAssessment {
   contentHash: string;
   title: string;
   project: string | null;
+}
+
+/**
+ * A new memory that is passed in as excluded from Cloud is held on this device
+ * only. An approved item brings the level it was held with.
+ */
+function newMemorySync(input: MemoryInput, heldLevel?: SensitivityLevel): QuarantineSyncOption {
+  if (input.cloudExcluded) return { mayBeSent: false };
+  return {
+    mayBeSent: true,
+    memories: heldLevel === undefined
+      ? []
+      : [{ cloudExcluded: false, sensitivityLevel: heldLevel, project: input.project ?? null }],
+  };
 }
 
 type AdmissionSideEffects = 'record' | 'preview' | 'transactional';
@@ -639,11 +681,18 @@ function assessMemoryAdmissionInternal(
   deferredEffects?: DeferredMemoryEffect[],
   sanitiseInputForTest?: (content: string) => SanitisationResult,
   memoryAdmission?: MemoryAdmission,
+  heldLevel?: SensitivityLevel,
 ): MemoryAdmissionAssessment {
   const effectiveSource: DefenceSource = source ?? UNATTRIBUTED_SOURCE;
   // SCN-010: only the agent's own MCP admission (M3) sets this; every other
   // caller leaves it undefined and keeps exactly the pre-SCN-010 pipeline.
   const admission = memoryAdmission ? { memoryAdmission } : {};
+  const runOptions = {
+    sourceAttested,
+    redactionSiblings: { tags: input.tags, metadata: input.metadata },
+    quarantineSync: newMemorySync(input, heldLevel),
+    ...admission,
+  };
   const result = sideEffects === 'preview'
     ? runDefencePipelinePreviewInternal(
       input.content,
@@ -651,7 +700,7 @@ function assessMemoryAdmissionInternal(
       effectiveSource,
       undefined,
       input.project,
-      { sourceAttested, redactionSiblings: { tags: input.tags, metadata: input.metadata }, ...admission },
+      runOptions,
       sanitiseInputForTest,
     )
     : sideEffects === 'transactional'
@@ -662,10 +711,10 @@ function assessMemoryAdmissionInternal(
         deferredEffects ?? [],
         undefined,
         input.project,
-        { sourceAttested, redactionSiblings: { tags: input.tags, metadata: input.metadata }, ...admission },
+        runOptions,
         sanitiseInputForTest,
       )
-      : runDefencePipeline(input.content, input.title, effectiveSource, undefined, input.project, { sourceAttested, redactionSiblings: { tags: input.tags, metadata: input.metadata }, ...admission });
+      : runDefencePipeline(input.content, input.title, effectiveSource, undefined, input.project, runOptions);
   const disposition = resolveDispositionV2({
     allowed: result.allowed,
     firewallResult: result.firewall.result,
@@ -695,9 +744,10 @@ function assessMemoryAdmission(
   input: MemoryInput,
   source?: DefenceSource,
   options?: { sourceAttested?: boolean; memoryAdmission?: MemoryAdmission },
+  heldLevel?: SensitivityLevel,
 ): MemoryAdmissionAssessment {
   return assessMemoryAdmissionInternal(
-    input, source, options?.sourceAttested, 'record', undefined, undefined, options?.memoryAdmission,
+    input, source, options?.sourceAttested, 'record', undefined, undefined, options?.memoryAdmission, heldLevel,
   );
 }
 
@@ -708,6 +758,14 @@ interface InternalAddMemoryOptions {
   assessment: MemoryAdmissionAssessment;
   deferredEffects: DeferredMemoryEffect[];
   trustCeiling: number;
+}
+
+const QUARANTINE_APPROVAL_TOKEN = Symbol('quarantine-approval');
+
+/** An approved quarantine item: the stored level is never below the one it was held with. */
+interface ApprovalAddOptions {
+  token: typeof QUARANTINE_APPROVAL_TOKEN;
+  heldLevel: SensitivityLevel;
 }
 
 function assertAssessmentMatches(
@@ -727,21 +785,35 @@ function assertAssessmentMatches(
   }
 }
 
+interface AddMemoryOptions {
+  sourceAttested?: boolean;
+  memoryAdmission?: MemoryAdmission;
+  /**
+   * INTERNAL — set by the `remember` tool only; not a setting and not part of
+   * its input. The insert takes the database write lock first and reads the
+   * stored control state under it, so a Pause from another process either
+   * stops this save or comes after it.
+   */
+  checkPauseAtWrite?: boolean;
+}
+
 /** Add a new memory through the full defended admission seam. */
 export function addMemory(
   input: MemoryInput,
   config?: MemoryConfig,
   source?: DefenceSource,
-  options?: { sourceAttested?: boolean; memoryAdmission?: MemoryAdmission },
+  options?: AddMemoryOptions,
 ): Memory;
 export function addMemory(
   input: MemoryInput,
   config: MemoryConfig = resolveMemoryConfig(),
   source?: DefenceSource,
-  options?: { sourceAttested?: boolean; memoryAdmission?: MemoryAdmission },
-  internal?: InternalAddMemoryOptions,
+  options?: AddMemoryOptions,
+  capability?: InternalAddMemoryOptions | ApprovalAddOptions,
 ): Memory {
-  if (internal && internal.token !== NATIVE_IMPORT_ADMISSION_TOKEN) {
+  const internal = capability?.token === NATIVE_IMPORT_ADMISSION_TOKEN ? capability : undefined;
+  const approval = capability?.token === QUARANTINE_APPROVAL_TOKEN ? capability : undefined;
+  if (capability && !internal && !approval) {
     throw new MemoryBlockedError('invalid internal admission capability');
   }
   // Check if memory creation is paused
@@ -783,7 +855,7 @@ export function addMemory(
   const assessment = internal?.assessment ?? assessMemoryAdmission(input, source, {
     sourceAttested: options?.sourceAttested,
     memoryAdmission: options?.memoryAdmission,
-  });
+  }, approval?.heldLevel);
   if (internal) {
     assertAssessmentMatches(input, source, assessment);
     if (!assessment.result.allowed || assessment.disposition.action !== 'store') {
@@ -833,6 +905,7 @@ export function addMemory(
     // sync it — sync the now-held content here (genuine BLOCK/QUARANTINE were
     // already synced inside the pipeline).
     if (disposition.subAgentHold && isFeatureEnabled('cloud_sync')) try {
+      const sync = newMemorySync(input, approval?.heldLevel);
       const indicators = defenceResult.firewall.threatIndicators.map(t =>
         typeof t === 'string' ? t : (t as { pattern?: string }).pattern ?? String(t)
       );
@@ -847,13 +920,14 @@ export function addMemory(
         firewall_result: defenceResult.firewall.result,
         project: input.project ?? null,
         sensitivity_level: defenceResult.sensitivity.level,
+        memories: sync.mayBeSent ? sync.memories : undefined,
       });
     } catch {
       // Cloud sync must never affect local quarantine flow
     }
 
-    quarantineMemory(input, effectiveSource, defenceResult, internal?.deferredEffects);
-    throw new MemoryBlockedError(defenceResult.firewall.reason);
+    const held = quarantineMemory(input, effectiveSource, defenceResult, internal?.deferredEffects);
+    throw new MemoryBlockedError(defenceResult.firewall.reason, held);
     }
     // auto-released → fall through to normal storage. Stamp the verdict ALLOW
     // (and a distinguishing reason) so the stored memory's defence_verdict is
@@ -878,9 +952,12 @@ export function addMemory(
   const scannedSensitivity = defenceResult.sensitivity.level;
   // Redaction floor: keep aligned with scripts/lib/capture-prompt.mjs and
   // scripts/lib/save-memory.mjs (atLeastConfidential); never lower higher levels.
-  const stampedSensitivity = persisted.redacted && (scannedSensitivity === 'PUBLIC' || scannedSensitivity === 'INTERNAL' || scannedSensitivity === 'PERSONAL')
+  const redactedSensitivity = persisted.redacted && (scannedSensitivity === 'PUBLIC' || scannedSensitivity === 'INTERNAL' || scannedSensitivity === 'PERSONAL')
     ? 'CONFIDENTIAL'
     : scannedSensitivity;
+  // The held text of an approved item is redacted, so its own scan can give a
+  // lower level than the item was held with.
+  const stampedSensitivity = approval ? highestLevel([redactedSensitivity, approval.heldLevel]) : redactedSensitivity;
 
   // Calculate salience if not provided
   const salience = input.salience ?? calculateSalience(input);
@@ -930,7 +1007,8 @@ export function addMemory(
   // crash cannot commit the local row without a durable outbound event (or vice versa).
   let createOutboxRecord: import('../cloud/memory-sync.js').SyncedMemoryRecord | null = null;
   let createOutboxKey: string | null = null;
-  const insertedId = db.transaction(() => {
+  const insert = db.transaction(() => {
+    if (options?.checkPauseAtWrite && isPausedInDatabase()) throw new MemoryPausedError();
     const memoryUuid = randomUUID();
     const result = stmt.run(
       memoryUuid,
@@ -989,7 +1067,8 @@ export function addMemory(
       }
     }
     return id;
-  })();
+  });
+  const insertedId = options?.checkPauseAtWrite ? insert.immediate() : insert();
 
   const memory = getMemoryById(insertedId)!;
 
@@ -1002,6 +1081,7 @@ export function addMemory(
     try {
       const cluster = sweepClusterQuarantine(db, { source: sourceDetails.sourceValue ?? '' });
       if (cluster.quarantined > 0) {
+        if (cluster.ids.includes(memory.id)) movedToQuarantine.add(memory);
         runMemoryEffect(internal?.deferredEffects, () => {
           dispatchWebhook('memory_quarantined', {
             id: null,
@@ -1110,6 +1190,22 @@ export function addMemory(
   runMemoryEffect(internal?.deferredEffects, () => scheduleMemoryLimitCheck(config));
 
   return memory;
+}
+
+/**
+ * Store an approved quarantine item. Used by quarantine review only and not
+ * exported from the package barrel: `heldLevel` is no option of `addMemory`.
+ */
+export function addApprovedMemory(input: MemoryInput, source: DefenceSource, heldLevel: SensitivityLevel): Memory {
+  const approvedAdd = addMemory as unknown as (
+    value: MemoryInput,
+    config: MemoryConfig | undefined,
+    valueSource: DefenceSource,
+    options: { sourceAttested: true },
+    capability: ApprovalAddOptions,
+  ) => Memory;
+  // The approval source is a code constant, so it is attested by construction.
+  return approvedAdd(input, undefined, source, { sourceAttested: true }, { token: QUARANTINE_APPROVAL_TOKEN, heldLevel });
 }
 
 /**
@@ -1234,12 +1330,20 @@ export function createNativeImportAdmissionSessionInternal(
     }
   };
 
-  /** A durable write may only ever be keyed to a real, audited assessment. */
-  const assertDurableAssessment = (assessment: MemoryAdmissionAssessment): void => {
-    if (previewAssessments.has(assessment) || assessment.result.auditId === -1) {
+  /** This session made the assessment for real: no preview, and none of another session. */
+  const assertSessionAssessment = (assessment: MemoryAdmissionAssessment): void => {
+    if (previewAssessments.has(assessment)) {
       throw new MemoryBlockedError('native import cannot persist a preview assessment');
     }
     if (!assessments.has(assessment)) throw new MemoryBlockedError('foreign native-import assessment');
+  };
+
+  /** A memory, and the record of an assembly, also need the audit row of the assessment. */
+  const assertDurableAssessment = (assessment: MemoryAdmissionAssessment): void => {
+    assertSessionAssessment(assessment);
+    if (assessment.result.auditId === -1) {
+      throw new MemoryBlockedError('native import cannot persist a preview assessment');
+    }
   };
 
   return {
@@ -1260,7 +1364,8 @@ export function createNativeImportAdmissionSessionInternal(
     persistRejection(input, source, assessment) {
       assertNativeShape(input, source);
       assertAssessmentMatches(input, source, assessment);
-      assertDurableAssessment(assessment);
+      // Without its audit row the held copy is kept too. It gets no marker, so the bulk sync does not send it.
+      assertSessionAssessment(assessment);
       if (assessment.result.allowed && assessment.disposition.action === 'store') {
         throw new MemoryBlockedError('cannot persist an allowed assessment as a rejection');
       }
@@ -1287,8 +1392,8 @@ export function createNativeImportAdmissionSessionInternal(
       const quarantineInsert = db.prepare(`
         INSERT INTO quarantine (
           original_title, original_content, project, source_type, source_identifier,
-          reason, threat_indicators, anomaly_score, firewall_result, audit_id, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUARANTINE', ?, 'pending')
+          reason, threat_indicators, anomaly_score, firewall_result, audit_id, reviewed_by, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUARANTINE', ?, ?, 'pending')
       `);
       // One durable audit + quarantine row per detected fragment, attributed to
       // the stable per-file source key so the record survives the rollback that
@@ -1327,7 +1432,8 @@ export function createNativeImportAdmissionSessionInternal(
             detail.reason,
             JSON.stringify(['class_b_cluster']),
             0.9,
-            auditId === -1 ? null : auditId,
+            heldAuditId(auditId),
+            newTextMarker(auditId, input.cloudExcluded),
           );
         }
         // Dashboard/IPC truth for the same detection. The rolled-back
@@ -1452,9 +1558,6 @@ function refreshEmbeddingAsync(memoryId: number, title: string, content: string)
 }
 
 /**
- * Update a memory
- */
-/**
  * Provenance for triples re-extracted on an update/merge (Phase E). Uses the
  * memory's own stored source/trust, always treated as unattested — the update
  * re-scan runs unattributed, so writer_trust is conservatively capped. Returns
@@ -1465,16 +1568,18 @@ function updateProvenance(memory: Memory): TripleProvenance | undefined {
   return { writerSource: memory.source, writerTrust: memory.trustScore, attested: false };
 }
 
-export function updateMemory(
-  id: number,
-  updates: Partial<MemoryInput>,
-  /** SCN-010 M3: the MCP remember dedupe branch passes the agent admission flag. */
-  options?: { memoryAdmission?: MemoryAdmission },
-): Memory | null {
-  const db = getDatabase();
-  const existing = getMemoryById(id);
-  if (!existing) return null;
+/** The `tags` column as it is stored, for a write that keeps the tags. */
+function storedTagsColumn(db: ReturnType<typeof getDatabase>, id: number): unknown {
+  return db.prepare('SELECT tags FROM memories WHERE id = ?').pluck().get(id);
+}
 
+/** The defence scan of an edit. Throws when the edit is refused. */
+function scanUpdate(
+  db: ReturnType<typeof getDatabase>,
+  existing: Memory,
+  updates: Partial<MemoryInput>,
+  options?: { memoryAdmission?: MemoryAdmission },
+): void {
   // DEFENCE: re-scan when content/title changes — the UPDATE path is otherwise
   // an unscanned write (reachable via remember-dedup + the dashboard PATCH).
   // Mirror mergeMemories: fail closed on a non-ALLOW verdict so a poison content
@@ -1483,14 +1588,37 @@ export function updateMemory(
     const scanContent = updates.content !== undefined ? updates.content : existing.content;
     const scanTitle = updates.title !== undefined ? updates.title : existing.title;
     const defenceResult = runDefencePipeline(scanContent, scanTitle, UNATTRIBUTED_SOURCE, undefined, existing.project ?? undefined, {
-      redactionSiblings: { tags: updates.tags ?? existing.tags, metadata: updates.metadata ?? existing.metadata },
+      redactionSiblings: { tags: updates.tags ?? storedTagsForEdit(storedTagsColumn(db, existing.id)).seen, metadata: updates.metadata ?? existing.metadata },
+      // This scan sends no quarantined text.
+      quarantineSync: { mayBeSent: false },
       ...(options?.memoryAdmission ? { memoryAdmission: options.memoryAdmission } : {}),
     });
     if (defenceResult.firewall.result !== 'ALLOW') {
       throw new MemoryBlockedError(defenceResult.firewall.reason);
     }
   }
+}
 
+/** True when an edit touches a field that the redaction looks at. */
+const editsRedactedField = (updates: Partial<MemoryInput>): boolean =>
+  updates.content !== undefined || updates.title !== undefined || updates.tags !== undefined || updates.metadata !== undefined;
+
+/**
+ * Redact and write an edit. Runs in one transaction. For an edit that is redacted,
+ * `existing` is the memory as it was read in that transaction, so that the
+ * redaction sees the row that is written. Returns the updates as they were
+ * written, or null when there was nothing to write.
+ */
+function writeUpdate(
+  db: ReturnType<typeof getDatabase>,
+  existing: Memory,
+  updates: Partial<MemoryInput>,
+): {
+  updates: Partial<MemoryInput>;
+  outboxRecord: import('../cloud/memory-sync.js').SyncedMemoryRecord | null;
+  outboxKey: string | null;
+} | null {
+  const id = existing.id;
   const fields: string[] = [];
   const values: unknown[] = [];
 
@@ -1499,11 +1627,12 @@ export function updateMemory(
   // of every submitted text field — a repeat of an already-redacted input must
   // not fall through as raw text. Untouched fields are rewritten only when
   // redaction changes them (legacy plaintext, or contacts next to a new identifier).
-  if (updates.content !== undefined || updates.title !== undefined || updates.tags !== undefined || updates.metadata !== undefined) {
+  if (editsRedactedField(updates)) {
+    const stored = storedTagsForEdit(storedTagsColumn(db, id));
     const effective = {
       title: updates.title ?? existing.title,
       content: updates.content ?? existing.content,
-      tags: updates.tags ?? existing.tags,
+      tags: updates.tags ?? stored.seen,
       metadata: updates.metadata ?? existing.metadata,
     };
     const redaction = redactForPersistence(effective);
@@ -1513,7 +1642,9 @@ export function updateMemory(
         ...updates,
         ...(updates.title !== undefined || redaction.fields.title !== existing.title ? { title: redaction.fields.title } : {}),
         ...(updates.content !== undefined || redaction.fields.content !== existing.content ? { content: redaction.fields.content } : {}),
-        ...(updates.tags !== undefined || changed(redaction.fields.tags, existing.tags) ? { tags: redaction.fields.tags } : {}),
+        ...(updates.tags !== undefined || changed(redaction.fields.tags, stored.seen)
+          ? { tags: updates.tags ? redaction.fields.tags as string[] : stored.toStore(redaction.fields.tags) }
+          : {}),
         ...(updates.metadata !== undefined || changed(redaction.fields.metadata, existing.metadata) ? { metadata: redaction.fields.metadata } : {}),
       };
       // Never let the row sit below CONFIDENTIAL while it names an identifier.
@@ -1620,8 +1751,7 @@ export function updateMemory(
   // mirroring addMemory's fire-and-forget embedding write. Cleared-but-not-yet-
   // recomputed rows are simply absent from vector recall until the recompute
   // lands (FTS still covers them); a stale match is the unacceptable outcome.
-  const embeddedTextChanged = updates.title !== undefined || updates.content !== undefined;
-  if (embeddedTextChanged) {
+  if (updates.title !== undefined || updates.content !== undefined) {
     fields.push('embedding = NULL');
   }
 
@@ -1639,23 +1769,56 @@ export function updateMemory(
     values.push(classifyContentForm(updates.content));
   }
 
-  if (fields.length === 0) return existing;
+  if (fields.length === 0) return null;
 
   values.push(id);
   // #409 — UPDATE + memory outbox in one transaction.
-  let updateOutboxRecord: import('../cloud/memory-sync.js').SyncedMemoryRecord | null = null;
-  let updateOutboxKey: string | null = null;
-  db.transaction(() => {
-    db.prepare(`UPDATE memories SET ${fields.join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(...values);
-    if (isFeatureEnabled('cloud_sync')) {
-      updateOutboxRecord = cloudMemorySync().buildMemoryUpsertOutboxRecord(id);
-      if (updateOutboxRecord) {
-        updateOutboxKey = cloudMemorySync().writeMemorySyncOutbox(updateOutboxRecord, { op: 'upsert', db }).deliveryKey;
-      }
+  db.prepare(`UPDATE memories SET ${fields.join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(...values);
+  let outboxRecord: import('../cloud/memory-sync.js').SyncedMemoryRecord | null = null;
+  let outboxKey: string | null = null;
+  if (isFeatureEnabled('cloud_sync')) {
+    outboxRecord = cloudMemorySync().buildMemoryUpsertOutboxRecord(id);
+    if (outboxRecord) {
+      outboxKey = cloudMemorySync().writeMemorySyncOutbox(outboxRecord, { op: 'upsert', db }).deliveryKey;
     }
-  })();
+  }
+  return { updates, outboxRecord, outboxKey };
+}
 
-  const updatedMemory = getMemoryById(id)!;
+/**
+ * Update a memory
+ */
+export function updateMemory(
+  id: number,
+  requested: Partial<MemoryInput>,
+  /** SCN-010 M3: the MCP remember dedupe branch passes the agent admission flag. */
+  options?: { memoryAdmission?: MemoryAdmission },
+): Memory | null {
+  const db = getDatabase();
+  const existing = getMemoryById(id);
+  if (!existing) return null;
+
+  scanUpdate(db, existing, requested, options);
+
+  // A write that reads first takes the write lock before it reads, so it waits
+  // for another writer as a plain UPDATE does. It then works on the memory as it
+  // is after that wait: another connection may have changed or removed it.
+  // Any other edit writes only what the caller sent, and has to start with its
+  // UPDATE: with a read before it, it fails beside another writer and does not wait.
+  const readsFirst = editsRedactedField(requested);
+  const write = db.transaction(() => {
+    const current = readsFirst ? getMemoryById(id) : existing;
+    return current && writeUpdate(db, current, requested);
+  });
+  const written = readsFirst ? write.immediate() : write();
+  // Nothing to write, or the memory is gone.
+  if (!written) return getMemoryById(id);
+  const { updates, outboxRecord, outboxKey } = written;
+
+  const embeddedTextChanged = updates.title !== undefined || updates.content !== undefined;
+  const updatedMemory = getMemoryById(id);
+  // The UPDATE found no row, or the memory was removed right after it.
+  if (!updatedMemory) return null;
 
   if (embeddedTextChanged) {
     refreshEmbeddingAsync(updatedMemory.id, updatedMemory.title, updatedMemory.content);
@@ -1712,8 +1875,8 @@ export function updateMemory(
   persistEvent('memory_updated', { memory: updatedMemory });
 
   if (isFeatureEnabled('cloud_sync')) {
-    if (updateOutboxRecord) {
-      cloudMemorySync().dispatchMemoryOutboxBestEffort(updateOutboxRecord, updateOutboxKey ?? undefined);
+    if (outboxRecord) {
+      cloudMemorySync().dispatchMemoryOutboxBestEffort(outboxRecord, outboxKey ?? undefined);
     } else {
       syncMemoryUpsertToCloud(updatedMemory);
     }
@@ -1752,6 +1915,7 @@ export function mergeMemories(
     const removed = getMemoryById(removedId);
 
     if (!kept || !removed) return null;
+    const storedTags = storedTagsForMerge(storedTagsColumn(db, keptId), storedTagsColumn(db, removedId));
 
     const mergedSnippets = uniqueSentencesFrom(removed.content, kept.content);
     const rawMergedContent = mergedSnippets.length > 0
@@ -1778,16 +1942,17 @@ export function mergeMemories(
         // #510: everything the merged row will carry beside its content, so the
         // audit hash is taken over the text the row stores.
         redactionSiblings: {
-          tags: [...(kept.tags ?? []), ...(removed.tags ?? [])],
+          tags: storedTags.seen,
           metadata: { ...kept.metadata, mergedFrom: [removed.title] },
         },
+        // This scan sends no quarantined text.
+        quarantineSync: { mayBeSent: false },
       },
     );
     if (defenceResult.firewall.result !== 'ALLOW') {
       throw new MemoryBlockedError(defenceResult.firewall.reason);
     }
 
-    const rawMergedTags = Array.from(new Set([...(kept.tags ?? []), ...(removed.tags ?? [])]));
     const mergedFrom = Array.isArray(kept.metadata?.mergedFrom)
       ? [...kept.metadata.mergedFrom as unknown[]]
       : [];
@@ -1803,7 +1968,7 @@ export function mergeMemories(
     const mergeRedaction = redactForPersistence({
       title: kept.title,
       content: rawMergedContent,
-      tags: rawMergedTags,
+      tags: storedTags.seen,
       metadata: {
         ...kept.metadata,
         mergedFrom,
@@ -1812,7 +1977,7 @@ export function mergeMemories(
     });
     const mergedTitle = mergeRedaction.fields.title;
     const mergedContent = mergeRedaction.fields.content;
-    const mergedTags = mergeRedaction.fields.tags;
+    const mergedTags = storedTags.toStore(mergeRedaction.fields.tags);
     const mergedMetadata = mergeRedaction.fields.metadata;
 
     const mergedStatus: MemoryStatus =
@@ -1926,32 +2091,88 @@ export function mergeMemories(
   });
 }
 
+interface DeleteMemoryCallbacks {
+  /** Called with the reason when the access check refuses the delete. */
+  onDenied?: (reason: string) => void;
+  /**
+   * Receives the publication step (cloud dispatches and the in-process delete
+   * event) instead of deleteMemory running it. For a caller that holds an outer
+   * transaction: run it once that transaction has committed, drop it otherwise.
+   */
+  deferPublish?: (publish: () => void) => void;
+}
+
+/**
+ * The access check of a delete, on the columns of one row. `deleteMemory`
+ * enforces it and `forget` previews with it, so both come to the same answer.
+ * It writes no audit row.
+ */
+export function checkDeleteAccess(
+  row: { id: number; source: string | null; sensitivity_level: string | null },
+  source: DefenceSource,
+  mode: 'delete' | 'revoke' | 'operator-delete' = 'delete',
+): AccessPolicy {
+  return checkAccess(row, source, mode);
+}
+
 /**
  * Delete a memory
  */
 export function deleteMemory(
   id: number,
+  source: DefenceSource,
+  opts: DeleteMemoryCallbacks & { mode: 'operator-delete' },
+  attested?: boolean,
+): boolean;
+export function deleteMemory(
+  id: number,
   source?: DefenceSource,
-  opts?: { mode?: 'delete' | 'revoke' },
+  opts?: DeleteMemoryCallbacks & { mode?: 'delete' | 'revoke' },
+  attested?: boolean,
+): boolean;
+export function deleteMemory(
+  id: number,
+  source?: DefenceSource,
+  opts?: DeleteMemoryCallbacks & { mode?: 'delete' | 'revoke' | 'operator-delete' },
   attested?: boolean,
 ): boolean {
   const db = getDatabase();
   const aclOp = opts?.mode ?? 'delete';
+  // Operator deletes of existing rows require a qualifying source; a first-read
+  // miss returns false. A missing source is checked as an unattributed caller.
+  if (aclOp === 'operator-delete' && !source) source = UNATTRIBUTED_SOURCE;
+  // The ledger has no operator discriminator; the operator's source identifier
+  // already records who did it.
+  const auditOp: AuditOperation = aclOp === 'operator-delete' ? 'delete' : aclOp;
+
+  // Graph cleanup, the audit append and the event write log their errors and go
+  // on. SQLite can end the whole transaction on such an error, and what follows
+  // would then be stored outside the caller's transaction: stop instead.
+  const nested = db.inTransaction;
+  const assertCallerTransactionOpen = (step: string): void => {
+    if (nested && !db.inTransaction) throw new Error(`SQLite ended the transaction during ${step}`);
+  };
 
   // ACCESS CONTROL: Check delete permission. mode 'revoke' uses the
-  // trust-hierarchy rule (own OR outrank); 'delete' (default) stays own-only.
+  // trust-hierarchy rule (own OR outrank); 'operator-delete' is the dashboard
+  // operator (user-type only); 'delete' (default) stays own-only.
   if (source) {
     const row = db.prepare('SELECT id, source, sensitivity_level FROM memories WHERE id = ?').get(id) as Record<string, unknown> | undefined;
     if (row) {
-      const policy = checkAccess(
+      const policy = checkDeleteAccess(
         { id: row.id as number, source: row.source as string | null, sensitivity_level: row.sensitivity_level as string | null },
         source,
         aclOp,
       );
       if (!policy.canDelete) {
-        logAccessDenial(id, source, policy.reason, aclOp, attested);
+        logAccessDenial(id, source, policy.reason, auditOp, attested);
+        assertCallerTransactionOpen('the audit write');
+        opts?.onDenied?.(policy.reason);
         return false;
       }
+    } else if (aclOp === 'operator-delete') {
+      // The access check needs a row; without one there is nothing to delete.
+      return false;
     }
   }
 
@@ -1963,6 +2184,7 @@ export function deleteMemory(
       removeMemoryGraph(id);
     } catch (e) {
       console.error('[shieldcortex] Graph cleanup before delete failed:', e);
+      assertCallerTransactionOpen('graph cleanup');
     }
   }
 
@@ -2001,19 +2223,25 @@ export function deleteMemory(
     // caller is attributed. Internal source-less deletes (merge/consolidation)
     // are machinery, not user actions, so they're not audited here.
     if (source) {
-      logAllowedDelete(id, source, (memory.project as string | undefined) ?? null, aclOp, attested);
+      logAllowedDelete(id, source, (memory.project as string | undefined) ?? null, auditOp, attested);
+      assertCallerTransactionOpen('the audit write');
     }
-    if (isFeatureEnabled('cloud_sync')) {
-      if (deleteMemoryRecord) {
-        cloudMemorySync().dispatchMemoryOutboxBestEffort(deleteMemoryRecord, deleteMemoryKey ?? undefined);
+    const publish = (): void => {
+      if (isFeatureEnabled('cloud_sync')) {
+        if (deleteMemoryRecord) {
+          cloudMemorySync().dispatchMemoryOutboxBestEffort(deleteMemoryRecord, deleteMemoryKey ?? undefined);
+        }
+        if (deleteGraphEnvelope && deleteGraphDeliveryKey) {
+          cloudGraphSync().dispatchGraphOutboxBestEffort(deleteGraphEnvelope, deleteGraphDeliveryKey);
+        }
       }
-      if (deleteGraphEnvelope && deleteGraphDeliveryKey) {
-        cloudGraphSync().dispatchGraphOutboxBestEffort(deleteGraphEnvelope, deleteGraphDeliveryKey);
-      }
-    }
-    emitMemoryDeleted(id, memory.title);
+      emitMemoryDeleted(id, memory.title);
+    };
+    if (opts?.deferPublish) opts.deferPublish(publish);
+    else publish();
     // Persist event for cross-process IPC (MCP → Dashboard)
     persistEvent('memory_deleted', { memoryId: id, title: memory.title });
+    assertCallerTransactionOpen('the event write');
   }
 
   return deleted;
@@ -2314,7 +2542,7 @@ export {
 // MEMORY SEARCH / RECALL — moved to ./search-recall.ts
 // ============================================================================
 // Phase 3 of the store.ts split. The search/recall group (the public
-// `searchMemories`, `searchMemoriesExplained`, `recallWithEmbeddings`
+// `searchMemories`, `searchMemoriesReadOnly`, `searchMemoriesExplained`, `recallWithEmbeddings`
 // entry points plus the internal `searchMemoriesInternal` pipeline and
 // the module-level `searchCount` activation-cache pruner) lives in
 // src/memory/search-recall.ts. Re-exported here so every existing
@@ -2324,6 +2552,7 @@ export {
 // cycle pattern used by links.ts and lifecycle.ts.
 export {
   searchMemories,
+  searchMemoriesReadOnly,
   searchMemoriesExplained,
   recallWithEmbeddings,
 } from './search-recall.js';

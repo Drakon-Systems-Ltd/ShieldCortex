@@ -6,10 +6,13 @@
  * Uses only Node.js built-ins — no new dependencies.
  */
 
+import { isUtf8 } from 'buffer';
 import fs from 'fs';
 import path from 'path';
 
-import type { XRayFinding } from './types.js';
+import type { XRayFinding, XRaySkipReason } from './types.js';
+import { isWellFormed, textViews } from '../defence/text-decode.js';
+import { canBeJudged, hasImageSignature, IMAGE_EXTENSIONS, looksLikeText } from './file-type.js';
 import { detectPatterns, detectFilenameDirectives } from './patterns.js';
 
 // ── Constants ───────────────────────────────────────────────
@@ -20,11 +23,11 @@ const CODE_EXTENSIONS = new Set(['.js', '.ts', '.mjs', '.cjs', '.mts', '.cts', '
 /** Extensions treated as JSON. */
 const JSON_EXTENSIONS = new Set(['.json']);
 
-/** Extensions treated as images. */
-const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp']);
-
 /** Maximum file size to scan (10 MB). */
 const MAX_FILE_SIZE = 10 * 1024 * 1024;
+
+/** How much of an image outside a skill or plugin is searched for text (1 MB). */
+const IMAGE_TEXT_BYTES = 1024 * 1024;
 
 // ── Image EOI markers ───────────────────────────────────────
 
@@ -109,7 +112,7 @@ function checkPolyglot(buf: Buffer): XRayFinding | null {
 
 // ── Image scanner ───────────────────────────────────────────
 
-function scanImage(filePath: string, buf: Buffer): XRayFinding[] {
+function scanImage(filePath: string, buf: Buffer, textBytes: number): XRayFinding[] {
   const findings: XRayFinding[] = [];
   const ext = path.extname(filePath).toLowerCase();
 
@@ -176,7 +179,7 @@ function scanImage(filePath: string, buf: Buffer): XRayFinding[] {
 
   // Check EXIF/metadata chunks for text with AI directives
   // Look for readable text in the binary that matches AI directive patterns
-  const textChunks = extractTextFromBinary(buf);
+  const textChunks = extractTextFromBinary(buf.subarray(0, textBytes));
   if (textChunks) {
     const metaFindings = detectPatterns(textChunks, filePath);
     for (const f of metaFindings) {
@@ -191,27 +194,18 @@ function scanImage(filePath: string, buf: Buffer): XRayFinding[] {
 }
 
 /**
- * Extract readable ASCII/UTF-8 text sequences from a binary buffer.
+ * Extract readable ASCII text sequences from a binary buffer.
  * Returns concatenated text chunks >= 8 chars for pattern scanning.
  */
 function extractTextFromBinary(buf: Buffer): string | null {
   const chunks: string[] = [];
-  let current = '';
+  let start = 0;
 
-  for (let i = 0; i < buf.length && i < 1024 * 1024; i++) {
-    const byte = buf[i];
+  for (let i = 0; i <= buf.length; i++) {
     // Printable ASCII range
-    if (byte >= 0x20 && byte <= 0x7e) {
-      current += String.fromCharCode(byte);
-    } else {
-      if (current.length >= 8) {
-        chunks.push(current);
-      }
-      current = '';
-    }
-  }
-  if (current.length >= 8) {
-    chunks.push(current);
+    if (i < buf.length && buf[i] >= 0x20 && buf[i] <= 0x7e) continue;
+    if (i - start >= 8) chunks.push(buf.toString('latin1', start, i));
+    start = i + 1;
   }
 
   return chunks.length > 0 ? chunks.join('\n') : null;
@@ -255,159 +249,169 @@ function scanJson(filePath: string, content: string): XRayFinding[] {
   return findings;
 }
 
+// ── Text scanner ────────────────────────────────────────────
+
+/** Scan one reading of a file as text. */
+function scanText(filePath: string, ext: string, content: string): XRayFinding[] {
+  const findings = JSON_EXTENSIONS.has(ext) ? scanJson(filePath, content) : detectPatterns(content, filePath);
+  const zw = hasZeroWidthUnicode(content);
+  if (zw) findings.push({ ...zw, file: filePath });
+  return findings;
+}
+
+function scanPolyglot(filePath: string, buf: Buffer): XRayFinding[] {
+  const polyglot = checkPolyglot(buf);
+  return polyglot ? [{ ...polyglot, file: filePath }] : [];
+}
+
+/** Each check once: two readings of a file can match the same one. */
+function uniqueByTitle(findings: XRayFinding[]): XRayFinding[] {
+  const seen = new Set<string>();
+  return findings.filter((f) => !seen.has(f.title) && seen.add(f.title));
+}
+
+/**
+ * The content checks. An image gets the image checks, text the text checks and
+ * other data the signature check. In a skill or plugin every reading of the
+ * file is scanned as text as well, except for a real image: that one stays at
+ * the image checks, over its whole length.
+ */
+function scanContent(filePath: string, ext: string, buf: Buffer, inSkill: boolean): XRayFinding[] {
+  const isImage = IMAGE_EXTENSIONS.has(ext);
+  const isText = !isImage && (JSON_EXTENSIONS.has(ext) || CODE_EXTENSIONS.has(ext) || looksLikeText(buf));
+  const findings: XRayFinding[] = [];
+  if (isImage) findings.push(...scanImage(filePath, buf, inSkill ? buf.length : IMAGE_TEXT_BYTES));
+  if (!isText) findings.push(...scanPolyglot(filePath, buf));
+  if (!inSkill) return isText ? scanText(filePath, ext, buf.toString('utf-8')) : findings;
+
+  if (isImage && hasImageSignature(buf, ext) && !looksLikeText(buf)) return findings;
+  const [utf8, utf16] = textViews(buf).reverse();
+  // In data that is not text, a few bytes can happen to form one invisible letter.
+  const scanView = (view: string, byChance: boolean): XRayFinding[] =>
+    scanText(filePath, ext, view).filter((f) => !byChance || f.category !== 'unicode-trick');
+  if (utf16 !== undefined) findings.push(...scanView(utf16, !isUtf8(buf) && !isWellFormed(utf16)));
+  findings.push(...scanView(utf8, !isText && !isUtf8(buf)));
+  return uniqueByTitle(findings);
+}
+
+/** Deep mode (Pro feature), for code and JSON: other data always looks packed. */
+function scanDeep(filePath: string, isCode: boolean, content: string): XRayFinding[] {
+  const findings: XRayFinding[] = [];
+
+  // Entropy analysis — detect packed/obfuscated code
+  const entropy = isCode ? shannonEntropy(content) : 0;
+  if (entropy > 5.5) {
+    findings.push({
+      category: 'obfuscation',
+      title: `High entropy code (${entropy.toFixed(2)} bits/char)`,
+      description: 'File may contain obfuscated or packed code',
+      severity: 'medium',
+      file: filePath,
+    });
+  }
+
+  // Long single-line detection
+  const lines = content.split('\n');
+  const longLines = lines.filter(l => l.length > 2000);
+  if (longLines.length > 0 && lines.length < 10) {
+    findings.push({
+      category: 'obfuscation',
+      title: `Minified/packed code (${longLines.length} lines over 2000 chars)`,
+      description: 'File appears to contain minified or packed code which may hide malicious content',
+      severity: 'low',
+      file: filePath,
+    });
+  }
+  return findings;
+}
+
 // ── Public API ──────────────────────────────────────────────
+
+export interface FileScanOptions {
+  /** The file belongs to a skill or plugin, so all of its content counts. */
+  inSkill?: boolean;
+}
+
+export interface FileScan {
+  /** Findings from the name, and from the content when it was scanned. */
+  findings: XRayFinding[];
+  /** Whether the content was read and checked. */
+  scanned: boolean;
+  /**
+   * What is missing: why the content was not scanned, 'absent' when the file is
+   * gone, or 'not-text' when it was scanned but text checks cannot judge it.
+   */
+  reason?: XRaySkipReason | 'absent';
+  /** The error behind it, when `scanFile` should throw it. */
+  error?: unknown;
+}
+
+/** Code, JSON and images: a file of these that cannot be read fails `xray --ci`. */
+export function isSourceFile(filePath: string): boolean {
+  const ext = path.extname(filePath).toLowerCase();
+  return CODE_EXTENSIONS.has(ext) || JSON_EXTENSIONS.has(ext) || IMAGE_EXTENSIONS.has(ext);
+}
+
+/** Only a missing file counts as absent; any other error means unreadable. */
+export function skipReasonFor(err: unknown): 'absent' | 'unreadable' {
+  return (err as NodeJS.ErrnoException | null)?.code === 'ENOENT' ? 'absent' : 'unreadable';
+}
 
 /**
  * Scan a single file for X-Ray findings.
  *
+ * A file it cannot scan yields only its name's findings, so callers that report
+ * a verdict use `scanFileWithStatus`, which also says that and why.
+ *
  * @param filePath - Absolute or relative path to the file
  * @param deep - If true, performs deeper analysis (Pro feature)
  */
-export async function scanFile(filePath: string, deep: boolean): Promise<XRayFinding[]> {
-  const findings: XRayFinding[] = [];
+export async function scanFile(filePath: string, deep: boolean, options?: FileScanOptions): Promise<XRayFinding[]> {
+  const scan = await scanFileWithStatus(filePath, deep, options);
+  if (scan.error) throw scan.error;
+  return scan.findings;
+}
+
+/** `scanFile` that never throws on a read error and says when the content was not scanned. */
+export async function scanFileWithStatus(
+  filePath: string, deep: boolean, { inSkill = false }: FileScanOptions = {},
+): Promise<FileScan> {
   const ext = path.extname(filePath).toLowerCase();
-  const basename = path.basename(filePath);
+  const isCode = CODE_EXTENSIONS.has(ext);
+  const isJson = JSON_EXTENSIONS.has(ext);
 
   // Check filename for AI directives
-  findings.push(...detectFilenameDirectives(basename));
+  const findings = detectFilenameDirectives(path.basename(filePath));
 
   // Check file exists and size
   let stat: fs.Stats;
   try {
     stat = fs.statSync(filePath);
-  } catch {
-    return findings;
+  } catch (err) {
+    return { findings, scanned: false, reason: skipReasonFor(err) };
   }
 
-  if (!stat.isFile() || stat.size > MAX_FILE_SIZE) {
-    return findings;
+  if (!stat.isFile()) return { findings, scanned: false, reason: 'unreadable' };
+  if (stat.size > MAX_FILE_SIZE) return { findings, scanned: false, reason: 'too-large' };
+
+  // Read the file body ONCE; every check below works on this buffer.
+  let buf: Buffer;
+  try {
+    buf = fs.readFileSync(filePath);
+  } catch (err) {
+    const error = isSourceFile(filePath) ? err : undefined;
+    return { findings, scanned: false, reason: skipReasonFor(err), error };
   }
 
-  // Read the file body AT MOST ONCE. Each branch records what it read so deep
-  // mode (below) can reuse it instead of re-reading from disk. Previously a
-  // deep scan read every file a second time (and on every other-text file,
-  // walked the same content twice) — pure wasted IO for large trees.
-  let fileBuffer: Buffer | null = null;
-  let textContent: string | null = null;
-
-  // Route by extension
-  if (IMAGE_EXTENSIONS.has(ext)) {
-    const buf = fs.readFileSync(filePath);
-    fileBuffer = buf;
-    findings.push(...scanImage(filePath, buf));
-
-    // Polyglot check
-    const polyglot = checkPolyglot(buf);
-    if (polyglot) {
-      polyglot.file = filePath;
-      findings.push(polyglot);
-    }
-  } else if (JSON_EXTENSIONS.has(ext)) {
-    const content = fs.readFileSync(filePath, 'utf-8');
-    textContent = content;
-    findings.push(...scanJson(filePath, content));
-
-    // Zero-width unicode check
-    const zw = hasZeroWidthUnicode(content);
-    if (zw) {
-      zw.file = filePath;
-      findings.push(zw);
-    }
-  } else if (CODE_EXTENSIONS.has(ext)) {
-    const content = fs.readFileSync(filePath, 'utf-8');
-    textContent = content;
-    findings.push(...detectPatterns(content, filePath));
-
-    // Zero-width unicode check
-    const zw = hasZeroWidthUnicode(content);
-    if (zw) {
-      zw.file = filePath;
-      findings.push(zw);
-    }
-  } else {
-    // For any other text-like file, try reading as text
-    try {
-      const buf = fs.readFileSync(filePath);
-      fileBuffer = buf;
-
-      // Check if it's mostly text
-      let nonPrintable = 0;
-      const sampleSize = Math.min(buf.length, 8192);
-      for (let i = 0; i < sampleSize; i++) {
-        const b = buf[i];
-        if (b < 0x09 || (b > 0x0d && b < 0x20 && b !== 0x1b)) {
-          nonPrintable++;
-        }
-      }
-
-      if (nonPrintable / sampleSize < 0.1) {
-        // Treat as text
-        const content = buf.toString('utf-8');
-        textContent = content;
-        findings.push(...detectPatterns(content, filePath));
-
-        const zw = hasZeroWidthUnicode(content);
-        if (zw) {
-          zw.file = filePath;
-          findings.push(zw);
-        }
-      } else {
-        // Binary file — polyglot check
-        const polyglot = checkPolyglot(buf);
-        if (polyglot) {
-          polyglot.file = filePath;
-          findings.push(polyglot);
-        }
-      }
-    } catch {
-      // Can't read — skip
-    }
+  try {
+    findings.push(...scanContent(filePath, ext, buf, inSkill));
+    if (deep && (isCode || isJson)) findings.push(...scanDeep(filePath, isCode, buf.toString('utf-8')));
+  } catch (error) {
+    // A check that fails says nothing about the file.
+    return { findings, scanned: false, reason: 'unreadable', error };
   }
 
-  // Deep mode: additional analysis (Pro feature)
-  if (deep && stat.size > 0) {
-    try {
-      // Reuse the content already read above. Derive text from a buffer the
-      // image/binary branch read (no re-read); only hit disk if nothing was
-      // captured (a branch that didn't read, e.g. an early-skipped path).
-      const content =
-        textContent ??
-        (fileBuffer ? fileBuffer.toString('utf-8') : fs.readFileSync(filePath, 'utf-8'));
-
-      // Entropy analysis — detect packed/obfuscated code
-      if (CODE_EXTENSIONS.has(ext) || ext === '.js' || ext === '.mjs') {
-        const entropy = shannonEntropy(content);
-        if (entropy > 5.5) {
-          findings.push({
-            category: 'obfuscation',
-            title: `High entropy code (${entropy.toFixed(2)} bits/char)`,
-            description: 'File may contain obfuscated or packed code',
-            severity: 'medium',
-            file: filePath,
-          });
-        }
-      }
-
-      // Long single-line detection — only for code/JSON files (binary blobs always have long "lines")
-      if (CODE_EXTENSIONS.has(ext) || JSON_EXTENSIONS.has(ext)) {
-        const lines = content.split('\n');
-        const longLines = lines.filter(l => l.length > 2000);
-        if (longLines.length > 0 && lines.length < 10) {
-          findings.push({
-            category: 'obfuscation',
-            title: `Minified/packed code (${longLines.length} lines over 2000 chars)`,
-            description: 'File appears to contain minified or packed code which may hide malicious content',
-            severity: 'low',
-            file: filePath,
-          });
-        }
-      }
-    } catch {
-      // Can't read as text for deep analysis — skip
-    }
-  }
-
-  return findings;
+  return { findings, scanned: true, reason: inSkill && !canBeJudged(filePath, buf) ? 'not-text' : undefined };
 }
 
 /** Shannon entropy of a string (bits per character). Higher = more random/compressed. */

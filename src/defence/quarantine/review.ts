@@ -1,7 +1,11 @@
 import { getDatabase, withTransaction } from '../../database/init.js';
-import { addMemory, MemoryBlockedError, MemoryRateLimitedError } from '../../memory/store.js';
+import { reconstructQuarantineSensitivity } from '../../cloud/quarantine-sync.js';
+import { addApprovedMemory, MemoryBlockedError, MemoryRateLimitedError } from '../../memory/store.js';
 import type { Memory, MemorySourceKind } from '../../memory/types.js';
 import { recordQuarantineDecision } from '../../threat-graph/decision.js';
+import { isAtLeast } from '../sensitivity/levels.js';
+import type { SensitivityLevel } from '../types.js';
+import { readHeldRowOrigin } from './new-text-marker.js';
 
 type QuarantineRow = {
   id: number;
@@ -54,7 +58,16 @@ export interface QuarantineReviewResult {
   memoryId?: number;
   /** Why an approval request ended `rejected` (absent on a plain reject). */
   reason?: string;
+  /** Set when the approved memory was stored as excluded from Cloud. */
+  cloudExcluded?: true;
+  /** Set when the level the item was held with cannot be read. */
+  levelUnknown?: true;
+  /** What to tell the reviewer about `cloudExcluded` and `levelUnknown`. */
+  notice?: string;
 }
+
+const EXCLUDED_NOTICE = 'It was stored as excluded from Cloud. You can include it again.';
+const LEVEL_UNKNOWN_NOTICE = 'Its original sensitivity level is not known.';
 
 export interface QuarantineBulkReviewResult {
   success: boolean;
@@ -116,8 +129,31 @@ function discardReadmissionHolds(maxIdBefore: number): void {
   ).run(maxIdBefore, APPROVAL_SOURCE.type, APPROVAL_SOURCE.identifier);
 }
 
-function promoteApprovedQuarantineRow(row: QuarantineRow, reviewedBy: string): Memory {
-  return addMemory(
+interface HeldValues {
+  /** The highest level the row gives: its audit row and its stored text. */
+  level: SensitivityLevel;
+  levelUnknown: boolean;
+  /**
+   * The row's own record does not show that it may be sent, or its level is
+   * CONFIDENTIAL or higher. The project filter and lower levels are settings
+   * that the memory sync applies.
+   */
+  cloudExcluded: boolean;
+}
+
+/** Read before the approval: storing the memory and marking the row change what the row says. */
+function readHeldValues(row: QuarantineRow): HeldValues {
+  const origin = readHeldRowOrigin(row.id);
+  const level = reconstructQuarantineSensitivity(row);
+  return {
+    level,
+    levelUnknown: origin.auditLevel === null,
+    cloudExcluded: !origin.newText || origin.auditLevel === null || isAtLeast(level, 'CONFIDENTIAL'),
+  };
+}
+
+function promoteApprovedQuarantineRow(row: QuarantineRow, held: HeldValues, reviewedBy: string): Memory {
+  return addApprovedMemory(
     {
       title: row.original_title?.trim() || `Recovered quarantined memory ${row.id}`,
       content: row.original_content,
@@ -135,8 +171,8 @@ function promoteApprovedQuarantineRow(row: QuarantineRow, reviewedBy: string): M
       captureMethod: 'review',
       reviewedBy,
       sourceKind: normalizeSourceKind(row.source_type),
+      ...(held.cloudExcluded ? { cloudExcluded: true } : {}),
     },
-    undefined,
     // A human approving the item IS the parent-approval the quarantine was
     // waiting for, so admit at user:approved (0.9 — out of the 0.5–0.7 auto-
     // quarantine band). Trust alone does not stop a re-hold: trust-independent
@@ -144,11 +180,12 @@ function promoteApprovedQuarantineRow(row: QuarantineRow, reviewedBy: string): M
     // RE-SCAN, and genuinely-malicious content fails closed. The caller turns
     // that into a single rejected review and discards the re-scan's own hold
     // row, so approval never re-queues the item (#824).
-    APPROVAL_SOURCE,
+    //
     // Code-constant identity (the MCP surface rejects a declared user: type) →
     // attested by construction. An approved-then-still-malicious re-scan BLOCK
     // accrues to user:approved.
-    { sourceAttested: true },
+    APPROVAL_SOURCE,
+    held.level,
   );
 }
 
@@ -187,8 +224,9 @@ function approveExistingPendingRow(row: QuarantineRow, reviewedBy: string, bulk 
   // and leave no new pending hold for the same content behind (#824).
   let memory: Memory;
   const maxIdBefore = maxQuarantineId();
+  const held = readHeldValues(row);
   try {
-    memory = promoteApprovedQuarantineRow(row, reviewedBy);
+    memory = promoteApprovedQuarantineRow(row, held, reviewedBy);
   } catch (e) {
     if (e instanceof MemoryBlockedError) {
       discardReadmissionHolds(maxIdBefore);
@@ -209,6 +247,11 @@ function approveExistingPendingRow(row: QuarantineRow, reviewedBy: string, bulk 
     id: row.id,
     status: 'approved',
     memoryId: memory.id,
+    ...(held.cloudExcluded ? {
+      cloudExcluded: true,
+      ...(held.levelUnknown ? { levelUnknown: true } : {}),
+      notice: held.levelUnknown ? `${EXCLUDED_NOTICE} ${LEVEL_UNKNOWN_NOTICE}` : EXCLUDED_NOTICE,
+    } : {}),
   };
 }
 
@@ -356,7 +399,18 @@ export function describeApproveResult(id: number, result: QuarantineReviewResult
     return `Quarantine item ${id} was not approved: ${result.reason ?? 'it could not be admitted'}. `
       + 'The item is now rejected and was not added to memory.';
   }
-  return `Quarantine item ${id} approved${result.memoryId ? ` and promoted to memory ${result.memoryId}` : ''}.`;
+  return `Quarantine item ${id} approved${result.memoryId ? ` and promoted to memory ${result.memoryId}` : ''}.`
+    + (result.notice ? ` ${result.notice}` : '');
+}
+
+/** The notices of an approval batch in one or two sentences, with the item ids. */
+function describeExcludedItems(items: QuarantineReviewResult[]): string {
+  const ids = (matching: QuarantineReviewResult[]): string => matching.map((item) => item.id).join(', ');
+  const excluded = items.filter((item) => item.cloudExcluded);
+  if (excluded.length === 0) return '';
+  const unknown = excluded.filter((item) => item.levelUnknown);
+  return ` Stored as excluded from Cloud: ${ids(excluded)}. You can include them again.`
+    + (unknown.length > 0 ? ` Original sensitivity level not known: ${ids(unknown)}.` : '');
 }
 
 /** Reply text for a by-source approval batch: approved and refused counts. */
@@ -373,5 +427,6 @@ export function describeBulkApproveResult(
       + 'in the ShieldCortex dashboard quarantine review)'
     : '';
   return `Batch reviewed ${result.updated} of ${result.total} items from "${sourceIdentifier}": `
-    + `${approved} approved (${result.promoted} promoted to memory)${notApproved}${operatorOnly}.`;
+    + `${approved} approved (${result.promoted} promoted to memory)${notApproved}${operatorOnly}.`
+    + describeExcludedItems(result.items);
 }

@@ -464,19 +464,27 @@ export function currentExactDigest(rec: { exactDigest?: unknown; exactDigestVers
  * names one action id, so this is what it binds. Null when the action id is
  * not on the row, was recorded without a digest, or under another digest
  * version. Total over a hostile store: a malformed list or entry is null.
+ *
+ * #1216: a record counts only while its own action id is still listed in
+ * `row.actionIds`. `recordDenialFingerprint` drops a record with its alias,
+ * but a row an older binary rotated (or anyone else wrote) can keep the
+ * record of an alias that left the list; that alias no longer names a
+ * denial on this row, so it binds nothing.
  */
 export function exactDigestForAction(
-  row: { actionDigests?: unknown } | undefined,
+  row: { actionDigests?: unknown; actionIds?: unknown } | undefined,
   actionId: unknown,
 ): string | null {
   const needle = typeof actionId === 'string' ? actionId.trim().toLowerCase() : '';
-  if (!needle || !row || !Array.isArray(row.actionDigests)) return null;
+  if (!needle || !row || !Array.isArray(row.actionDigests) || !Array.isArray(row.actionIds)) return null;
   const hits = row.actionDigests.filter((e) =>
     e && typeof e === 'object' && typeof (e as RetryActionDigest).actionId === 'string'
     && (e as RetryActionDigest).actionId.toLowerCase() === needle);
   // Two records for one action id is not a record of one call.
   if (hits.length !== 1) return null;
-  return currentExactDigest(hits[0] as RetryActionDigest);
+  const hit = hits[0] as RetryActionDigest;
+  if (!row.actionIds.includes(hit.actionId)) return null;
+  return currentExactDigest(hit);
 }
 
 // ── The lock plane ────────────────────────────────────────────────────────
@@ -1304,8 +1312,14 @@ export interface GrantRetryAuth {
    * widener, it is bound to the exact call digest and deny epoch the nonce
    * was minted for, it is refused when the current row is terminal-only,
    * and it never answers "already granted" as a success.
+   *
+   * #1216: `actionId` is the denial the nonce was minted for. Inside the
+   * locked transaction the alias must still be on the row and the digest
+   * recorded for it (`exactDigestForAction`) must be `exactDigest`; a row
+   * with no such record (one written before #1214, or whose alias has left
+   * the list) or a different one refuses the tap.
    */
-  tap?: { approver: string; exactDigest: string; epoch: number };
+  tap?: { approver: string; exactDigest: string; epoch: number; actionId: string };
 }
 
 export type GrantRetryFailure =
@@ -1372,6 +1386,8 @@ export function grantRetry(
     typeof tapAuth.approver === 'string' && /^telegram:[1-9][0-9]{0,19}$/.test(tapAuth.approver)
     && typeof tapAuth.exactDigest === 'string' && /^[0-9a-f]{64}$/.test(tapAuth.exactDigest)
     && Number.isSafeInteger(tapAuth.epoch) && tapAuth.epoch >= 0
+    // #1216: the denial the nonce was minted for, in its canonical form.
+    && typeof tapAuth.actionId === 'string' && /^act-[0-9a-f]{16}$/.test(tapAuth.actionId)
   )) {
     return { ok: false, reason: 'not-authenticated' };
   }
@@ -1416,6 +1432,14 @@ export function grantRetry(
         // current-version digest), or an operator Deny since the nonce was
         // minted (which advances the epoch), refuses the tap.
         if (currentExactDigest(row) !== tapAuth!.exactDigest) return { value: { failed: 'hash-mismatch' }, commit: true };
+        // #1216: and the digest recorded for the nonce's own action id, on
+        // the row as it is under this lock. No record (a row written before
+        // #1214, or an alias that has left `actionIds`) or a different one
+        // refuses: the row's latest digest alone does not say which denial
+        // this tap approves.
+        if (exactDigestForAction(row, tapAuth!.actionId) !== tapAuth!.exactDigest) {
+          return { value: { failed: 'hash-mismatch' }, commit: true };
+        }
         if (row.denyEpoch !== tapAuth!.epoch) return { value: { failed: 'epoch-stale' }, commit: true };
         // Terminal-only is decided HERE, on the row as it is inside this
         // locked transaction — a remint can add a catastrophic or

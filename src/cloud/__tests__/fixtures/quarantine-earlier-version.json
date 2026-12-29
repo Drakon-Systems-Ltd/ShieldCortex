@@ -1,0 +1,72 @@
+{
+  "held": [
+    {
+      "id": 1,
+      "original_content": "Thornapple gangplank Ivorysedge",
+      "original_title": "Marblewick",
+      "project": "open",
+      "source_type": "user",
+      "source_identifier": "suite",
+      "reason": "Quarantined by custom pattern: test hold (medium)",
+      "threat_indicators": "[\"custom_pattern\"]",
+      "anomaly_score": 0,
+      "firewall_result": "QUARANTINE",
+      "status": "pending",
+      "reviewed_at": null,
+      "reviewed_by": null,
+      "created_at": "2026-12-24 18:21:41",
+      "expires_at": null,
+      "audit_id": 1
+    },
+    {
+      "id": 2,
+      "original_content": "Umbervale gangplank Willowmere",
+      "original_title": "Marblewick",
+      "project": "open",
+      "source_type": "user",
+      "source_identifier": "suite",
+      "reason": "Quarantined by custom pattern: test hold (medium)",
+      "threat_indicators": "[\"custom_pattern\"]",
+      "anomaly_score": 0,
+      "firewall_result": "QUARANTINE",
+      "status": "pending",
+      "reviewed_at": null,
+      "reviewed_by": null,
+      "created_at": "2026-12-24 18:21:41",
+      "expires_at": null,
+      "audit_id": 2
+    }
+  ],
+  "audit": [
+    {
+      "source_type": "user",
+      "source_identifier": "suite",
+      "trust_score": 1,
+      "sensitivity_level": "PUBLIC",
+      "firewall_result": "QUARANTINE",
+      "operation": "write",
+      "reason": "Quarantined by custom pattern: test hold (medium)"
+    },
+    {
+      "source_type": "user",
+      "source_identifier": "suite",
+      "trust_score": 1,
+      "sensitivity_level": "PUBLIC",
+      "firewall_result": "QUARANTINE",
+      "operation": "write",
+      "reason": "Quarantined by custom pattern: test hold (medium)"
+    }
+  ],
+  "waiting": {
+    "payload": "{\"kind\":\"quarantine\",\"entry\":{\"original_content\":\"Thornapple gangplank Ivorysedge\",\"original_title\":\"Marblewick\",\"source_type\":\"user\",\"source_identifier\":\"suite\",\"reason\":\"Quarantined by custom pattern: test hold (medium)\",\"threat_indicators\":[\"custom_pattern\"],\"anomaly_score\":0,\"firewall_result\":\"QUARANTINE\",\"project\":\"open\",\"sensitivity_level\":\"PUBLIC\",\"content_redacted\":false,\"device_id\":\"22222222-2222-4222-8222-222222222222\",\"device_name\":\"suite-device\",\"timestamp\":\"2026-12-24T18:21:41.002Z\"}}",
+    "attempts": 0,
+    "status": "pending",
+    "last_error": null
+  },
+  "failed": {
+    "payload": "{\"kind\":\"quarantine\",\"entry\":{\"original_content\":\"Umbervale gangplank Willowmere\",\"original_title\":\"Marblewick\",\"source_type\":\"user\",\"source_identifier\":\"suite\",\"reason\":\"Quarantined by custom pattern: test hold (medium)\",\"threat_indicators\":[\"custom_pattern\"],\"anomaly_score\":0,\"firewall_result\":\"QUARANTINE\",\"project\":\"open\",\"sensitivity_level\":\"PUBLIC\",\"content_redacted\":false,\"device_id\":\"22222222-2222-4222-8222-222222222222\",\"device_name\":\"suite-device\",\"timestamp\":\"2026-12-24T18:21:41.330Z\"}}",
+    "attempts": 1,
+    "status": "failed",
+    "last_error": "HTTP 403"
+  }
+}

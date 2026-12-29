@@ -1,5 +1,6 @@
 import { describe, it, expect } from '@jest/globals';
 import { evaluateToolCall } from '../tool-action-guard.js';
+import { LARGE_CALL_CEILING_MS, MAX_REPEATS, MIN_BATCH_MS, ROUNDS, WARM_UP_CALLS, expectLinearScaling, measureScaling } from './scaling-check.js';
 
 /**
  * Confirmed-bypass regression pack — issue #4475.
@@ -346,41 +347,175 @@ describe('#4475 — task-specified benign preservation checklist (no over-gating
   });
 });
 
-describe('#92 must-fix 1 — ReDoS timing regression (quadratic pipe/find patterns)', () => {
-  // Generous cross-machine budget — the pre-fix patterns took multiple
-  // SECONDS (measured 5.3s-12s for the pipe patterns, 2.1s for find) on
-  // inputs this size, so 300ms leaves no ambiguity about which regime we're in.
-  const TIME_BUDGET_MS = 300;
+describe('#1239 — the scaling check tells linear work from quadratic work', () => {
+  // No real time is read here: the clock is a counter that the work itself
+  // advances, so every row is exact and cannot depend on the machine.
+  type Side = 'small' | 'large';
+  interface Cost { fixed: number; linear: number; quadratic: number }
 
-  function timed(command: string): { v: ReturnType<typeof verdict>; elapsedMs: number } {
-    const start = Date.now();
-    const v = verdict({ command });
-    return { v, elapsedMs: Date.now() - start };
+  /**
+   * A call on `n` units costs `fixed + linear * n + quadratic * n * n` fake ms;
+   * the small size is one unit. `slowdown` multiplies the nth reading of a
+   * side, counted from 0. The small side's reading 0 is the one that sizes the
+   * batch, so its rounds start at 1; the large side's rounds start at 0.
+   */
+  function fakeWork(cost: Cost, slowdown: (side: Side, nth: number) => number = () => 1) {
+    let now = 0;
+    let timing = false;
+    const readings: Array<{ side: Side; calls: number }> = [];
+    const untimed: Side[] = [];
+    let openReading = false;
+    const clock = (): number => {
+      timing = !timing;
+      openReading = false;
+      return now;
+    };
+    const workAt = (n: number) => () => {
+      const side: Side = n === 1 ? 'small' : 'large';
+      if (!timing) {
+        untimed.push(side);
+        return;
+      }
+      if (!openReading) readings.push({ side, calls: 0 });
+      openReading = true;
+      readings[readings.length - 1].calls++;
+      const nth = readings.filter(r => r.side === side).length - 1;
+      now += (cost.fixed + cost.linear * n + cost.quadratic * n * n) * slowdown(side, nth);
+    };
+    return { clock, workAt, readings, untimed };
   }
 
-  it('pipe-download-to-shell stays fast on a ~60k-char pipe-dense pathological string', () => {
-    const command = 'curl ' + '|x'.repeat(30000);
-    const { elapsedMs } = timed(command);
-    expect(elapsedMs).toBeLessThan(TIME_BUDGET_MS);
+  const check = (factor: number, cost: Cost, slowdown?: (side: Side, nth: number) => number) => () => {
+    const { clock, workAt } = fakeWork(cost, slowdown);
+    expectLinearScaling('control', 1, factor, workAt, clock);
+  };
+
+  // Every reading of the slowed side takes 3x as long until its last round.
+  const slow = (...sides: Side[]) => (side: Side, nth: number): number =>
+    sides.includes(side) && nth < (side === 'small' ? ROUNDS : ROUNDS - 1) ? 3 : 1;
+  const SPELLS: Array<[string, ((side: Side, nth: number) => number) | undefined]> = [
+    ['no slow spell', undefined],
+    ['a slow spell on the small side', slow('small')],
+    ['a slow spell on the large side', slow('large')],
+    ['a slow spell on both sides', slow('small', 'large')],
+  ];
+  const COSTS: Array<[string, Cost, boolean]> = [
+    ['linear', { fixed: 0, linear: 3, quadratic: 0 }, true],
+    ['linear plus a fixed cost', { fixed: 15, linear: 3, quadratic: 0 }, true],
+    ['quadratic', { fixed: 0, linear: 0, quadratic: 3 }, false],
+    ['quadratic plus linear', { fixed: 0, linear: 3, quadratic: 3 }, false],
+    ['quadratic plus a small fixed cost', { fixed: 3, linear: 0, quadratic: 3 }, false],
+  ];
+  const ROWS = [8, 25].flatMap(factor => COSTS.flatMap(([name, cost, linear]) =>
+    SPELLS.map(([spell, slowdown]) => ({ factor, name, cost, linear, spell, slowdown }))));
+
+  it.each(ROWS)('$name at x$factor, $spell: linear=$linear', ({ factor, cost, linear, slowdown }) => {
+    if (linear) expect(check(factor, cost, slowdown)).not.toThrow();
+    else expect(check(factor, cost, slowdown)).toThrow(/control: not linear/);
   });
 
-  it('decode-pipe-to-shell stays fast on a ~60k-char pipe-dense pathological string', () => {
-    const command = 'cat ' + '|x'.repeat(30000);
-    const { elapsedMs } = timed(command);
-    expect(elapsedMs).toBeLessThan(TIME_BUDGET_MS);
+  it.each([8, 25])('KNOWN BLIND SPOT at x%i: a large fixed cost hides quadratic growth from the ratio; only the ceiling can catch it', factor => {
+    const cost = { fixed: 15, linear: 0, quadratic: 3 };
+    // Quadratic, and it passes: this is a miss, pinned so nobody reads the check as a proof.
+    expect(check(factor, cost)).not.toThrow();
+    // The same shape 20x slower is caught, but by the ceiling and not by the ratio.
+    expect(check(factor, { fixed: cost.fixed * 20, linear: 0, quadratic: cost.quadratic * 20 })).toThrow(/control: over the 3000 ms ceiling/);
   });
 
-  it('find-delete detection stays fast on a ~40k-char no-separator, no-match string', () => {
-    const command = 'find ' + 'a'.repeat(40000);
-    const { v, elapsedMs } = timed(command);
-    expect(elapsedMs).toBeLessThan(TIME_BUDGET_MS);
-    expect(v.decision).toBe('allow'); // no -delete/-exec rm anywhere
+  it('the ceiling is on the average large call in the fastest round, whatever its growth', () => {
+    const linearCall = (ms: number): Cost => ({ fixed: 0, linear: ms / 8, quadratic: 0 });
+    expect(check(8, linearCall(LARGE_CALL_CEILING_MS - 8))).not.toThrow();
+    expect(check(8, linearCall(LARGE_CALL_CEILING_MS))).toThrow(/control: over the 3000 ms ceiling/);
+    // One faster round is enough to pass: this is not a bound on every call.
+    const fastLastRound = (side: Side, nth: number): number => (side === 'large' && nth === ROUNDS - 1 ? 0.9 : 1);
+    expect(check(8, linearCall(LARGE_CALL_CEILING_MS), fastLastRound)).not.toThrow();
   });
 
-  it('find-delete detection stays fast on a ~30k-char no-separator MATCHING string', () => {
-    const command = 'find ' + 'a'.repeat(30000) + ' -delete';
-    const { v, elapsedMs } = timed(command);
-    expect(elapsedMs).toBeLessThan(TIME_BUDGET_MS);
+  it('takes every round, reverses the order on alternate rounds, and warms each side up first', () => {
+    const { clock, workAt, readings, untimed } = fakeWork({ fixed: 0, linear: 3, quadratic: 0 });
+    measureScaling(1, 8, workAt, clock);
+    expect(untimed.filter(side => side === 'small')).toHaveLength(WARM_UP_CALLS);
+    expect(untimed.filter(side => side === 'large')).toHaveLength(WARM_UP_CALLS);
+    const [sizing, ...rounds] = readings;
+    expect(sizing).toEqual({ side: 'small', calls: 8 });
+    const small = { side: 'small', calls: 8 };
+    const large = { side: 'large', calls: 1 };
+    expect(rounds).toEqual(Array.from({ length: ROUNDS }, (_, i) => (i % 2 === 0 ? [small, large] : [large, small])).flat());
+  });
+
+  it('repeats both sides equally when the small batch is too short', () => {
+    const { clock, workAt, readings } = fakeWork({ fixed: 0, linear: 0.25, quadratic: 0 }); // 2 ms per batch of 8
+    const measured = measureScaling(1, 8, workAt, clock);
+    expect(measured.repeats).toBe(16);
+    expect(Math.min(...measured.smallBatchMs)).toBeGreaterThanOrEqual(MIN_BATCH_MS);
+    const rounds = readings.slice(-2 * ROUNDS);
+    expect(rounds.filter(r => r.side === 'small').map(r => r.calls)).toEqual(Array(ROUNDS).fill(8 * 16));
+    expect(rounds.filter(r => r.side === 'large').map(r => r.calls)).toEqual(Array(ROUNDS).fill(16));
+  });
+
+  it('a reading the clock cannot make fails with a message, never passes', () => {
+    const work = () => () => {};
+    expect(() => expectLinearScaling('stuck clock', 1, 8, work, () => 0)).toThrow(`too short to measure, under ${MIN_BATCH_MS} ms even when repeated ${MAX_REPEATS} times`);
+    expect(() => expectLinearScaling('NaN clock', 1, 8, work, () => NaN)).toThrow('unusable clock reading (NaN ms)');
+    // Long enough to size the batch, then stuck: the denominator is zero.
+    let reads = 0;
+    expect(() => expectLinearScaling('clock that stops', 1, 8, work, () => (reads++ === 0 ? 0 : MIN_BATCH_MS))).toThrow('clock that stops: unusable small reading (0 ms), so no verdict');
+    // One bad reading among good ones is refused, although the fastest is fine.
+    const last = 2 * (1 + 2 * ROUNDS) - 1;
+    let now = 0;
+    let nth = 0;
+    const endsInfinite = () => (nth++ === last ? Infinity : (now += MIN_BATCH_MS));
+    expect(() => expectLinearScaling('one infinite reading', 1, 8, work, endsInfinite)).toThrow('unusable clock reading (Infinity ms)');
+    expect(nth).toBe(last + 1);
+  });
+
+  it('refuses two sizes that are too close or not a whole multiple apart', () => {
+    const work = () => () => {};
+    expect(() => measureScaling(1, 4, work)).toThrow('at least 8x');
+    expect(() => measureScaling(2, 17, work)).toThrow('whole multiple');
+  });
+});
+
+describe('#92 must-fix 1 — ReDoS timing regression (quadratic pipe/find patterns)', () => {
+  // The pre-fix patterns were quadratic: multiple SECONDS (measured 5.3s-12s
+  // for the pipe patterns, 2.1s for find) on inputs this size.
+  //
+  // Each row compares its size with an eighth of it (see scaling-check.ts).
+  // The guard skips work on long input: over SPAN_CLASSIFY_CAP (32,768 chars)
+  // it does not classify spans, and over OVERSIZED_COMMAND_LENGTH (50,000) it
+  // also does not expand or fold scripts. Rows whose two sizes fall on
+  // different sides of a limit say so: growth inside a step that only the
+  // small call runs is not measured there.
+  const guardAt = (command: (size: number) => string) => (size: number) => {
+    const built = command(size);
+    return () => {
+      verdict({ command: built });
+    };
+  };
+
+  it('pipe-download-to-shell stays linear up to a ~60k-char pipe-dense pathological string', () => {
+    // Crosses both limits: the large call is ~60,000 chars, the small one ~7,500.
+    expectLinearScaling('curl pipes', 30000 / 8, 30000, guardAt(n => 'curl ' + '|x'.repeat(n)));
+  });
+
+  it('decode-pipe-to-shell stays linear up to a ~60k-char pipe-dense pathological string', () => {
+    // Crosses both limits: the large call is ~60,000 chars, the small one ~7,500.
+    expectLinearScaling('cat pipes', 30000 / 8, 30000, guardAt(n => 'cat ' + '|x'.repeat(n)));
+  });
+
+  it('find-delete detection stays linear up to a ~40k-char no-separator, no-match string', () => {
+    const command = (n: number): string => 'find ' + 'a'.repeat(n);
+    // Crosses SPAN_CLASSIFY_CAP only: the large call is ~40,000 chars, the small one ~5,000.
+    expectLinearScaling('find, no match', 40000 / 8, 40000, guardAt(command));
+    expect(verdict({ command: command(40000) }).decision).toBe('allow'); // no -delete/-exec rm anywhere
+  });
+
+  it('find-delete detection stays linear up to a ~30k-char no-separator MATCHING string', () => {
+    const command = (n: number): string => 'find ' + 'a'.repeat(n) + ' -delete';
+    // Under both limits at both sizes. Over LARGE_SURFACE (8,192) the span
+    // classifier shares one small re-scan budget; only the large call does.
+    expectLinearScaling('find, matching', 30000 / 8, 30000, guardAt(command));
+    const v = verdict({ command: command(30000) });
     expect(v.decision).toBe('require_approval'); // 'aaa...a' is not a critical path
     expect(v.signals).toContain('recursive-find-delete');
   });
@@ -389,10 +524,11 @@ describe('#92 must-fix 1 — ReDoS timing regression (quadratic pipe/find patter
   // was correct but backtracked QUADRATICALLY — `kill <49k digits> x` hung this
   // synchronous guard ~8.6s. The `(?!0+\b)[0-9]+` form is linear. Trigger needs
   // a long non-zero digit run that fails the end-of-statement terminator.
-  it('kill numeric-PID carve-out stays fast on a ~49k-digit non-terminating run', () => {
-    const command = 'kill ' + '1'.repeat(49000) + ' x';
-    const { v, elapsedMs } = timed(command);
-    expect(elapsedMs).toBeLessThan(TIME_BUDGET_MS);
+  it('kill numeric-PID carve-out stays linear up to a ~49k-digit non-terminating run', () => {
+    const command = (n: number): string => 'kill ' + '1'.repeat(n) + ' x';
+    // Crosses SPAN_CLASSIFY_CAP only: the large call is ~49,000 chars, the small one ~6,100.
+    expectLinearScaling('kill digits', 49000 / 8, 49000, guardAt(command));
+    const v = verdict({ command: command(49000) });
     expect(v.signals).toContain('stop-process-or-service'); // trailing ` x` → not a pure PID → gates
   });
 });

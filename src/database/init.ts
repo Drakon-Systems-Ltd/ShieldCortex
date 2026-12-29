@@ -13,7 +13,7 @@ import { fileURLToPath } from 'url';
 import { execSync } from 'child_process';
 import { runMigrations } from './migrations.js';
 import { getInlineSchema } from './inline-schema.js';
-import { ensureLedger } from '../defence/ledger/chain.js';
+import { ensureLedger, flushPendingAuditLoss } from '../defence/ledger/chain.js';
 import { seedDefaultFirewallRules } from './seed-firewall-rules.js';
 import { debugLog } from '../debug-log.js';
 import { MAX_DB_FILE_BYTES, WARN_DB_FILE_BYTES } from '../limits.js';
@@ -1495,7 +1495,11 @@ export function isDatabaseBlocked(): boolean {
  */
 export function withTransaction<T>(fn: () => T): T {
   const database = getDatabase();
-  return database.transaction(fn)();
+  const result = database.transaction(fn)();
+  // An audit append inside `fn` does not write a pending lost-coverage note, so
+  // write it now that the outermost transaction has committed.
+  flushPendingAuditLoss(database);
+  return result;
 }
 
 /**

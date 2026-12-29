@@ -11,9 +11,11 @@ import path from 'path';
 import crypto from 'crypto';
 
 import type { XRayFinding } from './types.js';
-import { scanFile } from './file-scanner.js';
+import { CoverageRecorder } from './coverage.js';
+import { scanFileWithStatus, skipReasonFor } from './file-scanner.js';
+import { enclosingSkillRoot, isManifestFile, realpathOr, skillManifest } from './skill-root.js';
 import { calculateTrustScore } from './trust-score.js';
-import { ALLOW_HIDDEN_DIRS } from './dir-scanner.js';
+import { ALLOW_HIDDEN_DIRS, scanDirectory } from './dir-scanner.js';
 import {
   appendActivity,
   emitDetectionEvent,
@@ -23,12 +25,13 @@ import {
   startWatchSession,
 } from './activity.js';
 import { addFindings, FindingsStoreWriteRefusedError } from './findings-store.js';
-import { stringifyJsonTerminalSafe } from '../cli/term-ui.js';
+import { sanitiseDisplayField, stringifyJsonTerminalSafe } from '../cli/term-ui.js';
 
 // ── Constants ───────────────────────────────────────────────
 
 const DEBOUNCE_MS = 500;
-const MAX_FILE_SIZE = 10 * 1024 * 1024;
+/** An install changes thousands of files under the same few folders. */
+const MANIFEST_CACHE_MS = 1000;
 
 const IGNORE_DIRS = new Set([
   'node_modules', '.git', '.next', 'dist', 'build', '.cache', '.turbo', '__pycache__', '.venv',
@@ -52,7 +55,37 @@ const IGNORE_PATH_PATTERNS = [
 
 // ── Helpers ─────────────────────────────────────────────────
 
-export function shouldIgnore(filePath: string): boolean {
+let manifestCache = new Map<string, string | null>();
+let manifestCacheUntil = 0;
+
+function recentManifest(dir: string): string | null {
+  if (Date.now() > manifestCacheUntil) {
+    manifestCache = new Map();
+    manifestCacheUntil = Date.now() + MANIFEST_CACHE_MS;
+  }
+  let manifest = manifestCache.get(dir);
+  if (manifest === undefined) {
+    manifest = skillManifest(dir);
+    manifestCache.set(dir, manifest);
+  }
+  return manifest;
+}
+
+/** The skill or plugin folder a changed file belongs to, as a scan would see it. */
+const skillOf = (filePath: string) => enclosingSkillRoot(filePath, recentManifest);
+
+/**
+ * Whether watch mode leaves a file out. Inside a skill or plugin folder nothing
+ * is left out by folder name; only where the skill itself sits counts.
+ */
+export function shouldIgnore(filePath: string, skill = skillOf(filePath)): boolean {
+  if (!ignoredInProject(filePath)) return false;
+  if (!skill) return true;
+  const location = `${realpathOr(skill.dir)}/`;
+  return IGNORE_PATH_PATTERNS.some(p => location.includes(p));
+}
+
+function ignoredInProject(filePath: string): boolean {
   const parts = filePath.split(path.sep);
   if (parts.some(p => IGNORE_DIRS.has(p))) return true;
 
@@ -79,6 +112,15 @@ export function shouldIgnore(filePath: string): boolean {
   if (realParts.some(p => IGNORE_DIRS.has(p))) return true;
 
   return false;
+}
+
+/** A folder itself, not a link to one. */
+function isFolder(p: string): boolean {
+  try {
+    return fs.lstatSync(p).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 function findingHash(f: XRayFinding): string {
@@ -137,27 +179,56 @@ export async function watchDirectory(
 
   // Debounce map: filePath → timeout
   const pending = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Those of them that came or went, and did not just change. */
+  const renamed = new Set<string>();
   const heartbeat = setInterval(() => {
     heartbeatWatchSession(session.id);
   }, 30_000);
 
   console.log(`${c.cyan}${c.bold}Watching ${resolved} for changes... (Ctrl+C to stop)${c.reset}`);
 
-  async function handleChange(filePath: string): Promise<void> {
+  /** A folder that appeared: one scan for all of it. What it left out is a finding of this folder. */
+  async function scanNewFolder(filePath: string, abs: string): Promise<{ findings: XRayFinding[]; filesScanned: number }> {
+    for (const other of pending.keys()) if (other.startsWith(filePath + path.sep)) renamed.delete(other);
+    const { findings, filesScanned } = await scanDirectory(abs, deep);
+    return { findings: findings.map((f) => (f.category === 'incomplete-scan' ? { ...f, file: abs } : f)), filesScanned };
+  }
+
+  async function handleChange(filePath: string, isRename: boolean): Promise<void> {
     const abs = path.resolve(resolved, filePath);
+    const newFolder = isRename && isFolder(abs);
+    // Both can change what the folders around them are.
+    if (isManifestFile(abs)) manifestCache.clear();
+    if (newFolder) for (const dir of [abs, path.dirname(abs)]) manifestCache.delete(dir);
 
-    if (shouldIgnore(abs)) return;
+    const skill = skillOf(newFolder ? path.join(abs, 'any') : abs);
+    if (shouldIgnore(abs, skill)) return;
 
-    // Check exists & size
-    let stat: fs.Stats;
-    try {
-      stat = fs.statSync(abs);
-    } catch {
+    if (newFolder) {
+      if (skill) report(abs, 'dir', await scanNewFolder(filePath, abs));
       return;
     }
-    if (!stat.isFile() || stat.size > MAX_FILE_SIZE) return;
 
-    const findings = await scanFile(abs, deep);
+    try {
+      if (!fs.statSync(abs).isFile()) return;
+    } catch (err) {
+      if (skipReasonFor(err) === 'absent') return;
+    }
+
+    const { findings, scanned, reason } = await scanFileWithStatus(abs, deep, { inSkill: !!skill });
+    if (reason === 'absent') return;
+    if (reason) {
+      // A changed file of a skill that could not be scanned or judged is
+      // reported; in an ordinary project it is not.
+      if (!skill) return;
+      const recorder = new CoverageRecorder(resolved);
+      recorder.add(abs, reason, { manifest: skill.manifest });
+      findings.push({ ...recorder.finding(0)!, file: abs, evidence: reason });
+    }
+    report(abs, 'file', { findings, filesScanned: scanned ? 1 : 0 });
+  }
+
+  function report(abs: string, targetType: 'file' | 'dir', { findings, filesScanned }: { findings: XRayFinding[]; filesScanned: number }): void {
     const newFindings: XRayFinding[] = [];
 
     for (const f of findings) {
@@ -170,7 +241,9 @@ export async function watchDirectory(
 
     if (newFindings.length === 0) return;
 
-    const { score, riskLevel } = calculateTrustScore(newFindings);
+    // What this change left out counts each time, also when it was reported before.
+    const isNew = new Set(newFindings);
+    const { score, riskLevel } = calculateTrustScore(findings.filter((f) => f.category === 'incomplete-scan' || isNew.has(f)));
     const scannedAt = new Date().toISOString();
 
     try {
@@ -186,11 +259,11 @@ export async function watchDirectory(
       kind: 'watch',
       status: 'detected',
       target: abs,
-      targetType: 'file',
+      targetType,
       deepScan: deep,
       trustScore: score,
       riskLevel,
-      filesScanned: 1,
+      filesScanned,
       findingCount: newFindings.length,
       scannedAt,
       summary: `${newFindings.length} new findings detected in watch mode`,
@@ -219,20 +292,22 @@ export async function watchDirectory(
       }));
     } else {
       console.log('');
-      console.log(`${c.bold}[${new Date().toLocaleTimeString()}]${c.reset} ${c.cyan}${abs}${c.reset}  (score: ${score}, risk: ${riskLevel})`);
+      console.log(`${c.bold}[${new Date().toLocaleTimeString()}]${c.reset} ${c.cyan}${sanitiseDisplayField(abs)}${c.reset}  (score: ${score}, risk: ${riskLevel})`);
       for (const f of newFindings) {
         const sc = severityColour(f.severity);
         console.log(`  ${sc}[${f.severity.toUpperCase()}]${c.reset} [${f.category}] ${f.title}`);
         if (f.evidence) {
-          console.log(`    ${c.dim}${f.evidence}${c.reset}`);
+          console.log(`    ${c.dim}${sanitiseDisplayField(f.evidence)}${c.reset}`);
         }
       }
     }
   }
 
-  const watcher = fs.watch(resolved, { recursive: true }, (_event, filename) => {
+  const watcher = fs.watch(resolved, { recursive: true }, (event, filename) => {
     if (!filename) return;
     const filePath = filename.toString();
+
+    if (event === 'rename') renamed.add(filePath);
 
     // Debounce
     const existing = pending.get(filePath);
@@ -240,7 +315,9 @@ export async function watchDirectory(
 
     pending.set(filePath, setTimeout(() => {
       pending.delete(filePath);
-      handleChange(filePath).catch(() => {});
+      handleChange(filePath, renamed.delete(filePath)).catch((err: Error) => {
+        console.error(`${c.yellow}${c.bold}Warning:${c.reset} ${sanitiseDisplayField(filePath)} could not be checked: ${sanitiseDisplayField(err.message)}`);
+      });
     }, DEBOUNCE_MS));
   });
 

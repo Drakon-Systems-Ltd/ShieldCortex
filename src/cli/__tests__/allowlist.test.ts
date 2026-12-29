@@ -20,6 +20,7 @@ describe('shieldcortex allowlist', () => {
 
   const deps = (interactive: boolean) => ({
     interactive,
+    provenance: () => ({ ok: true, reason: null, detail: 'ok', chain: [] }),
     log: (m: string) => logs.push(m),
     error: (m: string) => errs.push(m),
     readEntries: () => stored,

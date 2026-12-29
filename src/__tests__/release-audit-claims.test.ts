@@ -51,10 +51,14 @@ const REPO_ROOT = join(HERE, '..', '..');
 const SKILL_MD = join(REPO_ROOT, 'skills', 'shieldcortex', 'SKILL.md');
 const WAIVERS_MD = join(REPO_ROOT, 'docs', 'security', 'audit-waivers.md');
 const WORKFLOWS = join(REPO_ROOT, '.github', 'workflows');
-const AUDIT_SCRIPT = join(REPO_ROOT, 'scripts', 'lab', 'audit-report.mjs');
+/**
+ * The gate's library, not its entry (scripts/lab/audit-report.mjs): the entry
+ * runs the gate whenever it is loaded, the library runs nothing (#1205).
+ */
+const AUDIT_LIBRARY = join(REPO_ROOT, 'scripts', 'tooling-lib', 'audit-gate.mjs');
 
 /** ESM specifiers must be file: URLs under this jest setup. */
-const auditModule = await import(pathToFileURL(AUDIT_SCRIPT).href);
+const auditModule = await import(pathToFileURL(AUDIT_LIBRARY).href);
 const {
   parseWaivers,
   waivedAdvisoryIds,

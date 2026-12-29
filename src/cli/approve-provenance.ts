@@ -75,6 +75,7 @@
 
 import { readFileSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { sanitiseDisplayField } from './term-ui.js';
 
 // ── Signals ───────────────────────────────────────────
 
@@ -107,9 +108,10 @@ export const AGENT_ENV_MARKERS: readonly string[] = [
 
 /**
  * OpenClaw config exports (#815 C): exact names a human's login profile may
- * carry to point OpenClaw at its home, state, config file or profile. These
- * are the names OpenClaw and ShieldCortex actually read. The environment scan
- * skips them and they change no verdict (see {@link operatorProvenance}).
+ * carry to point OpenClaw at its home, state, config file or profile, or to
+ * set how it starts (`OPENCLAW_NO_RESPAWN`). They are OpenClaw's own settings.
+ * The environment scan skips them and they change no verdict (see
+ * {@link operatorProvenance}); every other name is still looked at.
  * Exact match only, never a prefix.
  */
 export const OPENCLAW_CONFIG_EXPORTS: readonly string[] = [
@@ -117,6 +119,7 @@ export const OPENCLAW_CONFIG_EXPORTS: readonly string[] = [
   'OPENCLAW_STATE_DIR',
   'OPENCLAW_CONFIG_PATH',
   'OPENCLAW_PROFILE',
+  'OPENCLAW_NO_RESPAWN',
 ];
 
 /**
@@ -392,7 +395,7 @@ const MAX_WALK = 64;
 
 /**
  * Is this process plausibly a human at a terminal, and NOT a descendant of an
- * agent's tool call? Cheap; called once per `approve` grant.
+ * agent's tool call? Cheap; called at most once per command.
  *
  * On a platform with no readable process tree, only the environment half
  * runs — that is a weaker check and the verdict says so in `detail`.
@@ -634,13 +637,19 @@ function ancestryProvenance(seam: Omit<ProvenanceSeam, 'env'>): ProvenanceVerdic
   };
 }
 
-/** One operator-facing paragraph for a refusal. */
-export function describeProvenanceRefusal(v: ProvenanceVerdict): string[] {
+/**
+ * One operator-facing paragraph for a refusal of `command`. The detail and the
+ * ancestry carry process names, so both are cleaned for display.
+ */
+export function describeProvenanceRefusal(v: ProvenanceVerdict, command = 'shieldcortex approve'): string[] {
   const lines = [
-    'shieldcortex approve must be run by a human in a terminal the agent did not open.',
-    `Refusing: ${v.detail}`,
+    `${command} must be run by a human in a terminal the agent did not open.`,
+    `Refusing: ${sanitiseDisplayField(v.detail)}`,
   ];
-  if (v.chain.length) lines.push(`  ancestry: ${v.chain.join(' ← ')}`);
-  lines.push('  Open a terminal yourself (ssh, Terminal.app, tmux) and run the same command there.');
+  if (v.chain.length) lines.push(`  ancestry: ${v.chain.map(sanitiseDisplayField).join(' ← ')}`);
+  lines.push(
+    '  If you are a person: log in with plain `ssh host` first, or open the terminal app on the machine itself, then run the command at that prompt.',
+    "  A command given to ssh directly, or an editor's remote terminal, can be refused. An agent should ask its person to run it.",
+  );
   return lines;
 }

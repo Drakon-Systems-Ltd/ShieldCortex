@@ -30,6 +30,18 @@ Core OpenClaw 2026.9.6 does not show the hook's "Saved N memories" note for `/st
 
 `/clear` and `/exit` are not core OpenClaw 2026.9.6 hook events, and they are not in this hook's `events` list, so this hook does not capture on them.
 
+### What Counts as Saved
+
+The hook counts a memory as saved only when the ShieldCortex server confirms it. For each memory it sends, the result is one of three:
+
+- **Saved**: the server confirmed the save.
+- **Held for review**: the memory is in the quarantine list, not in the active memory store. You can review it there.
+- **Not saved**: everything else, for example a refusal, saving being paused, the emergency stop, a timeout, or an answer the hook does not recognise. After a timeout or an unknown answer the memory can still have been stored: the hook only knows that nothing confirmed it.
+
+Where OpenClaw shows the hook's session note, it gives the counts, for example `Saved 2 memories from this session. 1 held for review. 1 not saved.` There is no note when nothing was sent. For a memory that was not saved, the gateway log gives a short code, such as `paused`, `input-refused` or `timeout`, not its title or text. A memory that the hook itself refuses before sending is not in the note: the log counts it as refused and names the rules that matched, also without its title or text. A memory that was not saved is not sent again by itself, but a later capture can pick up the same text.
+
+The list used to skip duplicates is `~/.shieldcortex/openclaw-saved-memories.json`, shared with the companion plugin. Only confirmed saves are added to it. The file `openclaw-memory-cache.json` that earlier versions used is no longer read, changed or deleted.
+
 ### On Session Start (Agent Bootstrap)
 Unbounded `CORTEX_MEMORY.md` dump remains **disabled** (v2026.2.26 ~40× context blow-up class).
 
@@ -75,17 +87,19 @@ The dormant helper tries to save the text after the phrase, or the whole message
 
 Every byte that lands in `memories` from the auto-extract path passes the
 6-layer defence pipeline first. The hook write path is no longer the
-bypass it once was:
+bypass it once was. If an audit row cannot be written, the decision stays the
+same and that row is missing.
 
 - **ALLOW** → row inserted into `memories`; a corresponding row appears in
   `defence_audit` with `source_type = 'hook'` and the hook's identifier
   (`session-end-hook` / `pre-compact-hook` / `stop-hook`).
 - **QUARANTINE** → row inserted into `quarantine` (not `memories`), linked
   to the audit row via `audit_id`. Visible in the dashboard for review.
-- **BLOCK** → dropped. The audit row written by the pipeline carries the
-  block reason; nothing reaches `memories`.
-- **Pipeline error** → dropped + a synthetic audit row with reason
-  `pipeline_error: <msg>`. Never silently lose data.
+- **BLOCK** → not stored in `memories`. ShieldCortex tries to write a record in
+  `quarantine` and an audit row. If the audit row is written, it carries the
+  block reason.
+- **Pipeline error** → not stored in `memories`. ShieldCortex tries to write an
+  audit row with the indicator `pipeline_error`.
 
 Built-in firewall rules covering instruction injection, hidden
 instruction, imperative tool-call directives ("call X tool now"), command

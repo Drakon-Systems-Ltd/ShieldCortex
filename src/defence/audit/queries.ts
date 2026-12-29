@@ -4,6 +4,7 @@
 
 import { getDatabase } from '../../database/init.js';
 import type { AuditEntry, FirewallResult } from '../types.js';
+import { shownReviewer } from '../quarantine/new-text-marker.js';
 
 // ── Agent Interfaces ──
 
@@ -507,7 +508,7 @@ export function queryIncidentReplay(options: IncidentReplayOptions = {}): Incide
       quarantineId: row.id as number,
       metadata: {
         reviewedAt: row.reviewed_at ?? null,
-        reviewedBy: row.reviewed_by ?? null,
+        reviewedBy: shownReviewer(row.reviewed_by),
         firewallResult: row.firewall_result ?? null,
         anomalyScore: row.anomaly_score ?? null,
         threatIndicators: row.threat_indicators ?? '[]',

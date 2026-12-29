@@ -177,12 +177,12 @@ function mockRes(): { res: Response; body: () => Record<string, unknown> } {
 
 async function hermesPlane(entry: GuardCorpusEntry): Promise<PlaneVerdict> {
   const mod = await import('../api/visualization-server.js');
-  const handle = (mod as { handleV1ActionGuard?: (req: Request, res: Response) => void }).handleV1ActionGuard;
+  const handle = (mod as { handleV1ActionGuard?: (req: Request, res: Response) => Promise<void> }).handleV1ActionGuard;
   if (typeof handle !== 'function') {
     throw new Error('POST /api/v1/action-guard is missing — Hermes has no evaluateToolCall surface');
   }
   const { res, body } = mockRes();
-  handle({ body: { tool: entry.tool, args: entry.args } } as Request, res);
+  await handle({ body: { tool: entry.tool, args: entry.args } } as Request, res);
   const got = body();
   if (typeof got.status === 'number' && got.status >= 400) {
     throw new Error(`action-guard HTTP ${got.status} for ${entry.args.command}: ${JSON.stringify(got)}`);

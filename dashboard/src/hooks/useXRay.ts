@@ -15,6 +15,14 @@ export interface XRayFinding {
   evidence?: string;
 }
 
+/** What a scan left out. Absent on results saved before it was recorded. */
+export interface XRayCoverage {
+  complete: boolean;
+  skippedCount: number;
+  skippedFolders: number;
+  skipped: Array<{ path: string; reason: string }>;
+}
+
 export interface XRayResult {
   target: string;
   trustScore: number;
@@ -23,6 +31,7 @@ export interface XRayResult {
   filesScanned: number;
   scannedAt: string;
   deepScan: boolean;
+  coverage?: XRayCoverage;
 }
 
 export interface ActionableXRayFinding {

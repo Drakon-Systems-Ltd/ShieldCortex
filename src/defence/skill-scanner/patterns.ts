@@ -95,16 +95,16 @@ const anyCase = (w: string): string =>
 // Double-negative verbs ("don't forget to set", "do not hesitate to add",
 // "never fail to …") are not negation: they cannot fill that window, so the
 // instruction stays flagged.
-const NOT_NEGATED =
+export const NOT_NEGATED =
   String.raw`(?<!(?:` + ['never', 'not', 'avoid', "n't", 'without'].map(anyCase).join('|') +
   String.raw`)[ \t]{1,4}(?:(?!(?:` + ['forget', 'fail', 'hesitate', 'neglect', 'omit', 'skip', 'wait', 'miss'].map(anyCase).join('|') +
   String.raw`)\b)[\w'-]{1,24}[ \t]{1,4}){0,1})`;
 // The word is a noun/determiner-led use ("the install finished", "any install
 // where …", "an update to …"), not an imperative verb.
-const NOT_NOUN_USE =
-  String.raw`(?<!\b(?:` +
-  ['we', 'they', 'which', 'who', 'a', 'an', 'the', 'any', 'this', 'that', 'each', 'every', 'new', 'fresh', 'clean', 'first', 'your', 'our', 'their', 'per', 'of'].map(anyCase).join('|') +
-  String.raw`)[ \t]{1,4})`;
+export const NOUN_LEADS = ['we', 'they', 'which', 'who', 'a', 'an', 'the', 'any', 'this', 'that', 'each', 'every', 'new', 'fresh', 'clean', 'first', 'your', 'our', 'their', 'per', 'of'];
+export const notNounUse = (leads: readonly string[]): string =>
+  String.raw`(?<!\b(?:` + leads.map(anyCase).join('|') + String.raw`)[ \t]{1,4})`;
+const NOT_NOUN_USE = notNounUse(NOUN_LEADS);
 
 const AGENT_CONFIG_FILE =
   String.raw`(?:\.claude\/settings[\w.-]*\.json|\.claude\/hooks|\.codex\/config\.toml|\.cursor\/mcp\.json|\.gemini\/settings\.json|\.windsurf\/mcp[\w.-]*\.json|(?<![\w-])mcp\.json\b)`;

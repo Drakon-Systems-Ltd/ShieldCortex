@@ -9,7 +9,7 @@
  * - Long `source.identifier` values must be truncated (cap = 200 chars).
  */
 
-import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import type { Request, Response } from 'express';
 import { closeDatabase, initDatabase } from '../../database/init.js';
 import { queryAuditLogs } from '../../defence/audit/queries.js';
@@ -20,6 +20,7 @@ import {
   normaliseDefenceSource,
   __test__,
 } from '../visualization-server.js';
+import { needBuild } from './support/action-guard.js';
 
 function createResponseMock() {
   const json = jest.fn();
@@ -195,25 +196,27 @@ describe('Fix #13 — /api/v1/scan source normalisation + tamper audit', () => {
   });
 
   describe('handleV1ActionGuard (route handler)', () => {
-    it('returns the same decision + signals as evaluateToolCall', () => {
+    beforeAll(needBuild);
+
+    it('returns the same decision + signals as evaluateToolCall', async () => {
       const { res, json } = createResponseMock();
-      handleV1ActionGuard(makeReq({ tool: 'Bash', args: { command: 'rm -rf /' } }), res);
+      await handleV1ActionGuard(makeReq({ tool: 'Bash', args: { command: 'rm -rf /' } }), res);
       expect(json).toHaveBeenCalledWith(expect.objectContaining({
         decision: 'block',
         signals: expect.arrayContaining(['recursive-force-delete']),
       }));
     });
 
-    it('rejects a missing tool', () => {
+    it('rejects a missing tool', async () => {
       const { res, status, json } = createResponseMock();
-      handleV1ActionGuard(makeReq({ args: { command: 'ls' } }), res);
+      await handleV1ActionGuard(makeReq({ args: { command: 'ls' } }), res);
       expect(status).toHaveBeenCalledWith(400);
       expect(json).toHaveBeenCalledWith({ error: 'tool (string) is required' });
     });
 
-    it('rejects a non-object args', () => {
+    it('rejects a non-object args', async () => {
       const { res, status, json } = createResponseMock();
-      handleV1ActionGuard(makeReq({ tool: 'Bash', args: 'rm -rf /' }), res);
+      await handleV1ActionGuard(makeReq({ tool: 'Bash', args: 'rm -rf /' }), res);
       expect(status).toHaveBeenCalledWith(400);
       expect(json).toHaveBeenCalledWith({ error: 'args must be an object' });
     });

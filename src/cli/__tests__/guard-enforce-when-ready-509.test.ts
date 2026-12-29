@@ -256,7 +256,7 @@ describe('#509 setup posture question', () => {
 
   it('Addendum 1 (F): no setup text says or implies safe/protected, and nothing is marked recommended', async () => {
     const lines: string[] = [];
-    await offerActionGuardPosture({ tty: true, ask: async () => '3', log: (l) => lines.push(l), apply: () => {}, current: () => 'off', channelConfigured: () => false });
+    await offerActionGuardPosture({ tty: true, provenance: () => ({ ok: true, reason: null, detail: 'ok', chain: [] }), ask: async () => '3', log: (l) => lines.push(l), apply: () => {}, current: () => 'off', channelConfigured: () => false });
     await offerActionGuardPosture({ tty: false, ask: async () => '', log: (l) => lines.push(l) });
     const text = [...POSTURE_CHOICES.flatMap((c) => [c.title, c.body]), ...lines].join('\n');
     expect(text).not.toMatch(/\bsafe(ly|ty)?\b/i);
@@ -277,7 +277,7 @@ describe('#509 setup posture question', () => {
 
   it('interactive: Enter keeps the current posture; 1/2/3 apply the named choice', async () => {
     const apply = jest.fn();
-    const q = { tty: true, log: () => {}, apply, current: () => 'off' as const, channelConfigured: () => false };
+    const q = { tty: true, provenance: () => ({ ok: true, reason: null, detail: 'ok', chain: [] }), log: () => {}, apply, current: () => 'off' as const, channelConfigured: () => false };
     expect(await offerActionGuardPosture({ ...q, ask: async () => '' })).toBeNull();
     expect(apply).not.toHaveBeenCalled();
     expect(await offerActionGuardPosture({ ...q, ask: async () => '1' })).toBe('off');
@@ -288,7 +288,7 @@ describe('#509 setup posture question', () => {
 
   it('interactive "3" writes the signed posture and says a channel is still needed', async () => {
     const lines: string[] = [];
-    await offerActionGuardPosture({ tty: true, ask: async () => '3', log: (l) => lines.push(l) });
+    await offerActionGuardPosture({ tty: true, provenance: () => ({ ok: true, reason: null, detail: 'ok', chain: [] }), ask: async () => '3', log: (l) => lines.push(l) });
     clearCloudConfigCache();
     expect(getActionGuardCoreConfig()).toEqual({ enabled: true, enforce: true, readinessGate: true });
     expect(lines.join('\n')).toMatch(/will not enforce until you configure a human approval channel/);

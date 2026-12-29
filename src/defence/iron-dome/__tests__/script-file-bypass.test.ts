@@ -1,5 +1,5 @@
 import { describe, it, expect, jest } from '@jest/globals';
-import { evaluateToolCall, detectScriptInvocation } from '../tool-action-guard.js';
+import { evaluateToolCall, detectScriptInvocation, MAX_FURTHER_SCRIPTS } from '../tool-action-guard.js';
 import type { ToolGuardVerdict } from '../tool-action-guard.js';
 
 /**
@@ -166,15 +166,17 @@ describe('#4 — bounded following of nested scripts', () => {
     expect(v.signals).toContain('privilege-escalation');
   });
 
+  // Up to MAX_FURTHER_SCRIPTS are read per command text. This call has one, so
+  // that is its bound.
   it('bounds how many files one call may fold', () => {
     const files: Record<string, string> = {};
-    for (let i = 0; i < 40; i++) files[`/tmp/s${i}.sh`] = `echo ${i}\n`;
+    for (let i = 0; i < 300; i++) files[`/tmp/s${i}.sh`] = `echo ${i}\n`;
     const command = Object.keys(files).map(p => `bash ${p}`).join('; ');
     const calls: string[] = [];
     const v = evaluateToolCall('Bash', { command }, undefined, {
       resolveScriptSource: (p) => { calls.push(p); return files[p] ?? null; },
     });
-    expect(calls.length).toBeLessThanOrEqual(12);
+    expect(calls.length).toBeLessThanOrEqual(MAX_FURTHER_SCRIPTS);
     expect(v.decision).toBe('allow');
   });
 });

@@ -78,6 +78,7 @@ describe('quarantine sync respects CloudSyncControls', () => {
     const { bodies, called } = captureFetch();
 
     syncQuarantineToCloud({
+      memories: [],
       original_content: SENSITIVE_CONTENT,
       source_type: 'agent',
       source_identifier: 'a',
@@ -100,6 +101,7 @@ describe('quarantine sync respects CloudSyncControls', () => {
     const { bodies, called } = captureFetch();
 
     syncQuarantineToCloud({
+      memories: [],
       original_content: SENSITIVE_CONTENT,
       original_title: 'leaky title',
       source_type: 'agent',
@@ -126,6 +128,7 @@ describe('quarantine sync respects CloudSyncControls', () => {
     const { bodies, called } = captureFetch();
 
     syncQuarantineToCloud({
+      memories: [],
       original_content: 'some content',
       source_type: 'agent',
       source_identifier: 'a',
@@ -148,6 +151,7 @@ describe('quarantine sync respects CloudSyncControls', () => {
     const { bodies, called } = captureFetch();
 
     syncQuarantineToCloud({
+      memories: [],
       original_content: 'benign quarantined note about a suspicious url',
       source_type: 'agent',
       source_identifier: 'a',

@@ -51,12 +51,34 @@ import {
   useActiveWatchers,
   useStartWatch,
   useStopWatch,
+  type XRayCoverage,
 } from '@/hooks/useXRay';
 import { useXRayFindingsStats, useXRayFindingsList } from '@/hooks/useXRayFindings';
 
 function formatDate(value: string | null | undefined): string {
   if (!value) return '\u2014';
   return new Date(value).toLocaleString();
+}
+
+const MAX_NAMED = 5;
+
+/** A scan without findings. Only a scan that left nothing out is called clean. */
+function NoFindings({ coverage, clean }: { coverage?: XRayCoverage; clean: string }) {
+  if (!coverage || coverage.complete) {
+    return (
+      <div className="rounded-xl border border-[var(--sc-ok)]/20 bg-[var(--sc-ok)]/5 px-4 py-4 text-sm text-[var(--sc-ok)]">
+        {clean}
+      </div>
+    );
+  }
+  const named = coverage.skipped.slice(0, MAX_NAMED).map((s) => s.path);
+  const rest = coverage.skippedCount - named.length;
+  const items = coverage.skippedCount === 1 ? '1 item was' : `${coverage.skippedCount} items were`;
+  return (
+    <div className="break-words rounded-xl border border-[var(--sc-border)] bg-[var(--sc-surface-2)] px-4 py-4 text-sm text-[var(--sc-text-dim)]">
+      {`No findings in the files that were scanned. ${items} not scanned: ${named.join(', ')}${rest > 0 ? ` and ${rest} more` : ''}.`}
+    </div>
+  );
 }
 
 type XRayTab = 'scanner' | 'history' | 'watch' | 'activity' | 'findings';
@@ -354,9 +376,7 @@ function XRayContent() {
                     {/* Findings */}
                     <div className="space-y-3">
                       {visibleResult.findings.length === 0 ? (
-                        <div className="rounded-xl border border-[var(--sc-ok)]/20 bg-[var(--sc-ok)]/5 px-4 py-4 text-sm text-[var(--sc-ok)]">
-                          No findings detected. This target looks clean.
-                        </div>
+                        <NoFindings coverage={visibleResult.coverage} clean="No findings detected. This target looks clean." />
                       ) : (
                         visibleResult.findings.map((finding, i) => (
                           <GlassCard key={`${finding.title}-${i}`} severity={finding.severity as 'critical' | 'high' | 'medium' | 'low'} className="p-4">
@@ -550,9 +570,7 @@ function XRayContent() {
                   </div>
                   <div className="mt-5 space-y-3">
                     {visibleResult.findings.length === 0 ? (
-                      <div className="rounded-xl border border-[var(--sc-ok)]/20 bg-[var(--sc-ok)]/5 px-4 py-3 text-sm text-[var(--sc-ok)]">
-                        Clean — no findings.
-                      </div>
+                      <NoFindings coverage={visibleResult.coverage} clean="Clean — no findings." />
                     ) : (
                       visibleResult.findings.map((f, i) => (
                         <GlassCard key={`${f.title}-${i}`} severity={f.severity as 'critical' | 'high' | 'medium' | 'low'} className="p-3">
