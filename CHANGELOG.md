@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Four Action Guard rules are more reliable**, in the core and in the Claude Code, OpenClaw and Hermes copies. They match the same commands as before. We recommend updating.
+
 ## [5.32.6] - 2026-12-29
 
 Patch release on 5.32.5. Action Guard reads shell text more like the shell does: quoting, redirects, here-documents and the address a command sends data to. Some commands that went ahead before may now be stopped or need approval. This is not full coverage. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
