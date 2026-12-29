@@ -28,7 +28,8 @@
 
 import { existsSync, readSync } from 'node:fs';
 
-import { describeProvenanceRefusal, operatorProvenance, type ProvenanceVerdict } from './approve-provenance.js';
+import type { ProvenanceVerdict } from './approve-provenance.js';
+import { requireOperator } from './operator-check.js';
 
 import {
   approveRequest,
@@ -303,7 +304,7 @@ export function runApprove(argv: string[], deps: ApproveDeps = {}): number {
   if (denialIndex >= 0) {
     return runDenialRetry(
       { actionId: positional[0], ttlMs: ttlGiven ? ttlMs : DEFAULT_RETRY_GRANT_TTL_MS, anyOrigin, overrideDeny, reauth },
-      { now, home, log, err, interactive: deps.interactive, confirm: deps.confirm ?? defaultConfirm, provenance: deps.provenance ?? operatorProvenance },
+      { now, home, log, err, interactive: deps.interactive, confirm: deps.confirm ?? defaultConfirm, provenance: deps.provenance },
     );
   }
 
@@ -320,18 +321,17 @@ export function runApprove(argv: string[], deps: ApproveDeps = {}): number {
   }
 
   // Listing is harmless; granting is not.
-  const interactive = deps.interactive ?? isInteractive();
-  if (!interactive) {
-    err('shieldcortex approve must be run by a human in an interactive terminal.');
-    err('Refusing: stdin/stdout are not TTYs, so this could be the agent approving its own blocked command.');
-    return 1;
-  }
-  // #502: a TTY is one syscall away; provenance is not.
-  const prov = (deps.provenance ?? operatorProvenance)();
-  if (!prov.ok) {
-    for (const line of describeProvenanceRefusal(prov)) err(line);
-    return 1;
-  }
+  const operator = requireOperator({
+    command: 'shieldcortex approve',
+    notTerminal: [
+      'shieldcortex approve must be run by a human in an interactive terminal.',
+      'Refusing: stdin/stdout are not TTYs, so this could be the agent approving its own blocked command.',
+    ],
+    interactive: deps.interactive ?? isInteractive(),
+    provenance: deps.provenance,
+    err,
+  });
+  if (!operator) return 1;
 
   const outcome = approveRequest(hash, { home, now, ttlMs, attemptId });
   if (!outcome.ok) {
@@ -369,7 +369,7 @@ interface DenialRetryDeps {
   err: (msg: string) => void;
   interactive?: boolean;
   confirm: (question: string) => boolean;
-  provenance: () => ProvenanceVerdict;
+  provenance?: () => ProvenanceVerdict;
 }
 
 /**
@@ -401,18 +401,18 @@ function runDenialRetry(args: DenialRetryArgs, deps: DenialRetryDeps): number {
     return 0;
   }
 
-  const interactive = deps.interactive ?? isInteractive();
-  if (!interactive) {
-    err('shieldcortex approve --denial must be run by a human in an interactive terminal.');
-    err('Refusing: stdin/stdout are not TTYs, so this could be the agent authorising its own retry.');
-    return 1;
-  }
-  // #502: same provenance bar as the held-call path.
-  const prov = deps.provenance();
-  if (!prov.ok) {
-    for (const line of describeProvenanceRefusal(prov)) err(line);
-    return 1;
-  }
+  // The same operator check as the held-call path.
+  const operator = requireOperator({
+    command: 'shieldcortex approve',
+    notTerminal: [
+      'shieldcortex approve --denial must be run by a human in an interactive terminal.',
+      'Refusing: stdin/stdout are not TTYs, so this could be the agent authorising its own retry.',
+    ],
+    interactive: deps.interactive ?? isInteractive(),
+    provenance: deps.provenance,
+    err,
+  });
+  if (!operator) return 1;
 
   // The store's own matcher over the store's own retention predicate: id,
   // then case-insensitive alias, newest wins (#682).

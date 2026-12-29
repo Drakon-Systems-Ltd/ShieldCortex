@@ -15,7 +15,7 @@
  * refusal from the operator's queue before they ever saw it. There is no
  * env-var escape hatch, matching approve.ts.
  *
- * #502: same provenance bar as approve — a TTY is one syscall away.
+ * Uses the same operator check as approve (operator-check.ts).
  */
 
 import {
@@ -25,7 +25,8 @@ import {
   type ApprovalRecord,
 } from '../defence/iron-dome/action-approvals.js';
 import { isInteractive } from './approve.js';
-import { describeProvenanceRefusal, operatorProvenance, type ProvenanceVerdict } from './approve-provenance.js';
+import type { ProvenanceVerdict } from './approve-provenance.js';
+import { requireOperator } from './operator-check.js';
 
 const BOLD = '\x1b[1m';
 const DIM = '\x1b[2m';
@@ -96,17 +97,17 @@ export function runDeny(argv: string[], deps: DenyDeps = {}): number {
 
   // Listing is harmless; denying (like approving) is a decision, so it needs
   // a human at the keyboard.
-  const interactive = deps.interactive ?? isInteractive();
-  if (!interactive) {
-    err('shieldcortex deny must be run by a human in an interactive terminal.');
-    err('Refusing: stdin/stdout are not TTYs, so this could be the agent denying its own pending request.');
-    return 1;
-  }
-  const prov = (deps.provenance ?? operatorProvenance)();
-  if (!prov.ok) {
-    for (const line of describeProvenanceRefusal(prov)) err(line);
-    return 1;
-  }
+  const operator = requireOperator({
+    command: 'shieldcortex deny',
+    notTerminal: [
+      'shieldcortex deny must be run by a human in an interactive terminal.',
+      'Refusing: stdin/stdout are not TTYs, so this could be the agent denying its own pending request.',
+    ],
+    interactive: deps.interactive ?? isInteractive(),
+    provenance: deps.provenance,
+    err,
+  });
+  if (!operator) return 1;
 
   const outcome = denyRequest(hash, { home, now, attemptId });
   if (!outcome.ok) {

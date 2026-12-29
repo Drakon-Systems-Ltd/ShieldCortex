@@ -26,6 +26,8 @@ import {
 import { runAllowlist } from '../allowlist.js';
 import { hashScriptSource } from '../../defence/iron-dome/reviewed-scripts.js';
 
+const accepted = () => ({ ok: true, reason: null, detail: 'ok', chain: [] });
+
 const SOURCE = '#!/usr/bin/env python3\nprint("sentry sweep")\n';
 
 
@@ -211,7 +213,7 @@ describe('shieldcortex allowlist scan (#309)', () => {
 
   test('missing file referenced in cron: reported, never pinned, not review-worthy', async () => {
     writeHermesCron({ jobs: [{ prompt: `python3 ${join(dir, 'gone.py')}` }] });
-    const code = await runAllowlistScan([], deps({ interactive: true, prompt: answers(['y', '']) }));
+    const code = await runAllowlistScan([], deps({ interactive: true, provenance: accepted, prompt: answers(['y', '']) }));
     expect(code).toBe(0); // nothing pinnable → nothing needing review
     expect(stored).toEqual([]);
     expect(logs.join('\n')).toContain('missing');
@@ -219,7 +221,7 @@ describe('shieldcortex allowlist scan (#309)', () => {
 
   test('--json emits a machine-readable, non-mutating report', async () => {
     writeHermesCron({ jobs: [{ prompt: `python3 ${scriptPath}` }] });
-    const code = await runAllowlistScan(['--json'], deps({ interactive: true, prompt: answers(['y', '']) }));
+    const code = await runAllowlistScan(['--json'], deps({ interactive: true, provenance: accepted, prompt: answers(['y', '']) }));
     expect(code).toBe(3);
     expect(stored).toEqual([]);
     const report = JSON.parse(logs.join('\n')) as {
@@ -256,7 +258,7 @@ describe('shieldcortex allowlist scan (#309)', () => {
 
   test('interactive review pins a new script with canonical path + hash', async () => {
     writeHermesCron({ jobs: [{ prompt: `python3 ${scriptPath}` }] });
-    const code = await runAllowlistScan([], deps({ interactive: true, now: 4321, prompt: answers(['y', 'nightly sentry']) }));
+    const code = await runAllowlistScan([], deps({ interactive: true, provenance: accepted, now: 4321, prompt: answers(['y', 'nightly sentry']) }));
     expect(code).toBe(0);
     expect(stored).toEqual([
       {
@@ -271,7 +273,7 @@ describe('shieldcortex allowlist scan (#309)', () => {
   test('changed script is offered as changed; re-pin updates the hash', async () => {
     stored = [{ path: realpathSync(scriptPath), sha256: hashScriptSource('# old\n') }];
     writeHermesCron({ jobs: [{ prompt: `python3 ${scriptPath}` }] });
-    const code = await runAllowlistScan([], deps({ interactive: true, prompt: answers(['y', '']) }));
+    const code = await runAllowlistScan([], deps({ interactive: true, provenance: accepted, prompt: answers(['y', '']) }));
     expect(code).toBe(0);
     expect(logs.join('\n').toLowerCase()).toContain('changed');
     expect(stored).toHaveLength(1);
@@ -282,7 +284,7 @@ describe('shieldcortex allowlist scan (#309)', () => {
     const second = join(dir, 'zz-second.py');
     writeFileSync(second, 'print(2)\n');
     writeHermesCron({ jobs: [{ prompt: `python3 ${scriptPath} && python3 ${second}` }] });
-    const code = await runAllowlistScan([], deps({ interactive: true, prompt: answers(['y', '', 'q']) }));
+    const code = await runAllowlistScan([], deps({ interactive: true, provenance: accepted, prompt: answers(['y', '', 'q']) }));
     expect(code).toBe(0);
     expect(stored).toHaveLength(1);
     expect((stored[0] as Record<string, unknown>).path).toBe(realpathSync(scriptPath));
@@ -311,11 +313,11 @@ describe('shieldcortex allowlist scan (#309)', () => {
     writeFileSync(second, 'print(2)\n');
     writeHermesCron({ jobs: [{ prompt: `python3 ${scriptPath} && python3 ${second}` }] });
 
-    let code = await runAllowlistScan(['--yes'], deps({ interactive: true, prompt: answers(['y']) }));
+    let code = await runAllowlistScan(['--yes'], deps({ interactive: true, provenance: accepted, prompt: answers(['y']) }));
     expect(code).toBe(0);
     expect(stored).toEqual([]); // "y" is not "approve" — nothing pinned
 
-    code = await runAllowlistScan(['--yes'], deps({ interactive: true, prompt: answers(['approve']) }));
+    code = await runAllowlistScan(['--yes'], deps({ interactive: true, provenance: accepted, prompt: answers(['approve']) }));
     expect(code).toBe(0);
     expect(stored).toHaveLength(2);
   });
@@ -368,7 +370,7 @@ describe('shieldcortex allowlist scan (#309)', () => {
 
   test('update hook: interactive runs the same per-item review', async () => {
     writeHermesCron({ jobs: [{ prompt: `python3 ${scriptPath}` }] });
-    await maybeReviewAllowlistAfterUpdate(deps({ interactive: true, prompt: answers(['y', '']) }));
+    await maybeReviewAllowlistAfterUpdate(deps({ interactive: true, provenance: accepted, prompt: answers(['y', '']) }));
     expect(stored).toHaveLength(1);
     expect((stored[0] as Record<string, unknown>).path).toBe(realpathSync(scriptPath));
   });

@@ -266,7 +266,7 @@ async function promptDetectedInstalls(autoApprove = false): Promise<void> {
   }
 }
 
-/** #509: the explicit posture question. Never changes anything without a TTY. */
+/** #509: the explicit posture question. The operator check is inside `offerActionGuardPosture`. */
 async function askActionGuardPosture(tty: boolean): Promise<void> {
   const { offerActionGuardPosture } = await import('./action-guard-posture.js');
   await offerActionGuardPosture({

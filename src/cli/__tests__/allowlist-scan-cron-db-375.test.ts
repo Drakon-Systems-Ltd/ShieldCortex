@@ -17,6 +17,8 @@ import { dirname, join } from 'node:path';
 import { discoverScripts, runAllowlistScan } from '../allowlist-scan.js';
 import { hashScriptSource } from '../../defence/iron-dome/reviewed-scripts.js';
 
+const accepted = () => ({ ok: true, reason: null, detail: 'ok', chain: [] });
+
 const SOURCE = '#!/usr/bin/env python3\nprint("sentry sweep")\n';
 const JOB_A = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
 const keyFor = (jobId: string, run: string): string => `agent:main:cron:${jobId}:run:${run}`;
@@ -469,7 +471,7 @@ describe('allowlist scan: OpenClaw SQLite cron source (#375)', () => {
       jobs: [{ job_id: JOB_A, name: 'sentry', payload_message: `python3 ${scriptPath}` }],
     });
 
-    const code = await runAllowlistScan(['--yes'], deps({ interactive: true, prompt: answers(['approve']) }));
+    const code = await runAllowlistScan(['--yes'], deps({ interactive: true, provenance: accepted, prompt: answers(['approve']) }));
     expect(code).toBe(1);
     expect(stored).toEqual([]);
     expect(errs.join('\n').replace(/\s+/g, '')).toContain(String('openclaw-cron-db').replace(/\s+/g, ''));
@@ -489,7 +491,7 @@ describe('allowlist scan: OpenClaw SQLite cron source (#375)', () => {
     );
     stored = [{ path: realpathSync(scriptPath), sha256: hashScriptSource(SOURCE) }];
 
-    const code = await runAllowlistScan(['--yes'], deps({ interactive: true, prompt: answers(['approve']) }));
+    const code = await runAllowlistScan(['--yes'], deps({ interactive: true, provenance: accepted, prompt: answers(['approve']) }));
     expect(code).toBe(0);
     expect((stored as Array<Record<string, unknown>>).map((e) => e.path)).toContain(realpathSync(other));
   });
@@ -498,7 +500,7 @@ describe('allowlist scan: OpenClaw SQLite cron source (#375)', () => {
     buildStore(dbPath, {
       jobs: [{ job_id: JOB_A, name: 'sentry', payload_message: `python3 ${scriptPath}` }],
     });
-    const code = await runAllowlistScan([], deps({ interactive: true, prompt: answers(['y', 'reviewed']) }));
+    const code = await runAllowlistScan([], deps({ interactive: true, provenance: accepted, prompt: answers(['y', 'reviewed']) }));
     expect(code).toBe(0);
     expect(stored).toEqual([
       {

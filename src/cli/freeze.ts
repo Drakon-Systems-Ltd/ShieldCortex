@@ -2,13 +2,10 @@
  * `shieldcortex freeze|unfreeze|lease` — the operator side of the session
  * action lease (#227).
  *
- * freeze/unfreeze are TTY-GATED like `shieldcortex approve`, and for the same
- * reason with the same rule: THERE IS NO ENV-VAR ESCAPE HATCH — one would be
- * indistinguishable from the bypass this exists to prevent. The whole premise
- * of #227 is that an agent must not lift (or quietly pre-lift) a freeze that
- * binds it; the ledger is additionally guard-protected on the tool-call
- * surface (`touch-decisions-ledger`), so the only comfortable path to a lift
- * is a human at a real terminal.
+ * `freeze` needs a terminal; `unfreeze` uses the same operator check as
+ * `shieldcortex approve` (operator-check.ts). No environment variable or flag
+ * switches either off. The ledger is additionally guard-protected on the
+ * tool-call surface (`touch-decisions-ledger`).
  *
  * CAPABILITY HONESTY, stated not implied: a freeze binds tool calls on hosts
  * where an enforcement plane is actually in path. `freeze` prints exactly
@@ -32,6 +29,7 @@ import {
   listLeases,
   resolveStateDir,
 } from '../defence/iron-dome/session-lease-store.js';
+import { requireOperator, type ProvenanceCheck } from './operator-check.js';
 
 export interface FreezeStreams {
   stdin?: { isTTY?: boolean };
@@ -112,6 +110,8 @@ export interface FreezeCommandOptions {
   home?: string;
   streams?: FreezeStreams;
   user?: string;
+  /** `unfreeze` only. Injected by tests; default `operatorProvenance`. */
+  provenance?: ProvenanceCheck;
 }
 
 export function runFreezeCommand(args: string[], opts: FreezeCommandOptions = {}): number {
@@ -169,11 +169,17 @@ export function runUnfreezeCommand(args: string[], opts: FreezeCommandOptions = 
   const error = opts.streams?.error ?? console.error;
   const dir = opts.dir ?? resolveStateDir();
 
-  if (!isInteractive(opts.streams)) {
-    error('unfreeze is operator-only: it needs a real terminal (TTY). An agent must');
-    error('not lift a freeze that binds it — that is the entire point of the freeze.');
-    return 1;
-  }
+  const operator = requireOperator({
+    command: 'shieldcortex unfreeze',
+    notTerminal: [
+      'unfreeze is operator-only: it needs a real terminal (TTY). An agent must',
+      'not lift a freeze that binds it — that is the entire point of the freeze.',
+    ],
+    interactive: isInteractive(opts.streams),
+    provenance: opts.provenance,
+    err: error,
+  });
+  if (!operator) return 1;
 
   const scope = args[0];
   if (!scope || !isLeaseScope(scope)) {
