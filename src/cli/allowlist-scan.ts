@@ -19,9 +19,10 @@
  *     uses, after the same operator check as `add` (operator-check.ts). No
  *     env-var escape hatch. When the check refuses a plain `scan`, the list is
  *     still printed and the exit code is 3 if something needs review.
- *   - `--yes` (without `--json`, which only reports) asks for the operator
- *     check before discovery, and then demands the operator TYPE the word
- *     "approve" — a batch pin must cost more than a reflex keystroke.
+ *   - `--yes` asks for the operator check before discovery, and then demands
+ *     the operator TYPE the word "approve" — a batch pin must cost more than
+ *     a reflex keystroke. With `--json` it needs a terminal and only reports.
+ *     `--json` without `--yes` reports with or without a terminal.
  *
  * The network sniff is advisory colour for the reviewer ("this thing talks to
  * the outside world"), never a gate: a script that hides its networking from
