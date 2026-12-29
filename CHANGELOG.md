@@ -7,6 +7,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.32.7] - 2026-12-29
+
+Patch release on 5.32.6: `allowlist add`, `remove` and `scan`, `unfreeze` and the Action Guard question in `setup` use the same operator check as `approve` and `deny`. The check can refuse a person too, for example a command given to `ssh` directly or an editor's remote terminal; the output says what works. Four Action Guard rules are more reliable and match the same commands as before. We recommend updating. This is not full coverage. No configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default.
+
 ### Changed
 - **Four Action Guard rules are more reliable**, in the core and in the Claude Code, OpenClaw and Hermes copies. They match the same commands as before. We recommend updating.
 - **`allowlist add`, `remove` and `scan`, `unfreeze` and the Action Guard question in `setup` use the same operator check as `approve` and `deny`.** When the check refuses, the reviewed-script list, the freeze or the setting stays as it was, and the output says why.
