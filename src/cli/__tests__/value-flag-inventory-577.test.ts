@@ -487,6 +487,7 @@ describe('#577 — `allowlist add ./x.sh --note help` pins with the literal note
     const code = runAllowlist(argv, {
       now: 1_700_000_000_000,
       interactive: true,
+      provenance: () => ({ ok: true, reason: null, detail: 'ok', chain: [] }),
       log: (m) => out.push(m),
       error: (m) => err.push(m),
       readEntries: () => [],

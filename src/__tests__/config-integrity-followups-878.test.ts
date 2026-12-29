@@ -415,7 +415,7 @@ describe('#878 entry points that read the core config and then write it', () => 
       await freshConfig();
       const { offerActionGuardPosture } = await import('../setup/action-guard-posture.js');
       const lines: string[] = [];
-      const picked = await offerActionGuardPosture({ tty: true, ask: async () => answer, log: (l) => lines.push(l) });
+      const picked = await offerActionGuardPosture({ tty: true, provenance: () => ({ ok: true, reason: null, detail: 'ok', chain: [] }), ask: async () => answer, log: (l) => lines.push(l) });
       expect(picked).toBeNull();
       expect(lines.join('\n')).toMatch(/symbolic link.*Nothing was written/s);
       expect(snapshot()).toEqual(before);
@@ -426,7 +426,7 @@ describe('#878 entry points that read the core config and then write it', () => 
     regularUnsigned({ defenceMode: 'balanced' });
     const config = await freshConfig();
     const { offerActionGuardPosture } = await import('../setup/action-guard-posture.js');
-    const picked = await offerActionGuardPosture({ tty: true, ask: async () => '2', log: () => undefined });
+    const picked = await offerActionGuardPosture({ tty: true, provenance: () => ({ ok: true, reason: null, detail: 'ok', chain: [] }), ask: async () => '2', log: () => undefined });
     expect(picked).toBe('watch-only');
     expect(config.getActionGuardCoreConfig()).toMatchObject({ enabled: true, enforce: false });
   });

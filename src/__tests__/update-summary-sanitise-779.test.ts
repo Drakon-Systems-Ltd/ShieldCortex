@@ -215,6 +215,7 @@ describe('allowlist scan display sanitising (#779)', () => {
       const errs: string[] = [];
       const deps = {
         interactive: true,
+        provenance: () => ({ ok: true, reason: null, detail: 'ok', chain: [] }),
         prompt: async () => 'y',
         log: (message: string) => logs.push(message),
         error: (message: string) => errs.push(message),
@@ -249,6 +250,7 @@ describe('allowlist scan display sanitising (#779)', () => {
     const logs: string[] = [];
     await reviewScanItems([item], {
       interactive: true,
+      provenance: () => ({ ok: true, reason: null, detail: 'ok', chain: [] }),
       prompt: async () => answers.shift() ?? 'q',
       log: (message: string) => logs.push(message),
       error: () => {},
@@ -286,6 +288,7 @@ describe('allowlist scan display sanitising (#779)', () => {
       const code = await runAllowlistScan(['--yes'], {
         home: dir,
         interactive: true,
+        provenance: () => ({ ok: true, reason: null, detail: 'ok', chain: [] }),
         hermesCronPath: cron,
         prompt: async () => 'approve',
         log: () => {},

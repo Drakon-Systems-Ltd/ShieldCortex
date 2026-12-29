@@ -1,9 +1,10 @@
 /**
  * `shieldcortex setup` — the explicit Action Guard posture question (#509).
  *
- * Setup never turns the guard on by itself. In a terminal it ASKS, in plain
+ * Setup never turns the guard on by itself. When the operator check passes (the
+ * same one as `shieldcortex approve`, cli/operator-check.ts) it ASKS, in plain
  * words, with three choices; pressing Enter keeps whatever is configured now.
- * Without a terminal it changes nothing (the default stays off) and prints how
+ * When the check doesn't pass, the posture stays as it is and setup prints how
  * to choose. Plain `enforce` is not offered here on purpose: an install that
  * wants enforcement from minute one can still say so with
  * `shieldcortex config --action-guard-enforce`. No choice is marked as the
@@ -20,6 +21,8 @@ import {
   setActionGuardCoreConfig,
   type ActionGuardPosture,
 } from '../cloud/config.js';
+import { sanitiseDisplayField } from '../cli/term-ui.js';
+import { requireOperator, type ProvenanceCheck } from '../cli/operator-check.js';
 import { PolicyLockRefusal } from '../defence/iron-dome/policy-lock.js';
 import { initReadinessTransitions } from '../defence/iron-dome/guard-readiness.js';
 
@@ -77,18 +80,20 @@ const CURRENT_TEXT: Record<ActionGuardPosture, string> = {
   'enforce-when-ready': 'Enforce when ready',
 };
 
-export function describeChooseCommands(): string[] {
+export function describeChooseCommands(where = 'in a terminal'): string[] {
   return [
     'Action Guard: left as configured. Choose a posture any time:',
     '  shieldcortex config --action-guard-disable              # Off (the default)',
     '  shieldcortex config --action-guard-advisory             # Watch only',
     '  shieldcortex config --action-guard-enforce-when-ready   # Enforce when ready (needs an approval channel)',
-    'Or re-run `shieldcortex setup` in a terminal to be asked.',
+    `Or re-run \`shieldcortex setup\` ${where} to be asked.`,
   ];
 }
 
 export interface PostureDeps {
   tty: boolean;
+  /** Injected by tests; default `operatorProvenance`. */
+  provenance?: ProvenanceCheck;
   ask: (question: string) => Promise<string>;
   log?: (line: string) => void;
   current?: () => ActionGuardPosture;
@@ -122,16 +127,24 @@ function defaultChannelConfigured(): boolean {
 }
 
 /**
- * Ask (TTY) or explain (no TTY). Returns the choice applied, or null when
- * nothing changed.
+ * Ask, or explain how to choose when the operator check does not pass. Returns
+ * the choice applied, or null when nothing changed.
  */
 export async function offerActionGuardPosture(deps: PostureDeps): Promise<PostureChoice | null> {
   const log = deps.log ?? ((l: string) => console.log(l));
-  if (!deps.tty) {
-    log('');
-    for (const line of describeChooseCommands()) log(line);
-    return null;
-  }
+  const operator = requireOperator({
+    command: 'shieldcortex setup',
+    notTerminal: ['', ...describeChooseCommands()],
+    interactive: deps.tty,
+    provenance: deps.provenance,
+    err: log,
+    describeRefusal: (verdict) => [
+      '',
+      `Not asking the Action Guard question here: ${sanitiseDisplayField(verdict.detail)}`,
+      ...describeChooseCommands('in a terminal you opened yourself'),
+    ],
+  });
+  if (!operator) return null;
   const current = (deps.current ?? (() => actionGuardPosture(getActionGuardCoreConfig())))();
   log('');
   log('Action Guard — how should ShieldCortex treat what your agents DO (shell commands, file writes)?');

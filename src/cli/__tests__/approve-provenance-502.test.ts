@@ -227,8 +227,8 @@ describe('#502 wiring — runApprove refuses on provenance even with TTYs', () =
     expect(called).toBe(0);
   });
 
-  it('refusal copy points the human at a terminal they open themselves', () => {
+  it('refusal copy says how a person can run the command', () => {
     const lines = describeProvenanceRefusal(refused());
-    expect(lines.join('\n')).toMatch(/ssh, Terminal\.app, tmux/);
+    expect(lines.join('\n')).toMatch(/log in with plain `ssh host` first, or open the terminal app on the machine itself/);
   });
 });

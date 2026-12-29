@@ -14,15 +14,16 @@
  * spends itself, an allowlist entry survives until the FILE CHANGES — any
  * edit breaks the hash and the guard re-gates it silently.
  *
- * `add` and `remove` are TTY-gated exactly like `approve`/`deny` and for the
- * same #118 threat model: an agent shelling out must not be able to pin its
- * own payload as "reviewed". No env-var escape hatch. Listing and verifying
- * are harmless and stay scriptable.
+ * `add`, `remove` and `scan` use the same operator check as `approve`/`deny`
+ * (operator-check.ts), for the same #118 threat model: pinning a script as
+ * "reviewed" is the operator's decision. No env-var escape hatch. Listing and
+ * verifying are harmless and stay scriptable.
  */
 
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, resolve as resolvePath } from 'node:path';
 import { isInteractive } from './approve.js';
+import { requireOperator, type ProvenanceCheck } from './operator-check.js';
 import {
   hashScriptSource,
   normaliseReviewedScripts,
@@ -56,6 +57,8 @@ export const MAX_REVIEWABLE_BYTES = 262_144;
 export interface AllowlistDeps {
   now?: number;
   interactive?: boolean;
+  /** Injected by tests; default `operatorProvenance`. */
+  provenance?: ProvenanceCheck;
   log?: (msg: string) => void;
   error?: (msg: string) => void;
   readEntries?: () => unknown[];
@@ -94,13 +97,16 @@ function renderList(entries: ReviewedScriptEntry[]): string {
 }
 
 function requireHuman(deps: AllowlistDeps, err: (m: string) => void, verb: string): boolean {
-  const interactive = deps.interactive ?? isInteractive();
-  if (!interactive) {
-    err(`shieldcortex allowlist ${verb} must be run by a human in an interactive terminal.`);
-    err('Refusing: stdin/stdout are not TTYs, so this could be the agent pinning its own payload as "reviewed".');
-    return false;
-  }
-  return true;
+  return requireOperator({
+    command: `shieldcortex allowlist ${verb}`,
+    notTerminal: [
+      `shieldcortex allowlist ${verb} must be run by a human in an interactive terminal.`,
+      'Refusing: stdin/stdout are not TTYs, so this could be the agent pinning its own payload as "reviewed".',
+    ],
+    interactive: deps.interactive ?? isInteractive(),
+    provenance: deps.provenance,
+    err,
+  });
 }
 
 /** Serialise entries for config storage — plain records, no class baggage. */
@@ -130,9 +136,9 @@ export type PinResult = { ok: true; entry: ReviewedScriptEntry } | { ok: false; 
 /**
  * The ONE write path for pinning a script as reviewed — `allowlist add` and
  * the scan review flow (#309) both come through here, so canonicalisation,
- * the size cap, and replace-on-same-path can never drift apart. NOT TTY-gated
- * itself: every caller must gate on `isInteractive()` before invoking, the
- * same way `add` does.
+ * the size cap, and replace-on-same-path can never drift apart. It does
+ * not check the operator itself: every caller goes through `requireOperator()`
+ * (operator-check.ts) before invoking, the same way `add` does.
  */
 export function pinReviewedScript(target: string, note: string | undefined, deps: PinDeps = {}): PinResult {
   const now = deps.now ?? Date.now();

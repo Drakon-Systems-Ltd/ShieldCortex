@@ -9,6 +9,9 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 - **Four Action Guard rules are more reliable**, in the core and in the Claude Code, OpenClaw and Hermes copies. They match the same commands as before. We recommend updating.
+- **`allowlist add`, `remove` and `scan`, `unfreeze` and the Action Guard question in `setup` use the same operator check as `approve` and `deny`.** When the check refuses, the reviewed-script list, the freeze or the setting stays as it was, and the output says why.
+- **The operator check accepts a shell that exports `OPENCLAW_NO_RESPAWN`.**
+- **When the operator check refuses in a terminal, the output names the command and what works.** For `approve`, `deny`, `allowlist` and `unfreeze`: log in with plain `ssh host` first, or open a terminal on the machine itself, then run it at that prompt. For the question in `setup`: run `setup` again in a terminal you opened yourself.
 
 ## [5.32.6] - 2026-12-29
 

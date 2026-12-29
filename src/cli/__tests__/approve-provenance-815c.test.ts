@@ -26,6 +26,7 @@
 import { describe, expect, it } from '@jest/globals';
 
 import {
+  AGENT_ENV_MARKERS,
   OPENCLAW_CONFIG_EXPORTS,
   describeProvenanceRefusal,
   makeDarwinProcReader,
@@ -62,7 +63,7 @@ const JARVIS_ENV: Env = {
 const EXPORT_ENVS: [label: string, env: Env][] = [
   ['jarvis profile', JARVIS_ENV],
   ...OPENCLAW_CONFIG_EXPORTS.map((n): [string, Env] => [`${n} alone`, { [n]: '/x' }]),
-  ['all four exports', Object.fromEntries(OPENCLAW_CONFIG_EXPORTS.map((n) => [n, '/x']))],
+  ['all exports', Object.fromEntries(OPENCLAW_CONFIG_EXPORTS.map((n) => [n, '/x']))],
 ];
 
 function withoutExports(env: Env): Env {
@@ -210,6 +211,17 @@ describe('#815 C B2: the init-parent owner beside the detached-agent shapes', ()
     expect(v.reason).toBeNull();
   });
 
+  it('owner: the start setting OPENCLAW_NO_RESPAWN in the login profile is allowed', () => {
+    const v = operatorProvenance(seam(SSH_TREE, 102, { OPENCLAW_NO_RESPAWN: '1' }));
+    expect(v.ok).toBe(true);
+    expect(v.reason).toBeNull();
+  });
+
+  it('agent child: OPENCLAW_SHELL beside OPENCLAW_NO_RESPAWN refuses', () => {
+    const v = operatorProvenance(seam(SSH_TREE, 102, { OPENCLAW_NO_RESPAWN: '1', OPENCLAW_SHELL: 'exec' }));
+    expect(v.reason).toBe('agent-environment');
+  });
+
   it('agent child on the same tree: OPENCLAW_SHELL beside the exports refuses', () => {
     const v = operatorProvenance(seam(INIT_PARENT_BASH, 102, { ...JARVIS_ENV, OPENCLAW_SHELL: 'exec' }));
     expect(v.reason).toBe('agent-environment');
@@ -244,6 +256,7 @@ describe('#815 C child markers stay HARD refusals, even beside config exports, o
     ['near-miss OPENCLAW_HOME_DIR (exact match only)', { OPENCLAW_HOME_DIR: '/h' }],
     ['near-miss OPENCLAW_CONFIG_DIR (not a name OpenClaw reads)', { OPENCLAW_CONFIG_DIR: '/c' }],
     ['near-miss OPENCLAW_PROFILE_ID', { OPENCLAW_PROFILE_ID: 'p' }],
+    ['near-miss OPENCLAW_NO_RESPAWN_X', { OPENCLAW_NO_RESPAWN_X: '1' }],
     ['CLAWDBOT_STATE_DIR (legacy prefix stays hard)', { CLAWDBOT_STATE_DIR: '/s' }],
     ['CLAUDECODE', { CLAUDECODE: '1' }],
     ['CLAUDE_CODE_ENTRYPOINT', { CLAUDE_CODE_ENTRYPOINT: 'cli' }],
@@ -265,6 +278,17 @@ describe('#815 C child markers stay HARD refusals, even beside config exports, o
     expect(v.reason).toBe('agent-environment');
   });
 
+  // The start setting never hides a marker beside it, whatever can be read.
+  describe.each(['linux', 'darwin', 'win32', 'freebsd'] as NodeJS.Platform[])('unreadable tree on %s, OPENCLAW_NO_RESPAWN beside', (platform) => {
+    const names = AGENT_ENV_MARKERS.map((m) => (m.endsWith('_') ? `${m}ANY` : m));
+    it.each([...names, 'OPENCLAW_SHELL'])('%s refuses', (name) => {
+      const v = operatorProvenance({ pid: 1, env: { OPENCLAW_NO_RESPAWN: '1', [name]: '1' }, platform, proc: () => null });
+      expect(v.ok).toBe(false);
+      expect(v.reason).toBe('agent-environment');
+      expect(v.detail).toContain(name);
+    });
+  });
+
   it('child marker refuses whichever order the env keys arrive in', () => {
     const before = operatorProvenance(seam(SSH_TREE, 102, { OPENCLAW_AGENT_ID: 'main', OPENCLAW_HOME: '/h' }));
     const after = operatorProvenance(seam(SSH_TREE, 102, { OPENCLAW_HOME: '/h', OPENCLAW_AGENT_ID: 'main' }));
@@ -284,14 +308,15 @@ describe('#815 C wording', () => {
   });
 
   it('a refusal never names a config export: it is not why the command refused (N2)', () => {
+    const env: Env = { ...JARVIS_ENV, OPENCLAW_NO_RESPAWN: '1' };
     for (const s of [
-      { pid: 102, env: JARVIS_ENV, platform: 'linux' as const, proc: () => null },
-      { pid: 102, env: JARVIS_ENV, platform: 'darwin' as const, proc: () => null },
-      seam([INIT, [20, 1, 20, 'script'], [22, 20, 20, 'node']], 22, JARVIS_ENV),
+      { pid: 102, env, platform: 'linux' as const, proc: () => null },
+      { pid: 102, env, platform: 'darwin' as const, proc: () => null },
+      seam([INIT, [20, 1, 20, 'script'], [22, 20, 20, 'node']], 22, env),
     ]) {
       const v = operatorProvenance(s);
       expect(v.ok).toBe(false);
-      expect(describeProvenanceRefusal(v).join('\n')).not.toMatch(/OPENCLAW_(HOME|STATE_DIR|CONFIG_PATH|PROFILE)/);
+      expect(describeProvenanceRefusal(v).join('\n')).not.toMatch(/OPENCLAW_(HOME|STATE_DIR|CONFIG_PATH|PROFILE|NO_RESPAWN)/);
     }
   });
 });
