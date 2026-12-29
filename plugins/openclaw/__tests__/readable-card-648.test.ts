@@ -153,6 +153,43 @@ describe('#648 — the prompt and the typed card builder', () => {
   });
 });
 
+describe('a call with a name on the record only', () => {
+  const PUSH = 'git push --for' + 'ce origin main';
+  const TEARDOWN = 'terra' + 'form des' + 'troy -auto-approve';
+  const WHY = 'Why: destroys a database, cluster or cloud resource; pushes to a remote branch (may overwrite history)';
+  const ORDERS = [`>log ${PUSH}; ${TEARDOWN}`, `${TEARDOWN}; >log ${PUSH}`];
+  const ask = async (command: string): Promise<string> =>
+    (await register()['before_tool_call']({ toolName: 'exec', params: { command } }, CTX))?.requireApproval?.description;
+
+  it.each(ORDERS)('the card names both finds: %s', async (command) => {
+    const parts = (await ask(command)).split(' | ');
+    expect(parts[1]).toBe(WHY);
+    expect(parts[0]).toMatch(/^What: Use git and more\. Can't tell/);
+  });
+
+  it.each(ORDERS)('so does the layout without a card: %s', async (command) => {
+    __setDefenceModuleForTest({ runDefencePipeline: okPipeline, evaluateToolCall } as any);
+    expect(await ask(command)).toContain('Signals:    destroy-data-or-infra, git-force-push'.replace(/ +/, ' '));
+  });
+
+  it('an approver that is asked with the text gets both too, and a call without one is as before', () => {
+    const verdict = { decision: 'require_approval' as const, severity: 'dangerous' as const, family: 'exec', action: 'delete_file', reason: 'x', signals: ['destroy-data-or-infra'] };
+    const prompt = formatActionGuardPrompt('exec', { ...verdict, extraSignals: ['destroy-data-or-infra', 'git-force-push'] });
+    expect(prompt).toContain('Signals:    destroy-data-or-infra, git-force-push\n');
+    expect(formatActionGuardPrompt('exec', verdict)).toBe(prompt.replace(', git-force-push', ''));
+    expect(formatActionGuardPrompt('exec', { ...verdict, extraSignals: [] })).toBe(formatActionGuardPrompt('exec', verdict));
+  });
+
+  it('a card builder that does not know the field still makes its card', async () => {
+    const older = (input: Parameters<typeof buildApprovalCard>[0]) => {
+      const { extraSignals: _unknown, ...known } = input;
+      return pinnedCard(PINNED_HOST)(known);
+    };
+    __setDefenceModuleForTest({ runDefencePipeline: okPipeline, evaluateToolCall, buildApprovalCard: older } as any);
+    expect((await ask(ORDERS[0])).split(' | ')[1]).toBe('Why: destroys a database, cluster or cloud resource');
+  });
+});
+
 /** Every line separator a renderer may honour, plus the `|` the host joins with. */
 const SEPARATORS = ['\n', '\r\n', '\r', '\u2028', '\u2029', '\u0085', ' | '];
 const FORGED = (sep: string) => [

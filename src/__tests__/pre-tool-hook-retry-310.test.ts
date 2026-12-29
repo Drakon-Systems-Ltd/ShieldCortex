@@ -345,6 +345,20 @@ describe('#310 — retry control through the real Claude Code hook', () => {
     expect(runHook(IRREVERSIBLE).decision).toBe('deny');
   });
 
+  it('the retry card names every find, those on the record behind the signals', () => {
+    const asked = join(home, 'asked.txt');
+    writeFileSync(openclawBin, `#!/bin/sh\nprintf '%s\\n' "$@" >> ${JSON.stringify(asked)}\ncat ${JSON.stringify(decisionFile)}\n`, { mode: 0o755 });
+    writeConfig(retryConfig({ openclaw: true }));
+    const [push, teardown] = ['git push --for' + 'ce origin main', 'terra' + 'form des' + 'troy -auto-approve'];
+    const text = () => (existsSync(asked) ? readFileSync(asked, 'utf8') : '');
+    expect(runHook({ command: `>log ${push}; ${teardown}` }).decision).toBe('deny');
+    expect(waitFor(() => text().includes('Approve once? Bash'))).toBe(true);
+    expect(text()).toContain('Approve once? Bash · destroy-data-or-infra"');
+    expect(text()).toContain(' · destroy-data-or-infra, git-force-push · ');
+    // What a tap may answer is read from the signals alone.
+    expect(store()!.rows.map((r) => (r as unknown as { signals: string[] }).signals)).toEqual([['destroy-data-or-infra']]);
+  });
+
   // ── Fingerprint, and only a fingerprint ────────────────────────────────
 
   it('a denial mints a FINGERPRINT and nothing spendable', () => {

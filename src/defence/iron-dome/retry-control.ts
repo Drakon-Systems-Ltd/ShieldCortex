@@ -1764,6 +1764,9 @@ export function scopeTail(cwd?: string): string {
 export interface RetryCardCopyInput {
   tool: string;
   signals: string[];
+  /** Rule names the guard found and keeps on its record only. With any, the
+   *  description names every find: the title has room for the first one. */
+  extraSignals?: string[];
   redactedSurface: string;
   cwd?: string;
   ttlMs: number;
@@ -1787,7 +1790,8 @@ export interface RetryCardFields {
  *      scope — which is never truncated, because it is the whole reason a tap
  *      is safe to make;
  *   2. the cron-interval caveat, when the schedule outruns the spend TTL;
- *   3. whatever is left goes to the redacted surface, which truncates LAST.
+ *   3. the names of the finds, when the guard keeps some on its record only;
+ *   4. whatever is left goes to the redacted surface, which truncates LAST.
  * A secret-egress class withholds the surface outright — the same discipline
  * as #173/#192: the thing that tripped the guard must not be forwarded to a
  * chat surface. The hash and the full surface live in the webhook alert and
@@ -1810,6 +1814,17 @@ export function buildRetryCardFields(input: RetryCardCopyInput): RetryCardFields
 
   const withheld = isSecretEgress(input.signals ?? []);
   let description = `${trust}${cronCaveat}`;
+  const own = (input.signals ?? []).map(String);
+  const extra = (Array.isArray(input.extraSignals) ? input.extraSignals : []).map(String);
+  let sep = ' · ';
+  const names = extra.length > 0 ? [...new Set([...own, ...extra])] : [];
+  for (const [k, name] of names.entries()) {
+    // Whole names only. `…` stands for the names without room; its own is kept free.
+    const room = CARD_DESCRIPTION_MAX - (k < names.length - 1 ? ', …'.length : 0);
+    if (description.length + sep.length + name.length > room) { description += `${sep}…`; break; }
+    description += `${sep}${name}`;
+    sep = ', ';
+  }
   let surfaceTruncated = false;
   if (!withheld) {
     const remaining = CARD_DESCRIPTION_MAX - description.length - 3; // " · "
