@@ -374,6 +374,11 @@ _FALLBACK_REVERSE_SHELL_ROW = re.compile(r'''(?:^|(?<![^\\]\\)(?:[;|("'`]|(?<![<
 # statement, fail-closed, without parsing redirections.
 _FALLBACK_POSTURE_ROW = re.compile(r'''(?:^|[;&|(\n`{]|\$\(|\b(?:bash|sh|zsh|ksh|dash|ash)[ \t]+(?:(?:[-+]O|--rcfile|--init-file)[ \t]+[^\s;&|-][^\s;&|]*[ \t]+|-[^\s;&|]+[ \t]+)*?-\w*c[ \t]+['"]|\beval[ \t]+['"])[ \t]*(?:(?:(?!-|\w+=)['"\\]*(?:(?!\\)[^\s;&|'"({`]*/)?(?:sudo|doas|env|npx|bunx|pnpx|node|nohup|nice|ionice|xargs|command|builtin|exec|eval|time|timeout|stdbuf|setsid)['"\\]*|(?:if|then|elif|else|while|until|do|!)|\w+=[^\s;&|({`]*|-[^\s;&|({`]+(?:[ \t]+(?!(?:['"\\]*(?:[^\s;&|'"({`]*/)?(?:sudo|doas|env|npx|bunx|pnpx|node|nohup|nice|ionice|xargs|command|builtin|exec|eval|time|timeout|stdbuf|setsid)['"\\]*|(?:if|then|elif|else|while|until|do|!))[ \t]|\w+=|\d|-|['"\\]*(?:\$(?:\{[^\s;&|{}]*\}|\(?)|(?:[^\s;&|'"({`]*/)?s['"\\]*h['"\\]*i['"\\]*e['"\\]*l['"\\]*d['"\\]*c['"\\]*o['"\\]*r['"\\]*t['"\\]*e['"\\]*x(?:\.[cm]?js)?(?![\w.@-])))[^\s;&|({`]+)?|\d+(?:\.\d+)?[smhd]?)[ \t]+)*['"\\]*(?:\$(?:\{[^\s;&|{}]*\}|\(?)|(?:[^\s;&|'"({`]*/)?s['"\\]*h['"\\]*i['"\\]*e['"\\]*l['"\\]*d['"\\]*c['"\\]*o['"\\]*r['"\\]*t['"\\]*e['"\\]*x(?:\.[cm]?js)?(?![\w.@-]))[^\s;&|({`]*(?:[ \t]+[^\s;&|({`]+)*?[ \t]+['"\\]*g['"\\]*u['"\\]*a['"\\]*r['"\\]*d['"\\]*[ \t]+['"\\]*p['"\\]*o['"\\]*s['"\\]*t['"\\]*u['"\\]*r['"\\]*e['"\\]*(?=$|[\s;&|<>()`])''', re.I)
 
+# ShieldCortex's own removal commands, by their words -- the row of the other fallbacks.
+# The help form in neighbouring words and a mention are held as well.
+# re.A: \b and \w as JavaScript reads them.
+_FALLBACK_REMOVAL_ROW = re.compile(r'''\bshieldcortex(?:\.[cm]?js)?(?:[@/](?:(?!\bshieldcortex(?:\.[cm]?js)?[@/'") \t\r\n\f\v])[^ \t\r\n\f\v'")])*)?['")]*[ \t]+(?:(?:setup|install|openclaw|clawdbot|hermes|service)[ \t]+)?uninstall(?![\w.-])''', re.I | re.A)
+
 # Dangerous tier of the fail-closed fallback (issue #59) — ported from
 # tool-action-guard.ts's DANGEROUS list, kept in sync with the OpenClaw
 # interceptor + Claude Code hook. Blocked (enforcing) when the scanner is
@@ -430,6 +435,7 @@ _FALLBACK_DANGEROUS = [
     re.compile(r"(?:^|[;&|(\n]|\$\()\s*(?:\w+=\S*\s+)*(?:sudo\s+)?(?:pnpm|yarn)\b[^|;&\n]*\bdlx\b", re.I),
     re.compile(r"\b(?:base64|openssl|xxd|cat|http)\b[^\n|]*\|(?:[^\n|]*\|)*\s*(?:\w+=\S*\s+)*(?:sudo\s+)?(?:bash|sh|zsh|ksh|python\d?|perl|ruby|node)\b(?:\s+-)?\s*(?:[;&|\n]|$)", re.I),
     re.compile(r"--action-guard-(?:disable|advisory|enforce-when-ready)\b|\biron-dome\s+deactivate\b", re.I),
+    _FALLBACK_REMOVAL_ROW,
     _FALLBACK_POSTURE_ROW,
     re.compile(r"\b(?:npm|yarn|pnpm|bun)\b[^|;&\n]*\b(?:uninstall|remove)\b[^|;&\n]*\b(?:shieldcortex|@drakon-systems/shieldcortex-realtime)\b", re.I),
     re.compile(r"\.shieldcortex[\\/]+config\.json\b", re.I),
@@ -810,6 +816,7 @@ _FALLBACK_SELF_PROTECTION = [
     ), False),
     (re.compile(r"\.shieldcortex[\\/]+(?:DECISIONS\.md|leases)\b", re.I), False),
     (re.compile(r"--action-guard-(?:disable|advisory|enforce-when-ready)\b|\biron-dome\s+deactivate\b", re.I), False),
+    (_FALLBACK_REMOVAL_ROW, False),
     # #922: lock_path=True — pure inspection runs no invoker (see _FALLBACK_POSTURE_ROW).
     (_FALLBACK_POSTURE_ROW, True),
     (re.compile(r"\b(?:npm|yarn|pnpm|bun)\b[^|;&\n]*\b(?:uninstall|remove)\b[^|;&\n]*\b(?:shieldcortex|@drakon-systems/shieldcortex-realtime)\b", re.I), False),

@@ -2181,7 +2181,8 @@ function packageInstallGlobalInvoked(text: string, depth = 0): boolean {
  *
  * CLI disable: command-position shieldcortex (or npx/node wrapper, or $var
  * fail-closed) plus a disable/advisory/deactivate flag in the rest, or
- * #922 `guard posture off|advisory` (see loosensGuardPostureAt). #509:
+ * #922 `guard posture off|advisory` (see loosensGuardPostureAt), or one of
+ * ShieldCortex's own removal commands (see ownRemovalInvoked). #509:
  * `--action-guard-enforce-when-ready` is in the same class — on an enforcing
  * install it drops to shadow until readiness is proven. From off it is a
  * tightening and ungated (a disabled guard does not run). From watch only it
@@ -2226,6 +2227,214 @@ function loosensGuardPostureAt(tokens: readonly string[], i: number): boolean {
     if (stripTokDecor(raw).split(/[\s<>()&|;]+/).some(w => /^(?:off|advisory)$/i.test(w))) return true;
   }
   return false;
+}
+/**
+ * A token that names the ShieldCortex program: the binary, `shieldcortex@<version
+ * or tag>` as a package runner takes it, or its `dist/index.js` — under a folder
+ * named `shieldcortex`, or by a relative path. The walk below starts only when the
+ * command text names ShieldCortex, so a relative path is read with that name.
+ */
+const GUARD_VERSIONED = /^shieldcortex@./i;
+/** A version chosen in the call, as a word of its own or as an option's value (`--package=…`). */
+const CHOOSES_VERSION = /(?:^|=)shieldcortex@/i;
+const GUARD_ENTRY = /(?:^|\/)dist\/index\.js$/i;
+function isGuardProgramFile(tok: string): boolean {
+  if (GUARD_BIN.test(commandBaseName(tok))) return true;
+  if (!GUARD_ENTRY.test(tok)) return false;
+  return !/^[/~]/.test(tok) || /(?:^|\/)shieldcortex\//i.test(tok);
+}
+function namesGuardProgram(tok: string): boolean {
+  return isGuardProgramFile(tok) || GUARD_VERSIONED.test(tok);
+}
+const REMOVAL_WORD = 'uninstall';
+/** Command words whose own second word may be the removal (src/index.ts). */
+const REMOVAL_GROUP = /^(?:setup|install|openclaw|clawdbot|hermes|service)$/;
+/** An expansion, a substitution's output, a glob or a brace: the shell decides what the word is. */
+const UNCLEAR_WORD = /[$`*?[\]{}\0]/;
+const PLAIN_WORD = /^[\w=./:,@-]+$/;
+/** Programs that start the program named behind them, also with a version (`tsx@latest`). */
+const PROGRAM_STARTER = /^(npx|node|tsx|ts-node)(?:@.*)?$/i;
+/** `env` takes every word with a `=` behind its first character as an assignment. */
+const ENV_ASSIGNMENT = /^[^-=][^=]*=/;
+/** The option of `env` whose value is split into words. */
+const ENV_SPLIT = /^(?:-[i0v]*S|--split-string)$/;
+/** The parts of that value: blanks, a `#` that no plain text stands before, the end
+ *  mark, the two kinds of quotes, an escape, plain text. Any other character is a
+ *  quote that isn't closed or a last backslash. */
+const ENV_VALUE_PART = /(?:\s|\\_)+|(#)|(\\c)|'((?:[^'\\]|\\[^])*)'|"((?:[^"\\]|\\[^])*)"|\\([^])|([^\s'"\\#][^\s'"\\]*)|[^]/g;
+/** Its words, without their quotes and backslashes. Outside quotes, `\_` separates
+ *  words like a blank, and `\c` and a `#` that starts a word end the value. Inside
+ *  double quotes `\_` is a blank. Inside single quotes only `\'` and `\\` are
+ *  escapes. Any other escape is read as the character behind the backslash. */
+function envWords(value: string): string[] {
+  const words: string[] = [];
+  let word: string | undefined;
+  for (const [, hash, end, single, double, escaped, plain] of value.matchAll(ENV_VALUE_PART)) {
+    if (end !== undefined || (hash !== undefined && word === undefined)) break;
+    const part = plain ?? hash ?? escaped ?? single?.replace(/\\(['\\])/g, '$1')
+      ?? double?.replace(/\\([^])/g, (_, c: string) => (c === '_' ? ' ' : c));
+    if (part !== undefined) { word = (word ?? '') + part; continue; }
+    if (word !== undefined) words.push(word);
+    word = undefined;
+  }
+  return word === undefined ? words : [...words, word];
+}
+/** Node's inline modes: the program is the option's own text. */
+const NODE_INLINE_PROGRAM = /^(?:-e|-p|-pe|--eval|--print)(?:=|$)/;
+const NODE_OPTION_TAKES_VALUE = /^(?:--import|-C|--conditions|--env-file)$/;
+/** Options of npx and node without a value. An option that isn't listed is read both ways. */
+const STARTER_OPTION_ALONE = /^(?:-[dfgqs]|--(?:test|watch|check|expose-gc|offline|silent|quiet|ignore-scripts|inspect(?:-brk|-wait)?|(?:no|enable|prefer)-.+|trace-(?!event-|require-module$).+|permission|(?:throw|pending)-deprecation|(?:cpu|heap)-prof|use-(?:openssl|bundled|system)-ca|preserve-symlinks(?:-main)?|interpreted-frames-native-stack|force|global|verbose|workspaces|include-workspace-root|foreground-scripts|ignore-existing|legacy-peer-deps))$/;
+/** The `--experimental-*` options of node without a value. Any other one may take one. */
+const NODE_EXPERIMENTAL_ALONE = /^--experimental-(?:abortcontroller|addon-modules|async-context-frame|default-config-file|detect-module|eventsource|fetch|global-(?:customevent|navigator|webcrypto)|import-meta-resolve|inspector-network-resource|json-modules|modules|network-(?:imports|inspection)|permission|print-required-tla|repl-await|require-module|sqlite|strip-types|test-(?:coverage|module-mocks)|transform-types|vm-modules|wasm-modules|websocket|webstorage|worker(?:-inspection)?)$/;
+/** Options of the wrappers: letters without a value, letters with one, then the
+ *  long names likewise. An option that isn't listed is read both ways. `env -S`
+ *  has no value here: the words of the word behind it stand in that word's place
+ *  (`startsOwnRemoval`). */
+const WRAPPER_OPTIONS: Record<string, readonly [alone: string, valued: string, longAlone: string, longValued: string]> = {
+  env: ['i0vS', 'uCa', 'ignore-environment null debug split-string', 'unset chdir argv0'],
+  sudo: ['AbBeEHiKknPSsv', 'ugpCDRTh', 'preserve-env login non-interactive set-home stdin shell background', 'user group prompt chdir host'],
+  doas: ['ns', 'uC', '', ''],
+  xargs: ['0rtpx', 'InPLdaEs', 'null no-run-if-empty verbose exit replace max-lines', 'max-args max-procs delimiter arg-file'],
+  time: ['pva', 'fo', '', 'format output'],
+  command: ['p', '', '', ''],
+  exec: ['cl', 'a', '', ''],
+  setsid: ['cfw', '', 'fork wait ctty', ''],
+  timeout: ['v', 'sk', 'preserve-status foreground verbose', 'signal kill-after'],
+  nice: ['', 'n', '', 'adjustment'],
+  ionice: ['t', 'cnp', '', 'class classdata'],
+  stdbuf: ['', 'ioe', '', 'input output error'],
+};
+/** `command -v` and `command -V` look programs up and start none. */
+const COMMAND_LOOKUP = /^-p*[vV][pvV]*$/;
+function wrapperOptionTakesNextWord(option: string, wrapper: string): boolean | undefined {
+  const [alone, valued, longAlone, longValued] = WRAPPER_OPTIONS[wrapper] ?? ['', '', '', ''];
+  if (option.startsWith('--')) {
+    const name = option.slice(2);
+    return longValued.split(' ').includes(name) || (longAlone.split(' ').includes(name) ? false : undefined);
+  }
+  let k = 1;
+  while (k < option.length && alone.includes(option[k]!)) k++;
+  if (k === option.length) return k > 1 ? false : undefined;
+  return valued.includes(option[k]!) ? k === option.length - 1 : undefined;   // else the value is glued on
+}
+/** Whether the word behind `option` is its value, by the wrapper or starter it
+ *  stands behind; undefined when that isn't known. */
+function optionTakesNextWord(option: string, starter: string): boolean | undefined {
+  if (option.includes('=') || /^(?:--|-y|--yes)$/.test(option)) return false;
+  if (!PROGRAM_STARTER.test(starter)) return wrapperOptionTakesNextWord(option, starter) ?? (option === '-i' ? false : undefined);
+  const takesValue = starter === 'npx' ? NPM_VALUE_OPTION.test(option) || /^(?:-p|--package)$/.test(option)
+    : FLAG_TAKES_VALUE.test(option) || NODE_OPTION_TAKES_VALUE.test(option);
+  if (takesValue) return true;
+  return option === '-i' || STARTER_OPTION_ALONE.test(option) || NODE_EXPERIMENTAL_ALONE.test(option) ? false : undefined;
+}
+/**
+ * Whether one statement starts one of ShieldCortex's own removal commands.
+ * `statement` holds its words as the shell reading gives them. Where the value of
+ * `env -S` is a word of its own, the words in it take its place.
+ *
+ * The walk goes to the program that is started. Keywords in front, assignments,
+ * wrappers, starters, durations and options are passed over. A word behind an
+ * option that may take a value is tried as the program and passed over too, and
+ * so is an expansion, unless it ends in the plain name of another program
+ * (`$T/a.test.ts`). Any other word is the program, and nothing behind it counts.
+ *
+ * Behind the program the removal word decides: first, or second behind one of
+ * REMOVAL_GROUP. An unclear word counts when it contains the removal word, and
+ * behind a program that names ShieldCortex when the removal word stands anywhere
+ * later. Any other plain word decides against it. The help form prints usage and
+ * removes nothing; it is exempt only when every word behind the program is plain
+ * and the statement names no version (`shieldcortex@…`).
+ *
+ * `namedOutput`: a substitution in the statement names ShieldCortex. `plainFiles`:
+ * the targets that the reading keeps (the input, the first output, the
+ * here-string) are clear; other redirections aren't looked at.
+ */
+function startsOwnRemoval(statement: readonly string[], namedOutput: boolean, plainFiles: boolean): boolean {
+  const words: string[] = [];                            // the words passed so far
+  const rest = [...statement].reverse();                 // the words behind them, the next one last
+  const programs: Array<[from: number, named: boolean]> = [];   // where the words behind each possible program start
+  let behind = '';                                       // the wrapper or starter passed last, or `$`
+  let mayBeValue = false;
+  let startedBehind = false;                             // behind npx, node or env
+  let namedOnly = false;                                 // behind a variable command word
+  while (rest.length > 0) {
+    const w = rest.pop()!;
+    words.push(w);
+    const base = commandBaseName(w);
+    const starter = PROGRAM_STARTER.exec(base)?.[1]?.toLowerCase();
+    if ((behind === '' || behind === 'time') && CMD_PREFIX_KEYWORD.test(w)) continue;
+    if (behind !== '' && w.startsWith('-')) {
+      if (behind !== 'npx' && PROGRAM_STARTER.test(behind) && NODE_INLINE_PROGRAM.test(w)) break;
+      if (behind === 'command' && COMMAND_LOOKUP.test(w)) break;
+      const takesNext = optionTakesNextWord(w, behind);
+      if (takesNext && rest.length > 0) words.push(rest.pop()!);
+      if (behind === 'env' && ENV_SPLIT.test(w)) for (const part of envWords(rest.pop() ?? '').reverse()) rest.push(part);
+      mayBeValue = takesNext === undefined;
+      continue;
+    }
+    if ((behind === 'env' ? ENV_ASSIGNMENT : /^\w+=/).test(w)) { mayBeValue = false; continue; }
+    if (starter !== undefined || COMMAND_WRAPPER.test(base)) {
+      behind = starter ?? base;
+      if (starter !== undefined || base === 'env') { startedBehind = true; namedOnly = false; }
+      mayBeValue = false;
+      continue;
+    }
+    if (COMMAND_WRAPPER.test(behind) && /^\d+(?:\.\d+)?[smhd]?$/.test(w)) { mayBeValue = false; continue; }
+    const starts = w.startsWith('$') || w.startsWith(UNKNOWN_TEXT);
+    const named = namesGuardProgram(w)
+      || (starts && (/\$\{[^}$]*shieldcortex/i.test(w) || (namedOutput && w.includes(UNKNOWN_TEXT))));
+    const expansion = starts && (named || !w.includes('/') || !PLAIN_WORD.test(base) || base === 'index.js');
+    if (named || (expansion && !namedOnly)) programs.push([words.length, named]);
+    if (expansion) {
+      namedOnly ||= !startedBehind;
+      behind ||= '$';
+    } else if (!mayBeValue) break;
+    mayBeValue = false;
+  }
+  if (programs.length === 0) return false;
+  const all = words.concat(rest.reverse());
+  let lastRemoval = -1;
+  let lastUnplain = -1;
+  let lastHelp = -1;
+  let choosesVersion = false;
+  for (const [k, w] of all.entries()) {
+    if (w === REMOVAL_WORD || (w.includes(REMOVAL_WORD) && UNCLEAR_WORD.test(w))) lastRemoval = k;
+    if (!PLAIN_WORD.test(w)) lastUnplain = k;
+    if (w === '--help' || w === '-h') lastHelp = k;
+    choosesVersion ||= CHOOSES_VERSION.test(w);
+  }
+  const removesFrom = (i: number, named: boolean): boolean => {
+    if (i > lastRemoval || (plainFiles && !choosesVersion && i > lastUnplain && i <= lastHelp)) return false;
+    for (let k = i; k < all.length && k < i + 2; k++) {
+      const w = all[k]!;
+      if (UNCLEAR_WORD.test(w)) return w.includes(REMOVAL_WORD) || (named && k <= lastRemoval);
+      if (w === REMOVAL_WORD) return true;
+      if (!REMOVAL_GROUP.test(w)) return false;
+    }
+    return false;
+  };
+  return programs.some(([from, named]) => removesFrom(from, named));
+}
+/**
+ * One of ShieldCortex's own removal commands, judged on the shell reading: each
+ * statement's words with quotes and redirections removed. The reading has a
+ * budget of its own; when it runs out, the call is held.
+ */
+function ownRemovalInvoked(text: string, depth: number): boolean {
+  if (depth === 0 && !/shieldcortex/i.test(text)) return false;
+  if (!text.replace(/\\\r?\n|\$(?=['"])|['"\\]/g, '').includes(REMOVAL_WORD)) return false;
+  const reading = newShellReading();
+  const statements = shellStatements(text, reading);
+  if (reading.left < 0) return true;
+  // The statements with a substitution that names ShieldCortex, itself or in one of its own.
+  const hosts = new Map<readonly string[], ShellStatement['host']>(statements.map(s => [s.words, s.host]));
+  const named = new Set<readonly string[]>();
+  for (const { words, host } of statements) {
+    if (!host || !words.some(namesGuardProgram)) continue;
+    for (let at: readonly string[] | undefined = host; at && !named.has(at); at = hosts.get(at)) named.add(at);
+  }
+  return statements.some(s => startsOwnRemoval(s.words, named.has(s.words),
+    ![s.stdin, s.writes, s.fed].some(file => file !== undefined && UNCLEAR_WORD.test(file))));
 }
 /**
  * #922 r1: a cheap, linear spelling of `guard posture` that survives the
@@ -2312,7 +2521,7 @@ function guardPostureLoosenedAnywhere(command: string): boolean {
 }
 
 function guardDisableInvoked(text: string, depth = 0): boolean {
-  if (guardDisableInvokedAsWritten(text, depth)) return true;
+  if (guardDisableInvokedAsWritten(text, depth) || ownRemovalInvoked(text, depth)) return true;
   if (depth !== 0 || !/\\\r?\n|[<>][&|]|&>/.test(text)) return false;
   const glued = foldShellGlue(text);
   return glued !== text && guardDisableInvokedAsWritten(glued, depth);
@@ -2348,6 +2557,8 @@ function guardDisableInvokedAsWritten(text: string, depth: number): boolean {
     const n = tokens.length;
     const disableFrom: boolean[] = new Array(n + 1).fill(false);
     const guardRefFrom: boolean[] = new Array(n + 1).fill(false);
+    // Behind npx and node a version or the entry file names the program as well.
+    const startedRefFrom: boolean[] = new Array(n + 1).fill(false);
     for (let k = n - 1; k >= 0; k--) {
       const a = tokens[k];
       disableFrom[k] = disableFrom[k + 1]
@@ -2355,6 +2566,7 @@ function guardDisableInvokedAsWritten(text: string, depth: number): boolean {
         || (/^iron-dome$/i.test(stripTokDecor(a)) && /^deactivate$/i.test(stripTokDecor(tokens[k + 1] ?? '')))
         || loosensGuardPostureAt(tokens, k);
       guardRefFrom[k] = guardRefFrom[k + 1] || GUARD_BIN.test(commandBaseName(a)) || a.startsWith('$') || a.includes('$(');
+      startedRefFrom[k] = startedRefFrom[k + 1] || namesGuardProgram(a);
     }
     const atCommand = commandPositions(tokens);
     for (let i = 0; i < n; i++) {
@@ -2365,8 +2577,9 @@ function guardDisableInvokedAsWritten(text: string, depth: number): boolean {
         continue;
       }
       const restHasDisable = disableFrom[i + 1];
-      const binIsGuard = GUARD_BIN.test(base) || GUARD_BIN.test(commandBaseName(base));
-      const wrapperThenGuard = /^(?:npx|node|env)$/i.test(base) && guardRefFrom[i + 1];
+      const binIsGuard = isGuardProgramFile(tokens[i]);
+      const wrapperThenGuard = (/^(?:npx|node|env)$/i.test(base) && guardRefFrom[i + 1])
+        || (/^(?:npx|node)$/i.test(base) && startedRefFrom[i + 1]);
       if ((binIsGuard || wrapperThenGuard || tokens[i].startsWith('$')) && restHasDisable) return true;
       if (NPM_FAMILY.test(base) || /^(?:npx|corepack)$/i.test(base)) {
         if (argvIsGlobalUninstallOfGuard(tokens.slice(i + 1), base)) return true;
@@ -8210,6 +8423,8 @@ interface ShellStatement extends SendStatement {
   words: string[];
   /** The file its standard input is read from. */
   stdin?: string;
+  /** The words of the statement whose substitution it stands in. */
+  host?: readonly string[];
 }
 
 /** A here-document whose body starts on a later line. */
@@ -8233,6 +8448,8 @@ interface ShellLevel {
   data: boolean;
   /** `<(…)` or `>(…)`. */
   process: boolean;
+  /** See `ShellStatement`. */
+  host?: readonly string[];
   words: string[];
   word: string | null;
   /** The word under way has a quoted or escaped part. */
@@ -8397,7 +8614,7 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
         const { words, stdin, chained, writes, fed } = at;
         out.push({
           words, ...(stdin === undefined ? {} : { stdin }), ...(chained ? { chained } : {}), ...(levels.length > 1 ? { nested: true } : {}),
-          ...(writes === undefined ? {} : { writes }), ...(fed === undefined ? {} : { fed }),
+          ...(writes === undefined ? {} : { writes }), ...(fed === undefined ? {} : { fed }), ...(at.host ? { host: at.host } : {}),
         });
       } else if (at.data) for (const w of at.words) at.items.push(w);
       at.chained = undefined;
@@ -8415,6 +8632,7 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
   let liveFrom = 0;
   const enter = (next: ShellLevel, op = '<'): void => {
     if (levels.length === 1) liveFrom = i;
+    next.host = next.group || at.data ? at.host : at.words;
     if (inPlaces) {
       next.place = newPlace(next.group ? 'group' : !next.process ? 'substitution' : op === '>' ? 'output' : 'input', at.words, at.place);
       if (next.group) record({ words: [], group: next.place });
@@ -8492,7 +8710,7 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
       if (depth < MAX_INLINE_RECURSION) {
         settle();
         if (by.isProgram && !trail && !reading.documentsApart) for (const s of shellStatements(body, reading, depth + 1)) out.push({ reader: by.base, ...s });
-        if (!h.literal) for (const s of shellStatements(document?.text ?? body, reading, depth + 1, true, trail, document)) out.push(s);
+        if (!h.literal) for (const s of shellStatements(document?.text ?? body, reading, depth + 1, true, trail, document)) out.push(s.host ? s : { ...s, host: h.reader });
       }
       const nl = text.indexOf('\n', end);
       start = nl < 0 ? text.length : nl + 1;

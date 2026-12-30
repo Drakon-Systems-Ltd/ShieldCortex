@@ -120,6 +120,11 @@ const shapes: Record<string, string> = {
   'cd+words': `cd ${SC}; ` + 'a '.repeat(PAD / 2),
   spaces: ' '.repeat(PAD),
   semicolons: ';'.repeat(PAD),
+  'name-spam': ('shield' + 'cortex ').repeat(PAD / 13),
+  'name+group-spam': ('shield' + 'cortex setup ').repeat(PAD / 19),
+  'name+tag-spam': ('shield' + 'cortex@shield' + 'cortex-').repeat(PAD / 26),
+  'name+path-spam': ('shield' + 'cortex/shield' + 'cortex-/').repeat(PAD / 27),
+  'path+name-spam': 'shield' + 'cortex@' + ('@shield' + 'cortex-a/').repeat(PAD / 16),
 };
 
 /** Min-of-3 wall time in ms; the min discards GC and scheduler noise. */

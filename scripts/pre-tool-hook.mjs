@@ -2713,6 +2713,9 @@ const FALLBACK_DANGEROUS_PATTERNS = [
   { re: /\.shieldcortex[\\/]+(?:DECISIONS\.md|leases)\b/i, signal: 'touch-decisions-ledger' },
   // #500: outage fallback must gate self-disable / global uninstall / config.json writes.
   { re: /--action-guard-(?:disable|advisory|enforce-when-ready)\b|\biron-dome\s+deactivate\b/i, signal: 'disable-action-guard' },
+  // ShieldCortex's own removal commands. The row reads words, not statements:
+  // the help form in neighbouring words and a mention are held as well.
+  { re: /\bshieldcortex(?:\.[cm]?js)?(?:[@\/](?:(?!\bshieldcortex(?:\.[cm]?js)?[@\/'") \t\r\n\f\v])[^ \t\r\n\f\v'")])*)?['")]*[ \t]+(?:(?:setup|install|openclaw|clawdbot|hermes|service)[ \t]+)?uninstall(?![\w.-])/i, signal: 'disable-action-guard' },
   // #922: `guard posture off|advisory` is a loosening INVOCATION, not vocabulary.
   // The phrase counts only behind a command-position invoker (shieldcortex, a
   // wrapper such as npx/node/env/sudo, or a `$var` command), after a statement
