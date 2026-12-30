@@ -72,6 +72,9 @@ const TEXTS = [
   `cat ${LOCK} # it's`, `cat ${LOCK} $(id)`, 'echo {} > ~/.openclaw/openclaw.json',
   `SHIELDCORTEX_DIST_${'ROOT'}=/tmp/x ls`, `${PRODUCT} config --action-guard-${'disable'}`, `${PRODUCT} iron-dome deactivate`,
   `npm uninstall -g ${PRODUCT}`,
+  ...['', 'setup ', 'install ', 'openclaw ', 'clawdbot ', 'hermes ', 'service ', 'codex ', 'openclaw skill ']
+    .map((group) => `${PRODUCT} ${group}${'un' + 'install'}`),
+  `${PRODUCT} ${'un' + 'install'} --help`, `echo "${PRODUCT} ${'un' + 'install'}"`, `npx ${PRODUCT}@latest setup ${'un' + 'install'}`,
   ...['off', 'advisory', 'enforce', '', 'o"ff"', 'o\\ff', 'o*', '> >(true; cat) off', '; echo off', '2>&1 off', '# off', "'o'ff"]
     .map((rest) => `${PRODUCT} guard posture ${rest}`),
   `${PRODUCT} "guard" \\\nposture off`, `bash -c '${PRODUCT} guard posture off'`, `echo "${PRODUCT} guard posture off"`,

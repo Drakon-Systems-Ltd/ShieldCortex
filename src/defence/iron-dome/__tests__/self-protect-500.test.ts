@@ -251,6 +251,22 @@ describe('#500 Action Guard self-protection', () => {
     bash(make());
     expect(Date.now() - t0).toBeLessThan(300);
   });
+  // CPU time makes the result depend less on a busy machine.
+  it.each([
+    ['substitutions that close in one word', `node ${'$( '.repeat(12750)}${SC} ${')'.repeat(12750)}${'x'.repeat(25500)}`, true],
+    ['redirections to an open substitution', `env ${'> $(a '.repeat(10500)}${SC}`, false],   // never closed, so nothing runs
+    ['substitutions in backticks', `env ${'\`a b\` '.repeat(12000)}${SC}`, true],
+  ])('stays fast on many %s (ReDoS tripwire 3a)', (_label, start, removes) => {
+    const text = `${start} ${UNINST}`;
+    let best = Infinity;
+    for (let i = 0; i < 2 && best >= 1000; i++) {
+      const from = process.cpuUsage();
+      const v = bash(text);
+      best = Math.min(best, process.cpuUsage(from).user / 1000);
+      expect((v.signals ?? []).includes('disable-action-guard')).toBe(removes);
+    }
+    expect(best).toBeLessThan(1000);
+  });
   // pm-repeat was dominated by a PRE-EXISTING quadratic (`npm ` x 8000 =
   // ~1.1s on main before #518, x4 per doubling). #519 found it was not the
   // shell tokeniser but two package-install table rows (DANGEROUS
