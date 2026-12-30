@@ -385,7 +385,7 @@ describe('#1214 — TTY retry grant for an mcp__* tool, through the real hook', 
     expect(retried.decision).toBeUndefined();
   });
 
-  it('control: a Bash grant keeps the tolerant matching, whichever denial was approved', () => {
+  it('a Bash grant is spent only by the call whose denial was approved', () => {
     expect(runHook('Bash', CALL).decision).toBe('deny');
     const x = rowFor('Bash', CALL)!.actionIds.slice(-1)[0];
     expect(runHook('Bash', WHITESPACE_CALL).decision).toBe('deny');
@@ -393,7 +393,15 @@ describe('#1214 — TTY retry grant for an mcp__* tool, through the real hook', 
     expect(rowFor('Bash', CALL)!.grant).toMatchObject({ via: 'tty', origin: { tool: 'Bash' } });
 
     const spaced = runHook('Bash', WHITESPACE_CALL);
-    expect(spaced.stderr).toContain('consumed operator RETRY grant');
-    expect(spaced.decision).toBeUndefined();
+    expect(spaced.decision).toBe('deny');
+    expect(spaced.stderr).not.toContain('consumed operator RETRY grant');
+    const live = rowFor('Bash', CALL)!.grant;
+    expect(live).toBeDefined();
+    expect(live!.consumedAt).toBeUndefined();
+
+    const retried = runHook('Bash', CALL);
+    expect(retried.stderr).toContain('consumed operator RETRY grant');
+    expect(retried.decision).toBeUndefined();
+    expect(runHook('Bash', CALL).decision).toBe('deny');
   });
 });

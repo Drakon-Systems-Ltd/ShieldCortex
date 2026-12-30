@@ -9,6 +9,10 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 - **Action Guard reads a command over several lines as the shell joins it.** It judges the call as written and on its joined lines, and the stricter answer counts. Some calls may now need approval or be stopped. The offline checks of the Claude Code hook, the OpenClaw plugin and the Hermes plugin do the same. This is not full coverage. When a quoted text in such a call is held, put the text in a file.
+- **An approval is for the exact command text.** Line breaks and blanks count too.
+- **A retry approved with `approve --denial` or on a card is for that exact call**, its `timeout` included.
+- **Denying a request also removes other waiting requests for the same call in other whitespace, except requests to read a file.** Requests you already approved stay.
+- **You may need to approve again after the update:** an approval that was waiting or not used yet before the update may not count after it.
 
 ## [5.33.0] - 2026-12-30
 

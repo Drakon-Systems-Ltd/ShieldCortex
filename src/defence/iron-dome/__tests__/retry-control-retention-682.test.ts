@@ -26,6 +26,7 @@ import {
   canonicaliseCwd,
   claimCardLaunch,
   consumeRetryGrant,
+  exactCallDigest,
   findRetiredIdentity,
   fingerprintId,
   getRetryRow,
@@ -42,14 +43,19 @@ import {
 } from '../retry-control.js';
 import { fencedStateFile } from './fenced-state-fixture.js';
 
-const HASH = hashToolCall('Bash', { command: 'sudo systemctl restart backup-daily' });
+const CALL = { command: 'sudo systemctl restart backup-daily' };
+const HASH = hashToolCall('Bash', CALL);
+const EXACT = exactCallDigest('Bash', CALL);
 const ACTION_ID = 'act-00000000000068aa';
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 const WINDOW = RETRY_PENDING_REVIEW_WINDOW_MS;
 
+function jobCall(i: number) {
+  return { command: `nightly-job --slot ${i}` };
+}
 function jobHash(i: number): string {
-  return hashToolCall('Bash', { command: `nightly-job --slot ${i}` });
+  return hashToolCall('Bash', jobCall(i));
 }
 function jobActionId(i: number): string {
   return `act-${(0x6820_0000 + i).toString(16).padStart(16, '0')}`;
@@ -75,10 +81,11 @@ describe('#682 — 48h review window for pending denial identities', () => {
     }
   });
 
-  function denial(opts: { now?: number; hash?: string; actionId?: string; cwd?: string } = {}) {
+  function denial(opts: { now?: number; input?: unknown; actionId?: string; cwd?: string } = {}) {
     return recordDenialFingerprint(
       {
-        hash: opts.hash ?? HASH,
+        hash: hashToolCall('Bash', opts.input ?? CALL),
+        exactDigest: exactCallDigest('Bash', opts.input ?? CALL),
         tool: 'Bash',
         actionId: opts.actionId ?? ACTION_ID,
         signals: ['privilege-escalation'],
@@ -92,7 +99,7 @@ describe('#682 — 48h review window for pending denial identities', () => {
 
   function fill(count: number, start = 0, now = (i: number) => t0 + i) {
     for (let i = start; i < start + count; i += 1) {
-      const r = denial({ hash: jobHash(i), actionId: jobActionId(i), now: now(i) });
+      const r = denial({ input: jobCall(i), actionId: jobActionId(i), now: now(i) });
       expect(r.ok).toBe(true);
     }
   }
@@ -131,9 +138,9 @@ describe('#682 — 48h review window for pending denial identities', () => {
     expect(lookupRetryRow({ actionId: ACTION_ID }, { home, now: at })?.id).toBe(id());
     // Retention alone authorises nothing.
     expect(getRetryRow({ id: id() }, { home })?.grant).toBeUndefined();
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: at })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: at })).toBeNull();
 
-    const g = grantRetry({ id: id() }, { isInteractive: true }, { home, now: at });
+    const g = grantRetry({ id: id(), actionId: ACTION_ID }, { isInteractive: true }, { home, now: at });
     expect(g.ok).toBe(true);
     if (!g.ok) return;
     expect(g.grant.approvedAt).toBe(at);
@@ -182,31 +189,31 @@ describe('#682 — 48h review window for pending denial identities', () => {
   it('a grant minted 47h after the denial runs from the approval, for its TTL only', () => {
     denial();
     const at = t0 + 47 * HOUR;
-    expect(grantRetry({ id: id() }, { isInteractive: true }, { home, now: at }).ok).toBe(true);
+    expect(grantRetry({ id: id(), actionId: ACTION_ID }, { isInteractive: true }, { home, now: at }).ok).toBe(true);
 
     // Exact TTL boundary: approvedAt + ttl is already expired (strict <).
     expect(consumeRetryGrant(
-      { hash: HASH, origin: { cwd, tool: 'Bash' } },
+      { hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } },
       { home, now: at + DEFAULT_RETRY_GRANT_TTL_MS },
     )).toBeNull();
     // And the row is not a standing grant: re-denied tomorrow, it is a pending
     // identity again, with nothing spendable until a human acts.
     const tomorrow = at + 24 * HOUR;
     denial({ now: tomorrow });
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: tomorrow + 1 })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: tomorrow + 1 })).toBeNull();
   });
 
   it('…and inside its TTL it is spent exactly once', () => {
     denial();
     const at = t0 + 47 * HOUR;
-    expect(grantRetry({ id: id() }, { isInteractive: true }, { home, now: at }).ok).toBe(true);
+    expect(grantRetry({ id: id(), actionId: ACTION_ID }, { isInteractive: true }, { home, now: at }).ok).toBe(true);
     const spent = consumeRetryGrant(
-      { hash: HASH, origin: { cwd, tool: 'Bash' } },
+      { hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } },
       { home, now: at + DEFAULT_RETRY_GRANT_TTL_MS - 1 },
     );
     expect(spent?.approvedAt).toBe(at);
     expect(consumeRetryGrant(
-      { hash: HASH, origin: { cwd, tool: 'Bash' } },
+      { hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } },
       { home, now: at + DEFAULT_RETRY_GRANT_TTL_MS - 1 },
     )).toBeNull();
   });
@@ -214,16 +221,16 @@ describe('#682 — 48h review window for pending denial identities', () => {
   it('an old identity\'s grant still AND-matches hash, tool and cwd', () => {
     denial();
     const at = t0 + 40 * HOUR;
-    expect(grantRetry({ id: id() }, { isInteractive: true }, { home, now: at }).ok).toBe(true);
+    expect(grantRetry({ id: id(), actionId: ACTION_ID }, { isInteractive: true }, { home, now: at }).ok).toBe(true);
     const later = at + MIN;
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd: otherCwd, tool: 'Bash' } }, { home, now: later })).toBeNull();
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Write' } }, { home, now: later })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd: otherCwd, tool: 'Bash' } }, { home, now: later })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Write' } }, { home, now: later })).toBeNull();
     expect(consumeRetryGrant(
-      { hash: hashToolCall('Bash', { command: 'sudo systemctl restart backup-daily; id' }), origin: { cwd, tool: 'Bash' } },
+      { hash: hashToolCall('Bash', { command: 'sudo systemctl restart backup-daily; id' }), exactDigest: exactCallDigest('Bash', { command: 'sudo systemctl restart backup-daily; id' }), origin: { cwd, tool: 'Bash' } },
       { home, now: later },
     )).toBeNull();
     // Still unspent after three misses: the right call can have it.
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: later })).not.toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: later })).not.toBeNull();
   });
 
   it('a TTY grant still caps --ttl at 60m and still needs isInteractive', () => {
@@ -232,7 +239,7 @@ describe('#682 — 48h review window for pending denial identities', () => {
     expect(grantRetry({ id: id() }, {}, { home, now: at })).toEqual({ ok: false, reason: 'not-authenticated' });
     expect(grantRetry({ id: id() }, { isInteractive: false }, { home, now: at }))
       .toEqual({ ok: false, reason: 'not-authenticated' });
-    const g = grantRetry({ id: id() }, { isInteractive: true }, { home, now: at, ttlMs: 24 * HOUR });
+    const g = grantRetry({ id: id(), actionId: ACTION_ID }, { isInteractive: true }, { home, now: at, ttlMs: 24 * HOUR });
     // Out of bounds falls back to the default — it never becomes a day.
     expect(g.ok && g.grant.ttlMs).toBe(DEFAULT_RETRY_GRANT_TTL_MS);
   });
@@ -241,7 +248,7 @@ describe('#682 — 48h review window for pending denial identities', () => {
 
   it('a card is still dead after 10m, even though its identity is kept for 48h', () => {
     denial();
-    const c = claimCardLaunch({ id: id() }, { home, now: t0, windowStartMs: t0, windowMs: 15 * MIN });
+    const c = claimCardLaunch({ id: id() }, { home, now: t0, windowStartMs: t0, windowMs: 15 * MIN, actionId: ACTION_ID });
     expect(c.ok).toBe(true);
     const nonce = c.ok ? c.nonce : '';
     const epoch = c.ok ? c.epoch : -1;
@@ -257,7 +264,8 @@ describe('#682 — 48h review window for pending denial identities', () => {
 
   it('a nonce from a retired identity buys nothing on its re-created row', () => {
     denial();
-    const c = claimCardLaunch({ id: id() }, { home, now: t0, windowStartMs: t0, windowMs: 15 * MIN });
+    const c = claimCardLaunch({ id: id() }, { home, now: t0, windowStartMs: t0, windowMs: 15 * MIN, actionId: ACTION_ID });
+    expect(c.ok).toBe(true);
     const nonce = c.ok ? c.nonce : '';
     pruneRetryControl({ home, now: t0 + WINDOW });
     const back = denial({ now: t0 + WINDOW + 1 });
@@ -271,8 +279,8 @@ describe('#682 — 48h review window for pending denial identities', () => {
 
   it('spent grant at t0, new denial at t0+20h: kept past the old tail, until 48h after the new denial', () => {
     denial();
-    expect(grantRetry({ id: id() }, { isInteractive: true }, { home, now: t0 }).ok).toBe(true);
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 1 })).not.toBeNull();
+    expect(grantRetry({ id: id(), actionId: ACTION_ID }, { isInteractive: true }, { home, now: t0 }).ok).toBe(true);
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 1 })).not.toBeNull();
     const reminted = t0 + 20 * HOUR;
     denial({ now: reminted, actionId: 'act-00000000000068ac' });
 
@@ -280,7 +288,7 @@ describe('#682 — 48h review window for pending denial identities', () => {
     pruneRetryControl({ home, now: pastOldTail });
     expect(listRetryRows({ home, now: pastOldTail }).map((r) => r.id)).toEqual([id()]);
     // Still spent, still unspendable.
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: pastOldTail })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: pastOldTail })).toBeNull();
     // The operator can authorise a NEW one-shot for the new denial.
     const fresh = grantRetry({ actionId: 'act-00000000000068ac' }, { isInteractive: true }, { home, now: pastOldTail });
     expect(fresh.ok && fresh.grant.approvedAt).toBe(pastOldTail);
@@ -288,8 +296,8 @@ describe('#682 — 48h review window for pending denial identities', () => {
 
   it('the D1 row still leaves at 48h after its newest denial', () => {
     denial();
-    grantRetry({ id: id() }, { isInteractive: true }, { home, now: t0 });
-    consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 1 });
+    grantRetry({ id: id(), actionId: ACTION_ID }, { isInteractive: true }, { home, now: t0 });
+    consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 1 });
     const reminted = t0 + 20 * HOUR;
     denial({ now: reminted });
 
@@ -303,8 +311,8 @@ describe('#682 — 48h review window for pending denial identities', () => {
   it('D2: what the prune keeps, the list shows (terminal grant in its tail, denial older than 48h)', () => {
     denial();
     const grantAt = t0 + 47 * HOUR;
-    grantRetry({ id: id() }, { isInteractive: true }, { home, now: grantAt });
-    consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: grantAt + 1 });
+    grantRetry({ id: id(), actionId: ACTION_ID }, { isInteractive: true }, { home, now: grantAt });
+    consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: grantAt + 1 });
     const at = t0 + WINDOW + HOUR;
     pruneRetryControl({ home, now: at });
     expect(getRetryRow({ id: id() }, { home })).toBeDefined();
@@ -329,12 +337,12 @@ describe('#682 — 48h review window for pending denial identities', () => {
       expect(recordDenySuppression(ref, { home, now: at })).toEqual({ ok: false, reason: 'not-found' });
       expect(isDenySuppressed(ref, { home, now: at }).suppressed).toBe(false);
     }
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: at })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: at })).toBeNull();
   });
 
   it('a receipt carries no hash, origin, surface, signals, claim or grant material', () => {
     denial();
-    const c = claimCardLaunch({ id: id() }, { home, now: t0, windowStartMs: t0, windowMs: 15 * MIN });
+    const c = claimCardLaunch({ id: id() }, { home, now: t0, windowStartMs: t0, windowMs: 15 * MIN, actionId: ACTION_ID });
     expect(c.ok).toBe(true);
     pruneRetryControl({ home, now: t0 + WINDOW });
 
@@ -355,7 +363,7 @@ describe('#682 — 48h review window for pending denial identities', () => {
 
   it('a re-denied retired identity is a NEW row (epoch 0, nothing carried) and its receipt goes', () => {
     denial();
-    grantRetry({ id: id() }, { isInteractive: true }, { home, now: t0 + HOUR });
+    grantRetry({ id: id(), actionId: ACTION_ID }, { isInteractive: true }, { home, now: t0 + HOUR });
     recordDenySuppression({ id: id() }, { home, now: t0 + 2 * HOUR });
     const gone = t0 + 2 * HOUR + WINDOW;
     pruneRetryControl({ home, now: gone });
@@ -528,7 +536,7 @@ describe('#682 — 48h review window for pending denial identities', () => {
     // A distinct new denial: the insert evicts the oldest row for capacity.
     const fresh = MAX_RETIRED_IDENTITIES + MAX_RETRY_ROWS;
     const at = base + 10 * MIN;
-    const r = denial({ hash: jobHash(fresh), actionId: jobActionId(fresh), now: at });
+    const r = denial({ input: jobCall(fresh), actionId: jobActionId(fresh), now: at });
     expect(r.ok).toBe(true);
     expect(r.row?.denyEpoch).toBe(0);
     expect(r.row?.grant).toBeUndefined();
@@ -697,14 +705,14 @@ describe('#682 — 48h review window for pending denial identities', () => {
   });
 
   it('an install that only ever consumes keeps an untouched store shape', () => {
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 })).toBeNull();
     expect(existsSync(retryControlPath(home))).toBe(false);
   });
 
   it('never touches the #118 approvals store', () => {
     denial();
     fill(3);
-    grantRetry({ id: id() }, { isInteractive: true }, { home, now: t0 + 30 * HOUR });
+    grantRetry({ id: id(), actionId: ACTION_ID }, { isInteractive: true }, { home, now: t0 + 30 * HOUR });
     pruneRetryControl({ home, now: t0 + WINDOW + 30 * HOUR });
     findRetiredIdentity({ id: id() }, { home });
     retryStoreCapacity({ home, now: t0 + WINDOW + 30 * HOUR });

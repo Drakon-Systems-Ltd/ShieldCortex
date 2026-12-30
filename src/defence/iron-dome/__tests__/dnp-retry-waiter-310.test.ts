@@ -26,6 +26,7 @@ import {
   canonicaliseCwd,
   claimCardLaunch,
   consumeRetryGrant,
+  exactCallDigest,
   fingerprintId,
   getRetryRow,
   hashToolCall,
@@ -33,7 +34,9 @@ import {
   recordDenialFingerprint,
 } from '../retry-control.js';
 
-const HASH = hashToolCall('Bash', { command: 'sudo modprobe softdog' });
+const CALL = { command: 'sudo modprobe softdog' };
+const HASH = hashToolCall('Bash', CALL);
+const EXACT = exactCallDigest('Bash', CALL);
 const CARD_PARAMS_B64 = Buffer.from(JSON.stringify({ pluginId: 'shieldcortex' }), 'utf8').toString('base64');
 
 /** A stand-in for `execFile` that answers with one canned gateway response. */
@@ -69,6 +72,7 @@ describe('#310 — the DNP retry waiter', () => {
     recordDenialFingerprint(
       {
         hash: HASH,
+        exactDigest: EXACT,
         tool: 'Bash',
         actionId: 'act-00000000000000aa',
         signals: ['privilege-escalation'],
@@ -121,7 +125,7 @@ describe('#310 — the DNP retry waiter', () => {
     // The #118 live-hold store is untouched — not "not called", not present.
     expect(existsSync(join(home, '.shieldcortex', 'approvals', 'approvals.json'))).toBe(false);
     // And the retry actually spends, once.
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 })).not.toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 })).not.toBeNull();
   });
 
   it('deny → windowed suppression, and an unspent grant revoked with it', async () => {
@@ -146,7 +150,7 @@ describe('#310 — the DNP retry waiter', () => {
     expect(out.acted).toBe('denied');
     expect(isDenySuppressed({ hash: HASH, cwd }, { home, now: t0 + 3_000 }).suppressed).toBe(true);
     expect(getRetryRow({ hash: HASH, cwd }, { home })?.grant).toBeUndefined();
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 3_000 })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 3_000 })).toBeNull();
   });
 
   it.each([

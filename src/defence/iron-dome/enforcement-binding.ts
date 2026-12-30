@@ -8,7 +8,7 @@
  * second schema.
  *
  * `actionKey` is NOT the approval hash. Approvals stay exact-command
- * (`hashToolCall`) so approving `rm -rf /tmp/a` cannot release `/tmp/b`.
+ * (`approvalHash`) so approving `rm -rf /tmp/a` cannot release `/tmp/b`.
  * The action key collapses path *classes* and volatile args so Veronica's
  * FP denominator is distinct intents, not records.
  */

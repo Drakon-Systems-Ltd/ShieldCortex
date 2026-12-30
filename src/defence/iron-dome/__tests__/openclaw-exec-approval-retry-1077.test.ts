@@ -9,6 +9,8 @@
  * approval id per attempt. Only those two names drop label keys from the
  * approval hash; every other name, look-alikes included, keeps every field
  * bound. Expiry and one-shot semantics are unchanged.
+ * A retry grant (`approve --denial`, card) is bound to the exact call, label
+ * included: a re-worded title finds the denial but does not spend the grant.
  */
 import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
@@ -131,7 +133,7 @@ describe('#1077 — approve once, the retry with a new title passes (approval st
   });
 });
 
-describe('#1077 — `approve --denial` grant matches the headless retry (retry-control)', () => {
+describe('#1077 — an `approve --denial` grant is spent by the denied call only, its title included (retry-control)', () => {
   let home: string;
   let cwd: string;
   beforeEach(() => {
@@ -147,19 +149,20 @@ describe('#1077 — `approve --denial` grant matches the headless retry (retry-c
   const denyThenGrant = (tool: string, input: unknown) => {
     const hash = hashToolCall(tool, input);
     const rec = recordDenialFingerprint({
-      hash, tool, actionId: 'act-1077000000000001', signals: ['disable-action-guard'],
+      hash, exactDigest: exactCallDigest(tool, input), tool, actionId: 'act-1077000000000001', signals: ['disable-action-guard'],
       redactedSurface: `${tool}: [redacted action surface] fields=command`, cwd, sessionKey: 'sc-aaaaaaaaaaaaaaaa',
     }, { home, now: T0 });
     expect(rec.ok).toBe(true);
-    expect(grantRetry({ hash, cwd }, { isInteractive: true }, { home, now: T0 + 1_000 }).ok).toBe(true);
+    expect(grantRetry({ hash, cwd, actionId: 'act-1077000000000001' }, { isInteractive: true }, { home, now: T0 + 1_000 }).ok).toBe(true);
   };
   const spend = (tool: string, input: unknown, now = T0 + 2_000) =>
-    consumeRetryGrant({ hash: hashToolCall(tool, input), origin: { cwd, tool } }, { home, now });
+    consumeRetryGrant({ hash: hashToolCall(tool, input), exactDigest: exactCallDigest(tool, input), origin: { cwd, tool } }, { home, now });
 
-  it('mcp__openclaw__exec: the retry under a new title spends the grant, once', () => {
+  it('mcp__openclaw__exec: a new title does not spend the grant; the denied call spends it, once', () => {
     denyThenGrant('mcp__openclaw__exec', { ...CALL, title: 'Read telegram config' });
-    expect(spend('mcp__openclaw__exec', { ...CALL, title: 'Retry: read the Telegram section' })).not.toBeNull();
-    expect(spend('mcp__openclaw__exec', { ...CALL, title: 'again' }, T0 + 3_000)).toBeNull();
+    expect(spend('mcp__openclaw__exec', { ...CALL, title: 'Retry: read the Telegram section' })).toBeNull();
+    expect(spend('mcp__openclaw__exec', { ...CALL, title: 'Read telegram config' })).not.toBeNull();
+    expect(spend('mcp__openclaw__exec', { ...CALL, title: 'Read telegram config' }, T0 + 3_000)).toBeNull();
   });
 
   it('a different command does not spend it', () => {
