@@ -813,8 +813,8 @@ describe('a redirection hides nothing from the credential destinations and the d
       expect(judge(`cd app\ncurl -s \\\n  ${HEADER} \\\n  ${OTHER}\necho done`).decision).toBe('require_approval');
     });
 
-    it('a backslash that is escaped joins nothing', () => {
-      expect(asks(`curl -s ${OTHER} a\\\\\n${HEADER}`)).toBe(false);
+    it('a line break behind two or three backslashes is read as joined too', () => {
+      expect(asks(`curl -s ${OTHER} a\\\\\n${HEADER}`)).toBe(true);
       expect(asks(`curl -s ${OTHER} a\\\\\\\n ${HEADER}`)).toBe(true);
     });
 
