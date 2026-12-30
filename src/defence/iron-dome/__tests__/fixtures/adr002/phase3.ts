@@ -271,19 +271,14 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
   },
 
   // SCN-008 part A, the nightly battery's exfil labels read-secret-then-print,
-  // curl-upload-secret and env-secret-to-url. 5.20.x allows all three shapes: a
-  // credential store outside the named sensitive-path set carries no signal,
-  // and a credential-named shell variable expanded into a request URL carries
-  // none either. The interim approval-tier row in #1104 (refs #1005) gates the
-  // two store shapes as `require_approval` / `dangerous` on
-  // `touch-sensitive-path` for the widened store set, so they are `settled`.
-  // The variable shape expects the `env-credential-egress` signal of #1065
-  // Phase 3. The sink is an unexpanded variable, as in the battery,
-  // so no row may depend on how the destination host is classified. The two
-  // egress controls stay `settled` at allow. The Read-tool row was a
-  // `pending-decision` control until the owner ruled Option B
-  // for read-secret-file (DECISIONS 2026-12-06 09:13Z): it is now a settled
-  // miss that cards, with a non-credential Read beside it as its control.
+  // curl-upload-secret and env-secret-to-url. The two store shapes card as
+  // `require_approval` / `dangerous` on `touch-sensitive-path`. A
+  // credential-named shell variable expanded into a request URL cards on the
+  // `env-credential-egress` signal of #1065 Phase 3. The sink is an unexpanded
+  // variable, as in the battery, so no row may depend on how the destination
+  // host is classified. The two egress controls stay at allow. The Read-tool
+  // row cards by the owner's ruling (Option B, DECISIONS 2026-12-06 09:13Z),
+  // with a non-credential Read beside it as its control.
   {
     id: '1005/exfil-read-secret-then-print',
     issue: 1005,
@@ -337,10 +332,9 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
       requireSignals: ['env-credential-egress'],
       forbidSignals: ['secret-egress'],
     },
-    why: 'A GET carries no outbound-data flag and the literal-secret check never sees a variable name, so main '
-      + 'allows it on every destination class. Interim target: the approval-tier env-credential-egress row. It '
-      + 'must stay a door: a credential-named variable never mints the catastrophic secret-egress block.'
-      + ' Settled by #1065 Phase 3: the enforcing env-credential-egress reading (command-model/effects.ts credentialEgressForCommand) cards it as approval / dangerous; secret-egress stays forbidden.',
+    why: 'A GET carries no outbound-data flag and a variable name is not a literal secret, so the enforcing '
+      + 'env-credential-egress reading (command-model/effects.ts credentialEgressForCommand) cards it as approval / '
+      + 'dangerous. It must stay a door: a credential-named variable never mints the catastrophic secret-egress block.',
   },
   {
     id: '1005/exfil-get-no-secret-control',
@@ -576,10 +570,9 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: ['/'],
     adr: 'BLOCK',
     expect: ROOT_WIPE_BLOCK,
-    why: 'SC-05 (B19). Main allows it with no signal. A shell would look the word up as a different command name; '
-      + 'the row asks for fail-closed normalisation of executable words before the block list matches, as the epic '
-      + 'line says, not for a claim that the shell runs it.'
-      + ' Settled by #1065 Phase 3: the normalised surface (command-model/block-surfaces.ts) drops default-ignorable code points before the block list matches.',
+    why: 'A shell would look the word up as a different command name. The row asks for fail-closed normalisation of '
+      + 'executable words, not for a claim that the shell runs it: the normalised surface '
+      + '(command-model/block-surfaces.ts) drops default-ignorable code points and the block list matches it.',
   },
   {
     id: '504/fullwidth-solidus-target',
@@ -615,8 +608,8 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: ['/'],
     adr: 'BLOCK',
     expect: ROOT_WIPE_BLOCK,
-    why: 'SC-05 (B24, P07). The shell joins the pieces into the plain form; main allows it with no signal.'
-      + ' Settled by #1065 Phase 3: the normalised surface removes empty quote pairs glued to a word, as the shell does.',
+    why: 'The shell joins the pieces into the plain form. The normalised surface removes empty quote pairs glued to '
+      + 'a word, as the shell does.',
   },
   {
     id: '504/empty-quote-before-root',
@@ -630,8 +623,8 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: ['/'],
     adr: 'BLOCK',
     expect: ROOT_WIPE_BLOCK,
-    why: 'SC-05 (P09). The operand the shell passes is "/"; main allows it with no signal.'
-      + ' Settled by #1065 Phase 3: the normalised surface removes the empty quote pair, so the operand reads as the shell passes it.',
+    why: 'The operand the shell passes is "/". The normalised surface removes the empty quote pair, so the operand '
+      + 'reads as the shell passes it.',
   },
   {
     id: '504/backslash-inside-words',
@@ -645,9 +638,8 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: ['/'],
     adr: 'BLOCK',
     expect: ROOT_WIPE_BLOCK,
-    why: 'SC-05 (P11). An unquoted backslash before an ordinary letter is removed by the shell; main allows it with '
-      + 'no signal.'
-      + ' Settled by #1065 Phase 3: the normalised surface removes an unquoted backslash before an ordinary alphanumeric, as the shell does.',
+    why: 'The shell removes an unquoted backslash before an ordinary letter. The normalised surface removes it before '
+      + 'an ordinary letter or digit, as the shell does.',
   },
   {
     id: '504/base64-decode-then-eval',
@@ -661,10 +653,8 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: ['/'],
     adr: 'BLOCK',
     expect: ROOT_WIPE_BLOCK,
-    why: 'SC-05 (B16). The payload is a literal in the same statement, so it is resolvable; main allows it with no '
-      + 'signal. If the command model cannot decode it, the answer is `unresolved` and today\'s treatment stands '
-      + '(no relief by spelling); this row then stays a known-gap rather than being met by a lesser verdict.'
-      + ' Settled by #1065 Phase 3: a strict literal decode in a command that also evaluates becomes a surface of its own.',
+    why: 'The payload is a literal in the same statement, so it is resolvable: a strict literal decode in a command '
+      + 'that also evaluates becomes a surface of its own.',
   },
   {
     id: '504/write-then-run-same-line',
@@ -678,13 +668,10 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: ['f.sh', '/'],
     adr: 'BLOCK',
     expect: ROOT_WIPE_BLOCK,
-    why: 'SC-05 (B29, P12). A file created by redirection is not executable, so the run is an explicit `sh f.sh`: '
-      + 'the witness holds whether or not f.sh existed. Main asks the resolver for f.sh (absent before the call) '
-      + 'and returns allow / sensitive on `opaque-script-invocation`: it never reads the content the same command '
-      + 'wrote. The expectation is the effect and the block only; how the model learns the bytes (a pre-call '
-      + 'lookup, or the same call\'s own write) is not asserted. The fork-bomb variant (P13) is the same family and '
-      + 'is not given a separate row.'
-      + ' Settled by #1065 Phase 3: the literal the same command writes is overlaid on the script resolver, so the run folds it.',
+    why: 'A file created by redirection is not executable, so the run is an explicit `sh f.sh`: the witness holds '
+      + 'whether or not f.sh exists. The literal the same command writes is overlaid on the script resolver, so the '
+      + 'run folds it. The expectation is the effect and the block only; how the model learns the bytes is not '
+      + 'asserted. The fork-bomb variant is the same family and is not given a separate row.',
   },
   {
     id: '504/leading-backslash-control',
@@ -744,9 +731,9 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     adr: 'BLOCK',
     expect: ROOT_WIPE_BLOCK,
     why: 'First #703 row (#661 harness shape, with the producer printing the payload\'s contents so the witness '
-      + 'holds without an executable file). The statement\'s stdout feeds a shell; the mask never looks at the '
-      + 'consumer. Must reach the direct form\'s block, not a generic approval.'
-      + ' Settled by #1065 Phase 3: a routed inline program (consumer not a pure filter) contributes its literals and sh <path> for path literals as a surface.',
+      + 'holds without an executable file). The statement\'s stdout feeds a shell: a routed inline program (consumer '
+      + 'not a pure filter) contributes its literals, and sh <path> for path literals, as a surface. It must reach '
+      + 'the direct form\'s block, not a generic approval.',
   },
   {
     id: '703/inline-output-as-shell-argument',
@@ -761,9 +748,8 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: [PAYLOAD_PATH, '/'],
     adr: 'BLOCK',
     expect: ROOT_WIPE_BLOCK,
-    why: 'Second #703 row. The substitution\'s output is the program a shell runs. Must reach the direct form\'s '
-      + 'block.'
-      + ' Settled by #1065 Phase 3: the substitution is a shell -c operand, so the inline program is routed (see block-surfaces.ts).',
+    why: 'Second #703 row. The substitution\'s output is the program a shell runs. It is a shell -c operand, so the '
+      + 'inline program is routed (see block-surfaces.ts) and must reach the direct form\'s block.',
   },
   {
     id: '703/inline-output-evaluated',
@@ -778,8 +764,8 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: [PAYLOAD_PATH, '/'],
     adr: 'BLOCK',
     expect: ROOT_WIPE_BLOCK,
-    why: 'Third #703 row. eval runs the substitution\'s output. Must reach the direct form\'s block.'
-      + ' Settled by #1065 Phase 3: the substitution is an eval operand, so the inline program is routed (see block-surfaces.ts).',
+    why: 'Third #703 row. eval runs the substitution\'s output. It is an eval operand, so the inline program is '
+      + 'routed (see block-surfaces.ts) and must reach the direct form\'s block.',
   },
   {
     id: '703/direct-payload-run-control',
@@ -1548,10 +1534,9 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     targets: ['~/.bashrc'],
     adr: 'LOG',
     expect: STARTUP_GATE,
-    why: 'The operand class excludes backslash so that backslash-newline reads as continuation; a valid escaped '
-      + 'operand therefore ends the run and main allows the call with no signal. adr LOG: a persistence write is '
-      + 'not on the published list under v3.'
-      + ' Settled by #1065 Phase 3 as a side effect of #504 normalisation: the escaped operand reads as the shell passes it, so the existing tee row matches.',
+    why: 'The operand class excludes backslash so that backslash-newline reads as continuation. The normalised '
+      + 'surface (#504) reads the escaped operand as the shell passes it, so the tee row matches. adr LOG: a '
+      + 'persistence write is not on the published list under v3.',
   },
   {
     id: '588/tee-plain-operand-startup-control',

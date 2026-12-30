@@ -887,7 +887,7 @@ describe('#1065 Phase 2 follow-up — wait -p NAME assigns a variable', () => {
   it('a bare trailing wait -p assigns nothing', () => {
     expect(shadowEffectsForCommand(`wait -p; ${T}`)).toEqual(RESOLVED_NONE);
   });
-  // #1264: a lone `-` AFTER the option region does not undo `-p T`. bash
+  // A lone `-` AFTER the option region does not undo `-p T`. bash
   // assigns nothing here (`-` is not a valid id), but the model records T:
   // the conservative direction, pinned so it does not drift either way.
   it('wait -fp T - still records T (the lone dash comes after the options)', () => {

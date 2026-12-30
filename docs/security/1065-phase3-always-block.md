@@ -2,7 +2,7 @@
 
 Scope: #504 (normalisation before block-list matching), #703 (inline program
 output routed into a shell), the red-team row env-secret-to-url, and the Phase 2
-follow-ups in #1264. Guard defaults remain off for Claude Code and OpenClaw. The installed Hermes plugin defaults to enforcement without an approval prompt. Nothing here changes
+follow-ups. Guard defaults remain off for Claude Code and OpenClaw. The installed Hermes plugin defaults to enforcement without an approval prompt. Nothing here changes
 a default or a posture. Merging is owner-only because it widens what the fixed
 block list reaches.
 
@@ -20,7 +20,7 @@ command itself stands in every case.
 
 | Surface | What it reads | Fixture rows |
 |---|---|---|
-| Normalised spelling | selected spellings that a shell reads as the plain command | `504/zero-width-in-delete-verb`, `504/empty-quote-*`, `504/backslash-inside-words` |
+| Normalised spelling | the command without an empty quote pair directly beside an unquoted character of a word (one in front of `#` stays) and without unquoted backslashes in front of a letter or digit, which the shell takes away. The shell keeps a zero-width character; the guard reads the word also without it | `504/zero-width-in-delete-verb`, `504/empty-quote-*`, `504/backslash-inside-words` |
 | Literal decode | a literal that the command decodes and then runs | `504/base64-decode-then-eval` |
 | Same-command writes | literal text that the command writes to a file and then runs with a shell | `504/write-then-run-same-line` |
 | Routed programs | an interpreter program given in the command whose output can reach something that may run it. The string literals that the check recognises become shell text, and each that is a path becomes a script run the resolver folds | `703/inline-output-*` |
@@ -33,23 +33,70 @@ shell text, so a word or a line that reads as a risky command can then need
 approval. This does not change the answer for the command itself or the findings
 from other checks. This is not full coverage.
 
+These checks also read the command without its redirections, even one that takes
+the output away. A redirection that sends the literal text of an `echo` or `printf`
+to a literal file name counts as a write to that file.
+
 ### env-credential-egress (red-team row env-secret-to-url)
 
 `credentialEgressForCommand` in `command-model/effects.ts` is a separate
-enforcing reading. The Phase 2 observer remains non-enforcing, but the
-shared selector list can change the reason recorded in shadow mode.
+enforcing reading.
 For selected curl and wget calls, the enforcing check raises the
 approval-tier signal `env-credential-egress` (require_approval / dangerous,
 action `network_egress`) when a credential-named environment variable may be sent
-to a destination that is not a recognised issuer or loopback.
+to a destination that is neither the credential's own service nor on a private
+network.
 
 - Positions: the address, the request body, headers, form fields, user and
   password, cookies, and request data read from the output of a command that
-  prints a credential.
-- A recognised issuer or loopback is normal use: a host on the credential family's
-  issuer list or a subdomain of one, never a match by substring; a service address
-  that belongs to the same credential and that the command does not change; or a
-  loopback host.
+  prints a credential, or from any here-document or `<<<` of the call.
+- A redirection does not change where a request goes: the call is also judged
+  without its redirections, and the stricter answer counts.
+- A call over several lines is read as the shell joins it: a backslash and the
+  line break behind it are taken away outside single quotes, comments and
+  here-documents with a quoted end word. `|&` is a pipe.
+- An address or name that is reserved for a private network, or by default resolves
+  in one, is not a foreign destination, for any credential: loopback, `0.0.0.0`, a
+  private address written as a dotted quad, an IPv6 unique local address, a name
+  under `.internal`, `.local`, `.localhost`, `.test` or `.home.arpa`, a cluster
+  service as `<name>.<namespace>.svc`, and a name of one label. Link-local addresses,
+  listed metadata services and names whose first label is `metadata` or
+  `instance-data` are not in this group.
+- A listed service is matched by the longest listed name that the credential name
+  starts with. Its credential goes to the service's own hosts or a subdomain of one,
+  never a match by substring, or to an address variable of the same service. A host
+  can be listed with a required path; then only that part of the site counts. Hosts
+  and paths that the list of services leaves out do not count. Behind an address
+  variable, the left-out paths and first labels do not count. For a service with a
+  left-out path, a path does not count either when it cannot be read, or when the
+  command sets a variable in it to a value the reader does not know.
+- For a service that is not listed, the credential goes to an address variable with
+  the same prefix (`FOO_AUTH_TOKEN` and `FOO_SERVER`; the first part may be a short
+  form of the other one). General words do not count as a name. A public host written
+  in the command needs approval.
+- A role word before the secret word does not change the service: `FOO_CLIENT_TOKEN`
+  goes with `FOO_URL`.
+- A credential and an address variable that both have general names belong together
+  (`API_TOKEN` and `API_BASE_URL`). A name for a webhook, callback, target, log or
+  report is not general.
+- An address variable counts when it is the whole address or the whole host
+  (`https://$FOO_HOST:8080/`), or the first label in front of a host of the
+  credential's listed service, and neither the command nor the shell sets it. A listed
+  site variable also counts as the end of the host (`api.$FOO_SITE`).
+- A variable that the command or the shell sets has to stand inside double quotes in
+  every word of the call. Without quotes it counts only when a plain assignment or
+  declaration in the command gives it a plain value the reader recognises.
+  `$$`, `$?` and `$#` count without quotes, `$@` does not count inside them either. A
+  short option with only such a variable attached has to have a value that is not empty.
+  Behind the `=` of a long option an empty value is part of that word.
+  A name behind `unset` counts as set, a credential only when the command uses it
+  again after that. A command that sets `IFS` or does arithmetic has no known
+  destinations.
+- A credential that the command itself sets has no known service.
+- Only a written `http` or `https`, or no written scheme, counts, for every
+  exemption. A recursive `wget` that may go to other hosts has none. Proxy, resolver,
+  gateway and configuration settings in the command make its destinations unknown.
+- Every destination of a call has to qualify.
 - Credentials in the address itself are read for simple calls. The same exemptions
   apply. No shell expansion runs.
 - No secret, no signal: a post raises it only for a reference that may hold a
@@ -97,10 +144,8 @@ Each budget is checked between stages. The limits described here are stage
 budgets, not a bound on the time of a whole call.
 
 Recognised proxy or connection overrides and opaque variable assignments
-invalidate destination trust. The issuer check uses host, not tenant identity.
-An address in a variable counts as the destination only when it names the whole
-host; one known token service may carry one more parameter. This rule is in the
-shared destination helper, not specific to the enforcing path.
+invalidate destination trust.
+One known token service may carry one more parameter after its address variable.
 
 The internal symbol marking new reasons from gate replays is carried in
 process, not in JSON. File substitution alone does not set this marker.
@@ -114,10 +159,9 @@ This is not full coverage. The checks read selected kinds of command:
   interpreter output routed into a shell.
 - **Credential egress** reads selected curl and wget calls, by variable name. A curl
   or wget command that is too long for the check is held as not checked in full.
-- **The list of issuers is finite.** A credential sent to its own service on a
-  host outside the list needs approval; so can a legitimate request whose
+- **Listed services** are in `command-model/credential-services.ts`. A credential of a listed service sent to a
+  public host outside its list needs approval; so can a legitimate request whose
   destination the same command makes uncertain. That is an approval, not a block.
-  The list is in `ISSUER_FAMILIES`.
 - **Written files are read conservatively.** A write that a chain might skip can
   still count for a later run.
 
@@ -126,5 +170,6 @@ This is not full coverage. The checks read selected kinds of command:
 The frozen corpus (`__tests__/fixtures/adr002/phase3.ts`) has 11
 more settled rows. The paired guard-level tests are in
 `__tests__/always-block-ph3-1065.test.ts` and the unit tests are in
-`command-model/__tests__/block-surfaces.test.ts`. The paired tests state the
+`command-model/__tests__/block-surfaces.test.ts` and
+`command-model/__tests__/credential-destinations.test.ts`. The paired tests state the
 verdict for each row and its control.

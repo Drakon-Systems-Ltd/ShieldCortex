@@ -1,5 +1,5 @@
 /**
- * #1065 Phase 3 / #1276: the scripts of a call that are judged after the first
+ * #1065 Phase 3: the scripts of a call that are judged after the first
  * group, together with a credential hold or a hold from a derived surface.
  *
  *  - Every tied finding of those scripts counts for automatic approval, on the
@@ -643,7 +643,7 @@ describe('the answer for the command itself comes first', () => {
     const plain = routed({ ...list, 'body.sh': 'true\n' });
     const v = routed({ ...list, 'body.sh': `${COMMIT}\n` });
     expect({ plain: plain.extraSignals, v: v.extraSignals }).toEqual({ plain: undefined, v: [name] });
-    // Release reads none of it.
+    // Approval is checked on the signals that decide.
     expect({ decision: v.decision, severity: v.severity, signals: v.signals })
       .toEqual({ decision: plain.decision, severity: plain.severity, signals: plain.signals });
     expect(v.signals).toContain('git-force-push');

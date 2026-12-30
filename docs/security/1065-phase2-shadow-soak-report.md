@@ -51,4 +51,4 @@ The enforcing reading (`credentialEgressForCommand`) raises the approval-tier si
 ## Not run
 
 - **Daybreak held-out set: not run. No Daybreak held-out set exists.** Parity here is measured only on the in-repo frozen and precision corpora, which the mapper was developed against.
-- No live traffic, no production caller, no enforcement path was exercised.
+- No live hook, plugin or traffic was used. The script calls the Guard functions directly.

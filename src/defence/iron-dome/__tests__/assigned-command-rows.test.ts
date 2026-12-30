@@ -1,5 +1,5 @@
 /**
- * Table rows for a command that may follow variable assignments (#1065, #1276).
+ * Table rows for a command that may follow variable assignments (#1065).
  *
  * These rows are searched by a finder that reads a run of assignments once,
  * where the plain regex reads it again from every line. The finder has to give

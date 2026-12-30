@@ -1,5 +1,5 @@
 /**
- * #1065 Phase 3 / #1276: how a derived surface is read, and what it leaves alone.
+ * #1065 Phase 3: how a derived surface is read, and what it leaves alone.
  *
  *  - A derived surface is judged as the same text typed: on both comment
  *    readings and with the readings of the added phase, scripts included.
@@ -7,7 +7,7 @@
  *    out, the answer for the command stays and the call is held.
  *  - A time stop in the check of the command itself stays on the answer.
  *  - The credential check reads the host of a URL as the rest of the guard does,
- *    and exempts the issuer and a loopback host only.
+ *    and exempts the issuer and private destinations only.
  *
  * Classifier inputs only: nothing here is ever executed.
  */
@@ -95,7 +95,7 @@ describe('what a derived surface leaves alone', () => {
     const time = (command: string): boolean => evaluate(command, files).signals.includes(TIME);
     const both = `${run('a.sh')}; ${run('b.sh')}`;
     expect([run('a.sh'), run('b.sh'), both].map(time)).toEqual([false, false, false]);
-    shell.limit = Math.ceil(stepsOf(run('a.sh'), files) * 1.5);
+    shell.limit = Math.ceil(stepsOf(run('a.sh'), files) * 1.1);
     expect([run('a.sh'), run('b.sh'), both].map(time)).toEqual([false, false, true]);
   });
   it('a hold of the command, when the derived surfaces run out of time', () => {
@@ -154,10 +154,10 @@ describe('the host of a credential destination', () => {
     ['more than one port', 'http://example.invalid:.github.com:80/user', true],
     ['an IPv6 address without brackets', 'http://::1:80/x', true],
     ['the issuer without a scheme', 'api.github.com:443/user', false],
-    ['private address', 'http://192.168.1.4/x', true],
-    ['another private address', 'http://10.0.0.8/x', true],
-    ['unspecified address', 'http://0.0.0.0/x', true],
-    ['name under localhost', 'http://app.localhost/x', true],
+    ['private address', 'http://192.168.1.4/x', false],
+    ['another private address', 'http://10.0.0.8/x', false],
+    ['unspecified address', 'http://0.0.0.0/x', false],
+    ['name under localhost', 'http://app.localhost/x', false],
   ])('%s', (_label, url, want) => { expect(held(url)).toBe(want); });
   it('a port that is a variable says nothing about the host', () => {
     const at = (url: string): number => credentialEgressForCommand(`curl -H "X-Key: $GITHUB_TOKEN" "${url}"`).findings.length;

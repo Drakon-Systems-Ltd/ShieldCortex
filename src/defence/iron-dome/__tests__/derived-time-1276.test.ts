@@ -1,5 +1,5 @@
 /**
- * #1065 Phase 3 / #1276: the time limit of a call without a script reader, and
+ * #1065 Phase 3: the time limit of a call without a script reader, and
  * the search for its derived surfaces.
  *
  *  - Once the limit is reached the search is not started, and no surface is
@@ -18,10 +18,10 @@ let searches = 0;
 let duringSearch: () => void = () => {};
 jest.unstable_mockModule('../command-model/block-surfaces.js', () => ({
   ...surfaces,
-  decodedLiteralPrograms: (text: string) => {
+  decodedLiteralPrograms: (text: string, leftOut?: () => void) => {
     searches++;
     duringSearch();
-    return surfaces.decodedLiteralPrograms(text);
+    return surfaces.decodedLiteralPrograms(text, leftOut);
   },
 }));
 const { __furtherJudgingForTest: seam, evaluateToolCall } = await import('../tool-action-guard.js');

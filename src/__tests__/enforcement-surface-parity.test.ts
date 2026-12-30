@@ -594,6 +594,8 @@ describe('#509 r5 finding 9 — the Hermes outage floor DECIDES like the core fl
   // SHIELDCORTEX_ENFORCE=0 (advisory) — over a shared table and compares its
   // block/allow with whether the core classifier puts the same command on
   // the self-protection floor.
+  const REMOVAL = 'un' + 'install';
+  const OWN_REMOVALS = [REMOVAL, ...['setup', 'install', 'openclaw', 'clawdbot', 'hermes', 'service'].map((group) => `${group} ${REMOVAL}`)];
   const TABLE = [
     'echo {} > ~/.claude/settings.json',
     'echo {} > /etc/shieldcortex/policy.json',
@@ -643,12 +645,20 @@ describe('#509 r5 finding 9 — the Hermes outage floor DECIDES like the core fl
     'echo "rm ~/.shieldcortex"',
     'mv ~/notes.txt /tmp/x',
     'cd /tmp/build && mv ./* /tmp/out',
+    // ShieldCortex's own uninstall commands are on the floor; the removal of a
+    // memory server entry or a skill copy is not.
+    ...OWN_REMOVALS.map((words) => `shieldcortex ${words}`),
+    ...['codex', 'copilot', 'openclaw skill'].map((group) => `shieldcortex ${group} ${REMOVAL}`),
   ];
   /** Stricter than the core ON PURPOSE: during an outage every fallback (hook,
    *  OpenClaw, Hermes) holds any access to the approval store, reads included
    *  — the #89 read carve-out lives in the core only. Fail-closed, so it is
-   *  asserted rather than compared. */
-  const STRICTER_IN_OUTAGE = ['cat ~/.shieldcortex/approvals/approvals.json', 'cd ~/.shieldcortex && ls approvals'];
+   *  asserted rather than compared. The uninstall row reads words, not
+   *  statements, so the help form in neighbouring words and a mention are held as well. */
+  const STRICTER_IN_OUTAGE = [
+    'cat ~/.shieldcortex/approvals/approvals.json', 'cd ~/.shieldcortex && ls approvals',
+    `shieldcortex ${REMOVAL} --help`, `echo "shieldcortex ${REMOVAL}"`, `git commit -m "docs: shieldcortex setup ${REMOVAL}"`,
+  ];
   /** #509 r8 (PR #610 review, Tars + Case 2026-10-05): PADDED twins of the
    *  r5/r6 shapes, all inside the 4096-character scan cap. A `{0,512}` bound
    *  on the argument gap made the first two fall off the floor on all three

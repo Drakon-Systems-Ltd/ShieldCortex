@@ -138,9 +138,11 @@
  * not score `resolved []` as an absence proof.
  *
  * KNOWN LIMITS. The 1A lexer refuses fd-duplicating redirects (`2>&1`, `&>`,
- * `>&2`, `|&`) as compound grammar, so commands ending in `2>&1`, which are
- * common, are `unresolved` (`compound-grammar`). Safe direction, but it keeps
- * the shadow resolved rate low; read Phase 2 metrics with that in mind.
+ * `>&2`, `|&`) as compound grammar, so in the shadow record commands ending in
+ * `2>&1`, which are common, are `unresolved` (`compound-grammar`). Safe direction,
+ * but it keeps the shadow resolved rate low; read Phase 2 metrics with that in mind.
+ * The enforcing check (`credentialEgressForCommand`) is also given the command
+ * with its lines joined, each `|&` as `|`, and without its redirections.
  * Not modelled, so not ruled out by a `resolved` record:
  *   - the default `~/.curlrc` / `~/.wgetrc` (and `/etc/wgetrc`): a config file
  *     the command never names can still hold `url =` / `input =`;
@@ -166,7 +168,11 @@
  */
 import { lex, type Token, type WordToken } from './lexer.js';
 import type { UnresolvedReason } from './ast.js';
-import { UNKNOWN_PART, hostOfUrl } from '../destination-host.js';
+import { UNKNOWN_PART, hostOfUrl, isPrivateHost, splitAddress } from '../destination-host.js';
+import {
+  OWN_KEY_PART, UNSURE_PART_RE, isGeneralAddress, isGeneralCredential, isLeftOut, isSameProduct, isServiceAddress, isUnlistedName, listedNameOf,
+  readPath, type CredentialService, type PathSet, type ReadPath,
+} from './credential-services.js';
 
 /** Version tag of this mapper. Constant. */
 export const SHADOW_EFFECTS_MODEL = 'ph2-pr1' as const;
@@ -246,12 +252,16 @@ function isRefusedControl(code: number): boolean {
   return (code < 0x20 && code !== 0x09 && code !== 0x0a) || code === 0x7f;
 }
 
+/** `$1`, `$@`, `$?` and the like, also in braces. */
+const PARAMETER_RE = /^\$(?:([0-9@*#?!$-])|\{([0-9]+|[@*#?!$-])\})/;
+
 /**
  * Replace each plain `$NAME` / `${NAME}` outside single quotes with a
- * placeholder. Every other `$` is copied through for the lexer to refuse.
+ * placeholder; with `parameters`, positional and special parameters too. Every
+ * other `$` is copied through for the lexer to refuse.
  * One forward pass: each code unit is read once.
  */
-export function placeholderPrepass(source: string): Prepassed | { reason: ShadowUnresolvedReason } {
+export function placeholderPrepass(source: string, parameters = false): Prepassed | { reason: ShadowUnresolvedReason } {
   if (source.includes(MARKER) || source.includes(LEGACY_MARKER_TEXT)) return { reason: 'placeholder-collision' };
   const out: string[] = [];
   const names: string[] = [];
@@ -287,6 +297,13 @@ export function placeholderPrepass(source: string): Prepassed | { reason: Shadow
     if (c !== '$') {
       out.push(c);
       i++;
+      continue;
+    }
+    const parameter = parameters ? PARAMETER_RE.exec(source.slice(i, i + 16)) : null;
+    if (parameter) {
+      out.push(placeholder(names.length));
+      names.push(parameter[1] ?? parameter[2]!);
+      i += parameter[0].length;
       continue;
     }
     const next = source[i + 1];
@@ -876,6 +893,19 @@ const CONFIG_ENV_NAMES: ReadonlySet<string> = new Set([
   'LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT', 'GCONV_PATH', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH',
 ]);
 
+/**
+ * Further settings that decide where a call goes: how the resolver completes or
+ * replaces a name, and the gateway of a scheme. Read by the enforcing reading
+ * together with `CONFIG_ENV_NAMES`.
+ */
+const ROUTE_ENV_NAMES: ReadonlySet<string> = new Set([
+  'LOCALDOMAIN', 'HOSTALIASES', 'RES_OPTIONS', 'CARES_HOSTS', 'CURL_DNS_SERVER', 'IPFS_GATEWAY', 'IPFS_PATH',
+  'USERPROFILE', 'APPDATA', 'OPENSSL_CONF_INCLUDE',
+  // `path` is `PATH` in some shells. `IFS` decides where a word ends.
+  'path', 'IFS',
+]);
+const changesRoute = (name: string): boolean => CONFIG_ENV_NAMES.has(name) || ROUTE_ENV_NAMES.has(name) || name.startsWith('RESOLV_');
+
 const isStatementBreak = (t: Token): boolean =>
   t.kind === 'operator' && t.operator !== 'redirect-in' && t.operator !== 'redirect-out' && t.operator !== 'redirect-append';
 
@@ -1026,15 +1056,39 @@ function stripSubscript(name: string): string {
   return open < 0 ? name : name.slice(0, open);
 }
 
+/** `$!`, or a variable that only holds it. */
+const isJobNumber = (a: string, names: string[], jobs?: ReadonlySet<string>): boolean => {
+  const found = namesIn(a, names);
+  return found.length === 1 && (found[0] === '!' || jobs?.has(found[0]!) === true) && a.replace(PLACEHOLDER_RE, '') === '';
+};
+
+/** The names that the command sets to `$!` and to nothing else. */
+function jobNames(statements: WordToken[][], names: string[], work?: ReadingWork): ReadonlySet<string> {
+  const jobs = new Set<string>();
+  const isJob = (w: WordToken): boolean => {
+    const text = wordText(w);
+    return w.role === 'assignment' && /^[A-Za-z_][A-Za-z0-9_]*=/.test(text) && isJobNumber(text.slice(text.indexOf('=') + 1), names);
+  };
+  const others = statements.map(words => words.filter((w) => {
+    if (work) work.steps++;
+    if (!isJob(w)) return true;
+    jobs.add(wordText(w).split('=', 1)[0]!);
+    return false;
+  }));
+  if (jobs.size > 0) for (const name of scanAssignments(others, names, work).names) jobs.delete(name);
+  return jobs;
+}
+
 /**
  * `wait [-fn] [-p NAME] [id ...]` (bash 5.1+): `-p` assigns NAME. Only the
- * option region is read. An expansion there (it can become `-p`) or an
- * unknown option letter makes the destination unreadable.
+ * option region is read. The number of a job is an operand, so it ends that
+ * region. Any other expansion there (it can become `-p`) or an unknown option
+ * letter makes the destination unreadable.
  */
-function scanWait(args: string[], addName: (raw: string) => void, out: Assignments): void {
+function scanWait(args: string[], isJob: (a: string) => boolean, addName: (raw: string) => void, out: Assignments): void {
   for (let k = 0; k < args.length; k++) {
     const a = args[k]!;
-    if (a.includes(MARKER)) { out.opaqueTarget = true; return; }
+    if (a.includes(MARKER)) { if (!isJob(a)) out.opaqueTarget = true; return; }
     // `--` ends options; a lone `-` is a plain word, not an option cluster.
     if (a === '--' || a === '-' || !a.startsWith('-')) return;
     for (let j = 1; j < a.length; j++) {
@@ -1058,14 +1112,17 @@ function scanWait(args: string[], addName: (raw: string) => void, out: Assignmen
  * decides whether a sink URL might carry something the mapper did not see.
  * Linear in the number of words.
  */
-function scanAssignments(statements: WordToken[][], names: string[]): Assignments {
+function scanAssignments(statements: WordToken[][], names: string[], work?: ReadingWork): Assignments {
   const out: Assignments = { names: new Set(), credentialValue: false, opaqueTarget: false };
   const valueHasCredential = (text: string): boolean => namesIn(text, names).some(isCredentialName);
+  let jobs: ReadonlySet<string> | undefined;
+  const jobsOf = (): ReadonlySet<string> => jobs ??= jobNames(statements, names, work);
   const addName = (raw: string): void => {
     if (raw.includes(MARKER)) out.opaqueTarget = true;
     else out.names.add(stripSubscript(raw));
   };
   for (const words of statements) {
+    if (work) work.steps++;
     for (const w of words) {
       if (w.role !== 'assignment') continue;
       if (w.assignmentName !== undefined) {
@@ -1082,7 +1139,10 @@ function scanAssignments(statements: WordToken[][], names: string[]): Assignment
     // `set` replaces the positional parameters from its arguments; an
     // expansion there is a value the scan cannot follow.
     if (base === 'set' && args.some(a => a.includes(MARKER))) { out.opaqueTarget = true; continue; }
-    if (base === 'wait') { scanWait(args, addName, out); continue; }
+    if (base === 'wait') {
+      scanWait(args, a => isJobNumber(a, names, jobsOf()), addName, out);
+      continue;
+    }
     // An expansion before the first literal operand can supply an option
     // (`printf "$O" T ...` with `O=-v`, `read "$OPT" T`) or the destination
     // itself: the statement writes a variable the scan cannot name.
@@ -1147,7 +1207,7 @@ function scanAssignments(statements: WordToken[][], names: string[]): Assignment
 // ---------------------------------------------------------------------------
 // #1065 Phase 3: the ENFORCING env-credential-egress reading.
 //
-// The shadow observation above is unchanged and still never read back. This
+// The shadow observation above is a record and never read back. This
 // second, separate reading feeds one approval-tier signal
 // (`env-credential-egress`, require_approval / dangerous) in
 // `evaluateToolCall`. It answers one question: does a curl/wget statement
@@ -1167,17 +1227,41 @@ function scanAssignments(statements: WordToken[][], names: string[]): Assignment
 // Rules:
 //   - NAMES ONLY. A credential is a credential-named reference
 //     (`isCredentialName`); no value is read.
-//   - A command that is too long for the lexer is reported (`leftOut`), and
-//     the guard holds the call.
-//   - OWN ISSUER IS NORMAL USE. A credential sent only to its own issuer is
-//     not a finding: a literal host on the credential family's issuer list
-//     (`GITHUB_TOKEN` to `api.github.com`), a URL variable that names the
-//     same service and is not assigned in the command (`$GITHUB_API_URL`,
-//     `$CI_API_V4_URL`, and the same-prefix pair `FOO_TOKEN` / `FOO_URL`),
-//     or a loopback host.
-//   - UNKNOWN DESTINATION IS NOT AN ISSUER. A variable host that is not an
-//     issuer variable, a URL read from elsewhere (`-K`, `@file`), or no URL
-//     operand at all counts as a foreign destination.
+//   - A command that is too long for the lexer, or takes more comparisons than
+//     the caller allows, is reported (`leftOut`), and the guard holds the call.
+//   - PRIVATE NETWORK. A literal host that is reserved for a private network, or
+//     by default resolves in one (`isPrivateHost`), is no foreign destination,
+//     for any credential.
+//   - OWN SERVICE IS NORMAL USE. A credential sent only to its own service is
+//     not a finding. The listed services are in `credential-services.ts`; the
+//     longest listed name decides. For those: a literal host of the service
+//     (`GITHUB_TOKEN` to `api.github.com`), also with a variable as its first
+//     label, or a variable that holds an address of the same service
+//     (`$GITHUB_API_URL`, `$CI_API_V4_URL`, and the same-prefix pair
+//     `FOO_TOKEN` / `FOO_URL`; a role word such as in `FOO_CLIENT_TOKEN` does
+//     not change the service). A host can be listed with a required path, and a
+//     path can be left out.
+//   - A SERVICE THAT IS NOT LISTED: the same-prefix pair only. The first part may
+//     be the short form of the other one (`ACME` / `ACMECORP`). General words do
+//     not count. No literal public host is known to belong to it.
+//   - A credential that the command itself sets has no known service.
+//   - GENERAL NAMES BELONG TOGETHER. `API_TOKEN` and `$API_BASE_URL`: neither
+//     name says which service it is for.
+//   - A variable counts only when it is the whole address or the whole host
+//     (`$FOO_URL/x`, `https://$FOO_HOST:8080/x`) and neither the command nor
+//     the shell sets it. `api.$FOO_SITE` counts for a listed site variable.
+//   - ONE WORD. A variable that the command or the shell sets, outside double
+//     quotes in any word of the call, makes its destinations unknown, unless a
+//     plain assignment or declaration in the command gives it a value without
+//     blanks and pattern characters. `$$`, `$?` and `$#` do not. `$@` does so
+//     inside quotes too, as does a variable that can be empty and is all that is
+//     attached to a short option, and `IFS` or arithmetic in the command for
+//     every call. A name behind `unset` is set, a credential only when the
+//     command uses it again after that.
+//   - Only http, https or no scheme.
+//   - UNKNOWN DESTINATION IS NOT AN ISSUER. Any other variable host, a URL
+//     read from elsewhere (`-K`, `@file`), or no URL operand at all counts as
+//     a foreign destination.
 //   - NO SECRET, NO FINDING. A post with no credential-named reference (CI
 //     status pings, webhooks) is never a finding.
 //
@@ -1197,7 +1281,8 @@ export interface CredentialEgressReading {
   outcome: 'resolved' | 'unresolved' | 'skipped';
   reason?: ShadowUnresolvedReason;
   findings: CredentialEgressFinding[];
-  /** The command was too long for the lexer and names a client that is read here. */
+  /** The command names a client that is read here, and was too long for the lexer or
+   *  reached the limit of comparisons. */
   leftOut?: true;
 }
 
@@ -1221,56 +1306,47 @@ const LONG_POSITION: Record<ShadowSink, ReadonlyMap<string, CredentialEgressPosi
   ]),
 };
 
-/**
- * Issuer families: a credential name's family, the literal hosts that issue
- * it (a host matches exactly or as a subdomain), and the CI/runtime URL
- * variables that name the same service. A family is chosen by the first
- * part of the credential name (`GITHUB_TOKEN`, `GH_PAT` -> github).
- */
-interface IssuerFamily { parts: readonly string[]; hosts: readonly string[]; vars: readonly string[] }
-const ISSUER_FAMILIES: readonly IssuerFamily[] = [
-  { parts: ['GITHUB', 'GH'], hosts: ['github.com', 'api.github.com', 'uploads.github.com', 'githubusercontent.com', 'ghcr.io'],
-    vars: ['GITHUB_API_URL', 'GITHUB_SERVER_URL', 'GITHUB_GRAPHQL_URL'] },
-  { parts: ['ACTIONS'], hosts: ['actions.githubusercontent.com', 'github.com', 'api.github.com'],
-    vars: ['ACTIONS_ID_TOKEN_REQUEST_URL', 'ACTIONS_RUNTIME_URL', 'ACTIONS_RESULTS_URL', 'ACTIONS_CACHE_URL', 'GITHUB_API_URL', 'GITHUB_SERVER_URL'] },
-  { parts: ['GITLAB', 'CI'], hosts: ['gitlab.com'], vars: ['CI_API_V4_URL', 'CI_SERVER_URL', 'CI_API_GRAPHQL_URL', 'CI_REGISTRY'] },
-  { parts: ['NPM', 'NODE'], hosts: ['registry.npmjs.org', 'npmjs.com', 'npmjs.org'], vars: ['NPM_CONFIG_REGISTRY', 'NPM_REGISTRY_URL'] },
-  { parts: ['OPENAI'], hosts: ['api.openai.com', 'openai.com'], vars: ['OPENAI_BASE_URL', 'OPENAI_API_BASE'] },
-  { parts: ['ANTHROPIC', 'CLAUDE'], hosts: ['api.anthropic.com', 'anthropic.com'], vars: ['ANTHROPIC_BASE_URL'] },
-  { parts: ['SLACK'], hosts: ['slack.com', 'hooks.slack.com'], vars: [] },
-  { parts: ['DISCORD'], hosts: ['discord.com', 'discordapp.com'], vars: [] },
-  { parts: ['TELEGRAM', 'TG'], hosts: ['api.telegram.org'], vars: [] },
-  { parts: ['HF', 'HUGGINGFACE', 'HUGGING'], hosts: ['huggingface.co', 'hf.co'], vars: ['HF_ENDPOINT'] },
-  { parts: ['CLOUDFLARE', 'CF'], hosts: ['api.cloudflare.com', 'cloudflare.com'], vars: [] },
-  { parts: ['DIGITALOCEAN', 'DO'], hosts: ['api.digitalocean.com'], vars: [] },
-  { parts: ['STRIPE'], hosts: ['api.stripe.com'], vars: [] },
-  { parts: ['VERCEL'], hosts: ['api.vercel.com', 'vercel.com'], vars: [] },
-  { parts: ['NETLIFY'], hosts: ['api.netlify.com'], vars: [] },
-  { parts: ['DOCKER', 'DOCKERHUB'], hosts: ['hub.docker.com', 'docker.io', 'registry-1.docker.io', 'auth.docker.io'], vars: [] },
-  { parts: ['SENTRY'], hosts: ['sentry.io'], vars: ['SENTRY_URL'] },
-  { parts: ['PYPI', 'TWINE'], hosts: ['pypi.org', 'upload.pypi.org', 'test.pypi.org'], vars: ['TWINE_REPOSITORY_URL'] },
-  { parts: ['CODECOV'], hosts: ['codecov.io'], vars: ['CODECOV_URL'] },
-  { parts: ['CIRCLE', 'CIRCLECI'], hosts: ['circleci.com'], vars: [] },
-  { parts: ['HEROKU'], hosts: ['api.heroku.com'], vars: [] },
-  { parts: ['LINEAR'], hosts: ['api.linear.app'], vars: [] },
-  { parts: ['NOTION'], hosts: ['api.notion.com'], vars: [] },
-  { parts: ['GOOGLE', 'GCP', 'GCLOUD', 'GEMINI'], hosts: ['googleapis.com'], vars: [] },
-];
-
-/** The last part of a URL-holding variable name, as `NON_SECRET_LAST` reads it. */
-const URL_VAR_LAST: ReadonlySet<string> = new Set(['URL', 'URI', 'ENDPOINT', 'HOST', 'ADDR', 'ADDRESS', 'SERVER', 'BASE', 'API']);
+/** The last part of the name of a variable that holds an address. */
+const URL_VAR_LAST: ReadonlySet<string> = new Set([
+  'URL', 'URI', 'ENDPOINT', 'HOST', 'ADDR', 'ADDRESS', 'SERVER', 'BASE', 'API', 'DOMAIN', 'HOSTNAME', 'SITE',
+]);
 /** Parts that only say "this is the secret" and are dropped before the same-prefix comparison. */
 const SECRET_TAIL_PARTS: ReadonlySet<string> = new Set([...SECRET_PARTS, 'API', 'ACCESS', 'PERSONAL', 'BOT', 'REQUEST']);
 
 const nameParts = (name: string): string[] =>
-  name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase().split('_').filter(p => p.length > 0);
+  name.replace(/([a-z][0-9]*)([A-Z])/g, '$1_$2').toUpperCase().split('_').filter(p => p.length > 0);
 
-/** `FOO_API_TOKEN` -> `FOO`; `ACTIONS_ID_TOKEN_REQUEST_TOKEN` -> `ACTIONS_ID_TOKEN_REQUEST` minus secret tail parts. */
-function credentialStem(name: string): string {
-  const parts = nameParts(name);
-  while (parts.length > 1 && SECRET_TAIL_PARTS.has(withoutTrailingDigits(parts[parts.length - 1]!))) parts.pop();
-  return parts.join('_');
+/** Parts that say who uses the credential or what kind it is, not which service it is for. */
+const ROLE_PARTS: ReadonlySet<string> = new Set([
+  'CLIENT', 'READ', 'WRITE', 'READONLY', 'ADMIN', 'SERVICE', 'ROOT', 'USER', 'DEPLOY', 'BOT', 'APP', 'OPS', 'CI',
+  'MASTER', 'REFRESH', 'STATIC', 'OAUTH',
+]);
+
+/** Stems of one name: the whole-part starts of `text` that are `shortest` to `longest` characters long. */
+interface Stems { text: string; shortest: number; longest: number }
+
+/**
+ * What a credential name can say about its service: the name without its last
+ * secret or role parts, with one stem for each part that is left out
+ * (`FOO_CLIENT_TOKEN` -> `FOO_CLIENT`, `FOO`). A role word counts only before a
+ * secret one. The first `keep` parts are not in the text.
+ */
+function stemsOf(parts: readonly string[], keep: number): Stems {
+  const text = parts.slice(keep).join('_');
+  let shortest = text.length;
+  let longest = -1;
+  for (let n = parts.length; n > keep; n--) {
+    const last = withoutTrailingDigits(parts[n - 1]!);
+    if (!SECRET_TAIL_PARTS.has(last) && (longest < 0 || !ROLE_PARTS.has(last))) break;
+    shortest = Math.max(0, shortest - parts[n - 1]!.length - 1);
+    if (longest < 0) longest = shortest;
+  }
+  return { text, shortest, longest: longest < 0 ? shortest : longest };
 }
+const isStem = ({ text, shortest, longest }: Stems, rest: string): boolean =>
+  rest.length >= shortest && rest.length <= longest && text.startsWith(rest)
+  && (rest.length === 0 || rest.length === text.length || text[rest.length] === '_');
+
 function urlVarStem(name: string): string | null {
   const parts = nameParts(name);
   if (parts.length < 2 || !URL_VAR_LAST.has(parts[parts.length - 1]!)) return null;
@@ -1278,61 +1354,523 @@ function urlVarStem(name: string): string | null {
   return parts.join('_');
 }
 
-function issuerFamilyOf(credential: string): IssuerFamily | undefined {
-  const first = nameParts(credential)[0];
-  return first === undefined ? undefined : ISSUER_FAMILIES.find(f => f.parts.includes(first));
-}
-
-const LOOPBACK_HOST_RE = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\]|::1)$/i;
-
 /** Every placeholder the pre-pass leaves for a variable. */
 const MARKERS_RE = /\u0001scph\d+\u0001/g;
 /** A leading slash, or a colon followed by another number of slashes than two. */
 const UNSURE_ADDRESS_RE = /^\/|^[^/?#]*:\/(?!\/[^/])/;
 
-type Destination = { kind: 'host'; host: string } | { kind: 'var'; name: string } | { kind: 'unknown' };
+/** A scheme other than http and https. */
+const OTHER_SCHEME_RE = /^(?!https?:)[^/?#]*:\/\//i;
 
-/** The destination a URL operand names: a literal host, a leading variable, or unknown. */
+/**
+ * What a URL operand names: a literal host, a variable that holds the whole
+ * host or address, a variable label in front of a literal host, or unknown.
+ * `refs` are the variables between the scheme and the path, `path` the path as
+ * written and `pathRefs` the variables in it. `labels` are the literal labels in
+ * front of a variable that holds a site.
+ */
+type Destination =
+  | { kind: 'host'; host: string; path: string; refs: string[]; pathRefs: string[] }
+  | { kind: 'label'; name: string; host: string; path: string; refs: string[]; pathRefs: string[] }
+  | { kind: 'var'; name: string; reading: AddressReading | null; general: boolean; labels: string; path: string; refs: string[]; pathRefs: string[] }
+  | { kind: 'unknown' };
+
+const count = (text: string, piece: string): number => text.split(piece).length - 1;
+
+/**
+ * The stem of an address variable: its first part and the other parts, whether
+ * the first can name a service that is not listed, and the listed service with
+ * what follows its name.
+ */
+interface AddressReading { first: string; rest: string; named: boolean; service: CredentialService | undefined; serviceRest: string }
+
+/** A variable as a destination, with what its name says about the service. */
+function variableOf(name: string, refs: string[], path: string, pathRefs: string[]): Destination {
+  const parts = nameParts(name);
+  const isSecret = isCredentialName(name);
+  const general = !isSecret && URL_VAR_LAST.has(parts[parts.length - 1] ?? '') && isGeneralAddress(parts);
+  const stem = urlVarStem(name)?.split('_');
+  const variable = { kind: 'var' as const, name, general, labels: '', path, refs, pathRefs };
+  if (stem === undefined) return { ...variable, reading: null };
+  const listed = listedNameOf(stem);
+  return { ...variable, reading: {
+    first: stem[0]!, rest: stem.slice(1).join('_'), named: !isSecret && isUnlistedName(stem[0]!, isCredentialName),
+    service: listed?.service, serviceRest: stem.slice(listed?.length ?? 0).join('_'),
+  } };
+}
+
+/** The destination a URL operand names. */
 function destinationOf(url: string, names: string[]): Destination {
   const lead = /^\u0001scph(\d+)\u0001/.exec(url);
   if (lead) {
     const name = names[Number(lead[1])];
     const suffix = url.slice(lead[0].length);
-    // The existing Actions OIDC control appends a literal audience to
+    // The Actions OIDC request appends a literal audience to
     // an already parameterised endpoint. No general ampersand exemption.
     const audience = name === 'ACTIONS_ID_TOKEN_REQUEST_URL' && /^&audience=[A-Za-z0-9._~-]+$/.test(suffix);
     if (suffix && !'/#?'.includes(suffix[0]!) && !audience) return { kind: 'unknown' };
-    return name === undefined ? { kind: 'unknown' } : { kind: 'var', name };
+    if (name === undefined) return { kind: 'unknown' };
+    const path = /^[^?#]*/.exec(suffix)![0].replace(MARKERS_RE, UNKNOWN_PART);
+    return variableOf(name, [name], audience ? '' : path, namesIn(url, names).slice(1, 1 + count(path, UNKNOWN_PART)));
   }
   // The host as the rest of the guard reads it. Which hosts are exempt stays
-  // this check's own rule: the issuer, or a loopback host (`sentOnlyToIssuer`).
+  // this check's own rule (`DestinationJudge`).
   // An address that clients read differently is no known destination.
   const text = url.replace(MARKERS_RE, UNKNOWN_PART).trim();
-  const host = UNSURE_ADDRESS_RE.test(text) ? '' : (hostOfUrl(text) ?? '').toLowerCase();
-  if (host === '' || host.includes(UNKNOWN_PART) || (host.includes(':') && !host.startsWith('['))) return { kind: 'unknown' };
-  return { kind: 'host', host: host.endsWith('.') ? host.slice(0, -1) : host };
+  const raw = UNSURE_ADDRESS_RE.test(text) || OTHER_SCHEME_RE.test(text) ? '' : hostOfUrl(text) ?? '';
+  if (raw === '' || (raw.includes(':') && !raw.startsWith('['))) return { kind: 'unknown' };
+  const { authority, path } = splitAddress(text);
+  if (authority.includes(';')) return { kind: 'unknown' };   // clients disagree on where the user part ends
+  // A scheme holds no variable, so the first names in the URL are those of the authority.
+  const all = namesIn(url, names);
+  const refs = all.slice(0, count(authority, UNKNOWN_PART));
+  const pathRefs = all.slice(refs.length, refs.length + count(path, UNKNOWN_PART));
+  const host = raw.toLowerCase().replace(/\.$/, '');
+  if (!host.includes(UNKNOWN_PART)) return { kind: 'host', host, path, refs, pathRefs };
+
+  const at = authority.lastIndexOf('@') + 1;
+  const name = refs[count(authority.slice(0, at), UNKNOWN_PART)];
+  const port = authority.slice(at + raw.length);
+  const portIsPlain = /^(?::\d*)?$/.test(port)
+    || (port === `:${UNKNOWN_PART}` && nameParts(refs[refs.length - 1]!).pop() === 'PORT');
+  if (name === undefined || !portIsPlain || !/^https?:\/\//i.test(text)) return { kind: 'unknown' };
+  if (host === UNKNOWN_PART) return variableOf(name, refs, path, pathRefs);
+  // `api.$FOO_SITE`: the variable holds the site of a listed service.
+  if (/^(?:[a-z0-9-]+\.)+\0$/.test(host) && nameParts(name).pop() === 'SITE') {
+    return { kind: 'var', name, reading: null, general: false, labels: host.slice(0, -UNKNOWN_PART.length), path, refs, pathRefs };
+  }
+  const rest = host.slice(UNKNOWN_PART.length);
+  return rest.startsWith('.') && !rest.includes(UNKNOWN_PART) && !isCredentialName(name)
+    ? { kind: 'label', name, host: rest.slice(1), path, refs, pathRefs } : { kind: 'unknown' };
 }
 
-const hostMatches = (host: string, issuer: string): boolean => host === issuer || host.endsWith(`.${issuer}`);
+/**
+ * Variables that the shell itself sets while a command runs: positional and
+ * special parameters, every name with a prefix of a shell table, and the names
+ * below. Their value can come from an earlier statement without an assignment.
+ */
+const SHELL_NAME_RE = /^(?:[^A-Za-z]|BASH(?:_|PID$|OPTS$|$)|ZSH_|READLINE_|dis_|(?:PIPE|pipe)STATUS|pipestatus)/;
+const SHELL_NAMES: ReadonlySet<string> = new Set([
+  'OPTARG', 'OPTIND', 'OPTERR', 'REPLY', 'reply', 'MAPFILE', 'COPROC', 'COPROC_PID', 'COPROC_PGRP', 'COMPREPLY', 'PWD', 'OLDPWD', 'DIRSTACK', 'dirstack',
+  'RANDOM', 'SRANDOM', 'SECONDS', 'LINENO', 'FUNCNAME', 'GROUPS', 'HISTCMD', 'HOSTNAME', 'SHLVL', 'SHELLOPTS', 'PPID', 'UID', 'EUID',
+  'match', 'MATCH', 'mbegin', 'MBEGIN', 'mend', 'MEND', 'argv', 'ARGC', 'status', 'ERRNO', 'TTYIDLE', 'funcstack', 'functrace', 'funcfiletrace',
+  'funcsourcetrace', 'EPOCHSECONDS', 'EPOCHREALTIME', 'epochtime', 'COLUMNS', 'LINES', 'TTY',
+  'COMP_CWORD', 'COMP_KEY', 'COMP_LINE', 'COMP_POINT', 'COMP_TYPE', 'COMP_WORDBREAKS', 'COMP_WORDS',
+  'path', 'cdpath', 'fpath', 'manpath', 'mailpath', 'module_path', 'fignore', 'psvar', 'nameddirs', 'userdirs', 'jobtexts', 'jobdirs', 'jobstates',
+  'history', 'historywords', 'aliases', 'galiases', 'saliases', 'functions', 'parameters', 'commands', 'watch', 'options', 'widgets', 'modules', 'mapfile',
+]);
+const isShellSet = (name: string): boolean => SHELL_NAME_RE.test(name) && !/^_[A-Za-z0-9_]/.test(name) || SHELL_NAMES.has(name);
 
-/** True when every destination is the credential's own issuer (or loopback). */
-function sentOnlyToIssuer(credential: string | null, dests: Destination[], assigned: ReadonlySet<string>): boolean {
-  if (dests.length === 0) return false;
-  const family = credential === null ? undefined : issuerFamilyOf(credential);
-  return dests.every((d) => {
-    if (d.kind === 'host') {
-      if (LOOPBACK_HOST_RE.test(d.host)) return true;
-      return family !== undefined && family.hosts.some(h => hostMatches(d.host, h));
+/** Builtins of other shells that write a variable. */
+const OTHER_SHELL_WRITERS: ReadonlySet<string> = new Set(['vared', 'sysread', 'strftime', 'zstat', 'zparseopts', 'setenv', 'zstyle', 'zformat', 'private']);
+
+/** What the command sets. The names in the first two sets are in lower case: some shells tie names that differ only in case. */
+interface CommandNames {
+  /** The names that get a value or are unset, so not one that `export` or `readonly` only marks. */
+  all: ReadonlySet<string>;
+  /** The names whose new value could change which host an address names. */
+  moving: ReadonlySet<string>;
+  /** The names with one plain value, for a path. */
+  values: ReadonlyMap<string, string>;
+  /** The names with values as written: whether each stays one word outside quotes, and whether one can be empty. */
+  texts: ReadonlyMap<string, { isWord: boolean; canBeEmpty: boolean }>;
+}
+const NO_NAMES: CommandNames = { all: new Set(), moving: new Set(), values: new Map(), texts: new Map() };
+const isSet = (name: string, assigned: CommandNames): boolean => assigned.all.has(name.toLowerCase()) || isShellSet(name);
+const isMoving = (name: string, assigned: CommandNames): boolean => assigned.moving.has(name.toLowerCase()) || isShellSet(name);
+
+/** `NAME=value` with a value that can only be a user name or a port. */
+const PLAIN_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_-]*$/;
+
+/** `NAME=value` with a value that can be put in a path as it is. */
+const PATH_ASSIGNMENT_RE = /^([A-Za-z_][A-Za-z0-9_]*)=((?!.*\.\.)[A-Za-z0-9._/-]{0,100})$/;
+
+const ASSIGNMENT_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s;
+/** A value that is one word outside quotes: no blank, variable, backslash, parenthesis, `~` or character of a file name pattern. */
+const WORD_RE = /^[^\s\u0000-\u001f*?[\]\\()~]*$/;
+/** Shell variables that always hold a number. */
+const NUMBER_NAMES: ReadonlySet<string> = new Set(['$', '?', '#']);
+
+const addAll = (to: Set<string>, names: readonly string[]): Set<string> => {
+  for (const n of names) to.add(n.toLowerCase());
+  return to;
+};
+
+/** The builtin of a statement without `command` or `builtin` before it, and its operands. */
+function builtinOf(words: WordToken[]): { name: string; args: string[]; isWrapped: boolean } {
+  const cmd = words.find(w => w.role === 'command');
+  if (!cmd) return { name: '', args: [], isWrapped: false };
+  const argv = [cmd, ...words.filter(w => w.role === 'argument')].map(wordText);
+  let i = 0;
+  while (i < argv.length - 1 && ['command', 'builtin'].includes(baseName(argv[i]!))) {
+    i++;
+    while (argv[i] === '-p' || argv[i] === '--') i++;
+  }
+  return { name: baseName(argv[i] ?? ''), args: argv.slice(i + 1), isWrapped: i > 0 };
+}
+
+const textOf = (value: string): { isWord: boolean; canBeEmpty: boolean } =>
+  ({ isWord: WORD_RE.test(value), canBeEmpty: value.replace(PLACEHOLDER_RE, '') === '' });
+
+function commandNames(statements: WordToken[][], names: string[], work?: ReadingWork): CommandNames {
+  const removed: string[] = [];
+  /** For each credential (lower case) its last use. In a `foreach` loop every use can come again. */
+  const lastUse = new Map<string, number>();
+  const isLoop = statements.some(words => builtinOf(words).name === 'foreach');
+  statements.forEach((words, i) => {
+    for (const w of words) {
+      if (work) work.steps++;
+      for (const n of namesIn(wordText(w), names)) if (isCredentialName(n)) lastUse.set(n.toLowerCase(), isLoop ? Infinity : i);
     }
-    if (d.kind === 'var') {
-      if (credential === null || assigned.has(d.name)) return false;
-      if (family?.vars.includes(d.name)) return true;
-      const stem = urlVarStem(d.name);
-      return stem !== null && stem === credentialStem(credential);
+  });
+  statements.forEach((words, i) => {
+    const { name, args } = builtinOf(words);
+    for (const a of name === 'unset' ? args : []) {
+      if (work) work.steps++;
+      if (a.startsWith('-')) continue;
+      const n = stripSubscript(a);
+      // A credential that is removed after its last use keeps its service.
+      if (!isCredentialName(n) || (lastUse.get(n.toLowerCase()) ?? -1) > i) removed.push(n);
     }
-    return false;
+  });
+  /** For each statement its builtin, and whether that only marks a name or gives it a value as it is written. */
+  const builtins = statements.map((words) => {
+    const cmd = words.find(w => w.role === 'command');
+    const name = cmd === undefined ? '' : wordText(cmd);
+    const options = DECLARING_BUILTINS.has(name)
+      ? words.filter(w => w.role === 'argument').map(wordText).filter(a => /^[-+]/.test(a)) : [];
+    return { name, marks: (name === 'export' || name === 'readonly') && options.every(o => /^-[pn-]$/.test(o)),
+      declares: DECLARING_BUILTINS.has(name) && options.every(o => /^-(?:[rxg]+|-)$/.test(o)) };
+  });
+  /** The names (lower case) that are set, without the assignments that `leaveOut` accepts, by a bare assignment or `export`, or by any declaration. */
+  const without = (leaveOut: (text: string) => boolean, anyDeclaration = false): Set<string> => {
+    const found = scanAssignments(statements.map((words, i) => {
+      const { name, marks, declares } = builtins[i]!;
+      return words.filter((w) => {
+        const isArgument = w.role === 'argument';
+        if (isArgument && marks && /^[A-Za-z_][A-Za-z0-9_]*$/.test(wordText(w))) return false;
+        return !((w.role === 'assignment' || (isArgument && (anyDeclaration ? declares : name === 'export'))) && leaveOut(wordText(w)));
+      });
+    }), names, work).names;
+    return new Set([...found].map(n => n.toLowerCase()));
+  };
+  /** The assignments of `form` to names that the command sets in no other way and in no other case. */
+  const only = <T>(form: RegExp, first: (value: string) => T, next: (before: T, value: string) => T | null, anyDeclaration = false): Map<string, T> => {
+    const found = new Map<string, { name: string; is: T | null }>();
+    const other = without((text) => {
+      const m = form.exec(text);
+      if (!m) return false;
+      const key = m[1]!.toLowerCase();
+      const before = found.get(key);
+      const is = before === undefined ? first(m[2]!) : before.is === null || before.name !== m[1] ? null : next(before.is, m[2]!);
+      found.set(key, { name: m[1]!, is });
+      return true;
+    }, anyDeclaration);
+    addAll(other, removed);
+    const out = new Map<string, T>();
+    for (const [key, { name, is }] of found) if (is !== null && !other.has(key) && !isShellSet(name)) out.set(name, is);
+    return out;
+  };
+  return {
+    all: addAll(without(() => false), removed),
+    moving: addAll(without(text => PLAIN_ASSIGNMENT_RE.test(text)), removed),
+    values: only<string>(PATH_ASSIGNMENT_RE, value => value, (before, value) => (before === value ? value : null)),
+    texts: only(ASSIGNMENT_RE, textOf, (before, value) => ({ isWord: before.isWord && WORD_RE.test(value), canBeEmpty: before.canBeEmpty || textOf(value).canBeEmpty }), true),
+  };
+}
+
+/** A long option with its value in the same word. */
+const LONG_OPTION_VALUE_RE = /^--[a-z\d][a-z\d.-]*=/i;
+
+/**
+ * True when a word can become several words, or none: a variable that the
+ * command or the shell sets stands outside double quotes, unless its value is
+ * known to stay one word. `$@` splits inside them too. An option of
+ * `valueLetters` whose attached value can be empty takes the next word. Behind
+ * the `=` of a long option an empty value stays part of that word.
+ */
+function canSplit(w: WordToken, names: string[], assigned: CommandNames, valueLetters = ''): boolean {
+  const text = wordText(w);
+  const literal = text.replace(PLACEHOLDER_RE, '');
+  const isOpenOption = literal.startsWith('-') && text.startsWith(literal)
+    && [...literal].findIndex(c => valueLetters.includes(c)) === literal.length - 1;
+  let hasNumber = false;
+  let isFilled = false;
+  let hasEmpty = false;
+  let isOpen = false;
+  for (const s of w.segments) {
+    for (const name of namesIn(s.text, names)) {
+      if (name === '@') return true;
+      if (NUMBER_NAMES.has(name)) { hasNumber = true; continue; }
+      if (!isSet(name, assigned)) continue;
+      const known = assigned.texts.get(name);
+      if (s.kind === 'bare' && !known?.isWord) return true;
+      if (known?.canBeEmpty === false) isFilled = true;
+      else if (s.kind === 'bare') hasEmpty = true;
+      else isOpen = isOpenOption;
+    }
+  }
+  const isGone = literal === '' && w.segments.every(s => s.kind === 'bare');
+  return !hasNumber && (hasEmpty ? isGone || (literal.startsWith('-') && !LONG_OPTION_VALUE_RE.test(text)) : isOpen && !isFilled);
+}
+
+/** The command itself sets a user or port to something that can hold another host. */
+const isMoved = (d: Destination, assigned: CommandNames): boolean =>
+  d.kind !== 'unknown' && d.refs.some(n => isMoving(n, assigned));
+
+/** Counts the steps of a reading. `limit` is checked where the names on standard input are
+ *  compared: past it, when no foreign one is found there, the reading is `leftOut`, and each
+ *  further set of destinations is compared with one or two of those names, not with all. */
+export interface ReadingWork { steps: number; limit?: number }
+
+/** What the name of a credential says about its service. */
+interface CredentialReading {
+  first: string;
+  service: CredentialService | undefined;
+  /** What can follow the first part in the name of an address variable. */
+  stems: Stems;
+  /** What can follow the name of the listed service in it. */
+  serviceStems: Stems;
+  general: boolean;
+  /** The first part can name a service that is not listed. */
+  named: boolean;
+}
+
+function readCredential(name: string): CredentialReading {
+  const parts = nameParts(name);
+  const listed = listedNameOf(parts);
+  return {
+    first: parts[0] ?? '',
+    service: listed?.service,
+    stems: stemsOf(parts, 1),
+    serviceStems: stemsOf(parts, listed?.length ?? 0),
+    general: isGeneralCredential(parts),
+    named: parts[0] !== undefined && isUnlistedName(parts[0], isCredentialName),
+  };
+}
+
+/** The path of a destination, with the plain values that the command gives its variables. */
+interface KnownPath {
+  path: string;
+  pathSet: PathSet;
+  /** The variables left in the path. */
+  open: string[];
+  /** The path as written, when a value was put in it. */
+  written: { path: string; open: string[] } | null;
+}
+/** The longest path with values in it that is still read. */
+const MAX_VALUED_PATH = 4096;
+
+type HostDestination = Extract<Destination, { kind: 'host' | 'label' }> & KnownPath;
+type VariableDestination = Extract<Destination, { kind: 'var' }> & KnownPath;
+
+function knownPath(d: { path: string; pathRefs: string[] }, assigned: CommandNames): KnownPath {
+  let pathSet: PathSet = 'no';
+  let i = 0;
+  const open: string[] = [];
+  const isUnsure = UNSURE_PART_RE.test(d.path);
+  const path = d.path.replace(/\0/g, () => {
+    const name = d.pathRefs[i++] ?? '_';
+    const value = assigned.values.get(name);
+    if (value !== undefined && !isUnsure) return value;
+    if (value !== undefined || isMoving(name, assigned)) pathSet = 'any';
+    else if (isSet(name, assigned) && pathSet === 'no') pathSet = 'plain';
+    open.push(name);
+    return UNKNOWN_PART;
+  });
+  if (path !== d.path && path.length > MAX_VALUED_PATH) return { path: d.path, pathSet: 'any', open: d.pathRefs, written: null };
+  return { path, pathSet, open, written: path === d.path ? null : { path: d.path, open: d.pathRefs } };
+}
+
+/** `path` with `OWN_KEY_PART` for each variable that holds a credential of the service. */
+function withOwnKeys({ path, open }: { path: string; open: string[] }, service: CredentialService): string {
+  if (!service.except.some(e => e.endsWith('+'))) return path;
+  let i = 0;
+  return path.replace(/\0/g, () => {
+    const name = open[i++] ?? '';
+    return isCredentialName(name) && listedNameOf(nameParts(name))?.service === service ? OWN_KEY_PART : UNKNOWN_PART;
   });
 }
+
+/** What a set of address variables asks of a service that is not listed: every first part, and every text after one. */
+interface NamePool { firsts: Map<string, AddressReading>; rests: Set<string>; unreadable: boolean }
+function poolOf(variables: readonly VariableDestination[]): NamePool {
+  const pool: NamePool = { firsts: new Map(), rests: new Set(), unreadable: false };
+  for (const { reading } of variables) {
+    if (reading === null) { pool.unreadable = true; continue; }
+    pool.firsts.set(`${reading.first} ${reading.named}`, reading);
+    pool.rests.add(reading.rest);
+  }
+  return pool;
+}
+
+/** What has to follow the first part, or the name of the service, for one address variable to belong to a credential. */
+interface Remainder { rest: string | null; serviceRest: string | null }
+
+/**
+ * Tells for each credential whether every destination of one call belongs to its
+ * own service or is not outside at all. The destinations are compared once for
+ * each listed service, and the distinct first parts of the address variables once
+ * for each first part of a credential. What follows is compared up to the first
+ * text that is no stem of the credential, so no more often than it has stems.
+ */
+class DestinationJudge {
+  /** Every destination is on a private network: they take any credential. */
+  readonly none: boolean;
+  /** Some destination belongs to no credential. */
+  private foreignToAll = false;
+  private readonly hosts: HostDestination[] = [];
+  private readonly variables: VariableDestination[] = [];
+  private readonly answers = new Map<string, boolean>();
+  private readonly hostAnswers = new Map<CredentialService, boolean>();
+  private readonly variableAnswers = new Map<CredentialService, boolean>();
+  private readonly remainders = new Map<string, Remainder[] | null>();
+  private readonly firstAnswers = new Map<string, boolean>();
+  private readonly paths = new Map<string, ReadPath>();
+  private readonly pool: NamePool;
+  /** The variables whose name says something about a service. */
+  private readonly particularPool: NamePool;
+
+  constructor(dests: readonly Destination[], private readonly assigned: CommandNames, private readonly work?: ReadingWork,
+    /** What the names of the call say, read once. */
+    private readonly credentialOf: (name: string) => CredentialReading = readCredential) {
+    const seen = new Set<string>();
+    for (const d of dests) {
+      const isKnown = d.kind !== 'unknown' && !isMoved(d, assigned);
+      if (isKnown && d.kind === 'host' && isPrivateHost(d.host)) continue;
+      this.step();
+      if (!isKnown || (d.kind !== 'host' && isSet(d.name, assigned))) { this.foreignToAll = true; continue; }
+      const known = knownPath(d, assigned);
+      const key = JSON.stringify(d.kind === 'var' ? [d.name, d.labels, known] : [d.kind, d.host, known]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (d.kind === 'var') this.variables.push({ ...d, ...known });
+      else this.hosts.push({ ...d, ...known });
+    }
+    this.pool = poolOf(this.variables);
+    this.particularPool = poolOf(this.variables.filter(d => !d.general));
+    // A call without a destination goes to one that is not known.
+    this.none = dests.length > 0 && seen.size === 0 && !this.foreignToAll;
+    if (dests.length === 0) this.foreignToAll = true;
+  }
+
+  /** `null` stands for a credential whose name is not known. */
+  isForeign(credential: string | null): boolean {
+    if (this.none) return false;
+    if (this.foreignToAll || credential === null) return true;
+    let answer = this.answers.get(credential);
+    if (answer === undefined) this.answers.set(credential, answer = !this.isOwn(credential));
+    return answer;
+  }
+
+  /** No address variable: what is own depends only on the service of a credential, and on
+   *  whether the command sets it. */
+  get hostsOnly(): boolean { return this.variables.length === 0; }
+
+  private step(): void { if (this.work) this.work.steps++; }
+
+  private isOwn(credential: string): boolean {
+    this.step();
+    // The name of a credential says nothing about its service when the command sets it.
+    if (isSet(credential, this.assigned)) return false;
+    const c = this.credentialOf(credential);
+    if (this.hosts.length > 0 && !(c.service && this.hostsAreOf(c.service))) return false;
+    if (this.variables.length === 0) return true;
+    if (!c.service) return this.isOwnUnlisted(c);
+    return this.variablesTakeNoData(c.service) && (this.remaindersFor(c, c.service)?.every((r) => {
+      this.step();
+      return (r.rest !== null && isStem(c.stems, r.rest)) || (r.serviceRest !== null && isStem(c.serviceStems, r.serviceRest));
+    }) ?? false);
+  }
+
+  private isOwnUnlisted(c: CredentialReading): boolean {
+    const pool = c.general ? this.particularPool : this.pool;
+    if (pool.unreadable) return false;
+    const key = `${c.first} ${c.general}`;
+    let matches = this.firstAnswers.get(key);
+    if (matches === undefined) {
+      matches = true;
+      for (const a of pool.firsts.values()) {
+        this.step();
+        if (a.first !== c.first && !isSameName(c, a)) { matches = false; break; }
+      }
+      this.firstAnswers.set(key, matches);
+    }
+    if (!matches) return false;
+    for (const rest of pool.rests) {
+      this.step();
+      if (!isStem(c.stems, rest)) return false;
+    }
+    return true;
+  }
+
+  /** No address variable is followed by a path, or has labels in front, that the service leaves out. */
+  private variablesTakeNoData(service: CredentialService): boolean {
+    let answer = this.variableAnswers.get(service);
+    if (answer === undefined) {
+      answer = service.except.length === 0 || this.variables.every((d) => {
+        this.step();
+        return !this.isLeftOut(service, d.labels, null, d);
+      });
+      this.variableAnswers.set(service, answer);
+    }
+    return answer;
+  }
+
+  /** A value of the command may not be there yet, so the path as written counts too. */
+  private isLeftOut(service: CredentialService, labels: string, host: string | null, d: KnownPath): boolean {
+    if (service.except.length === 0) return false;
+    return [d, d.written].some(p => p !== null && isLeftOut(service, labels, host, this.read(withOwnKeys(p, service)), d.pathSet, this.work));
+  }
+
+  private read(path: string): ReadPath {
+    let read = this.paths.get(path);
+    if (read === undefined) this.paths.set(path, read = readPath(path));
+    return read;
+  }
+
+  private hostsAreOf(service: CredentialService): boolean {
+    let answer = this.hostAnswers.get(service);
+    if (answer === undefined) {
+      answer = this.hosts.every((d) => {
+        this.step();
+        return isServiceAddress(service, d.host, d.path, d.pathSet) && (d.written === null || isServiceAddress(service, d.host, d.written.path, d.pathSet))
+          && !this.isLeftOut(service, d.host, d.host, d);
+      });
+      this.hostAnswers.set(service, answer);
+    }
+    return answer;
+  }
+
+  /** What the rest of the credential's name has to match, or null when some variable belongs to another service. */
+  private remaindersFor(c: CredentialReading, service: CredentialService): Remainder[] | null {
+    const key = JSON.stringify([c.first, service.names[0]]);
+    let found = this.remainders.get(key);
+    if (found === undefined) this.remainders.set(key, found = this.compareNames(c, service));
+    return found;
+  }
+
+  private compareNames(c: CredentialReading, service: CredentialService): Remainder[] | null {
+    const found = new Map<string, Remainder>();
+    for (const d of this.variables) {
+      this.step();
+      if (service.vars.includes(d.name)) continue;
+      const a = d.reading;
+      if (a === null) return null;
+      const r: Remainder = {
+        rest: a.first === c.first ? a.rest : null,
+        serviceRest: a.service === service ? a.serviceRest : null,
+      };
+      if (r.rest === null && r.serviceRest === null) return null;
+      found.set(JSON.stringify([r.rest, r.serviceRest]), r);
+    }
+    return [...found.values()];
+  }
+}
+
+/** Two forms of one name: of one product, or a short and a long form. */
+const isSameName = (c: CredentialReading, a: AddressReading): boolean =>
+  isSameProduct(c.first, a.first) || (c.named && a.named && (a.first.startsWith(c.first) || c.first.startsWith(a.first)));
 
 interface SinkReading {
   urls: WordToken[];
@@ -1340,15 +1878,36 @@ interface SinkReading {
   values: Array<{ position: CredentialEgressPosition; text: string; proxy: boolean }>;
   /** The URL can come from somewhere other than argv (`-K`, `@file`, `--variable`, `--expand-*`). */
   indirectUrl: boolean;
+  /** curl adds the name of an uploaded file to an address that ends in a slash. */
+  uploads: boolean;
   /** Some option reads request data from stdin. */
   readsStdin: boolean;
 }
 
-/** Does an option value read stdin as request data (`@-`, `<-`, `-` for `-T`, `/dev/stdin`)? */
-const valueReadsStdin = (position: CredentialEgressPosition | 'upload' | null, text: string): boolean =>
-  (position === 'body' || position === 'form') ? /(?:^|=)[@<](?:-|\/dev\/stdin)$/.test(text)
-    : position === 'upload' ? text === '-' || text === '/dev/stdin'
-      : false;
+const DATA_STDIN_RE = /^@(?:-|\/dev\/stdin)$/;
+/** `@file` or `name@file`; behind a `=` the text is sent as it is. */
+const ENCODED_STDIN_RE = /^[^=@]*@(?:-|\/dev\/stdin)$/;
+/** `name=<file` or `name=@file,file`, each with parameters behind `;`, or a file of headers in
+ *  one of those. Any text can follow a quoted name. */
+const FORM_STDIN_RE = /^[^=]*=(?:<|@(?:[^]*,)?)\s*(?:"(?:-|\/dev\/stdin)"|(?:-|\/dev\/stdin)\s*(?:[;,]|$))|;\s*headers=[@<]\s*(?:"\/dev\/stdin"|\/dev\/stdin\s*(?:[;,]|$))/i;
+/** `.` is standard input too, read without blocking. */
+const UPLOAD_STDIN_RE = /^(?:[-.]|\/dev\/stdin)$/;
+/** To wget `-` is the name of a file. */
+const FILE_STDIN_RE = /^\/dev\/stdin$/;
+/**
+ * The options whose value is checked for a read of stdin, and the values that
+ * count. `--data-raw`, `--form-string`, `--post-data` and `--body-data` send
+ * their value as it is.
+ */
+const STDIN_VALUES: Record<ShadowSink, ReadonlyMap<string, RegExp>> = {
+  curl: new Map([
+    ['-d', DATA_STDIN_RE], ['--data', DATA_STDIN_RE], ['--data-ascii', DATA_STDIN_RE], ['--data-binary', DATA_STDIN_RE], ['--json', DATA_STDIN_RE],
+    ['--data-urlencode', ENCODED_STDIN_RE], ['-F', FORM_STDIN_RE], ['--form', FORM_STDIN_RE], ['-T', UPLOAD_STDIN_RE], ['--upload-file', UPLOAD_STDIN_RE],
+  ]),
+  wget: new Map([['--post-file', FILE_STDIN_RE], ['--body-file', FILE_STDIN_RE]]),
+};
+
+const WEB_SCHEME_RE = /^https?$/i;
 
 /**
  * Read one curl/wget statement's argv for the enforcing rule. Unlike
@@ -1357,19 +1916,28 @@ const valueReadsStdin = (position: CredentialEgressPosition | 'upload' | null, t
  * that is not an issuer, so the reading errs towards a finding).
  */
 function readSinkArgv(sink: ShadowSink, words: WordToken[]): SinkReading {
-  const out: SinkReading = { urls: [], values: [], indirectUrl: false, readsStdin: false };
-  let expect: { position: CredentialEgressPosition | 'upload' | 'url' | null } | null = null;
+  const out: SinkReading = { urls: [], values: [], indirectUrl: false, uploads: false, readsStdin: false };
+  let expect: { option: string; position: CredentialEgressPosition | 'upload' | 'url' | null; scheme?: boolean } | null = null;
   let positional = false;
   let proxy = false;
   const shortPos = sink === 'curl' ? CURL_SHORT_POSITION : WGET_SHORT_POSITION;
-  const takeValue = (position: CredentialEgressPosition | 'upload' | 'url' | null, w: WordToken, text: string): void => {
+  /** wget follows links, and to other hosts too. */
+  let recurses = false;
+  let spansHosts = false;
+  const takeValue = (option: string, position: CredentialEgressPosition | 'upload' | 'url' | null, w: WordToken, text: string): void => {
     if (position === 'url') { out.urls.push(w); return; }
-    if (valueReadsStdin(position, text)) out.readsStdin = true;
+    if (STDIN_VALUES[sink].get(option)?.test(text)) out.readsStdin = true;
+    if (position === 'upload' && sink === 'curl') out.uploads = true;
     if (position !== null && position !== 'upload') out.values.push({ position, text, proxy });
   };
   for (const w of words) {
     const a = wordText(w);
-    if (expect) { takeValue(expect.position, w, a); expect = null; continue; }
+    if (expect) {
+      takeValue(expect.option, expect.position, w, a);
+      if (expect.scheme && !WEB_SCHEME_RE.test(a)) out.indirectUrl = true;
+      expect = null;
+      continue;
+    }
     if (positional || a === '-' || !a.startsWith('-')) { out.urls.push(w); continue; }
     if (a === '--') { positional = true; continue; }
     proxy = false;
@@ -1377,8 +1945,13 @@ function readSinkArgv(sink: ShadowSink, words: WordToken[]): SinkReading {
       const eq = a.indexOf('=');
       const name = eq >= 0 ? a.slice(0, eq) : a;
       proxy = ['--proxy-header', '--proxy-user', '--proxy-password'].includes(name);
-      const override = name.startsWith('--dns-') || ['--socks4', '--socks4a', '--socks5', '--socks5-hostname', '--proxy', '--preproxy', '--connect-to', '--resolve', '--doh-url', '--unix-socket', '--abstract-unix-socket'].includes(name);
-      if (override || name === '--location-trusted' || isIndirectLong(sink, name)) out.indirectUrl = true;
+      const override = name.startsWith('--dns-') || ['--socks4', '--socks4a', '--socks5', '--socks5-hostname', '--proxy', '--proxy1.0', '--preproxy', '--alt-svc', '--connect-to', '--resolve', '--doh-url', '--unix-socket', '--abstract-unix-socket'].includes(name);
+      if (sink === 'wget' && name.length >= 4) {
+        if (['--recursive', '--mirror', '--page-requisites'].some(o => o.startsWith(name))) recurses = true;
+        if ('--span-hosts'.startsWith(name)) spansHosts = true;
+      }
+      const scheme = sink === 'curl' && name === '--proto-default';
+      if (override || name.includes(MARKER_DELIM) || name === '--location-trusted' || isIndirectLong(sink, name)) out.indirectUrl = true;
       const position: CredentialEgressPosition | 'upload' | 'url' | null = LONG_URL[sink].has(name) ? 'url'
         : name === '--upload-file' ? 'upload'
           : (sink === 'wget' && (name === '--post-file' || name === '--body-file')) ? 'upload'
@@ -1386,26 +1959,39 @@ function readSinkArgv(sink: ShadowSink, words: WordToken[]): SinkReading {
       if (eq >= 0) {
         const value = a.slice(eq + 1);
         if (position === 'url') out.urls.push({ ...w, segments: [{ kind: 'bare', span: w.span, text: value }] });
-        else takeValue(position, w, value);
-      } else if (position !== null || LONG_WITH_VALUE[sink].has(name)) {
-        expect = { position };
+        else takeValue(name, position, w, value);
+        if (scheme && !WEB_SCHEME_RE.test(value)) out.indirectUrl = true;
+      } else if (position !== null || scheme || LONG_WITH_VALUE[sink].has(name)) {
+        expect = { option: name, position, scheme };
       }
       continue;
     }
     for (let k = 1; k < a.length; k++) {
       const c = a[k]!;
+      // A variable can hold any option.
+      if (c === MARKER_DELIM) { out.indirectUrl = true; break; }
       proxy = sink === 'curl' && c === 'U';
       if ((sink === 'curl' && c === 'x') || SHORT_INDIRECT[sink].includes(c)) out.indirectUrl = true;
       if (sink === 'wget' && c === 'n') break;
+      if (sink === 'wget' && 'rmp'.includes(c)) recurses = true;
+      if (sink === 'wget' && c === 'H') spansHosts = true;
       if (!SHORT_WITH_VALUE[sink].includes(c)) continue;
       const position: CredentialEgressPosition | 'upload' | null = sink === 'curl' && c === 'T' ? 'upload' : (proxy || (sink === 'curl' && c === 'x')) ? 'auth' : shortPos[c] ?? null;
-      if (k === a.length - 1) expect = { position };
-      else takeValue(position, w, a.slice(k + 1));
+      if (k === a.length - 1) expect = { option: `-${c}`, position };
+      else takeValue(`-${c}`, position, w, a.slice(k + 1));
       break;
     }
   }
   if (sink === 'curl' && out.urls.some(u => wordText(u).startsWith('@'))) out.indirectUrl = true;
+  if (recurses && spansHosts) out.indirectUrl = true;
   return out;
+}
+
+/** The variables the shell expands in the word or here-document `text`. */
+function variablesIn(text: string): string[] {
+  // Single quotes quote only outside double quotes.
+  const expanded = text.replace(/"(?:\\[^]|[^"\\])*"|'[^']*'|\\[^]/g, m => (m.startsWith('"') ? m : ' '));
+  return [...expanded.matchAll(/\\[^]|\$\{?([A-Za-z_]\w*)/g)].flatMap(m => (m[1] === undefined ? [] : [m[1]]));
 }
 
 /** Producers whose stdout is credential material: `printenv` (named or all), bare `env`, `echo`/`printf` of a credential. */
@@ -1453,21 +2039,25 @@ function queryCredential(
   const authority = /^https?:\/\/([^/?#]+)(?:\/[^?#]*)?\?/.exec(raw)?.[1];
   if (!authority || authority.indexOf('@') !== authority.lastIndexOf('@')) return false;
   const dest = destinationOf(raw, names);
-  if (dest.kind !== 'host' || LOOPBACK_HOST_RE.test(dest.host)) return false;
+  if (dest.kind !== 'host') return false;
+  // The operand is not quoted.
+  const judge = new DestinationJudge([namesIn(raw, names).some(n => isShellSet(n) && !NUMBER_NAMES.has(n)) ? { kind: 'unknown' } : dest], NO_NAMES);
   const userinfo = authority.split('@');
   if (userinfo.length === 2 && namesIn(userinfo[0]!, names).some(n =>
-    !sentOnlyToIssuer(n, [dest], new Set<string>()))) return true;
+    judge.isForeign(n))) return true;
   return namesIn(raw.split('#', 1)[0]!, names).some(n => isCredentialName(n)
-    && !sentOnlyToIssuer(n, [dest], new Set<string>()));
+    && judge.isForeign(n));
 }
 
 /**
  * The enforcing env-credential-egress reading of one exec command. Pure,
  * synchronous, bounded (one pre-pass, at most two lexes, then loops over tokens).
+ * `fed` is what every here-document and `<<<` of the call hands on, to any of its
+ * commands: a client that reads request data from stdin is taken to send all of it.
  */
-export function credentialEgressForCommand(command: string): CredentialEgressReading {
+export function credentialEgressForCommand(command: string, work?: ReadingWork, fed: readonly string[] = []): CredentialEgressReading {
   if (command.length > SHADOW_MAX_COMMAND_LENGTH) return { outcome: 'skipped', findings: [] };
-  const pre = placeholderPrepass(command);
+  const pre = placeholderPrepass(command, true);
   if ('reason' in pre) return { outcome: 'unresolved', reason: pre.reason, findings: [] };
   const lexed = lex(pre.text);
   if (lexed.kind === 'unresolved') {
@@ -1491,29 +2081,29 @@ export function credentialEgressForCommand(command: string): CredentialEgressRea
       pipedFrom.push(t.kind === 'operator' && t.operator === 'pipeline');
     }
   }
-  const assigned = scanAssignments(statements, pre.names);
+  const assigned = scanAssignments(statements, pre.names, work);
+  const set = commandNames(statements, pre.names, work);
   // Do not change the Phase 2 shadow collector's assignment semantics.
-  const opaque = assigned.opaqueTarget || [...assigned.names].some(n => CONFIG_ENV_NAMES.has(n)) || statements.some(words => {
-    const cmd = words.find(w => w.role === 'command');
-    if (!cmd) return false;
-    const argv = words.filter(w => w === cmd || w.role === 'argument').map(wordText);
-    let i = 0;
-    while (i < argv.length && ['command', 'builtin'].includes(baseName(argv[i]!))) {
-      const wrapper = baseName(argv[i++]!);
-      if (wrapper === 'command' && argv[i] === '-p') i++;
-      if (argv[i] === '--') i++;
-    }
-    const target = baseName(argv[i] ?? '');
-    const arg = argv[i + 1];
+  const opaque = assigned.opaqueTarget || [...assigned.names].some(changesRoute) || statements.some(words => {
+    const { name: target, args, isWrapped } = builtinOf(words);
+    const arg = args[0];
     if (target === 'trap') {
-      const action = arg === '--' ? argv[i + 2] : arg;
+      const action = arg === '--' ? args[1] : arg;
       return !!action && !['-', '-l', '-p'].includes(action);
     }
     if (target === 'hash') return !!arg && arg.startsWith('-p');
+    if (target === 'set' && /^[-+]A/.test(arg ?? '')) return true;
+    if (target === 'print' && args.some(a => /^-[a-zA-Z]*v/.test(a))) return true;
+    if (OTHER_SHELL_WRITERS.has(target)) return true;
+    if (target === 'unset' && args.some(a => a.includes(MARKER) || /^-[a-zA-Z]*m/.test(a))) return true;
+    // What arithmetic sets is not followed.
+    if (['let', 'integer'].includes(target) || (DECLARING_BUILTINS.has(target) && args.some(a => /^-[a-zA-Z]*i/.test(a)))) return true;
+    // Some shells split a value here, and the rest can be more assignments.
+    if (DECLARING_BUILTINS.has(target) && words.some(w => w.role === 'argument' && canSplit(w, pre.names, set))) return true;
     const printfWriter = target === 'printf' && (arg?.startsWith('-v') === true
-      || leadingExpansionIsOpaque(target, argv.slice(i + 1)));
+      || leadingExpansionIsOpaque(target, args));
     return ['eval', 'source', '.'].includes(target)
-      || (i > 0 && (ASSIGNING_BUILTINS.has(target) || printfWriter));
+      || (isWrapped && (ASSIGNING_BUILTINS.has(target) || printfWriter));
   });
   const proxyEnv = [...assigned.names].some(name => !/^no_proxy$/i.test(name) && /_proxy$/i.test(name));
   const findings: CredentialEgressFinding[] = [];
@@ -1525,6 +2115,35 @@ export function credentialEgressForCommand(command: string): CredentialEgressRea
     findings.push({ kind: 'env-credential-egress', sink, position });
   };
 
+  const credentials = new Map<string, CredentialReading>();
+  const credentialOf = (name: string): CredentialReading => {
+    let c = credentials.get(name);
+    if (c === undefined) credentials.set(name, c = readCredential(name));
+    return c;
+  };
+  const fedCredentials = [...new Set(fed.flatMap(variablesIn))].filter(isCredentialName);
+  /** One of them for each service, one without a service and one that the command sets. */
+  const fedKinds = new Map(fedCredentials.map(name => [isSet(name, set) ? 'set' : credentialOf(name).service ?? null, name] as const));
+  /** Whether some of them is foreign to a set of destinations, each set compared once. */
+  const fedAnswers = new Map<string, boolean>();
+  let isCut = false;
+  const sendsFed = (dests: readonly Destination[], judge: DestinationJudge): boolean => {
+    if (judge.none || fedCredentials.length === 0) return false;
+    const key = JSON.stringify(dests);
+    let answer = fedAnswers.get(key);
+    if (answer === undefined) {
+      const compare = (names: Iterable<string>): boolean => {
+        for (const name of names) {
+          if (judge.isForeign(name)) return true;
+          if (work && ++work.steps > (work.limit ?? Infinity)) { isCut = true; return false; }
+        }
+        return false;
+      };
+      answer = compare(fedKinds.values()) || (!judge.hostsOnly && compare(fedCredentials));
+      fedAnswers.set(key, answer);
+    }
+    return answer;
+  };
   statements.forEach((words, i) => {
     const cmd = words.find(w => w.role === 'command');
     if (!cmd) return;
@@ -1537,9 +2156,16 @@ export function credentialEgressForCommand(command: string): CredentialEgressRea
     if (!sink) return;
     const reading = readSinkArgv(sink, argWords);
     const dests: Destination[] = opaque || proxyEnv || reading.indirectUrl || reading.urls.length === 0
+      || argWords.some(w => canSplit(w, pre.names, set, SHORT_WITH_VALUE[sink]))
       ? [{ kind: 'unknown' }]
-      : reading.urls.map(u => destinationOf(wordText(u), pre.names));
-    const foreign = (credential: string | null): boolean => !sentOnlyToIssuer(credential, dests, assigned.names);
+      : reading.urls.map((u) => {
+        const d = destinationOf(wordText(u), pre.names);
+        // `_` stands for the file name.
+        return reading.uploads && d.kind !== 'unknown' && /^(?:.*\/)?$/s.test(d.path)
+          ? { ...d, path: `${d.path || '/'}${UNKNOWN_PART}`, pathRefs: [...d.pathRefs, '_'] } : d;
+      });
+    const judge = new DestinationJudge(dests, set, work, credentialOf);
+    const foreign = (credential: string | null): boolean => judge.isForeign(credential);
 
     for (const u of reading.urls) {
       // Record a URL-position finding for each credential reference whose
@@ -1557,6 +2183,7 @@ export function credentialEgressForCommand(command: string): CredentialEgressRea
       const producer = stdinCredentials(statements[i - 1]!, pre.names);
       if (producer.some(foreign)) record(sink, 'stdin');
     }
+    if (reading.readsStdin && !seen.has(`${sink}/stdin`) && sendsFed(dests, judge)) record(sink, 'stdin');
   });
-  return { outcome: 'resolved', findings };
+  return { outcome: 'resolved', findings, ...(isCut ? { leftOut: true as const } : {}) };
 }

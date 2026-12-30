@@ -43,11 +43,46 @@ export function placeOfHost(raw: string): Place {
   return /^\d+(?:\.\d+){3}$/.test(host) && LOCAL_V4_RE.test(host) ? 'local' : 'outside';
 }
 
-/** The part of a URL that holds user, host and port. The scheme may be missing. */
-function authorityOf(url: string): string {
-  const scheme = /^(?:[a-z][a-z0-9+.-]{0,32}:)?\/{1,3}/i.exec(url)?.[0] ?? '';
-  return /^[^/?#]*/.exec(url.slice(scheme.length))![0];
+/** Suffixes that are reserved for names on a private network, and `<name>.<namespace>.svc` of a cluster. */
+const PRIVATE_NAME_RE = /\.(?:internal|local|localhost|test|home\.arpa)$|^[^.]+\.[^.]+\.svc$/;
+/** The parts of the unique local range in which vendors document metadata services. */
+const METADATA_V6_RE = /^(?:fd00:(?:ec2|c1|42|a9fe)|fd20:ce):/;
+const HOST_LABELS_RE = /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/;
+/** A decimal number up to 255, as a dotted quad writes it. */
+const OCTET = '(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)';
+const DOTTED_QUAD_RE = new RegExp(`^${OCTET}(?:\\.${OCTET}){3}$`);
+
+/**
+ * True for a host that is reserved for a private network or by default resolves
+ * in one: loopback, `0.0.0.0`, a private address, a name under a reserved private
+ * suffix, a service in a cluster namespace, or a name of one label. Stricter
+ * than `placeOfHost`: an address counts only as a plain dotted quad or as IPv6.
+ * Link-local addresses and metadata services do not count.
+ */
+export function isPrivateHost(raw: string): boolean {
+  const host = raw.toLowerCase();
+  if (host.length > MAX_HOST) return false;
+  if (host.startsWith('[')) {
+    try {
+      const v6 = new URL(`http://${host}/`).hostname.slice(1, -1);
+      if (v6 === '::1') return true;
+      return /^f[cd][0-9a-f]{2}:/.test(v6) && !METADATA_V6_RE.test(v6);
+    } catch { return false; }
+  }
+  if (DOTTED_QUAD_RE.test(host)) return LOCAL_V4_RE.test(host);
+  if (!HOST_LABELS_RE.test(host) || /^(?:metadata|instance-data)(?:\.|$)/.test(host)) return false;
+  if (host.includes('.')) return PRIVATE_NAME_RE.test(host);
+  return /[a-z]/.test(host) && !/^0x[0-9a-f]*$/.test(host);              // a number in hex is an address
 }
+
+/** The part of a URL that holds user, host and port, and the path after it. The scheme may be missing. */
+export function splitAddress(url: string): { authority: string; path: string } {
+  const scheme = /^(?:[a-z][a-z0-9+.-]{0,32}:)?\/{1,3}/i.exec(url)?.[0] ?? '';
+  const rest = url.slice(scheme.length);
+  const authority = /^[^/?#]*/.exec(rest)![0];
+  return { authority, path: /^[^?#]*/.exec(rest.slice(authority.length))![0] };
+}
+const authorityOf = (url: string): string => splitAddress(url).authority;
 
 /** The host of a URL as a client reads it: as written, without user and port.
  *  Null when it cannot be told. */

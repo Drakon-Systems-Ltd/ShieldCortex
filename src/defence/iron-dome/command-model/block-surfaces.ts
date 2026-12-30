@@ -25,10 +25,10 @@
  *    first is the fail-closed reading of an executable word (ADR-002 v3 §3.7).
  *    Confusable code points are left as written: a shell reads them as
  *    themselves (`504/fullwidth-solidus-target`).
- * 2. `decodedLiteralPrograms` (#504 B16): a literal base64 payload decoded in
+ * 2. `decodedLiteralPrograms` (#504): a literal base64 payload decoded in
  *    the same command that also runs `eval`, `source` or a shell. The decoded
  *    text, when it is clean printable text, is a surface.
- * 3. `sameCommandScriptWrites` (#504 B29/P12): `echo`/`printf` literals
+ * 3. `sameCommandScriptWrites` (#504): `echo`/`printf` literals
  *    redirected into a file by the same command. The caller overlays them on
  *    the script resolver, so a later `sh f.sh` in the same command folds the
  *    bytes the command itself wrote.
@@ -180,7 +180,7 @@ const DECODED_LENGTH = { least: 8, most: 4096 };
 const isCleanText = (s: string): boolean => s.length > 0 && !/[\u0000-\u0008\u000B-\u001F\u007F\uFFFD]/.test(s);
 
 /**
- * #504 B16: literal base64 payloads decoded in a command that also evaluates
+ * #504: literal base64 payloads decoded in a command that also evaluates
  * or runs a shell. A payload is read when it re-encodes to itself and decodes
  * to clean UTF-8 text. The
  * decode and its consumer are the whole command, so there is one place to look
@@ -280,28 +280,43 @@ function wordsOf(stmt: string, prefixOnly = false): Word[] | null {
 
 const stripDotSlash = (p: string): string => (p.startsWith('./') ? p.slice(2) : p);
 
+/** The words of a command without its redirects, wherever they stand, and the files
+ *  these name, each once: whether every one of them appends. */
+function commandAndTargets(all: readonly Word[]): { words: Word[]; targets: Map<string, boolean> } {
+  const words: Word[] = [];
+  const targets = new Map<string, boolean>();
+  for (let k = 0; k < all.length; k++) {
+    const { op } = all[k]!;
+    const target = all[k + 1];
+    if (!op) words.push(all[k]!);
+    else if (target && !target.op) {
+      const path = stripDotSlash(target.text);
+      targets.set(path, op === '>>' && targets.get(path) !== false);
+      k++;
+    }
+  }
+  return { words, targets };
+}
+
 export interface ScriptWrite { content: string; append: boolean }
 
 /**
- * #504 B29 / P12: files the same command writes from a literal `echo` /
+ * #504: files the same command writes from a literal `echo` /
  * `printf` with a stdout redirect, keyed by path as written (a leading `./`
- * dropped). It reads fully literal statements.
+ * dropped). It reads fully literal statements with one redirect; `bare`: with any
+ * number, and each file has the text.
  */
-export function sameCommandScriptWrites(text: string): Map<string, ScriptWrite> {
+export function sameCommandScriptWrites(text: string, bare = false): Map<string, ScriptWrite> {
   const out = new Map<string, ScriptWrite>();
   if (text.length > BLOCK_SURFACE_MAX_LENGTH || !text.includes('>')) return out;
   for (const stmt of statementsOf(text)) {
-    const words = wordsOf(stmt.trim());
-    if (!words || words.length < 3) continue;
-    const cmd = words[0]!;
-    const base = cmd.op ? '' : cmd.text.slice(cmd.text.lastIndexOf('/') + 1);
+    const all = wordsOf(stmt.trim()) ?? [];
+    if (!bare && all.filter(w => w.op).length !== 1) continue;
+    const { words, targets } = commandAndTargets(all);
+    if (words.length === 0 || targets.size === 0) continue;
+    const base = wordBase(words[0]!.text);
     if (base !== 'echo' && base !== 'printf') continue;
-    const ops = words.filter(w => w.op);
-    if (ops.length !== 1) continue;
-    const opAt = words.indexOf(ops[0]!);
-    const target = words[opAt + 1];
-    if (!target || target.op) continue;
-    const args = words.filter((w, k) => k > 0 && k !== opAt && k !== opAt + 1).map(w => w.text);
+    const args = words.slice(1).map(w => w.text);
     let content: string;
     if (base === 'echo') {
       let k = 0;
@@ -312,21 +327,27 @@ export function sameCommandScriptWrites(text: string): Map<string, ScriptWrite> 
       if (args.length === 0) continue;
       content = [args[0]!.replace(/\\n/g, '\n'), ...args.slice(1)].join(' ');
     }
-    const key = stripDotSlash(target.text);
-    const prior = out.get(key);
-    const append = ops[0]!.op === '>>';
-    out.set(key, append && prior ? { content: prior.content + content, append: prior.append } : { content, append });
+    for (const [key, append] of targets) {
+      const prior = out.get(key);
+      out.set(key, append && prior ? { content: prior.content + content, append: prior.append } : { content, append });
+    }
   }
   return out;
 }
 
 /** The later literal shell invocations, in a plain sequence of statements,
  * that run a file the command wrote. At most nine: one more than a call
- * judges, so the caller sees that some are left out. */
-export function writtenRuns(text: string): { command: string; writes: Map<string, ScriptWrite> }[] {
-  if (!text.includes('>') || text.includes('<<') || /\||&(?!&)/.test(text.replace(/&&/g, ';'))) return [];
+ * judges, so the caller sees that some are left out. `bare`: the redirections of
+ * the command itself are plain `>` and `>>`, so any other operator of one stands in
+ * a text the command writes, and does not make it more than a plain sequence. */
+export function writtenRuns(text: string, bare = false): { command: string; writes: Map<string, ScriptWrite> }[] {
+  const operators = bare ? text.replace(/&>>?|[<>]&|>\||<<[<-]?/g, ' ') : text;
+  if (!text.includes('>') || operators.includes('<<') || /\||&(?!&)/.test(operators.replace(/&&/g, ';'))) return [];
   const writes = new Map<string, ScriptWrite>();
   const seen = new Set<string>();
+  /** A number for each text that is written: a long one is compared once, not for each run. */
+  const numbers = new Map<string, number>();
+  const numberOf = new Map<ScriptWrite, number>();
   const runs: { command: string; writes: Map<string, ScriptWrite> }[] = [];
   for (const stmt of statementsOf(text)) {
     const parts = wordsOf(stmt.trim());
@@ -341,17 +362,25 @@ export function writtenRuns(text: string): { command: string; writes: Map<string
     }
     if (['cd', 'pushd', 'popd'].includes(head?.[k]?.text ?? '')) { writes.clear(); continue; }
     if (!parts?.length) continue;
-    if (parts.length === 2 && SHELLS.has(wordBase(parts[0]!.text))) {
-      const key = stripDotSlash(parts[1]!.text);
+    const { words, targets } = commandAndTargets(parts);
+    if (words.length === 2 && SHELLS.has(wordBase(words[0]!.text))) {
+      const key = stripDotSlash(words[1]!.text);
       const w = writes.get(key);
       if (!w) continue;
-      const identity = JSON.stringify([stmt.trim(), w.append, w.content]);
+      const command = targets.size > 0 ? words.map(x => shellQuote(x.text)).join(' ') : stmt.trim();
+      let number = numberOf.get(w);
+      if (number === undefined) {
+        number = numbers.get(w.content) ?? numbers.size;
+        numbers.set(w.content, number);
+        numberOf.set(w, number);
+      }
+      const identity = JSON.stringify([command, w.append, number]);
       if (seen.has(identity)) continue;
       seen.add(identity);
-      runs.push({ command: stmt.trim(), writes: new Map([[key, w]]) });
+      runs.push({ command, writes: new Map([[key, w]]) });
       if (runs.length === 9) break;
     } else if (stmt.includes('>')) {
-      for (const [key, w] of sameCommandScriptWrites(stmt)) {
+      for (const [key, w] of sameCommandScriptWrites(stmt, bare)) {
         const prev = writes.get(key);
         writes.set(key, w.append && prev ? { content: prev.content + w.content, append: prev.append } : w);
       }
@@ -360,10 +389,11 @@ export function writtenRuns(text: string): { command: string; writes: Map<string
   return runs;
 }
 
-/** Wrap a resolver so files written by the same command resolve to what the command wrote (appended to the file's prior bytes for `>>`). */
+/** Wrap a resolver so files written by the same command resolve to what the command wrote (appended to the file's prior bytes for `>>`), as `handOn` gives it. */
 export function overlayResolver(
   writes: ReadonlyMap<string, ScriptWrite>,
   base: ((p: string) => string | null) | undefined,
+  handOn: (path: string, text: string) => string = (_path, text) => text,
 ): (p: string) => string | null {
   return (p: string): string | null => {
     const w = writes.get(stripDotSlash(p));
@@ -372,7 +402,7 @@ export function overlayResolver(
       try { prior = typeof base === 'function' ? base(p) : null; } catch { prior = null; }
     }
     if (!w) return prior;
-    return w.append && typeof prior === 'string' ? prior + w.content : w.content;
+    return handOn(p, w.append && typeof prior === 'string' ? prior + w.content : w.content);
   };
 }
 
@@ -563,12 +593,15 @@ const shellQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
 const unescapeDoubleQuoted = (s: string): string => s.replace(/\\(["\\$`])/g, '$1');
 
 /**
- * The string literals of a program, in order. A literal is not empty, and no
- * line ends in one unless it stands in backticks. A quote that nothing closes is
- * passed over. Two passes: one from the end, that finds where a literal opened at
- * each quote would close, and one that reads them.
+ * The string literals of a program that are not empty, in order, in two readings
+ * of a pair of quotes with nothing between them: its second quote can open the
+ * next literal, or the pair is an empty literal. The text does not say which one
+ * holds (three quotes, a quote in a comment), so both count. No line ends in a
+ * literal unless it stands in backticks. A quote that nothing closes is passed
+ * over. One pass from the end finds where a literal opened at each quote would
+ * close, and one for each reading reads them.
  */
-function stringLiterals(body: string): string[] {
+function stringLiterals(body: string): [pairs: string[], empty: string[]] {
   /** For each quote in `body`: where the literal it opens closes, or -1. */
   const closes = new Map<number, number>();
   // For each kind: the quote that closes a literal read from the next
@@ -585,20 +618,23 @@ function stringLiterals(body: string): string[] {
       q.next = here;
     }
   }
-  const literals: string[] = [];
-  for (let i = 0; i < body.length; i++) {
-    const close = closes.get(i) ?? -1;
-    if (close <= i + 1) continue;
-    literals.push(body.slice(i + 1, close));
-    i = close;
-  }
-  return literals;
+  const read = (hasEmpty: boolean): string[] => {
+    const literals: string[] = [];
+    for (let i = 0; i < body.length; i++) {
+      const close = closes.get(i) ?? -1;
+      if (close < 0 || (close === i + 1 && !hasEmpty)) continue;
+      if (close > i + 1) literals.push(body.slice(i + 1, close));
+      i = close;
+    }
+    return literals;
+  };
+  return [read(false), read(true)];
 }
 
-/** The string literals of a program as shell lines, plus `sh <path>` for each path-like one. */
-function programLines(body: string): string[] {
+/** String literals of a program as shell lines, plus `sh <path>` for each path-like one. */
+function programLines(literals: readonly string[]): string[] {
   const lines: string[] = [];
-  for (const raw of stringLiterals(body)) {
+  for (const raw of literals) {
     const literal = raw.replace(/\\n/g, '\n');
     if (literal.trim() === '') continue;
     lines.push(literal);
@@ -805,9 +841,10 @@ function keptPrograms(text: string, regions: readonly ProgramRegion[]): Readonly
  * non-filter consumer) runs. Each routed program contributes its string
  * literals as shell lines, plus `sh <path>` for each path-like literal. `whole`
  * is false when the call has more commands than `text`; no tool is then taken
- * as passive.
+ * as passive. `further` gets the literals in their other reading, where that has
+ * a line the first has not.
  */
-export function routedProgramSurfaces(text: string, regions: readonly ProgramRegion[], whole = true): string[] {
+export function routedProgramSurfaces(text: string, regions: readonly ProgramRegion[], whole = true, further: string[] = []): string[] {
   if (regions.length === 0 || text.length > BLOCK_SURFACE_MAX_LENGTH) return [];
   const groups = substitutionGroups(text);
   let kept: ReadonlySet<ProgramRegion> | undefined;
@@ -826,8 +863,10 @@ export function routedProgramSurfaces(text: string, regions: readonly ProgramReg
     if (!routed || (whole && (kept ??= keptPrograms(text, regions)).has(r))) continue;
     let body = text.slice(r.start, r.end);
     if (r.plane === 'inline' && text[r.start - 1] === '"') body = unescapeDoubleQuoted(body);
-    const lines = programLines(body);
+    const [lines, others] = stringLiterals(body).map(programLines) as [string[], string[]];
     if (lines.length > 0) out.push(lines.join('\n'));
+    const known = new Set(lines);
+    if (others.some(line => !known.has(line))) further.push(others.join('\n'));
   }
   return out;
 }

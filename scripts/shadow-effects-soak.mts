@@ -14,7 +14,7 @@
  * shapes and reports the #1065 Phase 3 enforcing reading
  * (`credentialEgressForCommand`) of each.
  *
- * CI regenerates this report and diffs it against the committed copy (#1264),
+ * CI regenerates this report and diffs it against the committed copy,
  * so the numbers cannot silently go stale.
  *
  * Not run: any Daybreak held-out set. None exists.
@@ -104,7 +104,7 @@ lines.push('| Probe | Enforcing reading |', '|---|---|');
 for (const p of probeLines) lines.push(`| ${p.label}: \`${p.cmd.replace(/\|/g, '\\|')}\` | ${p.enforcing} |`);
 lines.push('', '## Not run', '');
 lines.push('- **Daybreak held-out set: not run. No Daybreak held-out set exists.** Parity here is measured only on the in-repo frozen and precision corpora, which the mapper was developed against.');
-lines.push('- No live traffic, no production caller, no enforcement path was exercised.', '');
+lines.push('- No live hook, plugin or traffic was used. The script calls the Guard functions directly.', '');
 const report = lines.join('\n');
 
 const i = process.argv.indexOf('--out');

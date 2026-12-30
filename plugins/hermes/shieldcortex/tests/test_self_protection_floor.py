@@ -92,6 +92,18 @@ class SelfProtectionFloor(unittest.TestCase):
         self.assertIsNone(action_guard_decision(v, enforce=False, fallback_dangerous=True))
         self.assertFalse(fallback_self_protection_match("ls -la"))
 
+    def test_own_uninstall_commands_are_on_the_outage_floor(self):
+        name, word = "shield" + "cortex", "un" + "install"
+        groups = ("", "setup ", "install ", "openclaw ", "clawdbot ", "hermes ", "service ")
+        for cmd in [f"{n} {g}{word}{tail}" for g in groups for tail in ("", " --confirm", " --help")
+                    for n in (name, f"npx -y {name}@latest", f"node /x/{name}/dist/index.js", f'node "$(which {name})"')]:
+            self.assertTrue(fallback_self_protection_match(cmd), cmd)
+            self.assertTrue(fallback_dangerous_match(cmd), cmd)
+        for cmd in (f"{name} codex {word}", f"{name} copilot {word}", f"{name} openclaw skill {word}",
+                    f"{name} setup", f"{name} service status", f"{name} setup/{word}.ts"):
+            self.assertFalse(fallback_self_protection_match(cmd), cmd)
+            self.assertFalse(fallback_dangerous_match(cmd), cmd)
+
     def test_posture_shell_glue_advisory_outage_policy(self):
         """#943 review B2: a redirection glued to the target and a
         backslash-newline before `posture` or the target still reach the

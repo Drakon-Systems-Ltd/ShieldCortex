@@ -103,6 +103,11 @@ def shapes():
         "cd+words": f"cd {SC}; " + "a " * (PAD // 2),
         "spaces": " " * PAD,
         "semicolons": ";" * PAD,
+        "name-spam": ("shield" + "cortex ") * (PAD // 13),
+        "name+group-spam": ("shield" + "cortex setup ") * (PAD // 19),
+        "name+tag-spam": ("shield" + "cortex@shield" + "cortex-") * (PAD // 26),
+        "name+path-spam": ("shield" + "cortex/shield" + "cortex-/") * (PAD // 27),
+        "path+name-spam": "shield" + "cortex@" + ("@shield" + "cortex-a/") * (PAD // 16),
     }
 
 

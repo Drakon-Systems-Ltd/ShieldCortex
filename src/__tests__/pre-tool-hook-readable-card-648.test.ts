@@ -722,6 +722,39 @@ describe('#648 — readable approval card through the real Claude Code hook', ()
     expectNoR5Secret(raw, secret);
   });
 
+  describe('a call with a name on the record only', () => {
+    const PUSH = 'git push --for' + 'ce origin main';
+    const TEARDOWN = 'terra' + 'form des' + 'troy -auto-approve';
+    const WHY = 'destroys a database, cluster or cloud resource; pushes to a remote branch (may overwrite history)';
+    const NAMES = ['destroy-data-or-infra', 'git-force-push'];
+    const pending = (): string[][] => (JSON.parse(readFileSync(join(home, '.shieldcortex', 'approvals', 'approvals.json'), 'utf8')) as { records: Array<{ signals: string[] }> }).records.map((r) => r.signals);
+
+    it.each([`>log ${PUSH}; ${TEARDOWN}`, `${TEARDOWN}; >log ${PUSH}`])('every prompt names both finds: %s', (command) => {
+      writeConfig({ openclaw: true });
+      expect(runHook({ command }).decision).toBe('ask');
+      const [got] = cards();
+      expect(got.card.description).toContain(WHY.split('; ')[0]);
+      expect(got.card.description).toContain(WHY.split('; ')[1]);
+      expect(got.notification).toMatchObject({ signals: [NAMES[0]], extraSignals: [NAMES[1]], card: { reason: WHY } });
+      expect(pending()).toEqual([NAMES]);
+
+      writeConfig({ webhookUrl: 'http://fake-webhook.invalid/hook' });
+      expect(runHook({ command }).decision).toBe('ask');
+      const body = JSON.parse(lines(webhookEvidence)[0]) as { text: string; signals: string[]; card: { why: string; text: string } };
+      expect(body.card.why).toBe(WHY);
+      expect(body.card.text).toContain(WHY);
+      expect(body.text).toContain(`Tripped:   ${NAMES.join(', ')}\n`);
+      expect(body.signals).toEqual([NAMES[0]]);
+    }, 60_000);
+
+    it('a call without one is listed with its signals', () => {
+      writeConfig({ openclaw: true });
+      expect(runHook({ command: `${PUSH}; ${TEARDOWN}` }).decision).toBe('ask');
+      expect('extraSignals' in cards()[0].notification).toBe(false);
+      expect(pending()).toEqual([[...NAMES].reverse()]);
+    });
+  });
+
   it.each(R5_ROWS)('#815 A review r5: %s never reaches the webhook card (held approval)', (_row, command, secret, what) => {
     scratchRepo(ORDINARY_ORIGIN);
     writeConfig({ webhookUrl: 'http://fake-webhook.invalid/hook' });

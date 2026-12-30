@@ -13,6 +13,8 @@
  * the caller's budget, and once that is spent the answer is "may run".
  */
 
+import type { RedirectionNotes } from './redirection-order.js';
+
 /** An open command list: the text itself, `(…)`, `$(…)`, `<(…)`, `>(…)`, or an expanded here-document. */
 export interface ShellPlace {
   kind: 'text' | 'group' | 'substitution' | 'input' | 'output' | 'document';
@@ -59,7 +61,12 @@ export interface HereDocument {
 
 export interface TextSpan { start: number; end: number; }
 
-export interface ShellTrail { places: ShellPlace[]; documents: HereDocument[]; }
+export interface ShellTrail {
+  places: ShellPlace[];
+  documents: HereDocument[];
+  /** Set when the places of redirections are wanted. */
+  redirections?: RedirectionNotes;
+}
 
 export interface TrailReader {
   /** The command and its arguments, wrappers and assignments aside. */

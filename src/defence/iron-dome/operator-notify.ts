@@ -44,7 +44,7 @@
  *     not a rung of it.
  */
 
-import { withholdSecretCardLine, type ApprovalCardSummary } from './approval-card.js';
+import { fitReasons, withholdSecretCardLine, type ApprovalCardSummary } from './approval-card.js';
 
 /**
  * What actually happened to the held call, from the operator's point of view.
@@ -118,6 +118,9 @@ export interface OperatorNotification {
   command: string;
   /** Signals from the guard verdict — "what tripped". */
   signals: string[];
+  /** Rule names the guard found and keeps on its record only. Shown behind
+   *  `signals` (`foundNames`); absent when there are none. */
+  extraSignals?: string[];
   /** Guard tier (dangerous/sensitive/...). Catastrophic never reaches here —
    *  it hard-blocks before any approval flow exists (approval-broker.ts). */
   severity: string;
@@ -395,6 +398,8 @@ export interface RequestOperatorApprovalInput {
   tool: string;
   command: string;
   signals: string[];
+  /** See `OperatorNotification.extraSignals`. */
+  extraSignals?: string[];
   severity: string;
   reason: string;
   judge?: NotificationJudgeSummary | null;
@@ -486,7 +491,9 @@ function boundedCard(card: unknown): ApprovalCardSummary | undefined {
     ? truncate(withholdSecretCardLine(v).replace(/\s+/g, ' ').trim(), 300)
     : undefined);
   const action = line(c.action);
-  const reason = line(c.reason);
+  // Whole reasons, and `…` as one of its own for those without room.
+  const all = typeof c.reason === 'string' ? withholdSecretCardLine(c.reason).replace(/\s+/g, ' ').trim() : '';
+  const reason = all.length > 300 ? fitReasons(all, 300) : all;
   const who = line(c.who);
   return action && reason && who ? { action, reason, who } : undefined;
 }
@@ -516,6 +523,7 @@ function buildNotification(input: RequestOperatorApprovalInput): OperatorNotific
       ? `shieldcortex approve --denial ${denialTarget}   (authorises a RETRY — the blocked call is already gone)`
       : `shieldcortex approve ${shortHash}${attemptArg}   |   shieldcortex deny ${shortHash}${attemptArg}`,
   };
+  if (Array.isArray(input.extraSignals) && input.extraSignals.length > 0) notification.extraSignals = [...input.extraSignals];
   if (!denied && attemptId) notification.attemptId = attemptId;
   if (!denied) {
     const card = boundedCard(input.card);
@@ -871,6 +879,12 @@ export function formatActionGuardOutcomeNotification(n: ActionGuardOutcomeNotifi
   return truncate(lines.join('\n'), 4_000);
 }
 
+/** Every name the guard found: those in `signals`, then those only on its record. */
+export function foundNames(n: { signals: string[]; extraSignals?: string[] }): string[] {
+  const extra = Array.isArray(n.extraSignals) ? n.extraSignals : [];
+  return [...n.signals, ...extra.filter((s) => !n.signals.includes(s))];
+}
+
 /** Human-readable rendering, used by channels that send plain text (webhook
  *  bodies, gateway chat messages). Channels are free to build their own
  *  richer presentation (inline buttons, etc.) from the structured
@@ -900,7 +914,7 @@ export function formatOperatorNotification(n: AnyOperatorNotification): string {
   lines.push(
     `Tool:      ${n.tool}`,
     `Command:   ${n.command}`,
-    `Tripped:   ${n.signals.join(', ') || 'none'}`,
+    `Tripped:   ${foundNames(n).join(', ') || 'none'}`,
     `Tier:      ${n.severity}`,
     `Reason:    ${n.reason}`,
   );

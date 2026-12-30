@@ -1,5 +1,5 @@
 /**
- * #1065 Phase 3 / #1276: the work grows in step with the input: for a shell's
+ * #1065 Phase 3: the work grows in step with the input: for a shell's
  * option words, the trailing digits of a credential name, the option words after
  * `xargs`, the string literals of a program, the programs of a call and the search for
  * decoded literals.

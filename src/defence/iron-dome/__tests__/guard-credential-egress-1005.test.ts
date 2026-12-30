@@ -294,7 +294,7 @@ describe('#1005 — the other consumers of SENSITIVE_PATH_RE', () => {
 // tripwire fires on a NEW super-linear cost, not on the inherited one.
 
 // The guard's own clock stands still here, so its time limits do not change the
-// verdict on a slow machine; `ms` is real time (#1276).
+// verdict on a slow machine; `ms` is real time.
 function timeOnce(command: string): { ms: number; decision: string; signals: string[] } {
   const guardNow = seam.now;
   seam.now = () => 0;

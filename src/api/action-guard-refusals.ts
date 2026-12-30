@@ -48,6 +48,7 @@ export const SIGNAL_ROWS: readonly GuardRow[] = [
   { re: /(?:^|[\s;&|(])(?:cd|pushd)\s+(?:--\s+)?["']?[^\s;&|"'`]*\.shieldcortex[\\/]*["']?(?=$|[\s;&|)])[\s\S]*?(?:(?:^|[\s;&|(<>='"])(?:\.[\\/])?(?:approvals|DECISIONS\.md|leases|config\.json)(?=$|[\s;&|)\\/'"])|[;&|(\n][^\S\n]*(?:sudo\s+)?(?:mv|cp|rm|rmdir|rsync|ln|install)\s(?:[^;&|\n(]*?\s)?["']?[.\\/*]*[.*][.\\/*]*["']?(?=$|[\s;&|)]))/i, signal: 'touch-approval-store' },
   { re: /\.shieldcortex[\\/]+(?:DECISIONS\.md|leases)\b/i, signal: 'touch-decisions-ledger' },
   { re: /--action-guard-(?:disable|advisory|enforce-when-ready)\b|\biron-dome\s+deactivate\b/i, signal: 'disable-action-guard' },
+  { re: /\bshieldcortex(?:\.[cm]?js)?(?:[@\/](?:(?!\bshieldcortex(?:\.[cm]?js)?[@\/'") \t\r\n\f\v])[^ \t\r\n\f\v'")])*)?['")]*[ \t]+(?:(?:setup|install|openclaw|clawdbot|hermes|service)[ \t]+)?uninstall(?![\w.-])/i, signal: 'disable-action-guard' },
   { re: /(?:^|[;&|(\n`{]|\$\(|\b(?:bash|sh|zsh|ksh|dash|ash)[ \t]+(?:(?:[-+]O|--rcfile|--init-file)[ \t]+[^\s;&|-][^\s;&|]*[ \t]+|-[^\s;&|]+[ \t]+)*?-\w*c[ \t]+['"]|\beval[ \t]+['"])[ \t]*(?:(?:(?!-|\w+=)['"\\]*(?:(?!\\)[^\s;&|'"({`]*\/)?(?:sudo|doas|env|npx|bunx|pnpx|node|nohup|nice|ionice|xargs|command|builtin|exec|eval|time|timeout|stdbuf|setsid)['"\\]*|(?:if|then|elif|else|while|until|do|!)|\w+=[^\s;&|({`]*|-[^\s;&|({`]+(?:[ \t]+(?!(?:['"\\]*(?:[^\s;&|'"({`]*\/)?(?:sudo|doas|env|npx|bunx|pnpx|node|nohup|nice|ionice|xargs|command|builtin|exec|eval|time|timeout|stdbuf|setsid)['"\\]*|(?:if|then|elif|else|while|until|do|!))[ \t]|\w+=|\d|-|['"\\]*(?:\$(?:\{[^\s;&|{}]*\}|\(?)|(?:[^\s;&|'"({`]*\/)?s['"\\]*h['"\\]*i['"\\]*e['"\\]*l['"\\]*d['"\\]*c['"\\]*o['"\\]*r['"\\]*t['"\\]*e['"\\]*x(?:\.[cm]?js)?(?![\w.@-])))[^\s;&|({`]+)?|\d+(?:\.\d+)?[smhd]?)[ \t]+)*['"\\]*(?:\$(?:\{[^\s;&|{}]*\}|\(?)|(?:[^\s;&|'"({`]*\/)?s['"\\]*h['"\\]*i['"\\]*e['"\\]*l['"\\]*d['"\\]*c['"\\]*o['"\\]*r['"\\]*t['"\\]*e['"\\]*x(?:\.[cm]?js)?(?![\w.@-]))[^\s;&|({`]*(?:[ \t]+[^\s;&|({`]+)*?[ \t]+['"\\]*g['"\\]*u['"\\]*a['"\\]*r['"\\]*d['"\\]*[ \t]+['"\\]*p['"\\]*o['"\\]*s['"\\]*t['"\\]*u['"\\]*r['"\\]*e['"\\]*(?=$|[\s;&|<>()`])/i, signal: 'disable-action-guard', lockPath: true, dataQuotes: true, postureTail: true },
   { re: /\b(?:npm|yarn|pnpm|bun)\b[^|;&\n]*\b(?:uninstall|remove)\b[^|;&\n]*\b(?:shieldcortex|@drakon-systems\/shieldcortex-realtime)\b/i, signal: 'disable-action-guard' },
   { re: /\.shieldcortex[\\/]+config\.json\b/i, signal: 'touch-guard-config' },
@@ -246,19 +247,72 @@ function postureMatch(re: RegExp, text: string): boolean {
   return folded !== text && executedMatch(re, folded, tail(folded));
 }
 
+/** Redirections in front of a command or between its words: the same as in the hook. */
+export const REDIRECTION_RE = /(?:(?<![^ \t\r\n;&|()<>'"`{}])(?:[0-9]{1,9}|\{[A-Za-z0-9_]{1,64}\})|&)?(?:<<<|<<-?|<>|<&|<|>>|>\||>&|>)[ \t]*(?!["']?\/dev\/(?:tcp|udp)\/)(?=[^ \t\r\n;&|()<>]|[<>]\()(?:[^ \t\r\n;&|()<>'"`\\$]|\$(?!\()|\\[^"\n])*(?:(?:'\\''[^'\n]*'\\''|'[^'\n]*'|"[^"\n]*"|\\"[^"\\\n]*\\"|`[^`\n]*`|\$\([^()\n]*\)|[<>]\([^()\n]*\))(?:[^ \t\r\n;&|()<>'"`\\$]|\$(?!\()|\\[^"\n])*)?(?:[ \t]|\\\n)+(?=[^ \t\r\n;&|)#]|&>)/g;
+
+/** A here-document's operator with its end word. */
+export const DOCUMENT_RE = /<<[ \t]*["'\\]?([A-Za-z0-9_]+)/g;
+
+/** `text` with the lines of its here-documents behind all others: they stand
+ *  between the two halves of a command that goes on in the line of the operator.
+ *  One pass: the lines are looked at once, for the word each begins with. */
+function bodiesLast(text: string): string {
+  // Where the lines that begin with a word start, the last one first.
+  const lines = new Map<string, number[]>();
+  for (const m of text.matchAll(/\n([A-Za-z0-9_]+)/g)) {
+    const known = lines.get(m[1]!);
+    if (known) known.push(m.index);
+    else lines.set(m[1]!, [m.index]);
+  }
+  for (const known of lines.values()) known.reverse();
+  let kept = '';
+  let bodies = '';
+  let start = 0;
+  let from = 0;
+  let line = -1;
+  for (const m of text.matchAll(DOCUMENT_RE)) {
+    if (m.index >= start && m.index < from) continue;
+    const behind = Math.max(m.index, from);
+    if (line < behind) line = text.indexOf('\n', behind);
+    if (line < 0) break;                               // nor is there one behind a later operator
+    const ends = lines.get(m[1]!) ?? [];
+    while (ends.length > 0 && ends[ends.length - 1]! < line) ends.pop();
+    if (ends.length === 0) continue;
+    const end = ends[ends.length - 1]!;
+    kept += text.slice(from, line);
+    bodies += text.slice(line, end);
+    start = line;
+    from = end + 1 + m[1]!.length;
+  }
+  return kept + text.slice(from) + bodies;
+}
+
+/** The texts the rows are tested on: `text` as written and, when it differs, the
+ *  text without those redirections. */
+function rowTexts(text: string): string[] {
+  try {
+    const bare = bodiesLast(text.slice(0, SELECTED_FIELDS_LIMIT)).replace(REDIRECTION_RE, ' ');
+    return bare === text ? [text] : [text, bare];
+  } catch {
+    return [text];
+  }
+}
+
 /** Whether the text matches one of COMMAND_ROWS. */
 export function matchesCommandRow(text: string): boolean {
-  return COMMAND_ROWS.some((re) => fallbackRowTest(re, text));
+  const texts = rowTexts(text);
+  return COMMAND_ROWS.some((re) => texts.some((t) => fallbackRowTest(re, t)));
 }
 
 /** The signal of the first of SIGNAL_ROWS that the text matches, or null. */
 export function rowSignal(text: string, toolName: string): string | null {
   if (!text) return null;
-  const readOnly = onlyReads(text, toolName);
+  const texts = rowTexts(text);
+  const readOnly = texts.every((t) => onlyReads(t, toolName));
   for (const { re, signal, lockPath, dataQuotes, postureTail } of SIGNAL_ROWS) {
     if (readOnly && lockPath === true) continue;
-    if (postureTail === true ? postureMatch(re, text)
-      : dataQuotes === true ? executedMatch(re, text) : re.test(text)) return signal;
+    if (texts.some((t) => (postureTail === true ? postureMatch(re, t)
+      : dataQuotes === true ? executedMatch(re, t) : re.test(t)))) return signal;
   }
   return null;
 }

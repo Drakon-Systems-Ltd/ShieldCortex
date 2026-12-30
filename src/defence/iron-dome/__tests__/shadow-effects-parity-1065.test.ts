@@ -87,7 +87,7 @@ describe('#1065 Phase 2 PR 1 — the env-secret-to-url rows', () => {
   });
 
   // This row is carded by the separate #1065 Phase 3 ENFORCING reading
-  // (`credentialEgressForCommand`). The shadow record still never feeds the
+  // (`credentialEgressForCommand`). The shadow record never feeds the
   // verdict: with the option on, every verdict field equals the option-off
   // verdict, which is the Phase 3 approval card.
   it('the verdict is the Phase 3 card, identical with the option on and off (the record is never read back)', () => {

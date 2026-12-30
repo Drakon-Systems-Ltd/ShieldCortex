@@ -46,7 +46,7 @@ describe('normaliseCommandText (#504)', () => {
   });
 });
 
-describe('decodedLiteralPrograms (#504 B16)', () => {
+describe('decodedLiteralPrograms (#504)', () => {
   const b64 = Buffer.from(WIPE).toString('base64');
   it('decodes a literal payload when the command also evaluates', () => {
     expect(decodedLiteralPrograms(`x=$(echo ${b64} | base64 -d); eval "$x"`)).toEqual([WIPE]);
@@ -69,7 +69,7 @@ describe('decodedLiteralPrograms: control', () => {
   });
 });
 
-describe('sameCommandScriptWrites / overlayResolver (#504 B29)', () => {
+describe('sameCommandScriptWrites / overlayResolver (#504)', () => {
   it('reads literal echo/printf writes, keyed without ./', () => {
     const w = sameCommandScriptWrites(`echo '${WIPE}' > ./a.sh && printf 'x\\n' >> a.sh; echo -n hi > b.sh`);
     expect(w.get('a.sh')).toEqual({ content: `${WIPE}\nx\n`, append: false });
@@ -155,6 +155,43 @@ describe('every recognised literal of a program is read', () => {
   });
 });
 
+describe('a pair of quotes is read as an empty literal too', () => {
+  /** The lines of the first reading, and those of the other one where it has more. */
+  const both = (body: string): string[][] => {
+    const text = `python3 <<'PY' | sh\n${body}\nPY`;
+    const start = text.indexOf(body);
+    const further: string[] = [];
+    const first = routedProgramSurfaces(text, [{ start, end: start + body.length, plane: 'heredoc' }], true, further);
+    return [first, further].map(l => l.flatMap(x => x.split('\n')));
+  };
+  it.each<[string, string, string[]]>([
+    ['an empty one before a full one', `f("", "a"); f('', 'b'); f(\`\`, \`c\`)`, ['a', 'b', 'c']],
+    ['several empty ones in a row', `f("", "", "", "a", '', '', "b", \`\`, \`\`, 'c')`, ['a', 'b', 'c']],
+    ['three quotes on each side', `f("""a b""", '''c''', "", """d""")`, ['a b', 'c', 'd']],
+    ['three quotes round nothing', `f("""""", "a")`, ['a']],
+  ])('%s', (_label, body, want) => { expect(both(body)[1]).toEqual(want); });
+  it.each<[string, string]>([
+    ['three quotes, then a quote in the text', `f(""""KEEP" """)`], ['three quotes in a comment', `# """\nf("""KEEP""")`], ['an empty literal beside another', `f("""a", """KEEP")`],
+    ['a quote in a pattern', `x =~ /"/; f("a""KEEP")`], ['a backtick in a comment', `# '\`\nf('\`''KEEP')`],
+  ])('the first reading keeps %s', (_label, body) => { expect(both(body)[0]!.join('\n')).toContain('KEEP'); });
+  it('without an empty literal there is one reading', () => { expect(both(`f("a", 'b')`)).toEqual([['a', 'b'], []]); });
+  it('every literal is in one of them', () => {
+    const pattern = /'((?:[^'\\\n]|\\.)*)'|"((?:[^"\\\n]|\\.)*)"|`((?:[^`\\]|\\.)*)`/g;
+    const pieces = ["'", '"', '\`', "''", '""', '\\', 'a', ' b', '"d"', "\\'", ', '];
+    let seed = 1276;
+    const next = (n: number): number => { seed = (seed * 48271) % 2147483647; return seed % n; };
+    let some = 0;
+    for (let i = 0; i < 3000; i++) {
+      const body = Array.from({ length: 1 + next(24) }, () => pieces[next(pieces.length)]).join('');
+      const [first, further] = both(body);
+      const want = [...body.matchAll(pattern)].map(m => (m[1] ?? m[2] ?? m[3])!).filter(x => x.trim() !== '');
+      if (further!.length > 0) some++;
+      expect([body, further!.length > 0 ? further!.join('\n') : want.filter(x => !first!.join('\n').includes(x)).join('\n')]).toEqual([body, further!.length > 0 ? want.join('\n') : '']);
+    }
+    expect(some).toBeGreaterThan(500);
+  });
+});
+
 describe('a tool that only passes on, formats or saves text does not route it', () => {
   /** Is the output of `python3 -c "print('ok')"`, or of the same here-document, routed? */
   const routed = (tail: string, before = '', after = ''): boolean[] => {
@@ -181,7 +218,7 @@ describe('a tool that only passes on, formats or saves text does not route it', 
   it.each([
     'sed', "sed 's/a/b/e'", "sed 's/a/b/w x'", "sed '1e'", 'sed -f x.sed', 'sed -i 5q x', "sed -e 5q -e 'w x'", 'python3 -m json', 'python3 -i -m json.tool', './cat',
     'X=1 cat', 'sed "s/a/$X/"', 'cat | sort $X', 'python3 -m json.tool -$X', 'cat | uniq -$X', 'tee >(sh)', 'cat > >(sh)', 'tee $(echo x)', 'tee -- x', '$TOOL', 'sort -o x | cat', 'cat | sort -o x', 'cat | uniq - x', 'cat | uniq - 5', 'python3 -m json.tool - 5', 'python3 -m json.tool --indent 2 5', 'cat | less',
-  ])('%s is routed as before', tail => { expect(routed(`| ${tail}`)).toEqual(YES); });
+  ])('%s keeps the output routed', tail => { expect(routed(`| ${tail}`)).toEqual(YES); });
 
   it.each<[string, string]>([
     ['cd /srv/app && ', ''], ['set -e; mkdir -p logs; ', '; echo done'], ['', '; head -n 3 out.txt; wc -l out.txt'], ['LANG=C ', ''], ['export LANG=C; ', '; ls -l'],
@@ -293,7 +330,7 @@ describe('credentialEgressForCommand (#1065 Ph3)', () => {
   });
 });
 
-describe('#1276 r1', () => {
+describe('destinations that the command or an option moves', () => {
   const hit = (s: string) => credentialEgressForCommand(s).findings.length > 0;
   const own = 'curl -H "$GITHUB_TOKEN" https://api.github.com';
   it.each(['eval X_URL=value', 'declare -n ref=X_URL', 'export $V=value', 'source settings', '. settings'])('opaque %s', prefix => {
@@ -340,7 +377,7 @@ describe('#1276 r1', () => {
   });
 });
 
-describe('#1276 ordered surfaces', () => {
+describe('order and place of the surfaces', () => {
   it('bounds work on a non-oversized write with no matching run', () => {
     const write = 'echo ' + 'a'.repeat(32000) + ' > item.sh';
     expect(writtenRuns(write)).toHaveLength(0);
@@ -371,7 +408,7 @@ describe('#1276 ordered surfaces', () => {
   });
 });
 
-describe('#1276 r2', () => {
+describe('proxies, wrapped builtins and disconnected output', () => {
   const hit = (s: string) => credentialEgressForCommand(s).findings.length > 0;
   const own = 'curl -H "$GITHUB_TOKEN" https://api.github.com';
   it.each(['--socks4', '--socks4a', '--socks5', '--socks5-hostname', '--dns-servers', '--dns-interface', '--location-trusted'])('override %s', flag => {
@@ -417,13 +454,13 @@ describe('#1276 r2', () => {
   });
 });
 
-it.each(['bash -o pipefail -c ', 'bash -O extglob -c ', 'bash -c -- '])('#1276 r2 shell options %s', prefix => {
+it.each(['bash -o pipefail -c ', 'bash -O extglob -c ', 'bash -c -- '])('shell options in front of the code: %s', prefix => {
   const text = prefix + '"$(python -c \'print("ok")\')"';
   const start = text.indexOf('print');
   expect(routedProgramSurfaces(text, [{ plane: 'inline', start, end: text.lastIndexOf("'") }])).toEqual(['ok']);
 });
 
-it('#1276 r2 restricts the literal audience exception to Actions OIDC', () => {
+it('restricts the literal audience exception to Actions OIDC', () => {
   const count = (suffix: string) => credentialEgressForCommand(
     'curl -H "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL' + suffix + '"').findings.length;
   expect(count('&audience=service-A')).toBe(0);
@@ -431,7 +468,7 @@ it('#1276 r2 restricts the literal audience exception to Actions OIDC', () => {
   expect(credentialEgressForCommand('curl -H "$FOO_TOKEN" "$FOO_URL&audience=service"').findings.length).toBeGreaterThan(0);
 });
 
-describe('#1276 r3', () => {
+describe('wrapped builtins, captures and directory changes', () => {
   const issuer = (prefix: string) => credentialEgressForCommand(prefix + 'curl -H "$GITHUB_TOKEN" "$GITHUB_API_URL/user"').findings.length;
   it.each(['command -p eval X=1; ', 'builtin -- command -p -- export X=1; ', 'command read X; ', 'builtin printf -v X a; ', 'CURL_HOME=./cfg ', 'HOME=; ', 'export XDG_CONFIG_HOME=; ', 'PATH=./bin:$PATH ', 'LD_PRELOAD= '])('unknown destination %s', prefix => expect(issuer(prefix)).toBeGreaterThan(0));
   it.each(['command -v eval; ', 'command -V export; ', 'command ls; ', 'env echo hi; '])('no mutation %s', prefix => expect(issuer(prefix)).toBe(0));
@@ -448,7 +485,7 @@ describe('#1276 r3', () => {
   it('subshell cwd is local', () => expect(writtenRuns('echo data > a.sh; (cd d); sh a.sh')).toHaveLength(1));
 });
 
-describe('#1276 r4', () => {
+describe('filters inside a capture and unknown directories', () => {
   const route = (text: string) => {
     const start = text.indexOf('print');
     return routedProgramSurfaces(text, [{ start, end: start + 11, plane: 'inline' }]);
@@ -471,7 +508,7 @@ describe('#1276 r4', () => {
   });
 });
 
-describe('#1276 selector trust', () => {
+describe('variables and builtins that select the client', () => {
   const count = (prefix: string) => credentialEgressForCommand(prefix + 'curl -H "$GITHUB_TOKEN" "$GITHUB_API_URL/user"').findings.length;
   it.each(['OPENSSL_CONF', 'OPENSSL_MODULES', 'OPENSSL_ENGINES', 'DYLD_FALLBACK_LIBRARY_PATH', 'DYLD_FRAMEWORK_PATH'])('selector %s', key => {
     expect(count(key + '=x ')).toBeGreaterThan(0);
@@ -480,7 +517,7 @@ describe('#1276 selector trust', () => {
   it.each(['trap -p; ', 'hash; ', 'command printf ok; '])('read-only %s', prefix => expect(count(prefix)).toBe(0));
 });
 
-describe('#1276 r5', () => {
+describe('writers, output routes and kept scripts', () => {
   const rows = {
     "writer": [
       "command printf -vX",
@@ -560,7 +597,7 @@ describe('#1276 r5', () => {
   it.each(rows.clear)('clear %s', p => expect(runs(p)).toHaveLength(0));
 });
 
-describe('#1276 r6 surfaces', () => {
+describe('quoted braces and input redirections', () => {
   it.each(['"{" cd $Y', "'{' cd $Y", '\\{ cd $Y', '"{" cd x'])('brace %s', middle => {
     expect(writtenRuns('echo data > a.sh; ' + middle + '; sh a.sh')).toHaveLength(1);
   });

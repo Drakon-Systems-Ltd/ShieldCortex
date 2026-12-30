@@ -54,6 +54,7 @@ export interface OperatorNotificationLike {
   tool: string;
   command: string;
   signals: string[];
+  extraSignals?: string[];
   severity: string;
   reason: string;
   judge: JudgeSummaryLike | null;
@@ -125,12 +126,13 @@ export interface GatewayNotifyContext {
  * pinned by this file's own tests below the same way.
  */
 function renderText(n: OperatorNotificationLike): string {
+  const extra = Array.isArray(n.extraSignals) ? n.extraSignals : [];
   const lines = [
     '🛡️ ShieldCortex — approval needed',
     '',
     `Tool:      ${n.tool}`,
     `Command:   ${n.command}`,
-    `Tripped:   ${n.signals.join(', ') || 'none'}`,
+    `Tripped:   ${[...n.signals, ...extra.filter((s) => !n.signals.includes(s))].join(', ') || 'none'}`,
     `Tier:      ${n.severity}`,
     `Reason:    ${n.reason}`,
     '',

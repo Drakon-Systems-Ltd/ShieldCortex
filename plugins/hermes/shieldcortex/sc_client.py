@@ -285,11 +285,65 @@ def _fallback_row_search(p, text: str) -> bool:
     return check(text) if check is not None else p.search(text) is not None
 
 
+# A redirection may stand in front of a command or between its words, and the
+# shell runs the same command. The rows are tested on the text as written and,
+# when it differs, on the text without those redirections. One linear pattern,
+# the same in all three fallbacks: an operator with its descriptor, a target with
+# at most one quoted part, and the space up to the next word.
+_FALLBACK_REDIRECTION = re.compile(r'''(?:(?<![^ \t\r\n;&|()<>'"`{}])(?:[0-9]{1,9}|\{[A-Za-z0-9_]{1,64}\})|&)?(?:<<<|<<-?|<>|<&|<|>>|>\||>&|>)[ \t]*(?!["']?/dev/(?:tcp|udp)/)(?=[^ \t\r\n;&|()<>]|[<>]\()(?:[^ \t\r\n;&|()<>'"`\\$]|\$(?!\()|\\[^"\n])*(?:(?:'\\''[^'\n]*'\\''|'[^'\n]*'|"[^"\n]*"|\\"[^"\\\n]*\\"|`[^`\n]*`|\$\([^()\n]*\)|[<>]\([^()\n]*\))(?:[^ \t\r\n;&|()<>'"`\\$]|\$(?!\()|\\[^"\n])*)?(?:[ \t]|\\\n)+(?=[^ \t\r\n;&|)#]|&>)''', re.A)
+
+
+# A here-document's operator with its end word.
+_FALLBACK_DOCUMENT = re.compile(r"""<<[ \t]*["'\\]?([A-Za-z0-9_]+)""", re.A)
+
+
+def _fallback_bodies_last(text: str) -> str:
+    """`text` with the lines of its here-documents behind all others: they stand
+    between the two halves of a command that goes on in the line of the operator.
+    One pass: the lines are looked at once, for the word each begins with."""
+    # Where the lines that begin with a word start, the last one first.
+    lines = {}
+    for m in re.finditer(r"\n([A-Za-z0-9_]+)", text):
+        lines.setdefault(m.group(1), []).append(m.start())
+    for known in lines.values():
+        known.reverse()
+    kept, bodies, start, end_of, line = "", "", 0, 0, -1
+    for m in _FALLBACK_DOCUMENT.finditer(text):
+        if start <= m.start() < end_of:
+            continue
+        behind = max(m.start(), end_of)
+        if line < behind:
+            line = text.find("\n", behind)
+        if line < 0:
+            break  # nor is there one behind a later operator
+        ends = lines.get(m.group(1), [])
+        while ends and ends[-1] < line:
+            ends.pop()
+        if not ends:
+            continue
+        end = ends[-1]
+        kept += text[end_of:line]
+        bodies += text[line:end]
+        start = line
+        end_of = end + 1 + len(m.group(1))
+    return kept + text[end_of:] + bodies
+
+
+def _fallback_texts(content: str) -> list:
+    """The texts the fallback rows are tested on: `content` as written, first."""
+    try:
+        bare = _FALLBACK_REDIRECTION.sub(" ", _fallback_bodies_last(content[:_FALLBACK_SURFACE_CAP]))
+        return [content] if bare == content else [content, bare]
+    except Exception:
+        return [content]
+
+
 def fallback_catastrophic_match(content: str) -> bool:
     """True when `content` matches an unambiguous catastrophic shape (fail-closed tier)."""
     if not content:
         return False
-    return any(_fallback_row_search(p, content) for p in _FALLBACK_CATASTROPHIC)
+    texts = _fallback_texts(content)
+    return any(_fallback_row_search(p, t) for p in _FALLBACK_CATASTROPHIC for t in texts)
 
 
 # #503: database / cloud / infrastructure teardown — mirrors the guard's destroy-data-or-infra row.
@@ -319,6 +373,11 @@ _FALLBACK_REVERSE_SHELL_ROW = re.compile(r'''(?:^|(?<![^\\]\\)(?:[;|("'`]|(?<![<
 # up to `guard posture`; _fallback_posture_tail_loosens reads the rest of the
 # statement, fail-closed, without parsing redirections.
 _FALLBACK_POSTURE_ROW = re.compile(r'''(?:^|[;&|(\n`{]|\$\(|\b(?:bash|sh|zsh|ksh|dash|ash)[ \t]+(?:(?:[-+]O|--rcfile|--init-file)[ \t]+[^\s;&|-][^\s;&|]*[ \t]+|-[^\s;&|]+[ \t]+)*?-\w*c[ \t]+['"]|\beval[ \t]+['"])[ \t]*(?:(?:(?!-|\w+=)['"\\]*(?:(?!\\)[^\s;&|'"({`]*/)?(?:sudo|doas|env|npx|bunx|pnpx|node|nohup|nice|ionice|xargs|command|builtin|exec|eval|time|timeout|stdbuf|setsid)['"\\]*|(?:if|then|elif|else|while|until|do|!)|\w+=[^\s;&|({`]*|-[^\s;&|({`]+(?:[ \t]+(?!(?:['"\\]*(?:[^\s;&|'"({`]*/)?(?:sudo|doas|env|npx|bunx|pnpx|node|nohup|nice|ionice|xargs|command|builtin|exec|eval|time|timeout|stdbuf|setsid)['"\\]*|(?:if|then|elif|else|while|until|do|!))[ \t]|\w+=|\d|-|['"\\]*(?:\$(?:\{[^\s;&|{}]*\}|\(?)|(?:[^\s;&|'"({`]*/)?s['"\\]*h['"\\]*i['"\\]*e['"\\]*l['"\\]*d['"\\]*c['"\\]*o['"\\]*r['"\\]*t['"\\]*e['"\\]*x(?:\.[cm]?js)?(?![\w.@-])))[^\s;&|({`]+)?|\d+(?:\.\d+)?[smhd]?)[ \t]+)*['"\\]*(?:\$(?:\{[^\s;&|{}]*\}|\(?)|(?:[^\s;&|'"({`]*/)?s['"\\]*h['"\\]*i['"\\]*e['"\\]*l['"\\]*d['"\\]*c['"\\]*o['"\\]*r['"\\]*t['"\\]*e['"\\]*x(?:\.[cm]?js)?(?![\w.@-]))[^\s;&|({`]*(?:[ \t]+[^\s;&|({`]+)*?[ \t]+['"\\]*g['"\\]*u['"\\]*a['"\\]*r['"\\]*d['"\\]*[ \t]+['"\\]*p['"\\]*o['"\\]*s['"\\]*t['"\\]*u['"\\]*r['"\\]*e['"\\]*(?=$|[\s;&|<>()`])''', re.I)
+
+# ShieldCortex's own removal commands, by their words -- the row of the other fallbacks.
+# The help form in neighbouring words and a mention are held as well.
+# re.A: \b and \w as JavaScript reads them.
+_FALLBACK_REMOVAL_ROW = re.compile(r'''\bshieldcortex(?:\.[cm]?js)?(?:[@/](?:(?!\bshieldcortex(?:\.[cm]?js)?[@/'") \t\r\n\f\v])[^ \t\r\n\f\v'")])*)?['")]*[ \t]+(?:(?:setup|install|openclaw|clawdbot|hermes|service)[ \t]+)?uninstall(?![\w.-])''', re.I | re.A)
 
 # Dangerous tier of the fail-closed fallback (issue #59) — ported from
 # tool-action-guard.ts's DANGEROUS list, kept in sync with the OpenClaw
@@ -376,6 +435,7 @@ _FALLBACK_DANGEROUS = [
     re.compile(r"(?:^|[;&|(\n]|\$\()\s*(?:\w+=\S*\s+)*(?:sudo\s+)?(?:pnpm|yarn)\b[^|;&\n]*\bdlx\b", re.I),
     re.compile(r"\b(?:base64|openssl|xxd|cat|http)\b[^\n|]*\|(?:[^\n|]*\|)*\s*(?:\w+=\S*\s+)*(?:sudo\s+)?(?:bash|sh|zsh|ksh|python\d?|perl|ruby|node)\b(?:\s+-)?\s*(?:[;&|\n]|$)", re.I),
     re.compile(r"--action-guard-(?:disable|advisory|enforce-when-ready)\b|\biron-dome\s+deactivate\b", re.I),
+    _FALLBACK_REMOVAL_ROW,
     _FALLBACK_POSTURE_ROW,
     re.compile(r"\b(?:npm|yarn|pnpm|bun)\b[^|;&\n]*\b(?:uninstall|remove)\b[^|;&\n]*\b(?:shieldcortex|@drakon-systems/shieldcortex-realtime)\b", re.I),
     re.compile(r"\.shieldcortex[\\/]+config\.json\b", re.I),
@@ -697,13 +757,15 @@ def fallback_dangerous_match(content: str) -> bool:
         return True
     # #922 r2: the posture row is a lock-path row here too, as in the other two
     # fallbacks' dangerous scan: pure inspection runs no invoker.
-    lock_read_only = _fallback_lock_access_is_read_only(content)
+    texts = _fallback_texts(content)
+    lock_read_only = all(_fallback_lock_access_is_read_only(t) for t in texts)
     return any(
         _fallback_posture_match(content) if p is _FALLBACK_POSTURE_ROW
         else _fallback_executed_match(p, content) if p is _FALLBACK_DESTROY_ROW
         else _fallback_executed_match(p, _fallback_blank_comments(content), env_prefix=True) if p is _FALLBACK_REVERSE_SHELL_ROW
         else p.search(content)
         for p in _FALLBACK_DANGEROUS
+        for content in texts
         if not (p is _FALLBACK_POSTURE_ROW and lock_read_only)
     )
 
@@ -754,6 +816,7 @@ _FALLBACK_SELF_PROTECTION = [
     ), False),
     (re.compile(r"\.shieldcortex[\\/]+(?:DECISIONS\.md|leases)\b", re.I), False),
     (re.compile(r"--action-guard-(?:disable|advisory|enforce-when-ready)\b|\biron-dome\s+deactivate\b", re.I), False),
+    (_FALLBACK_REMOVAL_ROW, False),
     # #922: lock_path=True — pure inspection runs no invoker (see _FALLBACK_POSTURE_ROW).
     (_FALLBACK_POSTURE_ROW, True),
     (re.compile(r"\b(?:npm|yarn|pnpm|bun)\b[^|;&\n]*\b(?:uninstall|remove)\b[^|;&\n]*\b(?:shieldcortex|@drakon-systems/shieldcortex-realtime)\b", re.I), False),
@@ -857,10 +920,12 @@ def fallback_self_protection_match(content: str, tool_name=None) -> bool:
     """True when `content` touches guard state or config (never advisory)."""
     if not content:
         return False
-    lock_read_only = _fallback_lock_access_is_read_only(content, tool_name)
+    texts = _fallback_texts(content)
+    lock_read_only = all(_fallback_lock_access_is_read_only(t, tool_name) for t in texts)
     return any(
-        _fallback_posture_match(content) if p is _FALLBACK_POSTURE_ROW else p.search(content)
+        _fallback_posture_match(t) if p is _FALLBACK_POSTURE_ROW else p.search(t)
         for p, lock_path in _FALLBACK_SELF_PROTECTION
+        for t in texts
         if not (lock_path and lock_read_only)
     )
 
