@@ -2459,28 +2459,65 @@ function ownRemovalInvoked(text: string, depth: number): boolean {
  * so the cheap reject cannot drop `$X "guard" "posture" off` before the walk.
  */
 const GUARD_POSTURE_SPELLING = /g['"\\]*u['"\\]*a['"\\]*r['"\\]*d[\s'"\\]+p['"\\]*o['"\\]*s['"\\]*t['"\\]*u['"\\]*r['"\\]*e/i;
-function argvIsGlobalUninstallOfGuard(rest: readonly string[], base: string): boolean {
-  let verb: string | null = null;
-  let isGlobal = false;
-  let yarnGlobal = false;
-  let pkgHit = false;
-  for (let j = 0; j < rest.length; j++) {
-    const a = rest[j];
-    if (a === '--') { for (let k = j + 1; k < rest.length; k++) if (GUARD_PKG.test(stripTokDecor(rest[k]))) pkgHit = true; break; }
-    if (a === '-g' || /^-[a-z]*g[a-z]*$/i.test(a)) { isGlobal = true; continue; }
-    if (/^--global(?:=|$)/i.test(a)) { const v = a.split('=')[1]; isGlobal = v === undefined || !/^(?:false|0|no)$/i.test(v); continue; }
-    if (/^--no-global$/i.test(a)) { isGlobal = false; continue; }
-    if (/^--location=/i.test(a)) { isGlobal = /^--location=global$/i.test(a); continue; }
-    if (NPM_VALUE_OPTION.test(a)) { if (a.toLowerCase() === '--location') isGlobal = /^global$/i.test(rest[j + 1] ?? ''); j++; continue; }
-    if (a.startsWith('-')) continue;
-    if (verb === null) {
-      if (a.toLowerCase() === 'global' && /^(?:yarn|pnpm|bun)$/i.test(base)) { yarnGlobal = true; continue; }
-      verb = a;
-      continue;
+/**
+ * What a package manager's option says about the global scope: true, false, or
+ * undefined when it says nothing. `next` is the word behind it.
+ */
+function globalScopeOf(option: string, next: string | undefined): boolean | undefined {
+  if (/^-[a-z]*$/i.test(option) && /g/i.test(option)) return true;   // `-g`, alone or among other letters
+  if (/^--global(?:=|$)/i.test(option)) { const v = option.split('=')[1]; return v === undefined || !/^(?:false|0|no)$/i.test(v); }
+  if (/^--no-global$/i.test(option)) return false;
+  if (/^--location=/i.test(option)) return /^--location=global$/i.test(option);
+  if (/^--location$/i.test(option)) return /^global$/i.test(next ?? '');
+  return undefined;
+}
+/**
+ * Reads the words of one statement from the end and answers, for the words from
+ * `start` on behind the package manager `base`: do they remove ShieldCortex
+ * globally? The first plain word is the verb, and only a later one names the
+ * package. The last option about the global scope counts. `global` in front of
+ * the verb is the scope behind yarn, pnpm and bun, and the verb behind any other
+ * `base`. An option of NPM_VALUE_OPTION takes the next word with it, so each
+ * answer is built on the word that is read next, not on the neighbour. Behind
+ * `--` every word is looked at for the package name and for nothing else.
+ * @internal Exported for the test.
+ */
+export function globalUninstallOfGuardFrom(words: readonly string[]): (start: number, base: string) => boolean {
+  const n = words.length;
+  // Per start: the scope by the last option about it; whether a word names the
+  // package, behind a verb; whether the verb removes and a word behind it names
+  // the package; the same with each `global` in front of the verb passed over;
+  // whether there is such a `global`. A value option at the end reads on at n + 1.
+  const scope: Array<boolean | undefined> = new Array(n + 2).fill(undefined);
+  const names: boolean[] = new Array(n + 2).fill(false);
+  const removes: boolean[] = new Array(n + 2).fill(false);
+  const removesPastGlobal: boolean[] = new Array(n + 2).fill(false);
+  const globalInFront: boolean[] = new Array(n + 2).fill(false);
+  let anyNames = false;                                  // a word behind k names the package, whatever stands between
+  for (let k = n - 1; k >= 0; k--) {
+    const a = words[k];
+    const isPackage = GUARD_PKG.test(stripTokDecor(a));
+    if (a === '--') {
+      names[k] = anyNames;
+    } else if (a.startsWith('-')) {
+      const next = NPM_VALUE_OPTION.test(a) ? k + 2 : k + 1;
+      scope[k] = scope[next] ?? globalScopeOf(a, words[k + 1]);
+      names[k] = names[next];
+      removes[k] = removes[next];
+      removesPastGlobal[k] = removesPastGlobal[next];
+      globalInFront[k] = globalInFront[next];
+    } else {
+      scope[k] = scope[k + 1];
+      names[k] = isPackage || names[k + 1];
+      removes[k] = GUARD_UNINSTALL_VERB.test(a) && names[k + 1];
+      globalInFront[k] = a.toLowerCase() === 'global';
+      removesPastGlobal[k] = globalInFront[k] ? removesPastGlobal[k + 1] : removes[k];
     }
-    if (GUARD_PKG.test(stripTokDecor(a))) pkgHit = true;
+    anyNames ||= isPackage;
   }
-  return verb !== null && GUARD_UNINSTALL_VERB.test(verb) && (isGlobal || yarnGlobal) && pkgHit;
+  return (start, base) => /^(?:yarn|pnpm|bun)$/i.test(base)
+    ? removesPastGlobal[start] && (scope[start] === true || globalInFront[start])
+    : removes[start] && scope[start] === true;
 }
 function walkInlineShell(tokens: readonly string[], depth: number, fn: (body: string, d: number) => boolean): boolean {
   if (depth >= MAX_INLINE_RECURSION) return false;
@@ -2586,6 +2623,7 @@ function guardDisableInvokedAsWritten(text: string, depth: number): boolean {
       startedRefFrom[k] = startedRefFrom[k + 1] || namesGuardProgram(a);
     }
     const atCommand = commandPositions(tokens);
+    let removesGuard: ReturnType<typeof globalUninstallOfGuardFrom> | undefined;   // the table for this statement
     for (let i = 0; i < n; i++) {
       if (!atCommand[i]) continue;
       const base = commandBaseName(tokens[i]);
@@ -2599,8 +2637,8 @@ function guardDisableInvokedAsWritten(text: string, depth: number): boolean {
         || (/^(?:npx|node)$/i.test(base) && startedRefFrom[i + 1]);
       if ((binIsGuard || wrapperThenGuard || tokens[i].startsWith('$')) && restHasDisable) return true;
       if (NPM_FAMILY.test(base) || /^(?:npx|corepack)$/i.test(base)) {
-        if (argvIsGlobalUninstallOfGuard(tokens.slice(i + 1), base)) return true;
-      } else if (tokens[i].startsWith('$') && argvIsGlobalUninstallOfGuard(tokens.slice(i + 1), 'npm')) {
+        if ((removesGuard ??= globalUninstallOfGuardFrom(tokens))(i + 1, base)) return true;
+      } else if (tokens[i].startsWith('$') && (removesGuard ??= globalUninstallOfGuardFrom(tokens))(i + 1, 'npm')) {
         return true;
       }
     }
@@ -3887,10 +3925,10 @@ class RowScan implements RowScanQuery {
 
 // ── Row finders: a linear search that also yields the match ────────────────
 //
-// Two CATASTROPHIC rows do not have RowScan's shape (a leading word, one span,
-// then tails, with the row's own regex deciding the match). For these two rows
-// the finder below computes the match as well as its position, from the row's
-// own definition, and returns
+// Two CATASTROPHIC rows and one DANGEROUS row do not have RowScan's shape (a
+// leading word, one span, then tails, with the row's own regex deciding the
+// match). For these rows the finder below computes the match as well as its
+// position, from the row's own definition, and returns
 // it in the shape `RegExp.prototype.exec` returns for these group-free rows:
 // [text], index, input, groups (undefined).
 //
@@ -4150,6 +4188,130 @@ class DeleteRootOrHomeFinder implements RowExec {
   }
 }
 
+// DANGEROUS `decode-pipe-to-shell`:
+//   LEAD [^\n|]*\| (?:[^\n|]*\|)* TAIL
+// with TAIL = \s* (?:\w+=\S*\s+)* (?:sudo\s+)?SHELL\b (?:\s+-)? \s* (?:[;&|\n]|$),
+// flag i, no flag m. LEAD and SHELL are the two word lists. From a leading word
+// at p that ends at x:
+//   - the pipes that count are those in [x, L), with L the first LF at or
+//     after x. The star is greedy, so the last of them is tried first, then
+//     the one before it: the match goes through the last pipe in [x, L) that
+//     TAIL matches behind.
+//   - what TAIL does behind a pipe depends on the pipe alone, not on p, and it
+//     may read on past L and past further pipes. Every repeat in it has one
+//     end that can lead to a match:
+//       `\s*` in front, and each `\s+` that an assignment, `sudo` or SHELL
+//       follows, takes its whole run, because none of those starts with \s;
+//       `\w+` takes its whole run, because `=` is not \w;
+//       `\S*` takes its whole run, because \s has to follow.
+//     A word that is an assignment is neither `sudo` and a blank nor SHELL and
+//     an end mark, so the walk over the assignments has one end.
+//   - behind SHELL the dash is tried first, then the end without it. The end is
+//     `\s*` and an end mark: the mark behind the whole \s run, or the end of
+//     the text; else the last LF in that run.
+// So with good(k) = "TAIL matches behind the pipe at k", the row matches at p
+// iff some good pipe lies in [x, L), and the match ends where TAIL ends behind
+// the last one. The tables below hold each step for every position it can start
+// at, filled from the right, so pipes whose tails overlap share them.
+// The finder gives the same matches as the row: the same start and the same text.
+const DECODE_LEAD = /(?=(\b(?:base64|openssl|xxd|cat|http)\b))/gi;
+const DECODE_SEP = /[\n|]/g;
+const DECODE_SHELL = /(?:sudo\s+)?(?:bash|sh|zsh|ksh|python\d?|perl|ruby|node)\b/iy;
+/** What the meter charges for one DECODE_SHELL probe, besides the blanks behind the word it starts at. */
+const DECODE_SHELL_READ = 12;
+
+/** `[;&|\n]`: the end marks behind the shell word. */
+function isEndMarkCode(c: number): boolean {
+  return c === 59 || c === 38 || c === 124 || c === 10;
+}
+
+class DecodePipeToShellFinder implements RowExec {
+  private leads: ListCursor | null = null;
+  private leadLengths: number[] = [];
+  private lines: ListCursor | null = null;
+  /** The good pipes, ascending, and where the row's match through each one ends. */
+  private pipes: ListCursor = new ListCursor([]);
+  private pipeEnds: number[] = [];
+
+  constructor(private readonly text: string) {}
+
+  /** Built on the first candidate: LFs and good pipes. */
+  private prepare(): void {
+    const t = this.text;
+    const n = t.length;
+    const breaks: number[] = [];
+    const pipes: number[] = [];
+    for (const s of meteredList(DECODE_SEP, t).list) (t.charCodeAt(s) === 10 ? breaks : pipes).push(s);
+    this.lines = new ListCursor(breaks);
+    if (pipes.length === 0) return;
+    // Per position i: the end of the \w run, of the \s run and of the \S run
+    // from i; where `\s*(?:[;&|\n]|$)` from i ends; where the assignments,
+    // `sudo`, SHELL and its end from i end. -1 when it does not match.
+    const wordEnd = new Int32Array(n + 1);
+    const spaceEnd = new Int32Array(n + 1);
+    const plainEnd = new Int32Array(n + 1);
+    const markEnd = new Int32Array(n + 1);
+    const tailEnd = new Int32Array(n + 1);
+    wordEnd[n] = spaceEnd[n] = plainEnd[n] = markEnd[n] = n;
+    tailEnd[n] = -1;
+    for (let i = n - 1; i >= 0; i--) {
+      const c = t.charCodeAt(i);
+      const space = isJsSpaceCode(c);
+      wordEnd[i] = isAsciiWordCode(c) ? wordEnd[i + 1]! : i;
+      spaceEnd[i] = space ? spaceEnd[i + 1]! : i;
+      plainEnd[i] = space ? i : plainEnd[i + 1]!;
+      markEnd[i] = space && markEnd[i + 1]! >= 0 ? markEnd[i + 1]! : isEndMarkCode(c) ? i + 1 : -1;
+      tailEnd[i] = -1;
+      // A tail is only ever asked for behind a pipe or a blank.
+      const before = i > 0 ? t.charCodeAt(i - 1) : 0;
+      if (space || (before !== 124 && !isJsSpaceCode(before))) continue;
+      const w = wordEnd[i]!;
+      if (w === i) continue;
+      if (t.charCodeAt(w) === 61) {
+        const e = plainEnd[w + 1]!;
+        tailEnd[i] = e < n ? tailEnd[spaceEnd[e]!]! : -1;
+        continue;
+      }
+      if (rowScanMeter) rowScanSteps += DECODE_SHELL_READ + spaceEnd[w]! - w;
+      DECODE_SHELL.lastIndex = i;
+      if (!DECODE_SHELL.test(t)) continue;
+      const z = DECODE_SHELL.lastIndex;
+      const d = spaceEnd[z]!;
+      const dashed = d > z && t.charCodeAt(d) === 45 ? markEnd[d + 1]! : -1;
+      tailEnd[i] = dashed >= 0 ? dashed : markEnd[z]!;
+    }
+    if (rowScanMeter) rowScanSteps += n + pipes.length;
+    const good: number[] = [];
+    for (const k of pipes) {
+      const e = tailEnd[spaceEnd[k + 1]!]!;
+      if (e < 0) continue;
+      good.push(k);
+      this.pipeEnds.push(e);
+    }
+    this.pipes = new ListCursor(good);
+  }
+
+  exec(from: number): RegExpExecArray | null {
+    const t = this.text;
+    if (this.leads === null) {
+      if (rowScanMeter) rowScanSteps += t.length;
+      this.leads = new ListCursor(lookaheadPositions(DECODE_LEAD, t, this.leadLengths));
+    }
+    if (rowScanMeter && from > 0) rowScanResumes += 1;
+    const leads = this.leads.list;
+    for (let i = this.leads.seek(from); i < leads.length; i++) {
+      if (rowScanMeter) rowScanSteps += 1;
+      if (this.lines === null) this.prepare();
+      if (this.pipes.list.length === 0) return null;
+      const p = leads[i]!;
+      const x = p + this.leadLengths[i]!;
+      const k = this.pipes.seek(firstFrom(this.lines!, x, t.length)) - 1;
+      if (k >= 0 && this.pipes.list[k]! >= x) return groupFreeMatch(t, p, this.pipeEnds[k]!);
+    }
+    return null;
+  }
+}
+
 // Rows for a command in command position, after any variable assignments:
 //   SEP \s* (?: ASSIGN )* TAIL   and, for two rows,   | OTHER
 // with SEP a separator or the start of the text and ASSIGN = \w+= VALUE \s+.
@@ -4377,6 +4539,22 @@ const ROW_FINDER_SPECS: RowFinderSpec[] = [
       { re: /\s/i, test: isJsSpaceCode },
     ],
     make: (text) => new DeleteRootOrHomeFinder(text),
+  },
+  {
+    row: /\b(?:base64|openssl|xxd|cat|http)\b[^\n|]*\|(?:[^\n|]*\|)*\s*(?:\w+=\S*\s+)*(?:sudo\s+)?(?:bash|sh|zsh|ksh|python\d?|perl|ruby|node)\b(?:\s+-)?\s*(?:[;&|\n]|$)/i,
+    lead: DECODE_LEAD,
+    sep: DECODE_SEP,
+    // In the row's order: LEAD and these are the whole row.
+    pieces: [
+      String.raw`[^\n|]*\|(?:[^\n|]*\|)*`, String.raw`\s*(?:\w+=\S*\s+)*`, DECODE_SHELL.source,
+      String.raw`(?:\s+-)?\s*(?:[;&|\n]|$)`,
+    ],
+    classes: [
+      { re: /\w/i, test: isAsciiWordCode },
+      { re: /\s/i, test: isJsSpaceCode },
+      { re: /[;&|\n]/i, test: isEndMarkCode },
+    ],
+    make: (text) => new DecodePipeToShellFinder(text),
   },
 ];
 
