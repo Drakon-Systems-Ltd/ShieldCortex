@@ -29,6 +29,7 @@
 import { createHmac } from 'node:crypto';
 import {
   clipCardLine,
+  fitReasons,
   fixedTemplateAction,
   fixedTemplateReason,
   withholdSecretCardLine,
@@ -173,7 +174,7 @@ function cardLines(card: ApprovalCardSummary): { what: string; why: string; who:
   const line = (text: string, max: number) => clipCardLine(withholdSecretCardLine(text), max);
   return {
     what: line(fixedTemplateAction(card.action), CARD_WHAT_MAX),
-    why: line(fixedTemplateReason(card.reason), CARD_WHY_MAX),
+    why: line(fitReasons(fixedTemplateReason(card.reason), CARD_WHY_MAX), CARD_WHY_MAX),
     who: line(card.who, CARD_WHO_MAX),
   };
 }

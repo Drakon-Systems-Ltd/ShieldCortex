@@ -42,8 +42,8 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { NotifyChannel, OperatorNotification } from './operator-notify.js';
-import { describeSignals, formatApprovalCardLines, type ApprovalCardSummary } from './approval-card.js';
+import { foundNames, type NotifyChannel, type OperatorNotification } from './operator-notify.js';
+import { describeFound, formatApprovalCardLines, type ApprovalCardSummary } from './approval-card.js';
 
 /** Mirrors `resolveOpenClawBinary` in src/setup/openclaw.ts, minus the
  *  synchronous `which` call — the hook path loads this module on every held
@@ -119,7 +119,7 @@ export function buildCardFields(n: OperatorNotification): { title: string; descr
     ?? (REDACTED_SURFACE_RE.test(String(n.command ?? '').trim())
       ? {
           action: `Use ${/^[A-Za-z][A-Za-z0-9_.-]{0,31}$/.test(n.tool) ? n.tool : 'a tool'} (details withheld: could not summarise safely)`,
-          reason: describeSignals(n.signals),
+          reason: describeFound(n.signals, n.extraSignals),
           who: 'not reported by this caller',
         }
       : undefined);
@@ -131,7 +131,7 @@ export function buildCardFields(n: OperatorNotification): { title: string; descr
     ? '(command withheld — contains credential material)'
     : n.command;
   const description = clip(
-    `${commandPart}\nTripped: ${n.signals.join(', ') || 'none'} (${n.severity})`,
+    `${commandPart}\nTripped: ${foundNames(n).join(', ') || 'none'} (${n.severity})`,
     DESCRIPTION_MAX,
   );
   return { title, description };

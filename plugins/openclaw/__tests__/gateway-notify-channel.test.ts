@@ -38,6 +38,15 @@ describe('createGatewayNotifyChannel', () => {
     expect(createGatewayNotifyChannel(null as never)).toBeNull();
   });
 
+  it('names every find, those on the record behind the signals', async () => {
+    const texts: string[] = [];
+    const channel = createGatewayNotifyChannel({ notifyOperator: async (msg) => { texts.push(msg.text); return { delivered: true }; } })!;
+    for (const extraSignals of [undefined, [], ['privilege-escalation', 'modify-scheduler']]) await channel.send({ ...NOTIFICATION, extraSignals }, { timeoutMs: 5_000 });
+    expect(texts[0]).toContain('Tripped:   privilege-escalation\n');
+    expect(texts[1]).toBe(texts[0]);
+    expect(texts[2]).toBe(texts[0]!.replace('Tripped:   privilege-escalation\n', 'Tripped:   privilege-escalation, modify-scheduler\n'));
+  });
+
   it('calls the seam with the rendered text and the structured fields, bound to the hash', async () => {
     const calls: unknown[] = [];
     const context = {

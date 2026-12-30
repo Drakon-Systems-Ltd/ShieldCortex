@@ -38,6 +38,7 @@ import {
   buildApprovalCard,
   buildTemplateApprovalCard,
   clipCardLine,
+  fitReasons,
   describeSignals,
   describeWho,
   withholdSecretCardLine,
@@ -434,7 +435,7 @@ describe('#815 A review B1 — every card line passes the credential redactor at
 
   // The gate must not cost the card its meaning: no reason phrase and no line
   // the template builder makes for an ordinary command is withheld.
-  it('every reason phrase, alone and all together, passes unchanged', async () => {
+  it('every reason phrase, alone and all together, passes in whole phrases', async () => {
     // "All together": as many reasons as fit the 300-character bound the card
     // is held to when it is received, so the line reaches the gate whole.
     const ids = Object.keys(SIGNAL_PHRASES);
@@ -444,7 +445,7 @@ describe('#815 A review B1 — every card line passes the credential redactor at
     const reasons = [...new Set(Object.values(SIGNAL_PHRASES)), describeSignals(ids.slice(0, together))];
     for (const reason of reasons) {
       const got = (await payloadOf(buildActionGuardOutcomeNotification({ ...DNP, card: { ...CARD, reason } }))).card as Record<string, string>;
-      expect(got.why).toBe(clipCardLine(reason, 240));
+      expect(got.why).toBe(fitReasons(reason, 240));
     }
   });
 

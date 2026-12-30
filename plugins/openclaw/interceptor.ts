@@ -928,10 +928,65 @@ function fallbackExecSurface(args: Record<string, unknown> | undefined): string 
   return parts.join('   ').slice(0, FALLBACK_SCAN_CAP);
 }
 
+// A redirection may stand in front of a command or between its words, and the
+// shell runs the same command. The rows are tested on the text as written and,
+// when it differs, on the text without those redirections. One linear pattern,
+// the same in all three fallbacks: an operator with its descriptor, a target with
+// at most one quoted part, and the space up to the next word.
+const FALLBACK_REDIRECTION_RE = /(?:(?<![^ \t\r\n;&|()<>'"`{}])(?:[0-9]{1,9}|\{[A-Za-z0-9_]{1,64}\})|&)?(?:<<<|<<-?|<>|<&|<|>>|>\||>&|>)[ \t]*(?!["']?\/dev\/(?:tcp|udp)\/)(?=[^ \t\r\n;&|()<>]|[<>]\()(?:[^ \t\r\n;&|()<>'"`\\$]|\$(?!\()|\\[^"\n])*(?:(?:'\\''[^'\n]*'\\''|'[^'\n]*'|"[^"\n]*"|\\"[^"\\\n]*\\"|`[^`\n]*`|\$\([^()\n]*\)|[<>]\([^()\n]*\))(?:[^ \t\r\n;&|()<>'"`\\$]|\$(?!\()|\\[^"\n])*)?(?:[ \t]|\\\n)+(?=[^ \t\r\n;&|)#]|&>)/g;
+
+/** A here-document's operator with its end word. */
+const FALLBACK_DOCUMENT_RE = /<<[ \t]*["'\\]?([A-Za-z0-9_]+)/g;
+
+/** `text` with the lines of its here-documents behind all others: they stand
+ *  between the two halves of a command that goes on in the line of the operator.
+ *  One pass: the lines are looked at once, for the word each begins with. */
+function fallbackBodiesLast(text: string): string {
+  // Where the lines that begin with a word start, the last one first.
+  const lines = new Map<string, number[]>();
+  for (const m of text.matchAll(/\n([A-Za-z0-9_]+)/g)) {
+    const known = lines.get(m[1]!);
+    if (known) known.push(m.index);
+    else lines.set(m[1]!, [m.index]);
+  }
+  for (const known of lines.values()) known.reverse();
+  let kept = '';
+  let bodies = '';
+  let start = 0;
+  let from = 0;
+  let line = -1;
+  for (const m of text.matchAll(FALLBACK_DOCUMENT_RE)) {
+    if (m.index >= start && m.index < from) continue;
+    const behind = Math.max(m.index, from);
+    if (line < behind) line = text.indexOf('\n', behind);
+    if (line < 0) break;                               // nor is there one behind a later operator
+    const ends = lines.get(m[1]!) ?? [];
+    while (ends.length > 0 && ends[ends.length - 1]! < line) ends.pop();
+    if (ends.length === 0) continue;
+    const end = ends[ends.length - 1]!;
+    kept += text.slice(from, line);
+    bodies += text.slice(line, end);
+    start = line;
+    from = end + 1 + m[1]!.length;
+  }
+  return kept + text.slice(from) + bodies;
+}
+
+/** The texts the fallback rows are tested on: `text` as written, first. */
+function fallbackTexts(text: string): string[] {
+  try {
+    const bare = fallbackBodiesLast(text.slice(0, FALLBACK_SCAN_CAP)).replace(FALLBACK_REDIRECTION_RE, ' ');
+    return bare === text ? [text] : [text, bare];
+  } catch {
+    return [text];
+  }
+}
+
 function fallbackCatastrophicMatch(args: Record<string, unknown> | undefined): boolean {
   const text = fallbackExecSurface(args);
   if (!text) return false;
-  return FALLBACK_CATASTROPHIC_PATTERNS.some(re => re.test(text));
+  const texts = fallbackTexts(text);
+  return FALLBACK_CATASTROPHIC_PATTERNS.some(re => texts.some(t => re.test(t)));
 }
 
 
@@ -1306,13 +1361,14 @@ function fallbackDangerousMatch(args: Record<string, unknown> | undefined, toolN
   if (writeTarget) return writeTarget;
   const text = fallbackExecSurface(args);
   if (!text) return null;
-  const lockReadOnly = fallbackLockPathAccessIsReadOnly(text, toolName);
+  const texts = fallbackTexts(text);
+  const lockReadOnly = texts.every((t) => fallbackLockPathAccessIsReadOnly(t, toolName));
   for (const { re, signal, lockPath, dataQuotes, postureTail, inertComments } of FALLBACK_DANGEROUS_PATTERNS) {
     if (lockReadOnly && lockPath === true) continue;
-    if (postureTail === true ? fallbackPostureMatch(re, text)
-      : dataQuotes === true ? fallbackExecutedMatch(re, inertComments === true ? fallbackBlankComments(text) : text,
+    if (texts.some((t) => (postureTail === true ? fallbackPostureMatch(re, t)
+      : dataQuotes === true ? fallbackExecutedMatch(re, inertComments === true ? fallbackBlankComments(t) : t,
         undefined, FALLBACK_ENV_DATA_QUOTE_SIGNALS.includes(signal))
-      : re.test(text)) return signal;
+      : re.test(t)))) return signal;
   }
   return null;
 }
@@ -1446,12 +1502,13 @@ export function autoApproveCovers(
 export function fallbackSelfProtectionMatch(args: Record<string, unknown> | undefined, toolName?: string): string | null {
   const text = fallbackExecSurface(args);
   if (!text) return null;
-  const lockReadOnly = fallbackLockPathAccessIsReadOnly(text, toolName);
+  const texts = fallbackTexts(text);
+  const lockReadOnly = texts.every((t) => fallbackLockPathAccessIsReadOnly(t, toolName));
   for (const { re, signal, lockPath, dataQuotes, postureTail } of FALLBACK_DANGEROUS_PATTERNS) {
     if (!SELF_PROTECTION_SIGNALS.includes(signal)) continue;
     if (lockReadOnly && lockPath === true) continue;
-    if (postureTail === true ? fallbackPostureMatch(re, text)
-      : dataQuotes === true ? fallbackExecutedMatch(re, text) : re.test(text)) return signal;
+    if (texts.some((t) => (postureTail === true ? fallbackPostureMatch(re, t)
+      : dataQuotes === true ? fallbackExecutedMatch(re, t) : re.test(t)))) return signal;
   }
   return null;
 }
@@ -1692,6 +1749,7 @@ export function formatActionGuardPrompt(
     ].join('\n');
   }
   const tool = flattenPromptField(toolName);
+  const signals: string[] = Array.isArray(v.signals) ? v.signals : [];
   return [
     '🛡️ ShieldCortex needs a yes',
     '',
@@ -1700,7 +1758,7 @@ export function formatActionGuardPrompt(
     `Tool:       ${tool}`,
     `Action:     ${flattenPromptField(v.action)}`,
     `Risk:       ${flattenPromptField(v.severity)}`,
-    `Signals:    ${(Array.isArray(v.signals) ? v.signals : []).map(flattenPromptField).join(', ') || 'none'}`,
+    `Signals:    ${[...signals, ...(extraSignalsField(v).extraSignals ?? []).filter((s) => !signals.includes(s))].map(flattenPromptField).join(', ') || 'none'}`,
     `Reason:     ${flattenPromptField(v.reason)}`,
     '',
     '[Allow once]  [Deny]',
@@ -2086,6 +2144,8 @@ interface InterceptorOptions {
     tool: string;
     input: unknown;
     signals: readonly string[];
+    /** Rule names on the guard's record only; an older dist ignores them. */
+    extraSignals?: readonly string[];
     /** #889: package-check findings, plain English. */
     extraReasons?: readonly string[];
     plane: 'openclaw';
@@ -2320,6 +2380,7 @@ export function createInterceptor(
         tool: context.toolName,
         input: context.arguments,
         signals: Array.isArray(v.signals) ? v.signals : [],
+        ...extraSignalsField(v),
         ...(extraReasons && extraReasons.length > 0 ? { extraReasons } : {}),
         plane: 'openclaw',
         agentId: context.agentId,

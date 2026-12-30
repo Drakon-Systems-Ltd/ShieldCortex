@@ -355,6 +355,19 @@ export function describeSignals(signals: readonly string[] | undefined): string 
   return phrases.length === 0 ? 'matched a safety rule' : phrases.join(REASON_SEPARATOR);
 }
 
+/** The WHY line's body with every name the guard found: the reasons of `signals`
+ *  (`shown`, where the card words them itself), then those only `extraSignals` has. */
+export function describeFound(
+  signals: readonly string[] | undefined,
+  extraSignals: readonly string[] | undefined,
+  shown: string = describeSignals(signals),
+): string {
+  if (!Array.isArray(extraSignals) || extraSignals.length === 0) return shown;
+  const own = Array.isArray(signals) && signals.length > 0 ? describeSignals(signals).split(REASON_SEPARATOR) : [];
+  const others = describeSignals(extraSignals).split(REASON_SEPARATOR).filter((r) => !own.includes(r));
+  return [...(own.length > 0 ? [shown] : []), ...others].join(REASON_SEPARATOR);
+}
+
 /**
  * Fit a WHY body into `max` characters by whole reasons, from the front: the
  * first reasons (data leaving the machine) stay whole, and the last ones (the
@@ -3324,14 +3337,19 @@ export interface ApprovalCardSummary {
   who: string;
 }
 
-export interface ApprovalCardInput extends ApprovalCardActionInput, ApprovalCardWhoInput {}
+export interface ApprovalCardInput extends ApprovalCardActionInput, ApprovalCardWhoInput {
+  /** Rule names the guard found and keeps on its record only. They are on the WHY
+   *  line behind the reasons of `signals`; the WHAT is chosen without them. */
+  extraSignals?: readonly string[];
+}
 
 /** Most vetting reasons shown, and the longest one (#889). */
 const MAX_EXTRA_REASONS = 4;
 const MAX_EXTRA_REASON_LEN = 110;
 
 export function buildApprovalCard(input: ApprovalCardInput): ApprovalCardSummary {
-  const { action, reason: base } = cardActionAndReason(input);
+  const { action, reason } = cardActionAndReason(input);
+  const base = describeFound(input.signals, input.extraSignals, reason);
   const extra = (Array.isArray(input.extraReasons) ? input.extraReasons : [])
     .map((r) => flattenCardText(r).replace(/;/g, ','))
     .filter(Boolean)
@@ -3462,10 +3480,10 @@ const CARD_REASON_TEXTS: ReadonlySet<string> = new Set([...Object.values(SIGNAL_
 /** The webhook WHY: each reason one of the guard's fixed phrases
  *  (`SIGNAL_PHRASES`) in its order, once. Anything else — an id the table
  *  does not know, which `describeSignal` shows as the id — reads as "matched
- *  another safety rule". */
+ *  another safety rule". `…` stands for reasons that had no room. */
 export function fixedTemplateReason(text: unknown): string {
   const parts = (typeof text === 'string' ? text : '').split(REASON_SEPARATOR);
-  return [...new Set(parts.map((p) => (CARD_REASON_TEXTS.has(p) ? p : OTHER_RULE)))].join(REASON_SEPARATOR);
+  return [...new Set(parts.map((p) => (CARD_REASON_TEXTS.has(p) || p === '…' ? p : OTHER_RULE)))].join(REASON_SEPARATOR);
 }
 
 /**
@@ -3520,7 +3538,7 @@ export function buildTemplateApprovalCard(input: ApprovalCardInput): ApprovalCar
   } catch {
     /* the generic template */
   }
-  const reasons = [describeSignals(input.signals), ...describeVettingKinds(input.vettingKinds)];
+  const reasons = [describeFound(input.signals, input.extraSignals), ...describeVettingKinds(input.vettingKinds)];
   return {
     action: cardActionTemplate(actionClass),
     reason: fixedTemplateReason(reasons.join(REASON_SEPARATOR)),
