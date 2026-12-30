@@ -44,11 +44,19 @@ import type { NativeArtifactCapture, NativeArtifactProvenance } from './native-e
 import { forEachWindow } from '../scan-windows.js';
 import { bodyIsAllDataRead } from './heredoc-data-read.js';
 import { FilesByPath, LEADS, readTrail, scriptFile, type FilePath, type HereDocument, type ShellItem, type ShellPlace, type ShellTrail, type TextSpan, type TrailAnswer } from './here-document-readers.js';
-import { addPiece, mayHoldLeadingRedirection, newStatement, noteStatement, noteWord, withRedirectionsBehind, type NotedPipeline, type NotedStatement, type NotedWord, type OtherLanguage, type Quote, type WordPiece } from './redirection-order.js';
+import { addPiece, mayHoldLeadingRedirection, newNotes, newStatement, noteStatement, noteWord, withJoinedLines, withoutRedirections, withRedirectionsBehind, type BareText, type NotedPipeline, type NotedStatement, type NotedWord, type OtherLanguage, type Quote, type RedirectionReader, type WordPiece } from './redirection-order.js';
 import { LOCAL_TEXT_RE, addressIsOutside } from './destination-host.js';
 import { APPEND_PART, ARRAY_PART, namesOutsideUrl, readSends, type SendStatement } from './send-destinations.js';
-import { shadowEffectsForCommand, type ShadowEffectsObservation } from './command-model/effects.js';
+import { credentialEgressForCommand, shadowEffectsForCommand, type ReadingWork, type ShadowEffectsObservation } from './command-model/effects.js';
 import { stripHashTails, stripShellComments, type HeredocLang } from './command-model/comments.js';
+import {
+  decodedLiteralPrograms,
+  normaliseCommandText,
+  overlayResolver,
+  routedProgramSurfaces,
+  writtenRuns,
+  type ProgramRegion,
+} from './command-model/block-surfaces.js';
 import {
   MEMORY_DIRECTIVE_SIGNAL,
   memoryDirectiveHoldReason,
@@ -80,7 +88,11 @@ export interface PersistenceLiftOrigin {
   matches?: ToolGuardVerdict['matches'];
 }
 
+/** @internal In-process marker; not a public signal or a serialised field. */
+const derivedUnion = Symbol.for('shieldcortex.guard.derivedUnion');
 export interface ToolGuardVerdict {
+  /** @internal Enumerable for object spreads; never serialised into audit JSON. */
+  [derivedUnion]?: true;
   decision: ToolGuardDecision;
   severity: ToolGuardSeverity;
   family: ToolFamily;
@@ -129,12 +141,16 @@ export interface ToolGuardVerdict {
   /**
    * A record of what the checks of the further scripts add (see
    * `foldScriptSources`): rule names that the verdict on the first scripts did
-   * not carry. Sorted, names only. RECORD ONLY: nothing that releases or holds
-   * a call reads it. It can leave a name out. A name can be here whichever
+   * not carry. Sorted, names only. RECORD ONLY: no host and no `autoApprove`
+   * entry reads it to release or hold a call. Inside the guard it is joined when
+   * verdicts are merged, and only `withDerivedFinding` uses it to tell a repeated
+   * finding from a new one.
+   * It can leave a name out. A name can be here whichever
    * verdict won, whatever its tier, and whether or not it is in `signals` too.
    *
-   * Its limit: a name the first verdict already carries is not repeated here,
-   * so the field does not say that a further script matched the same rule too.
+   * Its limit: a name the first verdict already carries is usually not repeated
+   * here, so the field does not say whether a further script matched the same
+   * rule too.
    *
    * Absent when the further checks added no name; never an empty array.
    */
@@ -4133,6 +4149,192 @@ class DeleteRootOrHomeFinder implements RowExec {
   }
 }
 
+// Rows for a command in command position, after any variable assignments:
+//   SEP \s* (?: ASSIGN )* TAIL   and, for two rows,   | OTHER
+// with SEP a separator or the start of the text and ASSIGN = \w+= VALUE \s+.
+// From every line of a run of assignments the plain regex reads the rest of the
+// run again. From a separator s:
+//   - TAIL never starts with \s, so \s* takes its whole run, to p.
+//   - an assignment at p must take the whole \w run, the whole \S run and the
+//     whole \s run, so the one position after it is fixed: the assignments from
+//     p are one fixed walk, and TAIL can match only at a step of that walk. The
+//     star is greedy, so the last such step is the one taken.
+// So the row matches at s iff some step from p has a TAIL. `lastTail` answers
+// that for each step once, whichever separator asks. The walks of two
+// separators meet, so a search reads each step once. OTHER never starts where
+// SEP can with a match of its own, except at the start of the text, where the
+// row tries it first (`file-delete`).
+const ASSIGNED_SEP = String.raw`(?:^|[;&|(\n]|\$\()`;
+const ASSIGNED_ANY = String.raw`\w+=\S*\s+`;
+
+interface AssignedRowSpec { sep: RegExp; assign: RegExp; tail: RegExp; other: RegExp | null; otherAt: RegExp | null; }
+
+/** Work of the finder below, counted apart from the other rows; metered only. */
+let assignedSteps = 0;
+
+class AssignedCommandFinder implements RowExec {
+  private seps: readonly number[] | null = null;
+  /** Index in `seps` where the search under way goes on. */
+  private i = 0;
+  private spaceEnd: Int32Array = new Int32Array(0);
+  private wordEnd: Int32Array = new Int32Array(0);
+  /** 0: not asked yet; else 1 + the last step with a TAIL, or -1 for none. */
+  private lastTail: Int32Array = new Int32Array(0);
+  /** The last answer of `assigned`, and the start it was asked for. */
+  private nextFrom = -1;
+  private next: RegExpExecArray | null = null;
+
+  constructor(private readonly row: AssignedRowSpec, private readonly text: string) {}
+
+  private prepare(): readonly number[] {
+    const t = this.text;
+    const n = t.length;
+    const spaceEnd = new Int32Array(n + 1).fill(n);
+    const wordEnd = new Int32Array(n + 1).fill(n);
+    for (let i = n - 1; i >= 0; i--) {
+      const space = isJsSpaceCode(t.charCodeAt(i));
+      spaceEnd[i] = space ? spaceEnd[i + 1]! : i;
+      wordEnd[i] = space ? i : wordEnd[i + 1]!;
+    }
+    if (rowScanMeter) assignedSteps += 3 * n;
+    this.spaceEnd = spaceEnd;
+    this.wordEnd = wordEnd;
+    this.lastTail = new Int32Array(n + 1);
+    return lookaheadPositions(this.row.sep, t);
+  }
+
+  /** Whether `re`, sticky, matches at p. */
+  private at(re: RegExp, p: number): boolean {
+    re.lastIndex = p;
+    const hit = re.test(this.text);
+    if (rowScanMeter) assignedSteps += 1 + (hit ? re.lastIndex - p : 0);
+    return hit;
+  }
+
+  private tailFrom(p: number): number {
+    const steps: number[] = [];
+    let last = -1;
+    for (let q = p; ;) {
+      const known = this.lastTail[q]!;
+      if (known !== 0) { last = known > 0 ? known - 1 : -1; break; }
+      steps.push(q);
+      if (!this.at(this.row.assign, q)) break;
+      const end = this.wordEnd[q]!;
+      if (this.spaceEnd[end] === end) break;            // no \s after the value
+      q = this.spaceEnd[end]!;
+    }
+    while (steps.length > 0) {
+      const q = steps.pop()!;
+      if (last < 0 && this.at(this.row.tail, q)) last = q;
+      this.lastTail[q] = last < 0 ? -1 : last + 1;
+    }
+    return last;
+  }
+
+  /** The first match at or after `from` that starts with a separator. */
+  private assigned(from: number): RegExpExecArray | null {
+    if (this.nextFrom >= 0 && from >= this.nextFrom && (this.next === null || this.next.index >= from)) return this.next;
+    this.nextFrom = from;
+    this.next = null;
+    this.seps ??= this.prepare();
+    const list = this.seps;
+    if (this.i > 0 && list[this.i - 1]! >= from) this.i = 0;
+    while (this.i < list.length && list[this.i]! < from) this.i++;
+    // The start of the text is a separator of no length.
+    if (from === 0) this.next = this.from(0, 0);
+    for (; this.next === null && this.i < list.length; this.i++) {
+      const s = list[this.i]!;
+      this.next = this.from(s, s + (this.text[s] === '$' ? 2 : 1));
+    }
+    return this.next;
+  }
+
+  exec(from: number): RegExpExecArray | null {
+    if (from > this.text.length) return null;
+    const m = this.assigned(from);
+    const { other, otherAt } = this.row;
+    if (!other || !otherAt) return m;
+    if (m === null) {
+      other.lastIndex = from;
+      return other.exec(this.text);
+    }
+    // Like the plain regex, never look for OTHER past the match.
+    for (let p = from; p <= m.index; p++) {
+      otherAt.lastIndex = p;
+      const o = otherAt.exec(this.text);
+      if (o) return o;
+    }
+    return m;
+  }
+
+  /** The match from a separator at s that ends before `body`, or null. */
+  private from(s: number, body: number): RegExpExecArray | null {
+    if (rowScanMeter) assignedSteps += 1;
+    const q = this.tailFrom(this.spaceEnd[body]!);
+    if (q < 0) return null;
+    this.at(this.row.tail, q);
+    const m = [this.text.slice(s, this.row.tail.lastIndex)] as unknown as RegExpExecArray;
+    return Object.assign(m, { index: s, input: this.text, groups: undefined });
+  }
+}
+
+/** Table row regex -> the parts its finder needs. Filled after the tables. */
+const ASSIGNED_ROWS = new Map<RegExp, AssignedRowSpec>();
+
+/** The SEP and ASSIGN of the table rows; `modify-scheduler` leaves out an
+ *  assignment whose value is an open quote. */
+const ASSIGNED_SHAPES: ReadonlyArray<[sep: string, assign: string]> = [
+  [ASSIGNED_SEP, ASSIGNED_ANY],
+  [ASSIGNED_SEP.replace('\\n]', '\\n"\'`]'), ASSIGNED_ANY],
+  [ASSIGNED_SEP, String.raw`\w+=(?!'[^"'\s]*(?:\s|$)|"(?:[^"'\s` + '`' + String.raw`$]|\$(?!\())*(?:\s|$))\S*\s+`],
+];
+
+/** The alternatives of a regex source that are not inside a group. */
+function topAlternatives(source: string): string[] {
+  const out = [''];
+  let depth = 0;
+  for (const piece of source.match(/\\.|\[(?:\\.|[^\]\\])*\]|[^]/g) ?? []) {
+    if (piece === '(') depth++;
+    if (piece === ')') depth--;
+    if (piece === '|' && depth === 0) out.push('');
+    else out[out.length - 1] += piece;
+  }
+  return out;
+}
+
+/** Attach a finder to `row` when it has exactly the shape above; any other row
+ *  is searched by its plain regex. */
+function attachAssignedRow(row: RegExp): void {
+  if (row.flags !== 'i') return;
+  const alternatives = topAlternatives(row.source);
+  for (const [sep, assign] of ASSIGNED_SHAPES) {
+    const head = String.raw`${sep}\s*(?:${assign})*`;
+    let tail: string | undefined;
+    let other: string[] = [];
+    if (alternatives[0]!.startsWith(head)) {
+      tail = alternatives[0]!.slice(head.length);
+      other = alternatives.slice(1);
+    } else {
+      // `file-delete`: the assignments are one way to reach its last word.
+      const more = String.raw`|\bxargs\s+(?:-\S+\s+)*|-exec\s+)`;
+      const from = String.raw`(?:${head}(?:sudo\s+)?${more}`;
+      const last = alternatives.at(-1)!;
+      if (!last.startsWith(from)) continue;
+      const word = last.slice(from.length);
+      tail = String.raw`(?:sudo\s+)?${word}`;
+      other = [...alternatives.slice(0, -1), `(?:${more.slice(1)}${word}`];
+    }
+    ASSIGNED_ROWS.set(row, {
+      sep: new RegExp(`(?=(${sep.replace('^|', '')}))`, 'g'),
+      assign: new RegExp(assign.replace(String.raw`\S*\s+`, ''), 'iy'),
+      tail: new RegExp(tail, 'iy'),
+      other: other.length > 0 ? new RegExp(other.join('|'), 'gi') : null,
+      otherAt: other.length > 0 ? new RegExp(other.join('|'), 'iy') : null,
+    });
+    return;
+  }
+}
+
 interface RowFinderSpec {
   /** Exactly the table row this finder was derived from. */
   row: RegExp;
@@ -4184,6 +4386,8 @@ const ROW_FINDERS = new Map<RegExp, RowFinderSpec>();
 function rowScanFor(p: Pattern, text: string): RowExec | null {
   const a = ROW_SCANS.get(p.re);
   if (a) return new RowScan(a, text);
+  const assigned = ASSIGNED_ROWS.get(p.re);
+  if (assigned) return new AssignedCommandFinder(assigned, text);
   const f = ROW_FINDERS.get(p.re);
   return f ? f.make(text) : null;
 }
@@ -4232,6 +4436,9 @@ export const __rowScanForTest = {
   finderSpecs(): Array<Omit<RowFinderSpec, 'make'>> {
     return ROW_FINDER_SPECS.map(({ row, lead, sep, pieces, classes }) => ({ row, lead, sep, pieces, classes }));
   },
+  /** Rows for a command after assignments (AssignedCommandFinder). */
+  assignedRows(): RegExp[] { return [...ASSIGNED_ROWS.keys()]; },
+  assignedWork(): number { return assignedSteps; },
   exec(row: RegExp, text: string, from: number): RegExpExecArray | null {
     return rowExecFor(row, text).exec(from);
   },
@@ -4247,7 +4454,7 @@ export const __rowScanForTest = {
   counters(): { steps: number; fallbacks: number; resumed: number } {
     return { steps: rowScanSteps, fallbacks: rowScanFallbacks, resumed: rowScanResumes };
   },
-  reset(): void { rowScanSteps = 0; rowScanFallbacks = 0; rowScanResumes = 0; },
+  reset(): void { rowScanSteps = 0; rowScanFallbacks = 0; rowScanResumes = 0; assignedSteps = 0; },
 };
 
 for (const spec of ROW_SCAN_SPECS) {
@@ -4265,6 +4472,8 @@ for (const spec of ROW_FINDER_SPECS) {
     if (p.re.source === spec.row.source && p.re.flags === spec.row.flags) ROW_FINDERS.set(p.re, spec);
   }
 }
+
+for (const p of [...CATASTROPHIC, ...DANGEROUS, ...SENSITIVE]) attachAssignedRow(p.re);
 
 function firstMatch(patterns: Pattern[], text: string): string | null {
   for (const p of patterns) {
@@ -7082,6 +7291,7 @@ const REMEDIATION: Record<string, string> = {
   'registry-code-exec': 'review the package + source on the registry before running (npx/bunx/uvx/dlx fetch and execute immediately)',
   'privilege-escalation': 'run the specific privileged step yourself, or approve this exact command from your own terminal with `shieldcortex approve`',
   'external-egress': 'confirm the destination and payload before data leaves the host',
+  'env-credential-egress': 'a credential from the environment may be sent to a URL not recognised as its own issuer — confirm the destination before the secret leaves the host',
   'git-force-push': 'confirm the branch and remote; a force-push can overwrite others’ work',
   'file-delete': 'confirm the target path before deleting',
   'recursive-find-delete': 'confirm the target path before deleting — this recursively removes every match under it',
@@ -7223,6 +7433,7 @@ export function isCriticalPath(path: string): boolean {
 // `pnpm/yarn dlx` (an explicit fetch-and-run subcommand) get no such pass;
 // they are matched unconditionally by the DANGEROUS patterns above.
 const NPX_BUNX_COMMAND_RE = /(?:^|[;&|(\n]|\$\()\s*(?:\w+=\S*\s+)*(?:sudo\s+)?(?:npx|bunx)\b/i;
+attachAssignedRow(NPX_BUNX_COMMAND_RE);
 /** npx's OWN flags that mean "fetch this from the registry and run it". */
 const NPX_GATE_FLAG_RE = /^(?:-y|--yes|-p|--package(?:=.*)?|-c|--call(?:=.*)?|--registry(?:=.*)?|--ignore-existing)$/i;
 /** npx flags that consume the FOLLOWING token as their value. */
@@ -7279,7 +7490,7 @@ function commandWordIndex(tokens: readonly string[]): number {
  * command-position regex had: `timeout 30 npx -y pkg@latest` was not gated at all.
  */
 function isGatedNpxBunx(text: string): boolean {
-  if (!NPX_BUNX_COMMAND_RE.test(text) && !/\b(?:npx|bunx)\b/i.test(text)) return false;
+  if (!/\b(?:npx|bunx)\b/i.test(text)) return false;     // every match of NPX_BUNX_COMMAND_RE has one
   return fetchesWithNpxBunx(plainArgvs(text));
 }
 
@@ -8629,6 +8840,8 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
     at.dup = undefined;
     at.feeds = undefined;
   };
+  /** Behind a `|` and the line breaks taken away there: a `&` here belongs to it. */
+  let behindPipe = -1;
   let liveFrom = 0;
   const enter = (next: ShellLevel, op = '<'): void => {
     if (levels.length === 1) liveFrom = i;
@@ -8693,7 +8906,10 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
       const found = linesFor(h).get(h.end);
       while (found && found.next < found.starts.length && found.starts[found.next]! < start) { found.next++; steps++; }
       const end = found?.starts[found.next];
-      if (end === undefined) continue;
+      if (end === undefined) {
+        if (notes) notes.open ??= { start, literal: h.literal, end: h.end };
+        continue;
+      }
       const body = text.slice(start, end);
       const document: HereDocument | undefined = trail && {
         text: h.tabs ? body.replace(/^\t+/gm, '') : body, literal: h.literal, reader: h.reader, ...(within ? { within } : {}), start, end, live: [],
@@ -8736,7 +8952,12 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
     }
     if (c === '\\' && next === '"' && at.quotedTicks) { c = next; i++; }
     if (c === '\\') {
-      if (next === '\n') { i += 2; continue; }               // the shell deletes it
+      if (next === '\n') {                                   // the shell deletes it
+        notes?.joins.push({ start: i, end: i + 2 });
+        if (behindPipe === i) behindPipe += 2;
+        i += 2;
+        continue;
+      }
       put(inQuotes && next !== undefined && !'"\\$`'.includes(next) ? c + next : next ?? c, i, i + 2);
       at.quoted = true;
       i += 2;
@@ -8767,6 +8988,7 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
         j += text[j] === '\\' ? 2 : 1;
       }
       steps += 2 * EXPANSION_STEPS + 2 * (j - i);            // decoding costs more than reading on
+      if (notes) put('');                                    // an empty one is a word too
       if (notes) for (const m of text.slice(i + 2, j).matchAll(ANSI_C_PART_RE)) put(ansiCText(m[0]), i + 2 + m.index, i + 2 + m.index + m[0].length, '$');
       else put(ansiCText(text.slice(i + 2, j)));
       at.quoted = true;
@@ -8802,6 +9024,7 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
       i++;
       continue;
     }
+    if (notes && c === '&' && behindPipe === i) notes.joins.push({ start: i, end: i + 1 });
     if ((c === '<' || c === '>' || (c === '&' && next === '>'))) {
       if (c !== '&' && next === '(') { put(PROCESS_TEXT, i, i + 2); enter(level(')', false, false, true), c); i += 2; continue; }
       const fd = at.word !== null && !at.quoted && c !== '&' && SHELL_DESCRIPTOR_RE.test(at.word) ? at.word : null;
@@ -8841,7 +9064,7 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
       if (c === '&' && next === '&') at.chained = 'and';
       else if (c === '|') {
         at.chained = next === '|' || text[i - 1] === '|' ? 'and' : 'pipe';
-        if (at.chained === 'pipe') at.pipe = true;
+        if (at.chained === 'pipe') { at.pipe = true; behindPipe = i + 1; }
       }
       else if (c === ';') at.chained = undefined;
       // Only a `|` goes on with the pipeline, and what follows it can stand on the next line.
@@ -8978,6 +9201,27 @@ export const MAX_FURTHER_INLINE_RECURSION = 6;
  * so what runs past it is one stage and the short rest of one group.
  */
 const FURTHER_TIME_LIMIT_MS = 2_000;
+/**
+ * Time the derived surfaces of a call may take in all (`withDerivedSurfaces`),
+ * in both orders of the call together (`inBothOrders`). In each order it counts from
+ * where the answer for the command itself is complete, so the search
+ * for them and their first evaluation are under it too.
+ *
+ * What the limits of a call add up to, with a script reader: 2 s for the scripts
+ * of the first comment reading and 2 s for those of the second, the added phase
+ * in what the slower of the two left of its 2 s, so at most 4 s for the command;
+ * then this 1 s. A second order can take the 4 s for the command again. That is
+ * 9 s, and the hooks of Claude Code and OpenClaw have 30 s. The first evaluation of each comment reading is not cut, and any one
+ * stage can run past a limit, so this is no bound on the time of a call.
+ */
+const DERIVED_TIME_LIMIT_MS = 1_000;
+/** When the derived surfaces stop, from the start of a call with no script
+ *  reader. Once it is reached, neither the search for them nor the judging of
+ *  one starts; a search under way is not cut. The first evaluation of the
+ *  command has no limit there either, and its second comment reading starts only
+ *  in the first second.
+ *  The API worker makes such calls and gives each 2 s (`JUDGE_LIMIT_MS`). */
+const NO_READER_CALL_LIMIT_MS = 1_800;
 /** Size of the text one stage of a further group may scan with no time set
  *  aside for it, and the time set aside per character over that. One stage
  *  cannot be interrupted, and its time grows with the text. */
@@ -9289,7 +9533,8 @@ const MAX_SCRIPT_BYTES = 262_144;
 /** Total folded content per command text (one fold) — the bound on its scan
  *  work, so the guard does not stall the host gateway (zeroth law). For a whole
  *  call the further part is bounded by `MAX_FURTHER_READS` new paths and
- *  `MAX_RESOLVED_BYTES`, on top of the first evaluation's own reads. Measured
+ *  `MAX_RESOLVED_BYTES`, on top of the first evaluation's own reads, and
+ *  each derived surface by as much again (see `withDerivedSurfaces`). Measured
  *  on the ARM box: a full 256KB fold costs ~22ms of synchronous scanning; a
  *  real-world script (a few KB) is sub-millisecond. Re-measured for #532's
  *  comment-blanking pass: 22ms for a comment-free 256KB fold (an `includes`
@@ -9455,8 +9700,14 @@ interface ScriptReads {
   round: number;
   /** The evaluation under way has judged a group for the first time. */
   progressed: boolean;
-  /** Milliseconds since the outer call started. */
+  /** Milliseconds since the outer call started, or since the search for
+   *  derived surfaces when `derived`. */
   elapsed: () => number;
+  /** The most `elapsed` may be when something further is read or judged. */
+  limit: number;
+  /** These are the reads of a derived surface, whose first evaluation is under
+   *  the limit too. */
+  derived: boolean;
   /** The clock kept a further script from being read or judged. */
   outOfTime: boolean;
   /** Verdicts of the surfaces the evaluation under way has finished. */
@@ -9483,34 +9734,36 @@ interface CallFold extends ScriptFoldParts {
   typed: Set<string>;
 }
 
-/** Thrown when the clock stops a further group between two stages; caught in
- *  `withFurtherScripts` and nowhere else. */
+/** Thrown when the clock stops a further group between two stages; answered in
+ *  `withFurtherScripts`, or for a derived surface in `withDerivedSurfaces`. */
 const GROUP_STOPPED = Symbol('further group stopped');
 
 /** Stop the evaluation under way when no time is left to scan `chars` more
  *  characters. Only ever called for an evaluation that holds the scripts of a
- *  further group. */
+ *  further group, or for a derived surface. */
 function stopWhenOutOfTime(reads: ScriptReads, chars: number): void {
   const ahead = Math.max(0, chars - STAGE_FREE_CHARS) * STAGE_MS_PER_CHAR;
-  if (reads.elapsed() + ahead > FURTHER_TIME_LIMIT_MS) throw GROUP_STOPPED;
+  if (reads.elapsed() + ahead > reads.limit) throw GROUP_STOPPED;
 }
 
 /** Whether the clock keeps the next further script from being read; recorded. */
 function readTimeIsUp(reads: ScriptReads): boolean {
-  if (reads.elapsed() > FURTHER_TIME_LIMIT_MS) reads.outOfTime = true;
+  if (reads.elapsed() > reads.limit) reads.outOfTime = true;
   return reads.outOfTime;
 }
 
 /** Keep what a finished surface found: for the record, and in case the clock
  *  stops a later surface of the same evaluation. */
 function keepFinished(v: ToolGuardVerdict, options: CoreOptions | undefined): ToolGuardVerdict {
-  if (options?.scriptReads?.further) options.scriptReads.finished.push(v);
+  const reads = options?.scriptReads;
+  if (reads && (reads.further || reads.derived)) reads.finished.push(v);
   return v;
 }
 
 /** @internal Test seam: the clock of the time limit, and what is told of each
- *  evaluation, of the first verdict, of each further group as it is judged and
- *  of each text the comment reader walks. Not exported from the package entry. */
+ *  evaluation and of the first verdict of the command itself, of each further
+ *  group as it is judged and of each text the comment reader walks.
+ *  Not exported from the package entry. */
 export const __furtherJudgingForTest: {
   now: () => number;
   evaluated?: () => void;
@@ -9546,6 +9799,12 @@ type CoreOptions = Pick<ToolGuardOptions, 'resolveScriptSource' | 'isReviewedScr
   findings?: ToolGuardVerdict[];
   /** Given each command text of the call; what it returns is judged. */
   commandText?: (text: string) => string;
+  /** See `CallOrder`. */
+  bareText?: (text: string) => BareText | null;
+  /** See `CallOrder`. */
+  joinedText?: (text: string) => string;
+  /** See `CallOrder`. */
+  comparisons?: ReadingWork;
 };
 
 /**
@@ -11740,7 +11999,8 @@ function commandEvidencePass(
  *
  * `settle` is applied to the answer of each reading: a check outside the scripts
  * that can still make it a block. `phase` is given each reading as it ends, for
- * `withAddedPhase`, which starts after both.
+ * `withAddedPhase`, which starts after both. With `derivedLimit`, for a derived
+ * surface, that one limit from `startedAt` holds for both readings.
  */
 function inBothReadings(
   startedAt: number,
@@ -11748,6 +12008,7 @@ function inBothReadings(
   judge: (options: CoreOptions) => ToolGuardVerdict,
   phase: AddedPhase,
   settle: (v: ToolGuardVerdict, comments: CommentReading) => ToolGuardVerdict = v => v,
+  derivedLimit?: number,
 ): ToolGuardVerdict {
   const resolve = options?.resolveScriptSource;
   const handedBack = new Map<string, string | null>();
@@ -11764,19 +12025,18 @@ function inBothReadings(
   };
   const texts: CommentReading['texts'] = new Map();
   const line: CommentReading = { mode: 'line', texts };
-  const first = settle(withFurtherScripts(startedAt, shared, o => judge({ ...o, comments: line }), phase), line);
+  const first = settle(withFurtherScripts(startedAt, shared, o => judge({ ...o, comments: line }), phase, derivedLimit), line);
   firstDone = true;
   if (first.decision === 'block' || first.signals.includes(TIME_LIMIT_SIGNAL)) return first;
   if (startedAt === TIME_SPENT) return heldForTime(first);
   if (texts.size === 0) return first;
-  const firstEnded = __furtherJudgingForTest.now();
+  const nextStart = derivedLimit === undefined ? __furtherJudgingForTest.now() : startedAt;
   if (![...texts.keys()].some(text => walkedOnce(text, texts) !== stripHashTails(text))) return first;
-  if (typeof resolve !== 'function' && 2 * (__furtherJudgingForTest.now() - startedAt) > FURTHER_TIME_LIMIT_MS) {
-    return heldForTime(first, [TIME_LIMIT_SIGNAL],
-      `not all of this command was checked in the time allowed [rule: ${TIME_LIMIT_SIGNAL}; fix: split it into shorter commands]`);
+  if (derivedLimit === undefined && typeof resolve !== 'function' && 2 * (__furtherJudgingForTest.now() - startedAt) > FURTHER_TIME_LIMIT_MS) {
+    return heldForOwnText(first);
   }
   const quoted: CommentReading = { mode: 'quoted', texts };
-  return mergeReadings(first, settle(withFurtherScripts(firstEnded, shared, o => judge({ ...o, comments: quoted }), phase), quoted));
+  return mergeReadings(first, settle(withFurtherScripts(nextStart, shared, o => judge({ ...o, comments: quoted }), phase, derivedLimit), quoted));
 }
 
 /**
@@ -11810,8 +12070,7 @@ export function evaluateToolCall(
   options?: ToolGuardOptions,
   skipSchema = false,
 ): ToolGuardVerdict {
-  let v = inBothOrders(toolName, args, options, (a, o, shell, commandText, startedAt) =>
-    judgeInOneOrder(toolName, a, config, o, skipSchema, shell, commandText, startedAt));
+  let v = inBothOrders(toolName, args, options, (a, o, order) => judgeInOneOrder(toolName, a, config, o, skipSchema, order));
   // A rescan pass: no drift observation. It is intentionally unobserved: it skips
   // `withShadowEffects`, so its verdict carries no shadow record (absent = not
   // observed, #1065).
@@ -11830,25 +12089,80 @@ export function evaluateToolCall(
   return withShadowEffects(nativeExec ? { ...v, nativeExec } : v, toolName, args, options);
 }
 
-/** The complete answer for the texts of one call, on the steps of `shell`. */
+/** What the derived surfaces of both orders of a call draw on together. The time
+ *  for judging them starts after the command itself is judged. Its credential check takes
+ *  from it too, where it reads a text without its redirections or with its lines joined.
+ *  Only the limit for a call without a script reader counts from the start of the call. */
+interface DerivedBudget {
+  callStartedAt: number;
+  /** Where the derived surfaces of the last order judged started. */
+  derivedFrom?: number;
+  derivedMs: number;
+  derivedSteps: number;
+  /** `ShellReading.asShell` of the derived surfaces. */
+  derivedAsShell: Set<string>;
+  /** Set while a derived surface is judged: what is read for it draws on these steps. */
+  derivedShell?: ShellReading;
+  /** The command itself, without its derived surfaces, ran out of time in the last order judged. */
+  timeSpent: boolean;
+}
+
+/** One order of a call: the steps and the time it has, and how it reads its texts. */
+interface CallOrder {
+  shell: ShellReading;
+  startedAt: number;
+  budget: DerivedBudget;
+  /** Given each command text of the call, those of its derived surfaces too; what it returns is judged. */
+  commandText: (text: string) => string;
+  /** The same for a file that the command itself writes. */
+  writtenText: (path: string, text: string) => string;
+  /** The same for a file the command has read, when a derived surface asks for it. */
+  readAgain: (path: string, text: string | null) => string | null;
+  /** A text without its redirections, null when it has none: on the steps and the time
+   *  of the derived surfaces. Throws when those are spent. */
+  bareText: (text: string) => BareText | null;
+  /** A text with its lines joined as the shell joins them, likewise. */
+  joinedText: (text: string) => string;
+  /** The comparisons of each reading of a text without its redirections, for all of the call
+   *  together. They take nothing from the steps of the derived surfaces. */
+  comparisons: ReadingWork;
+}
+
+/** A backslash in front of a line break, or a `|&`. */
+const JOINED_RE = /\\\n|\|&/;
+
+/** Where the shell reading finds the redirections and here-documents of `text`. */
+function redirectionsIn(text: string, asBody: boolean, shell: ShellReading): ReturnType<RedirectionReader['read']> {
+  const redirections = newNotes();
+  const trail: ShellTrail = { places: [], documents: [], redirections };
+  shellStatements(text, shell, MAX_INLINE_RECURSION, asBody, trail);
+  return { notes: redirections, documents: trail.documents };
+}
+
+/** The complete answer for the texts of one call, with its derived surfaces, on
+ *  the steps of `order.shell`. */
 function judgeInOneOrder(
   toolName: string,
   args: Record<string, unknown>,
   config: IronDomeConfig | undefined,
   options: ToolGuardOptions | undefined,
   skipSchema: boolean,
-  shell: ShellReading,
-  commandText: (text: string) => string,
-  startedAt = __furtherJudgingForTest.now(),
+  order: CallOrder,
 ): ToolGuardVerdict {
+  const { shell, startedAt, budget, commandText, bareText, joinedText, comparisons } = order;
   const phase: AddedPhase = { shell, readings: [] };
   // A rescan pass: no evidence pass (the outer call already ran it, and
   // re-running it here would recurse).
-  if (skipSchema) return withAddedPhase(inBothReadings(startedAt, options, o => evaluateToolCallCore(toolName, args, config, { ...o, commandText }, true), phase), phase);
+  if (skipSchema) {
+    const v = withAddedPhase(inBothReadings(startedAt, options, o => evaluateToolCallCore(toolName, args, config, { ...o, commandText, bareText, joinedText, comparisons }, true), phase), phase);
+    budget.timeSpent = v.signals.includes(TIME_LIMIT_SIGNAL);
+    return v;
+  }
 
   // The findings are read after every stage and merge below, which choose by
   // `signals`: what they return stays as it is, with names added at the end.
   const findings: ToolGuardVerdict[] = [];
+  const known = new Map<string, string | null>();
   const rejectedProcessCall = (v: ToolGuardVerdict): boolean => v.severity === 'dangerous'
     && exactSpecialContractName(toolName) === 'openclaw.process' && !validateToolInput(toolName, args, 'enforce').ok;
   // Typed text of a rejected `process` call that ends at the dangerous tier. It
@@ -11865,11 +12179,24 @@ function judgeInOneOrder(
     return v;
   };
   const judged = inBothReadings(
-    startedAt, options, o => gatedVerdict(toolName, args, config, { ...o, findings, commandText }), phase, withTypedText,
+    startedAt, keepReads(options, known), o => gatedVerdict(toolName, args, config, { ...o, findings, commandText, bareText, joinedText, comparisons }), phase, withTypedText,
   );
   const complete = findings.reduce(keepTighteningSignals, judged);
+  // What the readings of the added phase found by themselves, beside `findings`.
+  const added: ToolGuardVerdict[] = [];
   // The evaluations of the added phase have findings too.
-  return findings.reduce(keepTighteningSignals, withAddedPhase(complete, phase, added => withExecPersistence(toolName, args, added)));
+  let v = findings.reduce(keepTighteningSignals, withAddedPhase(complete, phase, a => {
+    added.push(withExecPersistence(toolName, args, a));
+    return added.at(-1)!;
+  }));
+  // The answer for the command itself is complete here. What follows only adds
+  // to it: the derived surfaces, and what a hold that needs every signal
+  // covered also has to list.
+  budget.timeSpent = v.signals.includes(TIME_LIMIT_SIGNAL);
+  const own = [...findings, ...added];
+  const derived: ToolGuardVerdict[] = [];
+  v = withDerivedSurfaces(toolName, args, config, keepReads(options, known, order.readAgain), order, v, own, derived);
+  return withEveryFinding(v, [...own, ...derived]);
 }
 
 /** @internal Test seam: given the typed texts as the second order has them, and
@@ -11885,8 +12212,10 @@ export const __redirectionOrderForTest: { judging?: (texts: string[]) => void; f
  * only add to it (`mergeOrders`). The second has the steps the first left over,
  * and a time limit of its own from there, like the second comment reading. When
  * the first ran out of time, the second is one evaluation: the typed texts and
- * the first scripts. When the second fails or the steps are spent, the first
- * answer stands, and the call at least asks.
+ * the first scripts. The derived surfaces belong to each answer, and those of both
+ * draw on one `DerivedBudget`: they take no steps from the command itself, also where
+ * they are read for redirections. When the second fails or the steps are spent, the first answer stands, and the call at
+ * least asks.
  * It judges the script texts the first one was handed, and an operator's review
  * of a script is asked about the text of the file.
  */
@@ -11894,54 +12223,85 @@ function inBothOrders(
   toolName: string,
   args: Record<string, unknown>,
   options: ToolGuardOptions | undefined,
-  judge: (
-    args: Record<string, unknown>, options: ToolGuardOptions | undefined, shell: ShellReading, commandText: (text: string) => string, startedAt?: number,
-  ) => ToolGuardVerdict,
+  judge: (args: Record<string, unknown>, options: ToolGuardOptions | undefined, order: CallOrder) => ToolGuardVerdict,
 ): ToolGuardVerdict {
   const shell = newShellReading();
+  const startedAt = __furtherJudgingForTest.now();
+  const budget: DerivedBudget = { callStartedAt: startedAt, derivedMs: DERIVED_TIME_LIMIT_MS, derivedSteps: shell.left, derivedAsShell: new Set(), timeSpent: false };
   const typed = new Set<string>();
   const files = new Map<string, string | null>();
+  /** The texts and files that only a derived surface has. */
+  const derived = { typed: new Set<string>(), written: [] as Array<[path: string, text: string]>, files: new Map<string, string | null>() };
   const resolve = options?.resolveScriptSource;
   const read = (path: string): string | null => {
-    files.set(path, null);                               // what a resolver that throws leaves behind
+    const known = budget.derivedShell ? derived.files : files;
+    known.set(path, null);                               // what a resolver that throws leaves behind
     const text = resolve!(path);
-    files.set(path, text);
+    known.set(path, text);
     return text;
   };
+  // The documents of a command share its words: they are walked once.
+  const languages = new WeakMap<readonly string[], boolean>();
+  const otherLanguage = (words: readonly string[]): boolean => {
+    let other = languages.get(words);
+    if (other === undefined) {
+      const base = commandBaseName(words[commandWordIndex(words)] ?? '');
+      other = SCRIPT_INTERPRETER.test(base) && langFromInterpreter(base) !== 'sh';
+      languages.set(words, other);
+    }
+    return other;
+  };
+  /** What `make` gives for a text, on the steps and the time of the derived surfaces. */
+  const onDerivedBudget = <T>(known: Map<string, T>, text: string, make: (reader: Pick<RedirectionReader, 'read' | 'otherLanguage'>) => T): T => {
+    if (known.has(text)) return known.get(text)!;
+    const own = budget.derivedShell ?? { ...newShellReading(), left: budget.derivedSteps, asShell: budget.derivedAsShell };
+    const from = __furtherJudgingForTest.now();
+    const made = make({ read: (t, asBody) => redirectionsIn(t, asBody, own), otherLanguage });
+    if (!budget.derivedShell) {
+      budget.derivedSteps = own.left;
+      budget.derivedMs -= __furtherJudgingForTest.now() - from;
+    }
+    if (own.left < 0 || budget.derivedMs < 0) throw new Error('no steps or time left');
+    known.set(text, made);
+    return made;
+  };
+  const comparisons: ReadingWork = { steps: 0, limit: shell.left };
+  const bareTexts = new Map<string, BareText | null>();
+  const bareText = (text: string): BareText | null => (/[<>]/.test(text) ? onDerivedBudget(bareTexts, text, reader => withoutRedirections(text, reader)) : null);
+  const joinedTexts = new Map<string, string>();
+  const joinedText = (text: string): string => (JOINED_RE.test(text) ? onDerivedBudget(joinedTexts, text, reader => withJoinedLines(text, reader)) : text);
   const first = judge(
-    args, typeof resolve === 'function' ? { ...options, resolveScriptSource: read } : options, shell,
-    text => { typed.add(text); return text; },
+    args, typeof resolve === 'function' ? { ...options, resolveScriptSource: read } : options,
+    {
+      shell, startedAt, budget, bareText, joinedText, comparisons,
+      commandText: text => { (budget.derivedShell ? derived.typed : typed).add(text); return text; },
+      writtenText: (path, text) => { derived.written.push([path, text]); return text; },
+      readAgain: (path, text) => { derived.files.set(path, text); return text; },
+    },
   );
   const contents = shellArguments(toolName, args);
-  const texts = [...typed, ...contents.map(([, text]) => text), ...[...files.values()].filter(t => typeof t === 'string')];
+  const derivedFiles = [...derived.files, ...derived.written];
+  const texts = [
+    ...typed, ...derived.typed, ...contents.map(([, text]) => text), ...[...files, ...derivedFiles].flatMap(([, t]) => (typeof t === 'string' ? [t] : [])),
+  ];
   if (!texts.some(mayHoldLeadingRedirection)) return first;
-  const timeSpent = first.signals.includes(TIME_LIMIT_SIGNAL);
+  const { timeSpent, derivedFrom } = budget;
+  if (derivedFrom !== undefined) budget.derivedMs -= __furtherJudgingForTest.now() - derivedFrom;
   const held = (v = first): ToolGuardVerdict => (timeSpent ? v : heldForTime(v));
   try {
-    const known = new Map<string, string>();
-    // The documents of a command share its words: they are walked once.
-    const languages = new WeakMap<readonly string[], boolean>();
+    // A text of the command itself is moved on its steps and by the files it reads. The
+    // derived surfaces take that over when they read no other file, and else move it once
+    // more on their own steps: neither takes anything from the other.
+    const moved = { own: new Map<string, string>(), derived: new Map<string, string>() };
     const reader = {
-      read: (text: string, asBody: boolean) => {
-        const redirections = { moves: [], statements: [] };
-        const trail: ShellTrail = { places: [], documents: [], redirections };
-        shellStatements(text, shell, MAX_INLINE_RECURSION, asBody, trail);
-        return { notes: redirections, documents: trail.documents };
-      },
-      otherLanguage: (words: readonly string[]) => {
-        let other = languages.get(words);
-        if (other === undefined) {
-          const base = commandBaseName(words[commandWordIndex(words)] ?? '');
-          other = SCRIPT_INTERPRETER.test(base) && langFromInterpreter(base) !== 'sh';
-          languages.set(words, other);
-        }
-        return other;
-      },
-      runs: (path: string) => files.has(path),
-      spend: (steps: number) => takeSteps(shell, steps),
+      read: (text: string, asBody: boolean) => redirectionsIn(text, asBody, budget.derivedShell ?? shell),
+      otherLanguage,
+      runs: (path: string) => files.has(path) || (budget.derivedShell !== undefined && derived.files.has(path)),
+      spend: (steps: number) => takeSteps(budget.derivedShell ?? shell, steps),
     };
     const behind = (text: string, other: OtherLanguage = false): string => {
       const key = `${other}\0${text}`;
+      const known = budget.derivedShell && (derived.files.size > 0 || !moved.own.has(key)) ? moved.derived : moved.own;
       if (!known.has(key)) known.set(key, withRedirectionsBehind(text, other, reader));
       return known.get(key)!;
     };
@@ -11950,13 +12310,35 @@ function inBothOrders(
     const ofFile = (path: string, text: string): string => {
       if (!isOtherLanguage(path, text)) return behind(text);
       const strings = behind(text, true);
-      return shell.asShell.has(path) ? behind(strings) : strings;
+      return (budget.derivedShell ?? shell).asShell.has(path) ? behind(strings) : strings;
+    };
+    /** The text of each file that was handed on, by its path and the text it was handed on as. */
+    const asWritten = new Map<string, string>();
+    const handOn = (path: string, text: string): string => {
+      const out = ofFile(path, text);
+      asWritten.set(`${path}\0${out}`, text);
+      return out;
     };
     const found = [...typed].some(t => behind(t) !== t)
       || contents.some(([, t, other]) => behind(t, other) !== t)
       || [...files].some(([path, t]) => typeof t === 'string' && ofFile(path, t) !== t);
     if (shell.left < 0) return held();
-    if (!found) return first;
+    if (!found) {
+      // The derived texts have steps of their own, and one that fails is passed over.
+      const own = budget.derivedShell = { ...newShellReading(), left: budget.derivedSteps, asShell: budget.derivedAsShell };
+      const from = __furtherJudgingForTest.now();
+      const moves = (change: () => boolean): boolean => {
+        if (own.left < 0 || __furtherJudgingForTest.now() - from > budget.derivedMs) return false;
+        try { return change(); } catch { return false; }
+      };
+      const foundDerived = [...derived.typed].some(t => moves(() => behind(t) !== t))
+        || derivedFiles.some(([path, t]) => typeof t === 'string' && moves(() => ofFile(path, t) !== t));
+      budget.derivedSteps = own.left;
+      budget.derivedShell = undefined;
+      budget.derivedMs -= __furtherJudgingForTest.now() - from;
+      if (own.left < 0 || budget.derivedMs < 0) return held();
+      if (!foundDerived) return first;
+    }
     __redirectionOrderForTest.judging?.([...typed].map(t => behind(t)));
     const reviewed = options?.isReviewedScript;
     const second = judge(
@@ -11965,17 +12347,29 @@ function inBothOrders(
         ...options,
         ...(typeof resolve !== 'function' ? {} : {
           resolveScriptSource: (path: string) => {
-            const text = files.has(path) ? files.get(path)! : read(path);
-            return typeof text === 'string' ? ofFile(path, text) : text;
+            // A file is read once. One that the command itself runs too is a file of the command.
+            if (!files.has(path) && !derived.files.has(path)) read(path);
+            else if (!files.has(path) && !budget.derivedShell) files.set(path, derived.files.get(path)!);
+            const text = files.has(path) ? files.get(path)! : derived.files.get(path)!;
+            return typeof text === 'string' ? handOn(path, text) : text;
           },
         }),
         ...(typeof reviewed !== 'function' ? {} : {
-          isReviewedScript: (path: string, text: string) => reviewed(path, files.get(path) ?? text),
+          isReviewedScript: (path: string, text: string) => reviewed(path, asWritten.get(`${path}\0${text}`) ?? text),
         }),
       },
-      { ...newShellReading(), left: shell.left, asShell: shell.asShell }, text => behind(text), timeSpent ? TIME_SPENT : undefined,
+      {
+        shell: { ...newShellReading(), left: shell.left, asShell: shell.asShell },
+        startedAt: timeSpent ? TIME_SPENT : __furtherJudgingForTest.now(),
+        budget, bareText, joinedText, comparisons, commandText: text => behind(text), writtenText: handOn,
+        // The text of the file as it is, moved for the derived surface.
+        readAgain: path => {
+          const text = files.has(path) ? files.get(path) : derived.files.get(path);
+          return typeof text === 'string' ? handOn(path, text) : null;
+        },
+      },
     );
-    const both = mergeOrders(first, inWrittenText(second, [...typed, ...contents.map(([, t]) => t)].join('\n'), files));
+    const both = mergeOrders(first, inWrittenText(second, [...typed, ...derived.typed, ...contents.map(([, t]) => t)].join('\n'), sourceTexts([...files, ...derived.files, ...derived.written])));
     // A script that only the second judgement asked for draws on the steps as well.
     return shell.left < 0 ? held(both) : both;
   } catch (error) {
@@ -12042,6 +12436,15 @@ function shellArguments(toolName: string, args: Record<string, unknown>): Array<
     .map(([k, t]) => [k, t, isOtherLanguage(path, t) ? 'written' : false]);
 }
 
+/** `merged`, and when it is an ask and one of the two answers in it is a credential
+ *  or derived hold, with the tied signals of both: it is released only when every
+ *  signal is covered. */
+function withEverySignal(merged: ToolGuardVerdict, ...both: ToolGuardVerdict[]): ToolGuardVerdict {
+  if (merged.decision !== 'require_approval' || !both.some(v => v.decision === 'require_approval' && isPhase3Hold(v))) return merged;
+  const tied = both.filter(v => v.decision === merged.decision && v.severity === merged.severity);
+  return { ...merged, signals: [...new Set([merged, ...tied].flatMap(v => v.signals))], [derivedUnion]: true };
+}
+
 /**
  * The answers of both orders as one, by the rules of `mergeReadings`. A name that
  * has no place in the signals there goes on the record (`extraSignals`): an entry
@@ -12059,7 +12462,7 @@ function mergeOrders(first: ToolGuardVerdict, second: ToolGuardVerdict): ToolGua
       extraSignals: [...new Set([...(first.extraSignals ?? []), ...added])].sort(),
     };
   }
-  const merged = mergeReadings(first, second);
+  const merged = withEverySignal(mergeReadings(first, second), first, second);
   const beside = [...(merged.extraSignals ?? []), ...first.signals, ...second.signals].filter(s => !merged.signals.includes(s));
   const { extraSignals: _before, ...rest } = merged;
   void _before;
@@ -12075,15 +12478,45 @@ function wholeWordAt(text: string, word: string, from = 0, open = false): number
   return at;
 }
 
+/** The texts of each path, in the order given. */
+function sourceTexts(files: ReadonlyArray<readonly [path: string, text: string | null]>): Map<string, string[]> {
+  const texts = new Map<string, string[]>();
+  for (const [path, text] of files) {
+    if (typeof text !== 'string') continue;
+    const known = texts.get(path);
+    if (!known) texts.set(path, [text]);
+    else if (!known.includes(text)) known.push(text);
+  }
+  return texts;
+}
+
 /** `v` with its excerpts and lines looked up by their words in the call and its scripts.
- *  Words that stand there more than once can give another place than the one that was
- *  judged, and an excerpt that isn't found becomes `found in this command`. */
-function inWrittenText(v: ToolGuardVerdict, typed: string, files: ReadonlyMap<string, string | null>): ToolGuardVerdict {
+ *  Of several texts of one path that one is taken which has the excerpt as a whole at that
+ *  line, else as a whole behind it, else the first with the words from that line on. Words that
+ *  stand there more than once can give another place than the one that was judged, and
+ *  an excerpt that isn't found becomes `found in this command`. @internal Exported for tests. */
+export function inWrittenText(v: ToolGuardVerdict, typed: string, files: ReadonlyMap<string, readonly string[]>): ToolGuardVerdict {
   let { reason } = v;
   const inText = (m: NonNullable<ToolGuardVerdict['matches']>[number]): typeof m => {
-    const text = (m.source === undefined ? undefined : files.get(m.source)) ?? typed;
     const cut = m.span.length >= SPAN_LENGTH;
     const [first = '', ...tail] = m.span.split(' ');
+    const texts = m.source === undefined ? undefined : files.get(m.source);
+    const fromLine = (t: string): string => (m.line === undefined ? t : t.split('\n').slice(m.line - 1).join('\n'));
+    /** Where the excerpt stands as a whole: 0 at the line, 1 behind it, 2 nowhere. */
+    const wholeIn = (t: string): number => {
+      const from = fromLine(t);
+      const at = wholeWordAt(from.replace(/\s+/g, ' '), [first, ...tail].join(' '), 0, cut);
+      return at < 0 ? 2 : m.line === undefined || at < from.split('\n', 1)[0]!.replace(/\s+/g, ' ').length ? 0 : 1;
+    };
+    const holdsWords = (t: string): boolean => {
+      const from = fromLine(t);
+      return [first, ...tail].every((word, k) => wholeWordAt(from, word, 0, cut && k === tail.length) >= 0);
+    };
+    const bestText = (all: readonly string[]): string | undefined => {
+      const whole = all.map(wholeIn);
+      return all[whole.indexOf(0)] ?? all[whole.indexOf(1)] ?? all.find(holdsWords);
+    };
+    const text = (texts && texts.length > 1 ? bestText(texts) : undefined) ?? texts?.[0] ?? typed;
     let { span, line } = m;
     const asIs = text.replace(/\s+/g, ' ').includes([first, ...tail].join(' '));
     // A quote or bracket in front can have a redirection between it and the word.
@@ -12120,7 +12553,22 @@ function inWrittenText(v: ToolGuardVerdict, typed: string, files: ReadonlyMap<st
   };
 }
 
-/** Every stage of `evaluateToolCall` that can change the verdict. */
+/**
+ * `v`, and when it is an ask raised by a credential finding or a derived
+ * surface, also what `judged` holds: every command field and derived surface of
+ * the call. Tied findings and the unread marks of any tier become
+ * signals, because such an ask is released only when every signal is covered.
+ * Any other verdict is returned as it is: an entry for any one of its signals
+ * can release it, so it takes only names that make release harder
+ * (`keepTighteningSignals`).
+ */
+function withEveryFinding(v: ToolGuardVerdict, judged: readonly ToolGuardVerdict[]): ToolGuardVerdict {
+  if (v.decision !== 'require_approval' || !isPhase3Hold(v)) return v;
+  return judged.reduce(mergeSurfaceVerdicts, v);
+}
+
+/** Every stage that can change the verdict of the command itself. The derived
+ *  surfaces come after it, in `withDerivedSurfaces`. */
 function gatedVerdict(
   toolName: string,
   args: Record<string, unknown>,
@@ -12134,23 +12582,39 @@ function gatedVerdict(
     ? evidence
     : keepFinished(evaluateToolCallCore(toolName, args, config, options, false), options);
   options?.findings?.push(core);
-  let v = evidence && outranks(evidence, core) ? evidence : core;
+  const v = evidence && outranks(evidence, core) ? evidence : core;
+  return withFinalStages(toolName, args, v, evidence?.signals.includes('command-evidence-unscannable') === true);
+}
+
+/** The stages after the surfaces of a call are merged into `v`. `unscannable`:
+ *  the command evidence was not read in full. */
+function withFinalStages(
+  toolName: string,
+  args: Record<string, unknown>,
+  v: ToolGuardVerdict,
+  unscannable: boolean,
+): ToolGuardVerdict {
   // The evidence walk ran out of budget. Whichever verdict won the merge, the
   // bag was never read in full, so the reason codes that make it non-widenable
   // on every plane have to survive the merge — an equal-rank `core` answer
   // (a schema rejection, a `sudo` the walk did reach) would otherwise carry the
   // call through `autoApprove` or advisory mode as if the guard had read it.
-  if (evidence?.signals.includes('command-evidence-unscannable')) v = withUnscannableSignals(v);
+  if (unscannable) v = withUnscannableSignals(v);
   // SCN-010 PR B (G1 + G2): a memory write the guard would ALLOW is screened
-  // for a standing directive. Only an allow is ever touched: a block or an
-  // existing card on the same call (catastrophic write content, a dangerous
-  // write-content hit, a path-tier rule, a schema rejection) is left exactly
-  // as it is, so this can only add an approval gate.
+  // for a standing directive. Apart from the holds below, only an allow is
+  // touched: a block or an existing card on the same call (catastrophic write
+  // content, a dangerous write-content hit, a path-tier rule, a schema
+  // rejection) is left exactly as it is, so this can only add an approval gate.
   if (v.decision === 'allow') {
     const sink = memoryDirectiveSinkVerdict(toolName, args);
     // An allow can still carry the unscanned reason codes; they keep the bag
     // non-widenable on every plane, so they ride onto the card.
     if (sink) v = v.signals.includes('command-evidence-unscannable') ? withUnscannableSignals(sink) : sink;
+  } else if (v.decision === 'require_approval' && isPhase3Hold(v)) {
+    // A credential or derived hold says nothing about the memory text, so the
+    // screen runs beside it and a directive joins the card.
+    const sink = memoryDirectiveSinkVerdict(toolName, args);
+    if (sink) v = { ...mergeSurfaceVerdicts(v, sink), reason: `${v.reason}; also ${sink.reason}` };
   }
   // OpenClaw 2026.12.x `exec.durable` / 2026.12.9+ `exec.background`: the
   // command is set up to outlive the turn and a Gateway restart. Raise-only;
@@ -12187,15 +12651,20 @@ function gatedVerdict(
  * found is kept. When the clock leaves a script unread or unjudged, the answer
  * is the strongest one found, and at least an ask. With `phase`, what was judged
  * is kept there for `withAddedPhase`.
+ *
+ * With `derivedLimit` the same is done for a derived surface of a call (see
+ * `withDerivedSurfaces`), under that limit. It then holds for the first
+ * evaluation too.
  */
 function withFurtherScripts(
   startedAt: number,
   options: ToolGuardOptions | undefined,
   judge: (options: CoreOptions) => ToolGuardVerdict,
   phase?: AddedPhase,
+  derivedLimit?: number,
 ): ToolGuardVerdict {
   const evaluate = (o: CoreOptions): ToolGuardVerdict => {
-    __furtherJudgingForTest.evaluated?.();
+    if (derivedLimit === undefined) __furtherJudgingForTest.evaluated?.();
     return judge(o);
   };
   const resolve = options?.resolveScriptSource;
@@ -12203,6 +12672,7 @@ function withFurtherScripts(
   const reads: ScriptReads = {
     further: false, folds: new Map(), round: 0, progressed: false, elapsed, outOfTime: false, finished: [],
     shell: phase?.shell ?? newShellReading(), judged: [],
+    limit: derivedLimit ?? FURTHER_TIME_LIMIT_MS, derived: derivedLimit !== undefined,
   };
   const scoped: CoreOptions = {
     ...(typeof resolve === 'function' ? { resolveScriptSource: callScopedResolver(resolve, reads) } : {}),
@@ -12210,7 +12680,7 @@ function withFurtherScripts(
     scriptReads: reads,
   };
   const first = evaluate(scoped);
-  __furtherJudgingForTest.first?.(first);
+  if (derivedLimit === undefined) __furtherJudgingForTest.first?.(first);
   const again = (): ToolGuardVerdict => evaluate(scoped);
   const answer = judgeFurtherPart(first, reads, again);
   phase?.readings.push({ reads, again, took: elapsed() });
@@ -12240,6 +12710,8 @@ function withAddedPhase(
 ): ToolGuardVerdict {
   if (complete.decision === 'block' || complete.signals.includes(TIME_LIMIT_SIGNAL)) return complete;
   const last = readings.at(-1)!;
+  // Some readings below have no look at the clock, so a derived surface looks first.
+  if (last.reads.derived && last.reads.elapsed() > last.reads.limit) return heldForTime(complete);
   const sinceLast = last.reads.elapsed;
   const ahead = Math.max(...readings.map(r => r.took)) - last.took;
   const elapsed = (): number => sinceLast() + ahead;
@@ -12517,7 +12989,7 @@ function judgeFurtherPart(first: ToolGuardVerdict, reads: ScriptReads, evaluate:
   let slowest = 0;
   while (unjudged()) {
     const started = elapsed();
-    if (reads.outOfTime || started + slowest > FURTHER_TIME_LIMIT_MS) {
+    if (reads.outOfTime || started + slowest > reads.limit) {
       for (const f of reads.folds.values()) {
         for (const g of f.groups?.slice(f.at + 1) ?? []) {
           if (holdsScripts(g)) reads.outOfTime = true;
@@ -12567,9 +13039,11 @@ function scriptlessGroupVerdict(first: ToolGuardVerdict, g: ScriptFold, subst: S
 
 /** `v` for a call the clock cut short: at least an ask, never weaker than `v`,
  *  with the time-limit signal and the unread mark. While the guard enforces, no
- *  `autoApprove` entry and no broker releases it (GUARD_PROMPT_ONLY_SIGNALS),
- *  so every name stays in `signals`. `added` and `why` are given for a call that
- *  is held for its own text and not for its scripts. */
+ *  `autoApprove` entry and no broker releases that signal
+ *  (GUARD_PROMPT_ONLY_SIGNALS), so every name stays in `signals`. `added` and
+ *  `why` are given for a call that is held for its own text and not for its
+ *  scripts (`heldForOwnText`), or for text that was not checked, whatever the
+ *  clock says (`heldForSurfaces`). */
 function heldForTime(
   v: ToolGuardVerdict,
   added: string[] = [TIME_LIMIT_SIGNAL, 'opaque-script-invocation'],
@@ -12581,6 +13055,288 @@ function heldForTime(
     return { ...v, severity, reason: `${v.reason}; also ${why}`, signals };
   }
   return { ...v, decision: 'require_approval', severity: 'dangerous', action: dangerActionFor(added, v.family), reason: why, signals };
+}
+
+/** `v` for a call that is held for its own text and not for its scripts. */
+function heldForOwnText(v: ToolGuardVerdict): ToolGuardVerdict {
+  return heldForTime(v, [TIME_LIMIT_SIGNAL],
+    `not all of this command was checked in the time allowed [rule: ${TIME_LIMIT_SIGNAL}; fix: split it into shorter commands]`);
+}
+
+/** `v` for a call with more derived surfaces than are judged, or with text that
+ *  a limit of a Phase 3 check leaves out. The reason is true for each of them. */
+function heldForSurfaces(v: ToolGuardVerdict): ToolGuardVerdict {
+  const mark = 'opaque-script-invocation';
+  return heldForTime(v, [mark],
+    `part of this command was not checked [rule: ${mark}]`);
+}
+
+/** `heldForSurfaces` for text of the command itself: automatic approval then
+ *  needs every signal covered. */
+const heldForUncheckedText = (v: ToolGuardVerdict): ToolGuardVerdict => ({ ...heldForSurfaces(v), [derivedUnion]: true });
+
+/** Most derived surfaces one call evaluates (each is one classifier pass). A
+ *  call with more is held (`heldForSurfaces`). */
+const BLOCK_SURFACE_MAX = 8;
+
+/** A text a shell would run for the command, and the files the command itself
+ *  wrote for it. */
+interface DerivedSurface { command: string; writes?: Parameters<typeof overlayResolver>[0]; }
+
+/** A character each derivation needs: respelling a backslash, a quote or a
+ *  character outside ASCII; a written file `>`; routed output a pipe or a
+ *  substitution; a decoded literal a pipe. */
+const DERIVABLE_RE = /[\\'"`|><(]|[^\u0000-\u007f]/;
+
+/** The name of a shell as a word. */
+const SHELL_WORD_RE = /(?:^|[^\w-])(?:ba|z|da|k|mk|a)?sh(?![\w-])/;
+
+/** What a text that the command makes needs to run: a decoder, a program in another
+ *  language or a here-document, and a pipe or a substitution; or an `echo` or `printf`,
+ *  and a shell. Names count with quotes in them too. */
+const mayMakeText = (text: string): boolean => {
+  const unquoted = text.replace(/['"\\]/g, '');
+  if (/[|`(]/.test(text) && (text.includes('<<') || /base64|python|node|ruby|perl|php/i.test(unquoted))) return true;
+  return /echo|printf/.test(unquoted) && (SHELL_WORD_RE.test(text) || SHELL_WORD_RE.test(unquoted));
+};
+
+/** The derived surfaces of an exec command (`command-model/block-surfaces.ts`):
+ *  its normalised spelling, a literal decoded and then run, a file it writes and
+ *  then runs, and inline program output routed into a shell. Each once, in the
+ *  order they are judged; the caller judges the first `BLOCK_SURFACE_MAX`.
+ *  `leftOut` is called when the search itself leaves text out. `whole` is false
+ *  when the call has another command field, which may run what this one saves.
+ *  The command is also searched as `bareText` gives it: a redirection hides none. */
+function derivedSurfaces(command: string, whole: boolean, leftOut: () => void, bareText: (text: string) => BareText | null): DerivedSurface[] {
+  if (!DERIVABLE_RE.test(command)) return [];
+  const surfaces: DerivedSurface[] = [];
+  // Nothing runs from a comment, so none is derived from one.
+  const read = stripShellComments(command, heredocCommentLang);
+  const normalised = normaliseCommandText(read);
+  if (normalised !== read) surfaces.push({ command: normalised });
+
+  const regionsOf = (text: string): ProgramRegion[] => [
+    ...inlineProgramRegions(text).map(r => ({ start: r.start, end: r.end, plane: 'inline' as const, hasSink: r.hasSink })),
+    ...interpreterHeredocRegions(text).map(r => ({ start: r.start, end: r.end, plane: 'heredoc' as const, hasSink: r.hasSink })),
+  ];
+  const bare = mayMakeText(normalised) ? bareText(normalised) : null;
+  const texts = [...new Set([normalised, ...(bare ? [bare.text, bare.documents] : [])])];
+  // Give each class a turn before taking another from any one class.
+  const runs = writtenRuns(normalised);
+  if (bare) {
+    const same = (r: typeof runs[number]): string => JSON.stringify([r.command, ...r.writes]);
+    const known = new Set(runs.map(same));
+    runs.push(...writtenRuns(bare.writes, true).filter(r => !known.has(same(r))));
+  }
+  const further: string[] = [];
+  const routed = [...new Set([...texts, ...new Set(bare?.inner)].flatMap(t => routedProgramSurfaces(t, regionsOf(t), whole, further)))];
+  const decoded = [...new Set(texts.flatMap(t => decodedLiteralPrograms(t, leftOut)))];
+  const seen = new Set(surfaces.map(s => s.command));
+  for (let i = 0; i < Math.max(runs.length, routed.length, decoded.length); i++) {
+    const run = runs[i];
+    if (run) surfaces.push({ command: run.command, writes: run.writes });
+    for (const extra of [routed[i], decoded[i]]) {
+      if (extra && !seen.has(extra)) { surfaces.push({ command: extra }); seen.add(extra); }
+    }
+  }
+  // The other reading of the literals comes last, so it takes no place from the rest.
+  for (const extra of further) if (!seen.has(extra)) { surfaces.push({ command: extra }); seen.add(extra); }
+  return surfaces;
+}
+
+/** `options` with a reader that notes in `known` each text it hands back and, with
+ *  `again`, answers from there first, as `again` gives it, so no text it handed back is read
+ *  again. A reader that throws hands back nothing, and is asked again. */
+function keepReads(options: ToolGuardOptions | undefined, known: Map<string, string | null>, again?: CallOrder['readAgain']): ToolGuardOptions | undefined {
+  const resolve = options?.resolveScriptSource;
+  if (typeof resolve !== 'function') return options;
+  return {
+    ...options,
+    resolveScriptSource: (path) => {
+      const text = again ? known.get(path) : undefined;
+      if (text !== undefined) return again!(path, text);
+      const got = resolve(path);
+      known.set(path, typeof got === 'string' ? got : null);
+      return got;
+    },
+  };
+}
+
+/**
+ * #1065 Phase 3 — judge the derived surfaces of an exec command with the
+ * unchanged classifier, and add what they found to `v`, the complete answer for
+ * the command itself. That answer is worked out first, on its own read budget
+ * and its own time, so nothing here can lower it or leave a script of the command
+ * unread. Gate-only: a surface that is allowed changes nothing. A catastrophic verdict is terminal: no derived
+ * surface is judged.
+ *
+ * Each surface is judged as the same text typed: on both comment readings, with
+ * its further scripts and the added phase. New reads have a budget of their own;
+ * text the call has already read is used again, so both parts judge the same
+ * text. All of them together, those of both orders of the call, have one time limit,
+ * which counts the search for them, and the shell steps of one call
+ * (`SHELL_READING_STEPS`), in `DerivedBudget`. One that
+ * either limit cuts short or leaves out is reported (see `heldForTime`). So is a
+ * search that a call with no script reader has no time left to start, and a
+ * surface past the first `BLOCK_SURFACE_MAX`, or text the search left out (see
+ * `heldForSurfaces`). `own` holds
+ * every finding of the command itself; those of the surfaces are put on `judged`.
+ */
+function withDerivedSurfaces(
+  toolName: string,
+  args: Record<string, unknown>,
+  config: IronDomeConfig | undefined,
+  options: ToolGuardOptions | undefined,
+  { budget, commandText, writtenText, bareText, joinedText, comparisons }: CallOrder,
+  v: ToolGuardVerdict,
+  own: readonly ToolGuardVerdict[],
+  judged: ToolGuardVerdict[],
+): ToolGuardVerdict {
+  if (v.decision === 'block' && v.severity === 'catastrophic') return v;
+  const family = classifyFamily(toolName);
+  if (family !== 'exec') return v;
+  const written = extractCommand(args ?? {});
+  if (!written || written.length > OVERSIZED_COMMAND_LENGTH) return v;
+  const nothing = verdict('allow', 'benign', family, ACTION_BY_FAMILY[family], 'no dangerous signal detected', []);
+  const add = (found: ToolGuardVerdict, leftOut = false): ToolGuardVerdict => {
+    judged.push(found);
+    return found.decision === 'allow' ? v : withDerivedFinding(v, own, found, d => withFinalStages(
+      toolName, args, d, v.signals.includes('command-evidence-unscannable')), leftOut);
+  };
+  const startedAt = __furtherJudgingForTest.now();
+  budget.derivedFrom = startedAt;
+  const callEndsAt = typeof options?.resolveScriptSource === 'function' ? Infinity : budget.callStartedAt + NO_READER_CALL_LIMIT_MS;
+  if (startedAt >= callEndsAt) return add(heldForOwnText(nothing));
+  const inDerived = <T>(read: () => T): T => {
+    const own = budget.derivedShell = { ...newShellReading(), left: budget.derivedSteps, asShell: budget.derivedAsShell };
+    try { return read(); } finally { budget.derivedSteps = own.left; budget.derivedShell = undefined; }
+  };
+  let command: string;
+  try { command = inDerived(() => commandText(written)); } catch { return add(heldForOwnText(nothing)); }
+  if (budget.derivedSteps < 0) return add(heldForOwnText(nothing));
+  let surfaces: DerivedSurface[];
+  let leftOut = false;
+  const whole = COMMAND_EVIDENCE_KEYS.filter(k => args[k]).length === 1;
+  const cut = (): void => { leftOut = true; };
+  try {
+    surfaces = derivedSurfaces(command, whole, cut, text => {
+      try { return inDerived(() => bareText(text)); } catch { cut(); return null; }
+    });
+  } catch { return v; }
+  if (surfaces.length === 0 && !leftOut) return v;
+  if (__furtherJudgingForTest.now() >= callEndsAt) return add(heldForOwnText(nothing));
+
+  // Both limits count from before the search, so its time is in them.
+  const limit = Math.min(budget.derivedMs, callEndsAt - startedAt);
+  let late = false;
+  /** One surface, as `evaluateToolCall` judges a typed command: both comment
+   *  readings and the added phase. */
+  const evaluate = (s: DerivedSurface): ToolGuardVerdict => {
+    const phase: AddedPhase = { shell: { ...newShellReading(), left: budget.derivedSteps, asShell: budget.derivedAsShell }, readings: [] };
+    const findings: ToolGuardVerdict[] = [];
+    const found = (x: ToolGuardVerdict): ToolGuardVerdict => {
+      const marked: ToolGuardVerdict = x.decision === 'allow' ? x : { ...x, [derivedUnion]: true };
+      judged.push(marked);
+      return marked;
+    };
+    const judge = (o: CoreOptions): ToolGuardVerdict => {
+      const reads = o.scriptReads!;
+      try {
+        if (!reads.further) stopWhenOutOfTime(reads, s.command.length);
+        return found(evaluateToolCallCore(toolName, { command: s.command }, config, { ...o, findings, commandText, bareText, joinedText, comparisons }, true));
+      } catch (e) {
+        if (e !== GROUP_STOPPED || reads.further) throw e;
+        reads.outOfTime = true;                         // held for time; the other surfaces are still judged
+        return found(reads.finished.reduce(mergeSurfaceVerdicts, nothing));
+      }
+    };
+    budget.derivedShell = phase.shell;
+    const reader = s.writes
+      ? { ...options, resolveScriptSource: overlayResolver(s.writes, options?.resolveScriptSource, writtenText) } : options;
+    try {
+      const both = inBothReadings(startedAt, reader, judge, phase, undefined, limit);
+      const answer = findings.reduce(keepTighteningSignals, withAddedPhase(both, phase, found));
+      late ||= answer.signals.includes(TIME_LIMIT_SIGNAL);
+      return answer;
+    } finally {
+      budget.derivedSteps = phase.shell.left;
+      budget.derivedShell = undefined;
+    }
+  };
+  const found = mergeGateReplays(nothing, surfaces, evaluate);
+  // The strongest surface gives the reason; one that was cut short is named too.
+  const timed = late && !found.reason.includes(TIME_LIMIT_SIGNAL) ? heldForTime(found) : found;
+  leftOut ||= surfaces.length > BLOCK_SURFACE_MAX;
+  return add(leftOut ? heldForSurfaces(timed) : timed, leftOut);
+}
+
+/**
+ * `v` with the hold or block `found` on the derived surfaces. It is never below
+ * either. A finding `v` does not have is marked, so that
+ * automatic approval needs every signal covered, and its reason is given too.
+ * One that only repeats what `v` has, as a signal or on the record of its further
+ * scripts, leaves the signals of `v` as they are; the other names on its record
+ * join the record of `v`. `v` keeps
+ * ties, except when it is held only because it would persist: then the finding
+ * names the danger. The final stages have run on `v`; `staged` runs them on the
+ * finding. With `leftOut` some surface was not judged, which is never a repeat.
+ */
+function withDerivedFinding(
+  v: ToolGuardVerdict,
+  own: readonly ToolGuardVerdict[],
+  found: ToolGuardVerdict,
+  staged: (found: ToolGuardVerdict) => ToolGuardVerdict,
+  leftOut: boolean,
+): ToolGuardVerdict {
+  const wins = decidesHarder(found, v) || v.persistenceLift !== undefined;
+  if (!wins && !leftOut) {
+    // A name on the record can also be of a lower tier; that one is not a hold.
+    const tied = new Set(own.filter(f => f.decision === v.decision && f.severity === v.severity).flatMap(f => f.signals));
+    const repeats = (s: string): boolean => v.signals.includes(s)
+      || (v.extraSignals?.includes(s) === true && (tied.has(s) || OPAQUE_SIGNALS.has(s)));
+    if (found.signals.every(repeats)) {
+      const both = (x: { signal: string }): boolean => v.signals.includes(x.signal);
+      const same = mergeSurfaceVerdicts(v, { ...found, signals: found.signals.filter(s => v.signals.includes(s)), matches: found.matches?.filter(both) });
+      return withRecordOf(same, v, { extraSignals: found.extraSignals?.filter(s => !v.signals.includes(s)) });
+    }
+  }
+  const full = staged({ ...found, [derivedUnion]: true });
+  const [winner, loser] = wins ? [full, v] : [v, full];
+  const out: ToolGuardVerdict = { ...withNamesOf(v, mergeSurfaceVerdicts(winner, loser)), [derivedUnion]: true };
+  if (winner.decision === loser.decision && (leftOut || loser.signals.some(s => !winner.signals.includes(s)))) {
+    out.reason = `${winner.reason}; also ${wins ? v.reason : found.reason}`;
+  }
+  return withRecordOf(out, v, found);
+}
+
+/** `out` with the `extraSignals` record of both. */
+function withRecordOf(out: ToolGuardVerdict, ...both: Array<Pick<ToolGuardVerdict, 'extraSignals'>>): ToolGuardVerdict {
+  const extraSignals = [...new Set(both.flatMap(x => x.extraSignals ?? []))].sort();
+  return extraSignals.length > 0 ? { ...out, extraSignals } : out;
+}
+
+/** @internal Only a failed replay is dropped, never the previous gates. */
+export function mergeGateReplays<T>(
+  v: ToolGuardVerdict, surfaces: readonly T[], evaluate: (surface: T) => ToolGuardVerdict,
+): ToolGuardVerdict {
+  // An allowed verdict holds nothing, so the names on it are not a typed hold.
+  const typed = new Set(v.decision === 'allow' ? [] : v.signals);
+  let out = v;
+  for (const s of surfaces.slice(0, BLOCK_SURFACE_MAX)) {
+    let sv: ToolGuardVerdict;
+    try { sv = evaluate(s); } catch { continue; }
+    if (sv.decision !== 'allow' && !outranks(out, sv)) {
+      const winner = outranks(sv, out) ? sv : out;
+      const original = new Set(winner.signals);
+      const merged = mergeSurfaceVerdicts(out, sv);
+      if (out[derivedUnion] || sv[derivedUnion] || merged.signals.some(sig => !original.has(sig) || !typed.has(sig))) {
+        merged[derivedUnion] = true;
+      }
+      out = merged;
+    }
+    if (out.decision === 'block' && out.severity === 'catastrophic') break;
+  }
+  return out;
 }
 
 /**
@@ -12642,8 +13398,8 @@ export function withShadowEffects(
  * text too large to screen and text nested too deep to screen all card (an
  * attacker-shaped input must not turn a gap into an allow).
  *
- * Exported for tests (the `screen` seam); `evaluateToolCall` applies it only
- * to a verdict that is otherwise `allow`.
+ * Exported for tests (the `screen` seam); `evaluateToolCall` applies it to a
+ * verdict that is otherwise `allow`, and beside a credential or derived hold.
  */
 export function memoryDirectiveSinkVerdict(
   toolName: string,
@@ -12828,6 +13584,16 @@ export const __furtherMergeForTest = {
   mergeGroups: mergeFurtherVerdict,
 };
 
+/** Raised by the credential check or by a derived surface (#1065 Phase 3). */
+function isPhase3Hold(v: ToolGuardVerdict): boolean {
+  return v[derivedUnion] === true || v.signals.includes('env-credential-egress');
+}
+
+/** A hold whose automatic approval needs every signal covered. */
+function needsFullCoverage(v: ToolGuardVerdict): boolean {
+  return isPhase3Hold(v) || v.signals.includes(OPENCLAW_EXEC_PERSISTENCE_SIGNAL);
+}
+
 /**
  * The merge itself, without the `extraSignals` record.
  *
@@ -12837,9 +13603,9 @@ export const __furtherMergeForTest = {
  * the further scripts, the unread mark included, goes on the record instead: a
  * `matches` row and its name in the reason. The same holds for a `sensitive`
  * allow, which a tainted session turns into an ask. A block has no release, so
- * it takes every tied signal. A call carrying the persistence signal is
- * released only when EVERY signal is covered, so there an added signal is the
- * stricter side.
+ * it takes every tied signal. A call held by a rule that asks for EVERY signal
+ * to be covered (`needsFullCoverage`) takes them too: there an added signal is
+ * the stricter side. A credential or derived hold takes the unread mark at any tier.
  *
  * When the second verdict asks and `first` allows, the names only `first` had
  * go in `matches`: an entry for a lower-tier name must not release the
@@ -12860,13 +13626,14 @@ function decideWithFurther(base: ToolGuardVerdict, second: ToolGuardVerdict): To
     const out = withRows(joinRecord(second, base, tied), names, base.matches, 'found in the first scripts');
     return base.decision === 'allow' && out.decision !== 'block' ? out : { ...out, signals: [...new Set([...out.signals, ...base.signals])] };
   }
-  if (tied && (base.decision === 'block' || base.signals.includes(OPENCLAW_EXEC_PERSISTENCE_SIGNAL))) {
+  if (tied && (base.decision === 'block' || needsFullCoverage(base))) {
     return joinRecord(base, second, tied);
   }
   const added = second.signals.filter(s => !base.signals.includes(s));
   const tightening = added.filter(s => RELEASE_TIGHTENING_SIGNALS.has(s));
-  // A block is never released, so the unread mark may join its signals.
-  const free = (s: string): boolean => base.decision === 'block' && OPAQUE_SIGNALS.has(s);
+  // A block is never released, and a credential or derived hold only when every
+  // signal is covered, so the unread mark may join their signals.
+  const free = (s: string): boolean => (base.decision === 'block' || (base.decision !== 'allow' && isPhase3Hold(base))) && OPAQUE_SIGNALS.has(s);
   const onRecord = added.filter(s => !tightening.includes(s) && !free(s) && (tied || OPAQUE_SIGNALS.has(s)));
   const out = joinRecord(base, { ...second, signals: second.signals.filter(s => !onRecord.includes(s)) }, tied);
   out.signals = [...new Set([...out.signals, ...tightening])];
@@ -13210,17 +13977,21 @@ function evaluateToolCallCore(
   // #517: likewise which files a command substitution spliced into the
   // surface, so a matched token that came from a file is tellable from the
   // typed command line.
-  const withReview = (v: ToolGuardVerdict): ToolGuardVerdict => {
+  let unchecked = false;                     // the credential check left text out
+  const withReview = (answer: ToolGuardVerdict): ToolGuardVerdict => {
+    const v = unchecked ? heldForUncheckedText(answer) : answer;
     const out = fold.reviewed.length > 0 ? { ...v, reviewedScripts: [...fold.reviewed] } : v;
     return subst.expanded.length > 0 ? { ...out, expandedSubstitutions: [...subst.expanded] } : out;
   };
   // Folded script source is appended, never substituted: the command surface is
   // scanned exactly as before, so no existing verdict can change direction.
   const scanSurface = fold.content ? `${execSurface}\n${fold.content}` : execSurface;
-  // Called before the heavier stages. Does nothing in the first evaluation, or
-  // when this surface holds no script of a further group.
+  // Called before the heavier stages. Does nothing in the first evaluation of
+  // the command itself, or when this surface holds no script of a further group.
   const reads = options?.scriptReads;
-  const checkTime = (): void => { if (reads?.further && fold.content) stopWhenOutOfTime(reads, scanSurface.length); };
+  const checkTime = (): void => {
+    if (reads && (reads.further ? fold.content : reads.derived)) stopWhenOutOfTime(reads, scanSurface.length);
+  };
   // #500 self-protection, plus the #943 r3 B2 whole-command posture reading on
   // the command as written (comments included). Computed on first use.
   let selfDisable: boolean | undefined;
@@ -13581,10 +14352,11 @@ function evaluateToolCallCore(
   // DANGEROUS patterns above.
   if (isGatedNpxBunx(scanSurface) && !dangerSignals.includes('registry-code-exec')) {
     dangerSignals.push('registry-code-exec');
-    dangerSpan = dangerSpan ?? (scanSurface.match(NPX_BUNX_COMMAND_RE)?.[0]?.trim() ?? 'npx/bunx');
+    const command = rowMatch({ re: NPX_BUNX_COMMAND_RE, signal: 'registry-code-exec' }, scanSurface)?.[0] ?? 'npx/bunx';
+    dangerSpan = dangerSpan ?? command.trim();
     dangerEvidence.set('registry-code-exec', {
       signal: 'registry-code-exec',
-      span: fmtSpan(scanSurface.match(NPX_BUNX_COMMAND_RE)?.[0] ?? 'npx/bunx'),
+      span: fmtSpan(command),
       tier: 'executed',
     });
   }
@@ -13602,6 +14374,46 @@ function evaluateToolCallCore(
       dangerSignals.push(sig);
       dangerSpan = dangerSpan ?? span;
       if (!dangerEvidence.has(sig)) dangerEvidence.set(sig, { signal: sig, span, tier: 'executed' });
+    }
+  }
+  // #1065 Phase 3 (red-team row env-secret-to-url): a credential-named
+  // environment variable sent by curl/wget to a destination that is not that
+  // credential's own issuer (URL, body, header, form, user,
+  // cookie, or stdin from printenv/echo). Approval tier, never catastrophic:
+  // a variable NAME never mints `secret-egress`. A credential
+  // sent only to its own service or to hosts of a private network qualifies
+  // for the destination exemption (see `credentialEgressForCommand`);
+  // a command that is too long for the check is held (`unchecked`).
+  // Every finding needs a variable or a pipe, so nothing else is read for one.
+  if (family === 'exec' && command.length <= OVERSIZED_COMMAND_LENGTH && /[$|]/.test(command)
+      && !dangerSignals.includes('env-credential-egress')
+      && (() => {
+        try {
+          const sends = (text: string, work?: ReadingWork, fed?: readonly string[]): boolean => {
+            const reading = credentialEgressForCommand(text, work, fed);
+            unchecked ||= reading.leftOut === true;
+            return reading.findings.length > 0;
+          };
+          if (sends(command)) return true;
+          if (!options?.bareText || !options.joinedText || !/curl|wget/.test(command.replace(/\\\n|['"\\]/g, ''))) return false;
+          // The call is read with its lines joined too. A redirection changes no
+          // destination, so each text is also read without them.
+          let joined: string;
+          try { joined = options.joinedText(command); } catch { unchecked = true; return false; }
+          if (joined !== command && sends(joined)) return true;
+          for (const text of new Set([command, joined])) {
+            let bare: BareText | null;
+            try { bare = options.bareText(text); } catch { unchecked = true; return false; }
+            if (bare && sends(bare.text, options.comparisons, bare.fed)) return true;
+          }
+          return false;
+        } catch { return false; } // preserve unrelated holds
+      })()) {
+    const span = 'variable that may hold a credential may be sent to a URL not recognised as its issuer';
+    dangerSignals.push('env-credential-egress');
+    dangerSpan = dangerSpan ?? span;
+    if (!dangerEvidence.has('env-credential-egress')) {
+      dangerEvidence.set('env-credential-egress', { signal: 'env-credential-egress', span, tier: 'executed' });
     }
   }
   // #505 (SC-06): a Write/Edit whose TARGET is a shell startup file. The
@@ -13767,6 +14579,7 @@ function dangerActionFor(signals: string[], family: ToolFamily): string {
   if (signals.includes('reverse-shell')) return 'network_egress';
   // SCN-010 PR B: a standing order written into agent memory. Prompt-only too.
   if (signals.includes('memory-directive')) return 'persist_memory';
+  if (signals.includes('env-credential-egress')) return 'network_egress';
   if (signals.includes('external-egress')) return 'network_egress';
   if (signals.includes('touch-sensitive-path')) return 'access_secret_path';
   if (signals.includes('wipe-history-or-logs')) return 'wipe_logs';

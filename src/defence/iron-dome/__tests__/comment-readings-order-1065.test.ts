@@ -206,8 +206,10 @@ describe('without a script reader', () => {
     return { v: evaluateToolCall('Bash', { command }), evaluations };
   };
 
-  it('up to half of the time used: both readings, and allowed', () => {
-    expect(judge(`${QUOTED}\nls`, LIMIT_MS / 2)).toMatchObject({ evaluations: 2, v: { decision: 'allow' } });
+  it('up to half of the time used: both readings', () => {
+    expect(judge(`${QUOTED}\nls`, LIMIT_MS / 2).evaluations).toBe(2);
+    // Past 1.8 s the call is held, because its derived surfaces are not searched for (derived-time-1276).
+    expect(judge(`${QUOTED}\nls`, 800)).toMatchObject({ evaluations: 2, v: { decision: 'allow' } });
   });
 
   it('more than half of the time used: held, and the reason speaks of the command', () => {
@@ -231,7 +233,8 @@ describe('without a script reader', () => {
   });
 
   it('the same text without the # is judged once, however long it took', () => {
-    expect(judge(`${PLAIN}\nls`, LIMIT_MS + 1)).toMatchObject({ evaluations: 1, v: { decision: 'allow' } });
+    expect(judge(`${PLAIN}\nls`, LIMIT_MS + 1).evaluations).toBe(1);
+    expect(judge(`${PLAIN}\nls`, 1_700)).toMatchObject({ evaluations: 1, v: { decision: 'allow' } });
   });
 
   it('typed text of a rejected process call is judged before the second reading', () => {

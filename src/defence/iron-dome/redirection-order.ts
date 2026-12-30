@@ -91,7 +91,16 @@ export interface RedirectionNotes {
   }>;
   /** Statements with a quoted word that holds a redirection operator, or with a `<<<`. */
   statements: NotedStatement[];
+  /** Every redirection, wherever it stands in its command. */
+  all: Array<{ start: number; end: number }>;
+  /** What the shell takes away when it joins two lines, a backslash and its line break,
+   *  and the `&` of `|&`, which is a pipe. In the order of the text. */
+  joins: Array<{ start: number; end: number }>;
+  /** The first here-document without its last line: where its text begins. */
+  open?: { start: number; literal: boolean; end: string };
 }
+
+export const newNotes = (): RedirectionNotes => ({ moves: [], statements: [], all: [], joins: [] });
 
 /** A here-document, as the reading records it. */
 interface NotedDocument { text: string; literal: boolean; reader: readonly string[]; start: number; end: number; }
@@ -143,6 +152,7 @@ const STDIN_FILE_RE = /^0*<(?![<&>])/;
 export function noteStatement(
   notes: RedirectionNotes, said: NotedStatement, words: readonly string[], piped: boolean, inner: boolean, pipeline: NotedPipeline,
 ): void {
+  if (said.command !== '[[') for (const cut of said.cuts) notes.all.push(cut);
   // A statement of its own stands behind the redirections that follow the words.
   const after = Math.max(said.end, said.cuts.at(-1)?.end ?? 0);
   pipeline.end = after;
@@ -503,6 +513,111 @@ export function withRedirectionsBehind(text: string, otherLanguage: OtherLanguag
     from = end;
   }
   return out + text.slice(from);
+}
+
+/** A text without its redirections, in the three ways the derived checks read it. */
+export interface BareText {
+  /** Without any: the commands, their words and the pipes between them. */
+  text: string;
+  /** With its here-documents, which can hold a program. */
+  documents: string;
+  /** With each file its commands write to, as a plain `>` or `>>`. */
+  writes: string;
+  /** The texts of the here-documents that hold commands and redirections, each as `text`. */
+  inner: string[];
+  /** What `<<<` and the here-documents hand on, as shell text with its variables. */
+  fed: string[];
+}
+
+/** The parts of a redirection: its descriptor, its operator and its target. */
+const REDIRECTION_RE = /^(\{\w+\}|\d*)(<<<|<<-?|<>|<&|>\||>>|>&|&>>?|<|>)(?:\s|\\\n)*([^]*)$/;
+
+/** A target that is one plain word: no expansion, pattern or substitution in it. */
+const PLAIN_TARGET_RE = /^(?:[^$`()<>*?'"\\]|\\[^]|'[^']*'|"[^"$`\\]*")+$/;
+
+/** `text` with an end word that also closes the substitution around it on a line of its own.
+ *  The result is only read beside the text as written. Each end word is repaired once, and
+ *  every reading of the result takes steps from the budget. */
+function withEndLines(text: string, { start, end }: NonNullable<RedirectionNotes['open']>): string {
+  const body = text.slice(start - 1);
+  return text.slice(0, start - 1) + body.replaceAll(`\n${end})`, () => `\n${end}\n)`).replaceAll(`\n${end}\``, () => `\n${end}\n\``);
+}
+
+/** `text` with its lines joined as the shell joins them, and each `|&` as `|`. A
+ *  here-document is joined too, unless its end word is quoted. Quotes and comments in
+ *  it are plain text. */
+export function withJoinedLines(text: string, reader: Pick<RedirectionReader, 'read'>): string {
+  const { notes, documents } = reader.read(text, false);
+  const { open } = notes;
+  if (open) {
+    const closed = withEndLines(text, open);
+    if (closed !== text) return withJoinedLines(closed, reader);
+  }
+  const cuts = open ? notes.joins.filter(j => j.start < open.start) : notes.joins;
+  const bodies = documents.filter(d => !d.literal).map(({ start, end }) => ({ start, end }));
+  if (open && !open.literal) bodies.push({ start: open.start, end: text.length });
+  for (const { start, end } of bodies) {
+    for (const m of text.slice(start, end).matchAll(/\\[^]/g)) if (m[0] === '\\\n') cuts.push({ start: start + m.index, end: start + m.index + 2 });
+  }
+  cuts.sort((a, b) => a.start - b.start);
+  let out = '';
+  let from = 0;
+  for (const { start, end } of cuts) {
+    out += text.slice(from, start);
+    from = end;
+  }
+  return out + text.slice(from);
+}
+
+/** `written` without the redirections that the reading finds in it, or null when it has
+ *  none. A here-document for a shell, or for a program that hands it on, is a text of
+ *  commands and loses its own. One without its last line goes to the end of the text,
+ *  or to a line where the end word also closes the substitution around it. */
+export function withoutRedirections(text: string, reader: Pick<RedirectionReader, 'read' | 'otherLanguage'>, depth = 0): BareText | null {
+  if (!OPERATOR_RE.test(text)) return null;
+  const { notes, documents } = reader.read(text, false);
+  if (notes.open) {
+    const closed = withEndLines(text, notes.open);
+    if (closed !== text) return withoutRedirections(closed, reader, depth);
+  }
+  if (notes.all.length === 0) return null;
+  const fed: string[] = [];
+  const texts: string[] = [];
+  const parts = notes.all.map(({ start, end }): { start: number; end: number; isDocument: boolean; write: string; kept?: string } => {
+    const [, fd = '', op = '', target = ''] = REDIRECTION_RE.exec(text.slice(start, end)) ?? [];
+    const isDocument = op === '<<' || op === '<<-';
+    if (op === '<<<') fed.push(target);
+    const isWrite = (/^(?:0*1)?$/.test(fd) && (op === '>' || op === '>>' || op === '>|')) || op.startsWith('&>') || (op === '>&' && !/^(?:\d+-?|-)$/.test(target));
+    return { start, end, isDocument, write: isWrite && PLAIN_TARGET_RE.test(target) ? ` ${op.endsWith('>>') ? '>>' : '>'} ${target} ` : ' ' };
+  });
+  for (const d of documents) {
+    if (!d.literal) fed.push(`"${d.text.replace(/"/g, '\\"')}"`);
+    const close = text.indexOf('\n', d.end);
+    const end = close < 0 ? text.length : close + 1;
+    const inner = depth < MAX_TEXTS_DEEP && !reader.otherLanguage(d.reader) ? withoutRedirections(text.slice(d.start, d.end), reader, depth + 1) : null;
+    if (inner) texts.push(inner.text, ...inner.inner);
+    parts.push({ start: d.start, end, isDocument: true, write: '', ...(inner ? { kept: inner.documents + text.slice(d.end, end) } : {}) });
+  }
+  if (notes.open) {
+    const { start, literal } = notes.open;
+    if (!literal) fed.push(`"${text.slice(start).replace(/"/g, '\\"')}"`);
+    parts.push({ start, end: text.length, isDocument: true, write: '' });
+  }
+  // One that stands in another goes with it.
+  parts.sort((a, b) => a.start - b.start || b.end - a.end);
+  const without = (put: (p: typeof parts[number]) => string | null): string => {
+    let out = '';
+    let from = 0;
+    for (const p of parts) {
+      const instead = p.start < from ? null : put(p);
+      if (instead === null) continue;
+      out += text.slice(from, p.start) + instead;
+      from = p.end;
+    }
+    return out + text.slice(from);
+  };
+  const nothing = (p: typeof parts[number]): string => (p.write === '' ? '' : ' ');
+  return { text: without(nothing), documents: without(p => (p.isDocument ? p.kept ?? null : nothing(p))), writes: without(p => p.write), inner: texts, fed };
 }
 
 /** `edits` of one text in their order. What stands in a redirection that is moved

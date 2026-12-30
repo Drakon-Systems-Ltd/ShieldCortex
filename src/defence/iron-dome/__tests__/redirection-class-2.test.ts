@@ -17,7 +17,8 @@ describe('a redirection in front of a stopped call', () => {
     const { compared, places } = result!;
     expect(compared.weaker).toEqual([]);
     expect(failures).toEqual([]);
+    // Two of the calls are allowed themselves behind the assignments of the last four shapes.
     expect({ rows: half.length, places, shapes: SHAPES.length, compared: compared.count, stopped: compared.stopped })
-      .toEqual({ rows: 89, places: 89, shapes: 43, compared: 3827, stopped: 3827 });
+      .toEqual({ rows: 95, places: 95, shapes: 43, compared: 4085, stopped: 4077 });
   }, 240_000);
 });

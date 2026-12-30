@@ -13,8 +13,8 @@ describe('a redirection in front of a stopped call', () => {
 
   it('is in one of the two halves, for each row', () => {
     expect([...halfOf(rows, 1), ...halfOf(rows, 2)]).toEqual(rows);
-    // Together with the other half: 182 places, 7826 comparisons, 7822 of them stopped.
-    expect(rows).toHaveLength(179);
+    // Together with the other half: 193 places, 8299 comparisons, 8287 of them stopped.
+    expect(rows).toHaveLength(190);
   });
 
   it('keeps the decision and every name, for each row of this half and each shape', () => {
@@ -26,6 +26,6 @@ describe('a redirection in front of a stopped call', () => {
     // Four of the calls without the redirection are allowed themselves: `git $VERB`
     // behind the assignments of the last four shapes. There both answers are "allow".
     expect({ rows: half.length, places, shapes: SHAPES.length, compared: compared.count, stopped: compared.stopped })
-      .toEqual({ rows: 90, places: 93, shapes: 43, compared: 3999, stopped: 3995 });
+      .toEqual({ rows: 95, places: 98, shapes: 43, compared: 4214, stopped: 4210 });
   }, 240_000);
 });
