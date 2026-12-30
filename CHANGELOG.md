@@ -7,9 +7,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.33.0] - 2026-12-30
+
+Minor release on 5.32.7: with Action Guard on, more calls may need approval or be stopped than before. We recommend updating. This is not full coverage. No default changes, no configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default in Claude Code and OpenClaw; the installed Hermes plugin enforces by default, without a prompt.
+
 ### Changed
 - **Action Guard (#1065 Phase 3):** adds checks for selected shell spellings, linked literal decoding, direct write-then-run sequences and routed interpreter output. What they find is judged as the same text typed, after the command itself, and only adds to its answer. When these checks report that they did not finish, because of time, the number of such texts or a length limit, the call needs approval unless it is already blocked. No default changes: Claude Code and OpenClaw default off; the installed Hermes plugin defaults to enforcement without prompting.
-- **Credential egress:** selected curl and wget calls that may send a credential from the environment need approval, unless every destination is the credential's own service or an address or name of a private network (loopback, private addresses, reserved private names, single-label names). The own service is a host from a list of documented services, or an address variable that belongs to it and that neither the command nor the shell sets. Recognised proxy, resolver and gateway overrides, configuration selectors and opaque assignments invalidate these exemptions. Automatic approval of a hold raised by these checks needs every tied finding of the call covered, including those from scripts checked later and from other command fields, and the mark that a script was not read when the call carries it. See [scope and limitations](docs/security/1065-phase3-always-block.md).
+- **Credential sends:** selected curl and wget calls that may send a credential from the environment need approval. Automatic approval of a hold raised by these checks needs every finding of the call covered. This is not full coverage.
+- **Redirections are read behind the command they belong to.** The shell takes a redirection in front of a command, between its words or behind it. Action Guard judges the call as written and, when it finds a redirection in front of or between the words, once more with it behind the command. The stricter answer counts.
+- **ShieldCortex's own uninstall commands that Action Guard recognises are held like the global removal of the package.**
 
 ## [5.32.7] - 2026-12-29
 
