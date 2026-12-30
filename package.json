@@ -136,7 +136,7 @@
       "./hooks/openclaw/cortex-memory"
     ]
   },
-  "homepage": "https://github.com/Drakon-Systems-Ltd/ShieldCortex#readme",
+  "homepage": "https://shieldcortex.ai",
   "bugs": {
     "url": "https://github.com/Drakon-Systems-Ltd/ShieldCortex/issues"
   },
