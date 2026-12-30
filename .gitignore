@@ -41,7 +41,11 @@ coverage/
 
 # Local config
 .mcp.json
-.claude/
+.claude/*
+!.claude/skills/
+.claude/skills/*
+# The one shared skill: how to check a change before a PR.
+!.claude/skills/verify/
 
 # Internal docs
 docs/plans/
