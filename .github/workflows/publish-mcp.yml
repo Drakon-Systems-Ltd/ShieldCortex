@@ -1,0 +1,123 @@
+name: Publish to MCP Registry
+
+# Called by publish.yml after the npm release. Manual dispatch retries only the
+# registry publish for a release commit on main.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-mcp-registry
+  cancel-in-progress: false
+
+jobs:
+  publish-mcp:
+    name: Publish to MCP Registry
+    if: github.repository == 'Drakon-Systems-Ltd/ShieldCortex'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.63
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.14.0'
+
+      - name: Set server.json versions from package.json
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+
+          node <<'JS'
+          const fs = require('node:fs');
+          const { execFileSync } = require('node:child_process');
+
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const server = JSON.parse(fs.readFileSync('server.json', 'utf8'));
+          if (!pkg.version) throw new Error('package.json has no version');
+          if (!pkg.mcpName || pkg.mcpName !== server.name) {
+            throw new Error('package.json mcpName must match server.json name');
+          }
+
+          const tag = `refs/tags/v${pkg.version}^{commit}`;
+          const tagged = execFileSync('git', ['rev-parse', '--verify', tag], { encoding: 'utf8' }).trim();
+          const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+          if (tagged !== head || head !== process.env.GITHUB_SHA) {
+            throw new Error(`v${pkg.version} must point to the commit being published`);
+          }
+
+          const packages = (server.packages || []).filter(
+            (p) => p.registryType === 'npm' && p.identifier === pkg.name,
+          );
+          if (packages.length !== 1) throw new Error('server.json must contain one npm package for ' + pkg.name);
+
+          server.version = pkg.version;
+          packages[0].version = pkg.version;
+          fs.writeFileSync('server.json', JSON.stringify(server, null, 2) + '\n');
+          console.log(`Prepared ${server.name} at version ${pkg.version}`);
+          JS
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Validate server.json
+        run: "\"$RUNNER_TEMP/mcp-publisher\" validate server.json"
+
+      - name: Wait for the npm versions in server.json
+        run: "\"$RUNNER_TEMP/mcp-publisher\" wait-for-npm --timeout=10m server.json"
+
+      - name: Verify npm package matches server metadata
+        run: |
+          node <<'JS'
+          const fs = require('node:fs');
+          (async () => {
+            const server = JSON.parse(fs.readFileSync('server.json', 'utf8'));
+            const pkg = server.packages[0];
+            const url = 'https://registry.npmjs.org/' + encodeURIComponent(pkg.identifier) + '/' + encodeURIComponent(pkg.version);
+            const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(10000) });
+            if (!res.ok) throw new Error('npm returned HTTP ' + res.status);
+            const meta = await res.json();
+            if (meta.name !== pkg.identifier || meta.version !== pkg.version || meta.mcpName !== server.name) {
+              throw new Error('Published npm package must have the expected name, version and mcpName. Existing npm versions are immutable; publish a new version after adding mcpName.');
+            }
+          })().catch((err) => { console.error(err.message); process.exit(1); });
+          JS
+
+      - name: Authenticate to MCP Registry
+        run: "\"$RUNNER_TEMP/mcp-publisher\" login github-oidc"
+
+      - name: Publish server to MCP Registry
+        run: "\"$RUNNER_TEMP/mcp-publisher\" publish server.json --skip-existing"

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Drakon-Systems-Ltd/shieldcortex",
+  "title": "ShieldCortex",
+  "description": "Persistent memory and security for AI agents, with a firewall for memory writes.",
+  "websiteUrl": "https://shieldcortex.ai",
+  "repository": {
+    "url": "https://github.com/Drakon-Systems-Ltd/ShieldCortex",
+    "source": "github",
+    "id": "1146931866"
+  },
+  "version": "5.33.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "shieldcortex",
+      "version": "5.33.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

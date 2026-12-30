@@ -14,6 +14,10 @@ on:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    outputs:
+      # npm publishing and its pre-publish gates passed. A later npm visibility,
+      # GitHub Release or ClawHub failure does not prevent registry publishing.
+      mcp_ready: ${{ steps.release_ready.outcome == 'success' && steps.npm_shape.outcome == 'success' }}
     permissions:
       contents: write
       id-token: write
@@ -399,3 +403,11 @@ jobs:
       - name: Skip ClawHub sync (missing token)
         if: env.HAS_CLAWHUB_TOKEN != 'true'
         run: echo "⚠️ CLAWHUB_TOKEN secret missing, skipping ClawHub auto-sync"
+
+  publish-mcp:
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.outputs.mcp_ready == 'true' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/publish-mcp.yml
