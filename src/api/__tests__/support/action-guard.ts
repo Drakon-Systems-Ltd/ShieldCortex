@@ -111,7 +111,7 @@ export async function startRoute(workers: ActionGuardWorkers): Promise<LocalRout
   };
 }
 
-/** Waits for something that has no event of its own, and gives up before the time limit of the test. */
+/** Waits for something that has no event of its own, and gives up after `ms`. */
 export async function until(isSo: () => boolean, ms = 10_000): Promise<void> {
   const end = performance.now() + ms;
   while (!isSo()) {

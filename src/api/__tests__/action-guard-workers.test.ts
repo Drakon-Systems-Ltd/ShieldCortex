@@ -119,6 +119,31 @@ describe('Action Guard workers', () => {
     expect(given).toEqual([]);
   });
 
+  it('answers a call that waits for a worker no later than at its own time limit', async () => {
+    const pool = workers(HOLDING_WORKER);
+    await allReady(pool);
+    // The test gives the time and runs the timer, so a pause of the machine does not count.
+    let time = Math.ceil(performance.now());
+    let timer: { run: () => void; ms: number } | undefined;
+    const mocks = [
+      jest.spyOn(performance, 'now').mockImplementation(() => time),
+      jest.spyOn(globalThis, 'setTimeout').mockImplementation(((run: () => void, ms: number) => { timer = { run, ms }; return { unref() {} }; }) as never),
+      jest.spyOn(globalThis, 'setImmediate').mockImplementation(((run: () => void) => { run(); return {}; }) as never),
+    ];
+    try {
+      const given: string[] = [];
+      for (const name of ['first', 'second']) pool.judge(call({ args: { hold: true } }), () => { given.push(name); });
+      const left = 500;
+      pool.judge(call({ startedAt: time - (ANSWER_LIMIT_MS - left) }), ({ decision }) => { given.push(`waited: ${decision}`); });
+      expect(timer!.ms).toBe(left + 10);
+      time += timer!.ms;
+      timer!.run();
+      expect(given).toEqual(['waited: require_approval']);
+    } finally {
+      for (const mock of mocks) mock.mockRestore();
+    }
+  });
+
   it('ends the workers, sends every answer and then starts new workers', async () => {
     const events: string[] = [];
     let starts: number[] = [];
@@ -280,15 +305,18 @@ ${READY}`);
     const asked = 9_000;
     const time = jest.spyOn(performance, 'now').mockReturnValue(asked);
     try {
-      const given: Record<string, string> = {};
-      for (const [name, ms] of [['1 ms before', -1], ['at the limit', 0], ['1 ms after', 1]] as const) {
-        pool.judge(call({ args: { hold: true } }), (answer) => { given[name] = answer.decision; });
-        const { job, worker } = [...inside(pool).slots].find((slot) => slot.job)!;
-        const answer = { decision: 'allow', signals: ['from-the-worker'], severity: 'benign', family: 'exec', action: 'x', reason: '' };
-        worker.emit('message', { type: 'verdict', id: job!.id, answer, at: clockStart + asked + JUDGE_LIMIT_MS + ms });
+      // Once with the limit for judging, and once with what is left of the time of the request.
+      for (const [startedAt, left] of [[asked, JUDGE_LIMIT_MS], [asked - (ANSWER_LIMIT_MS - 500), 500]] as const) {
+        const given: Record<string, string> = {};
+        for (const [name, ms] of [['1 ms before', -1], ['at the limit', 0], ['1 ms after', 1]] as const) {
+          pool.judge(call({ args: { hold: true }, startedAt }), (answer) => { given[name] = answer.decision; });
+          const { job, worker } = [...inside(pool).slots].find((slot) => slot.job)!;
+          const answer = { decision: 'allow', signals: ['from-the-worker'], severity: 'benign', family: 'exec', action: 'x', reason: '' };
+          worker.emit('message', { type: 'verdict', id: job!.id, answer, at: clockStart + asked + left + ms });
+        }
+        expect(given).toEqual({ '1 ms before': 'allow', 'at the limit': 'allow', '1 ms after': 'require_approval' });
       }
-      expect(given).toEqual({ '1 ms before': 'allow', 'at the limit': 'allow', '1 ms after': 'require_approval' });
-      expect(warnings).toHaveLength(1);
+      expect(warnings).toHaveLength(2);
     } finally {
       time.mockRestore();
     }
@@ -406,7 +434,7 @@ describe('Action Guard workers that are missing', () => {
     for (let i = 0; i < 2; i++) pool.judge(call({ args: { hold: true }, ...due }), () => { goneAt = performance.now(); });
     const until = performance.now() + 6_000;
     while (decision !== 'allow' && performance.now() < until) {
-      // Set first: after a pause of the machine the next call is there before the older ones are answered.
+      // Set first, so that a pause of the machine while the call is made does not put off the next one.
       const next = wait(200);
       pool.judge(call(dueIn(450)), (answer) => { decision = answer.decision; });
       await next;
@@ -421,15 +449,39 @@ describe('Action Guard workers that are missing', () => {
   }, 20_000);
 
   it('counts the wait anew each time the workers go missing', async () => {
+    // The test gives the time, so a pause of the machine does not count.
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
     const pool = workers(HOLDS);
-    const gaps = [await gap(pool)];
-    await wait(1_000);
-    gaps.push(await gap(pool));
-    expect(gaps.map(({ decision }) => decision)).toEqual(['allow', 'allow']);
-    for (const { waited } of gaps) {
-      // Less what a timer can be early.
-      expect(waited).toBeGreaterThan(490);
-      expect(waited).toBeLessThan(3_000);
+    pool.start();
+    const judgesAsUsual = async (): Promise<void> => {
+      // Not with allReady(), because its clock is made up here.
+      const { slots } = inside(pool);
+      const bothFree = (): boolean => slots.size === 2 && [...slots].every(({ ready, job }) => ready && !job);
+      for (let i = 0; i < 1_000 && !bothFree(); i++) await wait(5);
+      expect(bothFree()).toBe(true);
+      expect(await judge(pool)).toEqual(expect.objectContaining({ decision: 'allow' }));
+    };
+    await judgesAsUsual();
+    const waited: number[] = [];
+    for (let round = 0; round < 2; round++) {
+      startedAt = [];
+      let goneAt = Infinity;
+      const due = dueIn(1_500);
+      for (let i = 0; i < 2; i++) pool.judge(call({ args: { hold: true }, ...due }), () => { goneAt = performance.now(); });
+      // Calls keep falling due, so there is no quiet moment.
+      for (let ms = 0; ms < 6_000 && startedAt.length === 0; ms += 50) {
+        if (ms % 200 === 0) pool.judge(call(dueIn(450)), () => {});
+        jest.advanceTimersByTime(50);
+        // The late answers are sent in a setImmediate.
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(startedAt).toHaveLength(2);
+      waited.push(startedAt[0]! - goneAt);
+      await judgesAsUsual();
+    }
+    for (const ms of waited) {
+      expect(ms).toBeGreaterThan(490);
+      expect(ms).toBeLessThan(600);
     }
   }, 30_000);
 
