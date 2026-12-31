@@ -505,7 +505,7 @@ describe('Hermes', () => {
     expect(states()).toEqual({ hermes: want });
   });
 
-  it('two profiles are one entry with the weakest state', () => {
+  it('two profiles are one entry: on when both are, off when both are, else unknown', () => {
     hermesOn();
     const two = { collect: { nowMs: NOW, deps: processTable({ [PID]: START, 5555: '200' }) } };
     const second = (over: Obj) => writeReport(configDir, hermesReport({ profile: 'work', instance: otherInstance(5555, '200'), ...over }));
@@ -514,7 +514,16 @@ describe('Hermes', () => {
     second({ configured_posture: 'advisory' });
     expect(build(two)?.agents).toEqual([{ kind: 'hermes', guard: 'unknown' }]);
     second({ configured_posture: 'intentionally-off' });
+    expect(build(two)?.agents).toEqual([{ kind: 'hermes', guard: 'unknown' }]);
+    writeReport(configDir, hermesReport({ configured_posture: 'intentionally-off' }));
     expect(build(two)?.agents).toEqual([{ kind: 'hermes', guard: 'off' }]);
+  });
+
+  it('is unknown, not off, when nothing runs and the plugin sits under another directory name', () => {
+    hermesOn();
+    fs.rmSync(path.join(configDir, 'posture'), { recursive: true });
+    fs.renameSync(path.join(home, '.hermes', 'plugins', 'shieldcortex'), path.join(home, '.hermes', 'plugins', 'guard'));
+    expect(states()).toEqual({ hermes: 'unknown' });
   });
 
   describe('with a second profile on disk', () => {

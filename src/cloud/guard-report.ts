@@ -222,8 +222,9 @@ function judgeHermes(r: Reading): GuardState {
   if (r.records.length > 0 && r.records.every((x) => x.stale || x.runtime_loaded.value === 'unobserved') && noHermesPlugin(r)) return 'off';
   const hash = r.hermesHash();
   const state = weakestProfile(r.records, (x) => hash !== null && x.runtime_loaded.plugin_identity?.hash === hash);
-  if (state !== 'on') return state;
-  return r.plane?.posture === 'enforce' && everyHermesHomeReports(r) && hermesCopiesCurrent(r.home) ? 'on' : 'unknown';
+  // One profile says off: another that says otherwise is a disagreement.
+  if (state === 'off') return offUnlessReported(r.records);
+  return state === 'on' && r.plane?.posture === 'enforce' && everyHermesHomeReports(r) && hermesCopiesCurrent(r.home) ? 'on' : 'unknown';
 }
 
 /**
@@ -261,13 +262,16 @@ function listed(dir: string): string[] {
   }
 }
 
-/** No plugin directory for any profile found, each one looked up and missing. */
+/**
+ * No plugin directory for any profile found, each one looked up and missing, and
+ * no other directory that could be a copy: Hermes goes by the manifest's name.
+ */
 function noHermesPlugin(r: Reading): boolean {
   const home = path.join(r.home, '.hermes');
   if (resolveHermesHome(hermesEnvironment(r.home)) !== home) return false;
   return hermesPluginRoots(home).every((root) => {
     try {
-      return !fs.readdirSync(root).includes('shieldcortex');
+      return !fs.readdirSync(root).includes('shieldcortex') && hintDirsInRoot(root).length === 0;
     } catch (err) {
       return (err as NodeJS.ErrnoException).code === 'ENOENT';
     }
@@ -318,7 +322,7 @@ function notOlder(version: string | null | undefined, than: string): boolean {
 }
 
 /**
- * For settings that say off: `off`, unless a report disagrees or may. A report
+ * For settings, or a profile's report, that say off: `off`, unless a report disagrees or may. A report
  * agrees when it is current and says off. It has nothing to say when its process
  * has ended, or when it is a hook call from more than a day ago.
  */
