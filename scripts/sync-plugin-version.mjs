@@ -132,6 +132,33 @@ const embeddedPath = path.join(repoRoot, 'src', 'integrations', 'openclaw-plugin
   }
 }
 
+// Keep both the MCP Registry server version and its npm package version aligned.
+{
+  const serverPath = path.join(repoRoot, 'server.json');
+  const current = await readJson(serverPath);
+  const server = current.value;
+  const npmPackages = (server.packages || []).filter(
+    (pkg) => pkg.registryType === 'npm' && pkg.identifier === rootPkg.value.name,
+  );
+  const inSync = server.version === rootVersion &&
+    npmPackages.length > 0 &&
+    npmPackages.every((pkg) => pkg.version === rootVersion);
+  if (inSync) {
+    console.log(`[sync-plugin-version] server.json in sync at ${rootVersion}`);
+  } else {
+    drifted = true;
+    if (checkOnly) {
+      console.error(`[sync-plugin-version] server.json out of sync with root ${rootVersion}`);
+    } else {
+      server.version = rootVersion;
+      for (const pkg of npmPackages) pkg.version = rootVersion;
+      await writeJson(serverPath, server);
+      changed = true;
+      console.log(`[sync-plugin-version] changed: server.json to ${rootVersion}`);
+    }
+  }
+}
+
 if (checkOnly && drifted) {
   process.exit(1);
 }
