@@ -3389,7 +3389,7 @@ function describeCall(input: ApprovalCardInput, raised?: RaisedPushSignals): Act
     // The name can be there for another reason, such as a request to a URL or a send in a script.
     if (!sendsToNamedHost(command)) return described;
     const sent = describeShell(command, {
-      signals: [...new Set([...signals, HOST_SEND])], cwd: input.cwd, agentPid: input.agentPid, procRoot: input.procRoot, gitSystemConfig: input.gitSystemConfig, sendAlone: true,
+      signals: [...new Set([...signals, HOST_SEND])], cwd: input.cwd, agentPid: input.agentPid, procRoot: input.procRoot, gitSystemConfig: input.gitSystemConfig, raised, sendAlone: true,
     });
     const names = NAMED_SEND_RE.test(sent.text) && !/ to another machine\b|\(withheld|\(\+\d+ more/.test(sent.text);
     return sent.confident && names ? sent : described;
