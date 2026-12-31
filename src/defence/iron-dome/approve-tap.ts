@@ -111,6 +111,7 @@ import {
   currentExactDigest,
   exactDigestForAction,
   grantRetry,
+  liveGrantBlocksApproval,
   lookupRetryRow,
   suppressionIsLive,
   type RetryGrant,
@@ -846,10 +847,6 @@ export function authenticateApproveTap(
   return { ok: true, request: req };
 }
 
-function grantIsLiveAt(grant: RetryGrant | undefined, now: number): boolean {
-  return !!grant && !grant.consumedAt && now - grant.approvedAt < grant.ttlMs;
-}
-
 /**
  * Steps 5–8 for a request `authenticateApproveTap` has ALREADY accepted. It
  * holds no key and checks no MAC, so it must only ever be handed such a
@@ -898,7 +895,7 @@ export function applyAuthenticatedTap(
     if (suppressionIsLive(row, now) || row.denyEpoch !== rec.epoch) {
       return refusal('grant-refused-unspent', GRANT_REFUSAL_DETAIL.suppressed);
     }
-    if (grantIsLiveAt(row.grant, now)) return refusal('grant-refused-unspent', GRANT_REFUSAL_DETAIL['grant-live']);
+    if (liveGrantBlocksApproval(row.grant, now)) return refusal('grant-refused-unspent', GRANT_REFUSAL_DETAIL['grant-live']);
     if (row.claim && row.claim.expiresAt > now && !row.claim.grantedAt) {
       return refusal('grant-refused-unspent', GRANT_REFUSAL_DETAIL['card-live']);
     }

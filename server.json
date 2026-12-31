@@ -9,12 +9,12 @@
     "source": "github",
     "id": "1146931866"
   },
-  "version": "5.33.0",
+  "version": "5.33.1",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "shieldcortex",
-      "version": "5.33.0",
+      "version": "5.33.1",
       "transport": {
         "type": "stdio"
       }

@@ -48,8 +48,11 @@ import {
 } from '../retry-control.js';
 import { fencedStateFile } from './fenced-state-fixture.js';
 
-const HASH = hashToolCall('Bash', { command: 'sudo modprobe softdog' });
-const OTHER_HASH = hashToolCall('Bash', { command: 'systemctl restart nginx' });
+const CALL = { command: 'sudo modprobe softdog' };
+const HASH = hashToolCall('Bash', CALL);
+const BASH_EXACT = exactCallDigest('Bash', CALL);
+const OTHER_CALL = { command: 'systemctl restart nginx' };
+const OTHER_HASH = hashToolCall('Bash', OTHER_CALL);
 
 describe('#310 retry control — the one lock plane', () => {
   let home: string;
@@ -73,10 +76,11 @@ describe('#310 retry control — the one lock plane', () => {
     }
   });
 
-  function denial(opts: { now?: number; hash?: string; cwd?: string | null; actionId?: string; signals?: string[] } = {}) {
+  function denial(opts: { now?: number; input?: unknown; cwd?: string | null; actionId?: string; signals?: string[] } = {}) {
     return recordDenialFingerprint(
       {
-        hash: opts.hash ?? HASH,
+        hash: hashToolCall('Bash', opts.input ?? CALL),
+        exactDigest: exactCallDigest('Bash', opts.input ?? CALL),
         tool: 'Bash',
         actionId: opts.actionId ?? 'act-000000000000000a',
         signals: opts.signals ?? ['privilege-escalation'],
@@ -111,7 +115,7 @@ describe('#310 retry control — the one lock plane', () => {
     expect(r.suppressed).toBe(false);
 
     // No grant means nothing to consume, no matter who asks.
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 })).toBeNull();
   });
 
   it('refuses to grant without either a claimNonce or a TTY (a library import buys nothing)', () => {
@@ -275,11 +279,12 @@ describe('#310 retry control — the one lock plane', () => {
 
     // Three other identities still get their full window budget.
     for (let i = 0; i < CARD_BUDGET_PER_WINDOW; i += 1) {
-      const h = hashToolCall('Bash', { command: `systemctl restart svc-${i}` });
-      denial({ now: t0 + 2_000, hash: h, actionId: `act-00000000000000${i}${i}` });
+      const input = { command: `systemctl restart svc-${i}` };
+      const h = hashToolCall('Bash', input);
+      denial({ now: t0 + 2_000, input, actionId: `act-00000000000000${i}${i}` });
       const other = claimCardLaunch(
         { hash: h, cwd },
-        { home, now: t0 + 2_000, windowStartMs: t0, windowMs: 900_000 },
+        { home, now: t0 + 2_000, windowStartMs: t0, windowMs: 900_000, actionId: `act-00000000000000${i}${i}` },
       );
       expect(other.ok).toBe(true);
     }
@@ -304,14 +309,14 @@ describe('#310 retry control — the one lock plane', () => {
 
     const denied = recordDenySuppression({ hash: HASH, cwd }, { home, now: t0 + 2_000, suppressionMs: 900_000, via: 'tty' });
     expect(denied.ok && denied.revokedGrant).toBe(true);
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 3_000 })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 3_000 })).toBeNull();
   });
 
   it('a SPENT grant is history — a later deny does not rewrite it', () => {
     denial();
     const c = claim();
     grantRetry({ hash: HASH, cwd }, { nonce: c.ok ? c.nonce : '' }, { home, now: t0 + 1_000 });
-    const spent = consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 });
+    const spent = consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 });
     expect(spent?.consumedAt).toBe(t0 + 2_000);
 
     const denied = recordDenySuppression({ hash: HASH, cwd }, { home, now: t0 + 3_000, suppressionMs: 900_000 });
@@ -324,11 +329,12 @@ describe('#310 retry control — the one lock plane', () => {
   it('caps cards at the global window budget and names the actionIds that lost one', () => {
     const ids: string[] = [];
     for (let i = 0; i < CARD_BUDGET_PER_WINDOW; i += 1) {
-      const h = hashToolCall('Bash', { command: `systemctl restart svc-${i}` });
-      denial({ now: t0, hash: h, actionId: `act-10000000000000${i}${i}` });
-      expect(claimCardLaunch({ hash: h, cwd }, { home, now: t0, windowStartMs: t0, windowMs: 900_000 }).ok).toBe(true);
+      const input = { command: `systemctl restart svc-${i}` };
+      const h = hashToolCall('Bash', input);
+      denial({ now: t0, input, actionId: `act-10000000000000${i}${i}` });
+      expect(claimCardLaunch({ hash: h, cwd }, { home, now: t0, windowStartMs: t0, windowMs: 900_000, actionId: `act-10000000000000${i}${i}` }).ok).toBe(true);
     }
-    denial({ now: t0, hash: OTHER_HASH, actionId: 'act-2000000000000000' });
+    denial({ now: t0, input: OTHER_CALL, actionId: 'act-2000000000000000' });
     ids.push('act-2000000000000000');
     const out = claimCardLaunch(
       { hash: OTHER_HASH, cwd },
@@ -346,15 +352,16 @@ describe('#310 retry control — the one lock plane', () => {
 
   it('the budget window resets when the caller passes a NEW digest window start', () => {
     for (let i = 0; i < CARD_BUDGET_PER_WINDOW; i += 1) {
-      const h = hashToolCall('Bash', { command: `systemctl restart svc-${i}` });
-      denial({ now: t0, hash: h, actionId: `act-30000000000000${i}${i}` });
-      claimCardLaunch({ hash: h, cwd }, { home, now: t0, windowStartMs: t0, windowMs: 900_000 });
+      const input = { command: `systemctl restart svc-${i}` };
+      const h = hashToolCall('Bash', input);
+      denial({ now: t0, input, actionId: `act-30000000000000${i}${i}` });
+      expect(claimCardLaunch({ hash: h, cwd }, { home, now: t0, windowStartMs: t0, windowMs: 900_000, actionId: `act-30000000000000${i}${i}` }).ok).toBe(true);
     }
     const nextWindow = t0 + 900_000;
-    denial({ now: nextWindow, hash: OTHER_HASH, actionId: 'act-4000000000000000' });
+    denial({ now: nextWindow, input: OTHER_CALL, actionId: 'act-4000000000000000' });
     const out = claimCardLaunch(
       { hash: OTHER_HASH, cwd },
-      { home, now: nextWindow, windowStartMs: nextWindow, windowMs: 900_000 },
+      { home, now: nextWindow, windowStartMs: nextWindow, windowMs: 900_000, actionId: 'act-4000000000000000' },
     );
     expect(out.ok).toBe(true);
   });
@@ -388,9 +395,10 @@ describe('#310 retry control — the one lock plane', () => {
 
     // The budget slot came back: three more cards still fit in this window.
     for (let i = 0; i < CARD_BUDGET_PER_WINDOW; i += 1) {
-      const h = hashToolCall('Bash', { command: `systemctl restart svc-${i}` });
-      denial({ now: t0, hash: h, actionId: `act-50000000000000${i}${i}` });
-      expect(claimCardLaunch({ hash: h, cwd }, { home, now: t0, windowStartMs: t0, windowMs: 900_000 }).ok).toBe(true);
+      const input = { command: `systemctl restart svc-${i}` };
+      const h = hashToolCall('Bash', input);
+      denial({ now: t0, input, actionId: `act-50000000000000${i}${i}` });
+      expect(claimCardLaunch({ hash: h, cwd }, { home, now: t0, windowStartMs: t0, windowMs: 900_000, actionId: `act-50000000000000${i}${i}` }).ok).toBe(true);
     }
   });
 
@@ -402,26 +410,26 @@ describe('#310 retry control — the one lock plane', () => {
     grantRetry({ hash: HASH, cwd }, { nonce: c.ok ? c.nonce : '' }, { home, now: t0 + 1_000 });
 
     // Wrong cwd.
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd: otherCwd, tool: 'Bash' } }, { home, now: t0 + 2_000 })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd: otherCwd, tool: 'Bash' } }, { home, now: t0 + 2_000 })).toBeNull();
     // Wrong tool.
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Write' } }, { home, now: t0 + 2_000 })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd, tool: 'Write' } }, { home, now: t0 + 2_000 })).toBeNull();
     // No cwd at all.
-    expect(consumeRetryGrant({ hash: HASH, origin: { tool: 'Bash' } }, { home, now: t0 + 2_000 })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { tool: 'Bash' } }, { home, now: t0 + 2_000 })).toBeNull();
     // Both right.
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 })).not.toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 })).not.toBeNull();
   });
 
   it('a fresh sessionKey never fails the spend closed — sessionKey is diagnostic only (R3 rule 3)', () => {
     recordDenialFingerprint(
-      { hash: HASH, tool: 'Bash', actionId: 'act-6000000000000000', signals: ['dangerous-shell'], redactedSurface: 's', cwd, sessionKey: 'sc-1111111111111111' },
+      { hash: HASH, exactDigest: BASH_EXACT, tool: 'Bash', actionId: 'act-6000000000000000', signals: ['dangerous-shell'], redactedSurface: 's', cwd, sessionKey: 'sc-1111111111111111' },
       { home, now: t0 },
     );
-    const c = claim();
+    const c = claim({ actionId: 'act-6000000000000000' });
     grantRetry({ hash: HASH, cwd }, { nonce: c.ok ? c.nonce : '' }, { home, now: t0 + 1_000 });
 
     // The next cron tick is a NEW Claude session — different sessionKey, same
     // cwd and tool. It must spend.
-    const spent = consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 });
+    const spent = consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 });
     expect(spent).not.toBeNull();
     expect(getRetryRow({ hash: HASH, cwd }, { home })?.originScope.sessionKey).toBe('sc-1111111111111111');
   });
@@ -438,7 +446,7 @@ describe('#310 retry control — the one lock plane', () => {
     expect(getRetryRow({ hash: HASH, cwd }, { home })).toBeDefined();
     const c = claim();
     grantRetry({ hash: HASH, cwd: `${cwd}//` }, { nonce: c.ok ? c.nonce : '' }, { home, now: t0 + 1_000 });
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd: `${cwd}/`, tool: 'Bash' } }, { home, now: t0 + 2_000 })).not.toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd: `${cwd}/`, tool: 'Bash' } }, { home, now: t0 + 2_000 })).not.toBeNull();
   });
 
   it('refuses an UNSCOPEABLE identity on the card path, and on TTY without --any-origin', () => {
@@ -452,12 +460,12 @@ describe('#310 retry control — the one lock plane', () => {
     expect(tty.ok).toBe(false);
     expect(tty.ok === false && tty.reason).toBe('unscopeable');
 
-    const anyOrigin = grantRetry({ id }, { isInteractive: true, anyOrigin: true }, { home, now: t0 });
+    const anyOrigin = grantRetry({ id, actionId: 'act-000000000000000a' }, { isInteractive: true, anyOrigin: true }, { home, now: t0 });
     expect(anyOrigin.ok).toBe(true);
     expect(anyOrigin.ok && anyOrigin.grant.origin.anyOrigin).toBe(true);
     // ANY local process in ANY directory may spend it — that is what the
     // confirmation upstream is for.
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd: otherCwd, tool: 'Bash' } }, { home, now: t0 + 1_000 })).not.toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd: otherCwd, tool: 'Bash' } }, { home, now: t0 + 1_000 })).not.toBeNull();
   });
 
   it('--any-origin and --override-deny are TTY-only — a card can never set either', () => {
@@ -478,10 +486,10 @@ describe('#310 retry control — the one lock plane', () => {
   it('TTY --override-deny grants despite a live deny, and lifts the silence it overrode', () => {
     denial();
     recordDenySuppression({ hash: HASH, cwd }, { home, now: t0, suppressionMs: 900_000 });
-    const out = grantRetry({ hash: HASH, cwd }, { isInteractive: true, overrideDeny: true }, { home, now: t0 + 1_000 });
+    const out = grantRetry({ hash: HASH, cwd, actionId: 'act-000000000000000a' }, { isInteractive: true, overrideDeny: true }, { home, now: t0 + 1_000 });
     expect(out.ok).toBe(true);
     expect(isDenySuppressed({ hash: HASH, cwd }, { home, now: t0 + 1_000 }).suppressed).toBe(false);
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 })).not.toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 })).not.toBeNull();
   });
 
   // ── One-shot, idempotent, time-boxed ───────────────────────────────────
@@ -490,8 +498,8 @@ describe('#310 retry control — the one lock plane', () => {
     denial();
     const c = claim();
     grantRetry({ hash: HASH, cwd }, { nonce: c.ok ? c.nonce : '' }, { home, now: t0 + 1_000 });
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 })).not.toBeNull();
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_001 })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 })).not.toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_001 })).toBeNull();
   });
 
   it('double-tap is idempotent — the first grant stands and its TTL is not extended', () => {
@@ -514,7 +522,7 @@ describe('#310 retry control — the one lock plane', () => {
     grantRetry({ hash: HASH, cwd }, { nonce: c.ok ? c.nonce : '' }, { home, now: t0 });
 
     const tooLate = t0 + DEFAULT_RETRY_GRANT_TTL_MS + 1;
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: tooLate })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: tooLate })).toBeNull();
 
     const swept = pruneRetryControl({ home, now: tooLate });
     expect(swept.expired).toHaveLength(1);
@@ -557,7 +565,7 @@ describe('#310 retry control — the one lock plane', () => {
     const past = t0 + RETRY_PENDING_REVIEW_WINDOW_MS + 60_000;   // past the 48h fingerprint TTL
     pruneRetryControl({ home, now: past });
     expect(getRetryRow({ hash: HASH, cwd }, { home })?.grant).toBeDefined();
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: past })).not.toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: past })).not.toBeNull();
   });
 
   it('one claim mints one grant — a tap after that grant was spent is refused', () => {
@@ -565,7 +573,7 @@ describe('#310 retry control — the one lock plane', () => {
     const c = claim();
     const nonce = c.ok ? c.nonce : '';
     grantRetry({ hash: HASH, cwd }, { nonce }, { home, now: t0 + 1_000 });
-    consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 });
+    consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 });
 
     const late = grantRetry({ hash: HASH, cwd }, { nonce }, { home, now: t0 + 3_000 });
     expect(late.ok).toBe(false);
@@ -580,7 +588,7 @@ describe('#310 retry control — the one lock plane', () => {
     denial();
     const c = claim();
     grantRetry({ hash: HASH, cwd }, { nonce: c.ok ? c.nonce : '' }, { home, now: t0, ttlMs: 600_000 });
-    consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 1_000 });
+    consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 1_000 });
 
     const insideTail = t0 + 600_000 + RETRY_GRANT_AUDIT_TAIL_MS - 1_000;
     pruneRetryControl({ home, now: insideTail });
@@ -589,7 +597,7 @@ describe('#310 retry control — the one lock plane', () => {
     const pastTail = t0 + 600_000 + RETRY_GRANT_AUDIT_TAIL_MS + 1_000;
     pruneRetryControl({ home, now: pastTail });
     expect(getRetryRow({ hash: HASH, cwd }, { home })?.grant?.consumedAt).toBe(t0 + 1_000);
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: pastTail })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: pastTail })).toBeNull();
 
     pruneRetryControl({ home, now: t0 + RETRY_PENDING_REVIEW_WINDOW_MS });
     expect(getRetryRow({ hash: HASH, cwd }, { home })).toBeUndefined();
@@ -599,8 +607,8 @@ describe('#310 retry control — the one lock plane', () => {
     denial();
     // TTY grant 47h after the denial: its tail runs to 47h + 10m + 24h.
     const grantAt = t0 + 47 * 60 * 60_000;
-    expect(grantRetry({ hash: HASH, cwd }, { isInteractive: true }, { home, now: grantAt, ttlMs: 600_000 }).ok).toBe(true);
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: grantAt + 1_000 })).not.toBeNull();
+    expect(grantRetry({ hash: HASH, cwd, actionId: 'act-000000000000000a' }, { isInteractive: true }, { home, now: grantAt, ttlMs: 600_000 }).ok).toBe(true);
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: grantAt + 1_000 })).not.toBeNull();
 
     pruneRetryControl({ home, now: t0 + RETRY_PENDING_REVIEW_WINDOW_MS + 1 });
     expect(getRetryRow({ hash: HASH, cwd }, { home })).toBeDefined();
@@ -657,7 +665,7 @@ describe('#310 retry control — the one lock plane', () => {
     denial();
     const c = claim();
     grantRetry({ hash: HASH, cwd }, { nonce: c.ok ? c.nonce : '' }, { home, now: t0 });
-    consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 1 });
+    consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 1 });
     expect(() => readFileSync(join(home, '.shieldcortex', 'approvals', 'approvals.json'), 'utf8')).toThrow();
   });
 
@@ -756,7 +764,7 @@ describe('#310 retry control — the one lock plane', () => {
     const c1 = claim();
     expect(c1.ok).toBe(true);
     expect(grantRetry({ hash: HASH, cwd }, { nonce: c1.ok ? c1.nonce : 'x' }, { home, now: t0 + 1_000 }).ok).toBe(true);
-    const spent = consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 });
+    const spent = consumeRetryGrant({ hash: HASH, exactDigest: BASH_EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 });
     expect(spent?.consumedAt).toBe(t0 + 2_000);
     // grant spent -> claim is inert history; a new DNP may card again
     denial({ now: t0 + 3_000 });
@@ -789,16 +797,18 @@ describe('#310 retry control — the one lock plane', () => {
     // burn the global budget so later denials record lost ids
     const cwds = [cwd, otherCwd];
     for (let i = 0; i < CARD_BUDGET_PER_WINDOW; i++) {
-      const h = hashToolCall('Bash', { command: `burn-${i}` });
-      denial({ hash: h, cwd: cwds[i % cwds.length] });
+      const input = { command: `burn-${i}` };
+      const h = hashToolCall('Bash', input);
+      denial({ input, cwd: cwds[i % cwds.length], actionId: `act-burn${String(i).padStart(11, '0')}` });
       const cc = claimCardLaunch(
         { id: fingerprintId(h, canonicaliseCwd(cwds[i % cwds.length])) },
         { home, now: t0, windowStartMs: t0, windowMs: 900_000, actionId: `act-burn${String(i).padStart(11, '0')}` },
       );
       expect(cc.ok).toBe(true);
     }
-    const h2 = hashToolCall('Bash', { command: 'the one that lost' });
-    denial({ hash: h2, actionId: 'act-00000000lost0001' });
+    const lostCall = { command: 'the one that lost' };
+    const h2 = hashToolCall('Bash', lostCall);
+    denial({ input: lostCall, actionId: 'act-00000000lost0001' });
     const lostClaim = claimCardLaunch(
       { id: fingerprintId(h2, canonicaliseCwd(cwd)) },
       { home, now: t0 + 1, windowStartMs: t0, windowMs: 900_000, actionId: 'act-00000000lost0001' },
@@ -830,10 +840,10 @@ describe('#310 retry control — the one lock plane', () => {
     const after = t0 + RETRY_CARD_LIFETIME_MS + 1;
     pruneRetryControl({ home, now: after });
     expect(grantRetry({ hash: HASH, cwd }, { nonce }, { home, now: after }).ok).toBe(false);
-    const reauth = grantRetry({ hash: HASH, cwd }, { isInteractive: true }, { home, now: after + 1_000 });
+    const reauth = grantRetry({ hash: HASH, cwd, actionId: 'act-000000000000000a' }, { isInteractive: true }, { home, now: after + 1_000 });
     expect(reauth.ok).toBe(true);
     expect(consumeRetryGrant(
-      { hash: HASH, origin: { cwd, tool: 'Bash' } },
+      { hash: HASH, exactDigest: BASH_EXACT, origin: { cwd, tool: 'Bash' } },
       { home, now: after + 2_000 },
     )).not.toBeNull();
   });
@@ -842,17 +852,18 @@ describe('#310 retry control — the one lock plane', () => {
     denial();
     const after = t0 + RETRY_CARD_LIFETIME_MS + 1;
     pruneRetryControl({ home, now: after });
-    expect(grantRetry({ hash: HASH, cwd }, { isInteractive: true }, { home, now: after }).ok).toBe(true);
-    const other = hashToolCall('Bash', { command: 'sudo modprobe softdog\nwhoami' });
+    expect(grantRetry({ hash: HASH, cwd, actionId: 'act-000000000000000a' }, { isInteractive: true }, { home, now: after }).ok).toBe(true);
+    const otherCall = { command: 'sudo modprobe softdog\nwhoami' };
+    const other = hashToolCall('Bash', otherCall);
     expect(consumeRetryGrant(
-      { hash: other, origin: { cwd, tool: 'Bash' } },
+      { hash: other, exactDigest: exactCallDigest('Bash', otherCall), origin: { cwd, tool: 'Bash' } },
       { home, now: after + 1_000 },
     )).toBeNull();
   });
 
-  // ── #1214: projected-name rows are bound to the exact call ─────────────
+  // ── #1214: a retry grant is bound to the exact call ────────────────────
 
-  describe('#1214 — a projected-name ("tool") row spends on the exact digest only', () => {
+  describe('#1214 — a retry grant is spent on the exact digest only', () => {
     const MCP = 'mcp__openclaw__exec';
     const INPUT = { command: 'sudo modprobe softdog' };
     const SPACED = { command: 'sudo modprobe  softdog' };
@@ -1114,6 +1125,103 @@ describe('#310 retry control — the one lock plane', () => {
       expect(liveGrant()).toBeUndefined();
     });
 
+    // ── A live grant without a current exact digest ──────────────────────
+
+    /** [what the grant on file lacks, the edit that leaves it that way] */
+    const UNBOUND: Array<[string, (grant: Record<string, unknown>) => void]> = [
+      ['no digest', (g) => { delete g.exactDigest; delete g.exactDigestVersion; }],
+      ['a digest of another version', (g) => { g.exactDigestVersion = EXACT_CALL_DIGEST_VERSION - 1; }],
+    ];
+    function editRow(edit: (row: Record<string, any>) => void): void {
+      const file = fencedStateFile(retryControlPath(home));
+      const state = JSON.parse(readFileSync(file, 'utf8'));
+      edit(state.rows[0]);
+      writeFileSync(file, JSON.stringify(state));
+    }
+    const approve = (actionId: string, now: number) =>
+      grantRetry({ hash: MCP_HASH, cwd, actionId }, { isInteractive: true }, { home, now });
+    /** X denied and approved, then the grant on file edited. */
+    function unboundGrant(edit: (grant: Record<string, unknown>) => void) {
+      mcpDenial({ actionId: X });
+      expect(approve(X, t0 + 1_000).ok).toBe(true);
+      editRow((row) => edit(row.grant));
+      const grant = liveGrant();
+      expect(grant).toBeDefined();
+      return grant;
+    }
+
+    it.each(UNBOUND)('a grant with %s is never spent, with or without the exact digest of the call', (_what, edit) => {
+      const before = unboundGrant(edit);
+      for (const digest of [EXACT, SPACED_EXACT, undefined]) {
+        expect(spend(digest, t0 + 2_000)).toBeNull();
+      }
+      expect(liveGrant()).toEqual(before);
+    });
+
+    it.each(UNBOUND)('a new terminal approval replaces a live grant with %s, and the exact call spends it once', (_what, edit) => {
+      unboundGrant(edit);
+      const g = approve(X, t0 + 2_000);
+      expect(g).toMatchObject({ ok: true, grant: { via: 'tty', approvedAt: t0 + 2_000, exactDigest: EXACT } });
+      expect(g.ok && g.alreadyGranted).toBeFalsy();
+      expect(spend(SPACED_EXACT, t0 + 3_000)).toBeNull();
+      expect(spend(EXACT, t0 + 3_000)).not.toBeNull();
+      expect(spend(EXACT, t0 + 4_000)).toBeNull();
+    });
+
+    it.each(UNBOUND)('a card can be raised beside a live grant with %s, and its approval replaces that grant', (_what, edit) => {
+      const before = unboundGrant(edit);
+      const c = claimFor(X, t0 + 2_000);
+      expect(c.ok).toBe(true);
+      // Raising the card changes no grant; its answer does.
+      expect(liveGrant()).toEqual(before);
+      const g = grantRetry({ hash: MCP_HASH, cwd }, { nonce: c.ok ? c.nonce : '' }, { home, now: t0 + 3_000 });
+      expect(g).toMatchObject({ ok: true, grant: { via: 'card', approvedAt: t0 + 3_000, exactDigest: EXACT } });
+      expect(spend(EXACT, t0 + 4_000)).not.toBeNull();
+      expect(spend(EXACT, t0 + 5_000)).toBeNull();
+    });
+
+    it('a live grant bound to another exact call refuses a terminal approval and a card, and stays as it is', () => {
+      denyBoth();
+      expect(approve(X, t0 + 1_000).ok).toBe(true);
+      const before = liveGrant();
+      expect(approve(Y, t0 + 2_000)).toEqual({ ok: false, reason: 'grant-live' });
+      expect(claimFor(Y, t0 + 2_000)).toMatchObject({ ok: false, reason: 'grant-live' });
+      expect(liveGrant()).toEqual(before);
+    });
+
+    it.each(UNBOUND)('a Deny still refuses a terminal approval and a card beside a live grant with %s', (_what, edit) => {
+      const grant = unboundGrant(edit);
+      // The Deny revokes the grant; the grant is put back to have both on file.
+      expect(recordDenySuppression({ hash: MCP_HASH, cwd }, { home, now: t0 + 1_500, suppressionMs: 900_000 }).ok).toBe(true);
+      editRow((row) => { row.grant = grant; });
+      expect(approve(X, t0 + 2_000)).toMatchObject({ ok: false, reason: 'suppressed' });
+      expect(claimFor(X, t0 + 2_000)).toMatchObject({ ok: false, reason: 'suppressed' });
+      expect(liveGrant()).toEqual(grant);
+    });
+
+    it.each(UNBOUND)('an unanswered card still blocks a terminal approval beside a live grant with %s', (_what, edit) => {
+      const grant = unboundGrant(edit);
+      editRow((row) => { delete row.grant; });
+      expect(claimFor(X, t0 + 2_000).ok).toBe(true);
+      editRow((row) => { row.grant = grant; });
+      expect(approve(X, t0 + 3_000)).toEqual({ ok: false, reason: 'card-live' });
+      expect(claimFor(X, t0 + 3_000)).toMatchObject({ ok: false, reason: 'already-claimed' });
+      expect(liveGrant()).toEqual(grant);
+    });
+
+    it.each(UNBOUND)('a card that was already used gives no second grant when its first one is left with %s', (_what, edit) => {
+      mcpDenial({ actionId: X });
+      const c = claimFor(X, t0 + 10);
+      const tap = (now: number) => grantRetry({ hash: MCP_HASH, cwd }, { nonce: c.ok ? c.nonce : '' }, { home, now });
+      expect(tap(t0 + 1_000).ok).toBe(true);
+      editRow((row) => edit(row.grant));
+      const before = liveGrant();
+      expect(tap(t0 + 2_000)).toEqual({ ok: false, reason: 'claim-spent' });
+      expect(liveGrant()).toEqual(before);
+      // The used card does not block a new one.
+      expect(claimFor(X, t0 + 3_000).ok).toBe(true);
+    });
+
     it('per-action digests are bounded with the alias list, and a re-recorded action id keeps its first digest', () => {
       for (let i = 0; i < 14; i += 1) {
         mcpDenial({ now: t0 + i, actionId: `act-12140000000001${String(i).padStart(2, '0')}`, exactDigest: i % 2 ? SPACED_EXACT : EXACT });
@@ -1129,7 +1237,7 @@ describe('#310 retry control — the one lock plane', () => {
       expect(after[9]).toMatchObject(kept);
     });
 
-    it('control: a Bash row is granted and spent tolerantly whichever denial is approved, digest or none', () => {
+    it('a Bash row is bound like any other: only the approved denial\'s call spends it, and no digest means no grant', () => {
       const bashExact = exactCallDigest('Bash', { command: 'sudo modprobe softdog' });
       const bashSpaced = exactCallDigest('Bash', { command: 'sudo modprobe  softdog' });
       const bashDenial = (actionId: string, exactDigest: string | undefined, now: number) => recordDenialFingerprint(
@@ -1140,17 +1248,21 @@ describe('#310 retry control — the one lock plane', () => {
       bashDenial(X, bashExact, t0);
       bashDenial(Y, bashSpaced, t0 + 100);
       expect(grantRetry({ hash: HASH, cwd, actionId: X }, { isInteractive: true }, { home, now: t0 + 1_000 }).ok).toBe(true);
-      expect(getRetryRow({ hash: HASH, cwd }, { home })?.grant?.exactDigest).toBeUndefined();
-      expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' }, exactDigest: bashSpaced }, { home, now: t0 + 2_000 }))
-        .not.toBeNull();
+      expect(getRetryRow({ hash: HASH, cwd }, { home })?.grant?.exactDigest).toBe(bashExact);
+      expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' }, exactDigest: bashSpaced }, { home, now: t0 + 2_000 })).toBeNull();
+      expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 })).toBeNull();
+      expect(getRetryRow({ hash: HASH, cwd }, { home })?.grant?.consumedAt).toBeUndefined();
+      expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' }, exactDigest: bashExact }, { home, now: t0 + 3_000 })).not.toBeNull();
 
-      // No digest on the row at all, and no action id on the grant call.
+      // A denial recorded without a digest is not grantable, with or without its action id.
       bashDenial('act-121400000000000c', undefined, t0 + 10_000);
-      expect(grantRetry({ hash: HASH, cwd }, { isInteractive: true }, { home, now: t0 + 11_000 }).ok).toBe(true);
-      expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 12_000 })).not.toBeNull();
+      for (const ref of [{ hash: HASH, cwd }, { hash: HASH, cwd, actionId: 'act-121400000000000c' }]) {
+        expect(grantRetry(ref, { isInteractive: true }, { home, now: t0 + 11_000 })).toEqual({ ok: false, reason: 'no-exact-record' });
+      }
+      expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' }, exactDigest: bashExact }, { home, now: t0 + 12_000 })).toBeNull();
     });
 
-    it('a named-tool row (Bash) keeps the tolerant #310 behaviour: no digest needed, none stamped', () => {
+    it('a named-tool row (Bash) is spent on the exact digest too: it is stamped, and required', () => {
       recordDenialFingerprint(
         {
           hash: HASH, tool: 'Bash', actionId: 'act-000000000000000a', signals: ['privilege-escalation'],
@@ -1159,17 +1271,20 @@ describe('#310 retry control — the one lock plane', () => {
         },
         { home, now: t0 },
       );
-      grantRetry({ hash: HASH, cwd }, { isInteractive: true }, { home, now: t0 + 1_000 });
-      expect(getRetryRow({ hash: HASH, cwd }, { home })?.grant?.exactDigest).toBeUndefined();
-      // The whitespace variant's digest, or none at all, still spends.
+      expect(grantRetry({ hash: HASH, cwd, actionId: 'act-000000000000000a' }, { isInteractive: true }, { home, now: t0 + 1_000 }).ok).toBe(true);
+      expect(getRetryRow({ hash: HASH, cwd }, { home })?.grant?.exactDigest).toBe(BASH_EXACT);
+      // The whitespace variant's digest, or none at all, does not spend; the denied call does.
       expect(consumeRetryGrant(
         { hash: HASH, origin: { cwd, tool: 'Bash' }, exactDigest: exactCallDigest('Bash', { command: 'sudo modprobe  softdog' }) },
         { home, now: t0 + 2_000 },
-      )).not.toBeNull();
+      )).toBeNull();
+      expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 })).toBeNull();
+      expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' }, exactDigest: BASH_EXACT }, { home, now: t0 + 3_000 })).not.toBeNull();
 
       denial({ now: t0 + 10_000 });
-      grantRetry({ hash: HASH, cwd }, { isInteractive: true }, { home, now: t0 + 11_000 });
-      expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 12_000 })).not.toBeNull();
+      expect(grantRetry({ hash: HASH, cwd, actionId: 'act-000000000000000a' }, { isInteractive: true }, { home, now: t0 + 11_000 }).ok).toBe(true);
+      expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 12_000 })).toBeNull();
+      expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' }, exactDigest: BASH_EXACT }, { home, now: t0 + 12_000 })).not.toBeNull();
     });
   });
 
