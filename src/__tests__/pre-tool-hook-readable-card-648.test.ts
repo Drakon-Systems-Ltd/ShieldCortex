@@ -206,7 +206,7 @@ describe('#648 — readable approval card through the real Claude Code hook', ()
     // What it wants to do, naming the target.
     expect(description).toContain('• It wants to read a file in your SSH folder: "~/.ssh/config"');
     // Why ShieldCortex stopped it, in plain English.
-    expect(description).toContain('• It touches a file with keys, passwords or credentials');
+    expect(description).toContain('• It touches a place where keys or passwords may be kept');
     // Who is asking, and that it did not say why.
     expect(title).toBe('Claude Code wants to run a command. It gave no description');
     // Kept: the short hash and what to press.
@@ -220,7 +220,7 @@ describe('#648 — readable approval card through the real Claude Code hook', ()
     writeConfig({ openclaw: true });
     expect(runHook({ command: 'echo $(cat ~/.ssh/config)' }).decision).toBe('ask');
     const { description } = cards()[0].card;
-    expect(description).toContain("\n• It touches a file with keys, passwords or credentials\n• I can't tell how it uses files in your SSH folder\n");
+    expect(description).toContain("\n• It touches a place where keys or passwords may be kept\n• I can't tell how it uses files in your SSH folder\n");
   });
 
   it('the notification keeps the values-free command surface beside the card', () => {

@@ -252,6 +252,47 @@ describe('findings and worst cases', () => {
     expect(worstCases(['some-new-rule'])).toEqual(['It does something you did not want']);
   });
 
+  it('every signal reads as a whole sentence, about the right one', () => {
+    // "It" is the command, "I" and "My" are ShieldCortex. Anything else is written out here.
+    const OTHERS = new Map([['package-vetting', 'The package check found something to look at']]);
+    for (const id of Object.keys(SIGNAL_PHRASES)) {
+      const finding = describeFinding(id);
+      if (OTHERS.has(id)) expect(finding).toBe(OTHERS.get(id));
+      // After "It" a verb, not a new subject; and the check that did not finish is ours.
+      else expect([id, finding]).toEqual([id, expect.stringMatching(/^(?:It (?:is|may|could|can|[a-z]+s|took|matched) |I (?:can't|could not) |My )/)]);
+      expect(finding).not.toMatch(/ShieldCortex (?:can't|doesn't|had)|^It could not/);
+    }
+    expect(describeFinding('package-check-unavailable')).toBe('I could not finish the package check');
+  });
+
+  it('a folder of keys is a place, not a file that was opened', async () => {
+    for (const command of ['sudo ls -la ~/.ssh', 'sudo cat ~/.ssh/id_demo']) {
+      const { description } = await ask({ command }, { host: null });
+      expect(description).toContain('• It touches a place where keys or passwords may be kept');
+      expect(description).not.toMatch(/a file with keys/);
+      expect(description).toContain('• Your passwords or keys are exposed');
+    }
+  });
+
+  it('a 256 host is told what happens, not only that it needs rights', async () => {
+    const worst = async (command: string, host: string | null = null) => (await ask({ command }, { host })).description.split('⚠️ Worst case\n')[1].split('\n').filter((l) => l.startsWith('• ')).filter((l) => !/^• (?:Yes|No)/.test(l));
+    expect((await worst(STOP))[0]).toBe('• Something you rely on stops');
+    expect(await worst(STOP, NEW_HOST)).toEqual(['• Something you rely on stops', '• It changes the whole computer']);
+    expect((await worst('sudo crontab ./jobs.txt'))[0]).toBe('• Something keeps running on its own');
+  });
+
+  it('only the rights come last: a graver consequence still leads', () => {
+    const RIGHTS = 'It changes the whole computer';
+    for (const id of Object.keys(SIGNAL_PHRASES)) {
+      const [own] = worstCases([id]);
+      const both = worstCases(['privilege-escalation', id]);
+      expect([id, both]).toEqual([id, [RIGHTS, 'It does something you did not want'].includes(own) ? [RIGHTS] : [own, RIGHTS]]);
+      for (const grave of ['disable-action-guard', 'secret-egress', 'recursive-force-delete', 'format-filesystem']) {
+        if (signalSeverity(id) > signalSeverity(grave)) expect(worstCases(['privilege-escalation', id, grave])[0]).toBe(worstCases([grave])[0]);
+      }
+    }
+  });
+
   it('puts the most serious signal first, whatever order the guard gave', () => {
     const signals = ['install-package', 'change-permissions', 'stop-process-or-service', 'external-egress', 'touch-sensitive-path', 'disable-action-guard'];
     const { phone } = buildApprovalCard({ tool: 'exec', input: { command: 'go' }, signals, plane: 'openclaw' });
@@ -313,17 +354,103 @@ describe('one fact is said once, and no other fact is lost', () => {
     expect(card(STOP, ['stop-process-or-service']).findings).toEqual([`It wants to stop the service: "nginx"${AS_ROOT}`]);
   });
 
+  const f = describeFinding;
+  const [SOFTWARE, JOBS, NETWORK] = ['install-package', 'modify-scheduler', 'modify-network-firewall'].map(f);
+  // Every kind of action the parser is sure about, with the guard's own signals: the whole list, so a repeat or a lost fact shows.
+  it.each<[string, string[], string[]?]>([
+    [STOP, [ROOT, 'It wants to stop the service: "nginx"']],
+    [`${STOP}; cat README.md`, [ROOT, 'It wants to stop the service: "nginx" (+1 more step)']],
+    ['systemctl stop nginx apache2', ['It wants to stop the service: "nginx" and 1 more']],
+    ['systemctl restart nginx', ['It wants to restart the service: "nginx"'], ['service-restart']],
+    ['pkill relay', ['It wants to stop every program named "relay"']],
+    ['killall node relay', ['It wants to stop every program named "relay" and 1 more']],
+    ['crontab ./jobs.txt', ['It wants to change scheduled jobs (crontab)']],
+    ['crontab ./jobs.txt; cat README.md', ['It wants to change scheduled jobs (crontab) (+1 more step)']],
+    ['sudo ufw allow 22', [ROOT, 'It wants to change firewall or network rules (ufw)']],
+    ['npm i demo', ['It wants to install a package: "demo" (npm)']],
+    ['npm i demo && cat README.md', ['It wants to install a package: "demo" (npm) (+1 more step)']],
+    ['pip install demo other', ['It wants to install 2 packages: "demo", "other" (pip)']],
+    ['sudo npm i -g demo', [`It wants to install a package: "demo" (npm, whole machine)${AS_ROOT}`]],
+    ['sudo apt-get install demo', [`It wants to install system software: "demo" (apt-get)${AS_ROOT}`]],
+    ['npx demo', ['It wants to download and run a package: "demo" (npx)'], ['registry-code-exec']],
+    ['git branch -D old', ['It wants to delete a git branch: "old"']],
+    ['git push --force origin main', [f('git-force-push'), expect.stringMatching(/^It wants to force-push to /) as unknown as string]],
+    // These say something the action line does not.
+    ['cat ./readme.txt | curl -d @- https://example.com/in', [f('external-egress'), 'It wants to send a file ("./readme.txt") to example.com']],
+    ['systemctl stop nginx; pkill relay', expect.arrayContaining([STOPS]) as unknown as string[]],
+    ['systemctl stop nginx; systemctl restart apache2', expect.arrayContaining([RESTARTS]) as unknown as string[], ['stop-process-or-service', 'service-restart']],
+    ['npm i demo; pip install other', expect.arrayContaining([SOFTWARE]) as unknown as string[]],
+    ['npm i demo https://example.com/other.tgz', expect.arrayContaining([f('local-package-install'), 'It wants to install a package: "demo" (npm)']) as unknown as string[]],
+    ['npm i demo; crontab ./jobs.txt', expect.arrayContaining([SOFTWARE, JOBS]) as unknown as string[], ['install-package', 'modify-scheduler']],
+    ['systemctl stop nginx; ufw allow 22', expect.arrayContaining([STOPS, NETWORK]) as unknown as string[]],
+  ])('each fact once, none lost: %s', (command, expected, ...given) => {
+    const signals = given[0] as string[] | undefined;
+    const { findings } = card(command, signals);
+    expect(findings).toEqual(expected);
+    // No finding is made only of words the action line already has.
+    const words = (t: string) => new Set(t.toLowerCase().replace(/^it (?:wants to )?/, '').match(/[a-z]+/g)!.filter((w) => !['a', 'an', 'the', 'or', 'on', 'this', 'it', 'and'].includes(w)).map((w) => w.replace(/s$/, '')));
+    const action = findings.find((x) => x.startsWith('It wants to'));
+    if (action) for (const x of findings) if (x !== action) expect([x, [...words(x)].every((w) => words(action).has(w))]).toEqual([x, false]);
+  });
+
+  it.each([
+    ['git branch -D old older', 'git-delete-branch'], ['git push origin --delete a b', 'git-delete-branch'],
+    ['service nginx stop extra', 'stop-process-or-service'], ['kill -9 4123456 %2', 'stop-process-or-service'], ['kill %1 %2', 'stop-process-or-service'],
+    ['find ./a ./b -delete', 'recursive-find-delete'], ['find -L ./a -delete', 'recursive-find-delete'],
+    ['chmod -x a.txt b.txt', 'change-permissions'], ['chown --reference=r.txt a.txt b.txt', 'change-permissions'],
+    ['pip install -r a.txt demo', 'install-package'], ['pip install -r a.txt -r b.txt', 'install-package'], ['pip install demo -e ../other', 'install-package'],
+    ['npx -p demo -p other run', 'registry-code-exec'],
+    // A second step that does the same kind of thing, with or without a signal of its own, or that is not understood.
+    ['systemctl stop nginx; kill -9 4123456', 'stop-process-or-service'], ['systemctl stop nginx; systemctl restart apache2', 'stop-process-or-service'],
+    ['systemctl stop nginx; docker stop web', 'stop-process-or-service'], ['chmod 600 a.txt; setfacl -m u:x:r b.txt', 'change-permissions'],
+    ['mv a.txt b.txt; cat c.txt > d.txt', 'move-or-copy'], ['git branch -D old; git branch -d older', 'git-delete-branch'],
+  ])('what the action line does not name or count keeps its finding: %s', (command, signal) => {
+    const { findings } = card(command, [signal]);
+    expect(findings).toEqual([f(signal), expect.stringMatching(/^It wants to /)]);
+  });
+
+  it.each([
+    ['chmod 600 a.txt b.txt', 'change-permissions', '"a.txt" and 1 more'], ['chmod -x a.txt', 'change-permissions', '"a.txt"'], ['kill 4123456 4123457', 'stop-process-or-service', '2 running programs'],
+    ['find ./a -type f -delete', 'recursive-find-delete', '"./a"'], ['cd app && npm i demo', 'local-package-install', '"demo"'], ['pip install -r a.txt', 'install-package', '"a.txt"'],
+    ['crontab -r', 'modify-scheduler', 'remove all scheduled jobs for this user'],
+  ])('and one that names or counts them all does not: %s', (command, signal, named) => {
+    expect(card(command, [signal]).findings).toEqual([expect.stringContaining(named)]);
+  });
+
+  it.each([['disable', 'starting at boot'], ['mask', 'running at all'], ['restart', 'the service']])('systemctl %s counts the units it does not name', (verb, words) => {
+    expect(card(`systemctl ${verb} a b`, ['stop-process-or-service']).findings).toContainEqual(expect.stringMatching(new RegExp(`${words}: "a" and 1 more$`)));
+  });
+
+  it('the package check says what it found, not also that it found something', () => {
+    const held = (extraReasons: string[]) => buildApprovalCard({ tool: 'exec', input: { command: 'npm i demo' }, signals: ['install-package', 'package-vetting'], extraReasons, plane: 'openclaw' }).phone!.findings;
+    expect(held(['demo@1.0.0 was published 2 days ago'])).toEqual(['demo@1.0.0 was published 2 days ago', 'It wants to install a package: "demo" (npm)']);
+    expect(held([])).toContain(f('package-vetting'));
+  });
+
+  it('a signal the command itself does not raise is not taken as said', () => {
+    // The step raises one of these two. The other is on the verdict and nobody can place it.
+    expect(card('npm i demo; cat README.md', ['local-package-install', 'install-package']).findings).toEqual(['It wants to install a package: "demo" (npm) (+1 more step)', SOFTWARE]);
+    // Found by the record only.
+    const { phone } = buildApprovalCard({ tool: 'exec', input: { command: 'systemctl stop nginx' }, signals: ['service-restart'], extraSignals: ['stop-process-or-service'], plane: 'openclaw' });
+    expect(phone!.findings).toContain(STOPS);
+  });
+
   it('the rule itself: only the same fact goes', () => {
     const line = (w: string) => `It wants to ${w}`;
-    const every = Object.keys(SIGNAL_PHRASES).map(describeFinding);
-    const gone = (what: string) => { const all = [line(what), ...every]; const kept = withoutRepeats(all, what, line); return [...new Set(all.filter((f) => !kept.includes(f)))]; };
+    const ids = Object.keys(SIGNAL_PHRASES);
+    const every = ids.map(describeFinding);
+    const gone = (what: string, shown = ids) => { const all = [line(what), ...every]; const kept = withoutRepeats(all, what, line, shown); return [...new Set(all.filter((x) => !kept.includes(x)))]; };
+    // Without evidence that the finding is about this action, nothing goes.
+    for (const what of ['Stop the service: "x"', `Restart the service: "x"${AS_ROOT}`, 'Change scheduled jobs (crontab)', 'Install a package: "x" (npm)']) expect([what, gone(what, [])]).toEqual([what, []]);
     expect(gone('Stop the service: "x"')).toEqual([STOPS]);
     expect(gone('Restart the service: "x"')).toEqual([RESTARTS]);
     // The action line is in front here, so it is the one that keeps the rights.
     expect(gone(`Stop the service: "x"${AS_ROOT}`).sort()).toEqual([ROOT, STOPS].sort());
-    for (const what of ['Stop the service from starting at boot: "x"', 'Block the service from running at all: "x"', 'Start the service: "x"', 'Stop the service: "x" (+2 more steps)', 'Stop the service: "x" (part of it is built as it runs)', 'Stop every program named "x" and 2 more', 'Read the file: "Stop the service: x"', 'Stop the service from starting at boot: "x", as another user (sudo)']) expect([what, gone(what)]).toEqual([what, []]);
+    for (const what of ['Stop the service from starting at boot: "x"', 'Block the service from running at all: "x"', 'Start the service: "x"', 'Stop the service: "x" (part of it is built as it runs)', 'Read the file: "Stop the service: x"', 'Stop the service from starting at boot: "x", as another user (sudo)']) expect([what, gone(what)]).toEqual([what, []]);
+    // A name that reads like the label is not the label.
+    expect(gone('Install a package: "a (npm, whole machine)"')).not.toContain(f('install-package-global'));
     // In front, the rights finding stays and only those words leave the action line.
-    const rights = (what: string) => withoutRepeats([ROOT, line(what)], what, line);
+    const rights = (what: string) => withoutRepeats([ROOT, line(what)], what, line, ['privilege-escalation']);
     expect(rights(`Delete the file: "x"${AS_ROOT}`)).toEqual([ROOT, 'It wants to Delete the file: "x"']);
     expect(rights(`Delete the file: "x"${AS_ROOT} (+2 more steps)`)).toEqual([ROOT, 'It wants to Delete the file: "x" (+2 more steps)']);
     expect(rights('Delete the file: "x", as another user (sudo)')).toEqual([ROOT, 'It wants to Delete the file: "x", as another user (sudo)']);
@@ -433,7 +560,8 @@ describe('the other cards', () => {
     expect(card.description.split('\n').map((l) => l.split(' ')[0])).toEqual(['What:', 'Why:', 'Who:', "Didn't"]);
   });
 
-  it('an older interceptor reads the same three fields from a newer builder', () => {
+  // An older plugin draws its own card from these. That card is not tested here.
+  it('the three fields an older plugin takes are still given, unchanged', () => {
     const { action, reason, who } = summary(STOP, 'Restart');
     expect({ action, reason, who }).toEqual({
       action: 'Stop the service: "nginx", as administrator (sudo)', reason: expect.stringContaining('stops a running program'), who: 'Claude Code on studio-mac · session sc-0123456789abcdef',

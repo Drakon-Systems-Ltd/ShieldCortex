@@ -172,9 +172,12 @@ const FAMILY: ReadonlyMap<string, number> = new Map(WORST_CASES.flatMap(([, ids]
 /** How serious a signal's family is: 0 is the most. */
 export const signalSeverity = (id: string): number => FAMILY.get(id) ?? WORST_CASES.length;
 
-/** At most two worst cases, the most serious first. */
+/** Rights are a means: what they are used for says more, whenever it is known. */
+const GENERIC_FAMILY = signalSeverity('privilege-escalation');
+
+/** At most two worst cases, the most serious first and the generic one last. */
 export function worstCases(signals: readonly string[]): string[] {
-  const families = [...new Set(signals.map(signalSeverity))].sort((a, b) => a - b).filter((i) => i < WORST_CASES.length);
+  const families = [...new Set(signals.map(signalSeverity))].sort((a, b) => Number(a === GENERIC_FAMILY) - Number(b === GENERIC_FAMILY) || a - b).filter((i) => i < WORST_CASES.length);
   return families.length > 0 ? families.slice(0, 2).map((i) => WORST_CASES[i][0]) : [WORST_CASE_FALLBACK];
 }
 

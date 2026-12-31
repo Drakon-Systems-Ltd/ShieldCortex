@@ -2015,12 +2015,12 @@ function describeGit(args: string[], ctx: ShellContext): Described {
     const branchText = branch ? ` (branch ${quoted(branch, 40)})` : '';
     // The WHY line carries "may overwrite history"; the WHAT stays short.
     if (force) return { category: 'git', kind: 'force-push', sentence: `Force-push to ${where}${branchText} (git push --force)` };
-    if (del) return { category: 'git', kind: 'delete-remote-branch', sentence: `Delete a branch on ${where}${branchText} (git push --delete)` };
+    if (del) return { category: 'git', kind: 'delete-remote-branch', partial: pos.length > 2, sentence: `Delete a branch on ${where}${branchText} (git push --delete)` };
     return { category: 'network', kind: 'git-remote', sentence: `Send data to ${where} (git ${sub})` };
   }
   if (sub === 'branch' && rest.some((a) => /^(?:-D|-d|--delete)$/.test(a))) {
-    const name = operands('git', rest)[0];
-    return { category: 'git', kind: 'delete-branch', sentence: name ? `Delete a git branch: ${quoted(name, 40)}` : 'Delete a git branch' };
+    const [name, ...others] = operands('git', rest);
+    return { category: 'git', kind: 'delete-branch', partial: others.length > 0, sentence: name ? `Delete a git branch: ${quoted(name, 40)}` : 'Delete a git branch' };
   }
   if (sub === 'reset' && rest.includes('--hard')) return { category: 'git', kind: 'discard-changes', sentence: 'Throw away uncommitted changes (git reset --hard)' };
   if (sub === 'clean') return { category: 'git', kind: 'clean-repo', sentence: 'Delete untracked files in the repository (git clean)' };
@@ -2084,6 +2084,8 @@ interface Described {
   /** #815 A: which fixed webhook template stands for it, where the category
    *  alone is too coarse (a force-push, not just "git"). */
   kind?: CardActionKind;
+  /** The sentence does not name, or count, everything the step acts on. */
+  partial?: boolean;
 }
 
 interface ShellContext {
@@ -2208,6 +2210,9 @@ function writerOutputs(prog: string, args: string[]): { inputs: string[]; output
   }
 }
 
+/** pip options whose value is something else to install. */
+const OTHER_INSTALL_SOURCES = ['-r', '--requirement', '-e', '--editable'];
+
 function describeInstall(prog: string, args: string[]): Described | null {
   const pm = own(PKG_MANAGERS, prog);
   if (!pm) return null;
@@ -2218,14 +2223,18 @@ function describeInstall(prog: string, args: string[]): Described | null {
   const label = `${pm.label}${global ? ', whole machine' : ''}`;
   const reqIdx = rest.findIndex((a) => a === '-r' || a === '--requirement');
   if (reqIdx !== -1 && rest[reqIdx + 1]) {
-    return { category: 'install', sentence: `Install the packages listed in ${quoted(rest[reqIdx + 1])} (${label})` };
+    // A second list, or a package named beside it, is not in the sentence.
+    const more = parseArgs(prog, rest).operands.length > 0 || optionValues(parseArgs(prog, rest), OTHER_INSTALL_SOURCES).length > 1;
+    return { category: 'install', sentence: `Install the packages listed in ${quoted(rest[reqIdx + 1])} (${label})`, partial: more };
   }
   // Options that take a value (`--registry <url>`, `-w <workspace>`) are not package names.
-  const names = parseArgs(prog, rest).operands.filter((a) => !/^[a-z][a-z0-9+.-]*:\/\//i.test(a));
-  if (names.length === 0) return { category: 'install', sentence: `Install this project's dependencies (${label})` };
+  const given = parseArgs(prog, rest).operands;
+  const names = given.filter((a) => !/^[a-z][a-z0-9+.-]*:\/\//i.test(a));
+  const partial = names.length < given.length || optionValues(parseArgs(prog, rest), OTHER_INSTALL_SOURCES).length > 0;
+  if (names.length === 0) return { category: 'install', sentence: `Install this project's dependencies (${label})`, partial };
   const shown = names.slice(0, 3).map((n) => quoted(n, 40));
   const noun = SYSTEM_PKG.has(prog) ? 'system software' : names.length === 1 ? 'a package' : `${names.length} packages`;
-  return { category: 'install', sentence: `Install ${noun}: ${shown.join(', ')}${andMore(names.length - shown.length)} (${label})` };
+  return { category: 'install', sentence: `Install ${noun}: ${shown.join(', ')}${andMore(names.length - shown.length)} (${label})`, partial };
 }
 
 /** HTTP client options that send a body (`-d@file`, `--data=x`, `-T f`). */
@@ -2353,19 +2362,21 @@ function describeKill(args: string[], ctx: ShellContext): Described {
   if (targets.some((t) => /^0+$/.test(t))) return { category: 'stop', sentence: 'Stop all programs in this group' };
   const groups = targets.filter((t) => /^-\d{1,9}$/.test(t));
   const pids = targets.filter((t) => /^\d{1,9}$/.test(t)).map(Number);
+  // A job or a name beside the numbers is not in the sentence.
+  const partial = targets.length > groups.length + pids.length;
   if (groups.length > 0) {
     return { category: 'stop', sentence: `Stop a whole group of programs (group ${groups[0].slice(1)})${andMore(groups.length + pids.length - 1)}` };
   }
-  if (pids.length === 0 && targets.some((t) => /^%\d*$/.test(t))) return { category: 'stop', sentence: 'Stop a background job in its own shell' };
-  if (pids.length === 0) return { category: 'stop', sentence: 'Stop a running program' };
-  if (pids.length > 1) return { category: 'stop', sentence: `Stop ${pids.length} running programs (PIDs ${pids.slice(0, 4).join(', ')}${pids.length > 4 ? ', …' : ''})` };
+  if (pids.length === 0 && targets.some((t) => /^%\d*$/.test(t))) return { category: 'stop', sentence: 'Stop a background job in its own shell', partial: targets.length > 1 };
+  if (pids.length === 0) return { category: 'stop', sentence: 'Stop a running program', partial };
+  if (pids.length > 1) return { category: 'stop', sentence: `Stop ${pids.length} running programs (PIDs ${pids.slice(0, 4).join(', ')}${pids.length > 4 ? ', …' : ''})`, partial };
   const pid = pids[0];
   const facts = procFacts(pid, ctx);
-  if (!facts) return { category: 'stop', sentence: `Stop a running program (PID ${pid})` };
+  if (!facts) return { category: 'stop', sentence: `Stop a running program (PID ${pid})`, partial };
   const detail = [facts.name ?? `PID ${pid}`, facts.cwd ? `in ${facts.cwd}` : null].filter(Boolean).join(', ');
-  if (facts.startedByAgent && facts.age) return { category: 'stop', sentence: `Stop a program it started ${facts.age} ago (${detail})` };
-  if (facts.startedByAgent) return { category: 'stop', sentence: `Stop a program it started (${detail})` };
-  return { category: 'stop', sentence: `Stop a running program (${detail}${facts.name ? `, PID ${pid}` : ''}${facts.age ? `, running for ${facts.age}` : ''})` };
+  if (facts.startedByAgent && facts.age) return { category: 'stop', sentence: `Stop a program it started ${facts.age} ago (${detail})`, partial };
+  if (facts.startedByAgent) return { category: 'stop', sentence: `Stop a program it started (${detail})`, partial };
+  return { category: 'stop', sentence: `Stop a running program (${detail}${facts.name ? `, PID ${pid}` : ''}${facts.age ? `, running for ${facts.age}` : ''})`, partial };
 }
 
 function describeStop(prog: string, args: string[], ctx: ShellContext): Described | null {
@@ -2376,17 +2387,20 @@ function describeStop(prog: string, args: string[], ctx: ShellContext): Describe
     if (names.length === 0) return { category: 'stop', sentence: 'Stop running programs by name' };
     const shown = quoted(names[names.length - 1], 48);
     if (full) return { category: 'stop', sentence: `Stop every program whose command line matches: ${shown}` };
-    return { category: 'stop', sentence: `Stop every program named ${shown}` };
+    return { category: 'stop', sentence: `Stop every program named ${shown}${andMore(names.length - 1)}` };
   }
   if (prog === 'systemctl' || prog === 'service' || prog === 'launchctl') {
     const pos = operands(prog, args);
     const [verb, unit] = prog === 'service' ? [pos[1], pos[0]] : [pos[0], pos[1]];
     const name = unit ? quoted(unit, 48) : 'a service';
+    // Only systemctl takes a list of units; launchctl's second word is a path.
+    const units = andMore(prog === 'systemctl' ? pos.length - 2 : 0);
+    const partial = prog !== 'systemctl' && pos.length > 2;
     switch (verb) {
-      case 'stop': case 'kill': case 'unload': case 'bootout': return { category: 'stop', sentence: `Stop the service: ${name}` };
-      case 'disable': return { category: 'stop', sentence: `Stop the service from starting at boot: ${name}` };
-      case 'mask': return { category: 'stop', sentence: `Block the service from running at all: ${name}` };
-      case 'restart': case 'reload': case 'try-restart': return { category: 'stop', sentence: `Restart the service: ${name}` };
+      case 'stop': case 'kill': case 'unload': case 'bootout': return { category: 'stop', sentence: `Stop the service: ${name}${units}`, partial };
+      case 'disable': return { category: 'stop', sentence: `Stop the service from starting at boot: ${name}${units}` };
+      case 'mask': return { category: 'stop', sentence: `Block the service from running at all: ${name}${units}` };
+      case 'restart': case 'reload': case 'try-restart': return { category: 'stop', sentence: `Restart the service: ${name}${units}`, partial };
       default: {
         const v = verb && SERVICE_VERBS.has(verb) ? verb : null;
         return { category: 'system', sentence: v ? `Change a system service: ${name} (${prog} ${v})` : `Change a system service (${prog})` };
@@ -2465,7 +2479,7 @@ function describeProgram(step: Step, ctx: ShellContext): Described | null {
     const deletes = args.includes('-delete')
       || args.some((a, i) => (a === '-exec' || a === '-execdir') && /^(?:rm|shred|unlink)$/.test(basename(args[i + 1] ?? '')));
     const root = args[0] && !args[0].startsWith('-') && !args[0].startsWith('(') && args[0] !== '!' ? quoted(args[0]) : null;
-    if (deletes) return { category: 'delete', sentence: `Delete the files it finds under: ${root ?? 'the current folder'}` };
+    if (deletes) return { category: 'delete', sentence: `Delete the files it finds under: ${root ?? 'the current folder'}`, partial: (root === null && args.some((a) => !/^[-(!]/.test(a))) || (args[1] !== undefined && !/^[-(!]/.test(args[1])) };
     return { category: 'read', kind: 'search', sentence: root ? `Search for files under: ${root}` : 'Search for files' };
   }
   if (prog === 'mv' || prog === 'cp' || prog === 'install' || prog === 'ln') {
@@ -2492,8 +2506,11 @@ function describeProgram(step: Step, ctx: ShellContext): Described | null {
     const paths = pos.length > 1 ? pos.slice(1) : pos;
     if (paths.length === 0) return { category: 'perms', sentence: `Change file permissions (${prog})` };
     const target = mostSensitive(paths);
+    // `chmod -x a b` and `--reference` have no mode or owner word: the first word cut off above is a file.
+    const led = prog === 'chmod' ? /^(?:[0-7]{1,5}|[ugoa]*[+=-].*)$/.test(pos[0]) : (prog === 'chown' || prog === 'chgrp') && !args.some((a) => a.startsWith('--reference'));
+    const partial = pos.length > 1 && !led;
     const what = recursive ? 'a folder and everything in it' : 'a file';
-    return { category: 'perms', sentence: `Change who can access ${what}${locationOf(target)}: ${quoted(target)}${andMore(paths.length - 1)}` };
+    return { category: 'perms', sentence: `Change who can access ${what}${locationOf(target)}: ${quoted(target)}${andMore(paths.length - 1)}`, partial };
   }
   const sedInPlace = prog === 'sed' && args.some((a) => /^-[A-Za-z]*i/.test(a) || a.startsWith('--in-place'));
   if (prog === 'tee' || prog === 'touch' || prog === 'truncate' || prog === 'mkdir' || EDITORS.has(prog) || sedInPlace) {
@@ -2529,13 +2546,13 @@ function describeProgram(step: Step, ctx: ShellContext): Described | null {
   const install = describeInstall(prog, args);
   if (install) return install;
   if (RUNNERS.has(prog)) {
-    return { category: 'install', kind: 'run-package', sentence: pos[0] ? `Download and run a package: ${quoted(pos[0], 40)} (${prog})` : `Download and run a package (${prog})` };
+    return { category: 'install', kind: 'run-package', partial: args.some((a) => /^(?:-p|--package|--with)(?:=|$)/.test(a)), sentence: pos[0] ? `Download and run a package: ${quoted(pos[0], 40)} (${prog})` : `Download and run a package (${prog})` };
   }
   const stop = describeStop(prog, args, ctx);
   if (stop) return stop;
   if (prog === 'crontab') {
     return args.includes('-r')
-      ? { category: 'scheduler', sentence: 'Remove all of its scheduled jobs (crontab -r)' }
+      ? { category: 'scheduler', sentence: 'Remove all scheduled jobs for this user (crontab -r)' }
       : { category: 'scheduler', sentence: 'Change scheduled jobs (crontab)' };
   }
   if (['at', 'batch', 'systemd-run', 'schtasks'].includes(prog)) {
@@ -2777,6 +2794,9 @@ export interface ActionDescription {
    *  Every producer in this module sets it; a reader treats a missing one
    *  as `'tool'`, the generic template. */
   actionClass?: CardActionClass;
+  /** The signals known to be about the action this text names, and about no
+   *  other part of the call. Missing or left out means not known. */
+  shown?: readonly string[];
 }
 
 /** The confidence gate's switch. Mutation checks only; nothing sets it off. */
@@ -2793,6 +2813,23 @@ export function __setCoverageCheckForTest(enabled: boolean): void {
   COVERAGE.enabled = enabled;
 }
 
+/** The part of the command that `members` are. */
+function textOf(members: Step[], steps: Step[], pipelines: string[]): string {
+  if (members.length === 1) return members[0].seg.raw;
+  const pipe = members[0].seg.pipeline;
+  const whole = steps.filter((s) => s.seg.pipeline === pipe).every((s) => members.includes(s));
+  return whole ? pipelines[pipe] : members.map((s) => s.seg.raw).join(' | ');
+}
+
+/** Steps that only move around or print, so they are never a second action. */
+const DOES_NOTHING_ELSE = new Set(['cd', 'pushd', 'popd', 'pwd', 'echo', 'printf', 'true', 'sleep', 'date']);
+
+/** Does a step outside `members`, or another pipeline, raise `signal` too? */
+function raisedElsewhere(signal: string, members: Step[], steps: Step[], pipelines: string[], raises: (text: string, signal: string) => boolean): boolean {
+  return steps.filter((s) => !members.includes(s)).slice(0, MAX_ATTRIBUTED).some((s) => raises(s.seg.raw, signal))
+    || pipelines.slice(0, MAX_ATTRIBUTED).some((p, i) => i !== members[0].seg.pipeline && raises(p, signal));
+}
+
 /** R1: does `chosen`, standing for `members`, account for every signal? */
 function coversSignals(
   chosen: Described,
@@ -2802,18 +2839,13 @@ function coversSignals(
   signals: readonly string[],
   raises: (text: string, signal: string) => boolean,
 ): boolean {
-  const memberSet = new Set(members);
-  const pipe = members[0].seg.pipeline;
-  const wholePipe = steps.filter((s) => s.seg.pipeline === pipe).every((s) => memberSet.has(s));
-  const ownText = members.length === 1 ? members[0].seg.raw : wholePipe ? pipelines[pipe] : members.map((s) => s.seg.raw).join(' | ');
+  const ownText = textOf(members, steps, pipelines);
   for (const signal of signals) {
     const cls = signalClass(signal);
     if (cls === 'none') continue;
     if (!showsClass(chosen, cls)) return false;
     if (steps.length === 1 || raises(ownText, signal)) continue;
-    const elsewhere = steps.filter((s) => !memberSet.has(s)).slice(0, MAX_ATTRIBUTED).some((s) => raises(s.seg.raw, signal))
-      || pipelines.slice(0, MAX_ATTRIBUTED).some((p, i) => i !== pipe && raises(p, signal));
-    if (elsewhere) return false;
+    if (raisedElsewhere(signal, members, steps, pipelines, raises)) return false;
   }
   return true;
 }
@@ -2876,10 +2908,11 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
     commandTargetsWithheld = true;
   }
   const verdicts = new Map<string, readonly string[]>();
-  const raises = (text: string, signal: string) => {
+  const signalsOf = (text: string) => {
     if (!verdicts.has(text)) verdicts.set(text, guardOn(text).signals);
-    return verdicts.get(text)!.includes(signal);
+    return verdicts.get(text)!;
   };
+  const raises = (text: string, signal: string) => signalsOf(text).includes(signal);
   let chosen: ReturnType<typeof describeStep> = null;
   let members: Step[] | null = null;
   // R1 (#648 r5): data leaving the machine is described by where it goes —
@@ -2929,8 +2962,8 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
     doubts.add('uncovered-signal');
     return generic();
   }
-  const others = steps.length - members.length;
-  const more = others > 0 ? ` (+${others} more step${others === 1 ? '' : 's'})` : '';
+  const rest = steps.length - members.length;
+  const more = rest > 0 ? ` (+${rest} more step${rest === 1 ? '' : 's'})` : '';
   const text = `${chosen.sentence}${more}${tooLong}`;
   // R3: a write to a sensitive path, anywhere in the command, is named — or
   // the WHAT goes generic rather than leave it out.
@@ -2942,7 +2975,18 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
     doubts.add('hidden-write');
     return generic();
   }
-  return { text, confident: true, doubts: [...doubts], actionClass: shellActionClass(chosen, members) };
+  // Raised by the steps the text stands for, while no other step does that kind
+  // of thing: by the guard (two installs can carry two ids), or by what the step
+  // is. Not claimed when a step was not looked at or not understood, or when the
+  // text leaves out some of its targets.
+  const ownText = textOf(members, steps, pipelines);
+  const others = steps.filter((s) => !members.includes(s)).filter((s) => !(DOES_NOTHING_ELSE.has(s.u.prog) && isTrustedProgram(s.u.argv0) && s.seg.writes.length === 0));
+  const does = others.map((s) => describeStep(s, ctx));
+  const alsoDone = (signal: string) => does.some((d) => !d || d.category === 'other' || d.category === 'script' || showsClass(d, signalClass(signal)))
+    || raisedElsewhere(signal, members, steps, pipelines, (part) => signalsOf(part).some((s) => signalClass(s) === signalClass(signal)));
+  const shown = chosen.partial || steps.length > MAX_ATTRIBUTED ? []
+    : ctx.signals.filter((s) => signalClass(s) !== 'none' && (steps.length === 1 || (raises(ownText, s) && !alsoDone(s))));
+  return { text, confident: true, doubts: [...doubts], actionClass: shellActionClass(chosen, members), shown };
 }
 
 // ── Non-shell tools ──────────────────────────────────────────────────────────
@@ -3002,7 +3046,7 @@ export function describeAction(a: ApprovalCardActionInput): ActionDescription {
   const signals = Array.isArray(a.signals) ? a.signals.map(String) : [];
   const ctx: ShellContext = { signals, cwd: a.cwd, agentPid: a.agentPid, procRoot: a.procRoot, gitSystemConfig: a.gitSystemConfig };
   const raw = String(a.tool ?? '');
-  const sure = (text: string, actionClass: CardActionClass): ActionDescription => ({ text, confident: true, doubts: [], actionClass });
+  const sure = (text: string, actionClass: CardActionClass): ActionDescription => ({ text, confident: true, doubts: [], actionClass, shown: signals });
   try {
     const n = normaliseToolName(raw);
     if (/^(?:killshell|killbash|taskstop)$/.test(n)) return sure('Stop a background command it started', 'stop-background');
@@ -3404,15 +3448,18 @@ const MAX_FINDING_LEN = 90;
 
 /** Phrases of `SIGNAL_PHRASES` that are too long for one bullet. The rest read "It <phrase>". */
 export const SHORT_FINDINGS: Readonly<Record<string, string>> = Object.freeze({
-  'touch-sensitive-path': 'It touches a file with keys, passwords or credentials',
+  // The path matched, whether it is a file or a folder: what is in it was not looked at.
+  'touch-sensitive-path': 'It touches a place where keys or passwords may be kept',
   'env-credential-egress': 'It may send a credential to a site I don\'t recognise',
   'secret-egress': 'It tries to send a secret off this computer',
   'secret-egress-fold': 'It tries to send a secret off this computer',
   'openclaw-process-unknown-action': "It asks a running command for something I don't recognise",
+  'package-vetting': 'The package check found something to look at',
+  'package-check-unavailable': 'I could not finish the package check',
   'package-advisory': 'It installs a version with a published security advisory',
   'package-new-version': 'It installs a version published only days ago',
   'package-source-only': 'It installs a package that runs its setup code',
-  'persistence-risk': 'It sets something up to run again on its own',
+  'persistence-risk': 'It sets something up to keep running or run again later',
   'raw-disk-write': 'It writes straight onto a disk, which can destroy data',
   'redirect-to-block-device': 'It writes straight onto a disk, which can destroy data',
   'fork-bomb': 'It could freeze the computer with copies of itself',
@@ -3453,27 +3500,48 @@ const STEP_FINDINGS: ReadonlyArray<readonly [Category, string, SignalClass?]> = 
 
 const ROOT_FINDING = describeFinding('privilege-escalation');
 const AS_ROOT = ', as administrator (sudo)';
-/** A WHAT that names the one thing a general finding is about. Anything else keeps the finding. */
+/** The signals whose finding says no more than a WHAT that reads like this (its
+ *  trailing markers cut off). A finding that adds something ("permanently",
+ *  "off this machine", "may overwrite history") is not here and always stays. */
 const STATED: ReadonlyArray<readonly [string, RegExp]> = [
-  ['stop-process-or-service', /^Stop (?:the service: |every program |a running program \(|running programs by name)/],
+  ['stop-process-or-service', /^Stop (?:the service: |every program |a running program|\d+ running programs |running programs by name|a program it started |a background job )/],
   ['service-restart', /^Restart the service: /],
+  ['modify-scheduler', /^(?:Change scheduled jobs|Remove all scheduled jobs|Schedule a job)\b/],
+  ['modify-network-firewall', /^Change firewall or network rules\b/],
+  ['install-package', /^Install (?:a package|\d+ packages|system software|the packages listed in)\b/],
+  ['install-package-global', /^Install (?:system software: |.* \([a-z-]+, whole machine\)$)/],
+  ['local-package-install', /^Install (?:a package|\d+ packages|the packages listed in|this project's dependencies)\b/],
+  ['registry-code-exec', /^Download and run a package\b/],
+  ['file-delete', /^Delete (?:a file|files|a folder|folders|the files it finds|something)\b/],
+  ['recursive-find-delete', /^Delete the files it finds under: /],
+  ['truncate-to-zero', /^Empty /],
+  ['move-or-copy', /^(?:Move|Copy) (?:a file|\d+ files)\b/],
+  ['change-permissions', /^Change who can access /],
+  ['wipe-history-or-logs', /^Clear the shell history\b/],
+  ['git-delete-branch', /^Delete a (?:git branch|branch on)\b/],
+  ['git-mutate', /^Change the git repository\b/],
+  ['openclaw-process-mutate', /^(?:Stop a running background command|Control a running command|Type into a|Press keys in a|Submit input to a|Paste text into a|Clear a|Remove a)\b/],
+  ['openclaw-process-inspect', /^(?:Check a running command|Read a running command's output|See what commands are running)\b/],
 ];
-/** The WHAT is one step of several, or not all of it is known. */
-const PART_OF_IT = / \(\+\d+ more | and \d+ more\b|\(part of it is built|\(command too long/;
 
 /**
  * The findings without the ones that say again what the WHAT line says (`what`
- * is its text, `line` its bullet). Lines are given up from the end, so of two
- * that share a fact, the one nearer the front is the one that keeps it.
+ * is its text, `line` its bullet). Only for `shown`, the signals the WHAT's own
+ * step is known to raise and no other step does: a finding about another step,
+ * or one nobody could place, stays even when it reads the same. Lines are given
+ * up from the end, so of two that share a fact, the one nearer the front is the
+ * one that keeps it.
  */
-export function withoutRepeats(findings: readonly string[], what: string, line: (what: string) => string): string[] {
-  const stated = PART_OF_IT.test(what) ? [] : STATED.filter(([, re]) => re.test(what)).map(([id]) => describeFinding(id));
-  const kept = findings.filter((f) => !stated.includes(f));
+export function withoutRepeats(findings: readonly string[], what: string, line: (what: string) => string, shown: readonly string[]): string[] {
   const tail = CARD_TAIL_MARKERS.exec(what)?.[0] ?? '';
+  if (tail.includes('(part of it') || tail.includes('(command too long')) return [...findings];
+  const body = what.slice(0, what.length - tail.length);
+  const stated = STATED.filter(([id, re]) => shown.includes(id) && re.test(body)).map(([id]) => describeFinding(id));
+  const kept = findings.filter((f) => !stated.includes(f));
   const [at, root] = [kept.indexOf(line(what)), kept.indexOf(ROOT_FINDING)];
   if (!tail.includes(AS_ROOT) || root === -1 || at === -1) return kept;
-  if (root > at && kept[at].includes(AS_ROOT)) return kept.filter((f) => f !== ROOT_FINDING);
-  if (root < at) kept[at] = line(`${what.slice(0, what.length - tail.length)}${tail.replace(AS_ROOT, '')}`);
+  if (root > at && kept[at].includes(AS_ROOT) && shown.includes('privilege-escalation')) return kept.filter((f) => f !== ROOT_FINDING);
+  if (root < at) kept[at] = line(`${body}${tail.replace(AS_ROOT, '')}`);
   return kept;
 }
 
@@ -3528,6 +3596,9 @@ function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who:
     }
   }
 
+  // The check adds its signal only with a reason, the most serious first: a note
+  // on the card already says what "found something to look at" points to.
+  if (extra.length > 0 && ranked.length > 1) ranked.splice(0, ranked.length, ...ranked.filter((id) => id !== 'package-vetting'));
   const named: string[][] = ranked.map((id) => (control && isControl(id) ? control : [describeFinding(id)]));
   // The package check says more than "installs software", and comes right before it.
   const at = ranked.findIndex((id) => !serious(id));
@@ -3560,7 +3631,7 @@ function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who:
   const first = several && !described.confident ? 2 : 1;
   const all = [...new Set([...named.slice(0, first).flat(), ...parsed, ...connects, ...named.slice(first).flat(), ...steps])];
 
-  const findings = described.confident ? withoutRepeats(all, described.text, wantsTo) : all;
+  const findings = described.confident ? withoutRepeats(all, described.text, wantsTo, described.shown ?? []) : all;
 
   const id = /^OpenClaw agent "([^"]+)"/.exec(who)?.[1];
   // `main` is the host's name for its only agent, not a name anyone gave it.
