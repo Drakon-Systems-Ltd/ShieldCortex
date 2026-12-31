@@ -14,6 +14,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { isGateRuntime } from '../posture/posture-record.js';
 import type { GuardReport, GuardState } from './guard-report.js';
+import { ACCEPTED_VERSION } from './guard-report-version.js';
 
 /** Well under the 8 s that flushPendingCloudSync waits. A normal report takes well under one. */
 const TIME_LIMIT_MS = 5_000;
@@ -72,8 +73,7 @@ const GUARD_STATES: readonly unknown[] = ['on', 'off', 'unknown'] satisfies Guar
  */
 function onlyTheReport(made: unknown): GuardReport | null {
   const { guard_version, agents } = (made ?? {}) as Record<string, unknown>;
-  // The child has already checked the version's form; this bounds what is sent.
-  if (typeof guard_version !== 'string' || !/^[0-9A-Za-z.-]{1,64}$/.test(guard_version) || !Array.isArray(agents)) return null;
+  if (typeof guard_version !== 'string' || !ACCEPTED_VERSION.test(guard_version) || !Array.isArray(agents)) return null;
   const checked: GuardReport['agents'] = [];
   for (const agent of agents as unknown[]) {
     const { kind, guard } = (agent ?? {}) as Record<string, unknown>;

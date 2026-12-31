@@ -832,6 +832,8 @@ describe('sendHeartbeat', () => {
       ['text', 'on'],
       ['no version', { agents: [agent] }],
       ['a version that is not one', { guard_version: '/home/x', agents: [agent] }],
+      ['a word for a version', { guard_version: 'latest', agents: [agent] }],
+      ['a version with a line after it', { guard_version: '5.33.3\n', agents: [agent] }],
       ['no list', { guard_version: '5.33.3', agents: agent }],
       ['an unknown agent', { guard_version: '5.33.3', agents: [agent, { kind: 'other', guard: 'on' }] }],
       ['an unknown word', { guard_version: '5.33.3', agents: [{ kind: 'openclaw', guard: 'yes' }] }],

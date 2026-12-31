@@ -50,6 +50,7 @@ import { hermesPluginCopyStale, hermesPluginSourceDir } from '../setup/hermes-re
 import { hookCommandNamesPath, hookCommandResolves } from '../setup/hook-command-resolution.js';
 import { HERMES_AGENT_HOME_MARKERS, openclawBinaryOnDisk, scanHostTable, type HostId } from '../setup/host-table.js';
 import { checkedSettingsFile, claudeSettingsTarget, hooksSwitchedOff, inspectPreToolUseHooks, isGuardView } from '../setup/settings-hooks.js';
+import { ACCEPTED_VERSION } from './guard-report-version.js';
 
 export type GuardState = 'on' | 'off' | 'unknown';
 
@@ -63,9 +64,6 @@ export interface GuardReportOptions extends ReadPostureOptions {
   packageVersion?: string;
   readHermesHash?: () => string | null;
 }
-
-/** The versions Cloud accepts. It throws away the whole report for any other. */
-const ACCEPTED_VERSION = /^\d{1,5}\.\d{1,5}\.\d{1,5}(-[0-9A-Za-z.-]{1,32})?$/;
 
 const PACKAGE_VERSION: unknown = (createRequire(import.meta.url)('../../package.json') as { version?: unknown }).version;
 
