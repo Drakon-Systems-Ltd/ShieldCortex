@@ -615,7 +615,7 @@ describe('no untrue line and no lost target', () => {
     // Several finds are taken together: every folder that is emptied is named or counted.
     ['find ./docs -type f -exec rm ./b \\;; find ./pics -type f -delete', [DELETES, "• I can't tell which files it deletes", '• It searches under "./docs" and "./pics"']],
     ['cd /srv/a; find ./logs -type f -delete; cd /srv/b; find ./logs -type f -delete', [DELETES, '• It deletes files under "./logs" and 1 more (+2 more steps)']],
-    ['sudo find ./tmp -type f -delete; find ./pics -type f -delete', [DELETES, '• It deletes files under "./tmp" and "./pics"']],
+    ['sudo find ./tmp -type f -delete; find ./pics -type f -delete', [DELETES, '• It deletes files under "./tmp", as administrator (sudo)', '• It deletes files under "./pics"']],
     ['find ./a ./b ./c -type f -delete', [DELETES, '• It deletes files under "./a" and 2 more']],
     ['find ./docs -type f -execdir rm "$HOME/notes.txt" {} \\;', [DELETES, '• It deletes files under "./docs"', '• It also deletes "$HOME/notes.txt"']],
     ['find ./docs -type f -exec ./rm {} \\;', [DELETES, "• I can't tell which files it deletes", '• It searches under "./docs"']],
@@ -881,6 +881,37 @@ describe('what the one-line card states, the new card states', () => {
     const { phone } = buildApprovalCard({ tool: 'exec', input: { command }, signals, plane: 'openclaw' });
     expect(phone!.long.join('\n')).toMatch(/this project/);
     expect(phone!.unstated).toEqual([]);
+  });
+
+  const RUNS: ReadonlyArray<readonly [string, string]> = [['sudo ', ', as administrator (sudo)'], ['sudo -u deploy ', ', as another user (sudo)'], ['', '']];
+  const twos = RUNS.flatMap((a) => RUNS.map((b) => [a, b]));
+  const mixes = [...twos, ...twos.flatMap((two) => RUNS.map((c) => [...two, c]))].filter((m) => new Set(m).size > 1);
+  it.each(mixes.map((mix) => [mix.map(([sudo]) => sudo.trim() || 'no sudo').join(', '), mix] as const))('each folder is deleted as its own user: %s', async (_name, mix) => {
+    for (const long of ['', '-with-a-long-name/inside-another-long-folder/and-one-more']) {
+      const folders = mix.map((_m, i) => `./dir${i}${long}`);
+      const command = mix.map(([sudo], i) => `${sudo}find ${folders[i]} -type f -delete`).join('; ');
+      const { out, card } = await lost(command);
+      expect(card!.description.length).toBeLessThanOrEqual(512);
+      // Three long lines leave no room for the rest: today's card is sent, and only then.
+      if (long && new Set(mix).size === 3) {
+        expect(out).toContain("TODAY'S CARD");
+        continue;
+      }
+      expect(out).toEqual([]);
+      const lines = card!.description.split('\n');
+      mix.forEach(([, who], i) => {
+        // A long name is shortened in the middle.
+        const [line, ...more] = lines.filter((l) => l.includes(`"./dir${i}`));
+        // The words after the last name, for every name on the line.
+        expect([command, line?.replace(/^.*"/, '').replace(/ \(\+.*$/, ''), more]).toEqual([command, who, []]);
+      });
+    }
+  });
+
+  it('a target with the wrong user is left out, not stated', () => {
+    const today = [{ text: '"./a"', key: '"./a" admin' }];
+    const as = (who: string) => phoneCard('t', [{ text: 'It deletes files under "./a"', kind: 'effect', states: [`"./a" ${who}`] }], ['w'], 'p', today).unstated;
+    expect([as('admin'), as('user'), as('none')]).toEqual([[], ['"./a"'], ['"./a"']]);
   });
 
   it('names the tool it cannot describe', async () => {

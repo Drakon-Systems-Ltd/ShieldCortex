@@ -38,6 +38,10 @@ export interface Finding {
   pinned?: boolean;
 }
 
+/** Something the one-line card says. With a `key` its words are not enough: a
+ *  finding must state that key. */
+export type Fact = string | { text: string; key: string };
+
 export interface PhoneCard {
   /** The claim, or that there was none. At most `PHONE_TITLE_MAX`. */
   title: string;
@@ -248,9 +252,9 @@ export function layoutPhoneCard(card: { findings: readonly Finding[]; worst: rea
 
 /** `required` is what the one-line card says, in that card's own words. A line
  *  states it when it is made to, or has the same words. */
-export function phoneCard(title: string, findings: readonly Finding[], worst: string[], place: string, required: readonly string[] = []): PhoneCard {
+export function phoneCard(title: string, findings: readonly Finding[], worst: string[], place: string, required: readonly Fact[] = []): PhoneCard {
   const { lines, stated } = layoutPhoneCard({ findings, worst, place });
   const said = new Set(stated);
   const text = lines.join('\n').toLowerCase();
-  return { title, findings: byKind(findings).map((f) => f.text), worst, place, long: lines, unstated: required.filter((r) => !said.has(r) && !text.includes(r.toLowerCase())) };
+  return { title, findings: byKind(findings).map((f) => f.text), worst, place, long: lines, unstated: required.filter((r) => (typeof r === 'string' ? !said.has(r) && !text.includes(r.toLowerCase()) : !said.has(r.key))).map((r) => (typeof r === 'string' ? r : r.text)) };
 }

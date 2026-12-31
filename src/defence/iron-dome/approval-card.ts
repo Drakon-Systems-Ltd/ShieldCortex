@@ -36,7 +36,7 @@ import { existsSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { redactCredentials, scanForCredentials } from '../credential-leak/index.js';
-import { CONNECTS, HOST_SPELLS, phoneCard, phoneTitle, safeAgentName, signalSeverity, worstCases, type Finding, type PhoneCard } from './approval-card-phone.js';
+import { CONNECTS, HOST_SPELLS, phoneCard, phoneTitle, safeAgentName, signalSeverity, worstCases, type Fact, type Finding, type PhoneCard } from './approval-card-phone.js';
 import { copyToHost, goesElsewhere, onlySends, readerOperands, teePassesOn } from './host-sends.js';
 import { BASE64_OPTIONS, CAT_OPTIONS, NC_OPTIONS, RSYNC_OPTIONS, SCP_OPTIONS, isFlag, parseOptions, sw, type OptionTable, type ParsedArgs } from './program-options.js';
 import { clonesWithPushSettingsOnly, fullCloneOptions, fullPushOptions, gitPushSettings, jointEffect, overwritesAndPrunes, prunesWithoutLease, readPush, type GitPushEffect, type GitPushSetting, type GitPushSignal } from './git-push-settings.js';
@@ -2994,19 +2994,20 @@ export interface ActionDescription {
   shown?: readonly string[];
   /** @internal The deleting `find` steps of an understood command, taken
    *  together and apart from which step `text` is about. */
-  find?: FindFacts;
+  find?: readonly FindFacts[];
   /** @internal The part of `text` about a redirect, where it needs a line of its own. */
   wrote?: string;
 }
+
+/** Who a step runs as, as far as the card can say. */
+type RunAs = 'admin' | 'user' | 'none';
 
 interface FindFacts extends Pick<FindDeletes, 'found' | 'inEach' | 'plain' | 'unclear'> {
   /** The folder it empties, or else searches; null when it names none that can be told. */
   folder: ((max: number) => string) | null;
   others: number;
   other: (max: number) => string;
-  sudo: boolean;
-  /** One of them runs as a user who is not the administrator. */
-  asUser: boolean;
+  who: RunAs;
   more: string;
   /** What their redirects write. */
   writes: string | null;
@@ -3153,12 +3154,16 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
       : ctx.signals.filter((s) => signalClass(s) !== 'none' && (steps.length === 1 || (raises(ownText, s) && !alsoDone(s))));
   };
   const finds = (ctx.phone ? steps : []).map((s) => describeStep(s, ctx)).filter((d): d is NonNullable<typeof d> => Boolean(d?.find));
+  // Taken together only when they run as the same user: a line says who for all it names.
   const findPart = (told?: Step): Pick<ActionDescription, 'find'> => {
-    if (finds.length === 0) return {};
-    const all = finds.map((d) => d.find!);
+    const whos = [...new Set(finds.map((d) => d.step.u.sudo ?? 'none'))];
+    return whos.length === 0 ? {} : { find: whos.map((who, i) => findFacts(finds.filter((d) => (d.step.u.sudo ?? 'none') === who), who, i === 0, told)) };
+  };
+  const findFacts = (group: typeof finds, who: RunAs, first: boolean, told?: Step): FindFacts => {
+    const all = group.map((d) => d.find!);
     // Taken together only when each of them just empties its folder.
     // A wrapper that moves it elsewhere: the folders as written are not where they are.
-    const moved = finds.some(({ step: { u }, find: f }) => u.rooted || (u.chdir && (f!.roots.length === 0 || f!.roots.some((w) => !/^[/~]/.test(w)))));
+    const moved = group.some(({ step: { u }, find: f }) => u.rooted || (u.chdir && (f!.roots.length === 0 || f!.roots.some((w) => !/^[/~]/.test(w)))));
     const unclear = moved || all.some((f) => f.unclear) || (all.length > 1 && all.some((f) => !f.found || f.others.length > 0));
     const found = !unclear && all[0].found;
     const names = all.flatMap((f) => (f.roots.length > 0 ? f.roots : ['.']));
@@ -3168,19 +3173,19 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
     const n = steps.length - finds.length;
     // Read now: the check that withholds every target is only on while the command is read.
     const withheld = commandTargetsWithheld;
-    const written = finds.flatMap((d) => d.step.seg.writes.filter((w) => !isBitBucket(w)));
+    const written = group.flatMap((d) => d.step.seg.writes.filter((w) => !isBitBucket(w)));
     const show = (names: string[]) => (max: number) => (withheld ? `${WITHHELD_SECRET}${andMore(names.length - 1)}` : nameOne(names, max));
     const nameless = all.some((f) => f.roots.length === 0);
-    return { find: {
+    return {
       found, unclear, plain: finds.length === 1 && all[0].plain, inEach: all[0].inEach,
       // With an unknown word and no folder read, where it looks is not known either.
       folder: moved || (unclear && nameless) ? null : folders.length === 1 && nameless ? () => 'the current folder' : folders.length === 2 && folders[0] !== folders[1] && !withheld ? (max) => folders.map((f) => nameOne([f], max)).join(' and ') : show(folders),
       others: others.length, other: others.length > 0 ? show(others) : () => '',
-      sudo: finds.every((d) => Boolean(d.step.u.sudo)), asUser: finds.some((d) => d.step.u.sudo === 'user'), more: n > 0 ? ` (+${n} more step${n === 1 ? '' : 's'})` : '',
+      who, more: first && n > 0 ? ` (+${n} more step${n === 1 ? '' : 's'})` : '',
       writes: written.length > 0 ? show(written)(60) : null,
       told: finds.some((d) => d.step === told), shown: finds.length === 1 ? shownBy(finds[0], [finds[0].step]) : [],
       alsoFinds: steps.some((s) => !finds.some((d) => d.step === s) && raises(s.seg.raw, 'recursive-find-delete')),
-    } };
+    };
   };
   const unsure = (): ActionDescription => ({ ...generic(), ...findPart() });
   let chosen: ReturnType<typeof describeStep> = null;
@@ -3889,13 +3894,16 @@ type Ranked = Finding & { rank: number };
 
 /** The lines of a `find` that deletes: the folder and the other targets each on
  *  one of its own. The longest names with which every line fits are used. */
-function findLines(find: FindFacts, marksRoot: boolean): { lead: string[]; details: string[] } {
-  const tail = `${find.asUser ? `, ${AS_USER} (sudo)` : marksRoot ? ' (sudo)' : ''}${find.more}`;
+function findLines(find: FindFacts, marksRoot: boolean, alone: boolean): { lead: string[]; details: string[] } {
+  // Beside finds that run as someone else, every line that needs sudo says so.
+  const who = find.who === 'user' ? `, ${AS_USER} (sudo)` : !alone && find.who === 'admin' ? AS_ROOT : '';
+  const [mark, each] = [who || (marksRoot ? ' (sudo)' : ''), alone ? '' : who];
+  const tail = `${mark}${find.more}`;
   const lines = (max: number) => {
     const others = find.others === 0 ? null : `It ${find.found ? 'also ' : ''}deletes ${find.other(max)}${find.inEach ? ' in each folder' : ''}`;
     const folder = find.folder?.(max);
-    return find.found ? { lead: [`It deletes files under ${folder}${tail}`], details: others ? [others] : [] }
-      : { lead: [`${find.unclear ? "I can't tell which files it deletes" : others}${tail}`, ...(folder ? [`It searches under ${folder}`] : [])], details: [] };
+    return find.found ? { lead: [`It deletes files under ${folder}${tail}`], details: others ? [`${others}${each}`] : [] }
+      : { lead: [`${find.unclear ? "I can't tell which files it deletes" : others}${tail}`, ...(folder ? [`It searches under ${folder}${each}`] : [])], details: [] };
   };
   const whole = (t: string) => t.replace(/\p{Cs}?\u2026\p{Cs}?/gu, '\u2026').replace(SPELLED_BY_HOST, codePointLabel).length <= MAX_NAMED_LEN;
   const { lead, details } = [60, 40, 32, 26, 20].map(lines).find((l) => [...l.lead, ...l.details].every(whole)) ?? lines(16);
@@ -3917,7 +3925,7 @@ function controlBeyondNames(command: string): boolean {
 }
 
 /** What `buildPhoneCard` needs to know of the one-line card. */
-interface PlainFacts { action: string; confident: boolean; facts: readonly string[]; raised: RaisedPushSignals }
+interface PlainFacts { action: string; confident: boolean; facts: readonly Fact[]; raised: RaisedPushSignals }
 const SPELLED_BY_HOST = new RegExp(HOST_SPELLS, 'gu');
 /** `text` on the phone card: hidden characters by number, before it is clipped. A clip can leave half a character. */
 const phoneLine = (text: string) => clipLine(text.replace(/\p{Cs}?\u2026\p{Cs}?/gu, '\u2026').replace(SPELLED_BY_HOST, codePointLabel), MAX_NAMED_LEN).replace(/\p{Cs}/gu, '');
@@ -3927,6 +3935,14 @@ const factsOf = (category: Category): string[] => CATEGORY_FACTS.filter(([c]) =>
 /** The names an action shows whole. */
 const namesIn = (action: string): string[] => action.match(/"[^"\u2026]+"/g) ?? [];
 const AS_USER = 'as another user';
+/** Who a line says its targets are touched as. A name in quotes says nothing of it. */
+const runAs = (line: string): RunAs => {
+  const words = line.replace(/"[^"]*"/g, '');
+  return words.includes(AS_USER) ? 'user' : words.includes(AS_ROOT) ? 'admin' : 'none';
+};
+/** A target and who it is touched as are one fact: the right name with the wrong user is not it. */
+const RUN_AS: readonly RunAs[] = ['admin', 'user', 'none'];
+const runAsKey = (name: string, who: RunAs) => `${name} ${who}`;
 const PLACES_UNREAD = Object.values(CARD_PLACES).map((place) => `how it uses files ${place}`);
 
 /** `text` without its "It ", for the line that only names things. */
@@ -3936,9 +3952,9 @@ const named = (text: string) => text.replace(/^It /, '');
  * What the one-line card says, as facts to look for on the phone card: its
  * reasons, and its action whole, or the parts of one that is not understood.
  */
-function oneLineFacts(action: string, confident: boolean, reasons: readonly string[]): string[] {
+function oneLineFacts(action: string, confident: boolean, reasons: readonly string[]): Fact[] {
   // Its own words: a name shown whole, whom it runs as, what cannot be told and why.
-  const words = [...namesIn(action), ...[AS_USER, ...PLACES_UNREAD, ...DOUBT_REASONS.map(([, why]) => why)].filter((w) => action.includes(w))];
+  const words = [...namesIn(action).map((text) => ({ text, key: runAsKey(text, runAs(action)) })), ...[AS_USER, ...PLACES_UNREAD, ...DOUBT_REASONS.map(([, why]) => why)].filter((w) => action.includes(w))];
   if (confident) return [...reasons, ...words, actionFact(action)];
   const text = action.toLowerCase();
   return [
@@ -4029,13 +4045,15 @@ function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who:
   // "It wants to", so that it never reads as something the reader is told to do.
   const wantsTo = (text: string) => phoneLine(flattenCardText(`It ${/^May /.test(text) ? '' : 'wants to '}${text.charAt(0).toLowerCase()}${text.slice(1)}`));
   const { find } = described;
+  const findTold = find?.some((f) => f.told) ?? false;
   // Where the two cards word an action differently, this one's is the corrected reading.
   const known = [actionFact(plain.action), "can't tell"];
   const tool = /^Use (.+) \(details withheld: /.exec(plain.action)?.[1];
-  if (described.confident && !find?.told) add(first + 0.02, wantsTo(what), known, { pinned: true });
+  if (described.confident && !findTold) add(first + 0.02, wantsTo(what), [...known, ...namesIn(wantsTo(what)).map((name) => runAsKey(name, runAs(what)))], { pinned: true });
   else if (!described.confident && !shell) add(first + 0.02, exec ? 'I was not given the command' : tool ? `It wants to use ${tool}, I can't tell what for` : "I can't tell what it does", known, { kind: 'general', pinned: true });
-  for (const written of [wrote === -1 || find?.told ? null : described.wrote!.slice(' and write to '.length), find?.writes]) {
-    if (written) add(find ? DELETE - 0.05 : first + 0.03, `It writes to ${written}`, factsOf('write'), / and write to /.test(plain.action) ? {} : { kind: 'detail', short: undefined });
+  for (const written of [wrote === -1 || findTold ? null : described.wrote!.slice(' and write to '.length), ...(find ?? []).map((f) => f.writes)]) {
+    // The shell writes it, whoever the step runs as.
+    if (written) add(find ? DELETE - 0.05 : first + 0.03, `It writes to ${written}`, [...factsOf('write'), ...namesIn(written).flatMap((name) => RUN_AS.map((who) => runAsKey(name, who)))], / and write to /.test(plain.action) ? {} : { kind: 'detail', short: undefined });
   }
   if (shell && !described.confident) {
     if (!control && shell.changes) add(first + 0.01, `It changes ${shell.changes}`, [`change ${shell.changes}`]);
@@ -4066,11 +4084,11 @@ function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who:
   }
 
   let told: Ranked[] = items.sort((a, b) => a.rank - b.rank);
-  if (described.confident && !find?.told) told = foldRepeats(told, what, wantsTo, described.shown ?? []);
+  if (described.confident && !findTold) told = foldRepeats(told, what, wantsTo, described.shown ?? []);
   if (find) {
-    const says = [...(plain.action.startsWith('Delete ') ? [actionFact(plain.action)] : []), ...(find.unclear || described.confident ? ["can't tell"] : []),
+    const says = (f: FindFacts) => [...(plain.action.startsWith('Delete ') ? [actionFact(plain.action)] : []), ...(f.unclear || described.confident ? ["can't tell"] : []),
       // It looks in another folder than the words say.
-      ...(find.folder ? [] : namesIn(plain.action))];
+      ...(f.folder ? [] : namesIn(plain.action).map((name) => runAsKey(name, f.who)))];
     told = withFind(told, find, DELETE - 0.1, says);
   }
 
@@ -4117,17 +4135,23 @@ function foldRepeats(items: readonly Ranked[], what: string, line: (what: string
 
 /** The findings with a deleting `find`'s own lines, beside which the general
  *  ones are repeats. Only its plain form says all that they do. */
-function withFind(items: readonly Ranked[], find: FindFacts, at: number, says: readonly string[]): Ranked[] {
+function withFind(items: readonly Ranked[], finds: readonly FindFacts[], at: number, says: (find: FindFacts) => readonly string[]): Ranked[] {
+  const [find] = finds;
   const [DELETES, FINDS, FORCED] = ['file-delete', 'recursive-find-delete', 'recursive-force-delete'].map(describeFinding);
   const covered = find.plain ? [...(find.shown.includes('file-delete') ? [DELETES] : []), ...(find.shown.includes('recursive-find-delete') ? [FINDS] : [])]
-    : find.found || find.unclear || find.alsoFinds ? [] : [FINDS];
-  const { lead, details } = findLines(find, find.sudo && !(find.plain && items.some((f) => f.text === ROOT_FINDING)));
-  const states = [...says, ...items.filter((f) => f.text === DELETES || f.text === FINDS).flatMap((f) => f.states ?? []), ...factsOf('delete')];
+    : finds.some((f) => f.found || f.unclear || f.alsoFinds) ? [] : [FINDS];
+  const states = [...items.filter((f) => f.text === DELETES || f.text === FINDS).flatMap((f) => f.states ?? []), ...factsOf('delete')];
   const rest = items.filter((f) => !covered.includes(f.text)).map((f): Ranked => (f.text === DELETES || f.text === FINDS ? { ...f, kind: 'general', short: undefined } : f));
-  const own = (text: string, i: number, more: Partial<Ranked>): Ranked => ({ rank: at + i / 100, text, kind: 'effect', states, ...more });
+  const lines = finds.flatMap((f, n) => {
+    const { lead, details } = findLines(f, f.who === 'admin' && !(f.plain && items.some((item) => item.text === ROOT_FINDING)), finds.length === 1);
+    const own = (kind: Finding['kind'], more: Partial<Ranked>) => (text: string, i: number): Ranked =>
+      ({ rank: at + n / 10 + i / 100, text, kind, states: [...(more.states ?? []), ...namesIn(text).map((name) => runAsKey(name, f.who))], pinned: more.pinned, short: more.short ?? (n > 0 ? named(text) : undefined) });
+    // Only the first can never lose its line: there may be three.
+    return [...lead.map(own('effect', { states: [...says(f), ...states], pinned: n === 0 })), ...details.map(own('detail', {}))];
+  });
   return [
-    ...rest, ...lead.map((text, i) => own(text, i, { pinned: true })), ...details.map((text, i) => own(text, i, { kind: 'detail', states: [] })),
-    ...(find.plain || rest.some((f) => f.text === DELETES || f.text === FORCED) ? [] : [own(DELETES, 0, { kind: 'general', states: [] })]),
+    ...rest, ...lines,
+    ...(find.plain || rest.some((f) => f.text === DELETES || f.text === FORCED) ? [] : [{ rank: at, text: DELETES, kind: 'general' as const, states: [] }]),
   ];
 }
 
