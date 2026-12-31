@@ -6,6 +6,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.33.4] - 2027-01-01
+
+Patch release on 5.33.3. For automatic notes, ShieldCortex sends text to a model provider only when the key, the address and the model clearly belong together. Some setups will stop getting notes written by a model until you set an address; the first entry below says how. If Cloud is on, has a key and your licence includes Cloud sync, the regular check-in now also sends the ShieldCortex version and whether each agent's guard is on. We recommend updating. No change to the Guard and no database schema change. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex.
+
+### Fixed
+- **Automatic notes:** ShieldCortex sends text to a model provider only when the key, the address and the model clearly belong together. Some setups will stop getting notes written by a model until you set an address. ShieldCortex then makes notes with its built-in text patterns, or, in Claude Code, none if `captureMode` is `distill` or `distill_required`, and the log usually says that a key was found but not used. To set it: put `SHIELDCORTEX_DISTILL_API_KEY` and `SHIELDCORTEX_DISTILL_BASE_URL` in the environment your agent runs in, and `SHIELDCORTEX_DISTILL_MODEL` if that provider needs another model. An address that redirects no longer works: set the final address.
+
+### Changed
+- **Settings for automatic notes:** in OpenClaw, ShieldCortex now also uses the key, address and model set for automatic notes in its own `config.json`. A key set there comes before `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`. Without a model setting, the model follows the key and the address.
+
 ### Added
 - **The Cloud check-in says whether each agent's guard is on.** This applies only where the regular check-in already runs: Cloud is on, has a key, and the licence includes Cloud sync. That check-in now also sends the ShieldCortex version and, for each of Claude Code, OpenClaw and Hermes found on the computer, `on`, `off` or `unknown`. It is `on` only when the readings `doctor` uses show that the guard is connected, set to enforce, running and up to date, and, for OpenClaw and Hermes, that every profile found has reported so. It is `off` only when the guard is shown to be off, for every profile found, and no current report says otherwise. Watch-only, settings and a report that disagree, and anything else unclear is `unknown`. It sends no commands, file names, paths, project names or settings. The report is made in a short-lived process of its own. If it cannot be made, or takes more than 5 seconds, the check-in goes out as before. No default and no guard decision changes.
 
