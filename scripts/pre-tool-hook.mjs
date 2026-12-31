@@ -808,8 +808,8 @@ async function loadRetryControl(rawRetry, digestWindowMs) {
 }
 
 /** #815 B — the exact call digest, or undefined. Optional on purpose: a dist
- *  without it (or a digest that throws) only makes a denial untappable and a
- *  tap grant unspendable; it never changes a decision. */
+ *  without it (or a digest that throws) leaves a denial that no approval can
+ *  bind to and a grant unspent; the call stays refused. */
 function exactRetryDigest(mod, toolName, toolInput) {
   try {
     return typeof mod?.exactCallDigest === 'function' ? mod.exactCallDigest(toolName, toolInput) : undefined;
@@ -2252,8 +2252,8 @@ async function alertGuardOutcome(notifyOrPromise, { toolName, toolInput, verdict
             // From the HARNESS payload, never from tool input (design B3).
             cwd: retryCtx.cwd,
             sessionKey,
-            // #815 B: the exact call digest a one-tap grant binds to. Absent
-            // (older dist, or it threw) leaves the denial untappable.
+            // #815 B: the exact call digest every retry grant binds to. Absent
+            // (older dist, or it threw) means this denial can't be approved.
             exactDigest: exactRetryDigest(retry.mod, toolName, toolInput),
           },
           { home: homedir() },
@@ -2621,7 +2621,7 @@ const DESCRIBE_KEYS = [
  * notification may never do (operator-notify.ts: "the exact command/target the
  * guard flagged — never a paraphrase").
  *
- * DISPLAY ONLY: this never feeds `hashToolCall`, so widening what is shown
+ * DISPLAY ONLY: this never feeds `approvalHash`, so widening what is shown
  * cannot widen what an approval releases. Bounding lives downstream —
  * `recordPending` caps the stored summary, `buildNotification` caps `command`.
  */
@@ -4199,25 +4199,25 @@ process.stdin.on('end', async () => {
     // exactly this call; the approval is spent here. Everything else falls
     // through to the normal refusal, which now carries the hash to approve.
     const approvals = await loadApprovals();
-    // read-secret-file (Option B): a read-origin card is approved for the
-    // EXACT call (no whitespace collapse) plus this session's cwd, for every
-    // path spelling. Every other verdict keeps the tolerant #118 hash. A
-    // marked card that cannot be bound that way (no helper, a throw, no
-    // non-empty cwd from the host) is never given a one-shot at all:
-    // no spend, no pending record, no approve line. The prompt still asks.
-    let readApprovalHash;
-    if (readOrigin && approvals && typeof approvals.readApprovalHash === 'function') {
-      try {
-        const h = approvals.readApprovalHash(toolName, toolInput, typeof hookData.cwd === 'string' ? hookData.cwd : undefined);
-        if (typeof h === 'string' && /^[0-9a-f]{64}$/.test(h)) readApprovalHash = h;
-      } catch {
-        readApprovalHash = undefined;
-      }
+    // The one key this call's approval is filed, shown and spent under: the
+    // exact text (`approvalHash`), and for a read-origin card
+    // (read-secret-file, Option B) the exact call plus this session's cwd,
+    // for every path spelling. A call without a key (no such helper in the
+    // installed package, a throw, no non-empty cwd from the host for a
+    // read-origin card) is never given a one-shot at all: no spend, no
+    // pending record, no approve line. The prompt still asks.
+    let oneShotHash;
+    try {
+      const h = readOrigin
+        ? approvals?.readApprovalHash?.(toolName, toolInput, typeof hookData.cwd === 'string' ? hookData.cwd : undefined)
+        : approvals?.approvalHash?.(toolName, toolInput);
+      if (typeof h === 'string' && /^[0-9a-f]{64}$/.test(h)) oneShotHash = h;
+    } catch {
+      oneShotHash = undefined;
     }
-    const oneShotUsable = !readOrigin || readApprovalHash !== undefined;
-    if (approvals && oneShotUsable) {
+    if (oneShotHash) {
       try {
-        const spent = approvals.consumeApproval(toolName, toolInput, readOrigin ? { hash: readApprovalHash } : {});
+        const spent = approvals.consumeApproval(toolName, toolInput, readOrigin ? { hash: oneShotHash } : {});
         if (spent) {
           writeAuditEntry(safeToolName(toolName), safeAllowAuditVerdict(verdict, 'approved'), redactedAuditArgs(toolName, toolInput), 'require_approval', 'approved', baseExtra);
           console.error(
@@ -4245,7 +4245,11 @@ process.stdin.on('end', async () => {
     // The origin is computed HERE, from this hook's own context — the harness
     // payload's cwd (realpath-canonicalised) and the tool name — and never
     // from tool input, which the agent controls.
-    if (retryPlane) {
+    //
+    // Only a module that states its grants are bound to the exact call spends
+    // one here. Without that marker the grant is left as it is and the call
+    // goes on to the usual ask; recording a denial does not depend on it.
+    if (retryPlane && retryPlane.mod.RETRY_GRANTS_BIND_EXACT_CALL === true) {
       try {
         const spentRetry = retryPlane.mod.consumeRetryGrant(
           {
@@ -4257,9 +4261,9 @@ process.stdin.on('end', async () => {
             // The raw name is still bound: `hash` above covers it, so a
             // different tool never finds this row.
             origin: { cwd: retryOriginCwd, tool: safeToolName(toolName) },
-            // #815 B: a one-tap grant is spent only by this exact call, and
-            // only while the guard's verdict on it is still one a tap may
-            // answer. A verdict the guard reached no scanned conclusion about
+            // #815 B: a grant is spent only by this exact call, and a one-tap
+            // grant only while the guard's verdict on it is still one a tap
+            // may answer. A verdict the guard reached no scanned conclusion about
             // passes no list, which leaves a tap grant unspent.
             exactDigest: exactRetryDigest(retryPlane.mod, toolName, toolInput),
             currentSignals: unscannedBlock ? undefined : safeSignalList(verdict.signals),
@@ -4335,7 +4339,7 @@ process.stdin.on('end', async () => {
     // #509: the pending record mints this attempt's reach correlation id; the
     // request row below carries it and the human's answer binds to it.
     let reachAttemptId;
-    if (approvals && !noPromptSurfaceForHold && oneShotUsable) {
+    if (oneShotHash && !noPromptSurfaceForHold) {
       try {
         const pending = approvals.recordPending({
           tool: toolName,
@@ -4343,7 +4347,7 @@ process.stdin.on('end', async () => {
           summary: describeToolCall(toolName, toolInput),
           // Only listed for the person who answers: every name the guard found.
           signals: [...new Set([...verdict.signals, ...(Array.isArray(verdict.extraSignals) ? verdict.extraSignals : [])])],
-          ...(readOrigin ? { hash: readApprovalHash } : {}),
+          ...(readOrigin ? { hash: oneShotHash } : {}),
         });
         reachAttemptId = typeof pending?.reachAttemptId === 'string' ? pending.reachAttemptId : undefined;
       } catch {
@@ -4353,15 +4357,10 @@ process.stdin.on('end', async () => {
 
     const displayVerdict = safeApprovalVerdict(verdict);
     let message = `ShieldCortex Action Guard: ${displayVerdict.reason} [${displayVerdict.signals.join(', ')}]`;
-    if (approvals && !noPromptSurfaceForHold) {
-      let fullHash;
-      try {
-        // An unbindable read-origin card has no hash: no approve line, no ping.
-        fullHash = readOrigin ? readApprovalHash : approvals.hashToolCall(toolName, toolInput);
-        if (fullHash) message += ` — to allow this exact command once, run in YOUR terminal: shieldcortex approve ${fullHash.slice(0, 12)}`;
-      } catch {
-        // Hash is a nicety; never let it break the refusal path.
-      }
+    // A call without a key gets no approve line and no ping.
+    if (oneShotHash && !noPromptSurfaceForHold) {
+      const fullHash = oneShotHash;
+      message += ` — to allow this exact command once, run in YOUR terminal: shieldcortex approve ${fullHash.slice(0, 12)}`;
 
       // ── operator-notify transport (#143) ─────────────────────────────────
       // The 433 real stops this issue was filed about all dead-ended right
@@ -4377,29 +4376,27 @@ process.stdin.on('end', async () => {
       // did not run". `emitApprovalRequired` re-derives the same value from
       // the same permissionMode below and remains the sole owner of the
       // decision — nothing here can change it.
-      if (fullHash) {
-        const result = await pingOperator(await getNotify(), {
-          toolName,
-          toolInput,
-          verdict,
-          hash: fullHash,
-          attemptId: reachAttemptId,
-          noPromptSurface: null,
-          // Which job died. Absent on a harness that does not report them —
-          // rendered only when present, never as "undefined".
-          sessionKey: baseExtra.sessionKey,
-          // #648: read on this box to name a git remote's host on the card.
-          cwd: hookData.cwd,
-        });
-        recordNotifyAudit(toolName, verdict, toolInput, baseExtra, result);
-        // #509 approval-reach evidence: a delivered request waits for its
-        // answer (the store or the card waiter writes it, keyed to this hash);
-        // one that never left is already known NOT to have reached anyone.
-        if (result?.deliveredVia) {
-          await recordReachEvidence(cfg, fullHash, 'request', undefined, safeNotifyLabel(result.deliveredVia) ?? 'channel', undefined, reachAttemptId);
-        } else {
-          await recordReachEvidence(cfg, fullHash, 'resolved', 'unreached', null, 'request not delivered to the configured channel');
-        }
+      const result = await pingOperator(await getNotify(), {
+        toolName,
+        toolInput,
+        verdict,
+        hash: fullHash,
+        attemptId: reachAttemptId,
+        noPromptSurface: null,
+        // Which job died. Absent on a harness that does not report them —
+        // rendered only when present, never as "undefined".
+        sessionKey: baseExtra.sessionKey,
+        // #648: read on this box to name a git remote's host on the card.
+        cwd: hookData.cwd,
+      });
+      recordNotifyAudit(toolName, verdict, toolInput, baseExtra, result);
+      // #509 approval-reach evidence: a delivered request waits for its
+      // answer (the store or the card waiter writes it, keyed to this hash);
+      // one that never left is already known NOT to have reached anyone.
+      if (result?.deliveredVia) {
+        await recordReachEvidence(cfg, fullHash, 'request', undefined, safeNotifyLabel(result.deliveredVia) ?? 'channel', undefined, reachAttemptId);
+      } else {
+        await recordReachEvidence(cfg, fullHash, 'resolved', 'unreached', null, 'request not delivered to the configured channel');
       }
     }
     // #139: ask ONLY where a prompt can actually be raised. Under
@@ -4430,9 +4427,7 @@ process.stdin.on('end', async () => {
     // at all — for approval reachability that is a request that did NOT reach
     // one. (Same pure function emitApprovalRequired just branched on.)
     if (noPromptSurfaceForHold) {
-      let dnpHash = null;
-      try { dnpHash = approvals ? approvals.hashToolCall(toolName, toolInput) : null; } catch { dnpHash = null; }
-      await recordReachEvidence(cfg, dnpHash ?? mintActionId(), 'resolved', 'no_surface', null, noPromptSurfaceForHold);
+      await recordReachEvidence(cfg, oneShotHash ?? mintActionId(), 'resolved', 'no_surface', null, noPromptSurfaceForHold);
     }
     process.exit(0);
   } catch (error) {

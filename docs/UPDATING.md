@@ -25,6 +25,8 @@ shieldcortex doctor
 
 Warnings and re-run commands do not by themselves set the exit code. An npm failure, a failed OpenClaw protection check, or a plugin, hook or Hermes refresh marked unfinished exits 1. Other warnings can exit 0, so read the summary and run `shieldcortex doctor`.
 
+- **An approval is for the exact command text.** An approval that was waiting or not used yet before the update may not count after it: let the agent try again, and approve that request if it asks. A retry approved with `approve --denial` or on a card is for that exact call, its `timeout` included. No configuration or schema change.
+
 ### Restart controls
 
 - `SHIELDCORTEX_SKIP_GATEWAY_RESTART=1` — ShieldCortex never restarts the OpenClaw gateway: not from `update`, not from `shieldcortex openclaw install`, not from npm's postinstall, in a terminal or not. It is checked before any consent. Restart by hand when ready.

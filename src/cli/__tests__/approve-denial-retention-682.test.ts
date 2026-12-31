@@ -21,6 +21,7 @@ import {
   canonicaliseCwd,
   claimCardLaunch,
   consumeRetryGrant,
+  exactCallDigest,
   findRetiredIdentity,
   fingerprintId,
   getRetryRow,
@@ -35,7 +36,9 @@ import {
 } from '../../defence/iron-dome/retry-control.js';
 import { fencedStateFile } from '../../defence/iron-dome/__tests__/fenced-state-fixture.js';
 
-const HASH = hashToolCall('Bash', { command: 'sudo systemctl restart backup-daily' });
+const CALL = { command: 'sudo systemctl restart backup-daily' };
+const HASH = hashToolCall('Bash', CALL);
+const EXACT = exactCallDigest('Bash', CALL);
 const ACTION_ID = 'act-00000000000068cc';
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -70,7 +73,7 @@ describe('#682 — approve --denial across the 48h review window', () => {
     }
   });
 
-  function denial(opts: { now?: number; actionId?: string; hash?: string } = {}) {
+  function denial(opts: { now?: number; actionId?: string; hash?: string; exactDigest?: string } = {}) {
     const r = recordDenialFingerprint(
       {
         hash: opts.hash ?? HASH,
@@ -79,6 +82,7 @@ describe('#682 — approve --denial across the 48h review window', () => {
         signals: ['privilege-escalation'],
         redactedSurface: 'Bash: [redacted action surface] fields=command',
         cwd,
+        exactDigest: opts.exactDigest ?? EXACT,
       },
       { home, now: opts.now ?? t0 },
     );
@@ -88,7 +92,8 @@ describe('#682 — approve --denial across the 48h review window', () => {
 
   function fill(count: number, start = 0, now = (i: number) => t0 + i) {
     for (let i = start; i < start + count; i += 1) {
-      denial({ hash: hashToolCall('Bash', { command: `nightly-job --slot ${i}` }), actionId: jobActionId(i), now: now(i) });
+      const call = { command: `nightly-job --slot ${i}` };
+      denial({ hash: hashToolCall('Bash', call), exactDigest: exactCallDigest('Bash', call), actionId: jobActionId(i), now: now(i) });
     }
   }
 
@@ -138,17 +143,17 @@ describe('#682 — approve --denial across the 48h review window', () => {
     expect(grant.ttlMs).toBe(DEFAULT_RETRY_GRANT_TTL_MS);
     expect(grant.via).toBe('tty');
     // One-shot, from the approval: spent once, never again; never a day later.
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: at + DEFAULT_RETRY_GRANT_TTL_MS })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: at + DEFAULT_RETRY_GRANT_TTL_MS })).toBeNull();
   });
 
   it('the fresh grant is spent by the first matching call inside its window, and only once', () => {
     denial();
     const at = t0 + 24 * HOUR;
     expect(approve(['--denial', ACTION_ID], at).code).toBe(0);
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: at + MIN })).not.toBeNull();
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: at + 2 * MIN })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: at + MIN })).not.toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: at + 2 * MIN })).toBeNull();
     // Tomorrow's tick finds nothing to spend.
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: at + 24 * HOUR })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: at + 24 * HOUR })).toBeNull();
   });
 
   it('--ttl above 60m is still refused for an old identity', () => {
@@ -176,7 +181,7 @@ describe('#682 — approve --denial across the 48h review window', () => {
     expect(text).toContain('Nothing was granted');
     expect(text).not.toContain('No headless denial matches');
     expect(getRetryRow({ id: id() }, { home })).toBeUndefined();
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: at })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: at })).toBeNull();
   });
 
   it('the expiry answer matches the alias case-insensitively, and by canonical id', () => {
@@ -233,7 +238,7 @@ describe('#682 — approve --denial across the 48h review window', () => {
 
   it('an expired card cannot grant, even while its identity is still on file', () => {
     denial();
-    const c = claimCardLaunch({ id: id() }, { home, now: t0, windowStartMs: t0, windowMs: 15 * MIN });
+    const c = claimCardLaunch({ id: id() }, { home, now: t0, windowStartMs: t0, windowMs: 15 * MIN, actionId: ACTION_ID });
     expect(c.ok).toBe(true);
     // The operator runs approve at 2h (sweeping), then the stale card is tapped.
     expect(approve(['--denial'], t0 + 2 * HOUR, { interactive: false }).text).toContain(ACTION_ID);
@@ -256,7 +261,7 @@ describe('#682 — approve --denial across the 48h review window', () => {
   it('after a spent grant, a newer denial is still approvable once the old audit tail has lapsed', () => {
     denial();
     expect(approve(['--denial', ACTION_ID], t0).code).toBe(0);
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 1 })).not.toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 1 })).not.toBeNull();
     denial({ now: t0 + 20 * HOUR, actionId: 'act-00000000000068cd' });
 
     const at = t0 + 24 * HOUR + 10 * MIN + 1;
@@ -272,7 +277,7 @@ describe('#682 — approve --denial across the 48h review window', () => {
   it('a spent grant with no newer denial is shown as spent, not as a pending decision', () => {
     denial();
     expect(approve(['--denial', ACTION_ID], t0 + HOUR).code).toBe(0);
-    consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + HOUR + 1 });
+    consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + HOUR + 1 });
     const text = approve(['--denial'], t0 + 2 * HOUR, { interactive: false }).text;
     expect(text).toContain(`retry spent at ${new Date(t0 + HOUR + 1).toISOString()}`);
     expect(text).not.toContain('denied, no decision');

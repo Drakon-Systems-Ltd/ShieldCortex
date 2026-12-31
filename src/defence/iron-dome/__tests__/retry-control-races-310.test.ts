@@ -26,6 +26,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   canonicaliseCwd,
   claimCardLaunch,
+  exactCallDigest,
   fingerprintId,
   grantRetry,
   hashToolCall,
@@ -36,7 +37,9 @@ import { fencedStateFile } from './fenced-state-fixture.js';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
 const DIST_STORE = join(repoRoot, 'dist', 'defence', 'iron-dome', 'retry-control.js');
-const HASH = hashToolCall('Bash', { command: 'sudo modprobe softdog' });
+const CALL = { command: 'sudo modprobe softdog' };
+const HASH = hashToolCall('Bash', CALL);
+const EXACT = exactCallDigest('Bash', CALL);
 
 interface RaceStore {
   rows: Array<{
@@ -88,6 +91,7 @@ describe('#310 — concurrency on the one lock plane', () => {
       `const home = ${JSON.stringify(home)};`,
       `const cwd = ${JSON.stringify(cwd)};`,
       `const hash = ${JSON.stringify(HASH)};`,
+      `const exactDigest = ${JSON.stringify(EXACT)};`,
       body,
     ].join('\n');
     return new Promise((resolvePromise) => {
@@ -116,7 +120,7 @@ describe('#310 — concurrency on the one lock plane', () => {
 
   function seedDenial(actionId: string): void {
     recordDenialFingerprint(
-      { hash: HASH, tool: 'Bash', actionId, signals: ['dangerous-shell'], redactedSurface: 'surface', cwd },
+      { hash: HASH, exactDigest: EXACT, tool: 'Bash', actionId, signals: ['dangerous-shell'], redactedSurface: 'surface', cwd },
       { home },
     );
   }
@@ -125,13 +129,13 @@ describe('#310 — concurrency on the one lock plane', () => {
     seedDenial('act-0000000000000001');
     const claim = claimCardLaunch(
       { id: fingerprintId(HASH, canonicaliseCwd(cwd)) },
-      { home, windowStartMs: Date.now(), windowMs: 900_000 },
+      { home, windowStartMs: Date.now(), windowMs: 900_000, actionId: 'act-0000000000000001' },
     );
     expect(claim.ok).toBe(true);
     expect(grantRetry({ hash: HASH, cwd }, { nonce: claim.ok ? claim.nonce : '' }, { home }).ok).toBe(true);
 
     const results = await race(Array.from({ length: 8 }, () =>
-      "const spent = store.consumeRetryGrant({ hash, origin: { cwd, tool: 'Bash' } }, { home });\n"
+      "const spent = store.consumeRetryGrant({ hash, exactDigest, origin: { cwd, tool: 'Bash' } }, { home });\n"
       + 'process.stdout.write(spent ? "SPENT" : "none");'));
 
     expect(results.filter((r) => r.stdout.includes('SPENT'))).toHaveLength(1);
@@ -158,7 +162,7 @@ describe('#310 — concurrency on the one lock plane', () => {
     const windowStartMs = Date.now();
     const results = await race(Array.from({ length: 6 }, () =>
       'const c = store.claimCardLaunch({ hash, cwd }, { home, windowStartMs: '
-      + `${windowStartMs}, windowMs: 900000 });\n`
+      + `${windowStartMs}, windowMs: 900000, actionId: 'act-0000000000000009' });\n`
       + 'process.stdout.write(c.ok ? "CLAIMED" : "refused:" + c.reason);'));
 
     // Security invariant: exactly one mint. Losers must be fail-closed.
@@ -189,8 +193,9 @@ describe('#310 — concurrency on the one lock plane', () => {
     seedDenial('act-000000000000000a');
     const claim = claimCardLaunch(
       { id: fingerprintId(HASH, canonicaliseCwd(cwd)) },
-      { home, windowStartMs: Date.now(), windowMs: 900_000 },
+      { home, windowStartMs: Date.now(), windowMs: 900_000, actionId: 'act-000000000000000a' },
     );
+    expect(claim.ok).toBe(true);
     const nonce = claim.ok ? claim.nonce : '';
 
     const results = await race([
@@ -207,7 +212,7 @@ describe('#310 — concurrency on the one lock plane', () => {
     expect(rows).toHaveLength(1);
     if (rows[0].suppression) {
       const spend = await child(
-        "const spent = store.consumeRetryGrant({ hash, origin: { cwd, tool: 'Bash' } }, { home });\n"
+        "const spent = store.consumeRetryGrant({ hash, exactDigest, origin: { cwd, tool: 'Bash' } }, { home });\n"
         + 'process.stdout.write(spent ? "SPENT" : "none");',
       );
       expect(spend.stdout).toContain('none');

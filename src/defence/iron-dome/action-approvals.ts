@@ -8,7 +8,7 @@
  *
  * Shape:
  *   - The guard hook RECORDS a pending request keyed by a hash of the exact
- *     (tool, input) pair it just refused.
+ *     (tool, input) pair it just refused (`approvalHash`).
  *   - The operator runs `shieldcortex approve <hash>` in a real terminal.
  *   - The next evaluation of that EXACT pair consumes the approval and passes.
  *     Single-use, time-limited, and audited on both sides.
@@ -20,9 +20,10 @@
  *   1. `approveRequest()` refuses unless stdin AND stdout are TTYs. A tool call
  *      spawned by an agent harness has piped stdio, so it cannot self-approve.
  *      This is enforced by the CLI layer via `assertInteractive`.
- *   2. Approvals are bound to an exact input hash, expire (default 10 minutes),
- *      and are consumed on first use — so a stolen/replayed hash buys nothing
- *      beyond the single command the operator actually read and approved.
+ *   2. Approvals are bound to the exact text of the call (`approvalHash` says
+ *      which fields count), expire (default 10 minutes), and are consumed on
+ *      first use — so a stolen/replayed hash buys nothing beyond the single
+ *      command the operator actually read and approved.
  *
  * Storage is a single JSON file under ~/.shieldcortex/approvals/. It is small,
  * rewritten atomically, and self-pruning: expired and consumed records are
@@ -44,8 +45,12 @@ export const DEFAULT_APPROVAL_TTL_MS = 10 * 60 * 1000;
 export const PENDING_RETENTION_MS = 60 * 60 * 1000;
 
 export interface ApprovalRecord {
-  /** Full sha256 of the canonical (tool, input) pair. */
+  /** What an approval is filed, shown and spent under: `approvalHash`, or the
+   *  caller-bound `readApprovalHash`. */
   hash: string;
+  /** `hashToolCall` of the same call: which pending requests one denial
+   *  covers. Never spent. Absent on a caller-bound record. */
+  denialHash?: string;
   /** Tool the guard refused, e.g. "Bash". */
   tool: string;
   /** Human-readable one-liner of what was refused (bounded). */
@@ -154,8 +159,8 @@ function hasReviewedCommandSurface(tool: string, input: Record<string, unknown>)
 /**
  * The ONE gate both projections below share (#815 B7): may this call's
  * advisory fields be left out of its binding at all? Only for a reviewed
- * first-party contract. Kept in one place so the tolerant hash and the exact
- * digest cannot drift onto different tool sets again.
+ * first-party contract. Kept in one place so the approval hash, the tolerant
+ * hash and the exact digest cannot drift onto different tool sets again.
  */
 function hasReviewedAdvisoryFields(tool: string, input: Record<string, unknown>): boolean {
   return FIRST_PARTY_EXEC_TOOLS.has(tool) || hasReviewedCommandSurface(tool, input);
@@ -184,9 +189,10 @@ function setOwn(out: Record<string, unknown>, key: string, value: unknown): void
 /**
  * #1077 ask 2 — OpenClaw exec carries a free-text label (`title`, and the
  * Claude-style `description`/`label`) that the model re-words on every
- * attempt. Hashed, it minted a new approval id per ATTEMPT, so an operator's
- * `shieldcortex approve --denial <id>` could never land on the identical
- * headless retry — #201's Bash problem, on the OpenClaw contract.
+ * attempt. Left out, an approval fits the identical call under another label,
+ * and `shieldcortex approve --denial <id>` finds the entry of a re-worded
+ * retry — #201's rule for Bash, on the OpenClaw contract. Finding the entry
+ * does not spend the grant: that takes the exact call, label included.
  *
  * Two byte-exact names, nothing else:
  *   - `exec`: the native OpenClaw exec contract (`OPENCLAW_EXEC_ALIASES` in
@@ -198,14 +204,14 @@ function setOwn(out: Record<string, unknown>, key: string, value: unknown): void
  *     relief would never apply to the case #1077 reported.
  * No `mcp__<other>__exec`, no `mcp__evil__Bash`, no case folding, no Codex
  * glued alias: every other name keeps its full input bound. This is a relief
- * on the APPROVAL HASH only; tool-input-schema.ts still refuses the native
- * contract to every MCP-fronted name.
+ * on `approvalHash` and `hashToolCall` only; tool-input-schema.ts still
+ * refuses the native contract to every MCP-fronted name.
  *
  * Only label keys are dropped. `command`, `workdir`/`cwd`, `env`, `elevated`,
  * `host`, `timeoutSeconds`, `background`, `pty` — everything that changes what
  * runs, where, or how it is supervised — stays bound, and the hook binds the
  * session cwd separately on every grant. The EXACT digest (`exactCallDigest`,
- * tap grants) is deliberately left unchanged: it stays byte-bound, the safe
+ * retry grants) is deliberately left unchanged: it stays byte-bound, the safe
  * direction for a two-projection drift.
  */
 const OPENCLAW_EXEC_APPROVAL_TOOLS: ReadonlySet<string> = new Set(['exec', 'mcp__openclaw__exec']);
@@ -229,16 +235,33 @@ function projectForHash(tool: string, input: unknown): unknown {
 }
 
 /**
- * Canonical hash of the exact call. Stable across processes: object keys are
- * sorted, whitespace in string values is collapsed, and everything else is
- * JSON with no formatting. Two textually different-but-equivalent commands
- * (extra spaces) hash the same; a different command never does. Advisory
- * fields of a reviewed first-party contract are excluded (#201) so the hash
- * is per COMMAND, not per attempt.
+ * Tolerant hash of a call: which calls one DENIAL covers. Stable across
+ * processes: object keys are sorted, whitespace in string values is collapsed
+ * and trimmed, and everything else is JSON with no formatting. An ordinary
+ * approval is filed and spent under `approvalHash` instead. Advisory fields of
+ * a reviewed first-party contract are excluded (#201) so the hash is per
+ * COMMAND, not per attempt.
  */
 export function hashToolCall(tool: string, input: unknown): string {
   const canonical = JSON.stringify([tool, canonicalise(projectForHash(tool, input))]);
   return createHash('sha256').update(canonical).digest('hex');
+}
+
+/** Version of `approvalHash`'s form; bump it whenever the form changes. A
+ *  record filed under another form is not spent. */
+export const APPROVAL_HASH_VERSION = 1;
+const APPROVAL_HASH_DOMAIN = `shieldcortex-approval/v${APPROVAL_HASH_VERSION}`;
+
+/**
+ * The key an ordinary one-shot approval is filed, shown and spent under. The
+ * same fields count as in `hashToolCall` (`projectForHash`: #201, #1077), and
+ * every string among them is taken byte for byte. Not `exactCallDigest`: that
+ * also binds `timeout` and the OpenClaw labels, so an approval would miss a
+ * retry that runs the same thing.
+ */
+export function approvalHash(tool: string, input: unknown): string {
+  const canonical = JSON.stringify([tool, canonicaliseExact(projectForHash(tool, input))]);
+  return createHash('sha256').update(`${APPROVAL_HASH_DOMAIN}\n${canonical}`, 'utf8').digest('hex');
 }
 
 /** Version of `exactCallDigest`'s form. A digest recorded under another
@@ -287,11 +310,11 @@ function canonicaliseExact(value: unknown): unknown {
 
 /**
  * Exact, versioned digest of a tool call (#815 B). Unlike `hashToolCall`,
- * which is deliberately tolerant so that one approval survives cosmetic
- * re-spellings, this binds every byte of every execution-relevant field:
+ * which is deliberately tolerant so that one denial covers a call in any
+ * whitespace, this binds every byte of every execution-relevant field:
  * any change to the tool name, a path, a payload or the command text gives a
- * different digest. Used where a binding must hold exactly — the one-tap
- * approve grant. The only exclusion is `EXACT_DIGEST_ADVISORY_KEYS`.
+ * different digest. Used where a binding must hold exactly — every retry
+ * grant. The only exclusion is `EXACT_DIGEST_ADVISORY_KEYS`.
  */
 export function exactCallDigest(tool: string, input: unknown): string {
   const canonical = JSON.stringify([tool, canonicaliseExact(projectForExactDigest(tool, input))]);
@@ -302,9 +325,9 @@ const APPROVAL_HASH_RE = /^[0-9a-f]{64}$/;
 
 /**
  * One-shot approval hash for a READ-ORIGIN credential card (Option B). Unlike
- * `hashToolCall`, which collapses whitespace so one approval survives a
- * cosmetic re-spelling, this binds the exact call digest (`exactCallDigest`,
- * the same digest a projected-name retry grant is pinned to) AND the session
+ * `approvalHash`, which binds the text of the call and nothing about where it
+ * runs, this binds the exact call digest (`exactCallDigest`,
+ * the same digest a retry grant is pinned to) AND the session
  * directory, always: no path spelling is taken as proof that the reader
  * resolves it the same way from another directory. Returns null when no
  * non-empty cwd was given: such a card is never minted an approval (the human
@@ -384,11 +407,11 @@ export function recordPending(
   const now = opts.now ?? Date.now();
   // A caller-bound hash (`readApprovalHash`) files the record under that hash.
   // An explicit hash that is not 64 lowercase hex files nothing: it is never
-  // read as a request for the tolerant hash. Only an absent one is.
+  // read as a request for `approvalHash`. Only an absent one is.
   if (entry.hash !== undefined && !(typeof entry.hash === 'string' && APPROVAL_HASH_RE.test(entry.hash))) {
     throw new Error('recordPending: invalid approval hash');
   }
-  const hash = entry.hash ?? hashToolCall(entry.tool, entry.input);
+  const hash = entry.hash ?? approvalHash(entry.tool, entry.input);
   const file = readFile(opts.home);
   const records = prune(file.records, now);
   const existing = records.find((r) => r.hash === hash);
@@ -406,6 +429,7 @@ export function recordPending(
 
   const record: ApprovalRecord = {
     hash,
+    ...(entry.hash === undefined ? { denialHash: hashToolCall(entry.tool, entry.input) } : {}),
     tool: entry.tool,
     summary: entry.summary.replace(/\s+/g, ' ').trim().slice(0, 300),
     signals: entry.signals.slice(0, 8),
@@ -499,6 +523,10 @@ export function approveRequest(
  * grantable record — a delayed or replayed "approve" arriving after a human
  * already said no must not resurrect the request it was answering.
  *
+ * One "no" covers the call in any whitespace: every other record that is still
+ * PENDING for the same tool with the same `denialHash` is removed with it. A
+ * record a person already approved stays.
+ *
  * An already-approved record refuses the deny outright (`already-approved`)
  * rather than revoking it: the human already spoke, and a late or duplicate
  * "no" (e.g. two channels both got a reply) must not undo a decision already
@@ -521,7 +549,9 @@ export function denyRequest(
   if (record.approvedAt) return { ok: false, reason: 'already-approved' };
 
   const denied: ApprovalRecord = { ...record, deniedAt: now };
-  const remaining = records.filter((r) => r.hash !== record.hash);
+  const covered = (r: ApprovalRecord): boolean => record.denialHash !== undefined
+    && r.denialHash === record.denialHash && r.tool === record.tool && !r.approvedAt;
+  const remaining = records.filter((r) => r.hash !== record.hash && !covered(r));
   writeFileAtomic({ version: 1, records: remaining }, opts.home);
   // #509: a "no" is a human answer too — it reached someone (same binding).
   if (bound === true) {
@@ -541,10 +571,10 @@ export function consumeApproval(
   opts: { home?: string; now?: number; hash?: string } = {},
 ): ApprovalRecord | null {
   const now = opts.now ?? Date.now();
-  // An explicit hash that is not 64 lowercase hex spends nothing (never the
-  // tolerant hash). Only an absent one keeps the tolerant #118 match.
+  // An explicit hash that is not 64 lowercase hex spends nothing (never
+  // `approvalHash`). Only an absent one means the ordinary #118 match.
   if (opts.hash !== undefined && !(typeof opts.hash === 'string' && APPROVAL_HASH_RE.test(opts.hash))) return null;
-  const hash = opts.hash ?? hashToolCall(tool, input);
+  const hash = opts.hash ?? approvalHash(tool, input);
   const file = readFile(opts.home);
   const records = prune(file.records, now);
   const record = records.find((r) => r.hash === hash && r.approvedAt);

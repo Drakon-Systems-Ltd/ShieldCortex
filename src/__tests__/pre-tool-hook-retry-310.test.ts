@@ -26,12 +26,16 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import * as retry from '../defence/iron-dome/retry-control.js';
 import { exactCallDigest, grantRetry } from '../defence/iron-dome/retry-control.js';
 import { fencedStateFile } from '../defence/iron-dome/__tests__/fenced-state-fixture.js';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const HOOK = join(repoRoot, 'scripts', 'pre-tool-hook.mjs');
 const REAL_DIST = join(repoRoot, 'dist', 'defence', 'iron-dome');
+
+/** What the hook looks for before it spends a retry grant. */
+const MARKER = 'RETRY_GRANTS_BIND_EXACT_CALL';
 
 const IRREVERSIBLE = { command: 'sudo modprobe softdog' };
 /** Assembled character by character, deliberately: this file is scanned by
@@ -272,13 +276,66 @@ describe('#310 — retry control through the real Claude Code hook', () => {
     const row = store()!.rows[0];
     expect(row.claim).toBeUndefined();
 
-    const granted = grantRetry({ id: row.id }, { isInteractive: true }, { home });
+    const granted = grantRetry({ id: row.id, actionId: row.actionIds[row.actionIds.length - 1] }, { isInteractive: true }, { home });
     expect(granted.ok).toBe(true);
 
     const retried = runHook(IRREVERSIBLE);
     expect(retried.decision).toBeUndefined();
     expect(retried.stderr).toContain('consumed operator RETRY grant');
     expect(runHook(IRREVERSIBLE).decision).toBe('deny');
+  });
+
+  /** Swap the retry-control shim for one that exports everything the build
+   *  does except the marker, plus `extra`. Its consume is the real one. */
+  function retryModuleWithoutMarker(extra = ''): void {
+    const real = JSON.stringify(pathToFileURL(join(REAL_DIST, 'retry-control.js')).href);
+    const names = Object.keys(retry).filter((n) => n !== MARKER);
+    writeFileSync(
+      join(distRoot, 'defence', 'iron-dome', 'retry-control.js'),
+      `export { ${names.join(', ')} } from ${real};\n${extra}`,
+    );
+  }
+
+  it.each([
+    ['no marker', ''],
+    ['a marker that is not exactly true', `export const ${MARKER} = 'true';\n`],
+  ])('a retry-control module with %s: the hook spends no grant and the call asks', (_what, extra) => {
+    writeConfig({ notify: { enabled: true, webhookUrl: webhookUrl() } });
+    retryModuleWithoutMarker(extra);
+    // Recording a denial does not depend on the marker.
+    expect(runHook(IRREVERSIBLE).decision).toBe('deny');
+    const row = store()!.rows[0];
+    expect(grantRetry(
+      { id: row.id, actionId: row.actionIds[row.actionIds.length - 1] }, { isInteractive: true }, { home },
+    ).ok).toBe(true);
+    const before = store()!.rows[0].grant;
+    expect(before).toBeDefined();
+
+    const asked = runHook(IRREVERSIBLE, { permissionMode: 'default' });
+    expect(asked.decision).toBe('ask');
+    expect(asked.stderr).not.toContain('consumed operator RETRY grant');
+    expect(runHook(IRREVERSIBLE).decision).toBe('deny');
+    expect(store()!.rows[0].grant).toEqual(before);
+    expect(store()!.rows[0].grant!.consumedAt).toBeUndefined();
+  });
+
+  it('control: the same module with the marker spends the grant', () => {
+    writeConfig({ notify: { enabled: true, webhookUrl: webhookUrl() } });
+    retryModuleWithoutMarker(`export const ${MARKER} = true;\n`);
+    expect(runHook(IRREVERSIBLE).decision).toBe('deny');
+    const row = store()!.rows[0];
+    expect(grantRetry(
+      { id: row.id, actionId: row.actionIds[row.actionIds.length - 1] }, { isInteractive: true }, { home },
+    ).ok).toBe(true);
+
+    const passed = runHook(IRREVERSIBLE, { permissionMode: 'default' });
+    expect(passed.decision).toBeUndefined();
+    expect(passed.stderr).toContain('consumed operator RETRY grant');
+    expect(typeof store()!.rows[0].grant!.consumedAt).toBe('number');
+  });
+
+  it('the retry-control module states that its grants bind the exact call', () => {
+    expect((retry as Record<string, unknown>)[MARKER]).toBe(true);
   });
 
   it('#815 B a tap grant is spent by the hook only for the exact call it was granted for', () => {

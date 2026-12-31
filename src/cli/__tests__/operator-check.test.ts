@@ -21,7 +21,7 @@ import { runFreezeCommand, runUnfreezeCommand } from '../freeze.js';
 import { provenanceOnce, requireOperator } from '../operator-check.js';
 import { describeChooseCommands, offerActionGuardPosture } from '../../setup/action-guard-posture.js';
 import { recordPending } from '../../defence/iron-dome/action-approvals.js';
-import { hashToolCall, recordDenialFingerprint } from '../../defence/iron-dome/retry-control.js';
+import { exactCallDigest, hashToolCall, recordDenialFingerprint } from '../../defence/iron-dome/retry-control.js';
 
 const NOW = 1_800_000_000_000;
 const ACTION_ID = 'act-00000000000000ab';
@@ -126,6 +126,7 @@ const PLACES: Place[] = [
           signals: ['privilege-escalation'],
           redactedSurface: 'Bash: [redacted]',
           cwd: home,
+          exactDigest: exactCallDigest('Bash', { command: 'sudo true' }),
         },
         { home, now: NOW },
       );
