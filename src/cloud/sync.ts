@@ -1,6 +1,6 @@
 import { getCloudConfig, getDeviceId, getDeviceName, updateLastSyncAt } from './config.js';
 import { enqueueFailedSync } from './sync-queue.js';
-import type { GuardReport } from './guard-report.js';
+import { readGuardReport } from './guard-report-reader.js';
 import type { DefencePipelineResult, DefenceSource, ProvenanceSource } from '../defence/types.js';
 
 // ── In-flight tracking ───────────────────────────────────
@@ -65,8 +65,8 @@ let heartbeatInFlight = false;
  * It also carries the guard report (guard-report.ts): the package version and,
  * for each agent on this computer, whether its guard is on. Every check-in
  * carries the whole report, because Cloud replaces the last one with it. When
- * the report cannot be built, the check-in goes out without it. With Cloud off
- * or no key, nothing is read and nothing is sent.
+ * the report cannot be built, or not in time, the check-in goes out without it.
+ * With Cloud off or no key, nothing is read and nothing is sent.
  */
 export function sendHeartbeat(): void {
   const config = getCloudConfig();
@@ -88,14 +88,7 @@ export function sendHeartbeat(): void {
 }
 
 async function postHeartbeat(url: string, apiKey: string, device: Record<string, string>): Promise<void> {
-  let report: GuardReport | null = null;
-  try {
-    // Loaded here because this file is imported by every scan, and only the
-    // background worker's check-in needs the readers.
-    report = (await import('./guard-report.js')).buildGuardReport();
-  } catch {
-    // The check-in still goes out, without the report.
-  }
+  const report = await readGuardReport();
 
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 10_000);

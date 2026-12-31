@@ -9,8 +9,10 @@
  * - `on`       doctor's own readings all agree: the guard is connected, set to
  *              enforce by a signed config, reported as enforcing by the agent's
  *              current process, and not an older copy.
- * - `off`      shown to be off: switched off, not loaded, or not connected.
- * - `unknown`  everything else, watch-only and enforce-when-ready included.
+ * - `off`      shown to be off: switched off, not loaded, or not connected, and
+ *              no current report says otherwise.
+ * - `unknown`  everything else: watch-only, enforce-when-ready, and settings and
+ *              a current report that disagree.
  *
  * No rule is written here a second time. The posture comes from
  * guard/posture-switch.ts, the self-reports from posture/, the Claude Code hook
@@ -34,6 +36,7 @@ import {
 } from '../guard/posture-switch.js';
 import { readInstalledRealtimePluginVersion } from '../integrations/openclaw-plugin-state.js';
 import {
+  DEFAULT_MAX_AGE_MS,
   GATE_RUNTIMES,
   isValidProfileId,
   postureLevel,
@@ -55,7 +58,7 @@ export interface GuardReport {
   agents: Array<{ kind: GateRuntimeId; guard: GuardState }>;
 }
 
-/** For tests. The check-in passes nothing, so every reading is doctor's default. */
+/** For tests. The check-in passes only the home, so every reading is doctor's default. */
 export interface GuardReportOptions extends ReadPostureOptions {
   packageVersion?: string;
   readHermesHash?: () => string | null;
@@ -139,11 +142,9 @@ const JUDGE: Record<GateRuntimeId, (r: Reading) => GuardState> = {
 
 function judgeClaudeCode(r: Reading): GuardState {
   const hook = claudeHook(r.home, r.inputs.claudeWired);
-  if (hook !== 'connected') return hook === 'none' ? 'off' : 'unknown';
+  if (hook !== 'connected') return hook === 'none' ? offUnlessReported(r.records) : 'unknown';
   if (!r.configTrusted || !r.plane) return 'unknown';
-  // The hook reads the config on every call, so the config decides `off`, not
-  // what an earlier session said.
-  if (r.plane.posture === 'off') return 'off';
+  if (r.plane.posture === 'off') return offUnlessReported(r.records);
   if (r.plane.posture !== 'enforce' || !summarisePosture(r.records).green) return 'unknown';
   // A session that ended with an older hook stays a current record for a day,
   // so only the newest call has to be up to date.
@@ -186,18 +187,33 @@ function judgeOpenClaw(r: Reading): GuardState {
   if (oc.state !== 'ok' || r.openclawPath === null) return 'unknown';
   // Settings merged in from other files are not in what was read.
   if (JSON.stringify(oc.raw).includes('"$include"')) return 'unknown';
-  // No plugin entry. A gateway that still reports one, or may, has not been
-  // shown to have restarted without it.
-  if (!r.plane) return r.records.every((x) => x.stale || x.runtime_loaded.value === 'unobserved' || x.runtime_loaded.value === 'no') ? 'off' : 'unknown';
-  if (r.plane.dormant) return 'off';
+  // No plugin entry, or a disabled one. A gateway keeps what it loaded until it
+  // restarts, so its report has to agree.
+  if (!r.plane || r.plane.dormant) return offUnlessReported(r.records);
   if (!r.configTrusted) return 'unknown';
-  if (r.plane.posture === 'off') return 'off';
+  if (r.plane.posture === 'off') return offUnlessReported(r.records);
   // The running process, the plugin on disk and this package, as doctor's two
   // plugin version rows compare them.
   const onDisk = readInstalledRealtimePluginVersion(path.dirname(path.dirname(r.openclawPath)));
   const current = notOlder(onDisk, r.packageVersion);
   const state = weakestProfile(r.records, (x) => current && x.runtime_loaded.plugin_identity?.version === onDisk);
-  return state === 'on' && r.plane.posture !== 'enforce' ? 'unknown' : state;
+  // The settings read here do not say off, so a report that does is a
+  // disagreement: `unknown`.
+  return state === 'on' && r.plane.posture === 'enforce' && everyOpenClawHomeReports(r, r.openclawPath) ? 'on' : 'unknown';
+}
+
+/**
+ * The profile whose settings were read, and every other OpenClaw home beside it
+ * (`~/.openclaw-<profile>`, where `openclaw --profile` keeps its state), has a
+ * report that was judged. Throws when a directory cannot be read, which is
+ * `unknown`.
+ */
+function everyOpenClawHomeReports(r: Reading, openclawPath: string): boolean {
+  const home = path.dirname(path.dirname(openclawPath));
+  const others = listed(home)
+    .filter((name) => name.startsWith('.openclaw-') && listed(path.join(home, name)).includes('openclaw.json'))
+    .map((name) => name.slice('.openclaw-'.length));
+  return everyProfileReports(['default', ...others], r.records);
 }
 
 // ── Hermes ──────────────────────────────────────────────────────────────────
@@ -223,14 +239,9 @@ function everyHermesHomeReports(r: Reading): boolean {
   // The records and the host table are about ~/.hermes only.
   if (resolveHermesHome(hermesEnvironment(r.home)) !== main) return false;
   const profiles = path.join(main, 'profiles');
-  const ids = listed(profiles).filter((name) => isHermesHome(path.join(profiles, name))).map((name) => name.toLowerCase());
-  // The plugin reports a name outside this grammar as `default`.
-  if (!ids.every(isValidProfileId)) return false;
-  if (isHermesHome(main)) ids.push('default');
-  // Two homes that report under one name cannot be told apart.
-  if (new Set(ids).size !== ids.length) return false;
-  const judged = new Set(rollupRecords(r.records).map((x) => x.profile));
-  return ids.every((id) => judged.has(id));
+  const names = listed(profiles).filter((name) => isHermesHome(path.join(profiles, name)));
+  if (isHermesHome(main)) names.push('default');
+  return everyProfileReports(names, r.records);
 }
 
 /** The host table's markers, but `profiles` alone only holds other homes. */
@@ -304,6 +315,29 @@ export function packagedHermesPluginHash(): string | null {
 
 function notOlder(version: string | null | undefined, than: string): boolean {
   return typeof version === 'string' && semver.valid(version) !== null && semver.gte(version, than);
+}
+
+/**
+ * For settings that say off: `off`, unless a report disagrees or may. A report
+ * agrees when it is current and says off. It has nothing to say when its process
+ * has ended, or when it is a hook call from more than a day ago.
+ */
+function offUnlessReported(records: PostureRecord[]): GuardState {
+  return records.every((r) => r.stale
+    || r.runtime_loaded.value === 'unobserved'
+    || (r.membership === 'current' && postureLevel(r) === 'off')
+    || (r.liveness.value === 'per-call' && Date.parse(r.collected_at) - Date.parse(r.liveness.observed_at ?? '') > DEFAULT_MAX_AGE_MS)) ? 'off' : 'unknown';
+}
+
+/** Every profile named here has a report that was judged, under a name of its own. */
+function everyProfileReports(names: string[], records: PostureRecord[]): boolean {
+  // The plugins report in lower case, and a name outside this grammar as `default`.
+  const ids = names.map((name) => name.toLowerCase());
+  if (!ids.every(isValidProfileId)) return false;
+  // Two homes that report under one name cannot be told apart.
+  if (new Set(ids).size !== ids.length) return false;
+  const judged = new Set(rollupRecords(records).map((x) => x.profile));
+  return ids.every((id) => judged.has(id));
 }
 
 /** One state for all of an agent's profiles: off if any is off, on only if all are. */

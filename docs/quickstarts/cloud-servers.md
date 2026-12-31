@@ -69,7 +69,7 @@ ShieldCortex tries to enable linger during `service install --headless`, but som
 
 ## What the check-in sends
 
-The background service (`shieldcortex service install`, with or without `--headless`) and a running `shieldcortex dashboard` check in with Cloud every 5 minutes. They do so only when Cloud is on, has a key, and your licence includes Cloud sync. Connecting only the Claude Code hooks, the MCP server or the OpenClaw plugin does not send a check-in.
+The background service (`shieldcortex service install`, with or without `--headless`) and a running `shieldcortex dashboard`, `shieldcortex api` or `shieldcortex worker` check in with Cloud every 5 minutes. They do so only when Cloud is on, has a key, and your licence includes Cloud sync. Connecting only the Claude Code hooks, the MCP server or the OpenClaw plugin does not send a check-in.
 
 Each check-in sends:
 
@@ -91,10 +91,17 @@ Each check-in sends:
 ```
 
 - `on`: the guard is connected, set to enforce, running and up to date.
-- `off`: the guard is switched off, not loaded or not connected.
-- `unknown`: anything else. That includes watch-only, enforce-when-ready, an older plugin still running, settings that cannot be read or checked, and an agent that has not run a tool call lately.
+- `off`: the guard is switched off, not loaded or not connected, and no current report from the agent says otherwise.
+- `unknown`: anything else. That includes watch-only, enforce-when-ready, an older plugin still running, settings that cannot be read or checked, an agent that has not reported lately, and settings that disagree with what the agent reports.
 
-These come from the same readings as `shieldcortex doctor`. Run it to see the reason. An agent with several profiles is listed once, with its weakest state.
+These come from the same readings as `shieldcortex doctor`. Run it to see more detail.
+
+- For Claude Code, the readings are your user settings (`~/.claude/settings.json`), the ShieldCortex config, and what the guard reported on tool calls in the last day. After you turn the guard off, it can read `unknown` for up to a day, until earlier reports are out of date.
+- For OpenClaw, the settings read are those of the main profile (`~/.openclaw`).
+- An agent with several profiles is listed once. For OpenClaw and Hermes it is `on` only when every profile found on this computer has a current report that its guard is on. A profile that is not running, or a leftover profile folder that still holds its settings, makes it `unknown`.
+- On macOS and Windows, OpenClaw and Hermes are never `on`, because ShieldCortex cannot confirm there that the program which reported is still running.
+
+If this part cannot be made within 5 seconds, the check-in goes out without the version and the list.
 
 The check-in does not send commands, prompts, file names, paths, project names, profile names or settings. Scan results and memories are sent separately, by the sync settings you choose.
 

@@ -5,12 +5,14 @@
  * Read through doctor's real readers over a temp home: a signed config.json,
  * Claude Code settings, OpenClaw and Hermes files, and self-reports laid out as
  * the runtimes write them. Only fetch, the home and the process table are fake.
- * Nothing outside the temp directory is read or written, and nothing is sent.
+ * Nothing outside the temp directory is written, and nothing is sent. The
+ * check-in tests start the built worker thread: run `npm run build:ts` first.
  */
 import * as childProcess from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import * as workerThreads from 'worker_threads';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import type { GuardReport, GuardReportOptions } from '../guard-report.js';
 
@@ -33,7 +35,16 @@ const counted = {
 };
 jest.unstable_mockModule('child_process', () => ({ ...counted, default: counted }));
 jest.unstable_mockModule('node:child_process', () => ({ ...counted, default: counted }));
-// Loaded after the mock: it brings in the readers.
+/** The real Worker, with every start counted. */
+const threads: string[] = [];
+class CountedWorker extends workerThreads.Worker {
+  constructor(...a: ConstructorParameters<typeof workerThreads.Worker>) {
+    super(...a);
+    threads.push(path.basename(String(a[0])));
+  }
+}
+jest.unstable_mockModule('worker_threads', () => ({ ...workerThreads, Worker: CountedWorker, default: { ...workerThreads, Worker: CountedWorker } }));
+// Loaded after the mocks: it brings in the readers.
 const { H, INSTANCE, LIVE, NOW, hermesHome, iso, otherInstance, processTable, reportBody, writeRaw, writeReport, PID, START } = await import('../../posture/__tests__/self-report-fixture.js');
 
 let openclawBinaryOnDisk: typeof import('../../setup/host-table.js').openclawBinaryOnDisk;
@@ -199,6 +210,7 @@ describe('Claude Code', () => {
   ])('%s', (_label, block, want) => {
     claudeOn();
     signedConfig(block);
+    if (want === 'off') writeReport(configDir, perCall('c0000', NOW, { configured_posture: 'intentionally-off' }));
     expect(states()).toEqual({ claude_code: want });
   });
 
@@ -219,7 +231,35 @@ describe('Claude Code', () => {
   ])('when %s', (_label, change, want) => {
     claudeOn();
     change();
+    if (want === 'off') fs.rmSync(path.join(configDir, 'posture'), { recursive: true });
     expect(states()).toEqual({ claude_code: want });
+  });
+
+  const SETTINGS_OFF: Array<[string, () => void]> = [
+    ['the config turns the guard off', () => signedConfig({ enabled: false })],
+    ['the hook was removed', () => claudeSettings({ hooks: {} })],
+    ['there is no settings file', () => fs.rmSync(path.join(home, '.claude', 'settings.json'))],
+    ['hooks are switched off', () => claudeSettings({ disableAllHooks: true })],
+  ];
+
+  it.each(SETTINGS_OFF)('is unknown, not off, when %s and a current call says it enforces', (_label, change) => {
+    claudeOn();
+    change();
+    expect(states()).toEqual({ claude_code: 'unknown' });
+  });
+
+  it.each(SETTINGS_OFF)('is off when %s and the last call was over a day ago', (_label, change) => {
+    claudeOn();
+    change();
+    writeReport(configDir, perCall('c0000', NOW - 25 * 3_600_000));
+    expect(states()).toEqual({ claude_code: 'off' });
+  });
+
+  it('is unknown, not off, when the hook was removed and a report cannot be read', () => {
+    claudeOn();
+    claudeSettings({ hooks: {} });
+    writeRaw(configDir, 'claude_code', 'default', 'c0000', 'not json');
+    expect(states()).toEqual({ claude_code: 'unknown' });
   });
 
   it.each<[string, () => void]>([
@@ -292,14 +332,37 @@ describe('OpenClaw', () => {
     expect(states()).toEqual({ openclaw: 'on' });
   });
 
-  it.each<[string, Obj | null, string]>([
-    ['the plugin is disabled', { enabled: false, config: {} }, 'off'],
-    ['its entry turns the guard off', { enabled: true, config: { actionGuard: { enabled: false } } }, 'off'],
-    ['its entry makes it watch-only', { enabled: true, config: { actionGuard: { enforce: false } } }, 'unknown'],
-  ])('when %s', (_label, entry, want) => {
+  it('is unknown when its entry makes it watch-only', () => {
     openclawOn();
-    openclawConfig(entry);
-    expect(states()).toEqual({ openclaw: want });
+    openclawConfig({ enabled: true, config: { actionGuard: { enforce: false } } });
+    expect(states()).toEqual({ openclaw: 'unknown' });
+  });
+
+  describe.each<[string, () => void]>([
+    ['the plugin is disabled', () => openclawConfig({ enabled: false, config: {} })],
+    ['its entry turns the guard off', () => openclawConfig({ enabled: true, config: { actionGuard: { enabled: false } } })],
+    ['the signed config turns the guard off', () => signedConfig({ enabled: false })],
+    ['there is no plugin entry', () => openclawConfig(null)],
+  ])('when %s', (_label, change) => {
+    beforeEach(() => { openclawOn(); change(); });
+
+    it('is unknown, not off, while the running gateway still reports enforcing', () => {
+      expect(states()).toEqual({ openclaw: 'unknown' });
+    });
+
+    it('is unknown, not off, while a gateway of another profile reports enforcing', () => {
+      writeReport(configDir, openclawReport({ profile: 'work', instance: otherInstance(5555, '200') }));
+      expect(states(build({ collect: { nowMs: NOW, deps: processTable({ 5555: '200' }) } }))).toEqual({ openclaw: 'unknown' });
+    });
+
+    it('is off when the running gateway says so too', () => {
+      writeReport(configDir, openclawReport({ configured_posture: 'intentionally-off' }));
+      expect(states()).toEqual({ openclaw: 'off' });
+    });
+
+    it('is off when no gateway is running', () => {
+      expect(states(build({ collect: { nowMs: NOW, deps: processTable({}) } }))).toEqual({ openclaw: 'off' });
+    });
   });
 
   it('is off when OpenClaw is here and no plugin is connected', () => {
@@ -308,27 +371,15 @@ describe('OpenClaw', () => {
     expect(states()).toEqual({ openclaw: 'off' });
   });
 
-  it('is unknown, not off, when a running gateway still reports a plugin the config no longer names', () => {
-    openclawOn();
-    openclawConfig(null);
-    expect(states()).toEqual({ openclaw: 'unknown' });
-  });
-
   it('is unknown, not off, when that gateway cannot be checked from here', () => {
     openclawOn();
     openclawConfig(null);
     expect(states(build({ collect: { nowMs: NOW, deps: { ...LIVE, processStart: () => undefined } } }))).toEqual({ openclaw: 'unknown' });
   });
 
-  it('is off when no plugin is connected and the gateway that reported one has ended', () => {
-    openclawOn();
-    openclawConfig(null);
-    expect(states(build({ collect: { nowMs: NOW, deps: processTable({}) } }))).toEqual({ openclaw: 'off' });
-  });
-
   it.each<[string, () => void, string]>([
-    ['the running process says the gate is not loaded', () => writeReport(configDir, openclawReport({ loaded: false })), 'off'],
-    ['the running process says the guard is off', () => writeReport(configDir, openclawReport({ configured_posture: 'intentionally-off' })), 'off'],
+    ['the running process says the gate is not loaded and the settings say enforce', () => writeReport(configDir, openclawReport({ loaded: false })), 'unknown'],
+    ['the running process says the guard is off and the settings say enforce', () => writeReport(configDir, openclawReport({ configured_posture: 'intentionally-off' })), 'unknown'],
     ['the running process only watches', () => writeReport(configDir, openclawReport({ configured_posture: 'advisory' })), 'unknown'],
     ['the gateway still runs the plugin before the one on disk', () => writeReport(configDir, openclawReport({ plugin: { id: 'x', version: '9.8.6', hash: H('b') } })), 'unknown'],
     ['running and on-disk plugins are both behind the package', () => {
@@ -357,7 +408,75 @@ describe('OpenClaw', () => {
     config.clearCloudConfigCache();
     expect(states()).toEqual({ openclaw: 'unknown' });
     openclawConfig({ enabled: false, config: {} });
-    expect(states()).toEqual({ openclaw: 'off' });
+    expect(states(build({ collect: { nowMs: NOW, deps: processTable({}) } }))).toEqual({ openclaw: 'off' });
+  });
+
+  describe('with a second profile on disk', () => {
+    const profile = (name = 'work') => write(path.join(home, `.openclaw-${name}`, 'openclaw.json'), {});
+    const two = { collect: { nowMs: NOW, deps: processTable({ [PID]: START, 5555: '200' }) } };
+    const report = (name = 'work', over: Obj = {}) => writeReport(configDir, openclawReport({ profile: name, instance: otherInstance(5555, '200'), ...over }));
+
+    it('is unknown when that profile has no guard and no report', () => {
+      openclawOn();
+      profile();
+      expect(states(build(two))).toEqual({ openclaw: 'unknown' });
+    });
+
+    it('is unknown when only another profile reports, and not the one whose settings were read', () => {
+      openclawOn();
+      fs.rmSync(path.join(configDir, 'posture'), { recursive: true });
+      report();
+      expect(states(build(two))).toEqual({ openclaw: 'unknown' });
+      profile();
+      expect(states(build(two))).toEqual({ openclaw: 'unknown' });
+    });
+
+    it('is on when both report an enforcing, current guard', () => {
+      openclawOn();
+      profile();
+      report();
+      expect(states(build(two))).toEqual({ openclaw: 'on' });
+    });
+
+    it.each<[string, () => void]>([
+      ['only watches', () => report('work', { configured_posture: 'advisory' })],
+      ['says its guard is off', () => report('work', { configured_posture: 'intentionally-off' })],
+      ['runs an older plugin', () => report('work', { plugin: { id: 'x', version: '9.8.6', hash: H('b') } })],
+      ['shares its report name with another', () => { report(); profile('Work'); profile('wOrk'); }],
+      ['takes the main profile’s name', () => { report(); profile('default'); }],
+      ['has a name no report can carry', () => { report(); profile('my profile'); }],
+    ])('is unknown when that profile %s', (_label, change) => {
+      openclawOn();
+      profile();
+      change();
+      expect(states(build(two))).toEqual({ openclaw: 'unknown' });
+    });
+
+    it('is unknown when that profile’s gateway has ended', () => {
+      openclawOn();
+      profile();
+      report();
+      expect(states()).toEqual({ openclaw: 'unknown' });
+    });
+
+    it('does not count a directory without an openclaw.json', () => {
+      openclawOn();
+      write(path.join(home, '.openclaw-backup', 'notes.txt'), '');
+      write(path.join(home, '.openclaw-file'), '');
+      expect(states()).toEqual({ openclaw: 'on' });
+    });
+
+    it('is unknown when that directory cannot be listed', () => {
+      openclawOn();
+      profile();
+      report();
+      const real = fs.readdirSync;
+      jest.spyOn(fs, 'readdirSync').mockImplementation(((p: fs.PathLike, o: never) => {
+        if (p === path.join(home, '.openclaw-work')) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+        return real(p, o);
+      }) as unknown as typeof fs.readdirSync);
+      expect(states(build(two))).toEqual({ openclaw: 'unknown' });
+    });
   });
 });
 
@@ -521,6 +640,7 @@ describe('the list', () => {
   it('has each agent once, each with its own state', () => {
     openclawOn();
     openclawConfig({ enabled: false, config: {} });
+    writeReport(configDir, openclawReport({ configured_posture: 'intentionally-off' }));
     claudeSettings();
     writeReport(configDir, perCall());
     hermesPlugin();
@@ -550,8 +670,15 @@ describe('the list', () => {
 describe('sendHeartbeat', () => {
   let sent: Array<{ url: string; body: string }>;
 
+  beforeAll(() => {
+    if (!fs.existsSync(path.resolve('dist', 'cloud', 'guard-report-worker.js'))) {
+      throw new Error('dist/cloud/guard-report-worker.js is missing: run npm run build:ts first');
+    }
+  });
+
   beforeEach(() => {
     sent = [];
+    threads.length = 0;
     globalThis.fetch = (async (url: unknown, init: { body: string }) => {
       sent.push({ url: String(url), body: init.body });
       return new Response('{"ok":true}');
@@ -602,8 +729,51 @@ describe('sendHeartbeat', () => {
     await new Promise((r) => setTimeout(r, 50));
     const seen = looks.flatMap((l) => l.mock.calls.map((c) => String(c[0]))).filter((p) => p.startsWith(home) && !p.startsWith(path.join(configDir, 'config')));
     expect(seen).toEqual([]);
+    expect(threads).toEqual([]);
     expect(sent).toEqual([]);
   });
+
+  // A named pipe nobody writes to: the read of it never returns, like a file on
+  // a network drive that has gone away.
+  const posix = process.platform === 'win32' ? it.skip : it;
+  posix('a read that hangs holds up neither this process nor the old check-in', async () => {
+    signedConfig(ENFORCE);
+    openclawConfig(null);
+    const settings = path.join(home, '.openclaw', 'openclaw.json');
+    fs.rmSync(settings);
+    execFileSync('mkfifo', [settings]);
+    const release = () => fs.closeSync(fs.openSync(settings, fs.constants.O_RDWR | fs.constants.O_NONBLOCK));
+    try {
+      let last = performance.now();
+      let longestStall = 0;
+      const ticks = setInterval(() => {
+        longestStall = Math.max(longestStall, performance.now() - last);
+        last = performance.now();
+      }, 20);
+      await beat();
+      clearInterval(ticks);
+      expect(longestStall).toBeLessThan(1500);
+      expect(sent.map((x) => Object.keys(JSON.parse(x.body) as Obj))).toEqual([DEVICE]);
+
+      // The next check-in does not wait again or start a second reader.
+      const started_ = performance.now();
+      await beat();
+      expect(performance.now() - started_).toBeLessThan(1500);
+      expect(sent.map((x) => Object.keys(JSON.parse(x.body) as Obj))).toEqual([DEVICE, DEVICE]);
+      expect(threads).toEqual(['guard-report-worker.js']);
+    } finally {
+      release();
+    }
+
+    // Once the read ends, the report is back.
+    fs.rmSync(settings);
+    openclawConfig(null);
+    for (let i = 0; i < 100 && !sent.some((x) => x.body.includes('guard_version')); i++) {
+      await beat();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect((JSON.parse(sent[sent.length - 1].body) as Obj).agents).toEqual([{ kind: 'openclaw', guard: 'off' }]);
+  }, 20_000);
 
   it('sends exactly the old check-in when the report cannot be built', async () => {
     signedConfig(ENFORCE);
