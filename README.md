@@ -50,10 +50,11 @@ Setup asks which hosts to connect. It can change configuration and restart the O
 <details>
 <summary>Technical reference: version notes, installation, host behaviour and limits</summary>
 
-5.33.3 is a patch on 5.33.2. OpenClaw hosts that report version 2026.9.6 or
-later get an approval card laid out for a phone. Every other host keeps the
-current card. What is held and what is blocked does not change. No default
-changes. No database schema change. If you upgrade by hand, update the
+5.33.3 is a patch on 5.33.2. On OpenClaw hosts that report version 2026.9.6 or
+later, approval cards can now be laid out for a phone. Some cards there keep
+the current layout, and every other host keeps the current card. What is held
+and what is blocked does not change. No default changes, no configuration
+change and no database schema change. If you upgrade by hand, update the
 OpenClaw plugin with ShieldCortex. See the [5.33.3 release
 notes](CHANGELOG.md#5333---2026-12-31).
 
