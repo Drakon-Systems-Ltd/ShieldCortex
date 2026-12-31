@@ -27,6 +27,20 @@ const SECRET = 'PLANTED-do-not-send';
 /** Real child_process, with every start counted. */
 const started: string[] = [];
 const readers: string[] = [];
+/**
+ * Whether a folder can hold both `Work` and `work`. Mac and Windows disks usually
+ * cannot: there the two names are one profile, and it does not share its name.
+ */
+const namesDifferByCase = (() => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-case-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'a'), '');
+    return !fs.existsSync(path.join(dir, 'A'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+})();
+
 /** Runs in place of the report process when set. */
 let standIn: string | null = null;
 const { execFileSync, spawn, spawnSync } = childProcess;
@@ -441,7 +455,7 @@ describe('OpenClaw', () => {
       ['only watches', () => report('work', { configured_posture: 'advisory' })],
       ['says its guard is off', () => report('work', { configured_posture: 'intentionally-off' })],
       ['runs an older plugin', () => report('work', { plugin: { id: 'x', version: '9.8.6', hash: H('b') } })],
-      ['shares its report name with another', () => { report(); profile('Work'); profile('wOrk'); }],
+      ...(namesDifferByCase ? [['shares its report name with another', () => { report(); profile('Work'); profile('wOrk'); }] satisfies [string, () => void]] : []),
       ['takes the main profile’s name', () => { report(); profile('default'); }],
       ['has a name no report can carry', () => { report(); profile('my profile'); }],
     ])('is unknown when that profile %s', (_label, change) => {
@@ -636,7 +650,7 @@ describe('Hermes', () => {
 
     it.each<[string, () => void]>([
       ['has a name no report can carry', () => profile('my profile')],
-      ['shares its report name with another', () => { profile('Work'); profile('work'); report(); }],
+      ...(namesDifferByCase ? [['shares its report name with another', () => { profile('Work'); profile('work'); report(); }] satisfies [string, () => void]] : []),
     ])('is unknown when that profile %s', (_label, change) => {
       hermesOn();
       change();
