@@ -46,6 +46,7 @@ import { bodyIsAllDataRead } from './heredoc-data-read.js';
 import { FilesByPath, LEADS, readTrail, scriptFile, type FilePath, type HereDocument, type ShellItem, type ShellPlace, type ShellTrail, type TextSpan, type TrailAnswer } from './here-document-readers.js';
 import { addPiece, mayHoldLeadingRedirection, newNotes, newStatement, noteStatement, noteWord, withJoinedLines, withoutRedirections, withRedirectionsBehind, type BareText, type NotedPipeline, type NotedStatement, type NotedWord, type OtherLanguage, type Quote, type RedirectionReader, type WordPiece } from './redirection-order.js';
 import { lineJoins, type JoinedText, type LineJoins } from './line-joins.js';
+import { PUSH_SETTING_PROPOSAL, gitPushSettings, jointEffect, raisedByPushSettings, type GitPushEffect, type GitPushSignal } from './git-push-settings.js';
 import { LOCAL_TEXT_RE, addressIsOutside } from './destination-host.js';
 import { APPEND_PART, ARRAY_PART, namesOutsideUrl, readSends, type SendStatement } from './send-destinations.js';
 import { credentialEgressForCommand, shadowEffectsForCommand, type ReadingWork, type ShadowEffectsObservation } from './command-model/effects.js';
@@ -1150,6 +1151,13 @@ const SENSITIVE_PATH_RE = new RegExp(String.raw`\/etc\/(passwd|shadow|sudoers)|$
 // (#505 Option A; the residual is #588).
 const MODIFY_SHELL_STARTUP_RE = new RegExp(String.raw`(?:(?:>>?|>\|)(?:[ \t]|\\\n)*|\btee\b(?:(?:[ \t]|\\\n)+(?:-[\w-]+(?:=\S*)?|'[^'\n]*'|"[^"\n]*"|[^\s'"|;&<>\\-][^\s'"|;&<>\\]*))*(?:[ \t]|\\\n)+|\bsed\b(?=[^|;&\n]*[ \t](?:-[a-zA-Z]*i|--in-place))[^|;&\n]*(?:[ \t]|\\\n)+)['"]?(?:[^\s'"|;&<>]*\/)?(?:${SHELL_STARTUP_FILE_SRC})|\b(?:cp|mv|install)\b[^|;&\n]*(?:[ \t]|\\\n)+['"]?(?:[^\s'"|;&<>]*\/)?(?:${SHELL_STARTUP_FILE_SRC})['"]?\s*(?=$|[|;&\n])`, 'i');
 
+/** What the two git rows propose on for a push or a branch delete that is typed. */
+const TYPED_GIT_PROPOSAL: Readonly<Record<GitPushSignal, string>> = {
+  'git-force-push': String.raw`\bgit\b[^|;&\n]*\bpush\b[^|;&\n]*[-+'"]`,
+  'git-delete-branch': String.raw`\bgit\b[^|;&\n]*\b(?:branch\b[^|;&\n]*[-'"]|push\b[^|;&\n]*[-'":])`,
+};
+const HIDDEN_GIT_VERB_RE = /(?:^|[;&|(\n`]|\$\()\s*(?:sudo\s+)?git\s+(?:-\S+\s+)*(?:\$[({]|`|\$\w)[^;&|\n]*(?:--force\b|--delete\b|[\s'"]-[A-Za-z]*[DFf][A-Za-z]*\b|\s[+:]\S)/i;
+
 const DANGEROUS: Pattern[] = [
   // `shred` is anchored to command position (issue #89 remainder): start of
   // statement, after a separator/subshell, after sudo/env-assignment prefixes,
@@ -1192,7 +1200,9 @@ const DANGEROUS: Pattern[] = [
   // shapes (`git push -"f"`); a loose one cannot miss, and over-proposing only
   // costs one disposer call that returns false. `git push origin main` (no
   // flag) does not propose.
-  { re: /\bgit\b[^|;&\n]*\bpush\b[^|;&\n]*[-+'"]/i, signal: 'git-force-push' },
+  // The second alternative proposes a remote's push settings for the same
+  // disposer (see git-push-settings.ts).
+  { re: new RegExp(`${TYPED_GIT_PROPOSAL['git-force-push']}|${PUSH_SETTING_PROPOSAL['git-force-push']}`, 'i'), signal: 'git-force-push' },
   // git branch-delete gates on force INTENT, not letter case. Force-deleting an
   // UNMERGED branch (real data loss) has many spellings, ALL verified in real
   // git: canonical `-D`, and any lowercase delete flag (`-d`/`--delete`) paired
@@ -1214,14 +1224,15 @@ const DANGEROUS: Pattern[] = [
   // shape is PROPOSED — wrapped (`"-d"`), interior (`-"d"`), clustered — and a
   // quoted `-m "…git branch --delete --force…"` message is disposed as prose.
   // `git branch` with no flag (a plain listing/create) does not propose.
-  { re: /\bgit\b[^|;&\n]*\b(?:branch\b[^|;&\n]*[-'"]|push\b[^|;&\n]*[-'":])/i, signal: 'git-delete-branch' },
+  // The second alternative proposes push settings, as above.
+  { re: new RegExp(`${TYPED_GIT_PROPOSAL['git-delete-branch']}|${PUSH_SETTING_PROPOSAL['git-delete-branch']}`, 'i'), signal: 'git-delete-branch' },
   // Verb-hiding shape: git whose SUBCOMMAND is a substitution/expansion
   // (`git $(getcmd) origin --delete`, `git $VERB -D x`, `git `cmd` --force`) —
   // no literal `branch`/`push` fires the proposer above, but a destructive flag
   // is present. Propose here; gitDeleteBranchInvoked fails closed (its
   // GIT_SUBCOMMAND_SUBSTITUTION / `$`-subcommand checks). A destructive flag is
   // required so a benign `git $(echo status)` / `git $CMD log` is untouched.
-  { re: /(?:^|[;&|(\n`]|\$\()\s*(?:sudo\s+)?git\s+(?:-\S+\s+)*(?:\$[({]|`|\$\w)[^;&|\n]*(?:--force\b|--delete\b|[\s'"]-[A-Za-z]*[DFf][A-Za-z]*\b|\s[+:]\S)/i, signal: 'git-delete-branch' },
+  { re: HIDDEN_GIT_VERB_RE, signal: 'git-delete-branch' },
   // The process verbs here are the SHELL commands, not a language's process API
   // (issue #165). `process.kill(process.pid, sig)` in a build script forwards a
   // signal to ITSELF, and `child.kill()` is a method call — neither stops
@@ -1632,18 +1643,20 @@ function commandPositions(tokens: readonly string[]): boolean[] {
 }
 
 /**
- * git's actual SUBCOMMAND and the args that follow it, or null. The subcommand
- * is the first token that is not a global option (or a global option's value),
- * so a revision/branch-name argument (`git diff branch -- -D`) is NOT mistaken
- * for the `branch` subcommand (#codex-P2).
+ * The place of git's actual SUBCOMMAND for a `git` whose next token is `k`, or
+ * -1, for every `k` in one pass. The subcommand is the first token that is not
+ * a global option (or a global option's value), so a revision/branch-name
+ * argument (`git diff branch -- -D`) is NOT mistaken for the `branch`
+ * subcommand (#codex-P2).
  */
-function gitSubcommandArgs(args: readonly string[]): { sub: string; rest: string[] } | null {
-  for (let k = 0; k < args.length; k++) {
-    const a = args[k];
-    if (!a.startsWith('-')) return { sub: a.toLowerCase(), rest: args.slice(k + 1) };
-    if (GIT_GLOBAL_VALUE_OPT.test(a)) k++;                 // step over the option's value
+function subcommandPlaces(tokens: readonly string[]): number[] {
+  const out: number[] = new Array(tokens.length + 2).fill(-1);
+  for (let k = tokens.length - 1; k >= 0; k--) {
+    const t = tokens[k];
+    if (!t.startsWith('-')) out[k] = k;
+    else out[k] = GIT_GLOBAL_VALUE_OPT.test(t) ? out[k + 2] : out[k + 1];   // step over the option's value
   }
-  return null;
+  return out;
 }
 
 /**
@@ -1745,32 +1758,39 @@ function collectExecutableBodies(text: string): string[] {
   return out;
 }
 
+/** `git` words at command position judged in one statement (`sudo -u git git …` has two). */
+const MAX_GIT_WORDS = 8;
+
 /**
  * Shared invocation walker for the git disposers (#195, #182). Both the
  * force-push rule and the branch/ref-delete rule PROPOSE on vocabulary; this
- * confirms a genuine `git <subcommand>` INVOCATION and hands (subcommand, args)
- * to `matcher`. One home for the command-position, subcommand-identification and
+ * confirms a genuine `git <subcommand>` INVOCATION and hands (subcommand, args,
+ * all words behind `git`) to `matcher`. One home for the command-position, subcommand-identification and
  * inline-shell recursion logic, so a fix lands for both rules at once.
  *
  * Tokenised (a quoted arg is one token, never a subcommand — kills the prose FP);
- * command-position aware via gitAtCommandPosition (keywords + wrappers, not
+ * command-position aware via commandPositions (keywords + wrappers, not
  * `echo … git …`); recurses into `bash -c '…'` stepping over value-taking options;
  * fails closed on `eval` and a `$`-hidden verb (returns true — keep the gate).
+ * `closed` is asked there, with 'words' for more `git` words than are judged: `noteGitSources`
+ * answers false to walk the whole text, and `gitSignalInvoked` does so for 'words' where it
+ * reads the typed words alone. Every other caller leaves it out.
  */
 function gitInvocationDisposer(
   text: string,
-  matcher: (sub: string, args: readonly string[]) => boolean,
+  matcher: (sub: string, args: readonly string[], words: readonly string[]) => boolean,
   depth = 0,
+  closed: (why?: 'words') => boolean = () => true,
 ): boolean {
   // A substitution occupying the SUBCOMMAND slot hides the verb the way `$GIT`
   // does — fail closed before the splitter breaks it apart (#codex-P1).
-  if (GIT_SUBCOMMAND_SUBSTITUTION.test(text)) return true;
+  if (GIT_SUBCOMMAND_SUBSTITUTION.test(text) && closed()) return true;
   // Recurse into bodies the shell will execute, then walk the OUTER statement
   // intact. Tearing `$(…)` out of `git -C "$(pwd)" branch -D` used to leave a
   // verb-less fragment; the disposer returned false and the signal was stripped.
   if (depth < MAX_INLINE_RECURSION) {
     for (const body of collectExecutableBodies(text)) {
-      if (body && gitInvocationDisposer(body, matcher, depth + 1)) return true;
+      if (body && gitInvocationDisposer(body, matcher, depth + 1, closed)) return true;
     }
   }
   // disposerStatements, NOT the blunt splitCommandStatements: a `;`/`&`/`|`
@@ -1791,7 +1811,7 @@ function gitInvocationDisposer(
   // dangerous `git push $(rm -rf /)` is caught by the rm detector.
   for (const stmt of disposerStatements(text)) {
     if (!/\bgit\b/i.test(stmt)) continue;
-    if (/\beval\b/.test(stmt)) return true;                         // reconstitutes a command → keep the gate
+    if (/\beval\b/.test(stmt) && closed()) return true;             // reconstitutes a command → keep the gate
     const tokens = tokeniseStatement(stmt);
     // Recurse into an inline shell program (`bash -c '…'`), stepping over any
     // value-taking option so the `-c` is still reached (`bash -O extglob -c …`).
@@ -1801,7 +1821,7 @@ function gitInvocationDisposer(
         if (!/^(?:bash|sh|zsh|ksh|dash|ash)$/.test(b)) continue;
         for (let j = i + 1; j < tokens.length; j++) {
           if (isInlineProgramFlag(b, tokens[j])) {
-            if (gitInvocationDisposer(tokens[j + 1] ?? '', matcher, depth + 1)) return true;
+            if (gitInvocationDisposer(tokens[j + 1] ?? '', matcher, depth + 1, closed)) return true;
             break;
           }
           if (BASH_VALUE_OPTION.test(tokens[j])) { j++; continue; }  // step over its value
@@ -1809,40 +1829,102 @@ function gitInvocationDisposer(
         }
       }
     }
+    let all: string[] | undefined;
+    const redirections = new Map<number, boolean>();   // places in `all`
+    let [gits, seen, at] = [0, 0, 0];   // `git` words judged; words of `tokens` and of `all` passed
+    const command = commandPositions(tokens);
+    const subs = subcommandPlaces(tokens);
+    const later = new Set<string>();    // subcommands behind the `git` words past MAX_GIT_WORDS
     for (let i = 0; i < tokens.length; i++) {
       // A command-position token that is itself an expansion (`$GIT push -f`,
       // `sudo $GIT …`) hides the verb — fail closed (#195 "a variable hides the
       // verb"). A `$` in an ARGUMENT position (`git push origin $BRANCH`) does
       // not reach this and is not gated.
-      if (tokens[i].startsWith('$') && gitAtCommandPosition(tokens, i)) return true;
+      if (!command[i]) break;
+      if (tokens[i].startsWith('$') && closed()) return true;
       if (commandBaseName(tokens[i]).toLowerCase() !== 'git') continue;
-      if (!gitAtCommandPosition(tokens, i)) continue;
-      const sc = gitSubcommandArgs(tokens.slice(i + 1));
+      const place = subs[i + 1]!;
       // `git --version` (flags, no subcommand) is not a delete/force — keep
       // scanning. A command-position `git` we cannot parse that still carries a
       // substitution is the torn-argv shape: fail closed rather than strip.
-      if (!sc) {
-        if (stmt.includes('$') || stmt.includes('`')) return true;
+      if (place < 0) {
+        if (/[$`]/.test(stmt) && closed()) return true;
+        break;   // no later word is a subcommand either
+      }
+      const sub = tokens[place]!.toLowerCase();
+      if (sub.includes('$') && closed()) return true;   // `git $SUB …` — the subcommand itself is an expansion
+      // More `git` words that may each be the command than any call needs: keep the gate.
+      if (++gits > MAX_GIT_WORDS) {
+        if (closed('words')) return true;
+        // The first push and the first branch have all words of the later ones behind them.
+        if ((sub !== 'push' && sub !== 'branch') || later.has(sub)) continue;
+        later.add(sub);
+        if (matcher(sub, tokens.slice(place + 1), [])) return true;
         continue;
       }
-      if (sc.sub.includes('$')) return true;   // `git $SUB …` — the subcommand itself is an expansion
-      if (matcher(sc.sub, sc.rest)) return true;
+      // All words behind this `git`, empty ones too: the matcher counts places.
+      all ??= wordsAndRedirections(stmt, redirections);
+      for (; seen <= i; at++) if (all[at]) seen++;
+      if (matcher(sub, tokens.slice(place + 1), wordsFrom(all, at, redirections))) return true;
     }
   }
   return false;
 }
 
+/** The words from `start` on, without the redirections and their targets. */
+function wordsFrom(words: readonly string[], start: number, redirections: ReadonlyMap<number, boolean>): string[] {
+  const out: string[] = [];
+  for (let i = start; i < words.length; i++) {
+    const targetIsNext = redirections.get(i);
+    if (targetIsNext === undefined) out.push(words[i]!);
+    else if (targetIsNext) i++;
+  }
+  return out;
+}
+
 /**
- * True when a statement genuinely invokes `git push` with a force token.
+ * True when a statement genuinely invokes `git push` with a force token, a
+ * mirror or a lease, or makes a push setting with that effect (see
+ * git-push-settings.ts).
  * Fail-closed on `eval`/`$` (see gitInvocationDisposer).
  */
 function gitForcePushInvoked(text: string, depth = 0): boolean {
-  return gitInvocationDisposer(
-    text,
-    (sub, args) => sub === 'push'
-      && args.some(a => GIT_FORCE_FLAG.test(a) || (a.startsWith('+') && a.length > 1)),
-    depth,
-  );
+  return gitSignalInvoked(text, 'git-force-push', typedForcePush, depth);
+}
+
+/**
+ * How git calls are read while a call is judged. With `typedOnly` a push signal
+ * comes only from the words typed in a push or a branch delete, or from text the
+ * walker can't read, else from the options and settings that
+ * git-push-settings.ts reads too. `more` is set when
+ * those may have raised something that the typed words alone don't.
+ */
+let gitReading: { typedOnly: boolean; more: boolean } | null = null;
+
+const SETTING_ROWS: Readonly<Record<GitPushSignal, RegExp>> = {
+  'git-force-push': new RegExp(PUSH_SETTING_PROPOSAL['git-force-push'], 'i'),
+  'git-delete-branch': new RegExp(PUSH_SETTING_PROPOSAL['git-delete-branch'], 'i'),
+};
+
+/** Is `signal` raised in a text that one of its rows proposes? */
+function gitSignalInvoked(text: string, signal: GitPushSignal, typed: (sub: string, args: readonly string[]) => boolean, depth: number): boolean {
+  const byTypedWords = (): boolean => gitInvocationDisposer(text, typed, depth, why => why !== 'words');
+  if (gitReading?.typedOnly) return byTypedWords();
+  noteGitSources(text, signal);
+  const raised = gitInvocationDisposer(text, (sub, args, words) => typed(sub, args) || raisedByPushSettings(words, signal), depth);
+  if (raised && gitReading && !gitReading.more) gitReading.more = SETTING_ROWS[signal].test(text) || !byTypedWords();
+  return raised;
+}
+
+/** Note a push setting in a text that is matched with the rows, also one that is only data there:
+ *  one match can hold a setting and a typed push. */
+function noteSettingRows(text: string): void {
+  if (gitReading && !gitReading.more) gitReading.more = Object.values(SETTING_ROWS).some(row => row.test(text));
+}
+
+/** A push with a force flag or a `+` refspec typed in it. */
+function typedForcePush(sub: string, args: readonly string[]): boolean {
+  return sub === 'push' && args.some(a => GIT_FORCE_FLAG.test(a) || (a.startsWith('+') && a.length > 1));
 }
 
 const PACKAGE_INSTALLERS = /^(?:npm|yarn|pnpm|bun|pip\d?|pipx|gem|cargo|apt|apt-get|yum|dnf|brew)$/i;
@@ -2807,8 +2889,9 @@ const GIT_BRANCH_FORCE_FLAG = /^-[A-Za-z]*f[A-Za-z]*$/;     // -f, -df, -fd
  *     (`-d`/`--delete`) paired with a force flag (`-f`/`--force`), separated or
  *     clustered (`-df`/`-fd`). A bare `-d`/`--delete` (no force) deletes only a
  *     MERGED branch — git refuses it otherwise — so it is NOT confirmed here.
- *   - `git push` remote-branch delete — `--delete`, or a `:`-prefixed
- *     (empty-source) refspec (`git push origin :main`).
+ *   - `git push` remote-branch delete — `--delete`, `-d` or `--prune`, in full,
+ *     abbreviated or grouped, or a `:`-prefixed (empty-source) refspec (`git
+ *     push origin :main`), typed or as a push setting (see git-push-settings.ts).
  *
  * The disposer for `git-delete-branch`, same shape and reasoning as
  * gitForcePushInvoked (#195): the regex proposes on vocabulary, this confirms an
@@ -2819,22 +2902,76 @@ const GIT_BRANCH_FORCE_FLAG = /^-[A-Za-z]*f[A-Za-z]*$/;     // -f, -df, -fd
  * `bash -c '…'`, fails closed on `eval`/`$`.
  */
 function gitDeleteBranchInvoked(text: string, depth = 0): boolean {
-  return gitInvocationDisposer(
-    text,
-    (sub, args) => {
-      if (sub === 'branch') {
-        const hasCanon = args.some(a => GIT_BRANCH_CANON_DELETE.test(a));
-        const hasDelete = args.some(a => a === '--delete' || GIT_BRANCH_DELETE_FLAG.test(a));
-        const hasForce = args.some(a => a === '--force' || GIT_BRANCH_FORCE_FLAG.test(a));
-        return hasCanon || (hasDelete && hasForce);
-      }
-      if (sub === 'push') {
-        return args.some(a => a === '--delete' || (a.startsWith(':') && a.length > 1));
-      }
-      return false;
-    },
-    depth,
-  );
+  return gitSignalInvoked(text, 'git-delete-branch', typedBranchDelete, depth);
+}
+
+/** A branch delete with force, or a push with `--delete` or a `:` refspec typed in it. */
+function typedBranchDelete(sub: string, args: readonly string[]): boolean {
+  if (sub === 'branch') {
+    const hasCanon = args.some(a => GIT_BRANCH_CANON_DELETE.test(a));
+    const hasDelete = args.some(a => a === '--delete' || GIT_BRANCH_DELETE_FLAG.test(a));
+    const hasForce = args.some(a => a === '--force' || GIT_BRANCH_FORCE_FLAG.test(a));
+    return hasCanon || (hasDelete && hasForce);
+  }
+  if (sub === 'push') {
+    return args.some(a => a === '--delete' || (a.startsWith(':') && a.length > 1));
+  }
+  return false;
+}
+
+/**
+ * What raised a git signal in a call: words typed in a push or a branch
+ * delete, an option or a setting of a push (`-c` in front of it), text the
+ * walker can't read, or a written push setting. Of several, the one that comes
+ * first in this order counts, wherever it stands in the call.
+ */
+export type GitSignalSource = 'typed' | 'push' | 'unread' | 'setting';
+const GIT_SIGNAL_SOURCES: readonly GitSignalSource[] = ['typed', 'push', 'unread', 'setting'];
+
+/** Filled while `judgeWithGitSources` runs, null at any other time. The verdict never reads it. */
+let gitSources: { found: Record<GitPushSignal, Set<GitSignalSource>>; effects: Set<GitPushEffect | undefined> } | null = null;
+
+/** Note what raises `signal` in a text its disposer is asked about. It decides nothing. */
+function noteGitSources(text: string, signal: GitPushSignal): void {
+  if (!gitSources) return;
+  const found = gitSources.found[signal];
+  const effects = gitSources.effects;
+  let typed = false;
+  gitInvocationDisposer(text, (sub, args, words) => {
+    typed ||= signal === 'git-force-push' ? typedForcePush(sub, args) : typedBranchDelete(sub, args);
+    for (const s of gitPushSettings(words)) {
+      if (s.written) effects.add(s.effect);
+      if (s.signal === signal) found.add(s.written ? 'setting' : 'push');
+    }
+    return false;
+  }, 0, (why) => {
+    found.add('unread');
+    if (why !== 'words') typed = true;   // what hides a setting here hides a typed word as well
+    return false;
+  });
+  if (typed && (new RegExp(TYPED_GIT_PROPOSAL[signal], 'i').test(text) || (signal === 'git-delete-branch' && HIDDEN_GIT_VERB_RE.test(text)))) found.add('typed');
+}
+
+/**
+ * The verdict on a call, with what raised its git signals and the effect of
+ * the push settings it writes. For the approval card. A signal that has no
+ * source came from text that isn't in the call, such as a script it runs.
+ */
+export function judgeWithGitSources(toolName: string, args: Record<string, unknown>): {
+  verdict: ToolGuardVerdict;
+  sources: Partial<Record<GitPushSignal, GitSignalSource>>;
+  effect: GitPushEffect | undefined;
+} {
+  const outer = gitSources;
+  const mine = { found: { 'git-force-push': new Set<GitSignalSource>(), 'git-delete-branch': new Set<GitSignalSource>() }, effects: new Set<GitPushEffect | undefined>() };
+  gitSources = mine;
+  try {
+    const verdict = evaluateToolCall(toolName, args);
+    const first = (signal: GitPushSignal) => GIT_SIGNAL_SOURCES.find(s => mine.found[signal].has(s));
+    return { verdict, sources: { 'git-force-push': first('git-force-push'), 'git-delete-branch': first('git-delete-branch') }, effect: jointEffect(mine.effects) };
+  } finally {
+    gitSources = outer;
+  }
 }
 
 // ── Read-only firewall inspection (issue #193) ───────────────────────────────
@@ -4653,6 +4790,12 @@ for (const spec of ROW_FINDER_SPECS) {
 }
 
 for (const p of [...CATASTROPHIC, ...DANGEROUS, ...SENSITIVE]) attachAssignedRow(p.re);
+
+const isGitPushSignal = (signal: string): signal is GitPushSignal => Object.hasOwn(TYPED_GIT_PROPOSAL, signal);
+/** DANGEROUS without what proposes a push setting. */
+const TYPED_DANGEROUS: Pattern[] = DANGEROUS.map(p => (isGitPushSignal(p.signal) && p.re !== HIDDEN_GIT_VERB_RE
+  ? { re: new RegExp(TYPED_GIT_PROPOSAL[p.signal], 'i'), signal: p.signal } : p));
+const dangerousRows = (): Pattern[] => (gitReading?.typedOnly ? TYPED_DANGEROUS : DANGEROUS);
 
 function firstMatch(patterns: Pattern[], text: string): string | null {
   for (const p of patterns) {
@@ -8694,8 +8837,14 @@ export function splitCommandStatements(text: string): string[] {
  * this runs on every tool call, on strings up to OVERSIZED_COMMAND_LENGTH.
  */
 export function tokeniseStatement(stmt: string): string[] {
+  return quotedWords(stmt).filter(Boolean);
+}
+
+/** The words of tokeniseStatement, with the empty ones (`''`, `""`) in their places. */
+function quotedWords(stmt: string): string[] {
   const out: string[] = [];
   let cur = '';
+  let quoted = false;
   let quote: string | null = null;
   for (let i = 0; i < stmt.length; i++) {
     const c = stmt[i];
@@ -8705,11 +8854,52 @@ export function tokeniseStatement(stmt: string): string[] {
       else cur += c;
       continue;
     }
-    if (c === '"' || c === "'") { quote = c; continue; }
-    if (c === ' ' || c === '\t') { if (cur) { out.push(cur); cur = ''; } continue; }
+    if (c === '"' || c === "'") { quote = c; quoted = true; continue; }
+    if (c === ' ' || c === '\t') { if (cur || quoted) { out.push(cur); cur = ''; quoted = false; } continue; }
     cur += c;
   }
-  if (cur) out.push(cur);
+  if (cur || quoted) out.push(cur);
+  return out;
+}
+
+/**
+ * The words of quotedWords. `redirections` gets the place of each redirection outside
+ * quotes and substitutions, with true when its target is the next word.
+ */
+function wordsAndRedirections(stmt: string, redirections: Map<number, boolean>): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let quoted = false;
+  let quote: string | null = null;
+  let redirection = false;
+  let depth = 0;       // of `$(`
+  let ticks = false;
+  const endWord = (): void => {
+    if (!cur && !quoted) return;
+    if (redirection) redirections.set(out.length, !quoted && /^\d*[<>]{1,3}-?$/.test(cur));
+    out.push(cur);
+    cur = '';
+    quoted = redirection = false;
+  };
+  for (let i = 0; i < stmt.length; i++) {
+    const c = stmt[i];
+    if (c === '\\' && quote !== "'" && i + 1 < stmt.length) { cur += stmt[++i]; continue; }
+    if (quote !== "'") {
+      if (c === '`') ticks = !ticks;
+      else if (c === '(' && (depth > 0 || stmt[i - 1] === '$')) depth++;
+      else if (c === ')' && depth > 0) depth--;
+      else if ((c === '<' || c === '>') && !redirection && !quoted && depth === 0 && !ticks && stmt[i + 1] !== '(') redirection = cur.length < 10 && /^\d*$/.test(cur);
+    }
+    if (quote) {
+      if (c === quote) quote = null;
+      else cur += c;
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; quoted = true; continue; }
+    if (c === ' ' || c === '\t') { endWord(); continue; }
+    cur += c;
+  }
+  endWord();
   return out;
 }
 
@@ -11596,7 +11786,7 @@ function scanWriteContentPayload(content: string, path?: string): {
     }
     // A catastrophic hit already decides the verdict — skip the dangerous pass.
     if (catastrophic.length > 0) return true;
-    for (const m of matchSpans(DANGEROUS, text)) {
+    for (const m of matchSpans(dangerousRows(), text)) {
       if (m.signal === 'file-delete' && deleteTargetsAreWorkspaceConfined(text)) continue;
       if (m.signal === 'git-force-push' && !gitForcePushInvoked(text)) continue;
       if (m.signal === 'git-delete-branch' && !gitDeleteBranchInvoked(text)) continue;
@@ -12270,6 +12460,106 @@ function mergeReadings(line: ToolGuardVerdict, quoted: ToolGuardVerdict): ToolGu
   };
 }
 
+/**
+ * The verdict of `judge`. When push options or settings may have raised a name
+ * that the typed words alone don't, the call is judged once more on the typed
+ * words and the same script texts. If that verdict holds the call it is the
+ * answer, and the names only the first one has go on the record
+ * (`extraSignals`). If it allows the call, the first verdict is the answer. If
+ * it fails, the call at least asks.
+ */
+function withTypedNames(options: ToolGuardOptions | undefined, judge: (options: ToolGuardOptions | undefined) => ToolGuardVerdict): ToolGuardVerdict {
+  const outer = gitReading;
+  const reading = { typedOnly: false, more: false };
+  const { shared, again } = answersKept(options);
+  try {
+    gitReading = reading;
+    const full = judge(shared);
+    if (!reading.more) return full;
+    let typed: ToolGuardVerdict;
+    try {
+      gitReading = { typedOnly: true, more: false };
+      again();
+      typed = judge(shared);
+    } catch {
+      return full.decision === 'block' ? full : heldForTime(withoutPushSignals(full));
+    }
+    // A block is never released: it stands also when the second verdict asks.
+    if (typed.decision === 'allow' || (full.decision === 'block' && typed.decision !== 'block')) return full;
+    return full.decision === 'allow' ? typed : withNamesOnRecord(typed, full);
+  } finally {
+    gitReading = outer;
+  }
+}
+
+/** `options` whose callbacks repeat their answers once `again` is called, and are asked only for
+ *  what they were not asked before. Text answers are repeated in order; a review keeps one
+ *  answer per path and text. */
+function answersKept(options: ToolGuardOptions | undefined): { shared: ToolGuardOptions | undefined; again: () => void } {
+  const resolve = options?.resolveScriptSource;
+  const reviewed = options?.isReviewedScript;
+  const texts = new Map<string, Array<() => string | null>>();
+  const reviews = new Map<string, Map<string, () => boolean>>();
+  let repeat = false;
+  const shared: ToolGuardOptions = { ...options };
+  if (typeof resolve === 'function') {
+    shared.resolveScriptSource = (path) => {
+      const known = texts.get(path) ?? [];
+      if (repeat && known.length > 0) return (known.length > 1 ? known.shift()! : known[0]!)();
+      texts.set(path, known);
+      try {
+        const text = resolve(path);
+        known.push(() => text);
+        return text;
+      } catch (error) {
+        known.push(() => { throw error; });
+        throw error;
+      }
+    };
+  }
+  if (typeof reviewed === 'function') {
+    shared.isReviewedScript = (path, text) => {
+      const known = reviews.get(path) ?? new Map<string, () => boolean>();
+      if (repeat && known.has(text)) return known.get(text)!();
+      reviews.set(path, known);
+      try {
+        const answer = reviewed(path, text);
+        known.set(text, () => answer);
+        return answer;
+      } catch (error) {
+        known.set(text, () => { throw error; });
+        throw error;
+      }
+    };
+  }
+  return { shared: options && shared, again: () => { repeat = true; } };
+}
+
+/** `typed` with the names only `full` has on the record, and the higher severity of both. */
+function withNamesOnRecord(typed: ToolGuardVerdict, full: ToolGuardVerdict): ToolGuardVerdict {
+  const known = [...typed.signals, ...(typed.extraSignals ?? [])];
+  const added = [...new Set([...full.signals, ...(full.extraSignals ?? [])])].filter(s => !known.includes(s));
+  const out: ToolGuardVerdict = { ...typed, severity: SEVERITY_RANK[full.severity] > SEVERITY_RANK[typed.severity] ? full.severity : typed.severity };
+  // The call is not held for its persistence alone.
+  if (!full.persistenceLift) delete out.persistenceLift;
+  if (added.length === 0) return out;
+  return {
+    ...withRows(out, added, full.matches, 'found in this command'),
+    reason: `${typed.reason} [also: ${added.join(', ')}]`,
+    extraSignals: [...new Set([...(typed.extraSignals ?? []), ...added])].sort(),
+  };
+}
+
+/** `v` with its push signals on the record only. */
+function withoutPushSignals(v: ToolGuardVerdict): ToolGuardVerdict {
+  const moved = v.signals.filter(isGitPushSignal);
+  const signals = v.signals.filter(s => !isGitPushSignal(s));
+  if (moved.length === 0) return v;
+  return withRows({
+    ...v, signals, action: dangerActionFor(signals, v.family), extraSignals: [...new Set([...(v.extraSignals ?? []), ...moved])].sort(),
+  }, moved, v.matches, 'found in this command');
+}
+
 export function evaluateToolCall(
   toolName: string,
   args: Record<string, unknown> = {},
@@ -12277,7 +12567,8 @@ export function evaluateToolCall(
   options?: ToolGuardOptions,
   skipSchema = false,
 ): ToolGuardVerdict {
-  let v = inBothOrders(toolName, args, options, (a, o, order) => judgeInOneOrder(toolName, a, config, o, skipSchema, order));
+  let v = withTypedNames(options, shared =>
+    inBothOrders(toolName, args, shared, (a, o, order) => judgeInOneOrder(toolName, a, config, o, skipSchema, order)));
   // A rescan pass: no drift observation. It is intentionally unobserved: it skips
   // `withShadowEffects`, so its verdict carries no shadow record (absent = not
   // observed, #1065).
@@ -14600,7 +14891,8 @@ function evaluateToolCallCore(
   // Demoted, not dropped: the signals are surfaced at the sensitive tier below
   // so the match stays auditable instead of vanishing.
   checkTime();
-  const dangerClassified = matchSpansClassified(DANGEROUS, scanSurface, regions);
+  const dangerClassified = matchSpansClassified(dangerousRows(), scanSurface, regions);
+  noteSettingRows(scanSurface);
   const dangerPayloadOnly = dangerClassified.filter(m => m.tier === 'payload');
   const dangerMatches = [...catastrophicPayload, ...dangerClassified.filter(m => m.tier === 'executed')]
     // #170: same target-not-verb principle as the catastrophic tier. A delete
