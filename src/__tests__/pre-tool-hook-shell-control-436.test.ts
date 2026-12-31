@@ -27,6 +27,7 @@ interface RetryStore {
     id: string;
     hash: string;
     tool: string;
+    actionIds: string[];
     grant?: { consumedAt?: number };
     claim?: unknown;
   }>;
@@ -211,7 +212,7 @@ describe('#436 — shell control through the real Claude Code hook', () => {
     const bad = { bash_id: 'bash_1', evil_payload: 'x' };
     expect(runHook(bad, { tool: 'BashOutput' }).decision).toBe('deny');
     const row = store()!.rows[0];
-    const granted = grantRetry({ id: row.id }, { isInteractive: true }, { home });
+    const granted = grantRetry({ id: row.id, actionId: row.actionIds[row.actionIds.length - 1] }, { isInteractive: true }, { home });
     expect(granted.ok).toBe(true);
 
     const retried = runHook(bad, { tool: 'BashOutput' });

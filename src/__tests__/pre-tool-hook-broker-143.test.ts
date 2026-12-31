@@ -332,11 +332,11 @@ describe('#143 — the approval broker through the real Claude Code hook', () =>
 
     // The operator says yes in their own terminal. The AI serves the human; it
     // does not get a second opinion on a decision the human already made.
-    const { approveRequest, recordPending, hashToolCall } = await import(
+    const { approveRequest, recordPending, approvalHash } = await import(
       join(repoRoot, 'dist', 'defence', 'iron-dome', 'action-approvals.js')
     );
     recordPending({ tool: 'Bash', input: IRREVERSIBLE, summary: 'sudo', signals: ['privilege-escalation'] }, { home });
-    const hash = hashToolCall('Bash', IRREVERSIBLE).slice(0, 12);
+    const hash = approvalHash('Bash', IRREVERSIBLE).slice(0, 12);
     expect(approveRequest(hash, { home }).ok).toBe(true);
 
     expect(runHook(IRREVERSIBLE).decision).toBeUndefined();
