@@ -1,12 +1,15 @@
 /** The body parser of the Action Guard route. Every command here is made up and only judged. */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from '@jest/globals';
 import { request } from 'node:http';
+import { EventEmitter } from 'node:events';
 import { connect, type Socket } from 'node:net';
 import { gzipSync } from 'node:zlib';
-import { CallFieldReader, PARSED_LIMIT_BYTES, READ_LIMIT_BYTES, READ_LIMIT_MS, type CallFields } from '../action-guard-request.js';
+import type { NextFunction, Request, Response } from 'express';
+import { evaluateToolCall } from '../../defence/iron-dome/tool-action-guard.js';
+import { CallFieldReader, PARSED_LIMIT_BYTES, READ_LIMIT_BYTES, READ_LIMIT_MS, readActionGuardRequest, type CallFields } from '../action-guard-request.js';
 import { isLateBlock, SELECTED_FIELDS_LIMIT, selectedText } from '../action-guard-refusals.js';
-import { ANSWER_LIMIT_MS, type ActionGuardCall, type ActionGuardWorkers } from '../action-guard-workers.js';
-import { needBuild, PLAIN_CALL, REASON, ROUTE, run, SAMPLE_COMMAND, SAMPLE_PATH, sendCalls, startRoute, until, type SentCall } from './support/action-guard.js';
+import { ActionGuardWorkers, ANSWER_LIMIT_MS, type ActionGuardCall } from '../action-guard-workers.js';
+import { allReady, needBuild, PLAIN_CALL, REASON, ROUTE, run, SAMPLE_COMMAND, SAMPLE_PATH, sendCalls, startRoute, until, type SentCall } from './support/action-guard.js';
 import { startApi, TOKEN, type ApiServer } from './support/api-server.js';
 
 /** The time limit, and what a busy machine may add. */
@@ -253,6 +256,29 @@ describe('Action Guard route: the body', () => {
       }
     }, 30_000);
 
+    it('judges a request by its whole body', async () => {
+      const pool = new ActionGuardWorkers();
+      const route = await startRoute(pool);
+      try {
+        await allReady(pool);
+        const plain = fileCall(PARSED_LIMIT_BYTES);
+        const spare = SAMPLE_PATH.length - String(plain.args.path).length;
+        const calls: SentCall[] = [
+          plain,
+          { tool: 'write_file', args: { content: String(plain.args.content).slice(spare), path: SAMPLE_PATH } },
+        ];
+        for (const { tool, args } of calls) {
+          expect(Buffer.byteLength(JSON.stringify({ tool, args }))).toBe(PARSED_LIMIT_BYTES);
+          const { decision, signals, severity, family, action, reason } = evaluateToolCall(tool, args);
+          expect(await sendCalls(route.port, [{ tool, args }])).toEqual([
+            expect.objectContaining({ status: 200, decision, signals, severity, family, action, reason }),
+          ]);
+        }
+      } finally {
+        await route.stop();
+      }
+    }, 30_000);
+
     it.each([PARSED_LIMIT_BYTES + 1, 3 * PARSED_LIMIT_BYTES, 40 * PARSED_LIMIT_BYTES])('answers a request that is read in pieces (%#)', async (bytes) => {
       const before = api.log().length;
       const [answer] = await sendCalls(api.port, [fileCall(bytes)]);
@@ -267,6 +293,33 @@ describe('Action Guard route: the body', () => {
       expect(answer!.status).toBe(0);
       expect((await post(JSON.stringify(PLAIN_CALL))).body.decision).toBe('allow');
     }, 60_000);
+
+    it('closes the connection as soon as the read limit is passed', () => {
+      // A request without a network. No timer can run in between, so a pause of the machine does not count.
+      let closed = 0;
+      let handedOn = 0;
+      const req = Object.assign(new EventEmitter(), {
+        headers: { 'content-type': 'application/json' },
+        is: () => 'application/json',
+        socket: { destroy: () => { closed++; } },
+      });
+      const res = new EventEmitter();
+      readActionGuardRequest(req as unknown as Request, res as unknown as Response, (() => { handedOn++; }) as NextFunction);
+      try {
+        const piece = Buffer.alloc(PARSED_LIMIT_BYTES, 'a');
+        for (let sent = 0; sent < READ_LIMIT_BYTES; sent += piece.length) req.emit('data', piece);
+        expect(closed).toBe(0);
+        req.emit('data', Buffer.from('a'));
+        expect(closed).toBe(1);
+        // Nothing more is read, and the call goes no further.
+        expect(req.listenerCount('data')).toBe(0);
+        req.emit('end');
+        expect(handedOn).toBe(0);
+      } finally {
+        // Ends the timer for reading, also when an expectation fails.
+        res.emit('close');
+      }
+    }, 30_000);
 
     it('chooses the answer by the rows', async () => {
       const content = 'a'.repeat(PARSED_LIMIT_BYTES);
