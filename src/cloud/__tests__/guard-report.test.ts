@@ -7,13 +7,11 @@
  * the runtimes write them. Only fetch, the home and the process table are fake.
  * Nothing outside the temp directory is read or written, and nothing is sent.
  */
-import { execFileSync, spawnSync } from 'child_process';
+import * as childProcess from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { H, INSTANCE, LIVE, NOW, hermesHome, iso, otherInstance, processTable, reportBody, writeRaw, writeReport, PID, START } from '../../posture/__tests__/self-report-fixture.js';
-import { openclawBinaryOnDisk } from '../../setup/host-table.js';
 import type { GuardReport, GuardReportOptions } from '../guard-report.js';
 
 type Obj = Record<string, unknown>;
@@ -24,6 +22,22 @@ const PACKAGED_HERMES = path.resolve('plugins', 'hermes', 'shieldcortex');
 /** Planted in every file the readers open. None of it may reach a request. */
 const SECRET = 'PLANTED-do-not-send';
 
+/** Real child_process, with every synchronous start counted. */
+const started: string[] = [];
+const { execFileSync, spawnSync } = childProcess;
+const counted = {
+  ...childProcess,
+  execFileSync: ((...a: Parameters<typeof execFileSync>) => { started.push(String(a[0])); return execFileSync(...a); }) as typeof execFileSync,
+  execSync: ((...a: Parameters<typeof childProcess.execSync>) => { started.push(a[0]); return childProcess.execSync(...a); }) as typeof childProcess.execSync,
+  spawnSync: ((...a: Parameters<typeof spawnSync>) => { started.push(String(a[0])); return spawnSync(...a); }) as typeof spawnSync,
+};
+jest.unstable_mockModule('child_process', () => ({ ...counted, default: counted }));
+jest.unstable_mockModule('node:child_process', () => ({ ...counted, default: counted }));
+// Loaded after the mock: it brings in the readers.
+const { H, INSTANCE, LIVE, NOW, hermesHome, iso, otherInstance, processTable, reportBody, writeRaw, writeReport, PID, START } = await import('../../posture/__tests__/self-report-fixture.js');
+
+let openclawBinaryOnDisk: typeof import('../../setup/host-table.js').openclawBinaryOnDisk;
+let hookCommandResolves: typeof import('../../setup/hook-command-resolution.js').hookCommandResolves;
 let guard: typeof import('../guard-report.js');
 let config: typeof import('../config.js');
 let sync: typeof import('../sync.js');
@@ -37,6 +51,8 @@ const realFetch = globalThis.fetch;
 
 beforeAll(async () => {
   ({ PROTECTED_ROOT_ENV } = await import('../../defence/iron-dome/protected-root.js'));
+  ({ openclawBinaryOnDisk } = await import('../../setup/host-table.js'));
+  ({ hookCommandResolves } = await import('../../setup/hook-command-resolution.js'));
   config = await import('../config.js');
   sync = await import('../sync.js');
   guard = await import('../guard-report.js');
@@ -220,6 +236,25 @@ describe('Claude Code', () => {
     expect(states()).toEqual({ claude_code: 'unknown' });
   });
 
+  it('is unknown, not off, when the hook runs through a wrapper doctor does not recognise', () => {
+    claudeOn();
+    claudeSettings({}, { command: `bash -lc "${path.join(home, 'bin', 'shieldcortex')} hook pre-tool"` });
+    expect(states()).toEqual({ claude_code: 'unknown' });
+  });
+
+  it('is unknown with an old npx entry beside a good hook, and starts no process to look it up', () => {
+    claudeOn();
+    const good = `${path.join(home, 'bin', 'shieldcortex')} hook pre-tool`;
+    const entry = (command: string) => ({ matcher: '*', hooks: [{ type: 'command', command, timeout: 30 }] });
+    claudeSettings({ hooks: { PreToolUse: [entry(good), entry('npx shieldcortex hook pre-tool')] } });
+    started.length = 0;
+    expect(states()).toEqual({ claude_code: 'unknown' });
+    expect(started).toEqual([]);
+    // The counter does see the lookup when it is made.
+    hookCommandResolves('npx shieldcortex hook pre-tool');
+    expect(started).toEqual(['sh']);
+  });
+
   it('judges the version by the newest call: an older ended session does not count', () => {
     claudeOn();
     writeReport(configDir, perCall('c1111', NOW - 3_600_000, { plugin: { id: 'x', version: '9.8.6', hash: H('b') } }));
@@ -277,6 +312,18 @@ describe('OpenClaw', () => {
     openclawOn();
     openclawConfig(null);
     expect(states()).toEqual({ openclaw: 'unknown' });
+  });
+
+  it('is unknown, not off, when that gateway cannot be checked from here', () => {
+    openclawOn();
+    openclawConfig(null);
+    expect(states(build({ collect: { nowMs: NOW, deps: { ...LIVE, processStart: () => undefined } } }))).toEqual({ openclaw: 'unknown' });
+  });
+
+  it('is off when no plugin is connected and the gateway that reported one has ended', () => {
+    openclawOn();
+    openclawConfig(null);
+    expect(states(build({ collect: { nowMs: NOW, deps: processTable({}) } }))).toEqual({ openclaw: 'off' });
   });
 
   it.each<[string, () => void, string]>([
@@ -349,6 +396,78 @@ describe('Hermes', () => {
     expect(build(two)?.agents).toEqual([{ kind: 'hermes', guard: 'unknown' }]);
     second({ configured_posture: 'intentionally-off' });
     expect(build(two)?.agents).toEqual([{ kind: 'hermes', guard: 'off' }]);
+  });
+
+  describe('with a second profile on disk', () => {
+    const work = (name = 'work') => path.join(home, '.hermes', 'profiles', name);
+    const profile = (name = 'work') => write(path.join(work(name), 'config.yaml'), 'model: x\n');
+    const two = { collect: { nowMs: NOW, deps: processTable({ [PID]: START, 5555: '200' }) } };
+    const report = (name = 'work') => writeReport(configDir, hermesReport({ profile: name, instance: otherInstance(5555, '200') }));
+
+    it('is unknown when that profile has no plugin and no report', () => {
+      hermesOn();
+      profile();
+      expect(states(build(two))).toEqual({ hermes: 'unknown' });
+    });
+
+    it('is on when that profile also reports an enforcing, current guard', () => {
+      hermesOn();
+      profile();
+      report();
+      expect(states(build(two))).toEqual({ hermes: 'on' });
+    });
+
+    it('is unknown when only that profile reports and the main one does not', () => {
+      hermesOn();
+      profile();
+      fs.rmSync(path.join(configDir, 'posture'), { recursive: true });
+      report();
+      expect(states(build(two))).toEqual({ hermes: 'unknown' });
+    });
+
+    it('is unknown when the last report of that profile is from a process that ended', () => {
+      hermesOn();
+      profile();
+      report();
+      expect(states()).toEqual({ hermes: 'unknown' });
+    });
+
+    it('does not count a directory that is not a Hermes home', () => {
+      hermesOn();
+      write(path.join(work('notes'), 'readme.txt'), '');
+      write(path.join(home, '.hermes', 'profiles', 'file.txt'), '');
+      expect(states()).toEqual({ hermes: 'on' });
+    });
+
+    it.each<[string, () => void]>([
+      ['has a name no report can carry', () => profile('my profile')],
+      ['shares its report name with another', () => { profile('Work'); profile('work'); report(); }],
+    ])('is unknown when that profile %s', (_label, change) => {
+      hermesOn();
+      change();
+      expect(states(build(two))).toEqual({ hermes: 'unknown' });
+    });
+
+    it.each<[string, () => string]>([
+      ['the profiles directory', () => path.join(home, '.hermes', 'profiles')],
+      ['one profile', () => work()],
+    ])('is unknown when %s cannot be listed', (_label, dir) => {
+      hermesOn();
+      profile();
+      report();
+      const real = fs.readdirSync;
+      jest.spyOn(fs, 'readdirSync').mockImplementation(((p: fs.PathLike, o: never) => {
+        if (p === dir()) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+        return real(p, o);
+      }) as unknown as typeof fs.readdirSync);
+      expect(states(build(two))).toEqual({ hermes: 'unknown' });
+    });
+
+    it('is unknown when HERMES_HOME points somewhere else', () => {
+      hermesOn();
+      process.env.HERMES_HOME = path.join(tmp, 'elsewhere');
+      expect(states()).toEqual({ hermes: 'unknown' });
+    });
   });
 
   const python = spawnSync('python3', ['--version']).status === 0 ? it : it.skip;

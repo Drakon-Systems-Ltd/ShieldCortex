@@ -35,6 +35,7 @@ import {
 import { readInstalledRealtimePluginVersion } from '../integrations/openclaw-plugin-state.js';
 import {
   GATE_RUNTIMES,
+  isValidProfileId,
   postureLevel,
   rollupRecords,
   summarisePosture,
@@ -43,8 +44,8 @@ import {
 } from '../posture/posture-record.js';
 import { hermesEnvironment, hermesPluginRoots, hintDirsInRoot, resolveHermesHome } from '../setup/hermes-plugins.js';
 import { hermesPluginCopyStale, hermesPluginSourceDir } from '../setup/hermes-refresh.js';
-import { hookCommandResolves, needsAbsolutePathRepair } from '../setup/hook-command-resolution.js';
-import { openclawBinaryOnDisk, scanHostTable, type HostId } from '../setup/host-table.js';
+import { hookCommandNamesPath, hookCommandResolves } from '../setup/hook-command-resolution.js';
+import { HERMES_AGENT_HOME_MARKERS, openclawBinaryOnDisk, scanHostTable, type HostId } from '../setup/host-table.js';
 import { checkedSettingsFile, claudeSettingsTarget, hooksSwitchedOff, inspectPreToolUseHooks, isGuardView } from '../setup/settings-hooks.js';
 
 export type GuardState = 'on' | 'off' | 'unknown';
@@ -137,7 +138,7 @@ const JUDGE: Record<GateRuntimeId, (r: Reading) => GuardState> = {
 // ── Claude Code ─────────────────────────────────────────────────────────────
 
 function judgeClaudeCode(r: Reading): GuardState {
-  const hook = claudeHook(r.home);
+  const hook = claudeHook(r.home, r.inputs.claudeWired);
   if (hook !== 'connected') return hook === 'none' ? 'off' : 'unknown';
   if (!r.configTrusted || !r.plane) return 'unknown';
   // The hook reads the config on every call, so the config decides `off`, not
@@ -152,8 +153,12 @@ function judgeClaudeCode(r: Reading): GuardState {
   return notOlder(newest?.plugin_identity?.version, r.packageVersion) ? 'on' : 'unknown';
 }
 
-/** Whether Claude Code runs the guard, by the readings behind doctor's Hooks row. */
-function claudeHook(home: string): 'connected' | 'none' | 'unsure' {
+/**
+ * Whether Claude Code runs the guard, by the readings behind doctor's Hooks row.
+ * `named` is doctor's looser posture reading: the settings mention ShieldCortex
+ * under PreToolUse at all.
+ */
+function claudeHook(home: string, named: boolean): 'connected' | 'none' | 'unsure' {
   let text: string;
   try {
     text = fs.readFileSync(checkedSettingsFile(claudeSettingsTarget(home)), 'utf-8');
@@ -165,11 +170,13 @@ function claudeHook(home: string): 'connected' | 'none' | 'unsure' {
   const switchedOff = hooksSwitchedOff(settings);
   if (switchedOff) return switchedOff.malformed ? 'unsure' : 'none';
   const views = inspectPreToolUseHooks(settings);
-  if (views.length === 0) return 'none';
+  // Named in a form that is not ours, such as a wrapper script: it may run.
+  if (views.length === 0) return named ? 'unsure' : 'none';
   if (!views.some(isGuardView)) return 'unsure';
-  // A bare command name can only be looked up by starting a shell, and setup
-  // writes the full path: not proven here.
-  return views.every((v) => !needsAbsolutePathRepair(v.command) && hookCommandResolves(v.command)) ? 'connected' : 'unsure';
+  // A command that names no path (`shieldcortex`, the old `npx shieldcortex`) can
+  // only be looked up by starting a shell, and setup writes the full path: not
+  // proven here.
+  return views.every((v) => hookCommandNamesPath(v.command) && hookCommandResolves(v.command)) ? 'connected' : 'unsure';
 }
 
 // ── OpenClaw ────────────────────────────────────────────────────────────────
@@ -179,8 +186,9 @@ function judgeOpenClaw(r: Reading): GuardState {
   if (oc.state !== 'ok' || r.openclawPath === null) return 'unknown';
   // Settings merged in from other files are not in what was read.
   if (JSON.stringify(oc.raw).includes('"$include"')) return 'unknown';
-  // No plugin entry. A gateway that still reports one has not restarted yet.
-  if (!r.plane) return r.records.some((x) => !x.stale && x.runtime_loaded.value === 'yes') ? 'unknown' : 'off';
+  // No plugin entry. A gateway that still reports one, or may, has not been
+  // shown to have restarted without it.
+  if (!r.plane) return r.records.every((x) => x.stale || x.runtime_loaded.value === 'unobserved' || x.runtime_loaded.value === 'no') ? 'off' : 'unknown';
   if (r.plane.dormant) return 'off';
   if (!r.configTrusted) return 'unknown';
   if (r.plane.posture === 'off') return 'off';
@@ -199,7 +207,47 @@ function judgeHermes(r: Reading): GuardState {
   const hash = r.hermesHash();
   const state = weakestProfile(r.records, (x) => hash !== null && x.runtime_loaded.plugin_identity?.hash === hash);
   if (state !== 'on') return state;
-  return r.plane?.posture === 'enforce' && hermesCopiesCurrent(r.home) ? 'on' : 'unknown';
+  return r.plane?.posture === 'enforce' && everyHermesHomeReports(r) && hermesCopiesCurrent(r.home) ? 'on' : 'unknown';
+}
+
+/**
+ * Every Hermes home on this computer, the main one and each profile, has a
+ * report that was judged. The collector only makes records for profiles that
+ * reported, so a profile without the guard is seen here or not at all. It need
+ * not hold its own copy: Hermes also loads plugins from the main home, and the
+ * report carries the hash of what it loaded. Throws when a directory cannot be
+ * read, which is `unknown`.
+ */
+function everyHermesHomeReports(r: Reading): boolean {
+  const main = path.join(r.home, '.hermes');
+  // The records and the host table are about ~/.hermes only.
+  if (resolveHermesHome(hermesEnvironment(r.home)) !== main) return false;
+  const profiles = path.join(main, 'profiles');
+  const ids = listed(profiles).filter((name) => isHermesHome(path.join(profiles, name))).map((name) => name.toLowerCase());
+  // The plugin reports a name outside this grammar as `default`.
+  if (!ids.every(isValidProfileId)) return false;
+  if (isHermesHome(main)) ids.push('default');
+  // Two homes that report under one name cannot be told apart.
+  if (new Set(ids).size !== ids.length) return false;
+  const judged = new Set(rollupRecords(r.records).map((x) => x.profile));
+  return ids.every((id) => judged.has(id));
+}
+
+/** The host table's markers, but `profiles` alone only holds other homes. */
+function isHermesHome(dir: string): boolean {
+  const names = listed(dir);
+  return HERMES_AGENT_HOME_MARKERS.some((m) => m !== 'profiles' && names.includes(m));
+}
+
+/** Names in `dir`; none when it is missing or not a directory. */
+function listed(dir: string): string[] {
+  try {
+    return fs.readdirSync(dir);
+  } catch (err) {
+    const { code } = err as NodeJS.ErrnoException;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return [];
+    throw err;
+  }
 }
 
 /** No plugin directory for any profile found, each one looked up and missing. */
