@@ -27,12 +27,17 @@ const SECRET = 'PLANTED-do-not-send';
 /** Real child_process, with every start counted. */
 const started: string[] = [];
 const readers: string[] = [];
+/** Runs in place of the report process when set. */
+let standIn: string | null = null;
 const { execFileSync, spawn, spawnSync } = childProcess;
 const counted = {
   ...childProcess,
   execFileSync: ((...a: Parameters<typeof execFileSync>) => { started.push(String(a[0])); return execFileSync(...a); }) as typeof execFileSync,
   execSync: ((...a: Parameters<typeof childProcess.execSync>) => { started.push(a[0]); return childProcess.execSync(...a); }) as typeof childProcess.execSync,
-  spawn: ((...a: Parameters<typeof spawn>) => { readers.push(path.basename(a[1][0])); return spawn(...a); }) as typeof spawn,
+  spawn: ((...a: Parameters<typeof spawn>) => {
+    readers.push(path.basename(a[1][0]));
+    return spawn(a[0], standIn ? [standIn] : a[1], a[2]);
+  }) as typeof spawn,
   spawnSync: ((...a: Parameters<typeof spawnSync>) => { started.push(String(a[0])); return spawnSync(...a); }) as typeof spawnSync,
 };
 jest.unstable_mockModule('child_process', () => ({ ...counted, default: counted }));
@@ -802,6 +807,39 @@ describe('sendHeartbeat', () => {
     expect(seen).toEqual([]);
     expect(readers).toEqual([]);
     expect(sent).toEqual([]);
+  });
+
+  describe('what the report process says is checked before it is sent', () => {
+    const says = async (message: unknown) => {
+      signedConfig(ENFORCE);
+      standIn = path.join(home, 'stand-in.mjs');
+      fs.writeFileSync(standIn, `process.send(${JSON.stringify(message)}, () => process.disconnect());`);
+      await beat();
+      expect(sent).toHaveLength(1);
+      return JSON.parse(sent[0].body) as Obj;
+    };
+    afterEach(() => { standIn = null; });
+    const agent = { kind: 'openclaw', guard: 'on' };
+
+    it('sends only the fields of a report', async () => {
+      const body = await says({ guard_version: '5.33.3', path: '/x', agents: [{ ...agent, profile: 'work' }] });
+      expect(Object.keys(body).sort()).toEqual([...DEVICE, 'agents', 'guard_version'].sort());
+      expect(body.agents).toEqual([agent]);
+    });
+
+    it.each([
+      ['no report', null],
+      ['text', 'on'],
+      ['no version', { agents: [agent] }],
+      ['a version that is not one', { guard_version: '/home/x', agents: [agent] }],
+      ['no list', { guard_version: '5.33.3', agents: agent }],
+      ['an unknown agent', { guard_version: '5.33.3', agents: [agent, { kind: 'other', guard: 'on' }] }],
+      ['an unknown word', { guard_version: '5.33.3', agents: [{ kind: 'openclaw', guard: 'yes' }] }],
+      ['an empty entry', { guard_version: '5.33.3', agents: [null] }],
+      ['one agent twice', { guard_version: '5.33.3', agents: [agent, { ...agent, guard: 'off' }] }],
+    ])('sends the old check-in for %s', async (_name, message) => {
+      expect(Object.keys(await says(message))).toEqual(DEVICE);
+    });
   });
 
   // A named pipe nobody writes to: the read of it never returns, like a file on

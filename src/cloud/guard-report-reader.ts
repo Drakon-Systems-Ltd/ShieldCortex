@@ -12,7 +12,8 @@ import { existsSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import type { GuardReport } from './guard-report.js';
+import { isGateRuntime } from '../posture/posture-record.js';
+import type { GuardReport, GuardState } from './guard-report.js';
 
 /** Well under the 8 s that flushPendingCloudSync waits. A normal report takes well under one. */
 const TIME_LIMIT_MS = 5_000;
@@ -49,7 +50,7 @@ export async function readGuardReport(): Promise<GuardReport | null> {
         child.unref();
         resolve(null);
       }, TIME_LIMIT_MS);
-      child.on('message', (made) => { report = made as GuardReport | null; });
+      child.on('message', (made) => { report = onlyTheReport(made); });
       // The report can arrive after `exit`, but not after `disconnect`.
       child.once('exit', () => {
         if (child.connected) child.once('disconnect', ended);
@@ -61,6 +62,25 @@ export async function readGuardReport(): Promise<GuardReport | null> {
   } catch {
     return null;
   }
+}
+
+const GUARD_STATES: readonly unknown[] = ['on', 'off', 'unknown'] satisfies GuardState[];
+
+/**
+ * The message made again from the fields of a report and nothing else, or null
+ * when it is not a report. What this returns is sent to Cloud.
+ */
+function onlyTheReport(made: unknown): GuardReport | null {
+  const { guard_version, agents } = (made ?? {}) as Record<string, unknown>;
+  // The child has already checked the version's form; this bounds what is sent.
+  if (typeof guard_version !== 'string' || !/^[0-9A-Za-z.-]{1,64}$/.test(guard_version) || !Array.isArray(agents)) return null;
+  const checked: GuardReport['agents'] = [];
+  for (const agent of agents as unknown[]) {
+    const { kind, guard } = (agent ?? {}) as Record<string, unknown>;
+    if (!isGateRuntime(kind) || !GUARD_STATES.includes(guard) || checked.some((a) => a.kind === kind)) return null;
+    checked.push({ kind, guard: guard as GuardState });
+  }
+  return { guard_version, agents: checked };
 }
 
 /** Beside this file when built; tests run the sources, so they use dist. */
