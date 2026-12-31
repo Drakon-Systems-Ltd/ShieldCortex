@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Action Guard reads a command over several lines as the shell joins it.** It judges the call as written and on its joined lines, and the stricter answer counts. Some calls may now need approval or be stopped. The offline checks of the Claude Code hook, the OpenClaw plugin and the Hermes plugin do the same. This is not full coverage. When a quoted text in such a call is held, put the text in a file.
+
 ## [5.33.0] - 2026-12-30
 
 Minor release on 5.32.7: with Action Guard on, more calls may need approval or be stopped than before. We recommend updating. This is not full coverage. No default changes, no configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default in Claude Code and OpenClaw; the installed Hermes plugin enforces by default, without a prompt.

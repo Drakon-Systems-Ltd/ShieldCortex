@@ -45,6 +45,7 @@ import { forEachWindow } from '../scan-windows.js';
 import { bodyIsAllDataRead } from './heredoc-data-read.js';
 import { FilesByPath, LEADS, readTrail, scriptFile, type FilePath, type HereDocument, type ShellItem, type ShellPlace, type ShellTrail, type TextSpan, type TrailAnswer } from './here-document-readers.js';
 import { addPiece, mayHoldLeadingRedirection, newNotes, newStatement, noteStatement, noteWord, withJoinedLines, withoutRedirections, withRedirectionsBehind, type BareText, type NotedPipeline, type NotedStatement, type NotedWord, type OtherLanguage, type Quote, type RedirectionReader, type WordPiece } from './redirection-order.js';
+import { lineJoins, type JoinedText, type LineJoins } from './line-joins.js';
 import { LOCAL_TEXT_RE, addressIsOutside } from './destination-host.js';
 import { APPEND_PART, ARRAY_PART, namesOutsideUrl, readSends, type SendStatement } from './send-destinations.js';
 import { credentialEgressForCommand, shadowEffectsForCommand, type ReadingWork, type ShadowEffectsObservation } from './command-model/effects.js';
@@ -5079,13 +5080,16 @@ function pyImportsAreDocSafe(code: string): boolean {
  * turns a fullwidth or small reverse solidus into `\`, but Python rejects
  * those outside a string. A space is a starter, so it never lengthens a run
  * of combining marks. One forward splice: linear.
+ *
+ * With `cuts`, the joins inside string literals, those go without a space.
  */
-function pyLogicalLines(code: string, gaps: readonly number[]): string {
-  if (gaps.length === 0) return code;
+function pyLogicalLines(code: string, gaps: readonly number[], cuts: readonly number[] = []): string {
+  if (gaps.length + cuts.length === 0) return code;
   const parts: string[] = [];
+  const inString = new Set(cuts);
   let cursor = 0;
-  for (const at of gaps) {
-    parts.push(code.slice(cursor, at), ' ');
+  for (const at of cuts.length === 0 ? gaps : [...gaps, ...cuts].sort((a, b) => a - b)) {
+    parts.push(code.slice(cursor, at), inString.has(at) ? '' : ' ');
     cursor = at + 1 + (code[at] === '\\' ? pyLineBreakLength(code, at + 1) : 0);
   }
   parts.push(code.slice(cursor));
@@ -5114,8 +5118,10 @@ const FORMAT_SPEC = -1;
  * one in a format spec: a `:` outside any bracket of the expression (`:=`
  * included, which Python reads as a spec starting `=`) begins literal text,
  * where only a nested `{…}` is code again and `}` ends the field.
+ * `cuts` receives the offset of each `\` in front of a line break in a string literal
+ * that isn't raw: Python takes both away there.
  */
-function pythonStandaloneDocstrings(src: string, gaps: number[]): Array<[number, number]> | null {
+function pythonStandaloneDocstrings(src: string, gaps: number[], cuts: number[] = []): Array<[number, number]> | null {
   const found: Array<[number, number]> = [];
   const n = src.length;
   let depth = 0;
@@ -5168,7 +5174,11 @@ function pythonStandaloneDocstrings(src: string, gaps: number[]): Array<[number,
         k++;
         continue;
       }
-      if (ch === '\\') { k += 1 + (pyLineBreakLength(src, k + 1) || 1); continue; }
+      if (ch === '\\') {
+        const skip = pyLineBreakLength(src, k + 1);
+        if (skip && !prefix.includes('r')) cuts.push(k);
+        k += 1 + (skip || 1); continue;
+      }
       if (!triple && (ch === '\n' || ch === '\r')) return null;
       if (fmt && ch === '{') { if (src[k + 1] === '{') { k += 2; continue; } fields.push(0); k++; continue; }
       if (src.startsWith(delim, k)) { close = k; break; }
@@ -5200,32 +5210,39 @@ function pyLineBreakLength(src: string, at: number): number {
  *   declaration is a comment, so `src` no longer holds one, and the IFS
  *   rewrite (`deobfuscateIfs`) can swallow a line break, and with it a
  *   declaration on line 2. Python decodes these bytes.
+ * @param onto the text to blank them in, with the offsets of `src`. With it the
+ *   joins inside string literals are gone, as in the program that Python runs.
  */
-function blankPythonDocstrings(src: string, lang: ScriptLang, asRead: string): string {
-  if (lang !== 'python' || !src || !(src.includes('"""') || src.includes("'''"))) return src;
-  if (pyDeclaresForeignEncoding(asRead)) return src;
+function blankPythonDocstrings(src: string, lang: ScriptLang, asRead: string, onto?: string): string {
+  const whole = onto ?? src;
+  if (lang !== 'python' || !src || !(src.includes('"""') || src.includes("'''"))) return whole;
+  if (pyDeclaresForeignEncoding(asRead)) return whole;
   const gaps: number[] = [];
-  const docs = pythonStandaloneDocstrings(src, gaps);
-  if (!docs || docs.length === 0) return src;
+  const cuts: number[] = [];
+  const docs = pythonStandaloneDocstrings(src, gaps, cuts);
+  if (!docs || docs.length === 0) return whole;
   let code = '';
   let cursor = 0;
   for (const [lo, hi] of docs) { code += src.slice(cursor, lo) + blankedRun(src, lo, hi); cursor = hi; }
   code += src.slice(cursor);
-  const views = pyDocGateViews(pyLogicalLines(code, gaps));   // `code` keeps `src`'s offsets
-  if (!views) return src;
+  const views = pyDocGateViews(pyLogicalLines(code, gaps, onto === undefined ? [] : cuts));   // `code` keeps `src`'s offsets
+  if (!views) return whole;
   for (const view of views) {
     const gated = view.replace(PY_DOC_ALLOWED_DUNDER_RE, ' ');
-    if (PY_DOC_READBACK_RE.test(gated) || !pyImportsAreDocSafe(gated)) return src;
+    if (PY_DOC_READBACK_RE.test(gated) || !pyImportsAreDocSafe(gated)) return whole;
   }
   // Egress evidence is not the floor: a docstring naming a network
   // destination keeps contributing it exactly as before #1077 (the #920
   // secret-egress fixtures rely on it). Only guard-path prose is relieved.
-  const blank = docs.filter(([lo, hi]) => !src.slice(lo, hi).includes('://'));
-  if (blank.length === docs.length) return code;
+  const blank = docs.filter(([lo, hi]) => {
+    const doc = src.slice(lo, hi);
+    return !doc.includes('://') && !(onto !== undefined && doc.replace(/\\(?:\r\n|\r|\n)/g, '').includes('://'));
+  });
+  if (onto === undefined && blank.length === docs.length) return code;
   let out = '';
   cursor = 0;
-  for (const [lo, hi] of blank) { out += src.slice(cursor, lo) + blankedRun(src, lo, hi); cursor = hi; }
-  return cursor === 0 ? src : out + src.slice(cursor);
+  for (const [lo, hi] of blank) { out += whole.slice(cursor, lo) + blankedRun(whole, lo, hi); cursor = hi; }
+  return cursor === 0 ? whole : out + whole.slice(cursor);
 }
 
 function blankInterpreterComments(src: string, lang: ScriptLang): string {
@@ -8569,12 +8586,22 @@ interface ShellReading {
    *  shell runs, and one that a substitution puts into a command. One that is run by its
    *  own name is here too when that name tells no language. */
   asShell: Set<string>;
+  /** Each script file that is run, with whether only Python runs it by its language. */
+  asPython: Map<string, boolean>;
   /** From here on a here-document that may run is read as a script of its own. */
   documentsApart?: boolean;
+  /** Set on the joined lines: both comment readings belong to the judgement that
+   *  started here, and the docstrings of a Python file are blanked already. */
+  startedAt?: number;
 }
 
 function newShellReading(): ShellReading {
-  return { left: __shellReadingForTest.limit ?? SHELL_READING_STEPS, programs: new Map(), texts: new Map(), documentsOf: new Set(), asShell: new Set() };
+  return { left: __shellReadingForTest.limit ?? SHELL_READING_STEPS, programs: new Map(), texts: new Map(), documentsOf: new Set(), asShell: new Set(), asPython: new Map() };
+}
+
+/** Whether the file at `path` is a program for Python and nothing else in this call. */
+function isPythonOnly({ asPython, asShell }: ShellReading, path: string): boolean {
+  return asPython.get(path) === true && !asShell.has(path);
 }
 
 /** Take `steps` from the budget; false once it is spent. */
@@ -9973,6 +10000,7 @@ function foldScriptSources(
     if (next.text === undefined) {
       onScript(next);
       if (next.lang === 'sh') shell.asShell.add(next.path);
+      shell.asPython.set(next.path, next.lang === 'python' && shell.asPython.get(next.path) !== false);
     }
     // #702: a sensitive path is never READ, on any plane. Recorded as opaque
     // (the invocation is known and its contents were not scanned). The access
@@ -10081,9 +10109,10 @@ function foldScriptSources(
     const shellScan = (reading: CommentReading | undefined): string => expandedSrc === plainSrc
       ? commandScanText(plainText, reading)
       : `${commandScanText(plainText, reading)}\n${commandScanText(expandedText, reading)}`;
-    const reviewedScan = next.lang !== 'sh'
-      ? blankPythonDocstrings(blankInterpreterComments(plainSrc, next.lang), next.lang, src)
-      : shellScan(comments);
+    const blanked = shell.startedAt !== undefined && next.text === undefined && isPythonOnly(shell, next.path);
+    const code = next.lang !== 'sh' ? blankInterpreterComments(plainSrc, next.lang) : '';
+    const reviewedScan = next.lang === 'sh' ? shellScan(comments)
+      : blanked ? code : blankPythonDocstrings(code, next.lang, src);
     const otherScan = inAddedPhase && comments && next.lang === 'sh'
       ? shellScan({ ...comments, mode: comments.mode === 'line' ? 'quoted' : 'line' }) : reviewedScan;
     if (isReviewed) {
@@ -12030,7 +12059,7 @@ function inBothReadings(
   if (first.decision === 'block' || first.signals.includes(TIME_LIMIT_SIGNAL)) return first;
   if (startedAt === TIME_SPENT) return heldForTime(first);
   if (texts.size === 0) return first;
-  const nextStart = derivedLimit === undefined ? __furtherJudgingForTest.now() : startedAt;
+  const nextStart = derivedLimit === undefined ? phase.shell.startedAt ?? __furtherJudgingForTest.now() : startedAt;
   if (![...texts.keys()].some(text => walkedOnce(text, texts) !== stripHashTails(text))) return first;
   if (derivedLimit === undefined && typeof resolve !== 'function' && 2 * (__furtherJudgingForTest.now() - startedAt) > FURTHER_TIME_LIMIT_MS) {
     return heldForOwnText(first);
@@ -12089,7 +12118,8 @@ export function evaluateToolCall(
   return withShadowEffects(nativeExec ? { ...v, nativeExec } : v, toolName, args, options);
 }
 
-/** What the derived surfaces of both orders of a call draw on together. The time
+/** What the derived surfaces draw on together, those of each order of a call and of each
+ *  reading of its joined lines. The time
  *  for judging them starts after the command itself is judged. Its credential check takes
  *  from it too, where it reads a text without its redirections or with its lines joined.
  *  Only the limit for a call without a script reader counts from the start of the call. */
@@ -12101,10 +12131,27 @@ interface DerivedBudget {
   derivedSteps: number;
   /** `ShellReading.asShell` of the derived surfaces. */
   derivedAsShell: Set<string>;
+  /** `ShellReading.asPython` of the derived surfaces. */
+  derivedAsPython: Map<string, boolean>;
   /** Set while a derived surface is judged: what is read for it draws on these steps. */
   derivedShell?: ShellReading;
   /** The command itself, without its derived surfaces, ran out of time in the last order judged. */
   timeSpent: boolean;
+  /** `ShellReading.startedAt`, for the derived surfaces of the joined lines too. */
+  joinedFrom?: number;
+}
+
+/** A shell reading for the derived surfaces, on the steps they have left. */
+function derivedReading({ derivedSteps, derivedAsShell, derivedAsPython, joinedFrom }: DerivedBudget): ShellReading {
+  return {
+    ...newShellReading(), left: derivedSteps, asShell: derivedAsShell, asPython: derivedAsPython, ...(joinedFrom === undefined ? {} : { startedAt: joinedFrom }),
+  };
+}
+
+/** Take the time since the derived surfaces of the last order started, once. */
+function chargeDerived(budget: DerivedBudget): void {
+  if (budget.derivedFrom !== undefined) budget.derivedMs -= __furtherJudgingForTest.now() - budget.derivedFrom;
+  budget.derivedFrom = undefined;
 }
 
 /** One order of a call: the steps and the time it has, and how it reads its texts. */
@@ -12200,8 +12247,9 @@ function judgeInOneOrder(
 }
 
 /** @internal Test seam: given the typed texts as the second order has them, and
- *  what the second reading failed with. Not exported from the package entry. */
-export const __redirectionOrderForTest: { judging?: (texts: string[]) => void; failed?: (error: unknown) => void } = {};
+ *  what the second reading failed with; `joined` is given them for the judgement on
+ *  the joined lines. Not exported from the package entry. */
+export const __redirectionOrderForTest: { judging?: (texts: string[]) => void; joined?: (texts: string[]) => void; failed?: (error: unknown) => void } = {};
 
 /**
  * Judge the call as it is written and, when the guard's reading of its texts finds a
@@ -12218,20 +12266,19 @@ export const __redirectionOrderForTest: { judging?: (texts: string[]) => void; f
  * least asks.
  * It judges the script texts the first one was handed, and an operator's review
  * of a script is asked about the text of the file.
+ *
+ * When one of the texts holds a line join, the call is judged on the readings of its
+ * joined lines as well (`onJoinedLines`), which can only add too.
  */
-function inBothOrders(
-  toolName: string,
-  args: Record<string, unknown>,
-  options: ToolGuardOptions | undefined,
-  judge: (args: Record<string, unknown>, options: ToolGuardOptions | undefined, order: CallOrder) => ToolGuardVerdict,
-): ToolGuardVerdict {
+function inBothOrders(toolName: string, args: Record<string, unknown>, options: ToolGuardOptions | undefined, judge: JudgeTexts): ToolGuardVerdict {
   const shell = newShellReading();
   const startedAt = __furtherJudgingForTest.now();
-  const budget: DerivedBudget = { callStartedAt: startedAt, derivedMs: DERIVED_TIME_LIMIT_MS, derivedSteps: shell.left, derivedAsShell: new Set(), timeSpent: false };
+  const budget: DerivedBudget = {
+    callStartedAt: startedAt, derivedMs: DERIVED_TIME_LIMIT_MS, derivedSteps: shell.left, derivedAsShell: new Set(), derivedAsPython: new Map(), timeSpent: false,
+  };
   const typed = new Set<string>();
   const files = new Map<string, string | null>();
-  /** The texts and files that only a derived surface has. */
-  const derived = { typed: new Set<string>(), written: [] as Array<[path: string, text: string]>, files: new Map<string, string | null>() };
+  const derived: DerivedTexts = { typed: new Set(), written: [], files: new Map(), later: new Map() };
   const resolve = options?.resolveScriptSource;
   const read = (path: string): string | null => {
     const known = budget.derivedShell ? derived.files : files;
@@ -12254,7 +12301,7 @@ function inBothOrders(
   /** What `make` gives for a text, on the steps and the time of the derived surfaces. */
   const onDerivedBudget = <T>(known: Map<string, T>, text: string, make: (reader: Pick<RedirectionReader, 'read' | 'otherLanguage'>) => T): T => {
     if (known.has(text)) return known.get(text)!;
-    const own = budget.derivedShell ?? { ...newShellReading(), left: budget.derivedSteps, asShell: budget.derivedAsShell };
+    const own = budget.derivedShell ?? derivedReading(budget);
     const from = __furtherJudgingForTest.now();
     const made = make({ read: (t, asBody) => redirectionsIn(t, asBody, own), otherLanguage });
     if (!budget.derivedShell) {
@@ -12279,70 +12326,261 @@ function inBothOrders(
       readAgain: (path, text) => { derived.files.set(path, text); return text; },
     },
   );
-  const contents = shellArguments(toolName, args);
-  const derivedFiles = [...derived.files, ...derived.written];
-  const texts = [
-    ...typed, ...derived.typed, ...contents.map(([, text]) => text), ...[...files, ...derivedFiles].flatMap(([, t]) => (typeof t === 'string' ? [t] : [])),
-  ];
-  if (!texts.some(mayHoldLeadingRedirection)) return first;
-  const { timeSpent, derivedFrom } = budget;
-  if (derivedFrom !== undefined) budget.derivedMs -= __furtherJudgingForTest.now() - derivedFrom;
-  const held = (v = first): ToolGuardVerdict => (timeSpent ? v : heldForTime(v));
+  const call: JudgedCall = {
+    args, options, judge, shell, budget, typed, files, derived, read, contents: shellArguments(toolName, args),
+    shared: { budget, bareText, joinedText, comparisons }, otherLanguage,
+    moved: { own: new Map(), derived: new Map() }, programs: new Map(), startedAt, timeSpent: false,
+  };
+  const both = judgedAgain(call, first);
+  call.contents = shellArguments(toolName, args, true);
+  return onJoinedLines(call, both);
+}
+
+/** The marked lines of a chain that are judged (`lineJoins`). */
+const MAX_MARKED_LINES = 12;
+/** What a call with more of them says: it asks for their number, whatever the clock says. */
+const MARKED_LINES_REASON = 'this command has more continued lines that can be read in two ways, such as lines with # or //, than the Guard reads '
+  + `[rule: ${TIME_LIMIT_SIGNAL}, opaque-script-invocation; fix: put the text in a file or split the command]`;
+
+/**
+ * `first` with what the call gives on each reading of its joined lines (`lineJoins`), in
+ * all of its texts: as they stand, and with their redirections moved when that changes
+ * one. A text with fewer marked lines than the reading's number has reading 0.
+ * A block is not judged again, and neither are texts that were judged already. What isn't
+ * judged to the end at least asks. The derived surfaces of a reading are found in its own
+ * texts, and all of them draw on the one `DerivedBudget` of the call.
+ */
+function onJoinedLines(call: JudgedCall, first: ToolGuardVerdict): ToolGuardVerdict {
+  if (first.decision === 'block' || !textsOf(call).some(t => t.includes('\\\n'))) return first;
+  const { shell, budget, derived } = call;
+  let v = first;
+  const spend = (): void => {
+    shell.left -= call.spent?.() ?? 0;
+    delete call.spent;
+  };
+  spend();
+  const found = new Map<string, LineJoins | undefined>();
+  const joinsOf = (text: string): LineJoins | undefined => {
+    if (!found.has(text)) found.set(text, lineJoins(text));
+    return found.get(text);
+  };
+  // A script that only one of these judgements asks for has readings of its own.
+  const most = (): number => Math.max(...textsOf(call).map(t => joinsOf(t)?.most ?? -1), -1);
+  const judged = new Set<string>();
+  // Reading 0, the readings `every` and `all` when a line is marked, and then those with a number.
+  for (let n = 0; n <= most() + (most() > 0 ? 2 : 0); n++) {
+    if (n > MAX_MARKED_LINES + 2) return heldOnce(v, MARKED_LINES_REASON);
+    const m = n < 3 ? ([0, 'every', 'all'] as const)[n]! : n - 2;
+    // A text that the command makes has marks of its own: beside `every` for the texts of
+    // the call it is judged without any join too.
+    for (const made of m === 'every' ? [m, 0] as const : [m]) {
+      if (made !== m && !derivedTextsOf(call).some(t => (joinsOf(t)?.most ?? 0) > 0)) continue;
+      // Of the texts that only the judgement before this one had, those with a join count.
+      for (const [key, [, text]] of derived.later) if (!joinsOf(text)) derived.later.delete(key);
+      const own = new Set(ownTextsOf(call));
+      const texts = new Map<string, JoinedText>();
+      const read = (text: string): JoinedText => {
+        let joined = texts.get(text);
+        if (!joined) {
+          const joins = joinsOf(text);
+          if (joins) takeSteps(budget.derivedShell ?? shell, text.length);
+          texts.set(text, joined = joins?.reading(own.has(text) ? m : made) ?? { text, joins: [] });
+        }
+        return joined;
+      };
+      const ofOwn = [...own].map(t => read(t).text);
+      const all = [...ofOwn, ...onDerivedSteps(budget, () => derivedTextsOf(call).map(t => read(t).text))].join('\0');
+      if (judged.has(all)) continue;
+      judged.add(all);
+      for (const moved of [false, true]) {
+        if ((m !== 0 || moved) && __furtherJudgingForTest.now() - call.startedAt > FURTHER_TIME_LIMIT_MS) return heldOnce(v);
+        v = judgedAgain(call, v, { read, moved });
+        if (v.decision === 'block') return v;
+        spend();
+      }
+    }
+  }
+  return budget.derivedSteps < 0 ? heldOnce(v) : v;
+}
+
+/** `v`, which at least asks, and says `why` when it isn't for time. */
+function heldOnce(v: ToolGuardVerdict, why?: string): ToolGuardVerdict {
+  return v.signals.includes(TIME_LIMIT_SIGNAL) ? v : heldForTime(v, undefined, why);
+}
+
+type JudgeTexts = (args: Record<string, unknown>, options: ToolGuardOptions | undefined, order: CallOrder) => ToolGuardVerdict;
+
+/** The texts and files that only a derived surface has. */
+interface DerivedTexts {
+  typed: Set<string>;
+  written: Array<[path: string, text: string]>;
+  files: Map<string, string | null>;
+  /** The texts of the derived surfaces of a later judgement, with the path of a file. */
+  later: Map<string, [path: string | undefined, text: string]>;
+}
+
+/** A call that is judged more than once: its texts, and what the judgements share. */
+interface JudgedCall {
+  args: Record<string, unknown>;
+  options: ToolGuardOptions | undefined;
+  judge: JudgeTexts;
+  shell: ShellReading;
+  budget: DerivedBudget;
+  typed: ReadonlySet<string>;
+  files: Map<string, string | null>;
+  derived: DerivedTexts;
+  read: (path: string) => string | null;
+  contents: ReturnType<typeof shellArguments>;
+  /** What each `CallOrder` has. */
+  shared: Pick<CallOrder, 'budget' | 'bareText' | 'joinedText' | 'comparisons'>;
+  otherLanguage: RedirectionReader['otherLanguage'];
+  /** The texts with their redirections moved. A text of the command itself is moved on its
+   *  steps and by the files it reads. The derived surfaces take that over when they read
+   *  no other file, and else move it once more on their own steps: neither takes
+   *  anything from the other. */
+  moved: { own: Map<string, string>; derived: Map<string, string> };
+  /** The programs of Python without the docstrings that are only text. */
+  programs: Map<string, string>;
+  /** When the last judgement started, and the steps its own reading took. */
+  startedAt: number;
+  spent?: () => number;
+  /** The command itself ran out of time in one of the judgements. */
+  timeSpent: boolean;
+}
+
+const stringsIn = (files: Iterable<readonly [path: string | undefined, text: string | null]>): string[] =>
+  [...files].flatMap(([, t]) => (typeof t === 'string' ? [t] : []));
+
+function ownTextsOf({ typed, contents, files }: JudgedCall): string[] {
+  return [...typed, ...contents.map(([, text]) => text), ...stringsIn(files)];
+}
+
+function derivedTextsOf({ derived }: JudgedCall): string[] {
+  return [...derived.typed, ...stringsIn(derived.files), ...stringsIn(derived.written), ...stringsIn(derived.later.values())];
+}
+
+const textsOf = (call: JudgedCall): string[] => [...ownTextsOf(call), ...derivedTextsOf(call)];
+
+/** `read`, on the steps of the derived surfaces. */
+function onDerivedSteps<T>(budget: DerivedBudget, read: () => T): T {
+  const own = budget.derivedShell = derivedReading(budget);
+  try { return read(); } finally { budget.derivedSteps = own.left; budget.derivedShell = undefined; }
+}
+
+/** `first` with what the call gives on its texts with the redirections moved. With
+ *  `joined` on that reading of them, and with the redirections moved only if it says so. */
+function judgedAgain(call: JudgedCall, first: ToolGuardVerdict, joined?: { read: (text: string) => JoinedText; moved: boolean }): ToolGuardVerdict {
+  const { args, options, judge, shell, budget, typed, files, derived, read, contents, moved, programs, otherLanguage } = call;
+  const resolve = options?.resolveScriptSource;
+  const texts = textsOf(call);
+  const asRead = (text: string): string => joined?.read(text).text ?? text;
+  // A reading that is the text as it is written has its answer already.
+  if (joined && shell.left >= 0 && texts.every(t => asRead(t) === t)) return first;
+  if (joined?.moved !== false && !texts.some(t => mayHoldLeadingRedirection(asRead(t)))) return first;
+  const timeSpent = call.timeSpent ||= budget.timeSpent;
+  chargeDerived(budget);
+  const held = (v = first): ToolGuardVerdict => (joined ? heldOnce(v) : timeSpent ? v : heldForTime(v));
   try {
-    // A text of the command itself is moved on its steps and by the files it reads. The
-    // derived surfaces take that over when they read no other file, and else move it once
-    // more on their own steps: neither takes anything from the other.
-    const moved = { own: new Map<string, string>(), derived: new Map<string, string>() };
     const reader = {
       read: (text: string, asBody: boolean) => redirectionsIn(text, asBody, budget.derivedShell ?? shell),
       otherLanguage,
       runs: (path: string) => files.has(path) || (budget.derivedShell !== undefined && derived.files.has(path)),
       spend: (steps: number) => takeSteps(budget.derivedShell ?? shell, steps),
     };
-    const behind = (text: string, other: OtherLanguage = false): string => {
+    const behind = (text: string, other: OtherLanguage | 'still' = false): string => {
+      if (joined?.moved === false || other === 'still') return text;
       const key = `${other}\0${text}`;
       const known = budget.derivedShell && (derived.files.size > 0 || !moved.own.has(key)) ? moved.derived : moved.own;
       if (!known.has(key)) known.set(key, withRedirectionsBehind(text, other, reader));
       return known.get(key)!;
     };
+    // A program that only Python runs is read without the docstrings that are only text
+    // there. Python joins lines in its own way: a join in code separates two words, one
+    // in a comment is none, and one in a string goes.
+    const program = (path: string, text: string): string => {
+      if (!joined || !isPythonOnly(budget.derivedShell ?? shell, path)) return text;
+      if (!programs.has(text)) {
+        takeSteps(budget.derivedShell ?? shell, text.length);
+        const plain = deobfuscateIfs(text);
+        programs.set(text, blankPythonDocstrings(blankInterpreterComments(plain, 'python'), 'python', text, plain));
+      }
+      return programs.get(text)!;
+    };
     // A program of another language that is a shell text here: first the redirections in
     // its strings are moved, and then those of that whole text.
-    const ofFile = (path: string, text: string): string => {
-      if (!isOtherLanguage(path, text)) return behind(text);
-      const strings = behind(text, true);
+    const ofFile = (path: string, written: string): string => {
+      const text = program(path, written);
+      if (!isOtherLanguage(path, text)) return behind(asRead(text));
+      const strings = behind(asRead(text), true);
       return (budget.derivedShell ?? shell).asShell.has(path) ? behind(strings) : strings;
     };
     /** The text of each file that was handed on, by its path and the text it was handed on as. */
     const asWritten = new Map<string, string>();
+    /** The program whose reading was handed on, by the path and the text of the file. */
+    const handedOn = new Map<string, string>();
     const handOn = (path: string, text: string): string => {
       const out = ofFile(path, text);
       asWritten.set(`${path}\0${out}`, text);
+      if (joined) handedOn.set(`${path}\0${text}`, program(path, text));
       return out;
     };
-    const found = [...typed].some(t => behind(t) !== t)
-      || contents.some(([, t, other]) => behind(t, other) !== t)
-      || [...files].some(([path, t]) => typeof t === 'string' && ofFile(path, t) !== t);
+    // On the joined lines the text of a file that the command writes is found in a reading of
+    // the command. The file as it is written is handed on for it, when it has that reading.
+    // Without one, and when the command doesn't hold the text as it stands, no review is asked.
+    const notAsWritten = new Set<string>();
+    const handOnWritten = (path: string, text: string): string => {
+      if (!joined) {
+        derived.later.set(`${path}\0${text}`, [path, text]);
+        return handOn(path, text);
+      }
+      const known = derived.written.find(([p, t]) => {
+        if (p !== path) return false;
+        const reading = asRead(t);
+        return reading === text || behind(reading) === text || behind(reading, 'written') === text || ofFile(path, t) === text;
+      });
+      if (known) return handOn(path, known[1]);
+      derived.later.set(`${path}\0${text}`, [path, text]);
+      const out = handOn(path, text);
+      if (![...typed].some(t => t.includes(text))) notAsWritten.add(`${path}\0${out}`);
+      return out;
+    };
+    const moves = [
+      ...[...typed].map(t => () => behind(asRead(t)) !== asRead(t)),
+      ...contents.map(([, t, other]) => () => behind(asRead(t), other) !== asRead(t)),
+      ...[...files].map(([path, t]) => () => typeof t === 'string' && ofFile(path, t) !== asRead(program(path, t))),
+    ];
+    // On the joined lines every text is read here, before the judgement.
+    const found = joined ? moves.filter(f => f()).length > 0 : moves.some(f => f());
     if (shell.left < 0) return held();
-    if (!found) {
+    if (!found && joined?.moved !== false) {
       // The derived texts have steps of their own, and one that fails is passed over.
-      const own = budget.derivedShell = { ...newShellReading(), left: budget.derivedSteps, asShell: budget.derivedAsShell };
+      const own = budget.derivedShell = derivedReading(budget);
       const from = __furtherJudgingForTest.now();
       const moves = (change: () => boolean): boolean => {
         if (own.left < 0 || __furtherJudgingForTest.now() - from > budget.derivedMs) return false;
         try { return change(); } catch { return false; }
       };
-      const foundDerived = [...derived.typed].some(t => moves(() => behind(t) !== t))
-        || derivedFiles.some(([path, t]) => typeof t === 'string' && moves(() => ofFile(path, t) !== t));
+      const movesIn = ([path, t]: readonly [string | undefined, string | null]): boolean => typeof t === 'string'
+        && moves(() => (path === undefined ? behind(asRead(t)) !== asRead(t) : ofFile(path, t) !== asRead(program(path, t))));
+      const foundDerived = [...derived.typed].some(t => movesIn([undefined, t]))
+        || [...derived.files, ...derived.written, ...derived.later.values()].some(movesIn);
       budget.derivedSteps = own.left;
       budget.derivedShell = undefined;
       budget.derivedMs -= __furtherJudgingForTest.now() - from;
       if (own.left < 0 || budget.derivedMs < 0) return held();
       if (!foundDerived) return first;
     }
-    __redirectionOrderForTest.judging?.([...typed].map(t => behind(t)));
+    __redirectionOrderForTest[joined ? 'joined' : 'judging']?.([...typed].map(t => behind(asRead(t))));
     const reviewed = options?.isReviewedScript;
+    // The judgements on the joined lines belong to the one before them.
+    if (!joined) call.startedAt = timeSpent ? TIME_SPENT : __furtherJudgingForTest.now();
+    const startedAt = timeSpent ? TIME_SPENT : call.startedAt;
+    const given = shell.left;
+    const steps: ShellReading = { ...newShellReading(), left: given, asShell: shell.asShell, asPython: shell.asPython, ...(joined ? { startedAt } : {}) };
+    call.spent = () => given - steps.left;
+    budget.joinedFrom = joined && startedAt;
     const second = judge(
-      contents.length === 0 ? args : { ...args, ...Object.fromEntries(contents.map(([key, t, other]) => [key, behind(t, other)])) },
+      contents.length === 0 ? args : { ...args, ...Object.fromEntries(contents.map(([key, t, other]) => [key, behind(asRead(t), other)])) },
       {
         ...options,
         ...(typeof resolve !== 'function' ? {} : {
@@ -12355,13 +12593,16 @@ function inBothOrders(
           },
         }),
         ...(typeof reviewed !== 'function' ? {} : {
-          isReviewedScript: (path: string, text: string) => reviewed(path, asWritten.get(`${path}\0${text}`) ?? text),
+          isReviewedScript: (path: string, text: string) => !notAsWritten.has(`${path}\0${text}`) && reviewed(path, asWritten.get(`${path}\0${text}`) ?? text),
         }),
       },
       {
-        shell: { ...newShellReading(), left: shell.left, asShell: shell.asShell },
-        startedAt: timeSpent ? TIME_SPENT : __furtherJudgingForTest.now(),
-        budget, bareText, joinedText, comparisons, commandText: text => behind(text), writtenText: handOn,
+        ...call.shared, shell: steps, startedAt,
+        commandText: text => {
+          if (budget.derivedShell && !typed.has(text) && !derived.typed.has(text)) derived.later.set(text, [undefined, text]);
+          return behind(asRead(text));
+        },
+        writtenText: handOnWritten,
         // The text of the file as it is, moved for the derived surface.
         readAgain: path => {
           const text = files.has(path) ? files.get(path) : derived.files.get(path);
@@ -12369,7 +12610,10 @@ function inBothOrders(
         },
       },
     );
-    const both = mergeOrders(first, inWrittenText(second, [...typed, ...derived.typed, ...contents.map(([, t]) => t)].join('\n'), sourceTexts([...files, ...derived.files, ...derived.written])));
+    const both = mergeOrders(first, inWrittenText(
+      second, [...typed, ...derived.typed, ...contents.map(([, t]) => t)].join('\n'), sourceTexts([...files, ...derived.files, ...derived.written]),
+      joined && ((path, text) => joined.read(handedOn.get(`${path}\0${text}`) ?? text)),
+    ));
     // A script that only the second judgement asked for draws on the steps as well.
     return shell.left < 0 ? held(both) : both;
   } catch (error) {
@@ -12424,16 +12668,18 @@ function isOtherLanguage(path: string, text: string): boolean {
 }
 
 /** The arguments beside the command that hold a script or typed shell text, each
- *  with whether it is a program of another language. */
-function shellArguments(toolName: string, args: Record<string, unknown>): Array<[key: string, text: string, other: OtherLanguage]> {
+ *  with whether it is a program of another language. With `memory` those for a memory
+ *  or instruction file too, whose redirections stay where they are. */
+function shellArguments(toolName: string, args: Record<string, unknown>, memory = false): Array<[key: string, text: string, other: OtherLanguage | 'still']> {
   const strings = (keys: Iterable<string>): Array<[string, string]> =>
     [...keys].flatMap((k): Array<[string, string]> => (typeof args?.[k] === 'string' ? [[k, args[k] as string]] : []));
   if (exactSpecialContractName(toolName) === 'openclaw.process') return strings(OPENCLAW_PROCESS_PAYLOAD_KEYS).map(([k, t]) => [k, t, false]);
   if (classifyFamily(toolName) !== 'write') return [];
   const path = extractPath(args);
-  return strings(WRITE_CONTENT_KEYS)
-    .filter(([, t]) => isScriptLikeWritePath(path) || writeContentLooksExecutable(t))
-    .map(([k, t]) => [k, t, isOtherLanguage(path, t) ? 'written' : false]);
+  return strings(WRITE_CONTENT_KEYS).flatMap(([k, t]): ReturnType<typeof shellArguments> => {
+    if (isScriptLikeWritePath(path) || writeContentLooksExecutable(t)) return [[k, t, isOtherLanguage(path, t) ? 'written' : false]];
+    return memory && isMemoryWritePath(path) ? [[k, t, 'still']] : [];
+  });
 }
 
 /** `merged`, and when it is an ask and one of the two answers in it is a credential
@@ -12494,8 +12740,12 @@ function sourceTexts(files: ReadonlyArray<readonly [path: string, text: string |
  *  Of several texts of one path that one is taken which has the excerpt as a whole at that
  *  line, else as a whole behind it, else the first with the words from that line on. Words that
  *  stand there more than once can give another place than the one that was judged, and
- *  an excerpt that isn't found becomes `found in this command`. @internal Exported for tests. */
-export function inWrittenText(v: ToolGuardVerdict, typed: string, files: ReadonlyMap<string, readonly string[]>): ToolGuardVerdict {
+ *  an excerpt that isn't found becomes `found in this command`. `readingOf` gives the text
+ *  that was judged for a text of a path: the text is chosen by it, and its joins give the
+ *  first line in the file, and how many more were joined to it. @internal Exported for tests. */
+export function inWrittenText(
+  v: ToolGuardVerdict, typed: string, files: ReadonlyMap<string, readonly string[]>, readingOf?: (path: string, text: string) => JoinedText,
+): ToolGuardVerdict {
   let { reason } = v;
   const inText = (m: NonNullable<ToolGuardVerdict['matches']>[number]): typeof m => {
     const cut = m.span.length >= SPAN_LENGTH;
@@ -12512,12 +12762,22 @@ export function inWrittenText(v: ToolGuardVerdict, typed: string, files: Readonl
       const from = fromLine(t);
       return [first, ...tail].every((word, k) => wholeWordAt(from, word, 0, cut && k === tail.length) >= 0);
     };
+    const judgedAs = (t: string): string => (m.source === undefined ? undefined : readingOf?.(m.source, t).text) ?? t;
     const bestText = (all: readonly string[]): string | undefined => {
-      const whole = all.map(wholeIn);
-      return all[whole.indexOf(0)] ?? all[whole.indexOf(1)] ?? all.find(holdsWords);
+      const whole = all.map(t => wholeIn(judgedAs(t)));
+      return all[whole.indexOf(0)] ?? all[whole.indexOf(1)] ?? all.find(t => holdsWords(judgedAs(t)));
     };
-    const text = (texts && texts.length > 1 ? bestText(texts) : undefined) ?? texts?.[0] ?? typed;
+    const ofPath = (texts && texts.length > 1 ? bestText(texts) : undefined) ?? texts?.[0];
+    const text = ofPath ?? typed;
     let { span, line } = m;
+    let more = 0;
+    if (ofPath !== undefined && m.line !== undefined && readingOf) {
+      const { joins } = readingOf(m.source!, ofPath);
+      line = m.line + joins.filter(j => j < m.line!).length;
+      more = joins.filter(j => j === m.line).length;
+    }
+    // On the joined lines a file can be one that no text as written has: it has no line then.
+    if (ofPath === undefined && m.source !== undefined && readingOf) line = undefined;
     const asIs = text.replace(/\s+/g, ' ').includes([first, ...tail].join(' '));
     // A quote or bracket in front can have a redirection between it and the word.
     const head = asIs ? first : first.replace(/^["'`({[]/, '');
@@ -12539,12 +12799,14 @@ export function inWrittenText(v: ToolGuardVerdict, typed: string, files: Readonl
       }
     }
     if (line !== undefined) {
-      const at = text.split('\n').slice(line - 1, line + 19).findIndex(l => wholeWordAt(l, head, 0, cut && tail.length === 0) >= 0);
+      const at = text.split('\n').slice(line - 1, line + 19 + more).findIndex(l => wholeWordAt(l, head, 0, cut && tail.length === 0) >= 0);
       if (at > 0) line += at;
     }
     reason = reason.replace(`matched: "${m.span}"`, () => `matched: "${span}"`);
-    if (line !== m.line) reason = reason.replace(`${m.source}:${m.line}`, () => `${m.source}:${line}`);
-    return { ...m, span, ...(line === undefined ? {} : { line }) };
+    if (line !== m.line) reason = reason.replace(`${m.source}:${m.line}`, () => (line === undefined ? m.source! : `${m.source}:${line}`));
+    const shown = { ...m, span, ...(line === undefined ? {} : { line }) };
+    if (line === undefined) delete shown.line;
+    return shown;
   };
   const matches = v.matches?.map(inText);
   const lift = v.persistenceLift?.matches?.map(inText);
@@ -13196,7 +13458,9 @@ function withDerivedSurfaces(
   const family = classifyFamily(toolName);
   if (family !== 'exec') return v;
   const written = extractCommand(args ?? {});
-  if (!written || written.length > OVERSIZED_COMMAND_LENGTH) return v;
+  // The joined lines are shorter than the command: there the text that is judged counts.
+  const onJoined = budget.joinedFrom !== undefined;
+  if (!written || (!onJoined && written.length > OVERSIZED_COMMAND_LENGTH)) return v;
   const nothing = verdict('allow', 'benign', family, ACTION_BY_FAMILY[family], 'no dangerous signal detected', []);
   const add = (found: ToolGuardVerdict, leftOut = false): ToolGuardVerdict => {
     judged.push(found);
@@ -13207,13 +13471,11 @@ function withDerivedSurfaces(
   budget.derivedFrom = startedAt;
   const callEndsAt = typeof options?.resolveScriptSource === 'function' ? Infinity : budget.callStartedAt + NO_READER_CALL_LIMIT_MS;
   if (startedAt >= callEndsAt) return add(heldForOwnText(nothing));
-  const inDerived = <T>(read: () => T): T => {
-    const own = budget.derivedShell = { ...newShellReading(), left: budget.derivedSteps, asShell: budget.derivedAsShell };
-    try { return read(); } finally { budget.derivedSteps = own.left; budget.derivedShell = undefined; }
-  };
+  const inDerived = <T>(read: () => T): T => onDerivedSteps(budget, read);
   let command: string;
   try { command = inDerived(() => commandText(written)); } catch { return add(heldForOwnText(nothing)); }
   if (budget.derivedSteps < 0) return add(heldForOwnText(nothing));
+  if (onJoined && command.length > OVERSIZED_COMMAND_LENGTH) return v;
   let surfaces: DerivedSurface[];
   let leftOut = false;
   const whole = COMMAND_EVIDENCE_KEYS.filter(k => args[k]).length === 1;
@@ -13232,7 +13494,7 @@ function withDerivedSurfaces(
   /** One surface, as `evaluateToolCall` judges a typed command: both comment
    *  readings and the added phase. */
   const evaluate = (s: DerivedSurface): ToolGuardVerdict => {
-    const phase: AddedPhase = { shell: { ...newShellReading(), left: budget.derivedSteps, asShell: budget.derivedAsShell }, readings: [] };
+    const phase: AddedPhase = { shell: derivedReading(budget), readings: [] };
     const findings: ToolGuardVerdict[] = [];
     const found = (x: ToolGuardVerdict): ToolGuardVerdict => {
       const marked: ToolGuardVerdict = x.decision === 'allow' ? x : { ...x, [derivedUnion]: true };

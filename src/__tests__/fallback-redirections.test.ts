@@ -15,12 +15,14 @@ import { createInterceptor, DEFAULT_CONFIG, type InterceptAuditEntry } from '../
 import { BODY, COMMANDS, frontPlaces, PLACES, SHAPES, shellRows, withShape } from '../defence/iron-dome/__tests__/fixtures/redirections.js';
 import { BARE_SHAPES, judge, wordStarts } from '../defence/iron-dome/__tests__/fixtures/redirection-checks.js';
 import { documentWith, ODD_BODIES, QUOTED_LAST, QUOTED_OPERATOR, STOPPED, TEXTS } from '../defence/iron-dome/__tests__/fixtures/redirection-quotes.js';
+import { lineJoins } from '../defence/iron-dome/line-joins.js';
 import { GUARD_SELF_PROTECTION_SIGNALS } from '../defence/iron-dome/tool-action-guard.js';
 import { fallbackRowTest } from '../setup/fallback-row-scan.js';
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const HOOK = join(REPO, 'scripts', 'pre-tool-hook.mjs');
-const source = (file: string): string => readFileSync(join(REPO, file), 'utf8');
+/** The text of a file, with the line breaks that the searches below look for. */
+const source = (file: string): string => readFileSync(join(REPO, file), 'utf8').replace(/\r\n/g, '\n');
 const PUSH = 'git push --for' + 'ce';
 const DEL = 'r' + 'm';
 const WIPE = `${DEL} -rf /`;
@@ -81,9 +83,38 @@ for (const command of STOPPED) {
   }
 }
 
-const HARMLESS = ['>log ls', '2>/dev/null npm test', '<in cat a.txt', '&>log git status', '>git ls', '> git status', '<<<x cat', 'ls >log 2>&1', `echo '>log a b'`];
+/** The commands over several lines, at every place, with a comment in front that ends in
+ *  a backslash, behind a document whose last line does, and with a redirection as well. */
+const LINES: Pair[] = [];
+for (const command of [...COMMANDS.map(([, c]) => c), ...rows.map(r => r.command).filter(c => !/['"`#\n\\]/.test(c))]) {
+  // Inside the first word, and not in front of an `at`, which is a command of its own.
+  const at = Math.min(command.startsWith('ncat') ? 1 : 2, command.search(/\W|$/) - 1);
+  const over = [command.replace(/ /g, ' \\\n  '), command.replace(' ', '\\\n '), `${command.slice(0, at)}\\\n${command.slice(at)}`];
+  if (/['"#\n]/.test(command)) over.splice(0, 2);         // a blank in quotes is text
+  for (const split of over) {
+    LINES.push([command, split], [`>log ${command}`, `>log ${split}`], [`# it's\n${command}`, `# it's \\\n${split}`], [`# a\n# b\n${command}`, `# a \\\n# b \\\n${split}`]);
+    LINES.push([`cat <<'E'\nit's\nE\n${command}`, `cat <<'E'\nit's \\\nE\n${split}`], [`echo a\\\\\n${command}`, `echo a\\\\\n${split}`]);
+    LINES.push([`echo a\n# n\n${command}`, `echo a\n# n \\\n${split}`]);
+    if (!/['"`$\\]/.test(command)) for (const q of ["'", '"']) {
+      LINES.push([`bash -c ${q}${command}${q}`, `bash -c ${q}${split}${q}`], [`bash -c ${q}# n\n${command}${q}`, `bash -c ${q}# n \\\n${split}${q}`]);
+    }
+  }
+}
+// The place that is written to is over two lines.
+for (const target of [`~/.shield${'cortex'}/config.json`, `/home/a/.shield${'cortex'}/config.json`]) for (const at of [5, 12, target.length - 3]) {
+  LINES.push([`echo a > ${target}`, `echo a > ${target.slice(0, at)}\\\n${target.slice(at)}`]);
+}
+LINES.push([`ls >${'r' + 'm'} a`, 'ls >r\\\nm a']);
 
-const SLOW: string[] = ['>a ', '>a b;', '<<<x ', 'A=1 >a ', '>a b c ', '(>a b', '<<A ', '<<A\nA\n', ">'a' ", '>"', '>$', '>\\a', '1', '{a', '>a']
+const HARMLESS = [
+  'ls \\\n -l', '# a \\\nls', 'echo a \\\\\nls', 'docker run \\\n  -it \\\n  alpine ls', "cat <<'E'\na \\\nE\nls",
+  '>log ls', '2>/dev/null npm test', '<in cat a.txt', '&>log git status', '>git ls', '> git status', '<<<x cat', 'ls >log 2>&1', `echo '>log a b'`,
+];
+
+const SLOW: string[] = [
+  'a \\\n', 'a\\\n', "' \\\n", '# \\\n', '# \\\n# \\\n# \\\n# \\\nb\n', '\\\\\n', ">a \\\nb;", "<<'A'\nb \\\nA\n", '<<A \\\n', '\\', '// \\\n',
+  '>a ', '>a b;', '<<<x ', 'A=1 >a ', '>a b c ', '(>a b', '<<A ', '<<A\nA\n', ">'a' ", '>"', '>$', '>\\a', '1', '{a', '>a',
+]
   .map(part => part.repeat(4096).slice(0, 4096))
   .concat([`>${'a'.repeat(4095)}`, `${'>a '.repeat(700)}${'x'.repeat(1996)}`, `>${' '.repeat(4095)}`]);
 
@@ -198,6 +229,13 @@ describe.each(COPIES)('the fallback of %s', (_name, answersOf) => {
     expect(r.held).toBeGreaterThan(r.compared / 2);
   }, 120_000);
 
+  it('gives a command over several lines no weaker answer than the one line', async () => {
+    const r = await compare(LINES);
+    expect(r.weaker).toEqual([]);
+    expect(r.compared).toBeGreaterThan(1_000);
+    expect(r.held).toBeGreaterThan(r.compared / 2);
+  }, 120_000);
+
   it('holds no harmless call', async () => {
     const answers = await answersOf(HARMLESS);
     expect(HARMLESS.filter((_, i) => answers[i]!.some(Boolean))).toEqual([]);
@@ -306,6 +344,43 @@ json.dump([least(b) / least(a) for a, b in given], sys.stdout)`, pairs) as numbe
   }, 60_000);
 });
 
+describe('the three helpers that join lines', () => {
+  /** The helper of `file` with its pattern, from their own text. */
+  const helper = (file: string): ((text: string) => string[]) => {
+    const text = source(file);
+    const at = text.indexOf('const FALLBACK_END_WORD_RE = ');
+    const from = text.indexOf('function fallbackJoinedLines(');
+    expect({ file, found: from >= 0 && at >= 0 }).toEqual({ file, found: true });
+    const part = `${text.slice(at, text.indexOf('\n', at))}\n${text.slice(from, text.indexOf('\n}\n', from) + 3)}`;
+    const { outputText } = ts.transpileModule(part, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } });
+    return new Function(`${outputText}\nreturn fallbackJoinedLines;`)() as (text: string) => string[];
+  };
+  const inPython = (texts: string[]): string[][] => {
+    const run = spawnSync('python3', ['-B', '-c', 'import json, sys\nsys.path.insert(0, sys.argv[1])\nfrom sc_client import _fallback_joined_lines as joined\njson.dump([joined(t) for t in json.load(sys.stdin)], sys.stdout)',
+      join(REPO, 'plugins', 'hermes', 'shieldcortex')], { input: JSON.stringify(texts), encoding: 'utf8', maxBuffer: 1 << 28 });
+    expect({ status: run.status, stderr: run.status === 0 ? '' : run.stderr }).toEqual({ status: 0, stderr: '' });
+    return JSON.parse(run.stdout) as string[][];
+  };
+  /** The readings of the guard that the fallbacks have. */
+  const ofTheGuard = (text: string): string[] => {
+    const joins = lineJoins(text);
+    return joins ? [0, 1, 2, 3].filter(m => m <= joins.most).map(m => joins.reading(m).text) : [];
+  };
+
+  it('give the readings of the guard', () => {
+    const texts = [
+      'a \\\n b', 'a\\\nb', 'a # b \\\nc', '# a \\\n# b \\\nc \\\nd', 'a \\\\\nb', 'a \\\\\\\nb', 'a \\\r\nb', 'x https://a.example \\\nb', 'a // b \\\nc', '# a \\\n# b \\\n# c \\\n# d \\\n# e \\\nf',
+      "cat <<'E F'\na \\\nE F\nb", 'cat <<-"E"\na \\\n\tE\nb', 'cat <<\\E\na \\\nEx\nb', 'cat <\\\n<E\na \\\nE', 'cat <<E\\\nF\na \\\nEF\nb', "cat <<''\na \\\n\nb", 'cat <<<E \\\nE', "x '<<'\\''E'\\'' \\\nE'",
+      'a\nb', 'a \\', 'a \\\n', '\\\n', '\\\\\n', '# \\\n\n# \\\nb', ...LINES.map(([, shaped]) => shaped),
+    ];
+    const expected = texts.map(ofTheGuard);
+    expect(expected.filter(r => r.length > 1).length).toBeGreaterThan(100);
+    expect(texts.map(helper('scripts/pre-tool-hook.mjs'))).toEqual(expected);
+    expect(texts.map(helper('plugins/openclaw/interceptor.ts'))).toEqual(expected);
+    expect(inPython(texts)).toEqual(expected);
+  });
+});
+
 describe('the three copies', () => {
   const pattern = (file: string, before: string, after: string): string => {
     const text = source(file);
@@ -331,6 +406,40 @@ describe('the three copies', () => {
     expect(changed).toContain('no second text');
     expect(calls.map(c => hookAnswer(broken, c))).toEqual(calls.map(c => hookAnswer(whole, c)));
     expect(python(calls, true).map(([a]) => a)).toEqual(python(calls).map(([a]) => a));
+  });
+
+  it('keep the text without redirections when the joined lines fail', () => {
+    const call = `>log ls; ${DEL} >log -rf \\\n/`;
+    const fail = 'throw new Error("no joined lines");';
+    /** The texts of `file`, from its own text, when the joined lines work and when they don't. */
+    const textsOf = (file: string): string[][] => {
+      const text = source(file);
+      const from = text.indexOf('const FALLBACK_REDIRECTION_RE = ');
+      const to = text.indexOf('function fallbackCatastrophicMatch(');
+      expect({ file, found: from >= 0 && to > from }).toEqual({ file, found: true });
+      const part = text.slice(from, to);
+      const broken = part.replace(/function fallbackJoinedLines\(.*\{$/m, line => `${line} ${fail}`);
+      expect(broken).toContain(fail);
+      return [part, broken].map(p => {
+        const { outputText } = ts.transpileModule(p, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } });
+        return (new Function(`const FALLBACK_SCAN_CAP = 4096;\n${outputText}\nreturn fallbackTexts;`)() as (t: string) => string[])(call);
+      });
+    };
+    const run = spawnSync('python3', ['-B', '-c', `import json, sys
+sys.path.insert(0, sys.argv[1])
+import sc_client as c
+call = json.load(sys.stdin)
+whole = c._fallback_texts(call)
+def broken(*a): raise RuntimeError("no joined lines")
+c._fallback_joined_lines = broken
+json.dump([whole, c._fallback_texts(call)], sys.stdout)`, join(REPO, 'plugins', 'hermes', 'shieldcortex')], { input: JSON.stringify(call), encoding: 'utf8' });
+    expect({ status: run.status, stderr: run.status === 0 ? '' : run.stderr }).toEqual({ status: 0, stderr: '' });
+    const bare = `ls; ${DEL} -rf \\\n/`;
+    for (const [whole, broken] of [textsOf('scripts/pre-tool-hook.mjs'), textsOf('plugins/openclaw/interceptor.ts'), JSON.parse(run.stdout) as string[][]]) {
+      expect(whole!.slice(0, 2).map(t => t.trim().replace(/ +/g, ' '))).toEqual([call, bare]);
+      expect(whole!.length).toBeGreaterThan(2);
+      expect(broken).toEqual(whole!.slice(0, 2));
+    }
   });
 
   it('take little time for 4096 characters', () => {
