@@ -150,7 +150,7 @@
     "express": "^5.2.1",
     "safe-regex2": "^5.0.0",
     "semver": "^7.7.0",
-    "ws": "^8.18.0",
+    "ws": "^8.23.4",
     "zod": "^4.6.7"
   },
   "optionalDependencies": {
