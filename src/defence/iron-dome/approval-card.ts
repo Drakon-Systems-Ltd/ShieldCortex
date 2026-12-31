@@ -3108,7 +3108,7 @@ export function describeAction(a: ApprovalCardActionInput): ActionDescription {
   try {
     const n = normaliseToolName(raw);
     if (/^(?:killshell|killbash|taskstop)$/.test(n)) return sure('Stop a background command it started', 'stop-background');
-    if (raw.trim().toLowerCase() === 'process') {
+    if (exactSpecialContractName(raw) === 'openclaw.process') {
       const verb = typeof args.action === 'string' ? args.action.trim().toLowerCase().replace(/_/g, '-') : '';
       return sure(own(NATIVE_PROCESS_ACTIONS, verb) ?? 'Control a running command', 'process');
     }

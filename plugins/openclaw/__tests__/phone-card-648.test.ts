@@ -677,7 +677,10 @@ describe('no untrue line and no lost target, on both hosts', () => {
   });
 
   it.each(['process', 'gateway_process'].flatMap((tool) => ['kill', 'write', 'paste', 'send-keys'].map((action) => [tool, action])))('%s %s is not titled as reading files', async (tool, action) => {
-    for (const c of await both({ action, sessionId: 'abc', ...(action === 'kill' ? {} : { data: 'y' }) }, tool)) expect(c.title).toBe('Jarvis wants to control a running command');
+    for (const c of await both({ action, sessionId: 'abc', ...(action === 'kill' ? {} : { data: 'y' }) }, tool)) {
+      expect(c.title).toBe('Jarvis wants to control a running command');
+      expect(c.description).not.toContain('read a file');
+    }
   });
 
   it('a tool that does read files is still titled so', async () => {
