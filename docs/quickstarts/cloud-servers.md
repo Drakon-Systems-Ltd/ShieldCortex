@@ -69,7 +69,7 @@ ShieldCortex tries to enable linger during `service install --headless`, but som
 
 ## What the check-in sends
 
-The background service (`shieldcortex service install`, with or without `--headless`) and a running `shieldcortex dashboard` check in with Cloud every 5 minutes. They do so only when Cloud is on and has a key. Connecting only the Claude Code hooks, the MCP server or the OpenClaw plugin does not send a check-in.
+The background service (`shieldcortex service install`, with or without `--headless`) and a running `shieldcortex dashboard` check in with Cloud every 5 minutes. They do so only when Cloud is on, has a key, and your licence includes Cloud sync. Connecting only the Claude Code hooks, the MCP server or the OpenClaw plugin does not send a check-in.
 
 Each check-in sends:
 
