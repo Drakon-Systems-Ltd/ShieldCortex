@@ -1,5 +1,6 @@
 import { getCloudConfig, getDeviceId, getDeviceName, updateLastSyncAt } from './config.js';
 import { enqueueFailedSync } from './sync-queue.js';
+import type { GuardReport } from './guard-report.js';
 import type { DefencePipelineResult, DefenceSource, ProvenanceSource } from '../defence/types.js';
 
 // ── In-flight tracking ───────────────────────────────────
@@ -53,37 +54,64 @@ export function pendingCloudSyncCount(): number {
   return inFlight.size;
 }
 
+/** One check-in at a time: a slow one is never joined by the next. */
+let heartbeatInFlight = false;
+
 /**
  * Fire-and-forget: sends a heartbeat to ShieldCortex cloud so the
  * device shows as "Online" even when idle (no scans triggering syncToCloud).
  * Called by BrainWorker every 5 minutes.
+ *
+ * It also carries the guard report (guard-report.ts): the package version and,
+ * for each agent on this computer, whether its guard is on. Every check-in
+ * carries the whole report, because Cloud replaces the last one with it. When
+ * the report cannot be built, the check-in goes out without it. With Cloud off
+ * or no key, nothing is read and nothing is sent.
  */
 export function sendHeartbeat(): void {
   const config = getCloudConfig();
   if (!config.cloudEnabled || !config.cloudApiKey) return;
+  if (heartbeatInFlight) return;
 
-  const payload = {
+  const device = {
     device_id: getDeviceId(),
     device_name: getDeviceName(),
     platform: `${process.platform}/${process.arch}`,
   };
 
+  heartbeatInFlight = true;
+  track(
+    postHeartbeat(`${config.cloudBaseUrl}/v1/devices/heartbeat`, config.cloudApiKey, device)
+      .catch(() => { /* best-effort */ })
+      .finally(() => { heartbeatInFlight = false; }),
+  );
+}
+
+async function postHeartbeat(url: string, apiKey: string, device: Record<string, string>): Promise<void> {
+  let report: GuardReport | null = null;
+  try {
+    // Loaded here because this file is imported by every scan, and only the
+    // background worker's check-in needs the readers.
+    report = (await import('./guard-report.js')).buildGuardReport();
+  } catch {
+    // The check-in still goes out, without the report.
+  }
+
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 10_000);
-
-  track(
-    fetch(`${config.cloudBaseUrl}/v1/devices/heartbeat`, {
+  try {
+    await fetch(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${config.cloudApiKey}`,
+        'Authorization': `Bearer ${apiKey}`,
       },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(report ? { ...device, guard_version: report.guard_version, agents: report.agents } : device),
       signal: controller.signal,
-    })
-      .then(() => { clearTimeout(timeoutId); })
-      .catch(() => { clearTimeout(timeoutId); })
-  );
+    });
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
 /**
