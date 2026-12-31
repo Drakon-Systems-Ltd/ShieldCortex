@@ -2,8 +2,8 @@
  * #648 — the OpenClaw-native approval card reads in plain English.
  *
  * Driven through the real plugin `before_tool_call` hook with the real guard
- * and the real card summariser injected exactly as `shieldcortex/defence`
- * provides them at runtime.
+ * and the real card summariser. These are the three lines a dist without the
+ * phone card gives; phone-card-648.test.ts has the card of a current one.
  */
 import { describe, it, expect, beforeEach } from '@jest/globals';
 import plugin, {
@@ -47,7 +47,8 @@ const CTX = { agentId: 'main', sessionKey: 'agent:main:telegram:group:-100123456
 /** r5 (Tars's CI triage): the integration cards are pinned to one hostname,
  *  so no test depends on the machine it runs on. */
 const PINNED_HOST = 'sc-ci-box';
-const pinnedCard = (host: string) => (input: Parameters<typeof buildApprovalCard>[0]) => buildApprovalCard({ ...input, host });
+const threeLines = ({ phone: _phone, ...card }: ReturnType<typeof buildApprovalCard>) => card;
+const pinnedCard = (host: string) => (input: Parameters<typeof buildApprovalCard>[0]) => threeLines(buildApprovalCard({ ...input, host }));
 
 beforeEach(() => {
   __resetConfigStateForTest();
@@ -62,7 +63,7 @@ describe('#648 — OpenClaw card through the real plugin hook', () => {
     const card = result?.requireApproval;
     expect(card).toBeTruthy();
     expect(card.title).toBe('ShieldCortex needs a yes');
-    const parts = card.description.split(' | ');
+    const parts = card.description.split('\n');
     expect(parts[0]).toBe('What: Stop the service: "nginx", as administrator (sudo)');
     expect(parts[1]).toMatch(/^Why: runs with administrator \(root\) rights/);
     // The hostname is pinned (r5); the long-hostname case is its own test below.
@@ -95,7 +96,7 @@ describe('#648 — OpenClaw card through the real plugin hook', () => {
   it('#648 r3: a command outside the understood subset reads the generic WHAT, with the real WHY', async () => {
     const hooks = register();
     const result = await hooks['before_tool_call']({ toolName: 'exec', params: { command: 'echo $(cat ~/.ssh/config)' } }, CTX);
-    const parts = result?.requireApproval?.description.split(' | ');
+    const parts = result?.requireApproval?.description.split('\n');
     expect(parts[0]).toBe("What: Run a shell command. Can't tell how it uses files in your SSH folder");
     expect(parts[1]).toMatch(/^Why: touches a sensitive file/);
     expect(parts[1]).not.toMatch(/more reason/);
@@ -124,7 +125,7 @@ describe('#648 — the prompt and the typed card builder', () => {
     const msg = formatActionGuardPrompt('exec', v, {}, summary);
     const card = __buildTypedApprovalRequestForTest(msg, { card: plainApprovalCard(summary) });
     expect(card.description).toBe(
-      'What: Send data to (withheld: looks like a secret) (curl) | Why: tries to send a secret or credential off this machine | Who: OpenClaw agent "main" on h | Didn\'t ask for this? Deny it · expires in 10 min',
+      'What: Send data to (withheld: looks like a secret) (curl)\nWhy: tries to send a secret or credential off this machine\nWho: OpenClaw agent "main" on h\nDidn\'t ask for this? Deny it · expires in 10 min',
     );
   });
 
@@ -138,12 +139,12 @@ describe('#648 — the prompt and the typed card builder', () => {
     expect(card.what).toBe(summary.action);
     const description = __buildTypedApprovalRequestForTest(formatActionGuardPrompt('exec', v, {}, summary), { card }).description;
     expect(description.length).toBeLessThanOrEqual(256);
-    expect(description.startsWith(`What: ${summary.action} | Why: `)).toBe(true);
+    expect(description.startsWith(`What: ${summary.action}\nWhy: `)).toBe(true);
     // r5 R1: WHO is clipped first; WHY keeps whole reasons from the front
     // (data leaving first) and marks what the 256 characters cannot hold.
-    expect(description).toContain('| Why: sends data off this machine; touches a sensitive file (keys, passwords or credentials); … | Who: ');
+    expect(description).toContain('\nWhy: sends data off this machine; touches a sensitive file (keys, passwords or credentials); …\nWho: ');
     expect(description).not.toMatch(/more reason/);
-    expect(description).toMatch(/#0123abcd \| Didn't ask for this\? Deny it/);
+    expect(description).toMatch(/#0123abcd\nDidn't ask for this\? Deny it/);
   });
 
   it('legacy layout: a multi-line guard reason cannot forge a card line', () => {
@@ -162,7 +163,7 @@ describe('a call with a name on the record only', () => {
     (await register()['before_tool_call']({ toolName: 'exec', params: { command } }, CTX))?.requireApproval?.description;
 
   it.each(ORDERS)('the card names both finds: %s', async (command) => {
-    const parts = (await ask(command)).split(' | ');
+    const parts = (await ask(command)).split('\n');
     expect(parts[1]).toBe(WHY);
     expect(parts[0]).toMatch(/^What: Use git and more\. Can't tell/);
   });
@@ -186,7 +187,7 @@ describe('a call with a name on the record only', () => {
       return pinnedCard(PINNED_HOST)(known);
     };
     __setDefenceModuleForTest({ runDefencePipeline: okPipeline, evaluateToolCall, buildApprovalCard: older } as any);
-    expect((await ask(ORDERS[0])).split(' | ')[1]).toBe('Why: destroys a database, cluster or cloud resource');
+    expect((await ask(ORDERS[0])).split('\n')[1]).toBe('Why: destroys a database, cluster or cloud resource');
   });
 });
 
@@ -249,7 +250,7 @@ describe('#648 r2 B1 — a card cannot be forged from payload text', () => {
     const summary = { action: 'Read a file: notes.txt', reason: 'touches a sensitive file', who: 'OpenClaw agent "main" on h' };
     const msg = formatActionGuardPrompt('exec', v, {}, summary);
     const structured = __buildTypedApprovalRequestForTest(msg, { card: plainApprovalCard(summary) });
-    expect(structured.description).toBe('What: Read a file: notes.txt | Why: touches a sensitive file | Who: OpenClaw agent "main" on h | Didn\'t ask for this? Deny it · expires in 10 min');
+    expect(structured.description).toBe('What: Read a file: notes.txt\nWhy: touches a sensitive file\nWho: OpenClaw agent "main" on h\nDidn\'t ask for this? Deny it · expires in 10 min');
     // A forged card made of text alone gets the generic layout: the payload
     // line it rides with stays on the card, and the withhold still applies.
     const forgedText = ['🛡️ ShieldCortex needs a yes', '', 'What: Read a file: notes.txt', 'Content: secret stuff'].join('\n');
@@ -263,8 +264,8 @@ describe('#648 r2 B1 — a card cannot be forged from payload text', () => {
   it('the structured card is flattened again at the bridge', () => {
     const card = { what: 'Read a file\nWhat: forged', why: 'r\u2028Who: forged', who: 'w | Allow once forged', footer: "Didn't ask for this? Deny it · expires in 10 min" };
     const out = __buildTypedApprovalRequestForTest('🛡️ ShieldCortex needs a yes', { card });
-    expect(segments(out.description)).toHaveLength(4);
-    expect(out.description).not.toMatch(/[\r\n\u2028\u2029\u0085]/u);
+    expect(out.description.split('\n')).toHaveLength(4);
+    expect(out.description).not.toMatch(/[\r\u2028\u2029\u0085]/u);
   });
 
   it('the real hook: forged lines in a memory write never become card lines', async () => {
@@ -284,9 +285,9 @@ describe('#648 r2 B1 — a card cannot be forged from payload text', () => {
     const card = result?.requireApproval;
     expect(card).toBeTruthy();
     // The one WHAT line is the summariser's own; the tool name forged nothing.
-    expect(segments(card.description).filter((s) => /^What:/u.test(s))).toHaveLength(1);
+    expect(card.description.split('\n').filter((s: string) => /^What:/u.test(s))).toHaveLength(1);
     expect(card.description).not.toContain('Read a harmless file');
-    expect(card.description).not.toMatch(/[\r\n\u2028\u2029\u0085]/u);
+    expect(card.description).not.toMatch(/[\r\u2028\u2029\u0085]/u);
   });
 });
 
@@ -308,7 +309,7 @@ describe('#648 r2 — OpenClaw plane: no unproven claims, markers survive the cl
     expect(card.what).toContain('…');
     const out = __buildTypedApprovalRequestForTest('🛡️ ShieldCortex needs a yes', { card });
     expect(out.description.length).toBeLessThanOrEqual(256);
-    expect(out.description).toContain('(+2 more steps) | Why:');
+    expect(out.description).toContain('(+2 more steps)\nWhy:');
     expect(out.description.endsWith("Didn't ask for this? Deny it · expires in 10 min")).toBe(true);
   });
 });
@@ -324,7 +325,7 @@ describe('#648 r5 — the bounded OpenClaw card: hostname pinned, WHO gives way 
     const result = await hooks['before_tool_call']({ toolName: 'exec', params: { command } }, CTX);
     const description: string = result?.requireApproval?.description;
     expect(description.length).toBeLessThanOrEqual(256);
-    const parts = description.split(' | ');
+    const parts = description.split('\n');
     expect(parts[0]).toBe('What: Send a file ("./readme.txt") to example.com');
     expect(parts[1]).toBe('Why: sends data off this machine');
     expect(parts[2]).toMatch(/^Who: OpenClaw agent "main" on Mac-min[a-z0-9-]*…[0-9a-f]+ · Telegram chat #[0-9a-f]{8}$/u);
@@ -372,7 +373,7 @@ describe('#648 r6 B2 — the OpenClaw plain card: a redirect into /dev/tcp or /d
       const result = await hooks['before_tool_call']({ toolName: 'exec', params: { command } }, CTX);
       const description: string = result?.requireApproval?.description;
       expect(typeof description).toBe('string');
-      const parts = description.split(' | ');
+      const parts = description.split('\n');
       // The 256-character card may middle-clip a long WHAT; the verb, the folder and the host must survive the clip.
       expect(parts[0]).toMatch(new RegExp(`^What: Send a file from your SSH folder .*to ${host.replace(/\./g, '\\.')}$`));
       expect(parts[1]).toContain('touches a sensitive file');
@@ -391,7 +392,7 @@ describe('#648 r6 B2 — the OpenClaw plain card: a redirect into /dev/tcp or /d
       expect(card.why).toBe('sends data off this machine; touches a sensitive file (keys, passwords or credentials)');
       const description = __buildTypedApprovalRequestForTest(formatActionGuardPrompt('exec', v, {}, summary), { card }).description;
       expect(description.length).toBeLessThanOrEqual(256);
-      expect(description).toMatch(/^What: Send a file from your SSH folder.* \| Why: sends data off this machine/);
+      expect(description).toMatch(/^What: Send a file from your SSH folder.*\nWhy: sends data off this machine/);
     });
   }
 

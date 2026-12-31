@@ -4876,7 +4876,40 @@ function plainCardDescription(detail: ApprovalPromptDetail | undefined): string 
   const fields = [card.what, card.why, card.who, card.footer];
   if (!fields.every((f) => typeof f === "string" && f.trim())) return null;
   const [what, why, who, footer] = fields.map(flattenPromptField);
-  return [`What: ${what}`, `Why: ${why}`, `Who: ${who}`, footer].join(" | ");
+  return [`What: ${what}`, `Why: ${why}`, `Who: ${who}`, footer].join("\n");
+}
+
+/** The first host release checked to take a 512-character description. Older
+ *  ones take 256, and a longer request is refused: the card never arrives. */
+const LONG_DESCRIPTION_SINCE = [2026, 9, 6];
+
+/** The description limit of the host this plugin runs in, by the version the
+ *  host itself reports. Anything it cannot read as new enough is 256. */
+export function approvalDescriptionMax(version: string | null = _hostRuntimeVersion): number {
+  const m = /^v?(\d{4})\.(\d{1,3})\.(\d{1,4})(-.*)?$/u.exec(version ?? "");
+  if (!m) return 256;
+  for (let i = 0; i < 3; i += 1) {
+    const diff = Number(m[i + 1]) - LONG_DESCRIPTION_SINCE[i];
+    if (diff !== 0) return diff > 0 ? 512 : 256;
+  }
+  return m[4] ? 256 : 512;
+}
+
+/** The phone card as the host gets it, line breaks kept, or null when there is
+ *  none or it is not one this host would take. Each line is flattened again. */
+function phoneCardText(detail: ApprovalPromptDetail | undefined): { title: string; description: string } | null {
+  const phone = detail?.phone;
+  if (!phone || typeof phone !== "object" || typeof phone.title !== "string") return null;
+  const title = flattenPromptField(phone.title);
+  if (!title || title.length > 80) return null;
+  const max = approvalDescriptionMax();
+  for (const lines of max === 512 ? [phone.long, phone.short] : [phone.short]) {
+    if (!Array.isArray(lines) || lines.length === 0 || !lines.every((l) => typeof l === "string")) continue;
+    // The warning sign ends in a character the flattener would spell out.
+    const description = lines.map((l) => (l.startsWith("⚠️ ") ? `⚠️ ${flattenPromptField(l.slice(3))}` : flattenPromptField(l))).join("\n");
+    if (description.trim() && description.length <= max) return { title, description };
+  }
+  return null;
 }
 
 function buildTypedApprovalRequest(message: string, detail?: ApprovalPromptDetail): NonNullable<TypedBeforeToolCallResult["requireApproval"]> {
@@ -4890,6 +4923,7 @@ function buildTypedApprovalRequest(message: string, detail?: ApprovalPromptDetai
     .filter((line) => !/^\[(?:Approve|Allow[^\]]*|Deny)\]/i.test(line));
   const rawTitle = (lines[0] || "ShieldCortex approval required").replace(/^🛡️\s*/u, "");
   const detailLines = lines.slice(1);
+  const phone = phoneCardText(detail);
   const plainCard = plainCardDescription(detail);
   const withholdPayload = SECRET_EGRESS_PROMPT.test(message);
   const details = plainCard ?? ((
@@ -4905,8 +4939,8 @@ function buildTypedApprovalRequest(message: string, detail?: ApprovalPromptDetai
       : "info";
 
   return {
-    title: truncateApprovalText(rawTitle, 80),
-    description: truncateApprovalText(details, 256),
+    title: phone?.title ?? truncateApprovalText(rawTitle, 80),
+    description: phone?.description ?? (plainCard !== null && plainCard.length <= 256 ? plainCard : truncateApprovalText(details, 256)),
     // A plain card carries no severity word; everything that reaches a card is
     // the guard's dangerous tier (catastrophic never gets one): "warning".
     severity: plainCard !== null ? "warning" : severity,

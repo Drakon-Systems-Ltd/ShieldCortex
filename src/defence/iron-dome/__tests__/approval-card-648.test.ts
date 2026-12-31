@@ -67,8 +67,8 @@ describe('#648 — the screenshot card', () => {
     expect(description).toContain('details withheld: could not summarise safely');
   });
 
-  it('with the summary: what, why, who, plus allow-once/deny and the expiry', () => {
-    const card = buildApprovalCard({
+  it('with the three lines alone: what, why, who, plus allow-once/deny and the expiry', () => {
+    const { phone: _phone, ...card } = buildApprovalCard({
       tool: 'Bash',
       input: { command: 'cat ~/.ssh/config' },
       signals: ['touch-sensitive-path'],

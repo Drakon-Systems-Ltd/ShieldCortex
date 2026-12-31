@@ -36,6 +36,7 @@ import { existsSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { redactCredentials, scanForCredentials } from '../credential-leak/index.js';
+import { CONNECTS, phoneCard, phoneTitle, signalSeverity, worstCases, type PhoneCard } from './approval-card-phone.js';
 import { classifyFamily, evaluateToolCall, extractCommand, extractPath, extractUrl, normaliseToolName } from './tool-action-guard.js';
 
 /** What the card shows in place of a target that looks like a credential. */
@@ -3239,6 +3240,41 @@ function stepChangesControl(seg: Segment, u: Unwrapped, category: Category | und
  */
 function explainShell(command: string, known: readonly ShellDoubt[], signals: readonly string[], max: number): string {
   if (!command.trim()) return 'Run a shell command. ShieldCortex was not given the command';
+  const { found, danger, unnamed, script, changes, place, settings, rest, why } = readShell(command, known, signals);
+  // A danger, then a change to the settings, comes before anything else.
+  const facts = (first: boolean) => CATEGORY_FACTS.filter(([c]) => found.has(c) && danger.includes(c) === first).map(([, words]) => words);
+  const [lead, others] = [[...facts(true), ...(changes ? [`change ${changes}`] : [])], facts(false)];
+  const unknown = settings && !changes ? [`Can't tell if it changes ${settings}`]
+    : [...(place ? [`Can't tell how it uses files ${CARD_PLACES[place]}`] : []), ...(why ? [`Can't tell ${rest}: ${why}`] : []), `Can't tell ${rest}`];
+  const said: string[] = [];
+  const scripts = script ? [...(script.lines ? [`run a ${script.language} script (${script.lines} line${script.lines === 1 ? '' : 's'})`] : []), `run a ${script.language} script`] : [''];
+  for (let n = others.length; n >= 0; n -= 1) for (const s of scripts) {
+    const list = [...lead, s, ...others.slice(0, n)].filter(Boolean).join(', ');
+    if (list) said.push(n < others.length || unnamed ? `${list} and more` : list);
+  }
+  for (let n = lead.length; n > 0; n -= 1) said.push(`${lead.slice(0, n).join(', ')} and more`);
+  if (lead.length === 0) said.push(...(script ? ['run a script'] : ['run a shell command', 'run a command']));
+  const capital = (k: string) => `${k[0].toUpperCase()}${k.slice(1)}`;
+  const lines = said.flatMap((k) => unknown.map((q) => `${capital(k)}. ${q}`));
+  return lines.find((l) => l.length <= max) ?? (lead.length > 0 ? `${capital(lead[0])} and more` : lines[lines.length - 1]);
+}
+
+/** What `explainShell` and the phone card both say about a command: the steps understood, and what is not. */
+interface ShellReading {
+  found: ReadonlySet<Category>;
+  danger: readonly Category[];
+  unnamed: boolean;
+  script: { language: string; lines: number | null } | null;
+  /** The control settings a step changes, and those the command only names. */
+  changes: string | null;
+  settings: string | null;
+  place: CardPlace | null;
+  /** The part that is not understood, and why. */
+  rest: string;
+  why: string | undefined;
+}
+
+function readShell(command: string, known: readonly ShellDoubt[], signals: readonly string[]): ShellReading {
   const { text, bodies } = splitHeredocs(command);
   const { segments, doubts } = parseShell(text);
   const lost = (['ansi-c-quoting', 'command-substitution', 'process-substitution'] as const).some((d) => doubts.has(d));
@@ -3281,28 +3317,13 @@ function explainShell(command: string, known: readonly ShellDoubt[], signals: re
   // The settings lead only when they are what the guard matched.
   const settings = !place || signals.some((s) => CONTROL_SIGNALS.includes(s)) ? controlSettings(command) : null;
   if (changes) found.delete('write');
-  // A danger, then a change to the settings, comes before anything else.
-  const facts = (lead: boolean) => CATEGORY_FACTS.filter(([c]) => found.has(c) && danger.includes(c) === lead).map(([, words]) => words);
-  const [lead, others] = [[...facts(true), ...(changes ? [`change ${changes}`] : [])], facts(false)];
-  const steps = [...lead, ...others];
   // Every step is understood, but not which one the guard's reasons are about.
-  const allKnown = !script && !unnamed && danger.length === 0 && steps.length > 0 && [...doubts].every((d) => d === 'uncovered-signal');
-  const rest = allKnown ? 'which step is risky' : script ? (steps.length > 0 ? 'what the script does' : 'what it does') : steps.length > 0 ? 'what the rest does' : 'what it does';
+  const allKnown = !script && !unnamed && danger.length === 0 && (found.size > 0 || changes !== null) && [...doubts].every((d) => d === 'uncovered-signal');
+  const steps = found.size > 0 || changes !== null;
+  const rest = allKnown ? 'which step is risky' : script ? (steps ? 'what the script does' : 'what it does') : steps ? 'what the rest does' : 'what it does';
   if (!loops) doubts.delete('shell-syntax');
   const why = command.length > MAX_COMMAND_CHARS ? 'it is too long' : script ? undefined : DOUBT_REASONS.find(([ids]) => ids.some((d) => doubts.has(d)))?.[1];
-  const unknown = settings && !changes ? [`Can't tell if it changes ${settings}`]
-    : [...(place ? [`Can't tell how it uses files ${CARD_PLACES[place]}`] : []), ...(why ? [`Can't tell ${rest}: ${why}`] : []), `Can't tell ${rest}`];
-  const said: string[] = [];
-  const scripts = script ? [...(script.lines ? [`run a ${script.language} script (${script.lines} line${script.lines === 1 ? '' : 's'})`] : []), `run a ${script.language} script`] : [''];
-  for (let n = others.length; n >= 0; n -= 1) for (const s of scripts) {
-    const list = [...lead, s, ...others.slice(0, n)].filter(Boolean).join(', ');
-    if (list) said.push(n < others.length || unnamed ? `${list} and more` : list);
-  }
-  for (let n = lead.length; n > 0; n -= 1) said.push(`${lead.slice(0, n).join(', ')} and more`);
-  if (lead.length === 0) said.push(...(script ? ['run a script'] : ['run a shell command', 'run a command']));
-  const capital = (k: string) => `${k[0].toUpperCase()}${k.slice(1)}`;
-  const lines = said.flatMap((k) => unknown.map((q) => `${capital(k)}. ${q}`));
-  return lines.find((l) => l.length <= max) ?? (lead.length > 0 ? `${capital(lead[0])} and more` : lines[lines.length - 1]);
+  return { found, danger, unnamed, script, changes, place, settings, rest, why };
 }
 
 const [EXPLAIN_MIN, EXPLAIN_MAX, EXPLAIN_ROOM] = [58, 88, 151]; // Room: 256 less the labels, the footer and the shortest WHO.
@@ -3337,6 +3358,9 @@ export interface ApprovalCardSummary {
   reason: string;
   /** Line 3 body — agent, host and session (no `Who:` prefix). */
   who: string;
+  /** The same call as a phone card: the agent's claim as the title, short
+   *  findings, the worst case. Interactive cards only, never the webhook's. */
+  phone?: PhoneCard;
 }
 
 export interface ApprovalCardInput extends ApprovalCardActionInput, ApprovalCardWhoInput {
@@ -3357,12 +3381,169 @@ export function buildApprovalCard(input: ApprovalCardInput): ApprovalCardSummary
     .filter(Boolean)
     .slice(0, MAX_EXTRA_REASONS)
     .map((r) => (r.length > MAX_EXTRA_REASON_LEN ? `${r.slice(0, MAX_EXTRA_REASON_LEN - 1).trimEnd()}…` : r));
+  const who = describeWho(input);
+  let phone: PhoneCard | undefined;
+  try {
+    phone = buildPhoneCard(input, extra, who);
+  } catch { /* the channel lays out the three lines instead */ }
   return {
     action,
     // The package findings lead: they are the new information on an install card.
     reason: extra.length ? [...extra, base].join(REASON_SEPARATOR) : base,
-    who: describeWho(input),
+    who,
+    ...(phone ? { phone } : {}),
   };
+}
+
+// ── The phone card's facts ──────────────────────────────────────────────────
+
+/** Longest finding: a target or a package name may make one long. */
+const MAX_FINDING_LEN = 90;
+
+/** Phrases of `SIGNAL_PHRASES` that are too long for one bullet. The rest read "It <phrase>". */
+export const SHORT_FINDINGS: Readonly<Record<string, string>> = Object.freeze({
+  'touch-sensitive-path': 'It touches a file with keys, passwords or credentials',
+  'env-credential-egress': 'It may send a credential to a site I don\'t recognise',
+  'secret-egress': 'It tries to send a secret off this computer',
+  'secret-egress-fold': 'It tries to send a secret off this computer',
+  'openclaw-process-unknown-action': "It asks a running command for something I don't recognise",
+  'package-advisory': 'It installs a version with a published security advisory',
+  'package-new-version': 'It installs a version published only days ago',
+  'package-source-only': 'It installs a package that runs its setup code',
+  'persistence-risk': 'It sets something up to run again on its own',
+  'raw-disk-write': 'It writes straight onto a disk, which can destroy data',
+  'redirect-to-block-device': 'It writes straight onto a disk, which can destroy data',
+  'fork-bomb': 'It could freeze the computer with copies of itself',
+  'pipe-download-to-shell': 'It downloads code and runs it straight away',
+  'pipe-download-stdin-exec': 'It downloads code and runs it straight away',
+  'pipe-download-module-exec': 'It downloads code and runs it straight away',
+  'script-check-time-limit': 'It took too long for me to check',
+  'opaque-script-invocation': "It runs a script I can't read",
+  'opaque-script': "It runs a script I can't read",
+  'opaque-command-substitution': "I can't see all of the command",
+  'shell-injection': 'It looks like it slips in an extra command',
+  'oversized-command': 'It is too long for me to check fully',
+  'command-evidence-unscannable': 'It is too large or complex for me to check fully',
+  'invalid-tool-input': "It uses a tool in a way I don't recognise",
+  'unknown-keys': "It passes settings I don't recognise",
+  held: 'It needs a lease another session holds',
+  unknown: "I can't confirm who holds the action lease",
+  'fallback-scan': 'My backup check flagged it (the main check was unavailable)',
+  'redacted-signal': 'It matched another safety rule',
+  'readiness-demoted': 'It is the first call since I went watch-only',
+  'readiness-promoted': 'It is the first call since I began enforcing',
+  'readiness-started': 'It is the first call since I began watching here',
+});
+
+/** One signal as a short sentence. An id no table knows is never shown. */
+export function describeFinding(id: string): string {
+  return own(SHORT_FINDINGS, id) ?? `It ${own(SIGNAL_PHRASES, id) ?? 'matched another safety rule'}`;
+}
+
+/** A step the parser named, as a finding, and the signal class that already says it. */
+const STEP_FINDINGS: ReadonlyArray<readonly [Category, string, SignalClass?]> = [
+  ['network', CONNECTS, 'send'], ['fetch-run', 'It downloads code and runs it', 'fetch-run'], ['disk', 'It changes or erases a disk', 'disk'],
+  ['delete', 'It deletes files', 'delete'], ['stop', 'It stops or restarts a program', 'stop'], ['install', 'It installs software', 'install'],
+  ['firewall', 'It views or changes network rules', 'firewall'], ['scheduler', 'It views or changes scheduled jobs', 'scheduler'],
+  ['perms', 'It changes who can access files', 'perms'], ['system', 'It restarts or shuts down this computer'], ['write', 'It changes files'],
+  ['move', 'It moves or copies files', 'move'], ['git', 'It uses git', 'git'], ['script', 'It runs a program or script', 'script'], ['read', 'It reads or lists files'],
+];
+
+/** What the call is, by the tool's own kind, for the title when there is no claim. */
+const WANTS: Readonly<Record<string, string>> = {
+  exec: 'run a command', read: 'read files', write: 'change files', delete: 'delete something', network: 'use the internet', git: 'use git', memory: 'change its memory',
+};
+
+/** True when the guard still sees a change to its controls once the settings' names are blanked out: the names alone did not raise it. */
+function controlBeyondNames(command: string): boolean {
+  try {
+    if (command.length > MAX_COMMAND_CHARS) return true;
+    const blanked = CONTROL_SETTINGS.reduce((t, [re]) => t.replace(re, '/notes.txt'), command);
+    return (evaluateToolCall('Bash', { command: blanked }).signals ?? []).some((s) => CONTROL_SIGNALS.includes(s));
+  } catch { return true; }
+}
+
+/**
+ * The phone card (#648, #875). Its findings are the facts the lines above are
+ * made of and nothing else: the guard's signals, the package check, the parsed
+ * WHAT, and for a command that is not fully understood the steps that are and
+ * the part that is not. The agent's claim is read for the title alone, after
+ * and apart from them.
+ */
+function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who: string): PhoneCard {
+  const args = (input.input && typeof input.input === 'object' && !Array.isArray(input.input) ? input.input : {}) as Record<string, unknown>;
+  const family = classifyFamily(String(input.tool ?? ''));
+  const exec = family === 'exec' && String(input.tool ?? '').trim().toLowerCase() !== 'process';
+  const list = (v: unknown) => (Array.isArray(v) ? v.map((s) => String(s ?? '').trim()) : []);
+  const verdict = list(input.signals);
+  const signals = [...new Set([...verdict, ...list(input.extraSignals)])];
+  const ranked = signals.map((id, i) => ({ id, i }))
+    .sort((a, b) => Number(REASSURING_SIGNALS.has(a.id)) - Number(REASSURING_SIGNALS.has(b.id)) || signalSeverity(a.id) - signalSeverity(b.id) || a.i - b.i)
+    .map(({ id }) => id);
+
+  const described = describeAction(input);
+  const command = exec ? extractCommand(args) : '';
+  const shell = command.trim() ? readShell(command, described.doubts, verdict) : null;
+
+  // A setting that is only named is not one that is changed: say which. Next to
+  // a serious signal, which is certain, the mention goes second and on one line.
+  const isControl = (id: string) => CONTROL_SIGNALS.includes(id);
+  const serious = (id: string) => signalSeverity(id) < signalSeverity('registry-code-exec');
+  let control: string[] | null = null;
+  if (shell && ranked.some(isControl) && !controlBeyondNames(command)) {
+    const settings = controlSettings(command);
+    if (shell.changes) control = [`It changes ${shell.changes}`];
+    else if (settings) {
+      const other = ranked.findIndex((id) => !isControl(id) && serious(id));
+      control = other === -1 ? [`It mentions ${settings}`, "I can't tell if it changes them"] : [`It mentions ${settings}, I can't tell if it changes them`];
+      if (other !== -1) ranked.unshift(...ranked.splice(other, 1));
+    }
+  }
+
+  const named: string[][] = ranked.map((id) => (control && isControl(id) ? control : [describeFinding(id)]));
+  // The package check says more than "installs software", and comes right before it.
+  const at = ranked.findIndex((id) => !serious(id));
+  named.splice(at === -1 ? named.length : at, 0, ...extra.map((r) => [clipLine(r, MAX_FINDING_LEN)]));
+  if (named.length === 0) named.push([describeFinding('redacted-signal')]);
+
+  const parsed: string[] = [];
+  const steps: string[] = [];
+  // "It wants to", so that it never reads as something the reader is told to do.
+  if (described.confident) parsed.push(clipLine(`It wants to ${described.text.charAt(0).toLowerCase()}${described.text.slice(1)}`, MAX_FINDING_LEN));
+  else if (!shell) parsed.push(exec ? 'I was not given the command' : "I can't tell what it does");
+  else {
+    if (!control) {
+      if (shell.changes) parsed.push(`It changes ${shell.changes}`);
+      else if (shell.settings) parsed.push(`It mentions ${shell.settings}`, "I can't tell if it changes them");
+      else parsed.push(shell.place ? `I can't tell how it uses files ${CARD_PLACES[shell.place]}` : `I can't tell ${shell.rest}`);
+    }
+    const classes = new Set(signals.map(signalClass));
+    for (const [category, text, said] of STEP_FINDINGS) if (shell.found.has(category) && !(said && classes.has(said))) steps.push(text);
+    if (shell.script) {
+      const { language, lines } = shell.script;
+      steps.push(`It runs a ${language} script${lines ? ` (${lines} line${lines === 1 ? '' : 's'})` : ''}`);
+    }
+  }
+  // Where it goes matters more than the rest of a long list, but not more than a serious signal.
+  const several = new Set(ranked.filter(serious).map((id) => (isControl(id) ? 'control' : id))).size > 1;
+  const connects = !several && steps.includes(CONNECTS) ? [CONNECTS] : [];
+  // Two serious signals are both named before a plain "I can't tell".
+  const first = several && !described.confident ? 2 : 1;
+  const findings = [...new Set([...named.slice(0, first).flat(), ...parsed, ...connects, ...named.slice(first).flat(), ...steps])];
+
+  const name = /^OpenClaw agent "([^"]+)"/.exec(who)?.[1];
+  // `main` is the host's name for its only agent, not a name anyone gave it.
+  const agent = input.plane === 'claude-code' ? 'Claude Code' : name && name !== 'main' ? `${name.charAt(0).toUpperCase()}${name.slice(1)}` : 'The agent';
+  const title = phoneTitle({
+    agent,
+    wants: (exec || family !== 'exec' ? WANTS[family] : 'control a running command') ?? 'use a tool',
+    describable: exec,
+    // OpenClaw's exec calls it `title`, Claude Code's Bash `description`.
+    claim: input.plane === 'claude-code' ? args.description : args.title,
+    flatten: flattenCardText,
+    gate: withholdSecretCardLine,
+  });
+  return phoneCard(title, findings, worstCases(signals), who.replace(/^.*? on /, 'On '));
 }
 
 // ── #815 A: the webhook card is a fixed template ────────────────────────────
