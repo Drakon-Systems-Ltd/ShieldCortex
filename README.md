@@ -50,6 +50,14 @@ Setup asks which hosts to connect. It can change configuration and restart the O
 <details>
 <summary>Technical reference: version notes, installation, host behaviour and limits</summary>
 
+5.34.0 is a minor release on 5.33.3. Where the Cloud check-in already runs, it
+now also says which ShieldCortex version is running and whether the guard is
+on, off or unknown for each agent found. It sends no commands, file names,
+paths, project names or settings. No guard decision changes, no default
+changes, no configuration change and no database schema change. If you upgrade
+by hand, update the OpenClaw plugin with ShieldCortex. See the [5.34.0 release
+notes](CHANGELOG.md#5340---2026-12-31).
+
 5.33.3 is a patch on 5.33.2. On OpenClaw hosts that report version 2026.9.6 or
 later, approval cards can now be laid out for a phone. Some cards there keep
 the current layout, and every other host keeps the current card. What is held
