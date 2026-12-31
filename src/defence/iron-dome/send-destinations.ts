@@ -30,6 +30,8 @@ export interface SendStatement {
   reader?: string;
   /** The file its output is written to. */
   writes?: string;
+  /** A redirection takes its standard output away from a pipe behind it. */
+  elsewhere?: true;
   /** The here-string it reads. */
   fed?: string;
 }
@@ -74,7 +76,7 @@ const CLIENT_RE = /^(?:curl|wget)(?:\.exe)?$/;
 const CLIENT_TEXT_RE = /\b(?:curl|wget)\b/;
 const SHELL_RE = /^(?:bash|sh|zsh|ksh|dash|ash)$/;
 /** Commands that print or search their arguments, or keep them as a message. */
-const INERT_RE = /^(?:echo|printf|grep|egrep|fgrep|rg|ag|ack|git|gh|cat|which|type|man|test|\[|\[\[|:|true)$/;
+export const INERT_RE = /^(?:echo|printf|grep|egrep|fgrep|rg|ag|ack|git|gh|cat|which|type|man|test|\[|\[\[|:|true)$/;
 /** Commands that hand an argument to a shell, wherever they stand in the statement. */
 const RUNS_STRINGS_RE = /^(?:bash|sh|zsh|ksh|dash|ash|ssh|su|runuser|watch|xargs|parallel|find|flock|script|tmux|screen|docker|podman|nerdctl|kubectl|chroot|unshare|nsenter|strace|trap|foreach|pwsh)$/;
 const RUNS_NEXT_RE = /^(?:-[a-z]*c|-C|-a|--command|-Command|--run|run|start|shell)$/;
@@ -745,7 +747,7 @@ class SendReader {
 }
 
 /** The statements of the block that starts at `from`, without its braces, and the index of its last one. */
-function functionBody(list: readonly SendStatement[], from: number): { statements: SendStatement[]; end: number } | null {
+export function functionBody(list: readonly SendStatement[], from: number): { statements: SendStatement[]; end: number } | null {
   const head = list[from]?.words.indexOf('{') ?? -1;
   if (head < 0 || head > 2) return null;
   const statements: SendStatement[] = [];
