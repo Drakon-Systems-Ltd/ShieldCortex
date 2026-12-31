@@ -412,7 +412,7 @@ describe('one fact is said once, and no other fact is lost', () => {
   it.each([
     ['chmod 600 a.txt b.txt', 'change-permissions', '"a.txt" and 1 more'], ['chmod -x a.txt', 'change-permissions', '"a.txt"'], ['kill 4123456 4123457', 'stop-process-or-service', '2 running programs'],
     ['find ./a -type f -delete', 'recursive-find-delete', '"./a"'], ['cd app && npm i demo', 'local-package-install', '"demo"'], ['pip install -r a.txt', 'install-package', '"a.txt"'],
-    ['crontab -r', 'modify-scheduler', 'remove all scheduled jobs for this user'],
+    ['crontab -r', 'modify-scheduler', 'remove all scheduled jobs for the account it runs as'],
   ])('and one that names or counts them all does not: %s', (command, signal, named) => {
     expect(card(command, [signal]).findings).toEqual([expect.stringContaining(named)]);
   });
@@ -586,5 +586,101 @@ describe('the other cards', () => {
     expect(card.description).toMatch(/^Tool: remember \| Risk: high/);
     expect(card.description).not.toContain('\n');
     expect(card.description.length).toBeLessThanOrEqual(256);
+  });
+});
+
+describe('no untrue line and no lost target, on both hosts', () => {
+  const both = async (params: Record<string, unknown>, tool = 'exec') => {
+    const [long, short] = [await ask(params, { tool }), await ask(params, { tool, host: null })];
+    for (const [c, max] of [[long, 512], [short, 256]] as const) expect(c.description.length).toBeLessThanOrEqual(max);
+    return [long, short];
+  };
+  const worstOf = (d: string) => d.split('⚠️ Worst case\n')[1].split('\n').filter((l) => l.startsWith('• '));
+  const FIND = (tail: string) => `find ./cache -type f ${tail}`;
+  const DELETES = `• ${describeFinding('file-delete')}`;
+
+  it.each([
+    [FIND('-exec rm {} ./notes.txt \\;'), 'delete files found under "./cache", and also "./notes.txt"'],
+    [FIND('-exec rm -f ./notes.txt ./plan.txt {} +'), 'delete files found under "./cache", and also "./notes.txt" and 1 more'],
+    [FIND('-exec rm ./notes.txt \\; -delete'), 'delete files found under "./cache", and also "./notes.txt"'],
+    [FIND('-ok rm ./notes.txt \\; -delete'), 'delete files found under "./cache", and also "./notes.txt"'],
+  ])('a find that also deletes a target of its own names it: %s', async (command, said) => {
+    for (const c of await both({ command })) {
+      expect(bullets(c.description)).toContain(`• It wants to ${said}`);
+      expect(bullets(c.description)).toContain(DELETES);
+    }
+  });
+
+  it('a cut line still says there are more targets', async () => {
+    for (const c of await both({ command: 'find ./packages/server/cache -type f -exec rm ./docs/plans/notes.txt ./b.txt {} +' })) {
+      expect(bullets(c.description)).toContainEqual(expect.stringMatching(/^• It wants to delete files found.*notes\.txt" and 1 more$/));
+      expect(bullets(c.description)).toContain(DELETES);
+    }
+  });
+
+  it.each([
+    [FIND('-exec rm ./notes.txt \\;'), 'delete something: "./notes.txt"'],
+    [FIND('-exec rm {}.bak \\;'), 'delete files named after the ones it finds under: "./cache"'],
+  ])('a find that leaves the files it finds alone does not say they go: %s', async (command, said) => {
+    for (const c of await both({ command })) {
+      expect(bullets(c.description)).toEqual([`• It wants to ${said}`]);
+    }
+  });
+
+  it('-execdir runs in each folder, and the line says so', async () => {
+    for (const c of await both({ command: FIND('-execdir rm ./notes.txt \\;') })) expect(bullets(c.description)).toContain('• It wants to delete from the folders it finds under "./cache": "./notes.txt"');
+  });
+
+  it.each([FIND('-delete'), FIND('-exec rm {} +'), FIND('-exec rm -f {} \\;')])('a simple find deletion is said once: %s', async (command) => {
+    for (const c of await both({ command })) {
+      expect(bullets(c.description)).toContain('• It wants to delete the files it finds under: "./cache"');
+      expect(bullets(c.description)).not.toContain(DELETES);
+    }
+  });
+
+  it.each([
+    ['crontab -u demo -r', 'remove all scheduled jobs for account "demo" (crontab -r)'],
+    ['crontab -udemo -r', 'remove all scheduled jobs for account "demo" (crontab -r)'],
+    ['crontab -r -u demo', 'remove all scheduled jobs for account "demo" (crontab -r)'],
+    ['crontab -ru demo', 'remove all scheduled jobs for account "demo" (crontab -r)'],
+    ['crontab -u demo ./jobs.txt', 'change scheduled jobs for account "demo" (crontab)'],
+    ['crontab -udemo ./jobs.txt', 'change scheduled jobs for account "demo" (crontab)'],
+    ['crontab -r', 'remove all scheduled jobs for the account it runs as (crontab -r)'],
+    ['crontab ./jobs.txt', 'change scheduled jobs (crontab)'],
+  ])('whose scheduled jobs: %s', async (command, said) => {
+    for (const c of await both({ command })) {
+      expect(bullets(c.description)).toEqual([`• It wants to ${said}`]);
+      expect(c.description).not.toContain('for this user');
+    }
+  });
+
+  it('an account that looks like a secret is withheld', async () => {
+    for (const c of await both({ command: `crontab -u ${TOKEN} -r` })) expect(JSON.stringify(c)).not.toContain(TOKEN.slice(0, 10));
+  });
+
+  it.each([
+    'crontab -r; systemctl stop nginx', 'systemctl stop nginx && crontab -u demo -r', 'sudo crontab -u demo -r; sudo systemctl stop nginx', 'crontab -r',
+    'crontab -r; echo done; pkill demo',
+  ])('taking jobs off the schedule is not setting one up: %s', async (command) => {
+    for (const c of await both({ command })) {
+      expect(worstOf(c.description)[0]).toBe('• Something you rely on stops');
+      expect(c.description).not.toContain('Something keeps running on its own');
+    }
+  });
+
+  it.each([
+    'crontab ./jobs.txt', 'crontab ./jobs.txt; systemctl stop nginx', 'crontab -r; crontab ./jobs.txt', 'crontab -r ./jobs.txt', 'crontab -e',
+    'crontab -r; echo "0 1 * * * ./run" | crontab -', 'crontab -r; /usr/bin/crontab ./jobs.txt', 'crontab -u demo -r; sudo -u demo crontab ./jobs.txt',
+    'crontab -r && systemctl enable --now demo.timer', 'crontab -r; cp ./job /var/spool/cron/crontabs/demo', 'crontab -r; echo ./run | batch',
+  ])('setting one up keeps its warning: %s', async (command) => {
+    for (const c of await both({ command })) expect(worstOf(c.description)[0]).toBe('• Something keeps running on its own');
+  });
+
+  it.each(['process', 'gateway_process'].flatMap((tool) => ['kill', 'write', 'paste', 'send-keys'].map((action) => [tool, action])))('%s %s is not titled as reading files', async (tool, action) => {
+    for (const c of await both({ action, sessionId: 'abc', ...(action === 'kill' ? {} : { data: 'y' }) }, tool)) expect(c.title).toBe('Jarvis wants to control a running command');
+  });
+
+  it('a tool that does read files is still titled so', async () => {
+    for (const c of await both({ path: '~/.ssh/id_demo' }, 'read')) expect(c.title).toMatch(/^Jarvis wants to read files/);
   });
 });

@@ -38,6 +38,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { redactCredentials, scanForCredentials } from '../credential-leak/index.js';
 import { CONNECTS, phoneCard, phoneTitle, safeAgentName, signalSeverity, worstCases, type PhoneCard } from './approval-card-phone.js';
 import { classifyFamily, evaluateToolCall, extractCommand, extractPath, extractUrl, normaliseToolName } from './tool-action-guard.js';
+import { exactSpecialContractName } from './tool-input-schema.js';
 
 /** What the card shows in place of a target that looks like a credential. */
 export const WITHHELD_SECRET = '(withheld: looks like a secret)';
@@ -2420,6 +2421,49 @@ interface Step {
   feed?: Step;
 }
 
+/** What a deleting `find` removes: the files it `found`, files `shaped` after
+ *  their names (`{}.bak`), and the targets its own commands `fixed`. */
+function findDeletes(args: string[]): { deletes: boolean; found: boolean; shaped: boolean; fixed: string[]; inEach: boolean } {
+  const out = { deletes: args.includes('-delete'), found: args.includes('-delete'), shaped: false, fixed: [] as string[], inEach: false };
+  args.forEach((a, i) => {
+    const prog = basename(args[i + 1] ?? '');
+    if (!/^-(?:exec|ok)(?:dir)?$/.test(a) || !/^(?:rm|shred|unlink)$/.test(prog)) return;
+    const rest = args.slice(i + 2);
+    const end = rest.findIndex((w, k) => w === ';' || (w === '+' && rest[k - 1] === '{}'));
+    const targets = operands(prog, end === -1 ? rest : rest.slice(0, end));
+    const fixed = targets.filter((w) => !w.includes('{}'));
+    out.deletes = true;
+    out.fixed.push(...fixed);
+    if (targets.includes('{}') || targets.length === 0) out.found = true;
+    if (targets.some((w) => w !== '{}' && w.includes('{}'))) out.shaped = true;
+    if (fixed.length > 0 && a.endsWith('dir')) out.inEach = true;
+  });
+  return out;
+}
+
+/** A `crontab` or `at` call: whose jobs, and whether it only takes jobs away. */
+function scheduleCall(prog: string, args: string[]): { account: string | undefined; removes: boolean } {
+  const p = parseArgs(prog, args, { value: prog === 'crontab' ? 'u' : 'fqt' });
+  const has = (names: string[]) => hasOption(p, names);
+  if (prog === 'at') return { account: undefined, removes: has(['-d', '-r']) && !has(['-f', '-t']) };
+  return { account: optionValues(p, ['-u']).pop(), removes: has(['-r']) && !has(['-e']) && p.operands.length === 0 };
+}
+
+/** Does `command` take jobs off the schedule, with every other step known to
+ *  set nothing up? False whenever a part of it is not fully understood. */
+function onlyRemovesJobs(command: string): boolean {
+  try {
+    const { segments, truncated, doubts } = parseShell(command);
+    const unclear = (ds: Iterable<ShellDoubt>) => [...ds].some((d) => OUTSIDE_UNDERSTOOD_SUBSET[d].effect === 'generic');
+    if (truncated || segments.length > MAX_ATTRIBUTED || unclear(doubts)) return false;
+    const steps = segments.map((seg) => ({ seg, u: unwrap(seg) }));
+    const removes = ({ u }: Step) => (u.prog === 'crontab' || u.prog === 'at') && scheduleCall(u.prog, u.args).removes;
+    return steps.some(removes) && steps.every((step) => step.seg.writes.length === 0 && isTrustedProgram(step.u.argv0)
+      && !unclear(stepDoubts(step.seg, step.u, false, false))
+      && (removes(step) || DOES_NOTHING_ELSE.has(step.u.prog) || describeStep(step, { signals: [] })?.category === 'stop'));
+  } catch { return false; }
+}
+
 function describeProgram(step: Step, ctx: ShellContext): Described | null {
   const { seg } = step;
   const { prog, argv0, args } = step.u;
@@ -2476,10 +2520,20 @@ function describeProgram(step: Step, ctx: ShellContext): Described | null {
     return { category: 'delete', sentence: recursive ? `Delete a folder and everything in it: ${target}` : `Delete a file: ${target}` };
   }
   if (prog === 'find') {
-    const deletes = args.includes('-delete')
-      || args.some((a, i) => (a === '-exec' || a === '-execdir') && /^(?:rm|shred|unlink)$/.test(basename(args[i + 1] ?? '')));
+    const { deletes, found, shaped, fixed, inEach } = findDeletes(args);
     const root = args[0] && !args[0].startsWith('-') && !args[0].startsWith('(') && args[0] !== '!' ? quoted(args[0]) : null;
-    if (deletes) return { category: 'delete', sentence: `Delete the files it finds under: ${root ?? 'the current folder'}`, partial: (root === null && args.some((a) => !/^[-(!]/.test(a))) || (args[1] !== undefined && !/^[-(!]/.test(args[1])) };
+    if (deletes) {
+      const under = root ?? 'the current folder';
+      if (fixed.length > 0) {
+        const own = `${quoted(mostSensitive(fixed), 40)}${andMore(fixed.length - 1)}`;
+        // The count is at the end, where a cut line keeps it. `partial` keeps the general finding too.
+        if (inEach && !found && !shaped) return { category: 'delete', sentence: `Delete from the folders it finds under ${under}: ${own}`, partial: true };
+        if (!found && !shaped) return { category: 'delete', sentence: `Delete something: ${own}` };
+        return { category: 'delete', sentence: `Delete files found under ${under}, and also ${own}`, partial: true };
+      }
+      const rootsLeftOut = (root === null && args.some((a) => !/^[-(!]/.test(a))) || (args[1] !== undefined && !/^[-(!]/.test(args[1]));
+      return { category: 'delete', sentence: `Delete ${shaped ? 'files named after the ones' : 'the files'} it finds under: ${under}`, partial: rootsLeftOut || (shaped && found) };
+    }
     return { category: 'read', kind: 'search', sentence: root ? `Search for files under: ${root}` : 'Search for files' };
   }
   if (prog === 'mv' || prog === 'cp' || prog === 'install' || prog === 'ln') {
@@ -2551,10 +2605,14 @@ function describeProgram(step: Step, ctx: ShellContext): Described | null {
   const stop = describeStop(prog, args, ctx);
   if (stop) return stop;
   if (prog === 'crontab') {
-    return args.includes('-r')
-      ? { category: 'scheduler', sentence: 'Remove all scheduled jobs for this user (crontab -r)' }
-      : { category: 'scheduler', sentence: 'Change scheduled jobs (crontab)' };
+    const { account, removes } = scheduleCall(prog, args);
+    const named = account !== undefined && account !== '' && !/[$`*?]/.test(account);
+    const whose = named ? ` for account ${quoted(account, 24)}` : account !== undefined ? ' for an account it could not identify' : '';
+    return removes
+      ? { category: 'scheduler', sentence: `Remove all scheduled jobs${whose || ' for the account it runs as'} (crontab -r)` }
+      : { category: 'scheduler', sentence: `Change scheduled jobs${whose} (crontab)` };
   }
+  if (prog === 'at' && scheduleCall(prog, args).removes) return { category: 'scheduler', sentence: 'Remove scheduled jobs (at)' };
   if (['at', 'batch', 'systemd-run', 'schtasks'].includes(prog)) {
     return { category: 'scheduler', sentence: `Schedule a job to run later (${prog})` };
   }
@@ -3506,14 +3564,15 @@ const AS_ROOT = ', as administrator (sudo)';
 const STATED: ReadonlyArray<readonly [string, RegExp]> = [
   ['stop-process-or-service', /^Stop (?:the service: |every program |a running program|\d+ running programs |running programs by name|a program it started |a background job )/],
   ['service-restart', /^Restart the service: /],
-  ['modify-scheduler', /^(?:Change scheduled jobs|Remove all scheduled jobs|Schedule a job)\b/],
+  ['modify-scheduler', /^(?:Change scheduled jobs|Remove (?:all )?scheduled jobs|Schedule a job)\b/],
   ['modify-network-firewall', /^Change firewall or network rules\b/],
   ['install-package', /^Install (?:a package|\d+ packages|system software|the packages listed in)\b/],
   ['install-package-global', /^Install (?:system software: |.* \([a-z-]+, whole machine\)$)/],
   ['local-package-install', /^Install (?:a package|\d+ packages|the packages listed in|this project's dependencies)\b/],
   ['registry-code-exec', /^Download and run a package\b/],
   ['file-delete', /^Delete (?:a file|files|a folder|folders|the files it finds|something)\b/],
-  ['recursive-find-delete', /^Delete the files it finds under: /],
+  // The other two are what such a command really deletes when it is not the files it finds.
+  ['recursive-find-delete', /^Delete (?:the files it finds under|files named after the ones it finds under|something): /],
   ['truncate-to-zero', /^Empty /],
   ['move-or-copy', /^(?:Move|Copy) (?:a file|\d+ files)\b/],
   ['change-permissions', /^Change who can access /],
@@ -3569,7 +3628,9 @@ function controlBeyondNames(command: string): boolean {
 function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who: string): PhoneCard {
   const args = (input.input && typeof input.input === 'object' && !Array.isArray(input.input) ? input.input : {}) as Record<string, unknown>;
   const family = classifyFamily(String(input.tool ?? ''));
-  const exec = family === 'exec' && String(input.tool ?? '').trim().toLowerCase() !== 'process';
+  // The guard files this tool under "read"; what it does is act on a running command.
+  const acts = exactSpecialContractName(String(input.tool ?? '')) === 'openclaw.process';
+  const exec = family === 'exec' && !acts;
   const list = (v: unknown) => (Array.isArray(v) ? v.map((s) => String(s ?? '').trim()) : []);
   const verdict = list(input.signals);
   const signals = [...new Set([...verdict, ...list(input.extraSignals)])];
@@ -3640,14 +3701,17 @@ function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who:
   const agent = input.plane === 'claude-code' ? 'Claude Code' : called(input.agentName) ?? called(byId) ?? 'The agent';
   const title = phoneTitle({
     agent,
-    wants: (exec || family !== 'exec' ? WANTS[family] : 'control a running command') ?? 'use a tool',
+    wants: (acts ? 'control a running command' : WANTS[family]) ?? 'use a tool',
     describable: exec,
     // OpenClaw's exec calls it `title`, Claude Code's Bash `description`.
     claim: input.plane === 'claude-code' ? args.description : args.title,
     flatten: flattenCardText,
     gate: withholdSecretCardLine,
   });
-  return phoneCard(title, findings, worstCases(signals), who.replace(/^.*? on /, 'On '));
+  // Taking jobs off the schedule stops something; it sets nothing up to run.
+  const removed = signals.includes('modify-scheduler') && command !== '' && onlyRemovesJobs(command);
+  const outcomes = removed ? signals.map((s) => (s === 'modify-scheduler' ? 'stop-process-or-service' : s)) : signals;
+  return phoneCard(title, findings, worstCases(outcomes), who.replace(/^.*? on /, 'On '));
 }
 
 // ── #815 A: the webhook card is a fixed template ────────────────────────────
