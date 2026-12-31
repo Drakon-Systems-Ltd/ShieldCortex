@@ -1658,7 +1658,7 @@ export interface ApprovalCardText {
   reason: string;
   who: string;
   /** The phone card, laid out by the same builder. Absent on an older dist. */
-  phone?: { title: string; long: string[]; short: string[] };
+  phone?: { title: string; long: string[] };
 }
 
 /** The card's pending window (OpenClaw's own ceiling; see index.ts). */
@@ -1700,8 +1700,8 @@ export interface PlainApprovalCard {
 
 export interface ApprovalPromptDetail {
   card?: PlainApprovalCard;
-  /** The phone card's lines, for a host that takes 512 characters and for any
-   *  other. The bridge checks them again and falls back to `card`. */
+  /** The phone card's lines, for a host that takes 512 characters. The bridge
+   *  checks them again; any other host is sent `card`. */
   phone?: ApprovalCardText['phone'];
 }
 

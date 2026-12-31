@@ -204,23 +204,25 @@ describe('#648 — readable approval card through the real Claude Code hook', ()
     expect(description).not.toContain('fields=');
     expect(description).not.toContain('(dangerous)');
     // What it wants to do, naming the target.
-    expect(description).toContain('• It wants to read a file in your SSH folder: "~/.ssh/config"');
+    expect(description).toContain('Read a file in your SSH folder: "~/.ssh/config"');
     // Why ShieldCortex stopped it, in plain English.
-    expect(description).toContain('• It touches a place where keys or passwords may be kept');
-    // Who is asking, and that it did not say why.
-    expect(title).toBe('Claude Code wants to run a command. It gave no description');
-    // Kept: the short hash and what to press.
-    expect(description).toMatch(/\nCode: [0-9a-f]{12}$/);
-    expect(description).toMatch(/allow it once|Allow once/);
+    expect(description).toContain('Why: touches a sensitive file (keys, passwords or credentials)');
+    // Who: agent, box, session.
+    expect(description).toMatch(/Who: Claude Code on [A-Za-z0-9_…-]+ · session sc-[0-9a-f]{16}/);
+    // Kept: short hash, allow-once|deny, expiry.
+    expect(title).toMatch(/\[[0-9a-f]{12}\]$/);
+    expect(description).toContain("Didn't ask for this? Deny it · expires in 10 min");
     expect(description.length).toBeLessThanOrEqual(256);
     expect(title.length).toBeLessThanOrEqual(80);
   });
 
-  it('#648 r3: a command outside the understood subset gets what is not known and the real reason', () => {
+  it('#648 r3: a command outside the understood subset gets the generic WHAT and the real WHY', () => {
     writeConfig({ openclaw: true });
     expect(runHook({ command: 'echo $(cat ~/.ssh/config)' }).decision).toBe('ask');
     const { description } = cards()[0].card;
-    expect(description).toContain("\n• It touches a place where keys or passwords may be kept\n• I can't tell how it uses files in your SSH folder\n");
+    expect(description.split('\n')[0]).toBe("Run a shell command. Can't tell how it uses files in your SSH folder");
+    expect(description).toMatch(/^Why: touches a sensitive file/m);
+    expect(description).toMatch(/Who: Claude Code on [A-Za-z0-9_…-]+ · session sc-[0-9a-f]{16}/);
   });
 
   it('the notification keeps the values-free command surface beside the card', () => {
@@ -257,7 +259,7 @@ describe('#648 — readable approval card through the real Claude Code hook', ()
     expect(blob).not.toContain(secret.slice(-12));
     // The card still says something useful, not the placeholder.
     expect(got[0].card.description).not.toContain('redacted action surface');
-    expect(got[0].card.description).toMatch(/^🔎 ShieldCortex found\n• /u);
+    expect(got[0].card.description).toMatch(/^Why: /m);
   });
 
   // ── Byte-identical notify / denials surfaces ─────────────────────────────
@@ -338,14 +340,14 @@ describe('#648 — readable approval card through the real Claude Code hook', ()
     ['Mac-mini-runner-e3b7f48922d7a40f510823bb5e6b3a72d6543729.local', 'Mac-min…3a72d6543729'],
   ];
 
-  it.each(MAC_HOSTS)('#815 A fold 4: a macOS hostname (%s) is named with the held card, beside the session', (host, shown) => {
+  it.each(MAC_HOSTS)('#815 A fold 4: a macOS hostname (%s) is named on the held card, beside the session', (host, shown) => {
     writeConfig({ openclaw: true });
     expect(runHook(SSH_READ, { hostname: host }).decision).toBe('ask');
     const got = cards();
     expect(got).toHaveLength(1);
-    // Box and session are the first line a 256-character card gives up, so read what it was given.
-    const { phone } = got[0].notification.card as { phone: { place: string } };
-    expect(phone.place).toMatch(new RegExp(`^On ${esc(shown)} · session sc-[0-9a-f]{16}$`, 'u'));
+    const { description } = got[0].card;
+    expect(description).toContain('Read a file in your SSH folder: "~/.ssh/config"');
+    expect(description).toMatch(new RegExp(`^Who: Claude Code on ${esc(shown)} · session sc-[0-9a-f]{16}$`, 'mu'));
   });
 
   it.each(MAC_HOSTS)('#815 A fold 4: a macOS hostname (%s) is named on the webhook card; the rest of the body is still main\'s', (host, shown) => {

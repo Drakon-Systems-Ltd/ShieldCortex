@@ -4876,7 +4876,7 @@ function plainCardDescription(detail: ApprovalPromptDetail | undefined): string 
   const fields = [card.what, card.why, card.who, card.footer];
   if (!fields.every((f) => typeof f === "string" && f.trim())) return null;
   const [what, why, who, footer] = fields.map(flattenPromptField);
-  return [`What: ${what}`, `Why: ${why}`, `Who: ${who}`, footer].join("\n");
+  return [`What: ${what}`, `Why: ${why}`, `Who: ${who}`, footer].join(" | ");
 }
 
 /** The first host release checked to take a 512-character description. Older
@@ -4922,21 +4922,20 @@ export function configuredAgentName(api: unknown, agentId: unknown, sessionId: u
   }
 }
 
-/** The phone card as the host gets it, line breaks kept, or null when there is
- *  none or it is not one this host would take. Each line is flattened again. */
+/** The phone card as the host gets it, line breaks kept, or null: this host
+ *  does not take 512 characters, there is no such card, or it is not whole. The
+ *  one-line card is sent then. Each line is flattened again. */
 function phoneCardText(detail: ApprovalPromptDetail | undefined): { title: string; description: string } | null {
+  const max = approvalDescriptionMax();
   const phone = detail?.phone;
-  if (!phone || typeof phone !== "object" || typeof phone.title !== "string") return null;
+  if (max !== 512 || !phone || typeof phone !== "object" || typeof phone.title !== "string") return null;
   const title = flattenPromptField(phone.title);
   if (!title || title.length > 80) return null;
-  const max = approvalDescriptionMax();
-  for (const lines of max === 512 ? [phone.long, phone.short] : [phone.short]) {
-    if (!Array.isArray(lines) || lines.length === 0 || !lines.every((l) => typeof l === "string")) continue;
-    // The warning sign ends in a character the flattener would spell out.
-    const description = lines.map((l) => (l.startsWith("⚠️ ") ? `⚠️ ${flattenPromptField(l.slice(3))}` : flattenPromptField(l))).join("\n");
-    if (description.trim() && description.length <= max) return { title, description };
-  }
-  return null;
+  const lines = phone.long;
+  if (!Array.isArray(lines) || lines.length === 0 || !lines.every((l) => typeof l === "string")) return null;
+  // The warning sign ends in a character the flattener would spell out.
+  const description = lines.map((l) => (l.startsWith("⚠️ ") ? `⚠️ ${flattenPromptField(l.slice(3))}` : flattenPromptField(l))).join("\n");
+  return description.trim() && description.length <= max ? { title, description } : null;
 }
 
 function buildTypedApprovalRequest(message: string, detail?: ApprovalPromptDetail): NonNullable<TypedBeforeToolCallResult["requireApproval"]> {
@@ -4967,7 +4966,7 @@ function buildTypedApprovalRequest(message: string, detail?: ApprovalPromptDetai
 
   return {
     title: phone?.title ?? truncateApprovalText(rawTitle, 80),
-    description: phone?.description ?? (plainCard !== null && plainCard.length <= 256 ? plainCard : truncateApprovalText(details, 256)),
+    description: phone?.description ?? truncateApprovalText(details, 256),
     // A plain card carries no severity word; everything that reaches a card is
     // the guard's dangerous tier (catastrophic never gets one): "warning".
     severity: plainCard !== null ? "warning" : severity,

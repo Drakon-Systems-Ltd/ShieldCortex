@@ -43,7 +43,6 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { foundNames, type NotifyChannel, type OperatorNotification } from './operator-notify.js';
-import { layoutPhoneCard } from './approval-card-phone.js';
 import { describeFound, formatApprovalCardLines, type ApprovalCardSummary } from './approval-card.js';
 
 /** Mirrors `resolveOpenClawBinary` in src/setup/openclaw.ts, minus the
@@ -65,8 +64,7 @@ export function resolveOpenClawBinaryLite(home: string = homedir()): string | nu
   return null;
 }
 
-/** OpenClaw caps title at 80 and description at 256 (512 on current hosts; this
- *  process cannot see which gateway will answer) — enforced gateway-side,
+/** OpenClaw caps title at 80 and description at 256 — enforced gateway-side,
  *  but a request rejected for length is a card that never reached the
  *  operator, so we stay inside the caps rather than discover them. */
 const TITLE_MAX = 80;
@@ -116,12 +114,6 @@ const REDACTED_SURFACE_RE = /^[^:\n]{1,64}: \[redacted[^\]\n]*\](?: fields=\S*| 
  * `command` is the instruction the operator must read) keeps the old layout.
  */
 export function buildCardFields(n: OperatorNotification): { title: string; description: string } {
-  // The phone card: the agent's claim as the title, and the findings under it.
-  // The short code stays, on its own last line, to match the terminal's.
-  if (n.card?.phone) {
-    const { phone } = n.card;
-    return { title: clip(phone.title, TITLE_MAX), description: layoutPhoneCard(phone, DESCRIPTION_MAX, `Code: ${n.shortHash}`).join('\n') };
-  }
   const title = clip(`ShieldCortex: approve ${n.tool}? [${n.shortHash}]`, TITLE_MAX);
   const card: ApprovalCardSummary | undefined = n.card
     ?? (REDACTED_SURFACE_RE.test(String(n.command ?? '').trim())

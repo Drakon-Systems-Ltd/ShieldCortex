@@ -44,7 +44,6 @@
  *     not a rung of it.
  */
 
-import { PHONE_TITLE_MAX, phoneCard, type PhoneCard } from './approval-card-phone.js';
 import { fitReasons, withholdSecretCardLine, type ApprovalCardSummary } from './approval-card.js';
 
 /**
@@ -496,23 +495,7 @@ function boundedCard(card: unknown): ApprovalCardSummary | undefined {
   const all = typeof c.reason === 'string' ? withholdSecretCardLine(c.reason).replace(/\s+/g, ' ').trim() : '';
   const reason = all.length > 300 ? fitReasons(all, 300) : all;
   const who = line(c.who);
-  if (!action || !reason || !who) return undefined;
-  const phone = boundedPhoneCard(c.phone);
-  return { action, reason, who, ...(phone ? { phone } : {}) };
-}
-
-/** The phone card by the same rule, each line on its own. A part that is not
- *  what the builder makes drops it, and the three lines are shown instead. */
-function boundedPhoneCard(phone: unknown): PhoneCard | undefined {
-  if (!phone || typeof phone !== 'object') return undefined;
-  const p = phone as Record<string, unknown>;
-  const line = (v: unknown, max: number) => (typeof v === 'string' ? truncate(withholdSecretCardLine(v).replace(/\s+/g, ' ').trim(), max) : '');
-  const lines = (v: unknown, count: number, max: number) => (Array.isArray(v) ? v.slice(0, count).map((l) => line(l, max)) : []);
-  const title = line(p.title, PHONE_TITLE_MAX);
-  const findings = lines(p.findings, 200, 90);
-  const worst = lines(p.worst, 2, 40);
-  if (!title || findings.length === 0 || worst.length === 0 || ![...findings, ...worst].every(Boolean)) return undefined;
-  return phoneCard(title, findings, worst, line(p.place, 90), p.keep === 1 || p.keep === 2 || p.keep === 3 ? p.keep : undefined);
+  return action && reason && who ? { action, reason, who } : undefined;
 }
 
 /** Build the notification content once, so every channel in the resolution

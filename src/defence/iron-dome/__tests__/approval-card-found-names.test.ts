@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from '@jest/globals';
 import {
-  buildApprovalCard, buildTemplateApprovalCard, describeFinding, describeFound, describeSignal, describeSignals, type ApprovalCardInput,
+  buildApprovalCard, buildTemplateApprovalCard, describeFound, describeSignal, describeSignals, type ApprovalCardInput,
 } from '../approval-card.js';
 import { buildCardFields } from '../openclaw-approval-channel.js';
 import { requestOperatorApproval, formatOperatorNotification, type OperatorNotification } from '../operator-notify.js';
@@ -32,10 +32,7 @@ describe.each(BUILDERS)('the %s card', (_name, build) => {
     const card = build(given);
     expect(card.reason).toBe(`${DESTROYS}; ${PUSHES}`);
     // The WHAT and the WHO are those of the names in `signals`.
-    const { phone, ...lines } = card;
-    const { phone: _less, ...fewer } = build(without(given));
-    expect({ ...lines, reason: DESTROYS }).toEqual(fewer);
-    if (phone) for (const id of ['destroy-data-or-infra', 'git-force-push']) expect(phone.findings).toContain(describeFinding(id));
+    expect({ ...card, reason: DESTROYS }).toEqual(build(without(given)));
   });
 
   it('is the same without names on the record', () => {

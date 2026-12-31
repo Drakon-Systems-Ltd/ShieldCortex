@@ -125,10 +125,7 @@ describe('#875 — the reason names what was matched', () => {
   it('script text, file names and a purpose field leave the card word for word the same', () => {
     const plain = card(heredoc('a = 1', `p = "${OC}"`));
     expect(card(heredoc('a = 1', `p = "${OC}" # ${FORGED.replace(/\s/g, ' ')}`))).toEqual(plain);
-    // The purpose field is the phone card's title, and nothing else on it.
-    const claimed = card(heredoc('a = 1', `p = "${OC}"`), GUARD, { title: FORGED, description: FORGED });
-    expect(claimed.phone!.title).toMatch(/^The agent says: "[^"\n]+"$/);
-    expect({ ...claimed, phone: { ...claimed.phone, title: plain.phone!.title } }).toEqual(plain);
+    expect(card(heredoc('a = 1', `p = "${OC}"`), GUARD, { title: FORGED, description: FORGED })).toEqual(plain);
     expect(card(`for f in "${FORGED}"; do head "$f"; done`, ['touch-sensitive-path']).action).toBe("Read or list files. Can't tell what the rest does: it has a loop or a test");
   });
 });

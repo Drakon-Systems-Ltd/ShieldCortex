@@ -36,7 +36,7 @@ import { existsSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { redactCredentials, scanForCredentials } from '../credential-leak/index.js';
-import { CONNECTS, layoutPhoneCard, phoneCard, PHONE_DESCRIPTION_MAX, PHONE_DESCRIPTION_MAX_LONG, phoneTitle, safeAgentName, signalSeverity, worstCases, type PhoneCard } from './approval-card-phone.js';
+import { CONNECTS, phoneCard, phoneTitle, safeAgentName, signalSeverity, worstCases, type PhoneCard } from './approval-card-phone.js';
 import { classifyFamily, evaluateToolCall, extractCommand, extractPath, extractUrl, normaliseToolName } from './tool-action-guard.js';
 import { exactSpecialContractName } from './tool-input-schema.js';
 
@@ -2098,6 +2098,8 @@ interface Described {
 }
 
 interface ShellContext {
+  /** For the phone card; see `describeCall`. */
+  phone?: boolean;
   signals: readonly string[];
   cwd?: string;
   agentPid?: number;
@@ -2396,14 +2398,14 @@ function describeStop(prog: string, args: string[], ctx: ShellContext): Describe
     if (names.length === 0) return { category: 'stop', sentence: 'Stop running programs by name' };
     const shown = quoted(names[names.length - 1], 48);
     if (full) return { category: 'stop', sentence: `Stop every program whose command line matches: ${shown}` };
-    return { category: 'stop', sentence: `Stop every program named ${shown}${andMore(names.length - 1)}` };
+    return { category: 'stop', sentence: `Stop every program named ${shown}${ctx.phone ? andMore(names.length - 1) : ''}` };
   }
   if (prog === 'systemctl' || prog === 'service' || prog === 'launchctl') {
     const pos = operands(prog, args);
     const [verb, unit] = prog === 'service' ? [pos[1], pos[0]] : [pos[0], pos[1]];
     const name = unit ? quoted(unit, 48) : 'a service';
     // Only systemctl takes a list of units; launchctl's second word is a path.
-    const units = andMore(prog === 'systemctl' ? pos.length - 2 : 0);
+    const units = andMore(ctx.phone && prog === 'systemctl' ? pos.length - 2 : 0);
     const partial = prog !== 'systemctl' && pos.length > 2;
     switch (verb) {
       case 'stop': case 'kill': case 'unload': case 'bootout': return { category: 'stop', sentence: `Stop the service: ${name}${units}`, partial };
@@ -2599,13 +2601,16 @@ function describeProgram(step: Step, ctx: ShellContext): Described | null {
     return { category: 'delete', sentence: recursive ? `Delete a folder and everything in it: ${target}` : `Delete a file: ${target}` };
   }
   if (prog === 'find') {
-    const find = findDeletes(args);
+    const find = ctx.phone ? findDeletes(args) : null;
     if (find) {
       const sentence = find.unclear ? "Delete some files (I can't tell which)"
         : find.found ? `Delete the files it finds under: ${find.roots.length > 0 ? nameOne(find.roots, 60) : 'the current folder'}${andMore(find.others.length)}` : `Delete something: ${nameOne(find.others, 40)}`;
       return { category: 'delete', sentence, partial: !find.plain, find };
     }
+    const deletes = !ctx.phone && (args.includes('-delete')
+      || args.some((a, i) => (a === '-exec' || a === '-execdir') && /^(?:rm|shred|unlink)$/.test(basename(args[i + 1] ?? ''))));
     const root = args[0] && !args[0].startsWith('-') && !args[0].startsWith('(') && args[0] !== '!' ? quoted(args[0]) : null;
+    if (deletes) return { category: 'delete', sentence: `Delete the files it finds under: ${root ?? 'the current folder'}` };
     return { category: 'read', kind: 'search', sentence: root ? `Search for files under: ${root}` : 'Search for files' };
   }
   if (prog === 'mv' || prog === 'cp' || prog === 'install' || prog === 'ln') {
@@ -2676,6 +2681,11 @@ function describeProgram(step: Step, ctx: ShellContext): Described | null {
   }
   const stop = describeStop(prog, args, ctx);
   if (stop) return stop;
+  if (prog === 'crontab' && !ctx.phone) {
+    return args.includes('-r')
+      ? { category: 'scheduler', sentence: 'Remove all of its scheduled jobs (crontab -r)' }
+      : { category: 'scheduler', sentence: 'Change scheduled jobs (crontab)' };
+  }
   if (prog === 'crontab') {
     const { account, removes } = scheduleCall(prog, args);
     const known = account !== undefined && account !== '' && !/[$`*?]/.test(account);
@@ -2684,7 +2694,7 @@ function describeProgram(step: Step, ctx: ShellContext): Described | null {
     // With the account the line has no room for the command's name as well.
     return { category: 'scheduler', sentence: `${removes ? 'Remove all' : 'Change'} scheduled jobs${whose || (removes ? ' (crontab -r)' : ' (crontab)')}` };
   }
-  if (prog === 'at' && scheduleCall(prog, args).removes) return { category: 'scheduler', sentence: 'Remove scheduled jobs (at)' };
+  if (ctx.phone && prog === 'at' && scheduleCall(prog, args).removes) return { category: 'scheduler', sentence: 'Remove scheduled jobs (at)' };
   if (['at', 'batch', 'systemd-run', 'schtasks'].includes(prog)) {
     return { category: 'scheduler', sentence: `Schedule a job to run later (${prog})` };
   }
@@ -3080,7 +3090,7 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
     return by.partial || steps.length > MAX_ATTRIBUTED ? []
       : ctx.signals.filter((s) => signalClass(s) !== 'none' && (steps.length === 1 || (raises(ownText, s) && !alsoDone(s))));
   };
-  const finds = steps.map((s) => describeStep(s, ctx)).filter((d): d is NonNullable<typeof d> => Boolean(d?.find));
+  const finds = (ctx.phone ? steps : []).map((s) => describeStep(s, ctx)).filter((d): d is NonNullable<typeof d> => Boolean(d?.find));
   const findPart = (told?: Step): Pick<ActionDescription, 'find'> => {
     if (finds.length === 0) return {};
     const all = finds.map((d) => d.find!);
@@ -3173,7 +3183,7 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
     doubts.add('hidden-write');
     return unsure();
   }
-  return { text, confident: true, doubts: [...doubts], actionClass: shellActionClass(chosen, members), shown: shownBy(chosen, members), ...(chosen.wrote && (chosen.find || chosen.category === 'scheduler') ? { wrote: chosen.wrote } : {}), ...findPart(chosen.step) };
+  return { text, confident: true, doubts: [...doubts], actionClass: shellActionClass(chosen, members), ...(ctx.phone ? { shown: shownBy(chosen, members) } : {}), ...(ctx.phone && chosen.wrote && (chosen.find || chosen.category === 'scheduler') ? { wrote: chosen.wrote } : {}), ...findPart(chosen.step) };
 }
 
 // ── Non-shell tools ──────────────────────────────────────────────────────────
@@ -3229,15 +3239,21 @@ export interface ApprovalCardActionInput {
 /** Line 1: what it wants to do, in plain English, naming the target — and
  *  whether that line is a specific, fully understood summary (#648 r3 R1). */
 export function describeAction(a: ApprovalCardActionInput): ActionDescription {
+  return describeCall(a, false);
+}
+
+/** `phone`: for the phone card, which tells some steps apart that the one-line
+ *  card and the webhook template do not. */
+function describeCall(a: ApprovalCardActionInput, phone: boolean): ActionDescription {
   const args = (a.input && typeof a.input === 'object' && !Array.isArray(a.input) ? a.input : {}) as Record<string, unknown>;
   const signals = Array.isArray(a.signals) ? a.signals.map(String) : [];
-  const ctx: ShellContext = { signals, cwd: a.cwd, agentPid: a.agentPid, procRoot: a.procRoot, gitSystemConfig: a.gitSystemConfig };
+  const ctx: ShellContext = { signals, cwd: a.cwd, agentPid: a.agentPid, procRoot: a.procRoot, gitSystemConfig: a.gitSystemConfig, phone };
   const raw = String(a.tool ?? '');
-  const sure = (text: string, actionClass: CardActionClass): ActionDescription => ({ text, confident: true, doubts: [], actionClass, shown: signals });
+  const sure = (text: string, actionClass: CardActionClass): ActionDescription => ({ text, confident: true, doubts: [], actionClass, ...(phone ? { shown: signals } : {}) });
   try {
     const n = normaliseToolName(raw);
     if (/^(?:killshell|killbash|taskstop)$/.test(n)) return sure('Stop a background command it started', 'stop-background');
-    if (exactSpecialContractName(raw) === 'openclaw.process') {
+    if (raw.trim().toLowerCase() === 'process' || (phone && exactSpecialContractName(raw) === 'openclaw.process')) {
       const verb = typeof args.action === 'string' ? args.action.trim().toLowerCase().replace(/_/g, '-') : '';
       return sure(own(NATIVE_PROCESS_ACTIONS, verb) ?? 'Control a running command', 'process');
     }
@@ -3471,7 +3487,7 @@ function stepChangesControl(seg: Segment, u: Unwrapped, category: Category | und
  */
 function explainShell(command: string, known: readonly ShellDoubt[], signals: readonly string[], max: number): string {
   if (!command.trim()) return 'Run a shell command. ShieldCortex was not given the command';
-  const { found, danger, unnamed, script, changes, place, settings, rest, why } = readShell(command, known, signals);
+  const { found, danger, unnamed, script, changes, place, settings, rest, why } = readShell(command, known, signals, false);
   // A danger, then a change to the settings, comes before anything else.
   const facts = (first: boolean) => CATEGORY_FACTS.filter(([c]) => found.has(c) && danger.includes(c) === first).map(([, words]) => words);
   const [lead, others] = [[...facts(true), ...(changes ? [`change ${changes}`] : [])], facts(false)];
@@ -3505,7 +3521,7 @@ interface ShellReading {
   why: string | undefined;
 }
 
-function readShell(command: string, known: readonly ShellDoubt[], signals: readonly string[]): ShellReading {
+function readShell(command: string, known: readonly ShellDoubt[], signals: readonly string[], phone: boolean): ShellReading {
   const { text, bodies } = splitHeredocs(command);
   const { segments, doubts } = parseShell(text);
   const lost = (['ansi-c-quoting', 'command-substitution', 'process-substitution'] as const).some((d) => doubts.has(d));
@@ -3539,7 +3555,7 @@ function readShell(command: string, known: readonly ShellDoubt[], signals: reado
     if (QUIET_STEPS.has(u.prog) && seg.writes.length === 0) continue;
     // A socket path is another machine, never a file (#648 r6 B2).
     const socket = [...seg.writes, ...seg.reads, ...u.args].some((w) => /\/dev\/(?:tcp|udp)\//.test(w));
-    const category = socket ? 'network' : ['ls', 'tree', 'du'].includes(u.prog) ? 'read' : describeStep({ seg: { ...seg, words }, u }, { signals, dropGitHost: true })?.category;
+    const category = socket ? 'network' : ['ls', 'tree', 'du'].includes(u.prog) ? 'read' : describeStep({ seg: { ...seg, words }, u }, { signals, dropGitHost: true, phone })?.category;
     const vague = category === 'system' && !['reboot', 'shutdown', 'halt', 'poweroff'].includes(u.prog);
     if (!vague && CATEGORY_FACTS.some(([c]) => c === category)) found.add(category!); else unnamed = true;
     changes ??= stepChangesControl(seg, u, category);
@@ -3590,7 +3606,8 @@ export interface ApprovalCardSummary {
   /** Line 3 body — agent, host and session (no `Who:` prefix). */
   who: string;
   /** The same call as a phone card: the agent's claim as the title, short
-   *  findings, the worst case. Interactive cards only, never the webhook's. */
+   *  findings, the worst case. OpenClaw's own card only: never the Claude Code
+   *  channel's, nor the webhook's. */
   phone?: PhoneCard;
 }
 
@@ -3617,8 +3634,8 @@ export function buildApprovalCard(input: ApprovalCardInput): ApprovalCardSummary
   const who = describeWho(input);
   let phone: PhoneCard | undefined;
   try {
-    phone = buildPhoneCard(input, extra, who);
-  } catch { /* the channel lays out the three lines instead */ }
+    if (input.plane === 'openclaw') phone = buildPhoneCard(input, extra, who);
+  } catch { /* the channel sends the three lines instead */ }
   return {
     action,
     // The package findings lead: they are the new information on an install card.
@@ -3733,9 +3750,9 @@ export function withoutRepeats(findings: readonly string[], what: string, line: 
 }
 
 /** The findings of a `find` that deletes: the folder and the other targets each
- *  on a line of its own, so that neither can push the other off. Both cards
- *  are given the longest names with which all of `keep` fits the small one. */
-function findFindings(find: FindFacts, all: readonly string[], leads: boolean, fits: (findings: string[], keep: number) => boolean): { findings: string[]; keep: number } {
+ *  on a line of its own, so that neither can push the other off. The longest
+ *  names with which every line fits a bullet are used. */
+function findFindings(find: FindFacts, all: readonly string[], leads: boolean): string[] {
   const [DELETES, FINDS, FORCED] = ['file-delete', 'recursive-find-delete', 'recursive-force-delete'].map(describeFinding);
   const general = all.includes(FORCED) ? FORCED : DELETES;
   // Only the plain form says it all. Of the others some delete nothing that they find.
@@ -3745,30 +3762,31 @@ function findFindings(find: FindFacts, all: readonly string[], leads: boolean, f
   const writes = find.writes ? [`It writes to ${find.writes}`] : [];
   const lead = leads ? left.slice(0, 1) : [];
   const root = left.includes(ROOT_FINDING) ? [ROOT_FINDING] : [];
-  const build = (max: number, named: boolean, rootLine: boolean) => {
-    const tail = `${find.sudo && !rootLine ? ' (sudo)' : ''}${find.more}`;
-    const others = find.others === 0 ? null
-      : `It ${find.found ? 'also ' : ''}deletes ${named ? find.other(max) : `${find.others} ${find.found ? 'other target' : 'target'}${find.others === 1 ? '' : 's'}`}${find.inEach ? ' in each folder' : ''}`;
+  const rootLine = find.plain && root.length > 0;
+  const tail = `${find.sudo && !rootLine ? ' (sudo)' : ''}${find.more}`;
+  const lines = (max: number): string[] => {
+    const others = find.others === 0 ? null : `It ${find.found ? 'also ' : ''}deletes ${find.other(max)}${find.inEach ? ' in each folder' : ''}`;
     const folder = find.folder?.(max);
-    const cannotTell = "I can't tell which files it deletes";
-    const lines = find.found ? [`It deletes files under ${folder}${tail}`, ...(others ? [others] : []), ...writes]
-      : [`${find.unclear ? cannotTell : others}${tail}`, ...(folder ? [`It searches under ${folder}`] : []), ...writes];
-    const front = lead.length > 0 ? [...lead, ...lines] : find.plain ? lines : [general, ...lines];
-    const first = [...front, ...(rootLine ? root : [])];
-    return { findings: [...new Set([...first, ...(find.plain ? [] : [general]), ...root, ...left])], keep: Math.min(3, first.length) };
+    return find.found ? [`It deletes files under ${folder}${tail}`, ...(others ? [others] : []), ...writes]
+      : [`${find.unclear ? "I can't tell which files it deletes" : others}${tail}`, ...(folder ? [`It searches under ${folder}`] : []), ...writes];
   };
-  const sizes = [60, 40, 32, 26, 20, 16];
-  const tries = [
-    ...(find.plain && root.length > 0 ? sizes.map((n) => build(n, true, true)) : []),
-    ...sizes.map((n) => build(n, true, false)), ...[...sizes, 12].map((n) => build(n, false, false)),
-  ];
-  // Too full for a line each: the folder's own line counts the others, and gives up the rest of its end before that.
-  const sudo = find.sudo ? ' (sudo)' : '';
-  const counted = !find.found || find.others === 0 ? [] : [`${sudo}${find.more}`, sudo, ''].flatMap((end) => [26, 16, 12].map((n) => {
-    const line = `It deletes files under ${find.folder?.(n)} and ${find.others} target${find.others === 1 ? '' : 's'}${end}`;
-    return { findings: [...new Set([...lead, line, general, ...root, ...left])], keep: lead.length + 1 };
-  }));
-  return [...tries, ...counted].find((t) => fits(t.findings, t.keep)) ?? build(16, !find.found, false);
+  const own = [60, 40, 32, 26, 20].map(lines).find((ls) => ls.every((l) => l.length <= MAX_FINDING_LEN)) ?? lines(16);
+  const front = lead.length > 0 ? [...lead, ...own] : find.plain ? own : [general, ...own];
+  return [...new Set([...front, ...(rootLine ? root : []), ...(find.plain ? [] : [general]), ...root, ...left])];
+}
+
+const SENDS = [...new Set(['external-egress', 'network-egress', 'data-exfiltration'].map(describeFinding))];
+
+/** The findings with the one that data leaves among the first four, which is
+ *  what the card shows. It takes the place of the one worth least there: a line
+ *  in `said` (told by another), else one not in `serious`, else the fourth. */
+function withSendShown(findings: readonly string[], serious: ReadonlySet<string>, said: readonly string[]): string[] {
+  const at = findings.findIndex((f) => SENDS.includes(f));
+  if (at < 4) return [...findings];
+  const first = findings.slice(0, 4);
+  const worth = (f: string) => (said.includes(f) ? 0 : serious.has(f) ? 2 : 1);
+  const out = first.reduce((a, b) => (worth(b) <= worth(a) ? b : a));
+  return [...first.filter((f) => f !== out), findings[at], out, ...findings.slice(4).filter((_, i) => i !== at - 4)];
 }
 
 /** What the call is, by the tool's own kind, for the title when there is no claim. */
@@ -3805,9 +3823,9 @@ function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who:
     .sort((a, b) => Number(REASSURING_SIGNALS.has(a.id)) - Number(REASSURING_SIGNALS.has(b.id)) || signalSeverity(a.id) - signalSeverity(b.id) || a.i - b.i)
     .map(({ id }) => id);
 
-  const described = describeAction(input);
+  const described = describeCall(input, true);
   const command = exec ? extractCommand(args) : '';
-  const shell = command.trim() ? readShell(command, described.doubts, verdict) : null;
+  const shell = command.trim() ? readShell(command, described.doubts, verdict, true) : null;
 
   // A setting that is only named is not one that is changed: say which. Next to
   // a serious signal, which is certain, the mention goes second and on one line.
@@ -3863,18 +3881,16 @@ function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who:
   const first = several && !described.confident ? 2 : 1;
   const all = [...new Set([...named.slice(0, first).flat(), ...parsed, ...connects, ...named.slice(first).flat(), ...steps])];
 
-
   const id = /^OpenClaw agent "([^"]+)"/.exec(who)?.[1];
   // `main` is the host's name for its only agent, not a name anyone gave it.
   const byId = id && id !== 'main' ? `${id.charAt(0).toUpperCase()}${id.slice(1)}` : undefined;
   const called = (raw: unknown) => safeAgentName(raw, flattenCardText, withholdSecretCardLine);
-  const agent = input.plane === 'claude-code' ? 'Claude Code' : called(input.agentName) ?? called(byId) ?? 'The agent';
+  const agent = called(input.agentName) ?? called(byId) ?? 'The agent';
   const title = phoneTitle({
     agent,
     wants: (acts ? 'control a running command' : WANTS[family]) ?? 'use a tool',
     describable: exec,
-    // OpenClaw's exec calls it `title`, Claude Code's Bash `description`.
-    claim: input.plane === 'claude-code' ? args.description : args.title,
+    claim: args.title,
     flatten: flattenCardText,
     gate: withholdSecretCardLine,
   });
@@ -3884,21 +3900,18 @@ function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who:
   const outcomes = removed ? signals.map((s) => (s === 'modify-scheduler' ? 'stop-process-or-service' : s)) : signals;
   const worst = worstCases(outcomes);
   const place = who.replace(/^.*? on /, 'On ');
+  const weighty = new Set([...ranked.filter(serious).flatMap((id) => (control && isControl(id) ? control : [describeFinding(id)])), wantsTo(what)]);
   const told = described.confident ? withoutRepeats(all, what, wantsTo, described.shown ?? []) : all;
   if (described.find) {
-    // The terminal's code takes a line of the card Claude Code sends.
-    const fits = (max: number) => (f: string[], keep: number) => {
-      const lines = layoutPhoneCard({ findings: f, worst, place, keep }, max, input.plane === 'claude-code' ? 'Code: 0123456789ab' : undefined);
-      return f.slice(0, keep).every((x) => x.length <= MAX_FINDING_LEN && lines.includes(`• ${x}`));
-    };
     const leads = signalSeverity(ranked[0] ?? '') < signalSeverity('file-delete');
     const rest = described.find.told ? all.filter((f) => f !== wantsTo(what) && !writes.includes(f)) : told;
-    const { findings, keep } = findFindings(described.find, rest, leads, fits(PHONE_DESCRIPTION_MAX));
-    // The large card has room for longer names than the small one.
-    const large = findFindings(described.find, rest, leads, fits(PHONE_DESCRIPTION_MAX_LONG));
-    return { ...phoneCard(title, findings, worst, place, keep), long: layoutPhoneCard({ ...large, worst, place }, PHONE_DESCRIPTION_MAX_LONG) };
+    const findings = findFindings(described.find, rest, leads);
+    // Its own lines are the new ones, and they say already that files go.
+    const own = findings.filter((f) => !rest.includes(f));
+    const said = ['file-delete', 'recursive-find-delete'].map(describeFinding);
+    return phoneCard(title, withSendShown(findings, new Set([...weighty, ...own]), said), worst, place);
   }
-  return phoneCard(title, told, worst, place);
+  return phoneCard(title, withSendShown(told, weighty, []), worst, place);
 }
 
 // ── #815 A: the webhook card is a fixed template ────────────────────────────

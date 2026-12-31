@@ -15,10 +15,8 @@
  */
 
 export const PHONE_TITLE_MAX = 80;
-/** The description limit of a host that says nothing about itself. */
-export const PHONE_DESCRIPTION_MAX = 256;
-/** The description limit of a current OpenClaw host. */
-export const PHONE_DESCRIPTION_MAX_LONG = 512;
+/** The description limit of a current OpenClaw host. Any other keeps the one-line card. */
+export const PHONE_DESCRIPTION_MAX = 512;
 
 export interface PhoneCard {
   /** The claim, or that there was none. At most `PHONE_TITLE_MAX`. */
@@ -28,12 +26,9 @@ export interface PhoneCard {
   /** One or two worst cases, the most serious first. */
   worst: string[];
   /** Box and session, for a last line when there is room. */
-  /** How many findings, from the first, belong together: the last to be given up. */
-  keep?: number;
   place: string;
-  /** The description's lines for a 512-character host, and for any other. */
+  /** The description's lines, in at most `PHONE_DESCRIPTION_MAX`. */
   long: string[];
-  short: string[];
 }
 
 // ── The claim ───────────────────────────────────────────────────────────────
@@ -188,57 +183,39 @@ export function worstCases(signals: readonly string[]): string[] {
 export const PHONE_FOUND = '🔎 ShieldCortex found';
 export const PHONE_WORST = '⚠️ Worst case';
 export const PHONE_ASK: readonly string[] = ['👉 Were you expecting this?', '• Yes: allow it once', '• No, or not sure: deny it'];
-export const PHONE_ASK_SHORT: readonly string[] = ['👉 Expected? Allow once. Not sure? Deny'];
 /** A finding that is about where, so it reads best first when it is shown. */
 export const CONNECTS = 'It connects to another computer';
 const MAX_FINDINGS = 4;
-/** How many of them a host that takes 256 characters is shown. */
-const MAX_FINDINGS_SHORT = 3;
 
-/** What is given up for room, one step at a time and always in this order:
- *  box and session, the second worst case, the fourth and third findings, the blank lines,
- *  the long question, the second finding. The first finding, the count of the
- *  others, the first worst case and what to press are on every card. The count
- *  says "findings" where that costs no line. */
-const STEPS: ReadonlyArray<{ findings: number; worst: number; place?: true; blank?: true; ask?: true }> = [
-  { findings: MAX_FINDINGS, worst: 2, place: true, blank: true, ask: true },
-  { findings: MAX_FINDINGS, worst: 2, blank: true, ask: true },
-  { findings: MAX_FINDINGS, worst: 1, blank: true, ask: true },
-  { findings: 3, worst: 1, blank: true, ask: true },
-  { findings: 2, worst: 1, blank: true, ask: true },
-  { findings: 2, worst: 1, ask: true },
-  { findings: 2, worst: 1 },
-  { findings: 1, worst: 1 },
+/** What is given up for room, one step at a time and always in this order: box
+ *  and session, the second worst case, the fourth finding. Three findings, the
+ *  count of the others, the first worst case and what to press are on every card. */
+const STEPS: ReadonlyArray<{ findings: number; worst: number; place?: true }> = [
+  { findings: MAX_FINDINGS, worst: 2, place: true },
+  { findings: MAX_FINDINGS, worst: 2 },
+  { findings: MAX_FINDINGS, worst: 1 },
+  { findings: MAX_FINDINGS - 1, worst: 1 },
 ];
 
-/** The description's lines in at most `max` characters, joined by a line break.
- *  `last` is a line that is never given up (the terminal's short code). */
-export function layoutPhoneCard(card: Pick<PhoneCard, 'findings' | 'worst' | 'place' | 'keep'>, max: number, last?: string): string[] {
+/** The description's lines, joined by a line break. */
+export function layoutPhoneCard(card: Pick<PhoneCard, 'findings' | 'worst' | 'place'>): string[] {
   let lines: string[] = [];
-  const keep = card.keep ?? 0;
-  // Findings that only make sense together outlast the blank lines and the long question.
-  const steps: typeof STEPS = keep < 3 ? STEPS
-    : [...STEPS.filter((s) => s.findings >= keep), { findings: keep, worst: 1, ask: true }, { findings: keep, worst: 1 }, ...STEPS.filter((s) => s.findings < keep)];
-  for (const s of steps) {
-    const chosen = card.findings.slice(0, max > PHONE_DESCRIPTION_MAX ? s.findings : Math.min(s.findings, MAX_FINDINGS_SHORT));
+  for (const s of STEPS) {
+    const chosen = card.findings.slice(0, s.findings);
     const shown = chosen.includes(CONNECTS) ? [CONNECTS, ...chosen.filter((f) => f !== CONNECTS)] : chosen;
     const more = card.findings.length - shown.length;
-    const gap = s.blank ? [''] : [];
-    const tail = [...(s.place && card.place ? [card.place] : []), ...(last ? [last] : [])];
-    const build = (counted: string): string[] => [
-      PHONE_FOUND, ...shown.map((f) => `• ${f}`), ...(more > 0 ? [`• and ${more} more${counted}`] : []), ...gap,
-      PHONE_WORST, ...card.worst.slice(0, s.worst).map((w) => `• ${w}`), ...gap,
-      ...(s.ask ? PHONE_ASK : PHONE_ASK_SHORT), ...(tail.length > 0 ? [...gap, ...tail] : []),
+    lines = [
+      PHONE_FOUND, ...shown.map((f) => `• ${f}`), ...(more > 0 ? [`• and ${more} more finding${more === 1 ? '' : 's'}`] : []), '',
+      PHONE_WORST, ...card.worst.slice(0, s.worst).map((w) => `• ${w}`), '',
+      ...PHONE_ASK, ...(s.place && card.place ? ['', card.place] : []),
     ];
-    lines = build(more === 1 ? ' finding' : ' findings');
-    if (lines.join('\n').length > max) lines = build('');
-    if (lines.join('\n').length <= max) return lines;
+    if (lines.join('\n').length <= PHONE_DESCRIPTION_MAX) break;
   }
-  // Not reached by any card the builder makes (pinned by test): findings and worst cases are bounded.
-  return [`${lines.join('\n').slice(0, max - 1)}…`];
+  // The last step always fits: a finding and a worst case are bounded (pinned by test).
+  return lines;
 }
 
-export function phoneCard(title: string, findings: string[], worst: string[], place: string, keep?: number): PhoneCard {
-  const parts = { findings, worst, place, ...(keep ? { keep } : {}) };
-  return { title, ...parts, long: layoutPhoneCard(parts, PHONE_DESCRIPTION_MAX_LONG), short: layoutPhoneCard(parts, PHONE_DESCRIPTION_MAX) };
+export function phoneCard(title: string, findings: string[], worst: string[], place: string): PhoneCard {
+  const parts = { findings, worst, place };
+  return { title, ...parts, long: layoutPhoneCard(parts) };
 }
