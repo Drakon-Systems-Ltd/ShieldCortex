@@ -9,6 +9,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 - **The approval card is laid out for a phone (#648, #875).** On OpenClaw the title is the agent's name from your OpenClaw config and its own description of the command, quoted and marked as what the agent says, or a line saying that it gave none. The description has real line breaks: what ShieldCortex found in short sentences, the worst case, and what each button is for. The agent's words never change the findings. A description that looks like it holds a secret is withheld, and the title says so. The card uses 512 characters on an OpenClaw host that reports version 2026.9.6 or later and 256 on any other, and leaves out whole lines when it has to. The card Claude Code sends through OpenClaw has the same layout in 256 characters, with the short code on its last line. What is held and what is blocked is unchanged, and so are the webhook card and the memory-write card. An OpenClaw plugin from an earlier version keeps its earlier card until it is updated.
+- **Action Guard reads a command over several lines as the shell joins it.** It judges the call as written and on its joined lines, and the stricter answer counts. Some calls may now need approval or be stopped. The offline checks of the Claude Code hook, the OpenClaw plugin and the Hermes plugin do the same. This is not full coverage. When a quoted text in such a call is held, put the text in a file.
 
 ## [5.33.0] - 2026-12-30
 
