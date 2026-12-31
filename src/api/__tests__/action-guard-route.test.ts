@@ -6,7 +6,7 @@ import {
   allReady, HOLDING_WORKER, holdCall, inside, needBuild, OTHER_ROUTE, PLAIN_CALL, REASON, ROUTE, sendCalls, startRoute, until, workerFiles,
   type LocalRoute, type SentCall,
 } from './support/action-guard.js';
-import { ActionGuardWorkers, ANSWER_LIMIT_MS } from '../action-guard-workers.js';
+import { ActionGuardWorkers, ANSWER_LIMIT_MS, JUDGE_LIMIT_MS } from '../action-guard-workers.js';
 
 /** The time limit, and what a busy machine may add. Less than reading and judging one after the other. */
 const LIMIT_MS = ANSWER_LIMIT_MS + 1_200;
@@ -96,7 +96,7 @@ describe('Action Guard route', () => {
 
   it('needs approval for a call that waited until the time limit', async () => {
     await allReady(pool);
-    // These are in front of it and keep both workers until after its time limit, also when the machine pauses here.
+    // These are in front of it and keep both workers until after its time limit, also when the machine pauses here for a moment.
     const startedAt = performance.now() + 1_000;
     const held = Array.from({ length: 6 }, () => new Promise((resolve) => {
       pool.judge({ ...holdCall(), startedAt, bytes: 0, refused: false }, resolve);
@@ -110,22 +110,28 @@ describe('Action Guard route', () => {
   it('answers other requests while calls are judged', async () => {
     // The machine can pause the test at any moment, so one of a few tries counts.
     let order: string[] = [];
-    for (let i = 0; i < 3 && order[0] !== 'other'; i++) {
+    let took = Infinity;
+    for (let i = 0; i < 3 && !(order[0] === 'other' && took < JUDGE_LIMIT_MS); i++) {
       await allReady(pool);
       order = [];
+      took = Infinity;
+      // Taken before the calls, so that any wait on the server counts.
+      const asked = performance.now();
       const judged = sendCalls(route.port, [holdCall(), holdCall()]).then(() => { order.push('judged'); });
-      const seen = await until(() => [...inside(pool).slots].filter(({ job }) => job).length === 2, 1_000).then(() => true, () => false);
-      if (!seen) {
+      try {
+        const seen = await until(() => [...inside(pool).slots].filter(({ job }) => job).length === 2, 1_000).then(() => true, () => false);
         // Not seen in time: this try does not count.
+        if (!seen) continue;
+        const other = await fetch(`http://127.0.0.1:${route.port}${OTHER_ROUTE}`);
+        expect(other.status).toBe(200);
+        order.push('other');
+        took = performance.now() - asked;
+      } finally {
         await judged;
-        continue;
       }
-      const other = await fetch(`http://127.0.0.1:${route.port}${OTHER_ROUTE}`);
-      expect(other.status).toBe(200);
-      order.push('other');
-      await judged;
     }
     expect(order).toEqual(['other', 'judged']);
+    expect(took).toBeLessThan(JUDGE_LIMIT_MS);
   }, 30_000);
 
   it.each([2_500, 3_200])('counts the reading (%#)', async (ms) => {
