@@ -98,10 +98,10 @@ These come from the same readings as `shieldcortex doctor`. Run it to see more d
 
 - For Claude Code, the readings are your user settings (`~/.claude/settings.json`), the ShieldCortex config, and what the guard reported on tool calls in the last day. After you turn the guard off, it can read `unknown` for up to a day, until earlier reports are out of date.
 - For OpenClaw, the settings read are those of the main profile (`~/.openclaw`).
-- An agent with several profiles is listed once. For OpenClaw and Hermes it is `on` only when every profile found on this computer has a current report that its guard is on. A profile that is not running, or a leftover profile folder that still holds its settings, makes it `unknown`.
+- An agent with several profiles is listed once. For OpenClaw and Hermes it is `on` only when every profile found on this computer has a current report that its guard is on, and `off` only when the guard is shown to be off for every one of them. Otherwise it is `unknown`. A profile that is not running, or a leftover profile folder that still holds its settings, can cause that.
 - On macOS and Windows, OpenClaw and Hermes are never `on`, because ShieldCortex cannot confirm there that the program which reported is still running.
 
-If this part cannot be made within 5 seconds, the check-in goes out without the version and the list.
+This part is made in a short-lived process of its own. If it cannot be made within 5 seconds, the check-in goes out without the version and the list.
 
 The check-in does not send commands, prompts, file names, paths, project names, profile names or settings. Scan results and memories are sent separately, by the sync settings you choose.
 

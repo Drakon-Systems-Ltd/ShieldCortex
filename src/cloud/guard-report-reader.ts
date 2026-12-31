@@ -1,47 +1,62 @@
 /**
- * Makes the guard report on a worker thread, with a time limit.
+ * Makes the guard report in a short-lived process of its own, with a time limit.
  *
  * The report reads files in the agents' own folders, which the background worker
  * reads nowhere else, and those reads are synchronous. One on a network drive
- * that has gone away may not return. On a thread it holds up neither the
- * background worker nor the check-in.
+ * that has gone away may not return. In another process it holds up neither the
+ * background worker, nor the check-in, nor the end of this process: a thread
+ * would, because process.exit waits for it.
  */
+import { spawn, type ChildProcess } from 'child_process';
 import { existsSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { Worker } from 'worker_threads';
 import type { GuardReport } from './guard-report.js';
 
 /** Well under the 8 s that flushPendingCloudSync waits. A normal report takes well under one. */
 const TIME_LIMIT_MS = 5_000;
 
-/** The thread that has not ended yet. A read that hangs keeps its thread until it returns. */
-let reading: Worker | null = null;
+/** The report process that has not ended yet. */
+let reading: ChildProcess | null = null;
 
 /** The report, or null when there is none in time. Never rejects. */
 export async function readGuardReport(): Promise<GuardReport | null> {
-  // One thread at most: a read that hung last time is not joined by another.
+  // One process at most, even if the last one could not be ended.
   if (reading) return null;
   try {
-    const worker = new Worker(workerFile(), { execArgv: [], env: process.env, workerData: { home: os.homedir() } });
-    reading = worker;
+    const child = spawn(process.execPath, [childFile(), os.homedir()], {
+      // It needs no Node options, and must not load what they may name.
+      env: { ...process.env, NODE_OPTIONS: undefined },
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+      windowsHide: true,
+    });
+    reading = child;
+    const kill = () => { child.kill('SIGKILL'); };
+    process.once('exit', kill);
     return await new Promise((resolve) => {
       let report: GuardReport | null = null;
-      const timer = setTimeout(() => {
-        // Ends the thread as soon as the read returns, and does not keep this
-        // process running for it.
-        void worker.terminate();
-        worker.unref();
-        resolve(report);
-      }, TIME_LIMIT_MS);
-      worker.on('message', (made: GuardReport | null) => { report = made; });
-      worker.on('error', () => { /* no report; `exit` follows */ });
-      worker.on('exit', () => {
+      const ended = () => {
         reading = null;
+        process.off('exit', kill);
         clearTimeout(timer);
         resolve(report);
+      };
+      const timer = setTimeout(() => {
+        kill();
+        // Nothing of it keeps this process running.
+        if (child.connected) child.disconnect();
+        child.unref();
+        resolve(null);
+      }, TIME_LIMIT_MS);
+      child.on('message', (made) => { report = made as GuardReport | null; });
+      // The report can arrive after `exit`, but not after `disconnect`.
+      child.once('exit', () => {
+        if (child.connected) child.once('disconnect', ended);
+        else ended();
       });
+      // Without a pid it never started, and no `exit` follows.
+      child.on('error', () => { if (child.pid === undefined) ended(); });
     });
   } catch {
     return null;
@@ -49,8 +64,8 @@ export async function readGuardReport(): Promise<GuardReport | null> {
 }
 
 /** Beside this file when built; tests run the sources, so they use dist. */
-function workerFile(): string {
+function childFile(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const built = path.join(here, 'guard-report-worker.js');
-  return existsSync(built) ? built : path.join(here, '..', '..', 'dist', 'cloud', 'guard-report-worker.js');
+  const built = path.join(here, 'guard-report-child.js');
+  return existsSync(built) ? built : path.join(here, '..', '..', 'dist', 'cloud', 'guard-report-child.js');
 }

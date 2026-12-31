@@ -6,13 +6,13 @@
  * Claude Code settings, OpenClaw and Hermes files, and self-reports laid out as
  * the runtimes write them. Only fetch, the home and the process table are fake.
  * Nothing outside the temp directory is written, and nothing is sent. The
- * check-in tests start the built worker thread: run `npm run build:ts` first.
+ * check-in tests start the built report process: run `npm run build:ts` first.
  */
 import * as childProcess from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import * as workerThreads from 'worker_threads';
+import { pathToFileURL } from 'url';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import type { GuardReport, GuardReportOptions } from '../guard-report.js';
 
@@ -24,26 +24,19 @@ const PACKAGED_HERMES = path.resolve('plugins', 'hermes', 'shieldcortex');
 /** Planted in every file the readers open. None of it may reach a request. */
 const SECRET = 'PLANTED-do-not-send';
 
-/** Real child_process, with every synchronous start counted. */
+/** Real child_process, with every start counted. */
 const started: string[] = [];
-const { execFileSync, spawnSync } = childProcess;
+const readers: string[] = [];
+const { execFileSync, spawn, spawnSync } = childProcess;
 const counted = {
   ...childProcess,
   execFileSync: ((...a: Parameters<typeof execFileSync>) => { started.push(String(a[0])); return execFileSync(...a); }) as typeof execFileSync,
   execSync: ((...a: Parameters<typeof childProcess.execSync>) => { started.push(a[0]); return childProcess.execSync(...a); }) as typeof childProcess.execSync,
+  spawn: ((...a: Parameters<typeof spawn>) => { readers.push(path.basename(a[1][0])); return spawn(...a); }) as typeof spawn,
   spawnSync: ((...a: Parameters<typeof spawnSync>) => { started.push(String(a[0])); return spawnSync(...a); }) as typeof spawnSync,
 };
 jest.unstable_mockModule('child_process', () => ({ ...counted, default: counted }));
 jest.unstable_mockModule('node:child_process', () => ({ ...counted, default: counted }));
-/** The real Worker, with every start counted. */
-const threads: string[] = [];
-class CountedWorker extends workerThreads.Worker {
-  constructor(...a: ConstructorParameters<typeof workerThreads.Worker>) {
-    super(...a);
-    threads.push(path.basename(String(a[0])));
-  }
-}
-jest.unstable_mockModule('worker_threads', () => ({ ...workerThreads, Worker: CountedWorker, default: { ...workerThreads, Worker: CountedWorker } }));
 // Loaded after the mocks: it brings in the readers.
 const { H, INSTANCE, LIVE, NOW, hermesHome, iso, otherInstance, processTable, reportBody, writeRaw, writeReport, PID, START } = await import('../../posture/__tests__/self-report-fixture.js');
 
@@ -338,12 +331,13 @@ describe('OpenClaw', () => {
     expect(states()).toEqual({ openclaw: 'unknown' });
   });
 
-  describe.each<[string, () => void]>([
+  const OPENCLAW_OFF: Array<[string, () => void]> = [
     ['the plugin is disabled', () => openclawConfig({ enabled: false, config: {} })],
     ['its entry turns the guard off', () => openclawConfig({ enabled: true, config: { actionGuard: { enabled: false } } })],
     ['the signed config turns the guard off', () => signedConfig({ enabled: false })],
     ['there is no plugin entry', () => openclawConfig(null)],
-  ])('when %s', (_label, change) => {
+  ];
+  describe.each(OPENCLAW_OFF)('when %s', (_label, change) => {
     beforeEach(() => { openclawOn(); change(); });
 
     it('is unknown, not off, while the running gateway still reports enforcing', () => {
@@ -459,6 +453,38 @@ describe('OpenClaw', () => {
       expect(states()).toEqual({ openclaw: 'unknown' });
     });
 
+    describe.each(OPENCLAW_OFF)('when %s', (_label, change) => {
+      const gone = { collect: { nowMs: NOW, deps: processTable({ 5555: '200' }) } };
+      beforeEach(() => { openclawOn(); change(); });
+
+      it('is unknown, not off, while that profile has no report', () => {
+        expect(states(build(gone))).toEqual({ openclaw: 'off' });
+        profile();
+        expect(states(build(gone))).toEqual({ openclaw: 'unknown' });
+      });
+
+      it('is off when that profile reports its guard off, and unknown once its gateway has ended', () => {
+        profile();
+        report('work', { configured_posture: 'intentionally-off' });
+        expect(states(build(gone))).toEqual({ openclaw: 'off' });
+        const ended = { collect: { nowMs: NOW, deps: processTable({}) } };
+        expect(states(build(ended))).toEqual({ openclaw: 'unknown' });
+        report('work');
+        expect(states(build(ended))).toEqual({ openclaw: 'unknown' });
+      });
+
+      it('is unknown when that profile takes the main profile’s name', () => {
+        profile('default');
+        writeReport(configDir, openclawReport({ configured_posture: 'intentionally-off' }));
+        expect(states()).toEqual({ openclaw: 'unknown' });
+      });
+
+      it('is off beside a directory without an openclaw.json', () => {
+        write(path.join(home, '.openclaw-backup', 'notes.txt'), '');
+        expect(states(build(gone))).toEqual({ openclaw: 'off' });
+      });
+    });
+
     it('does not count a directory without an openclaw.json', () => {
       openclawOn();
       write(path.join(home, '.openclaw-backup', 'notes.txt'), '');
@@ -530,7 +556,43 @@ describe('Hermes', () => {
     const work = (name = 'work') => path.join(home, '.hermes', 'profiles', name);
     const profile = (name = 'work') => write(path.join(work(name), 'config.yaml'), 'model: x\n');
     const two = { collect: { nowMs: NOW, deps: processTable({ [PID]: START, 5555: '200' }) } };
-    const report = (name = 'work') => writeReport(configDir, hermesReport({ profile: name, instance: otherInstance(5555, '200') }));
+    const report = (name = 'work', over: Obj = {}) => writeReport(configDir, hermesReport({ profile: name, instance: otherInstance(5555, '200'), ...over }));
+    const OFF = { configured_posture: 'intentionally-off' };
+
+    it('is unknown, not off, when the main one says off and that profile has no report', () => {
+      hermesOn();
+      writeReport(configDir, hermesReport(OFF));
+      expect(states(build(two))).toEqual({ hermes: 'off' });
+      profile();
+      expect(states(build(two))).toEqual({ hermes: 'unknown' });
+      report('work', OFF);
+      expect(states(build(two))).toEqual({ hermes: 'off' });
+      // That profile's process has ended: only the main one still says off.
+      expect(states()).toEqual({ hermes: 'unknown' });
+    });
+
+    it('is unknown, not off, when that profile says off and the main one has no report', () => {
+      hermesOn();
+      profile();
+      fs.rmSync(path.join(configDir, 'posture'), { recursive: true });
+      report('work', OFF);
+      expect(states(build(two))).toEqual({ hermes: 'unknown' });
+    });
+
+    it('is off when no profile has the plugin, and unknown when the profiles cannot be listed', () => {
+      hermesOn();
+      profile();
+      write(path.join(home, '.hermes', 'profiles', 'file.txt'), '');
+      fs.rmSync(path.join(configDir, 'posture'), { recursive: true });
+      fs.rmSync(path.join(home, '.hermes', 'plugins'), { recursive: true });
+      expect(states()).toEqual({ hermes: 'off' });
+      const real = fs.readdirSync;
+      jest.spyOn(fs, 'readdirSync').mockImplementation(((p: fs.PathLike, o: never) => {
+        if (p === path.join(home, '.hermes', 'profiles')) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+        return real(p, o);
+      }) as unknown as typeof fs.readdirSync);
+      expect(states()).toEqual({ hermes: 'unknown' });
+    });
 
     it('is unknown when that profile has no plugin and no report', () => {
       hermesOn();
@@ -680,14 +742,14 @@ describe('sendHeartbeat', () => {
   let sent: Array<{ url: string; body: string }>;
 
   beforeAll(() => {
-    if (!fs.existsSync(path.resolve('dist', 'cloud', 'guard-report-worker.js'))) {
-      throw new Error('dist/cloud/guard-report-worker.js is missing: run npm run build:ts first');
+    if (!fs.existsSync(path.resolve('dist', 'cloud', 'guard-report-child.js'))) {
+      throw new Error('dist/cloud/guard-report-child.js is missing: run npm run build:ts first');
     }
   });
 
   beforeEach(() => {
     sent = [];
-    threads.length = 0;
+    readers.length = 0;
     globalThis.fetch = (async (url: unknown, init: { body: string }) => {
       sent.push({ url: String(url), body: init.body });
       return new Response('{"ok":true}');
@@ -738,7 +800,7 @@ describe('sendHeartbeat', () => {
     await new Promise((r) => setTimeout(r, 50));
     const seen = looks.flatMap((l) => l.mock.calls.map((c) => String(c[0]))).filter((p) => p.startsWith(home) && !p.startsWith(path.join(configDir, 'config')));
     expect(seen).toEqual([]);
-    expect(threads).toEqual([]);
+    expect(readers).toEqual([]);
     expect(sent).toEqual([]);
   });
 
@@ -751,30 +813,19 @@ describe('sendHeartbeat', () => {
     const settings = path.join(home, '.openclaw', 'openclaw.json');
     fs.rmSync(settings);
     execFileSync('mkfifo', [settings]);
-    const release = () => fs.closeSync(fs.openSync(settings, fs.constants.O_RDWR | fs.constants.O_NONBLOCK));
-    try {
-      let last = performance.now();
-      let longestStall = 0;
-      const ticks = setInterval(() => {
-        longestStall = Math.max(longestStall, performance.now() - last);
-        last = performance.now();
-      }, 20);
-      await beat();
-      clearInterval(ticks);
-      expect(longestStall).toBeLessThan(1500);
-      expect(sent.map((x) => Object.keys(JSON.parse(x.body) as Obj))).toEqual([DEVICE]);
+    let last = performance.now();
+    let longestStall = 0;
+    const ticks = setInterval(() => {
+      longestStall = Math.max(longestStall, performance.now() - last);
+      last = performance.now();
+    }, 20);
+    await beat();
+    clearInterval(ticks);
+    expect(longestStall).toBeLessThan(1500);
+    expect(sent.map((x) => Object.keys(JSON.parse(x.body) as Obj))).toEqual([DEVICE]);
+    expect(readers).toEqual(['guard-report-child.js']);
 
-      // The next check-in does not wait again or start a second reader.
-      const started_ = performance.now();
-      await beat();
-      expect(performance.now() - started_).toBeLessThan(1500);
-      expect(sent.map((x) => Object.keys(JSON.parse(x.body) as Obj))).toEqual([DEVICE, DEVICE]);
-      expect(threads).toEqual(['guard-report-worker.js']);
-    } finally {
-      release();
-    }
-
-    // Once the read ends, the report is back.
+    // The file answers again: the report is back, though the old read never ended.
     fs.rmSync(settings);
     openclawConfig(null);
     for (let i = 0; i < 100 && !sent.some((x) => x.body.includes('guard_version')); i++) {
@@ -783,6 +834,87 @@ describe('sendHeartbeat', () => {
     }
     expect((JSON.parse(sent[sent.length - 1].body) as Obj).agents).toEqual([{ kind: 'openclaw', guard: 'off' }]);
   }, 20_000);
+
+  // A process of its own asks for a check-in, and is stopped while the read is
+  // still blocked. Nothing here ever releases the read.
+  describe('stopping while the read hangs', () => {
+    const alive = (pid: number) => {
+      try { process.kill(pid, 0); return true; } catch { return false; }
+    };
+    const until = async (done: () => boolean, ms: number) => {
+      const end = performance.now() + ms;
+      while (!done() && performance.now() < end) await new Promise((r) => setTimeout(r, 20));
+      return done();
+    };
+    const HANDLER = "process.on('SIGTERM', () => process.exit(0));";
+    const KEEP = 'setInterval(() => {}, 1000);';
+
+    posix.each<[string, string, NodeJS.Signals | null, number]>([
+      ['on SIGTERM, with a handler that calls process.exit as the service does', HANDLER + KEEP, 'SIGTERM', 2000],
+      ['on SIGTERM without a handler', KEEP, 'SIGTERM', 2000],
+      ['on process.exit', KEEP + "process.on('SIGUSR2', () => process.exit(0));", 'SIGUSR2', 2000],
+      ['when it is killed outright', KEEP, 'SIGKILL', 2000],
+      ['by itself, once the time limit has passed', '', null, 7000],
+    ])('ends in time and leaves no process behind: %s', async (_label, code, signal, limit) => {
+      signedConfig(ENFORCE);
+      openclawConfig(null);
+      const settings = path.join(home, '.openclaw', 'openclaw.json');
+      fs.rmSync(settings);
+      execFileSync('mkfifo', [settings]);
+      const script = path.join(tmp, 'service.mjs');
+      write(script, [
+        "import cp from 'node:child_process';",
+        "import { syncBuiltinESMExports } from 'node:module';",
+        'const { spawn } = cp;',
+        "cp.spawn = (...a) => { const c = spawn(...a); console.log('reader ' + c.pid); return c; };",
+        'syncBuiltinESMExports();',
+        "globalThis.fetch = async () => new Response('{}');",
+        code,
+        'const sync = await import(' + JSON.stringify(pathToFileURL(path.resolve('dist', 'cloud', 'sync.js')).href) + ');',
+        'sync.sendHeartbeat();',
+      ].join('\n'));
+      const { NODE_OPTIONS: _none, ...env } = process.env;
+      const service = spawn(process.execPath, [script], { env: { ...env, HOME: home, USERPROFILE: home }, stdio: ['ignore', 'pipe', 'ignore'] });
+      let out = '';
+      let ended = false;
+      service.stdout.on('data', (d) => { out += String(d); });
+      service.once('exit', () => { ended = true; });
+      let reader = 0;
+      try {
+        expect(await until(() => /reader \d+/.test(out), 5000)).toBe(true);
+        reader = Number(/reader (\d+)/.exec(out)?.[1]);
+        // A report takes well under a second. Still there: the read is blocked.
+        await new Promise((r) => setTimeout(r, 2000));
+        expect([ended, alive(reader)]).toEqual([false, true]);
+        if (signal) service.kill(signal);
+        expect(await until(() => ended, limit)).toBe(true);
+        expect(await until(() => !alive(reader), 2000)).toBe(true);
+      } finally {
+        if (!ended) service.kill('SIGKILL');
+        if (reader && alive(reader)) process.kill(reader, 'SIGKILL');
+      }
+    }, 20_000);
+  });
+
+  it('the report process can only make the report: it loads no entry point, and does nothing when run by hand', () => {
+    const dist = path.resolve('dist');
+    const seen = new Set<string>();
+    const visit = (file: string): void => {
+      if (seen.has(file)) return;
+      seen.add(file);
+      for (const [, name] of fs.readFileSync(file, 'utf8').matchAll(/(?:from|import)\s*\(?\s*['"](\.[^'"]+)['"]/g)) {
+        const next = path.resolve(path.dirname(file), name);
+        if (next.endsWith('.js') && fs.existsSync(next)) visit(next);
+      }
+    };
+    const entry = path.join(dist, 'cloud', 'guard-report-child.js');
+    visit(entry);
+    const loaded = [...seen].map((f) => path.relative(dist, f).split(path.sep).join('/'));
+    expect(loaded).toContain('cloud/guard-report.js');
+    expect(loaded.filter((f) => ['index.js', 'server.js', 'cloud/sync.js'].includes(f) || /^(?:api|worker|service)\//.test(f))).toEqual([]);
+    const run = spawnSync(process.execPath, [entry, home], { encoding: 'utf8', timeout: 5000 });
+    expect([run.status, run.stdout, run.stderr]).toEqual([0, '', '']);
+  });
 
   it('sends exactly the old check-in when the report cannot be built', async () => {
     signedConfig(ENFORCE);

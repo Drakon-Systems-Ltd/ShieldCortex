@@ -9,8 +9,8 @@
  * - `on`       doctor's own readings all agree: the guard is connected, set to
  *              enforce by a signed config, reported as enforcing by the agent's
  *              current process, and not an older copy.
- * - `off`      shown to be off: switched off, not loaded, or not connected, and
- *              no current report says otherwise.
+ * - `off`      shown to be off: switched off, not loaded, or not connected, for
+ *              every profile found, and no current report says otherwise.
  * - `unknown`  everything else: watch-only, enforce-when-ready, and settings and
  *              a current report that disagree.
  *
@@ -184,36 +184,40 @@ function claudeHook(home: string, named: boolean): 'connected' | 'none' | 'unsur
 
 function judgeOpenClaw(r: Reading): GuardState {
   const oc = r.inputs.openclaw;
-  if (oc.state !== 'ok' || r.openclawPath === null) return 'unknown';
+  const { openclawPath } = r;
+  if (oc.state !== 'ok' || openclawPath === null) return 'unknown';
   // Settings merged in from other files are not in what was read.
   if (JSON.stringify(oc.raw).includes('"$include"')) return 'unknown';
   // No plugin entry, or a disabled one. A gateway keeps what it loaded until it
-  // restarts, so its report has to agree.
-  if (!r.plane || r.plane.dormant) return offUnlessReported(r.records);
+  // restarts, so its report has to agree. These settings answer for their own
+  // profile only.
+  const off = () => (otherOpenClawHomesReport(r, openclawPath) ? offUnlessReported(r.records) : 'unknown');
+  if (!r.plane || r.plane.dormant) return off();
   if (!r.configTrusted) return 'unknown';
-  if (r.plane.posture === 'off') return offUnlessReported(r.records);
+  if (r.plane.posture === 'off') return off();
   // The running process, the plugin on disk and this package, as doctor's two
   // plugin version rows compare them.
-  const onDisk = readInstalledRealtimePluginVersion(path.dirname(path.dirname(r.openclawPath)));
+  const onDisk = readInstalledRealtimePluginVersion(path.dirname(path.dirname(openclawPath)));
   const current = notOlder(onDisk, r.packageVersion);
   const state = weakestProfile(r.records, (x) => current && x.runtime_loaded.plugin_identity?.version === onDisk);
   // The settings read here do not say off, so a report that does is a
   // disagreement: `unknown`.
-  return state === 'on' && r.plane.posture === 'enforce' && everyOpenClawHomeReports(r, r.openclawPath) ? 'on' : 'unknown';
+  return state === 'on' && r.plane.posture === 'enforce' && everyProfileReports(['default'], r.records) && otherOpenClawHomesReport(r, openclawPath) ? 'on' : 'unknown';
 }
 
 /**
- * The profile whose settings were read, and every other OpenClaw home beside it
- * (`~/.openclaw-<profile>`, where `openclaw --profile` keeps its state), has a
+ * Every OpenClaw home beside the one whose settings were read
+ * (`~/.openclaw-<profile>`, where `openclaw --profile` keeps its state) has a
  * report that was judged. Throws when a directory cannot be read, which is
  * `unknown`.
  */
-function everyOpenClawHomeReports(r: Reading, openclawPath: string): boolean {
+function otherOpenClawHomesReport(r: Reading, openclawPath: string): boolean {
   const home = path.dirname(path.dirname(openclawPath));
   const others = listed(home)
     .filter((name) => name.startsWith('.openclaw-') && listed(path.join(home, name)).includes('openclaw.json'))
     .map((name) => name.slice('.openclaw-'.length));
-  return everyProfileReports(['default', ...others], r.records);
+  // The main profile reports as `default`: another home of that name cannot be told apart.
+  return !others.some((name) => name.toLowerCase() === 'default') && everyProfileReports(others, r.records);
 }
 
 // ── Hermes ──────────────────────────────────────────────────────────────────
@@ -223,7 +227,7 @@ function judgeHermes(r: Reading): GuardState {
   const hash = r.hermesHash();
   const state = weakestProfile(r.records, (x) => hash !== null && x.runtime_loaded.plugin_identity?.hash === hash);
   // One profile says off: another that says otherwise is a disagreement.
-  if (state === 'off') return offUnlessReported(r.records);
+  if (state === 'off') return everyHermesHomeReports(r) ? offUnlessReported(r.records) : 'unknown';
   return state === 'on' && r.plane?.posture === 'enforce' && everyHermesHomeReports(r) && hermesCopiesCurrent(r.home) ? 'on' : 'unknown';
 }
 
@@ -265,10 +269,12 @@ function listed(dir: string): string[] {
 /**
  * No plugin directory for any profile found, each one looked up and missing, and
  * no other directory that could be a copy: Hermes goes by the manifest's name.
+ * Throws when the profiles cannot be listed, which is `unknown`.
  */
 function noHermesPlugin(r: Reading): boolean {
   const home = path.join(r.home, '.hermes');
   if (resolveHermesHome(hermesEnvironment(r.home)) !== home) return false;
+  listed(path.join(home, 'profiles'));
   return hermesPluginRoots(home).every((root) => {
     try {
       return !fs.readdirSync(root).includes('shieldcortex') && hintDirsInRoot(root).length === 0;
@@ -333,14 +339,17 @@ function offUnlessReported(records: PostureRecord[]): GuardState {
     || (r.liveness.value === 'per-call' && Date.parse(r.collected_at) - Date.parse(r.liveness.observed_at ?? '') > DEFAULT_MAX_AGE_MS)) ? 'off' : 'unknown';
 }
 
-/** Every profile named here has a report that was judged, under a name of its own. */
+/**
+ * Every profile named here has a report that was judged, under a name of its
+ * own, from a process that has not ended.
+ */
 function everyProfileReports(names: string[], records: PostureRecord[]): boolean {
   // The plugins report in lower case, and a name outside this grammar as `default`.
   const ids = names.map((name) => name.toLowerCase());
   if (!ids.every(isValidProfileId)) return false;
   // Two homes that report under one name cannot be told apart.
   if (new Set(ids).size !== ids.length) return false;
-  const judged = new Set(rollupRecords(records).map((x) => x.profile));
+  const judged = new Set(rollupRecords(records).filter((x) => x.runtime_loaded.value !== 'unobserved').map((x) => x.profile));
   return ids.every((id) => judged.has(id));
 }
 
