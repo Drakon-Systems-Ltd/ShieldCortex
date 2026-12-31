@@ -10,6 +10,7 @@ import { existsSync, readFileSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 import { spawnSync } from 'child_process';
+import { defaultDistillModel, distillRequestExtras } from './distill-models.mjs';
 
 export const CAPTURE_MODE = Object.freeze({
   REGEX: 'regex',
@@ -249,7 +250,7 @@ export function isCustomAddress(address) {
  * The check on exactly what is about to be sent.
  *
  * @param {{ apiKey?: string, baseUrl?: string, model?: string, source?: string }} provider
- * @returns {{ ok: true, url: string, anthropic: boolean } | { ok: false, reason: string }}
+ * @returns {{ ok: true, url: string, anthropic: boolean, owner: string } | { ok: false, reason: string }}
  *   The reason is a fixed word: never a key, an address or a model.
  */
 export function checkDistillRequest(provider) {
@@ -276,7 +277,7 @@ export function checkDistillRequest(provider) {
   const path = url.pathname.replace(/\/+$/, '');
   if (!anthropic) url.pathname = `${path}/chat/completions`;
   else url.pathname = path.endsWith('/v1') ? `${path}/messages` : `${path}/v1/messages`;
-  return { ok: true, url: url.href, anthropic };
+  return { ok: true, url: url.href, anthropic, owner };
 }
 
 /**
@@ -420,7 +421,7 @@ function pairGeneralKey(providerId, apiKey, env, settings) {
  * Users do not need to set distill keys/models if Hermes or Claude is already
  * logged in. Opt out: SHIELDCORTEX_DISTILL_OAUTH=0. Force provider list:
  * SHIELDCORTEX_DISTILL_OAUTH_PROVIDER=xai-oauth,anthropic,claude-oauth
- * Upgrade model: SHIELDCORTEX_DISTILL_MODEL=grok-4.6
+ * Upgrade model: SHIELDCORTEX_DISTILL_MODEL=<model id>
  *
  * @returns {{ configured: boolean, apiKey?: string, baseUrl?: string, model?: string, source?: string, auth?: string, reason?: string }}
  */
@@ -597,20 +598,22 @@ function readHermesActiveProvider(hermesHome) {
 /**
  * Cheap defaults for background distill (not the user's main chat model).
  * Override with SHIELDCORTEX_DISTILL_MODEL or memory.distill.model.
+ * The models are in distill-models.mjs; here a provider name becomes a family.
+ * Order matters: 'openai-codex' must match codex before openai.
  */
 function defaultModelForProvider(providerId) {
   const id = String(providerId || '');
-  if (id.includes('claude') || id.includes('anthropic')) return 'claude-haiku-4-5-20251001';
-  if (id.startsWith('xai') || id.includes('grok')) return 'grok-4.3';
-  if (id.includes('codex')) return 'gpt-5.5';
-  if (id.includes('openai')) return 'gpt-4.1-mini';
-  if (id.includes('qwen')) return 'qwen3-coder-flash';
-  if (id.includes('minimax')) return 'MiniMax-M2';
-  if (id.includes('nous')) return 'hermes-3-llama-3.1-8b'; // portal default-ish; override if needed
-  if (id.includes('gemini') || id.includes('google')) return 'gemini-2.0-flash';
-  if (id.includes('deepseek')) return 'deepseek-chat';
-  if (id.includes('openrouter')) return 'openai/gpt-4.1-mini';
-  return 'grok-4.3';
+  if (id.includes('claude') || id.includes('anthropic')) return defaultDistillModel('anthropic');
+  if (id.startsWith('xai') || id.includes('grok')) return defaultDistillModel('xai');
+  if (id.includes('codex')) return defaultDistillModel('codex');
+  if (id.includes('openai')) return defaultDistillModel('openai');
+  if (id.includes('qwen')) return defaultDistillModel('qwen');
+  if (id.includes('minimax')) return defaultDistillModel('minimax');
+  if (id.includes('nous')) return defaultDistillModel('nous');
+  if (id.includes('gemini') || id.includes('google')) return defaultDistillModel('google');
+  if (id.includes('deepseek')) return defaultDistillModel('deepseek');
+  if (id.includes('openrouter')) return defaultDistillModel('openrouter');
+  return defaultDistillModel('xai');
 }
 
 /**
@@ -855,6 +858,11 @@ async function requestStep(step) {
   }
 }
 
+/** A thinking block is no part of the answer. Some compatible servers leave `type` out. */
+function isTextBlock(block) {
+  return typeof block?.text === 'string' && (block.type == null || block.type === 'text');
+}
+
 /**
  * Call OpenAI-compatible chat/completions or Anthropic messages.
  * @param {{ apiKey: string, baseUrl: string, model: string, source?: string }} provider
@@ -871,6 +879,8 @@ export async function callDistillProvider(provider, conversationText, opts = {})
   const { url } = request;
   const timeoutMs = opts.timeoutMs ?? DISTILL_TIMEOUT_MS;
   const { system, user } = buildDistillPrompt(conversationText);
+  // No `temperature` in either request: it is optional everywhere, and some models refuse it.
+  const extras = distillRequestExtras(provider.model, request.owner);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -898,8 +908,9 @@ export async function callDistillProvider(provider, conversationText, opts = {})
         headers,
         body: JSON.stringify({
           model: provider.model,
-          max_tokens: 1200,
-          temperature: 0.2,
+          // A ceiling, not a target: thinking counts toward it on a model that thinks.
+          max_tokens: 4000,
+          ...extras.body,
           system,
           messages: [{ role: 'user', content: user }],
         }),
@@ -910,7 +921,7 @@ export async function callDistillProvider(provider, conversationText, opts = {})
       }
       const body = await requestStep(() => res.json());
       const text = Array.isArray(body?.content)
-        ? body.content.map((c) => (c && c.text) || '').join('\n')
+        ? body.content.filter(isTextBlock).map((c) => c.text).join('\n')
         : '';
       return parseDistillResponseText(text);
     }
@@ -925,8 +936,8 @@ export async function callDistillProvider(provider, conversationText, opts = {})
       },
       body: JSON.stringify({
         model: provider.model,
-        temperature: 0.2,
-        response_format: { type: 'json_object' },
+        ...(extras.jsonMode ? { response_format: { type: 'json_object' } } : {}),
+        ...extras.body,
         messages: [
           { role: 'system', content: system },
           { role: 'user', content: user },

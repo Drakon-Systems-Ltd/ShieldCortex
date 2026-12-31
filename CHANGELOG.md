@@ -6,6 +6,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.33.5] - 2027-01-01
+
+Patch release on 5.33.4. The default models for automatic notes are now ones their providers list as active; one of the old defaults ends on 14 January 2027. A model you set yourself still wins. If you use your own gateway and set no model, the model it is asked for may have changed; the first entry below says what to set. We recommend updating. No change to the Guard and no database schema change. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex.
+
+### Changed
+- **The default models for background memory capture are now ones their providers list as active.** Several old defaults were shut down or have an end date. A model you set yourself still wins. If you use your own gateway and set no model, the model it is asked for may have changed, for example to `gpt-6-luna` with an OpenAI key; for xAI it is still `grok-4.3`. Set `SHIELDCORTEX_DISTILL_MODEL` if your gateway doesn't have the new one.
+- **The capture request no longer sends `temperature`, and turns thinking off or down on the default models that need it.** That setting is sent only to the provider's own address, never to a custom one, and not with a model you choose that isn't one of the defaults.
+
 ## [5.33.4] - 2027-01-01
 
 Patch release on 5.33.3. For automatic notes, ShieldCortex sends text to a model provider only when the key, the address and the model clearly belong together. Some setups will stop getting notes written by a model until you set an address; the first entry below says how. If Cloud is on, has a key and your licence includes Cloud sync, the regular check-in now also sends the ShieldCortex version and whether each agent's guard is on. We recommend updating. No change to the Guard and no database schema change. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex.

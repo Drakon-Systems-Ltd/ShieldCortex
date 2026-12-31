@@ -82,7 +82,7 @@ Each check-in sends:
   "device_id": "0b0f3c1e-5d0c-4c57-9a55-2f1f0f6f7a11",
   "device_name": "build-server",
   "platform": "linux/x64",
-  "guard_version": "5.33.2",
+  "guard_version": "5.33.4",
   "agents": [
     { "kind": "claude_code", "guard": "on" },
     { "kind": "openclaw", "guard": "unknown" }

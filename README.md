@@ -50,6 +50,14 @@ Setup asks which hosts to connect. It can change configuration and restart the O
 <details>
 <summary>Technical reference: version notes, installation, host behaviour and limits</summary>
 
+5.33.5 is a patch on 5.33.4. The default models for automatic notes are now ones
+their providers list as active; one of the old defaults ends on 14 January 2027.
+A model you set yourself still wins. If you use your own gateway and set no
+model, the model it is asked for may have changed. We recommend updating. No
+change to the Guard and no database schema change. If you upgrade by hand,
+update the OpenClaw plugin with ShieldCortex. The
+[5.33.5 release notes](CHANGELOG.md#5335---2027-01-01) say what to set.
+
 5.33.4 is a patch on 5.33.3. For automatic notes, ShieldCortex sends text to a
 model provider only when the key, the address and the model clearly belong
 together. Some setups will stop getting notes written by a model until you set
