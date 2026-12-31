@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Automatic notes:** ShieldCortex sends text to a model provider only when the key, the address and the model clearly belong together. Some setups will stop getting notes written by a model until you set an address. ShieldCortex then makes notes with its built-in text patterns, or, in Claude Code, none if `captureMode` is `distill` or `distill_required`, and the log usually says that a key was found but not used. To set it: put `SHIELDCORTEX_DISTILL_API_KEY` and `SHIELDCORTEX_DISTILL_BASE_URL` in the environment your agent runs in, and `SHIELDCORTEX_DISTILL_MODEL` if that provider needs another model. An address that redirects no longer works: set the final address.
+
 ## [5.33.3] - 2026-12-31
 
 Patch release on 5.33.2. On OpenClaw hosts that report version 2026.9.6 or later, approval cards can now be laid out for a phone. Some cards there keep the current layout, and every other host keeps the current card. What is held and what is blocked does not change. No default changes, no configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex: the new card needs both at 5.33.3.
