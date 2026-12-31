@@ -7,8 +7,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.33.4] - 2027-01-01
+
+Patch release on 5.33.3. For automatic notes, ShieldCortex sends text to a model provider only when the key, the address and the model clearly belong together. Some setups will stop getting notes written by a model until you set an address; the first entry below says how. We recommend updating. No change to the Guard and no database schema change. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex.
+
 ### Fixed
 - **Automatic notes:** ShieldCortex sends text to a model provider only when the key, the address and the model clearly belong together. Some setups will stop getting notes written by a model until you set an address. ShieldCortex then makes notes with its built-in text patterns, or, in Claude Code, none if `captureMode` is `distill` or `distill_required`, and the log usually says that a key was found but not used. To set it: put `SHIELDCORTEX_DISTILL_API_KEY` and `SHIELDCORTEX_DISTILL_BASE_URL` in the environment your agent runs in, and `SHIELDCORTEX_DISTILL_MODEL` if that provider needs another model. An address that redirects no longer works: set the final address.
+
+### Changed
+- **Settings for automatic notes:** in OpenClaw, ShieldCortex now also uses the key, address and model set for automatic notes in its own `config.json`. A key set there comes before `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`. Without a model setting, the model follows the key and the address.
 
 ## [5.33.3] - 2026-12-31
 
