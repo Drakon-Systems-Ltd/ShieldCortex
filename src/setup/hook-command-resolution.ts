@@ -113,6 +113,14 @@ function executableToken(command: string): string | null {
 }
 
 /**
+ * Does the command name its program by path? Any other program can only be
+ * looked up by starting a shell, which `hookCommandResolves` then does.
+ */
+export function hookCommandNamesPath(command: string): boolean {
+  return executableToken(command)?.includes('/') ?? false;
+}
+
+/**
  * Does this command actually resolve to something runnable?
  *
  * This is the check that would have caught the live fleet breakage. It asks the
@@ -125,7 +133,7 @@ export function hookCommandResolves(command: string): boolean {
   if (!exe) return false;
 
   // Absolute or relative path: check it directly.
-  if (exe.includes('/')) return isExecutable(exe);
+  if (hookCommandNamesPath(command)) return isExecutable(exe);
 
   // Bare name: resolve it the way the hook's own subprocess will. `command -v`
   // inside `sh -c` is precisely the lookup that failed on three fleet boxes.
