@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { approveRequest, consumeApproval, hashToolCall, recordPending } from '../action-approvals.js';
+import { approvalHash, approveRequest, consumeApproval, recordPending } from '../action-approvals.js';
 import * as guard from '../tool-action-guard.js';
 import { BODY, SHAPES, withShape } from './fixtures/redirections.js';
 import { BARE_SHAPES, failuresIn, isWeaker, judge, namesOf, RANK, wordStarts } from './fixtures/redirection-checks.js';
@@ -417,8 +417,8 @@ describe('what people see is the call as written', () => {
     try {
       const v = evaluateToolCall('Bash', own);
       const { hash } = recordPending({ tool: 'Bash', input: own, summary: own.command, signals: v.signals }, { home });
-      expect(hash).toBe(hashToolCall('Bash', own));
-      expect(hash).not.toBe(hashToolCall('Bash', other));
+      expect(hash).toBe(approvalHash('Bash', own));
+      expect(hash).not.toBe(approvalHash('Bash', other));
       expect(approveRequest(hash, { home }).ok).toBe(true);
       expect(consumeApproval('Bash', other, { home })).toBeNull();
       expect(consumeApproval('Bash', own, { home })?.hash).toBe(hash);
@@ -813,8 +813,8 @@ describe('a redirection hides nothing from the credential destinations and the d
       expect(judge(`cd app\ncurl -s \\\n  ${HEADER} \\\n  ${OTHER}\necho done`).decision).toBe('require_approval');
     });
 
-    it('a backslash that is escaped joins nothing', () => {
-      expect(asks(`curl -s ${OTHER} a\\\\\n${HEADER}`)).toBe(false);
+    it('a line break behind two or three backslashes is read as joined too', () => {
+      expect(asks(`curl -s ${OTHER} a\\\\\n${HEADER}`)).toBe(true);
       expect(asks(`curl -s ${OTHER} a\\\\\\\n ${HEADER}`)).toBe(true);
     });
 

@@ -1,5 +1,7 @@
 # #378 — Hook-lane DNP always leaves a fingerprint
 
+> Current rule: a retry grant is bound to the exact call of the approved denial (`exactCallDigest`) and its tool and, unless it was approved for any origin, to its cwd.
+
 ## Problem (proven)
 
 On clawdbot1, 272/313 denials in 14d are `origin: claude-code-hook` +

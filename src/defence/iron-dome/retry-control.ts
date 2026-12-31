@@ -74,12 +74,17 @@ import {
 } from './fenced-store.js';
 import { tapTerminalOnlyReason } from './tap-eligibility.js';
 
-/** The hash every fingerprint, card and grant is bound to is the SAME #118
- *  canonical tool-call hash — re-exported so callers (the hook, the CLI) have
- *  exactly one implementation to reach for. */
+/** The tolerant hash every row here is identified by, so that one denial
+ *  covers a call in any whitespace — re-exported so callers (the hook, the
+ *  CLI) have exactly one implementation to reach for. */
 export { hashToolCall } from './action-approvals.js';
-/** #815 B: the exact, versioned call digest a one-tap grant is bound to. */
+/** #815 B: the exact, versioned call digest every grant is bound to. */
 export { EXACT_CALL_DIGEST_VERSION, exactCallDigest } from './action-approvals.js';
+
+/** States that `consumeRetryGrant` in this module spends a grant only for the
+ *  exact call the grant is bound to. The Claude Code hook spends no retry
+ *  grant through a module that does not export it as exactly `true`. */
+export const RETRY_GRANTS_BIND_EXACT_CALL = true as const;
 
 // ── Clocks (design B6, "budgets and clocks, named and aligned") ────────────
 
@@ -145,8 +150,8 @@ export interface RetryClaim {
   claimedAt: number;
   expiresAt: number;
   actionId?: string;
-  /** #1214, projected-name rows only: the exact digest recorded for
-   *  `actionId`, pinned under the lock when the card was claimed. The grant
+  /** #1214: the exact digest recorded for `actionId`, pinned under the lock
+   *  when the card was claimed. The grant
    *  this card produces is bound to it, whatever is denied on the row later. */
   exactDigest?: string;
   exactDigestVersion?: number;
@@ -172,16 +177,16 @@ export interface RetryGrant {
   /** Who answered, for a `tap` grant only: `telegram:<uid>`. Audit only —
    *  never part of the spend predicate. */
   approver?: string;
-  /** The exact call digest the operator approved, and its version. Carried
-   *  by every `tap` grant (#815 B) and by every grant on a projected-name row
-   *  (#1214, `PROJECTED_TOOL_NAME`), where it is the digest recorded for the
+  /** The exact call digest the operator approved, and its version: the one
+   *  the tap's nonce was minted for (#815 B), or the one recorded for the
    *  action id that was approved (terminal) or that the card was raised for
-   *  (card) — never simply the row's latest. Such a grant is spent only by a
-   *  call whose exact digest equals it; a projected-name grant without one
-   *  is never minted. */
+   *  (card, #1214) — never simply the row's latest. A grant is spent only by
+   *  a call whose exact digest equals it. None is minted without one, and
+   *  one on file without a current one is never spent. */
   exactDigest?: string;
   exactDigestVersion?: number;
-  /** The spend predicate: `{cwd, tool}` AND-matched (R3 rule 3). */
+  /** The origin half of the spend predicate: `{cwd, tool}` AND-matched (R3
+   *  rule 3). */
   origin: { cwd?: string; tool: string; anyOrigin?: boolean };
   consumedAt?: number;
   /** Set when the unspent-expiry sweeper has already told the operator. */
@@ -426,26 +431,8 @@ function constantTimeEquals(a: string, b: string): boolean {
   return timingSafeEqual(left, right);
 }
 
-/**
- * The name the Claude Code hook stores for every tool outside its
- * `SAFE_TOOL_NAMES` set — every `mcp__*` tool among them (#1214). A row or a
- * grant carrying it stands for a tool whose contract nobody here has
- * reviewed, so the tolerant `hashToolCall` (which trims and collapses
- * whitespace inside every string value) is not enough to spend a grant on
- * it: for an arbitrary tool, whitespace can be a different path, amount or
- * payload. Those grants are bound to the exact call digest instead: they are
- * spent only by a call with exactly the same input (key order aside).
- *
- * The cost, accepted (#1077): `hashToolCall` leaves the label keys (`title`,
- * `description`, `label`) of `mcp__openclaw__exec` out so that a re-worded
- * retry lands on the same row. The exact digest binds them, so on the hook's
- * MCP path a retry whose title or description differs finds the row and does
- * NOT spend the grant.
- */
-export const PROJECTED_TOOL_NAME = 'tool';
-
-/** What the operator is told when a projected-name denial cannot be bound to
- *  one exact call (`no-exact-record`), on the terminal and on the card path. */
+/** What the operator is told when a denial cannot be bound to one exact call
+ *  (`no-exact-record`), on the terminal and on the card path. */
 export const NO_EXACT_RECORD_MESSAGE =
   "This block can't be approved because it has no exact call record (older ShieldCortex or a changed call). "
   + 'Let the agent retry once to get a fresh block, then approve that one.';
@@ -485,6 +472,14 @@ export function exactDigestForAction(
   const hit = hits[0] as RetryActionDigest;
   if (!row.actionIds.includes(hit.actionId)) return null;
   return currentExactDigest(hit);
+}
+
+/** The action id a row's grant is for, for audit and operator copy only: the
+ *  newest listed one recorded with the grant's digest, else the newest. */
+function grantActionId(row: RetryRow): string | undefined {
+  const digest = currentExactDigest(row.grant);
+  const own = digest === null ? [] : row.actionIds.filter((a) => exactDigestForAction(row, a) === digest);
+  return own[own.length - 1] ?? row.actionIds[row.actionIds.length - 1];
 }
 
 // ── The lock plane ────────────────────────────────────────────────────────
@@ -678,6 +673,14 @@ function grantIsLive(grant: RetryGrant | undefined, now: number): boolean {
   return !!grant && !grant.consumedAt && now - grant.approvedAt < grant.ttlMs;
 }
 
+/** A live grant that counts when a NEW approval is asked for. A live grant
+ *  without a current exact digest is never spent (`consumeRetryGrant`), so it
+ *  stands in the way of no card and no approval, and the next grant takes its
+ *  place. */
+export function liveGrantBlocksApproval(grant: RetryGrant | undefined, now: number): boolean {
+  return grantIsLive(grant, now) && currentExactDigest(grant) !== null;
+}
+
 function claimIsLive(claim: RetryClaim | undefined, now: number): boolean {
   return !!claim && claim.expiresAt > now;
 }
@@ -808,7 +811,7 @@ function pruneInPlace(file: RetryControlFile, now: number, report = false): Expi
       if (!row.grant.expiryNotifiedAt) {
         row.grant.expiryNotifiedAt = now;
         notices.push({
-          actionId: row.actionIds[row.actionIds.length - 1],
+          actionId: grantActionId(row),
           tool: row.tool,
           shortHash: shortHashOf(row.hash),
           approvedAt: row.grant.approvedAt,
@@ -951,8 +954,8 @@ export interface DenialFingerprintEntry {
   cwd?: string;
   sessionKey?: string;
   /** #815 B: `exactCallDigest(tool, input)` of THIS denied call. Recorded
-   *  with the current digest version; absent or malformed leaves the row
-   *  untappable. */
+   *  with the current digest version; absent or malformed leaves this denial
+   *  without anything an approval could bind to. */
   exactDigest?: string;
 }
 
@@ -1139,8 +1142,8 @@ export function recordDenySuppression(
 export type LaunchClaimFailure =
   | 'not-found' | 'suppressed' | 'unscopeable' | 'already-claimed' | 'grant-live'
   | 'budget-exhausted' | 'locked' | 'unwritable' | 'no-key'
-  // #1214, projected-name rows: no exact digest on record for this card's
-  // action id, so the card could never produce a grant.
+  // #1214: no exact digest on record for this card's action id, so the card
+  // could never produce a grant.
   | 'no-exact-record';
 
 export type LaunchClaimOutcome =
@@ -1166,8 +1169,9 @@ interface ClaimAttempt {
  * Claim the right to raise ONE card for this identity, debiting the budget in
  * the same locked write. Refuses — mints nothing — when the identity is
  * suppressed, unscopeable, already holds a live claim (per-identity budget of
- * 1, epoch-pinned), already holds a LIVE UNSPENT grant (R3 rule 5:
- * consume-before-card), or the global window budget is spent.
+ * 1, epoch-pinned), already holds a LIVE UNSPENT grant with a current exact
+ * digest (R3 rule 5: consume-before-card), or the global window budget is
+ * spent.
  *
  * The returned `nonce` is the ONLY spendable artifact this call produces, it
  * exists for the lifetime of the waiter process, and the store keeps only its
@@ -1190,26 +1194,24 @@ export function claimCardLaunch(ref: RetryRowRef, opts: LaunchClaimOptions): Lau
     // Grant first: a live unspent grant is the more informative refusal, and
     // it is the one R3 rule 5 names (consume-before-card ordering — the retry
     // the operator already authorised has not been taken yet).
-    if (grantIsLive(row.grant, now)) return { value: { failed: 'grant-live' }, commit: true };
+    if (liveGrantBlocksApproval(row.grant, now)) return { value: { failed: 'grant-live' }, commit: true };
     // A live UNANSWERED claim blocks a second card (two cards, one identity —
     // never). A claim whose tap already produced a grant blocks only while
-    // that grant is itself live: once spent or expired, the claim is inert
-    // history and the next DNP may card again (SOL R-impl blocker 1 — the
-    // post-spend card blackout fought the flapping-retry case this exists
-    // for). Epoch pinning is unaffected: a NEW claim gets the CURRENT epoch.
-    if (claimIsLive(row.claim, now) && !(row.claim?.grantedAt && !grantIsLive(row.grant, now))) {
+    // that grant is itself live and has a current exact digest: otherwise the
+    // claim is inert history and the next DNP may card again (SOL R-impl
+    // blocker 1 — the post-spend card blackout fought the flapping-retry case
+    // this exists for). Epoch pinning is unaffected: a NEW claim gets the CURRENT epoch.
+    if (claimIsLive(row.claim, now) && !(row.claim?.grantedAt && !liveGrantBlocksApproval(row.grant, now))) {
       return { value: { failed: 'already-claimed' }, commit: true };
     }
 
-    // #1214: a card on a projected-name row is raised for ONE denial, and its
-    // grant must mean that denial's call. Pin the digest recorded for the
-    // card's action id now, under the lock; with none, raise no card and
-    // debit nothing — it could only ever be answered with a refusal.
-    const cardActionId = opts.actionId ?? (row.tool === PROJECTED_TOOL_NAME ? ref.actionId : undefined);
-    const pinned = row.tool === PROJECTED_TOOL_NAME ? exactDigestForAction(row, cardActionId) : null;
-    if (row.tool === PROJECTED_TOOL_NAME && pinned === null) {
-      return { value: { failed: 'no-exact-record' }, commit: true };
-    }
+    // #1214: a card is raised for ONE denial, and its grant must mean that
+    // denial's call. Pin the digest recorded for the card's action id now,
+    // under the lock; with none, raise no card and debit nothing — it could
+    // only ever be answered with a refusal.
+    const cardActionId = opts.actionId ?? ref.actionId;
+    const pinned = exactDigestForAction(row, cardActionId);
+    if (pinned === null) return { value: { failed: 'no-exact-record' }, commit: true };
 
     if (
       !file.budget
@@ -1247,7 +1249,8 @@ export function claimCardLaunch(ref: RetryRowRef, opts: LaunchClaimOptions): Lau
       claimedAt: now,
       expiresAt: now + cardLifetimeMs,
       ...(cardActionId ? { actionId: cardActionId } : {}),
-      ...(pinned ? { exactDigest: pinned, exactDigestVersion: EXACT_CALL_DIGEST_VERSION } : {}),
+      exactDigest: pinned,
+      exactDigestVersion: EXACT_CALL_DIGEST_VERSION,
     };
     return {
       value: { granted: { row: { ...row }, epoch: row.denyEpoch, expiresAt: row.claim.expiresAt } },
@@ -1327,10 +1330,10 @@ export type GrantRetryFailure =
   | 'claim-spent' | 'epoch-stale' | 'bad-nonce' | 'not-authenticated' | 'locked'
   | 'unwritable' | 'no-key' | 'card-live'
   // #815 B, tap path; #1214 also returns `grant-live` to a terminal or card
-  // approval on a projected-name row whose live grant is for a different call.
+  // approval when the row's live grant is not bound to the call approved now.
   | 'hash-mismatch' | 'grant-live' | 'terminal-only'
-  // #1214, projected-name rows: no current-version exact digest can be bound
-  // to the denial being approved (`NO_EXACT_RECORD_MESSAGE`).
+  // #1214: no current-version exact digest can be bound to the denial being
+  // approved (`NO_EXACT_RECORD_MESSAGE`).
   | 'no-exact-record';
 
 export type GrantRetryOutcome =
@@ -1469,42 +1472,41 @@ export function grantRetry(
       return { value: { failed: 'unscopeable' }, commit: true };
     }
 
-    // #1214: on a projected-name row the grant is bound to ONE exact call,
-    // the one the operator is approving — not the row's latest denial, which
-    // a whitespace variant sharing the tolerant hash may have reminted since.
+    // #1214: the grant is bound to ONE exact call, the one the operator is
+    // approving — not the row's latest denial, which another call sharing the
+    // tolerant hash may have reminted since.
     //   - terminal: the digest recorded for the action id that was typed;
     //   - card: the digest pinned on the claim when the card was raised,
     //     which must still equal the row's record for the card's action id;
     //   - tap: the digest its nonce was minted for (checked above).
     // With none to bind, refuse HERE: before any grant exists, and before an
     // overridden Deny is cleared below.
-    const projected = row.tool === PROJECTED_TOOL_NAME
-      || String(opts.tool ?? row.tool ?? PROJECTED_TOOL_NAME) === PROJECTED_TOOL_NAME;
-    let boundDigest: string | null = null;
+    let boundDigest: string | null;
     if (viaTap) {
       boundDigest = tapAuth!.exactDigest;
-    } else if (projected) {
-      if (viaCard) {
-        const pinned = currentExactDigest(row.claim);
-        boundDigest = pinned !== null && pinned === exactDigestForAction(row, row.claim?.actionId) ? pinned : null;
-      } else {
-        boundDigest = exactDigestForAction(row, ref.actionId);
-      }
-      if (boundDigest === null) return { value: { failed: 'no-exact-record' }, commit: true };
-      if (grantIsLive(row.grant, now) && currentExactDigest(row.grant) !== boundDigest) {
-        // A live grant for a DIFFERENT call is not this approval "already
-        // granted". Nothing is minted and the live grant is left as it is.
-        return { value: { failed: 'grant-live' }, commit: true };
-      }
+    } else if (viaCard) {
+      const pinned = currentExactDigest(row.claim);
+      boundDigest = pinned !== null && pinned === exactDigestForAction(row, row.claim?.actionId) ? pinned : null;
+    } else {
+      boundDigest = exactDigestForAction(row, ref.actionId);
+    }
+    if (boundDigest === null) return { value: { failed: 'no-exact-record' }, commit: true };
+    // A live grant without a current exact digest is not in the way: the grant
+    // written below replaces it.
+    const blocked = liveGrantBlocksApproval(row.grant, now);
+    if (blocked && currentExactDigest(row.grant) !== boundDigest) {
+      // A live grant for a DIFFERENT call is not this approval "already
+      // granted". Nothing is minted and the live grant is left as it is.
+      return { value: { failed: 'grant-live' }, commit: true };
     }
 
-    if (viaTap && grantIsLive(row.grant, now)) {
+    if (viaTap && blocked) {
       // #815 B: a tap never answers "already granted" as a success — the
       // retry is already authorised and unspent, so this tap adds nothing.
       return { value: { failed: 'grant-live' }, commit: true };
     }
 
-    if (grantIsLive(row.grant, now)) {
+    if (blocked) {
       // Double tap. Idempotent by construction: the FIRST grant stands, its
       // TTL is not extended, and the caller is told it was already granted.
       return {
@@ -1514,9 +1516,10 @@ export function grantRetry(
     }
 
     if (viaCard && row.claim?.grantedAt) {
-      // This ticket already became a grant, and that grant is no longer live —
-      // it was spent, or it expired. One claim, one grant: a late tap on the
-      // same card must not mint a second.
+      // This ticket already became a grant, and that grant can no longer be
+      // spent — it was used, it expired, or it has no current exact digest.
+      // One claim, one grant: a late tap on the same card must not mint a
+      // second.
       return { value: { failed: 'claim-spent' }, commit: true };
     }
 
@@ -1533,12 +1536,10 @@ export function grantRetry(
       ttlMs,
       epoch: row.denyEpoch,
       via: viaCard ? 'card' : viaTap ? 'tap' : 'tty',
-      ...(viaTap
-        ? { approver: tapAuth!.approver, exactDigest: tapAuth!.exactDigest, exactDigestVersion: EXACT_CALL_DIGEST_VERSION }
-        // #1214: `boundDigest` from above — the approved denial's own call.
-        : projected && boundDigest !== null
-          ? { exactDigest: boundDigest, exactDigestVersion: EXACT_CALL_DIGEST_VERSION }
-          : {}),
+      ...(viaTap ? { approver: tapAuth!.approver } : {}),
+      // #1214: `boundDigest` from above — the approved denial's own call.
+      exactDigest: boundDigest,
+      exactDigestVersion: EXACT_CALL_DIGEST_VERSION,
       origin: {
         ...(anyOrigin ? { anyOrigin: true } : {}),
         ...(row.originScope.cwd && !anyOrigin ? { cwd: row.originScope.cwd } : {}),
@@ -1586,11 +1587,16 @@ export type ConsumedRetryGrant = RetryGrant & { hash: string; id: string; action
  * Spend a retry grant for this exact call, if one is live and the origin
  * AND-matches. Returns the consumed grant (for auditing) or null.
  *
- * The predicate is `{cwd, tool}` and nothing else (R3 rule 3): sessionKey is
- * diagnostic, because the next cron tick is a NEW Claude session with a fresh
- * sessionKey and fail-closing on that would break the case this exists for.
- * `--any-origin` grants (TTY-only, confirmed) skip the cwd leg and match tool
- * alone.
+ * The predicate is the exact call plus `{cwd, tool}` and nothing else (R3 rule
+ * 3): sessionKey is diagnostic, because the next cron tick is a NEW Claude
+ * session with a fresh sessionKey and fail-closing on that would break the
+ * case this exists for. `--any-origin` grants (TTY-only, confirmed) skip the
+ * cwd leg and match the exact call and the tool.
+ *
+ * The cost of the exact call, accepted: `hashToolCall` leaves out `timeout` on
+ * `Bash` (#201) and the label keys (`title`, `description`, `label`) of
+ * `mcp__openclaw__exec` (#1077), and the exact digest binds them. A retry in
+ * which one of those differs finds the row and does NOT spend the grant.
  *
  * Consumption is a locked read-modify-write in the one plane, so two racing
  * tool calls cannot both spend the same grant: exactly one sees it unspent.
@@ -1599,9 +1605,8 @@ export function consumeRetryGrant(
   args: {
     hash: string;
     origin: ConsumeRetryOrigin;
-    /** #815 B: `exactCallDigest(tool, input)` of THIS call. A `tap` grant,
-     *  and any grant on a projected-name row (#1214), is spent only when it
-     *  equals the grant's own; without it, never. */
+    /** #815 B: `exactCallDigest(tool, input)` of THIS call. A grant is spent
+     *  only when it equals the grant's own; without it, never. */
     exactDigest?: string;
     /** #815 B: the signals of the guard's CURRENT verdict on this call. A
      *  `tap` grant is re-checked against it when spent, with the predicate
@@ -1635,28 +1640,16 @@ export function consumeRetryGrant(
       if (r.hash !== hash) return false;
       if (!grantIsLive(r.grant, now)) return false;
       if (suppressionIsLive(r, now)) return false; // deny beats a live grant
-      // #815 B: a tap grant is bound to the exact call; the tolerant hash alone
-      // never spends it. And the verdict on THIS call must still be one a tap
-      // may answer — refused here, before anything is spent or returned.
-      if (r.grant!.via === 'tap' && (!tapVerdictEligible || exact === null || currentExactDigest(r.grant) !== exact)) {
-        return false;
-      }
+      // #815 B: the verdict on THIS call must still be one a tap may answer —
+      // refused here, before anything is spent or returned.
+      if (r.grant!.via === 'tap' && !tapVerdictEligible) return false;
       const origin = r.grant!.origin;
-      // #1214: a projected-name row (a tool outside the hook's reviewed set,
-      // every mcp__* tool) is spent only by a call with exactly the same
-      // input (key order aside), whatever the grant kind. The caller's exact
-      // digest must equal the one the grant was bound to — the approved
-      // denial's own — at the current digest version; absent, stale or
-      // different leaves the grant live and unspent. That includes a retry
-      // of `mcp__openclaw__exec` with a re-worded title (#1077 trade-off,
-      // see `PROJECTED_TOOL_NAME`). Rows for the hook's named tools keep the
-      // tolerant hash (#310).
-      if (
-        (r.tool === PROJECTED_TOOL_NAME || origin.tool === PROJECTED_TOOL_NAME)
-        && (exact === null || currentExactDigest(r.grant) !== exact)
-      ) {
-        return false;
-      }
+      // #1214: the tolerant hash finds the row, the exact call spends the
+      // grant, whatever its kind. The caller's exact digest must equal the one
+      // the grant was bound to — the approved denial's own — at the current
+      // digest version; absent, stale or different leaves the grant live and
+      // unspent.
+      if (exact === null || currentExactDigest(r.grant) !== exact) return false;
       if (origin.tool !== tool) return false;
       if (origin.anyOrigin === true) return true; // TTY-only, confirmed
       if (!origin.cwd) return false; // unscopeable never matches
@@ -1669,7 +1662,7 @@ export function consumeRetryGrant(
         ...row.grant!,
         hash: row.hash,
         id: row.id,
-        actionId: row.actionIds[row.actionIds.length - 1],
+        actionId: grantActionId(row),
       },
       commit: true,
     };

@@ -9,15 +9,19 @@
  * confirmation that names what is being handed out.
  */
 import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { runApprove } from '../approve.js';
+import { fencedStateFile } from '../../defence/iron-dome/__tests__/fenced-state-fixture.js';
 import {
+  EXACT_CALL_DIGEST_VERSION,
+  NO_EXACT_RECORD_MESSAGE,
   canonicaliseCwd,
   claimCardLaunch,
   consumeRetryGrant,
+  exactCallDigest,
   fingerprintId,
   getRetryRow,
   grantRetry,
@@ -25,9 +29,12 @@ import {
   isDenySuppressed,
   recordDenialFingerprint,
   recordDenySuppression,
+  retryControlPath,
 } from '../../defence/iron-dome/retry-control.js';
 
-const HASH = hashToolCall('Bash', { command: 'sudo modprobe softdog' });
+const CALL = { command: 'sudo modprobe softdog' };
+const HASH = hashToolCall('Bash', CALL);
+const EXACT = exactCallDigest('Bash', CALL);
 const ACTION_ID = 'act-00000000000000ab';
 
 describe('#310 — approve --denial', () => {
@@ -66,6 +73,7 @@ describe('#310 — approve --denial', () => {
         signals: ['privilege-escalation'],
         redactedSurface: 'Bash: [redacted action surface] fields=command',
         cwd: opts.cwd === undefined ? cwd : (opts.cwd ?? undefined),
+        exactDigest: EXACT,
       },
       { home, now: t0 },
     );
@@ -95,7 +103,7 @@ describe('#310 — approve --denial', () => {
 
     expect(code).toBe(1);
     expect(out.text()).toMatch(/interactive terminal/i);
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 })).toBeNull();
   });
 
   it('authorises exactly one scoped retry, and says so truthfully', () => {
@@ -118,8 +126,8 @@ describe('#310 — approve --denial', () => {
     expect(grant.ttlMs).toBe(20 * 60_000);
     expect(grant.via).toBe('tty');
     // Exactly one: it spends, then it is gone.
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 1_000 })).not.toBeNull();
-    expect(consumeRetryGrant({ hash: HASH, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 })).toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 1_000 })).not.toBeNull();
+    expect(consumeRetryGrant({ hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } }, { home, now: t0 + 2_000 })).toBeNull();
   });
 
   it('does not extend a live grant on a second run', () => {
@@ -248,11 +256,144 @@ describe('#310 — approve --denial', () => {
     expect(getRetryRow({ hash: HASH, cwd }, { home })?.grant).toBeUndefined();
   });
 
+  // ── An entry id or a call hash is not an action id ──────────────────────
+
+  const NOT_AN_ACTION_ID = [
+    'approve --denial takes the action id of a denial, not an entry id or a hash. Nothing was granted.',
+    'Run `shieldcortex approve --denial` with no id to see the action ids on file.',
+  ];
+
+  function approveRef(ref: string, extra: string[] = []) {
+    const out = sink();
+    const asked: string[] = [];
+    const code = runApprove(['--denial', ref, ...extra], {
+      home, now: t0 + 1_000, interactive: true, provenance: human, log: out.write, error: out.write,
+      confirm: (q) => { asked.push(q); return true; },
+    });
+    return { code, lines: out.lines, text: out.text(), asked };
+  }
+
+  it.each<[string, (id: string) => string]>([
+    ['the entry id', (id) => id],
+    ['the full call hash', () => HASH],
+    ['the short call hash', () => HASH.slice(0, 12)],
+  ])('%s is answered with what --denial takes, before any confirmation, and grants nothing', (_what, pick) => {
+    denial();
+    recordDenySuppression({ hash: HASH, cwd }, { home, now: t0, suppressionMs: 900_000, via: 'card' });
+    const row = getRetryRow({ hash: HASH, cwd }, { home })!;
+    const out = approveRef(pick(row.id), ['--any-origin', '--override-deny']);
+    expect(out.lines).toEqual(NOT_AN_ACTION_ID);
+    expect(out.code).toBe(1);
+    expect(out.asked).toEqual([]);
+    expect(getRetryRow({ hash: HASH, cwd }, { home })).toEqual(row);
+  });
+
+  it('an entry that lists no action id has no exact call record to approve', () => {
+    recordDenialFingerprint(
+      { hash: HASH, tool: 'Bash', signals: [], redactedSurface: 'Bash: [redacted]', cwd, exactDigest: EXACT },
+      { home, now: t0 },
+    );
+    const row = getRetryRow({ hash: HASH, cwd }, { home })!;
+    expect(row.actionIds).toEqual([]);
+    const out = approveRef(row.id);
+    expect(out.lines).toEqual([NO_EXACT_RECORD_MESSAGE]);
+    expect(out.code).toBe(1);
+    expect(getRetryRow({ hash: HASH, cwd }, { home })?.grant).toBeUndefined();
+  });
+
+  // ── A live grant without a current exact digest ─────────────────────────
+
+  const UNBOUND: Array<[string, (grant: Record<string, unknown>) => void]> = [
+    ['no digest', (g) => { delete g.exactDigest; delete g.exactDigestVersion; }],
+    ['a digest of another version', (g) => { g.exactDigestVersion = EXACT_CALL_DIGEST_VERSION - 1; }],
+  ];
+  function editRow(edit: (row: Record<string, any>) => void): void {
+    const file = fencedStateFile(retryControlPath(home));
+    const state = JSON.parse(readFileSync(file, 'utf8'));
+    edit(state.rows[0]);
+    writeFileSync(file, JSON.stringify(state));
+  }
+  function unboundGrant(edit: (grant: Record<string, unknown>) => void): unknown {
+    denial();
+    expect(approveRef(ACTION_ID).code).toBe(0);
+    editRow((row) => edit(row.grant));
+    return getRetryRow({ hash: HASH, cwd }, { home })!.grant;
+  }
+  function listed(): string {
+    const out = sink();
+    expect(runApprove(['--denial'], { home, now: t0 + 2_000, interactive: false, log: out.write, error: out.write })).toBe(0);
+    return out.text();
+  }
+
+  it.each(UNBOUND)('a live grant with %s is listed as not used, and approving the denial replaces it', (_what, edit) => {
+    unboundGrant(edit);
+    const text = listed();
+    expect(text).toContain('needs its own approval');
+    expect(text).toContain('(an earlier retry grant on this entry has no exact call record and is not used)');
+    expect(text).not.toMatch(/different call|lapsed unspent|retry authorised/);
+
+    const again = approveRef(ACTION_ID);
+    expect(again.code).toBe(0);
+    expect(again.text).toContain('Authorised ONE retry');
+    expect(listed()).toContain('retry authorised');
+    const call = { hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } };
+    expect(consumeRetryGrant(call, { home, now: t0 + 3_000 })).not.toBeNull();
+    expect(consumeRetryGrant(call, { home, now: t0 + 4_000 })).toBeNull();
+  });
+
+  it.each(UNBOUND)('beside a live grant with %s the list shows a Deny or an open card first', (_what, edit) => {
+    const grant = unboundGrant(edit);
+    recordDenySuppression({ hash: HASH, cwd }, { home, now: t0, suppressionMs: 900_000, via: 'card' });
+    editRow((row) => { row.grant = grant; });
+    expect(getRetryRow({ hash: HASH, cwd }, { home })?.grant).toEqual(grant);
+    expect(listed()).toContain('silenced for');
+
+    editRow((row) => { delete row.suppression; delete row.grant; });
+    expect(claimCardLaunch(
+      { hash: HASH, cwd }, { home, now: t0, windowStartMs: t0, windowMs: 900_000, actionId: ACTION_ID },
+    ).ok).toBe(true);
+    editRow((row) => { row.grant = grant; });
+    expect(getRetryRow({ hash: HASH, cwd }, { home })?.grant).toEqual(grant);
+    expect(listed()).toContain('awaiting a tap');
+  });
+
+  it('a card that was answered is not listed as open when its grant has no digest', () => {
+    denial();
+    const c = claimCardLaunch(
+      { hash: HASH, cwd }, { home, now: t0, windowStartMs: t0, windowMs: 900_000, actionId: ACTION_ID },
+    );
+    expect(grantRetry({ hash: HASH, cwd }, { nonce: c.ok ? c.nonce : '' }, { home, now: t0 }).ok).toBe(true);
+    editRow((row) => UNBOUND[0][1](row.grant));
+    expect(listed()).toContain('needs its own approval');
+    expect(listed()).not.toContain('awaiting a tap');
+  });
+
+  it('a card that was answered is not listed as open once its grant was used or ran out', () => {
+    denial();
+    const c = claimCardLaunch(
+      { hash: HASH, cwd }, { home, now: t0, windowStartMs: t0, windowMs: 900_000, actionId: ACTION_ID },
+    );
+    expect(grantRetry({ hash: HASH, cwd }, { nonce: c.ok ? c.nonce : '' }, { home, now: t0 }).ok).toBe(true);
+    expect(getRetryRow({ hash: HASH, cwd }, { home })!.claim!.expiresAt).toBeGreaterThan(t0 + 2_000);
+
+    // Ran out while the card's own time still runs.
+    const before = getRetryRow({ hash: HASH, cwd }, { home })!.grant!;
+    editRow((row) => { row.grant.ttlMs = 1_000; });
+    expect(listed()).toContain('retry grant lapsed unspent');
+    expect(listed()).not.toContain('awaiting a tap');
+
+    editRow((row) => { row.grant = before; });
+    const call = { hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } };
+    expect(consumeRetryGrant(call, { home, now: t0 + 1_500 })).not.toBeNull();
+    expect(listed()).toContain('retry spent at');
+    expect(listed()).not.toContain('awaiting a tap');
+  });
+
   it('sweeps unspent-expiry notices on the way past — the named non-daemon trigger', () => {
     denial();
     const claim = claimCardLaunch(
       { id: fingerprintId(HASH, canonicaliseCwd(cwd)) },
-      { home, now: t0, windowStartMs: t0, windowMs: 900_000 },
+      { home, now: t0, windowStartMs: t0, windowMs: 900_000, actionId: ACTION_ID },
     );
     expect(claim.ok).toBe(true);
     grantRetry({ hash: HASH, cwd }, { nonce: claim.ok ? claim.nonce : '' }, { home, now: t0, ttlMs: 600_000 });
@@ -293,7 +434,7 @@ describe('#310 — approve --denial', () => {
     denial();
     const live = claimCardLaunch(
       { id: fingerprintId(HASH, canonicaliseCwd(cwd)) },
-      { home, now: t0, windowStartMs: t0, windowMs: 900_000 },
+      { home, now: t0, windowStartMs: t0, windowMs: 900_000, actionId: ACTION_ID },
     );
     expect(live.ok).toBe(true);
     const blocked = sink();

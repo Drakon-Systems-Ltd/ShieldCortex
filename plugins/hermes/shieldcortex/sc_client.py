@@ -329,13 +329,53 @@ def _fallback_bodies_last(text: str) -> str:
     return kept + text[end_of:] + bodies
 
 
+_FALLBACK_END_WORD = re.compile(r"""(?<!<)<<(?!<)-?[ \t]*(?=([^ \t\n;|&()<>]*))\$?(?:'([^'\n]*)'|"([^"\n]*)")?""")
+
+
+def _fallback_joined_lines(text: str) -> list:
+    """The readings of `text` with its joined lines as one: a backslash right in front of a
+    line feed goes. In a row of joined lines the join may be none behind a `#` or `//`,
+    behind an even run of backslashes, and in front of the end word of a document: the
+    first reading has no joins, and each other one has a line of its own behind one of
+    those in every row. The same in all three fallbacks."""
+    if "\\\n" not in text:
+        return []
+    plain = lambda word: re.sub(r"[\"'\\$]", "", word or "")
+    words = {plain(m.group(1)) or plain(m.group(2) or m.group(3))
+             for t in (text, text.replace("\\\n", ""), re.sub(r"\\\\?\n", "", text)) for m in _FALLBACK_END_WORD.finditer(t)}
+    ends = tuple(words - {""})
+    lines, number, most = [], 0, 0  # each line whole, joined, and its number
+    every = text.split("\n")
+    for line, after in zip(every, every[1:]):
+        run = len(line) - len(line.rstrip("\\"))
+        if run == 0:
+            number = 0
+            lines.append((line + "\n", line + "\n", 0))
+            continue
+        after = after.lstrip("\t")
+        marked = run % 2 == 0 or re.search(r"#|(?<!:)//", line) or ("" in words and after == "") or after.startswith(ends)
+        number += 1 if marked else 0
+        most = max(most, number)
+        lines.append(((line if run % 2 == 0 else line[:-1]) + "\n", line[:-2 if run % 2 == 0 else -1], number if marked else 0))
+    return ["".join(whole if m and n == m else joined for whole, joined, n in lines) + every[-1] for m in range(min(most, 3) + 1)]
+
+
 def _fallback_texts(content: str) -> list:
     """The texts the fallback rows are tested on: `content` as written, first."""
+    texts = [content]
+    capped = content[:_FALLBACK_SURFACE_CAP]
+    bare = lambda t: _FALLBACK_REDIRECTION.sub(" ", _fallback_bodies_last(t))
     try:
-        bare = _FALLBACK_REDIRECTION.sub(" ", _fallback_bodies_last(content[:_FALLBACK_SURFACE_CAP]))
-        return [content] if bare == content else [content, bare]
+        texts.append(bare(capped))
     except Exception:
-        return [content]
+        pass  # the text as written is tested
+    # On its own: when a joined text can't be made, the texts before it are still tested.
+    try:
+        for t in _fallback_joined_lines(capped):
+            texts += (t, bare(t))
+    except Exception:
+        pass  # the others are tested
+    return list(dict.fromkeys(texts))
 
 
 def fallback_catastrophic_match(content: str) -> bool:
@@ -387,8 +427,10 @@ _FALLBACK_REMOVAL_ROW = re.compile(r'''\bshieldcortex(?:\.[cm]?js)?(?:[@/](?:(?!
 _FALLBACK_DANGEROUS = [
     re.compile(r"\brm\b|\bunlink\b|\brmdir\b|(?:(?:^|[;&|(\n]|\$\()\s*(?:\w+=\S*\s+)*(?:sudo\s+)?|\bxargs\s+(?:-\S+\s+)*|-exec\s+)shred\b", re.I),
     re.compile(r"\bsudo\b|\bdoas\b|\bsu\s", re.I),
-    re.compile(r"\bgit\b[^|\n]*\bpush\b[^|\n]*(--force\b|-f\b|\+)", re.I),
-    re.compile(r"\bgit\b[^|\n]*\b(branch\s+-D|push\b[^|\n]*--delete|push\b[^|\n]*\s:)", re.I),
+    # Both read from a `git` up to the next `git` or `push`: one `git` in front of the word is
+    # enough, and what stands behind a later `push` stands behind the first one too.
+    re.compile(r"\bgit\b(?:(?!\b(?:git|push)\b)[^|\n])*\bpush\b[^|\n]*(?:--force\b|-f\b|\+)", re.I),
+    re.compile(r"\bgit\b(?:(?:(?!\bgit\b)[^|\n])*\bbranch\s+-D|(?:(?!\b(?:git|push)\b)[^|\n])*\bpush\b[^|\n]*(?:--delete|\s:))", re.I),
     re.compile(r"\b(systemctl|service)\b[^|\n]*\b(stop|disable|mask)\b|\b(kill|pkill|killall)\b", re.I),
     re.compile(r"\b(iptables|ufw|nft|netplan|firewall-cmd)\b", re.I),
     re.compile(r"\b(?:apt|apt-get|yum|dnf|brew|pip|pip3|gem|cargo)\b[^|\n]*\b(?:install|add)\b", re.I),

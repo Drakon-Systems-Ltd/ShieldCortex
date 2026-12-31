@@ -1,5 +1,7 @@
 # #310 — Operator Retry Control for Headless Denials (Design v3)
 
+> Current rule: a retry grant is bound to the exact call of the approved denial (`exactCallDigest`) and its tool and, unless it was approved for any origin, to its cwd.
+
 Date: 2026-08-19 · Author: TARS · Status: v3-FINAL — R3 verdicts: Grok 4.6 APPROVE_WITH_NITS · GPT-5.6 SOL Pro APPROVE_WITH_NITS (nits folded below)
 (R1: both REQUEST_CHANGES → pivot to mint-on-intent. R2: both REQUEST_CHANGES on spec holes;
 architecture endorsed by both. v3 closes the R2 blockers.)

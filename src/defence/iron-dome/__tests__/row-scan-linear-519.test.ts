@@ -369,7 +369,7 @@ describe('#519 row scan: work is linear in the input (no clock)', () => {
    * per character (measured exactly that). Fixed, and the attached count is
    * asserted, so a new attachment fails here instead of loosening the bound.
    */
-  const OTHER_ROWS = 8;
+  const OTHER_ROWS = 9;
   it('exactly OTHER_ROWS other rows are searched linearly', () => {
     expect(__rowScanForTest.rows().length + __rowScanForTest.finderRows().length - ROWS.length).toBe(OTHER_ROWS);
   });

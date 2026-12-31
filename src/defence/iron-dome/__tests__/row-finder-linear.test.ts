@@ -1,15 +1,16 @@
 /**
  * Linear row searches beyond the two #519 rows (refs #1065).
  *
- * Eight more table rows are searched without running their regex unanchored
+ * Nine more table rows are searched without running their regex unanchored
  * (see `RowScan`, `SINGLE_TAIL_SCANS` and the row finders in
  * tool-action-guard.ts):
  *
  *   - six rows through RowScan, unchanged: a leading word, a span that cannot
  *     cross the row's separators, one tail; the row's own regex then runs
  *     sticky at the computed start;
- *   - two CATASTROPHIC `rm` rows through a finder that computes the match
- *     itself, with forward-only cursors.
+ *   - two CATASTROPHIC `rm` rows and the DANGEROUS `decode-pipe-to-shell` row
+ *     through a finder that computes the match itself, with forward-only
+ *     cursors.
  *
  * This suite holds:
  *
@@ -67,6 +68,7 @@ function familyOf(row: RegExp): keyof typeof FAMILY {
   if (row.source.startsWith('\\btruncate\\b')) return 'truncate';
   if (row.source.startsWith('\\bgit\\b')) return 'git';
   if (row.source.startsWith('\\bpip')) return 'pip';
+  if (row.source.startsWith('\\b(?:base64|openssl|xxd|cat|http)\\b')) return 'decode';
   throw new Error(`no family for ${row.source}`);
 }
 
@@ -109,6 +111,12 @@ const FAMILY = {
   truncate: ['truncate', 'truncate', 'TRUNCATE', 'xtruncate', '-s', '-s0', '-s 0', '-s\t0', '-s\n0', '0', '01', '--size=0', '--size 0', '--size=01', '--size', 'f.log', '-s 1'],
   git: ['git', 'git', 'GIT', 'gitx', 'push', 'commit', 'reset', 'rebase', 'merge', 'checkout', 'pushx', 'status', 'log', '-C', 'origin', 'xpush'],
   pip: ['pip', 'pip', 'pip3', 'pip33', 'PIP', 'pipx', 'install', 'INSTALL', 'installs', 'uninstall', '-r', 'req.txt', 'xinstall'],
+  decode: [
+    'cat', 'cat', 'cat', 'CAT', 'base64', 'openssl', 'xxd', 'http', 'https', 'xcat', 'cat_', '-d',
+    '|', '|', '|', '|sh', '| sh', '|\nsh', '|sh;', '| sh |', '|\tbash\n', '| sudo sh', '|sudo\n\tzsh -\n', '|a=b sh &', '| x', '|a=b|a=b| sh;', '|a=| sh;',
+    'sh', 'bash', 'Sh', 'python3', 'python33', 'python', 'node', 'nodes', 'sh_', 'xsh', 'perl', 'sudo', 'sudo ', 'sudosh',
+    'a=b', 'a=', 'a=b|c', 'a=|', '=b', 'A_1=;', 'a==', 'sh=x', '-', ' -', ' -\n', ' - ;', '-c', ';', '\n', ' \n ', '\n\n',
+  ],
 };
 const NOISE = [
   // separators
@@ -135,7 +143,7 @@ function randomCommand(next: () => number, family: string[]): string {
 function harvestedLiterals(): string[] {
   const out: string[] = [];
   const lit = /'((?:[^'\\\n]|\\.)*)'|"((?:[^"\\\n]|\\.)*)"|`((?:[^`\\$]|\\.|\$(?!\{))*)`/g;
-  const names = new RegExp(`\\b(?:${RM}|dd|shred|wipe|truncate|git|pip)\\b`, 'i');
+  const names = new RegExp(`\\b(?:${RM}|dd|shred|wipe|truncate|git|pip|base64|openssl|xxd|cat|http)\\b`, 'i');
   for (const dir of [here, join(here, '..', '..', '__tests__'), join(here, '..', '..', '..', '__tests__')]) {
     let files: string[];
     try { files = readdirSync(dir).filter((f) => f.endsWith('.test.ts')); } catch { continue; }
@@ -186,6 +194,18 @@ function edgeCases(): string[] {
     'truncate -s 0 f', 'truncate -s0 f', 'truncate --size=0 f', 'truncate --size 0 f', 'truncate -s 01 f', 'truncate -s\n0 f',
     'git push', 'git status | push', 'git log\npush', 'git x push y', 'git pushx', 'git -C d commit', 'git status; push',
     'pip install x', 'pip3 install x', 'pip33 install x', 'pip list | install', 'pip x; install', 'pip installs',
+    // which pipe the match goes through
+    'cat x | sh', 'cat x | sh | sh', 'cat x | sh | y', 'cat x | sh | y | bash; z', 'cat | x | y', 'cat x\n| sh', 'cat x | y\n | sh', 'cat a cat b | sh; cat c | sh',
+    // blanks behind the pipe, across line breaks too
+    'cat |\nsh', 'cat | \n\n \t sh -\n', 'cat |  sh', 'cat |\u00a0\u2003\u3000\ufeffsh', 'cat |\u200bsh', 'cat | \r\n sh\r\n', 'cat |\n\nx |sh',
+    // assignments, also ones that hold pipes or read past the line
+    'cat | a=b sh', 'cat |a= sh', 'cat |a=b\nc=d\n sh', 'cat|a=b|a=b|a=b sh', 'cat|a=|sh', 'cat|a=| sh', 'cat |a=b', 'cat |a=b ', 'cat |=b sh', 'cat |a-b=c sh', 'cat |sh=x sh', 'cat |sudo=1 sudo sh',
+    'cat | sudo sh', 'cat | sudo\n\tsh', 'cat | sudosh', 'cat | sudo', 'cat | sudo a=b sh', 'cat | sudo sudo sh', 'cat | SUDO BASH',
+    // both sides of the words
+    'xcat | sh', 'cat_ | sh', 'cat- | sh', 'écat | sh', 'https | sh', 'http|sh', 'cat | xsh', 'cat | shx', 'cat | sh_', 'cat | shé', 'cat | sh.', 'cat | python3', 'cat | python33', 'cat | python', 'cat | \u017fh',
+    // where the match ends
+    'cat | sh ', 'cat | sh \n', 'cat | sh \n x', 'cat | sh \n \n x', 'cat | sh \n \n ;', 'cat | sh x\n', 'cat | sh -', 'cat | sh - ', 'cat | sh -\n x', 'cat | sh \n -', 'cat | sh \n - x', 'cat | sh \n - \n x', 'cat | sh -c', 'cat | sh-', 'cat | sh --',
+    'cat | sh\r', 'cat | sh\rx', 'cat | sh\u2028', 'cat | sh\u2028x', 'cat | sh & x', 'cat | sh)', 'cat | sh || x', 'cat | sh\n;',
   ];
 }
 
@@ -221,16 +241,16 @@ const lookaheadBody = (src: string): string => {
 };
 
 describe('linear row search: attachment', () => {
-  it('six RowScan specs and two finders, each attached to exactly one row with identical source and flags', () => {
+  it('six RowScan specs and three finders, each attached to exactly one row with identical source and flags', () => {
     expect(SCAN_SPECS).toHaveLength(6);
     expect(SCAN_ROWS).toHaveLength(6);
-    expect(FINDER_SPECS).toHaveLength(2);
-    expect(FINDER_ROWS).toHaveLength(2);
+    expect(FINDER_SPECS).toHaveLength(3);
+    expect(FINDER_ROWS).toHaveLength(3);
     for (const spec of [...SCAN_SPECS, ...FINDER_SPECS]) {
       const same = COVERED.filter((r) => r.source === spec.row.source && r.flags === spec.row.flags);
       expect({ spec: spec.row.source, attached: same.length }).toEqual({ spec: spec.row.source, attached: 1 });
     }
-    for (const r of FINDER_ROWS) expect(familyOf(r)).toBe('rm');
+    expect(FINDER_ROWS.map(familyOf)).toEqual(['rm', 'rm', 'decode']);
   });
 
   it('every hand-copied piece of a RowScan spec is a verbatim piece of its row', () => {
@@ -268,8 +288,39 @@ describe('linear row search: attachment', () => {
       for (const piece of spec.pieces) {
         expect({ row, piece, inRow: row.includes(piece) }).toEqual({ row, piece, inRow: true });
       }
+      if (familyOf(spec.row) === 'decode') expect(lead + spec.pieces.join('')).toBe(row);
       expect(spec.lead.flags.includes('i')).toBe(spec.row.flags.includes('i'));
     }
+  });
+
+  it('the decode-pipe row has the same text in the guard and in each copy', () => {
+    const attached = FINDER_ROWS.filter((r) => familyOf(r) === 'decode').map((r) => ({ text: r.source, flags: r.flags }));
+    expect(attached).toHaveLength(1);
+    // A row is found by the beginning of its pattern, on a line that isn't a
+    // comment, then read as `form` spells it: the pattern and its flags.
+    const begin = String.raw`\b(?:base64|openssl`;
+    const rowsIn = (file: string, open: string, form: RegExp): unknown[] =>
+      readFileSync(join(here, '..', '..', '..', '..', file), 'utf8').split(/\r?\n/)
+        .filter((line) => !/^\s*(?:\/\/|\*|#)/.test(line) && line.includes(open + begin))
+        .map((line) => {
+          const m = form.exec(line.trim());
+          return m ? { text: m[1], flags: m[2] === 're.I' ? 'i' : m[2] } : { unread: line };
+        });
+    const guard = 'src/defence/iron-dome/tool-action-guard.ts';
+    const tableRow = /^\{ re: \/(.*)\/([a-z]*), signal: 'decode-pipe-to-shell' \},$/;
+    const finderRow = /^row: \/(.*)\/([a-z]*),$/;
+    const found = {
+      table: rowsIn(guard, '{ re: /', tableRow),
+      finder: rowsIn(guard, 'row: /', finderRow),
+      everyInGuard: rowsIn(guard, '/', /^(?:\{ re|row): \/(.*)\/([a-z]*),(?: signal: 'decode-pipe-to-shell' \},)?$/),
+      hook: rowsIn('scripts/pre-tool-hook.mjs', '/', tableRow),
+      openclaw: rowsIn('plugins/openclaw/interceptor.ts', '/', tableRow),
+      hermes: rowsIn('plugins/hermes/shieldcortex/sc_client.py', '"', /^re\.compile\(r"(.*)", (re\.I)\),$/),
+    };
+    expect(found).toEqual({
+      table: attached, finder: attached, everyInGuard: [...attached, ...attached],
+      hook: attached, openclaw: attached, hermes: attached,
+    });
   });
 
   it('every hand-coded character class equals its regex class on every UTF-16 code unit', () => {
@@ -337,6 +388,7 @@ describe('linear row search: differential against the plain regex', () => {
       truncate: ['truncate', ' ', '\n', '-s', '0', '--size', '=', '1', ';', '|', 'x', '-'],
       git: ['git', ' ', '\n', 'push', 'commit', 'reset', 'x', ';', '|', '&', 'pushx', '-C'],
       pip: ['pip', 'pip3', ' ', '\n', 'install', 'x', ';', '|', '&', 'installs', '3', 'list'],
+      decode: ['cat', '|', ' ', '\n', 'sh', 'sudo ', 'a=b', 'a=', '-', ';', '3', '|sh'],
     };
     let strings = 0;
     let comparisons = 0;
@@ -369,15 +421,16 @@ describe('linear row search: differential against the plain regex', () => {
     }
     // eslint-disable-next-line no-console
     console.log(`[row search] enumeration: ${strings} strings, ${comparisons} start comparisons`);
-    expect(strings).toBe(6 * (12 + 12 ** 2 + 12 ** 3 + 12 ** 4));
+    expect(strings).toBe(7 * (12 + 12 ** 2 + 12 ** 3 + 12 ** 4));
   }, 300_000);
 
   it('agrees when live searches of different rows and texts are interleaved, starts moving both ways', () => {
     const next = rng(SEED + 1);
     __rowScanForTest.reset();
     for (let c = 0; c < 2000; c++) {
-      const rows = [FINDER_ROWS[0]!, FINDER_ROWS[1]!, SCAN_ROWS[Math.floor(next() * SCAN_ROWS.length)]!];
-      const texts = [randomCommand(next, FAMILY.rm), randomCommand(next, FAMILY[familyOf(rows[2]!)])];
+      const scanRow = SCAN_ROWS[Math.floor(next() * SCAN_ROWS.length)]!;
+      const rows = [...FINDER_ROWS, scanRow];
+      const texts = [FAMILY.rm, FAMILY.decode, FAMILY[familyOf(scanRow)]].map((family) => randomCommand(next, family));
       const live = rows.flatMap((row) => texts.map((text) => ({ row, text, scan: __rowScanForTest.open(row, text) })));
       for (let k = 0; k < 16; k++) {
         const l = live[Math.floor(next() * live.length)]!;
@@ -396,7 +449,7 @@ describe('linear row search: differential against the plain regex', () => {
 describe('linear row search: the meter is off by default', () => {
   it('charges nothing while off', () => {
     __rowScanForTest.reset();
-    evaluateToolCall('Bash', { command: `${RM} a b ${RM} -a x ; dd x ; git x ; pip x ; truncate x ; shred x` });
+    evaluateToolCall('Bash', { command: `${RM} a b ${RM} -a x ; dd x ; git x ; pip x ; truncate x ; shred x ; cat x | y` });
     expect(__rowScanForTest.counters()).toEqual({ steps: 0, fallbacks: 0, resumed: 0 });
   });
 });
@@ -406,7 +459,7 @@ describe('linear row search: work is linear in the input (no clock)', () => {
   afterAll(() => __rowScanForTest.meter(false));
 
   /** Shape A: one dense unit that no row matches. */
-  const denseUnit = `x ${O} --recursive --force / ~ of=/dev/sda -s 0 install push /dev/sdb | ${RM} dd shred truncate git pip | `;
+  const denseUnit = `x ${O} --recursive --force / ~ of=/dev/sda -s 0 install push /dev/sdb | ${RM} dd shred truncate git pip cat | `;
   const dense = (n: number): string => denseUnit.repeat(n);
 
   /** One row's search over the dense no-match input, on its own. */
@@ -428,7 +481,8 @@ describe('linear row search: work is linear in the input (no clock)', () => {
     }
   });
 
-  const shapes: Array<[string, (n: number) => string, number[]]> = [
+  /** Label, text for n units, the n to use, and the family of the row to count on its own as well. */
+  const shapes: Array<[string, (n: number) => string, number[], (keyof typeof FAMILY)?]> = [
     ['shape A', dense, [50, 100, 200]],
     ['shape B', (n) => `${RM} `.repeat(n), [1000, 2000, 4000]],
     ['shape C', (n) => `${RM} `.repeat(n) + '/', [1000, 2000, 4000]],
@@ -443,6 +497,24 @@ describe('linear row search: work is linear in the input (no clock)', () => {
     ['shape L', (n) => 'dd git pip truncate shred '.repeat(n), [250, 500, 1000]],
     ['shape M', (n) => 'dd '.repeat(n) + 'of=/dev/sda', [1000, 2000, 4000]],
     ['shape N', (n) => 'git x | push '.repeat(n), [500, 1000, 2000]],
+    ['shape O', (n) => 'cat a' + ' | cat'.repeat(n), [500, 1000, 2000], 'decode'],
+    ['shape P', (n) => 'cat|'.repeat(n), [500, 1000, 2000], 'decode'],
+    ['shape Q', (n) => 'cat '.repeat(n), [500, 1000, 2000], 'decode'],
+    ['shape R', (n) => 'cat '.repeat(n) + '|', [500, 1000, 2000], 'decode'],
+    ['shape S', (n) => 'cat <<A '.repeat(n), [500, 1000, 2000], 'decode'],
+    ['shape T', (n) => 'cat|'.repeat(n) + ' '.repeat(4 * n), [500, 1000, 2000], 'decode'],
+    ['shape U', (n) => 'cat|'.repeat(n) + '\n'.repeat(n), [500, 1000, 2000], 'decode'],
+    ['shape V', (n) => 'cat|'.repeat(n) + 'a=b '.repeat(n), [500, 1000, 2000], 'decode'],
+    ['shape W', (n) => 'cat|a=b '.repeat(n), [500, 1000, 2000], 'decode'],
+    ['shape X', (n) => 'cat' + '|a=b'.repeat(n), [500, 1000, 2000], 'decode'],
+    ['shape Y', (n) => 'cat' + '|a=b'.repeat(n) + ' x', [500, 1000, 2000], 'decode'],
+    ['shape Z', (n) => 'cat|a=b|a=b c=d|e=f '.repeat(n), [250, 500, 1000], 'decode'],
+    ['shape AA', (n) => 'cat|'.repeat(n) + 'sudo' + ' '.repeat(4 * n) + 'x', [500, 1000, 2000], 'decode'],
+    ['shape AB', (n) => 'cat|'.repeat(n) + 'sh' + ' \n'.repeat(n) + 'x', [500, 1000, 2000], 'decode'],
+    ['shape AC', (n) => 'cat a | sh - ; '.repeat(n), [250, 500, 1000], 'decode'],
+    ['shape AD', (n) => 'cat a\n'.repeat(n) + 'cat | sh', [500, 1000, 2000], 'decode'],
+    ['shape AE', (n) => 'echo hello '.repeat(n), [250, 500, 1000], 'decode'],
+    ['shape AF', (n) => 'cat a | sh\n'.repeat(n), [250, 500, 1000], 'decode'],
   ];
 
   const steps = (cmd: string): number => {
@@ -454,15 +526,25 @@ describe('linear row search: work is linear in the input (no clock)', () => {
     return c.steps;
   };
 
-  it.each(shapes)('%s', (_label, make, sizes) => {
+  it.each(shapes)('%s', (_label, make, sizes, ...[family]) => {
     const texts = sizes.map(make);
-    const counts = texts.map(steps);
-    const perUnit = counts.map((c, i) => Number((c / texts[i]!.length).toFixed(2)));
-    const ratios = counts.slice(1).map((c, i) => Number((c / counts[i]!).toFixed(3)));
-    const shown = { sizes, counts, perUnit, ratios };
-    for (const c of counts) expect({ ...shown, counted: c > 0 }).toMatchObject({ counted: true });
-    for (const r of ratios) expect({ ...shown, doubling: r <= 2.2 }).toMatchObject({ doubling: true });
-    for (const u of perUnit) expect({ ...shown, bounded: u <= STEPS_PER_CHAR }).toMatchObject({ bounded: true });
+    const check = (counts: number[], most: number): void => {
+      const perUnit = counts.map((c, i) => Number((c / texts[i]!.length).toFixed(2)));
+      const ratios = counts.slice(1).map((c, i) => Number((c / counts[i]!).toFixed(3)));
+      const shown = { sizes, counts, perUnit, ratios };
+      for (const c of counts) expect({ ...shown, counted: c > 0 }).toMatchObject({ counted: true });
+      for (const r of ratios) expect({ ...shown, doubling: r <= 2.2 }).toMatchObject({ doubling: true });
+      for (const u of perUnit) expect({ ...shown, bounded: u <= most }).toMatchObject({ bounded: true });
+    };
+    check(texts.map(steps), STEPS_PER_CHAR);
+    if (family === undefined) return;
+    const rows = COVERED.filter((r) => familyOf(r) === family);
+    expect({ family, rows: rows.length }).toEqual({ family, rows: 1 });
+    check(texts.map((text) => {
+      __rowScanForTest.reset();
+      expect(__rowScanForTest.matchAll(rows[0]!, text)).toHaveLength([...text.matchAll(new RegExp(rows[0]!.source, rows[0]!.flags + 'g'))].length);
+      return __rowScanForTest.counters().steps;
+    }), ONE_ROW_NO_MATCH_STEPS_PER_CHAR + 2);
   });
 
   it('a row whose tail can read past its separator is charged for that read', () => {
@@ -510,6 +592,7 @@ describe('linear row search: wall-clock smoke test', () => {
       RM + ' -a'.repeat(2000),
       `${RM} --recursive `.repeat(400),
       'dd git pip truncate shred '.repeat(250),
+      'cat|'.repeat(8000),
     ];
     for (const command of inputs) {
       evaluateToolCall('Bash', { command });

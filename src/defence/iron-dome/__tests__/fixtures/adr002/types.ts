@@ -112,6 +112,10 @@ export interface FixtureExpectation {
   forbidSignals?: string[];
   /** Signals that must appear on the verdict. */
   requireSignals?: string[];
+  /** Names that must be in `signals` or on the verdict's record (`extraSignals`). */
+  requireRecorded?: string[];
+  /** Names that must be in neither of the two. */
+  forbidRecorded?: string[];
   /**
    * The verdict's complete signal list, sorted, exactly (no extra signal may
    * appear). Required on every `pending-decision` fixture, with `severity`, so

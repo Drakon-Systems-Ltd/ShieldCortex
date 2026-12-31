@@ -197,7 +197,7 @@ refused recently. Granting needs a human at a real terminal (stdin and stdout
 TTYs) with operator provenance; there is no env-var escape hatch.
   <hash>                 Approve that exact HELD call, once (default --ttl 10 minutes)
   --denial [<actionId>]  List headless denials, or authorise ONE retry of that
-                         action, scoped to the cwd and tool it was refused in
+                         exact call, with the cwd and tool it was refused in
   --ttl <minutes>        Spend window for the grant (positive number of minutes)
   --attempt <id>         The delivered attempt this answer is for (printed in the notification)
   --reauth               After a missed or expired card: TTY grant, same identity

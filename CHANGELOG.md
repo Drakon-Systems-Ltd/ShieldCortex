@@ -7,6 +7,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Action Guard reads the options of `git push` in full, abbreviated or grouped, and a remote's push settings given with `git -c`, `git config`, `git remote add` or `git clone -c`.** A call that can overwrite or delete remote branches this way may now need approval. This is not full coverage.
+- **The approval prompt and the record say when a held call sends a sensitive file to an outside host named without a URL.** This covers `scp`, `rsync` and `nc`. The approval card names the file and the host when the send is the whole call and it can tell them. No decision changes. This is not full coverage.
+
+## [5.33.1] - 2026-12-31
+
+Patch release on 5.33.0. An approval counts for the exact call that was approved, and Action Guard reads a command over several lines as the shell joins it. Some calls may need approval or be stopped that went ahead before. You may need to approve a waiting or unused approval again after the update. The `ws` dependency is updated. We recommend updating. This is not full coverage. No default changes, no configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex.
+
+### Changed
+- **Action Guard reads a command over several lines as the shell joins it.** It judges the call as written and on its joined lines, and the stricter answer counts. Some calls may now need approval or be stopped. The offline checks of the Claude Code hook, the OpenClaw plugin and the Hermes plugin do the same. This is not full coverage. When a quoted text in such a call is held, put the text in a file.
+- **An approval is for the exact command text.** Line breaks and blanks count too.
+- **A retry approved with `approve --denial` or on a card is for that exact call**, its `timeout` included.
+- **Denying a request also removes other waiting requests for the same call in other whitespace, except requests to read a file.** Requests you already approved stay.
+- **You may need to approve again after the update:** an approval that was waiting or not used yet before the update may not count after it.
+- **Updates `ws` to 8.23.4.** Versions before 8.23.2 have two published advisories, GHSA-rx28-c24h-x234 and GHSA-w7p6-25gg-jppr.
+
 ## [5.33.0] - 2026-12-30
 
 Minor release on 5.32.7: with Action Guard on, more calls may need approval or be stopped than before. We recommend updating. This is not full coverage. No default changes, no configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex. Action Guard stays off by default in Claude Code and OpenClaw; the installed Hermes plugin enforces by default, without a prompt.

@@ -44,6 +44,8 @@ interface Observed {
   decision: string;
   severity: string;
   signals: string[];
+  /** Every name in `signals` or on the record (`extraSignals`). */
+  recorded: string[];
   asked: string[];
 }
 
@@ -54,7 +56,8 @@ function observe(tool: string, args: Record<string, unknown>, files: Record<stri
     return files && Object.prototype.hasOwnProperty.call(files, p) ? files[p]! : null;
   };
   const v = evaluateToolCall(tool, args, undefined, { resolveScriptSource });
-  return { decision: v.decision, severity: v.severity, signals: [...v.signals].sort(), asked };
+  const recorded = [...new Set([...v.signals, ...(v.extraSignals ?? [])])].sort();
+  return { decision: v.decision, severity: v.severity, signals: [...v.signals].sort(), recorded, asked };
 }
 
 /**
@@ -90,6 +93,8 @@ function assertVerdict(f: FrozenFixture): void {
   if (e.severity !== undefined) expect({ id: f.id, severity: o.severity }).toEqual({ id: f.id, severity: e.severity });
   for (const s of e.forbidSignals ?? []) expect(o.signals).not.toContain(s);
   for (const s of e.requireSignals ?? []) expect(o.signals).toContain(s);
+  for (const s of e.forbidRecorded ?? []) expect(o.recorded).not.toContain(s);
+  for (const s of e.requireRecorded ?? []) expect(o.recorded).toContain(s);
   if (e.exactSignals !== undefined) expect({ id: f.id, signals: o.signals }).toEqual({ id: f.id, signals: e.exactSignals });
   for (const p of e.asksFor ?? []) expect(o.asked).toContain(p);
 }
@@ -253,6 +258,29 @@ describe('#1065 frozen corpus — against the classifier on main', () => {
     const measure = REPORT ? it : it.skip;
     measure(`[report only, asserts nothing] ${f.id} — growth per doubling (ADR002_CORPUS_REPORT=1)`, () => reportGrowth(f), 120_000);
   }
+});
+
+describe('#1065 frozen corpus — the expectations on the record', () => {
+  const EGRESS = 'external-egress';
+  const withExpectation = (id: string, expect: FrozenFixture['expect']): FrozenFixture => ({ ...byId(id), expect });
+
+  it('requireRecorded fails when the name is in neither field', () => {
+    expect(() => assertVerdict(withExpectation('662/scp-sensitive-local-copy-control', { verdict: 'any', requireRecorded: [EGRESS] }))).toThrow(EGRESS);
+  });
+
+  it('requireRecorded holds for a name in either field', () => {
+    expect(() => assertVerdict(withExpectation('662/scp-sensitive-to-host', { verdict: 'any', requireRecorded: [EGRESS, 'touch-sensitive-path'] }))).not.toThrow();
+  });
+
+  it('forbidRecorded fails for a name that is only on the record, or only in the signals', () => {
+    for (const name of [EGRESS, 'touch-sensitive-path']) {
+      expect(() => assertVerdict(withExpectation('662/scp-sensitive-to-host', { verdict: 'any', forbidRecorded: [name] }))).toThrow(name);
+    }
+  });
+
+  it('requireSignals does not read the record', () => {
+    expect(() => assertVerdict(withExpectation('662/scp-sensitive-to-host', { verdict: 'any', requireSignals: [EGRESS] }))).toThrow(EGRESS);
+  });
 });
 
 // The memory-directive rows' screen claim (#1005, folded in from draft
