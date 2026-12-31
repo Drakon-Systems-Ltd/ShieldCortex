@@ -4879,6 +4879,74 @@ function plainCardDescription(detail: ApprovalPromptDetail | undefined): string 
   return [`What: ${what}`, `Why: ${why}`, `Who: ${who}`, footer].join(" | ");
 }
 
+/** The first host release checked to take a 512-character description. Older
+ *  ones take 256, and a longer request is refused: the card never arrives. */
+const LONG_DESCRIPTION_SINCE = [2026, 9, 6];
+
+/** The description limit of the host this plugin runs in, by the version the
+ *  host itself reports. Anything it cannot read as new enough is 256. */
+export function approvalDescriptionMax(version: string | null = _hostRuntimeVersion): number {
+  const m = /^v?(\d{4})\.(\d{1,3})\.(\d{1,4})(-.*)?$/u.exec(version ?? "");
+  if (!m) return 256;
+  for (let i = 0; i < 3; i += 1) {
+    const diff = Number(m[i + 1]) - LONG_DESCRIPTION_SINCE[i];
+    if (diff !== 0) return diff > 0 ? 512 : 256;
+  }
+  return m[4] ? 256 : 512;
+}
+
+/**
+ * What the operator's OpenClaw config calls this agent: `identity.name`, then
+ * `name`, of its own entry. Current hosts keep `agents.entries` by id, older
+ * ones an `agents.list`. A call with no agent id gets the entry marked
+ * `default`, or the only one. Read from the host's in-memory config on each
+ * card, so a rename shows at once and no disk is touched. Never from the call,
+ * nor from the workspace identity file, which the agent can write.
+ */
+export function configuredAgentName(api: unknown, agentId: unknown, sessionId: unknown): string | undefined {
+  try {
+    const host = api as { config?: unknown; runtime?: { config?: { current?: () => unknown } } };
+    const current = host.runtime?.config?.current;
+    const agents = ((typeof current === "function" ? current.call(host.runtime?.config) : host.config) as { agents?: Record<string, unknown> } | undefined)?.agents;
+    if (!agents || typeof agents !== "object") return undefined;
+    type Entry = { id?: unknown; name?: unknown; default?: unknown; identity?: { name?: unknown } };
+    const entries: Array<[string, Entry]> = agents.entries && typeof agents.entries === "object"
+      ? Object.entries(agents.entries as Record<string, Entry>)
+      : Array.isArray(agents.list) ? (agents.list as Entry[]).map((e) => [String(e?.id ?? ""), e]) : [];
+    const key = /^agent:([^:]+):/u.exec(typeof sessionId === "string" ? sessionId : "")?.[1];
+    const id = (typeof agentId === "string" && agentId.trim() ? agentId : key)?.trim().toLowerCase();
+    const entry = id ? entries.find(([k]) => k.trim().toLowerCase() === id) : entries.find(([, e]) => e?.default === true) ?? (entries.length === 1 ? entries[0] : undefined);
+    return [entry?.[1]?.identity?.name, entry?.[1]?.name].find((n): n is string => typeof n === "string" && n.trim() !== "");
+  } catch {
+    return undefined;
+  }
+}
+
+/** `text` as the host measures it: it spells out every control, format and
+ *  unpaired character first, and refuses a card that is over the limit then. */
+const asHostMeasures = (text: string): string =>
+  text.replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, (c) => (c === "\n" ? c : `\\u{${(c.codePointAt(0) ?? 0).toString(16)}}`));
+
+/** The phone card as the host gets it, line breaks kept, or null: this host
+ *  does not take 512 characters, there is no such card, it is not whole, or the
+ *  one-line card (`plain`) states something that it does not. The one-line card
+ *  is sent then. Each line is flattened again. */
+function phoneCardText(detail: ApprovalPromptDetail | undefined, plain: string | null): { title: string; description: string } | null {
+  const max = approvalDescriptionMax();
+  const phone = detail?.phone;
+  if (max !== 512 || !phone || typeof phone !== "object" || typeof phone.title !== "string") return null;
+  const title = flattenPromptField(phone.title);
+  if (!title || asHostMeasures(title).length > 80) return null;
+  const today = truncateApprovalText(plain ?? "", 256);
+  const says = (fact: unknown): boolean => typeof fact === "string" && today.toLowerCase().includes(flattenPromptField(fact).toLowerCase());
+  if (Array.isArray(phone.unstated) && phone.unstated.some(says) && asHostMeasures(today).length <= max) return null;
+  const lines = phone.long;
+  if (!Array.isArray(lines) || lines.length === 0 || !lines.every((l) => typeof l === "string")) return null;
+  // The warning sign ends in a character the flattener would spell out.
+  const description = lines.map((l) => (l.startsWith("⚠️ ") ? `⚠️ ${flattenPromptField(l.slice(3))}` : flattenPromptField(l))).join("\n");
+  return description.trim() && asHostMeasures(description).length <= max ? { title, description } : null;
+}
+
 function buildTypedApprovalRequest(message: string, detail?: ApprovalPromptDetail): NonNullable<TypedBeforeToolCallResult["requireApproval"]> {
   const lines = message
     .split(/\r?\n/u)
@@ -4891,6 +4959,7 @@ function buildTypedApprovalRequest(message: string, detail?: ApprovalPromptDetai
   const rawTitle = (lines[0] || "ShieldCortex approval required").replace(/^🛡️\s*/u, "");
   const detailLines = lines.slice(1);
   const plainCard = plainCardDescription(detail);
+  const phone = phoneCardText(detail, plainCard);
   const withholdPayload = SECRET_EGRESS_PROMPT.test(message);
   const details = plainCard ?? ((
     withholdPayload
@@ -4905,8 +4974,8 @@ function buildTypedApprovalRequest(message: string, detail?: ApprovalPromptDetai
       : "info";
 
   return {
-    title: truncateApprovalText(rawTitle, 80),
-    description: truncateApprovalText(details, 256),
+    title: phone?.title ?? truncateApprovalText(rawTitle, 80),
+    description: phone?.description ?? truncateApprovalText(details, 256),
     // A plain card carries no severity word; everything that reaches a card is
     // the guard's dangerous tier (catastrophic never gets one): "warning".
     severity: plainCard !== null ? "warning" : severity,
@@ -5416,7 +5485,10 @@ export default {
           // same runtime seam. Absent on an older dist: the card keeps its
           // previous layout.
           buildApprovalCard: typeof (defenceMod as any)?.buildApprovalCard === 'function'
-            ? (input) => (defenceMod as any).buildApprovalCard(input)
+            ? (input) => {
+                const agentName = configuredAgentName(api, input.agentId, input.sessionId);
+                return (defenceMod as any).buildApprovalCard({ ...input, ...(agentName ? { agentName } : {}) });
+              }
             : undefined,
           // #233: the read side of conversation taint. Returns null for a clean
           // or unknown session, so the guard behaves exactly as before unless a

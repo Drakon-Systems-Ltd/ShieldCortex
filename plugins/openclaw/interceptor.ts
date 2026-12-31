@@ -1657,6 +1657,9 @@ export interface ApprovalCardText {
   action: string;
   reason: string;
   who: string;
+  /** The phone card, laid out by the same builder, and what the three lines above
+   *  say that it does not. Absent on an older dist. */
+  phone?: { title: string; long: string[]; unstated?: string[] };
 }
 
 /** The card's pending window (OpenClaw's own ceiling; see index.ts). */
@@ -1698,6 +1701,9 @@ export interface PlainApprovalCard {
 
 export interface ApprovalPromptDetail {
   card?: PlainApprovalCard;
+  /** The phone card's lines, for a host that takes 512 characters. The bridge
+   *  checks them again; any other host is sent `card`. */
+  phone?: ApprovalCardText['phone'];
 }
 
 /** The action line's guaranteed room: the whole generic WHAT and most plain
@@ -3624,7 +3630,7 @@ export function createInterceptor(
           const plain = plainApprovalCard(card);
           return context.requireApproval!(
             formatActionGuardPrompt(context.toolName, v, context.arguments, card),
-            plain ? { card: plain } : undefined,
+            plain ? { card: plain, ...(card?.phone ? { phone: card.phone } : {}) } : undefined,
           );
         })(),
         brokered ? brokerApprovalTimeoutMs(v.severity) : 0,
