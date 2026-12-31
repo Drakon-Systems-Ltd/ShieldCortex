@@ -1657,8 +1657,9 @@ export interface ApprovalCardText {
   action: string;
   reason: string;
   who: string;
-  /** The phone card, laid out by the same builder. Absent on an older dist. */
-  phone?: { title: string; long: string[] };
+  /** The phone card, laid out by the same builder, and what the three lines above
+   *  say that it does not. Absent on an older dist. */
+  phone?: { title: string; long: string[]; unstated?: string[] };
 }
 
 /** The card's pending window (OpenClaw's own ceiling; see index.ts). */

@@ -218,9 +218,14 @@ describe('#662 a `tee` with options in the pipe', () => {
   });
 
   it.each(OWN_TEXT)('%s: the card has the text for a read', (tee) => {
-    // With the name on the record as well: here the card alone decides.
+    // With the name on the record as well.
     const input = { ...cardInput(`cat ${KEY} | ${tee} ${INTO}`), extraSignals: ['external-egress'] };
     expect(buildApprovalCard(input).action).toBe(`Read a file in your SSH folder: "${KEY}" (+2 more steps)`);
+    // A later reader sends the file, so the record has the name. The first file is not sent.
+    // The `tee` that prints its own text is no plain reader, so this is not one plain send and WHAT keeps its general line.
+    const later = `cat notes.txt | ${tee} | cat - ${KEY} ${INTO}`;
+    expect(named(later)).toEqual({ command: later, ...NAMED });
+    expect(what(later)).toBe(`Read 2 files, including one in your SSH folder: "${KEY}" (+3 more steps)`);
   });
 
   it.each(['tee -a', 'tee -i', 'tee -p', 'tee -ai', 'tee --append', 'tee --ignore-interrupts', 'tee --output-error', 'tee --output-error=warn'])('%s passes the file on', (tee) => {

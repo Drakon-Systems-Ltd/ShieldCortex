@@ -36,7 +36,7 @@ import { existsSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { redactCredentials, scanForCredentials } from '../credential-leak/index.js';
-import { CONNECTS, phoneCard, phoneTitle, safeAgentName, signalSeverity, worstCases, type PhoneCard } from './approval-card-phone.js';
+import { CONNECTS, HOST_SPELLS, phoneCard, phoneTitle, safeAgentName, signalSeverity, worstCases, type Finding, type PhoneCard } from './approval-card-phone.js';
 import { copyToHost, goesElsewhere, onlySends, readerOperands, teePassesOn } from './host-sends.js';
 import { BASE64_OPTIONS, CAT_OPTIONS, NC_OPTIONS, RSYNC_OPTIONS, SCP_OPTIONS, isFlag, parseOptions, sw, type OptionTable, type ParsedArgs } from './program-options.js';
 import { clonesWithPushSettingsOnly, fullCloneOptions, fullPushOptions, gitPushSettings, jointEffect, overwritesAndPrunes, prunesWithoutLease, readPush, type GitPushEffect, type GitPushSetting, type GitPushSignal } from './git-push-settings.js';
@@ -3005,6 +3005,8 @@ interface FindFacts extends Pick<FindDeletes, 'found' | 'inEach' | 'plain' | 'un
   others: number;
   other: (max: number) => string;
   sudo: boolean;
+  /** One of them runs as a user who is not the administrator. */
+  asUser: boolean;
   more: string;
   /** What their redirects write. */
   writes: string | null;
@@ -3172,9 +3174,9 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
     return { find: {
       found, unclear, plain: finds.length === 1 && all[0].plain, inEach: all[0].inEach,
       // With an unknown word and no folder read, where it looks is not known either.
-      folder: moved || (unclear && nameless) ? null : folders.length === 1 && nameless ? () => 'the current folder' : show(folders),
+      folder: moved || (unclear && nameless) ? null : folders.length === 1 && nameless ? () => 'the current folder' : folders.length === 2 && folders[0] !== folders[1] && !withheld ? (max) => folders.map((f) => nameOne([f], max)).join(' and ') : show(folders),
       others: others.length, other: others.length > 0 ? show(others) : () => '',
-      sudo: finds.every((d) => Boolean(d.step.u.sudo)), more: n > 0 ? ` (+${n} more step${n === 1 ? '' : 's'})` : '',
+      sudo: finds.every((d) => Boolean(d.step.u.sudo)), asUser: finds.some((d) => d.step.u.sudo === 'user'), more: n > 0 ? ` (+${n} more step${n === 1 ? '' : 's'})` : '',
       writes: written.length > 0 ? show(written)(60) : null,
       told: finds.some((d) => d.step === told), shown: finds.length === 1 ? shownBy(finds[0], [finds[0].step]) : [],
       alsoFinds: steps.some((s) => !finds.some((d) => d.step === s) && raises(s.seg.raw, 'recursive-find-delete')),
@@ -3657,7 +3659,7 @@ function describeCall(input: ApprovalCardInput, raised?: RaisedPushSignals, phon
     // The name can be there for another reason, such as a request to a URL or a send in a script.
     if (!sendsToNamedHost(command)) return described;
     const sent = describeShell(command, {
-      signals: [...new Set([...signals, HOST_SEND])], cwd: input.cwd, agentPid: input.agentPid, procRoot: input.procRoot, gitSystemConfig: input.gitSystemConfig, sendAlone: true, phone,
+      signals: [...new Set([...signals, HOST_SEND])], cwd: input.cwd, agentPid: input.agentPid, procRoot: input.procRoot, gitSystemConfig: input.gitSystemConfig, raised, sendAlone: true, phone,
     });
     const names = NAMED_SEND_RE.test(sent.text) && !/ to another machine\b|\(withheld|\(\+\d+ more/.test(sent.text);
     return sent.confident && names ? sent : described;
@@ -3692,14 +3694,14 @@ function describeSources(signals: readonly string[] | undefined, { sources, effe
 }
 
 /** WHAT and the guard's reasons for the interactive card (#875), those on its record last. */
-function cardActionAndReason(input: ApprovalCardInput): { action: string; reason: string } {
+function cardActionAndReason(input: ApprovalCardInput): { action: string; reason: string; confident: boolean; raised: RaisedPushSignals } {
   const onRecord = Array.isArray(input.extraSignals) ? input.extraSignals.map(String) : [];
-  const { action, reason, raised } = cardOfSignals(input, onRecord);
-  return { action, reason: describeFound(input.signals, onRecord, reason, (names) => describeSources(names, raised)) };
+  const { action, reason, confident, raised } = cardOfSignals(input, onRecord);
+  return { action, confident, raised, reason: describeFound(input.signals, onRecord, reason, (names) => describeSources(names, raised)) };
 }
 
 /** WHAT and the reasons of `signals`, with what raised the push signals there and among `onRecord`. */
-function cardOfSignals(input: ApprovalCardInput, onRecord: readonly string[]): { action: string; reason: string; raised: RaisedPushSignals } {
+function cardOfSignals(input: ApprovalCardInput, onRecord: readonly string[]): { action: string; reason: string; confident: boolean; raised: RaisedPushSignals } {
   const args = input.input && typeof input.input === 'object' && !Array.isArray(input.input) ? input.input as Record<string, unknown> : {};
   const isExec = classifyFamily(String(input.tool ?? '')) === 'exec';
   const command = isExec ? extractCommand(args) : '';
@@ -3707,7 +3709,7 @@ function cardOfSignals(input: ApprovalCardInput, onRecord: readonly string[]): {
   const raised = pushSources(isExec ? 'Bash' : String(input.tool ?? ''), isExec ? { command } : args, [...signals, ...onRecord]);
   const described = describeCall(input, isExec ? raised : undefined);
   let shown = describeSources(input.signals, raised);
-  if (described.actionClass === undefined || !isExec) return { action: described.text, reason: shown, raised };
+  if (described.actionClass === undefined || !isExec) return { action: described.text, reason: shown, confident: described.confident, raised };
   if (CONTROL_SIGNALS.some((id) => signals.includes(id)) && onlyMentionsControl(command)) {
     const mention = described.confident ? `${MENTIONS_CONTROL}, can't tell if it changes them` : MENTIONS_CONTROL;
     shown = [...new Set(shown.split(REASON_SEPARATOR).map((r) => (CONTROL_SIGNALS.map(describeSignal).includes(r) ? mention : r)))].join(REASON_SEPARATOR);
@@ -3717,10 +3719,10 @@ function cardOfSignals(input: ApprovalCardInput, onRecord: readonly string[]): {
       // Beside a typed push or delete, the reason of a setting takes no room from the WHAT.
       const typed = Object.values(raised.sources).includes('typed');
       const beside = typed ? describeSignals(leading(signals, raised.sources, leadingSources(signals, raised.sources))) : shown;
-      return { action: explainShell(command, described.doubts, signals, explainRoom(beside), typed), reason: shown, raised };
+      return { action: explainShell(command, described.doubts, signals, explainRoom(beside), typed), reason: shown, confident: false, raised };
     }
   } catch { /* the summariser's own line */ }
-  return { action: described.text, reason: shown, raised };
+  return { action: described.text, reason: shown, confident: described.confident, raised };
 }
 
 // ── The card ────────────────────────────────────────────────────────────────
@@ -3754,7 +3756,7 @@ const MAX_EXTRA_REASONS = 4;
 const MAX_EXTRA_REASON_LEN = 110;
 
 export function buildApprovalCard(input: ApprovalCardInput): ApprovalCardSummary {
-  const { action, reason: base } = cardActionAndReason(input);
+  const { action, reason: base, confident, raised } = cardActionAndReason(input);
   const extra = (Array.isArray(input.extraReasons) ? input.extraReasons : [])
     .map((r) => flattenCardText(r).replace(/;/g, ','))
     .filter(Boolean)
@@ -3763,7 +3765,7 @@ export function buildApprovalCard(input: ApprovalCardInput): ApprovalCardSummary
   const who = describeWho(input);
   let phone: PhoneCard | undefined;
   try {
-    if (input.plane === 'openclaw') phone = buildPhoneCard(input, extra, who);
+    if (input.plane === 'openclaw') phone = buildPhoneCard(input, extra, who, { action, confident, raised, facts: oneLineFacts(action, confident, [...extra, ...base.split(REASON_SEPARATOR)]) });
   } catch { /* the channel sends the three lines instead */ }
   return {
     action,
@@ -3776,8 +3778,8 @@ export function buildApprovalCard(input: ApprovalCardInput): ApprovalCardSummary
 
 // ── The phone card's facts ──────────────────────────────────────────────────
 
-/** Longest finding: a target or a package name may make one long. */
-const MAX_FINDING_LEN = 90;
+/** Longest finding: room for every name the one-line card shows whole. */
+const MAX_NAMED_LEN = 132;
 
 /** Phrases of `SIGNAL_PHRASES` that are too long for one bullet. The rest read "It <phrase>". */
 export const SHORT_FINDINGS: Readonly<Record<string, string>> = Object.freeze({
@@ -3831,7 +3833,11 @@ const STEP_FINDINGS: ReadonlyArray<readonly [Category, string, SignalClass?]> = 
   ['move', 'It moves or copies files', 'move'], ['git', 'It uses git', 'git'], ['script', 'It runs a program or script', 'script'], ['read', 'It reads or lists files'],
 ];
 
+/** The words a signal's finding needs before it stands for a step of its class. */
+const SPOKEN: Readonly<Record<string, RegExp>> = { delete: /delet/, install: /install/ };
+
 const ROOT_FINDING = describeFinding('privilege-escalation');
+const LOCAL_INSTALL = describeFinding('local-package-install');
 const AS_ROOT = ', as administrator (sudo)';
 /** The signals whose finding says no more than a WHAT that reads like this (its
  *  trailing markers cut off). A finding that adds something ("permanently",
@@ -3878,44 +3884,22 @@ export function withoutRepeats(findings: readonly string[], what: string, line: 
   return kept;
 }
 
-/** The findings of a `find` that deletes: the folder and the other targets each
- *  on a line of its own, so that neither can push the other off. The longest
- *  names with which every line fits a bullet are used. */
-function findFindings(find: FindFacts, all: readonly string[], leads: boolean): string[] {
-  const [DELETES, FINDS, FORCED] = ['file-delete', 'recursive-find-delete', 'recursive-force-delete'].map(describeFinding);
-  const general = all.includes(FORCED) ? FORCED : DELETES;
-  // Only the plain form says it all. Of the others some delete nothing that they find.
-  const covered = find.plain ? [...(find.shown.includes('file-delete') ? [DELETES] : []), ...(find.shown.includes('recursive-find-delete') ? [FINDS] : [])]
-    : find.found || find.unclear || find.alsoFinds ? [] : [FINDS];
-  const left = all.filter((f) => !covered.includes(f));
-  const writes = find.writes ? [`It writes to ${find.writes}`] : [];
-  const lead = leads ? left.slice(0, 1) : [];
-  const root = left.includes(ROOT_FINDING) ? [ROOT_FINDING] : [];
-  const rootLine = find.plain && root.length > 0;
-  const tail = `${find.sudo && !rootLine ? ' (sudo)' : ''}${find.more}`;
-  const lines = (max: number): string[] => {
+/** A finding with its place in the list: the lowest is the most serious. */
+type Ranked = Finding & { rank: number };
+
+/** The lines of a `find` that deletes: the folder and the other targets each on
+ *  one of its own. The longest names with which every line fits are used. */
+function findLines(find: FindFacts, marksRoot: boolean): { lead: string[]; details: string[] } {
+  const tail = `${find.asUser ? `, ${AS_USER} (sudo)` : marksRoot ? ' (sudo)' : ''}${find.more}`;
+  const lines = (max: number) => {
     const others = find.others === 0 ? null : `It ${find.found ? 'also ' : ''}deletes ${find.other(max)}${find.inEach ? ' in each folder' : ''}`;
     const folder = find.folder?.(max);
-    return find.found ? [`It deletes files under ${folder}${tail}`, ...(others ? [others] : []), ...writes]
-      : [`${find.unclear ? "I can't tell which files it deletes" : others}${tail}`, ...(folder ? [`It searches under ${folder}`] : []), ...writes];
+    return find.found ? { lead: [`It deletes files under ${folder}${tail}`], details: others ? [others] : [] }
+      : { lead: [`${find.unclear ? "I can't tell which files it deletes" : others}${tail}`, ...(folder ? [`It searches under ${folder}`] : [])], details: [] };
   };
-  const own = [60, 40, 32, 26, 20].map(lines).find((ls) => ls.every((l) => l.length <= MAX_FINDING_LEN)) ?? lines(16);
-  const front = lead.length > 0 ? [...lead, ...own] : find.plain ? own : [general, ...own];
-  return [...new Set([...front, ...(rootLine ? root : []), ...(find.plain ? [] : [general]), ...root, ...left])];
-}
-
-const SENDS = [...new Set(['external-egress', 'network-egress', 'data-exfiltration'].map(describeFinding))];
-
-/** The findings with the one that data leaves among the first four, which is
- *  what the card shows. It takes the place of the one worth least there: a line
- *  in `said` (told by another), else one not in `serious`, else the fourth. */
-function withSendShown(findings: readonly string[], serious: ReadonlySet<string>, said: readonly string[]): string[] {
-  const at = findings.findIndex((f) => SENDS.includes(f));
-  if (at < 4) return [...findings];
-  const first = findings.slice(0, 4);
-  const worth = (f: string) => (said.includes(f) ? 0 : serious.has(f) ? 2 : 1);
-  const out = first.reduce((a, b) => (worth(b) <= worth(a) ? b : a));
-  return [...first.filter((f) => f !== out), findings[at], out, ...findings.slice(4).filter((_, i) => i !== at - 4)];
+  const whole = (t: string) => t.replace(/\p{Cs}?\u2026\p{Cs}?/gu, '\u2026').replace(SPELLED_BY_HOST, codePointLabel).length <= MAX_NAMED_LEN;
+  const { lead, details } = [60, 40, 32, 26, 20].map(lines).find((l) => [...l.lead, ...l.details].every(whole)) ?? lines(16);
+  return { lead: lead.map(phoneLine), details: details.map(phoneLine) };
 }
 
 /** What the call is, by the tool's own kind, for the title when there is no claim. */
@@ -3932,14 +3916,50 @@ function controlBeyondNames(command: string): boolean {
   } catch { return true; }
 }
 
+/** What `buildPhoneCard` needs to know of the one-line card. */
+interface PlainFacts { action: string; confident: boolean; facts: readonly string[]; raised: RaisedPushSignals }
+const SPELLED_BY_HOST = new RegExp(HOST_SPELLS, 'gu');
+/** `text` on the phone card: hidden characters by number, before it is clipped. A clip can leave half a character. */
+const phoneLine = (text: string) => clipLine(text.replace(/\p{Cs}?\u2026\p{Cs}?/gu, '\u2026').replace(SPELLED_BY_HOST, codePointLabel), MAX_NAMED_LEN).replace(/\p{Cs}/gu, '');
+const MENTION_REASONS = [MENTIONS_CONTROL, `${MENTIONS_CONTROL}, can't tell if it changes them`];
+const factsOf = (category: Category): string[] => CATEGORY_FACTS.filter(([c]) => c === category).map(([, words]) => words);
+
+/** The names an action shows whole. */
+const namesIn = (action: string): string[] => action.match(/"[^"\u2026]+"/g) ?? [];
+const AS_USER = 'as another user';
+const PLACES_UNREAD = Object.values(CARD_PLACES).map((place) => `how it uses files ${place}`);
+
+/** `text` without its "It ", for the line that only names things. */
+const named = (text: string) => text.replace(/^It /, '');
+
+/**
+ * What the one-line card says, as facts to look for on the phone card: its
+ * reasons, and its action whole, or the parts of one that is not understood.
+ */
+function oneLineFacts(action: string, confident: boolean, reasons: readonly string[]): string[] {
+  // Its own words: a name shown whole, whom it runs as, what cannot be told and why.
+  const words = [...namesIn(action), ...[AS_USER, ...PLACES_UNREAD, ...DOUBT_REASONS.map(([, why]) => why)].filter((w) => action.includes(w))];
+  if (confident) return [...reasons, ...words, actionFact(action)];
+  const text = action.toLowerCase();
+  return [
+    ...reasons, ...words, ...CATEGORY_FACTS.map(([, words]) => words).filter((w) => text.includes(w)),
+    ...CONTROL_SETTINGS.map(([, name]) => `change ${name}`).filter((w) => text.includes(w.toLowerCase())),
+    ...(/\brun a (?:\S+ )?script\b/.test(text) ? ['script'] : []), ...(/can't tell/.test(text) ? ["can't tell"] : []),
+  ];
+}
+/** An action by its first words, which no channel's clip takes away. */
+const actionFact = (action: string) => action.slice(0, 19);
+
 /**
  * The phone card (#648, #875). Its findings are the facts the lines above are
  * made of and nothing else: the guard's signals, the package check, the parsed
  * WHAT, and for a command that is not fully understood the steps that are and
- * the part that is not. The agent's claim is read for the title alone, after
+ * the part that is not. Each is an effect, a detail or general (`Finding`), and
+ * carries what the one-line card (`plain`) says for it, so that the card can
+ * tell what it leaves out. The agent's claim is read for the title alone, after
  * and apart from them.
  */
-function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who: string): PhoneCard {
+function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who: string, plain: PlainFacts): PhoneCard {
   const args = (input.input && typeof input.input === 'object' && !Array.isArray(input.input) ? input.input : {}) as Record<string, unknown>;
   const family = classifyFamily(String(input.tool ?? ''));
   // The guard files this tool under "read"; what it does is act on a running command.
@@ -3948,71 +3968,111 @@ function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who:
   const list = (v: unknown) => (Array.isArray(v) ? v.map((s) => String(s ?? '').trim()) : []);
   const verdict = list(input.signals);
   const signals = [...new Set([...verdict, ...list(input.extraSignals)])];
-  const ranked = signals.map((id, i) => ({ id, i }))
-    .sort((a, b) => Number(REASSURING_SIGNALS.has(a.id)) - Number(REASSURING_SIGNALS.has(b.id)) || signalSeverity(a.id) - signalSeverity(b.id) || a.i - b.i)
-    .map(({ id }) => id);
-
   const command = exec ? extractCommand(args) : '';
-  const raised = pushSources(exec ? 'Bash' : String(input.tool ?? ''), exec ? { command } : args, signals);
+  const { raised } = plain;
   // The push may not be in the call: a setting for later ones, or text that is not read.
   const elsewhere = new Set(PUSH_SIGNALS.filter((id) => raised.sources[id] === 'setting' || raised.sources[id] === 'unread') as string[]);
   const finding = (id: string) => (elsewhere.has(id) ? `It ${describeSources([id], raised)}` : describeFinding(id));
   const described = describeCall(input, exec ? raised : undefined, true);
   const shell = command.trim() ? readShell(command, described.doubts, verdict, Object.values(raised.sources).includes('typed'), true) : null;
 
+  const rankOf = (id: string) => (REASSURING_SIGNALS.has(id) ? 90 : signalSeverity(id));
+  const isControl = (id: string) => CONTROL_SIGNALS.includes(id);
+  const [CODE, DELETE] = ['registry-code-exec', 'recursive-find-delete'].map(signalSeverity);
+  const serious = (id: string) => signalSeverity(id) < CODE;
+  // A finding speaks for the steps of its class only when it says what they do:
+  // losing a database is not deleting a file, and running a package is not installing one.
+  const speaksFor = (id: string, category: Category, said?: SignalClass) => said !== undefined && signalClass(id) === said && (own(SPOKEN, category)?.test(finding(id)) ?? true);
+  const wordsFor = (id: string) => STEP_FINDINGS.flatMap(([category, , said]) => (speaksFor(id, category, said) ? factsOf(category) : []));
+
   // A setting that is only named is not one that is changed: say which. Next to
   // a serious signal, which is certain, the mention goes second and on one line.
-  const isControl = (id: string) => CONTROL_SIGNALS.includes(id);
-  const serious = (id: string) => signalSeverity(id) < signalSeverity('registry-code-exec');
   let control: string[] | null = null;
-  if (shell && ranked.some(isControl) && !controlBeyondNames(command)) {
+  let controlRank = 0;
+  if (shell && signals.some(isControl) && !controlBeyondNames(command)) {
     const settings = controlSettings(command);
+    const others = signals.filter((id) => !isControl(id) && serious(id)).map(rankOf);
     if (shell.changes) control = [`It changes ${shell.changes}`];
     else if (settings) {
-      const other = ranked.findIndex((id) => !isControl(id) && serious(id));
-      control = other === -1 ? [`It mentions ${settings}`, "I can't tell if it changes them"] : [`It mentions ${settings}, I can't tell if it changes them`];
-      if (other !== -1) ranked.unshift(...ranked.splice(other, 1));
+      control = others.length === 0 ? [`It mentions ${settings}`, "I can't tell if it changes them"] : [`It mentions ${settings}, I can't tell if it changes them`];
+      if (others.length > 0) controlRank = Math.min(...others) + 0.1;
     }
   }
 
-  // The check adds its signal only with a reason, the most serious first: a note
-  // on the card already says what "found something to look at" points to.
-  if (extra.length > 0 && ranked.length > 1) ranked.splice(0, ranked.length, ...ranked.filter((id) => id !== 'package-vetting'));
-  const named: string[][] = ranked.map((id) => (control && isControl(id) ? control : [finding(id)]));
-  // The package check says more than "installs software", and comes right before it.
-  const at = ranked.findIndex((id) => !serious(id));
-  named.splice(at === -1 ? named.length : at, 0, ...extra.map((r) => [clipLine(r, MAX_FINDING_LEN)]));
-  if (named.length === 0) named.push([describeFinding('redacted-signal')]);
-
-  const parsed: string[] = [];
-  const steps: string[] = [];
-  // "It wants to", so that it never reads as something the reader is told to do.
-  const wantsTo = (what: string) => clipLine(`It ${/^May /.test(what) ? '' : 'wants to '}${what.charAt(0).toLowerCase()}${what.slice(1)}`, MAX_FINDING_LEN);
-  // Its redirect goes on its own line where the names would not both fit.
-  const cutAt = described.wrote ? described.text.lastIndexOf(described.wrote) : -1;
-  const what = cutAt === -1 ? described.text : described.text.slice(0, cutAt) + described.text.slice(cutAt + described.wrote!.length);
-  const writes = cutAt === -1 ? [] : [clipLine(`It writes to ${described.wrote!.slice(' and write to '.length)}`, MAX_FINDING_LEN)];
-  if (described.confident) parsed.push(wantsTo(what), ...writes);
-  else if (!shell) parsed.push(exec ? 'I was not given the command' : "I can't tell what it does");
-  else {
-    if (!control) {
-      if (shell.changes) parsed.push(`It changes ${shell.changes}`);
-      else if (shell.settings) parsed.push(`It mentions ${shell.settings}`, "I can't tell if it changes them");
-      else parsed.push(shell.place ? `I can't tell how it uses files ${CARD_PLACES[shell.place]}` : `I can't tell ${shell.rest}`);
+  const items: Ranked[] = [];
+  const add = (rank: number, text: string, states: readonly string[], more: Partial<Finding> = {}) => {
+    const line = phoneLine(flattenCardText(text));
+    const same = items.find((f) => f.text === line);
+    if (same) Object.assign(same, { rank: Math.min(rank, same.rank), states: [...(same.states ?? []), ...states] });
+    else items.push({ rank, text: line, kind: 'effect', short: named(line), states, ...more });
+  };
+  // The check adds its signal only with a reason: a note on the card already
+  // says what "found something to look at" points to.
+  const noted = extra.length > 0 && signals.length > 1;
+  for (const id of signals) {
+    if (noted && id === 'package-vetting') continue;
+    const phrase = describeSources([id], raised);
+    const states = [phrase, describeSignal(id), ...wordsFor(id)];
+    if (!control || !isControl(id)) add(rankOf(id), finding(id), isControl(id) ? [...states, ...MENTION_REASONS] : states, id === 'touch-sensitive-path' ? {} : { short: phrase });
+    else {
+      control.forEach((text, i) => add(controlRank + i / 100, text, [...states, ...MENTION_REASONS, shell?.changes ? `change ${shell.changes}` : "can't tell"], i > 0 ? { short: "can't tell if it changes them" } : {}));
     }
-    const classes = new Set(signals.map(signalClass));
-    for (const [category, text, said] of STEP_FINDINGS) if (shell.found.has(category) && !(said && classes.has(said))) steps.push(text);
+  }
+  // The package check says more than "installs software", and comes right before it.
+  for (const note of extra) add(CODE - 0.5, note, [note, describeSignal('package-vetting')]);
+  if (items.length === 0) add(0, describeFinding('redacted-signal'), ['matched a safety rule']);
+
+  const first = Math.min(...items.map((f) => f.rank));
+  const wrote = described.wrote ? described.text.lastIndexOf(described.wrote) : -1;
+  // Its redirect goes on its own line.
+  const what = wrote === -1 ? described.text : described.text.slice(0, wrote) + described.text.slice(wrote + described.wrote!.length);
+  // "It wants to", so that it never reads as something the reader is told to do.
+  const wantsTo = (text: string) => phoneLine(flattenCardText(`It ${/^May /.test(text) ? '' : 'wants to '}${text.charAt(0).toLowerCase()}${text.slice(1)}`));
+  const { find } = described;
+  // Where the two cards word an action differently, this one's is the corrected reading.
+  const known = [actionFact(plain.action), "can't tell"];
+  const tool = /^Use (.+) \(details withheld: /.exec(plain.action)?.[1];
+  if (described.confident && !find?.told) add(first + 0.02, wantsTo(what), known, { pinned: true });
+  else if (!described.confident && !shell) add(first + 0.02, exec ? 'I was not given the command' : tool ? `It wants to use ${tool}, I can't tell what for` : "I can't tell what it does", known, { kind: 'general', pinned: true });
+  for (const written of [wrote === -1 || find?.told ? null : described.wrote!.slice(' and write to '.length), find?.writes]) {
+    if (written) add(find ? DELETE - 0.05 : first + 0.03, `It writes to ${written}`, factsOf('write'), / and write to /.test(plain.action) ? {} : { kind: 'detail', short: undefined });
+  }
+  if (shell && !described.confident) {
+    if (!control && shell.changes) add(first + 0.01, `It changes ${shell.changes}`, [`change ${shell.changes}`]);
+    if (!control && !shell.changes && shell.settings) {
+      add(first + 0.01, `It mentions ${shell.settings}`, []);
+      add(first + 0.011, "I can't tell if it changes them", ["can't tell"], { short: "can't tell if it changes them" });
+    }
+    // A mention of settings says already what cannot be told.
+    if (shell.changes || (!control && !shell.settings)) {
+      const place = shell.place && (!shell.changes || plain.action.includes(`files ${CARD_PLACES[shell.place]}`)) ? shell.place : null;
+      const why = shell.why && plain.action.includes(shell.why) ? `: ${shell.why}` : '';
+      add(0, place ? `I can't tell how it uses files ${CARD_PLACES[place]}` : `I can't tell ${shell.rest}${why}`, ["can't tell"],
+        { kind: 'general', short: place ? `can't tell how it uses files ${CARD_PLACES[place]}` : "has parts I can't read" });
+    }
+  }
+  // The steps the one-line card names are named here too, however sure this card is.
+  if (shell && !(described.confident && plain.confident)) {
+    // Where it goes matters more than the rest of a long list, but not more than a serious signal.
+    const several = new Set(signals.filter(serious).map((id) => (isControl(id) ? 'control' : id))).size > 1;
+    STEP_FINDINGS.forEach(([category, text, said], i) => {
+      if (!shell.found.has(category) || signals.some((id) => speaksFor(id, category, said))) return;
+      add(category === 'network' ? (several ? CODE - 0.6 : -1) : 50 + i, text, factsOf(category), category === 'network' ? { short: 'contacts another machine' } : {});
+    });
     if (shell.script) {
       const { language, lines } = shell.script;
-      steps.push(`It runs a ${language} script${lines ? ` (${lines} line${lines === 1 ? '' : 's'})` : ''}`);
+      add(70, `It runs a ${language} script${lines ? ` (${lines} line${lines === 1 ? '' : 's'})` : ''}`, ['script', ...factsOf('script')]);
     }
   }
-  // Where it goes matters more than the rest of a long list, but not more than a serious signal.
-  const several = new Set(ranked.filter(serious).map((id) => (isControl(id) ? 'control' : id))).size > 1;
-  const connects = !several && steps.includes(CONNECTS) ? [CONNECTS] : [];
-  // Two serious signals are both named before a plain "I can't tell".
-  const first = several && !described.confident ? 2 : 1;
-  const all = [...new Set([...named.slice(0, first).flat(), ...parsed, ...connects, ...named.slice(first).flat(), ...steps])];
+
+  let told: Ranked[] = items.sort((a, b) => a.rank - b.rank);
+  if (described.confident && !find?.told) told = foldRepeats(told, what, wantsTo, described.shown ?? []);
+  if (find) {
+    const says = [...(plain.action.startsWith('Delete ') ? [actionFact(plain.action)] : []), ...(find.unclear || described.confident ? ["can't tell"] : []),
+      // It looks in another folder than the words say.
+      ...(find.folder ? [] : namesIn(plain.action))];
+    told = withFind(told, find, DELETE - 0.1, says);
+  }
 
   const id = /^OpenClaw agent "([^"]+)"/.exec(who)?.[1];
   // `main` is the host's name for its only agent, not a name anyone gave it.
@@ -4031,20 +4091,44 @@ function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who:
   // With an environment of its own the call may run another program by that name.
   const removed = args.env === undefined && signals.includes('modify-scheduler') && command !== '' && onlyRemovesJobs(command);
   const outcomes = removed ? signals.map((s) => (s === 'modify-scheduler' ? 'stop-process-or-service' : s)) : signals;
-  const worst = worstCases(outcomes);
-  const place = who.replace(/^.*? on /, 'On ');
-  const weighty = new Set([...ranked.filter(serious).flatMap((id) => (control && isControl(id) ? control : [finding(id)])), wantsTo(what)]);
-  const told = described.confident ? withoutRepeats(all, what, wantsTo, described.shown ?? []) : all;
-  if (described.find) {
-    const leads = signalSeverity(ranked[0] ?? '') < signalSeverity('file-delete');
-    const rest = described.find.told ? all.filter((f) => f !== wantsTo(what) && !writes.includes(f)) : told;
-    const findings = findFindings(described.find, rest, leads);
-    // Its own lines are the new ones, and they say already that files go.
-    const own = findings.filter((f) => !rest.includes(f));
-    const said = ['file-delete', 'recursive-find-delete'].map(describeFinding);
-    return phoneCard(title, withSendShown(findings, new Set([...weighty, ...own]), said), worst, place);
+  const place = who.replace(/^.*? on /, 'On ').replace(SPELLED_BY_HOST, codePointLabel);
+  return phoneCard(title, told.sort((a, b) => a.rank - b.rank), worstCases(outcomes), place, plain.facts);
+}
+
+/** `withoutRepeats` on findings: what a dropped one stated, the action line states. */
+function foldRepeats(items: readonly Ranked[], what: string, line: (what: string) => string, shown: readonly string[]): Ranked[] {
+  const texts = items.map((f) => f.text);
+  const kept = withoutRepeats(texts, what, line, shown);
+  let said = kept.find((t) => !texts.includes(t)) ?? line(what);
+  // A package goes into this project or onto the whole machine: the line says which, or the finding stays.
+  if (texts.includes(LOCAL_INSTALL) && !kept.includes(LOCAL_INSTALL) && !said.startsWith("It wants to install this project's ")) {
+    const placed = said.replace(/^((?:[^"]|"[^"]*")*?) \(([a-z-]+)\)/, '$1 ($2, this project)');
+    if (placed === said) kept.push(LOCAL_INSTALL);
+    said = placed;
   }
-  return phoneCard(title, withSendShown(told, weighty, []), worst, place);
+  const dropped = items.filter((f) => !kept.includes(f.text) && f.text !== line(what));
+  const ranks = dropped.filter((f) => f.text !== ROOT_FINDING).map((f) => f.rank);
+  return items.filter((f) => !dropped.includes(f)).map((f) => (f.text !== line(what) ? f : {
+    ...f, text: said, states: [...(f.states ?? []), ...dropped.flatMap((d) => d.states ?? [])],
+    // It takes the place of the finding it stands for.
+    rank: ranks.length > 0 ? Math.min(...ranks) - 0.01 : f.rank,
+  }));
+}
+
+/** The findings with a deleting `find`'s own lines, beside which the general
+ *  ones are repeats. Only its plain form says all that they do. */
+function withFind(items: readonly Ranked[], find: FindFacts, at: number, says: readonly string[]): Ranked[] {
+  const [DELETES, FINDS, FORCED] = ['file-delete', 'recursive-find-delete', 'recursive-force-delete'].map(describeFinding);
+  const covered = find.plain ? [...(find.shown.includes('file-delete') ? [DELETES] : []), ...(find.shown.includes('recursive-find-delete') ? [FINDS] : [])]
+    : find.found || find.unclear || find.alsoFinds ? [] : [FINDS];
+  const { lead, details } = findLines(find, find.sudo && !(find.plain && items.some((f) => f.text === ROOT_FINDING)));
+  const states = [...says, ...items.filter((f) => f.text === DELETES || f.text === FINDS).flatMap((f) => f.states ?? []), ...factsOf('delete')];
+  const rest = items.filter((f) => !covered.includes(f.text)).map((f): Ranked => (f.text === DELETES || f.text === FINDS ? { ...f, kind: 'general', short: undefined } : f));
+  const own = (text: string, i: number, more: Partial<Ranked>): Ranked => ({ rank: at + i / 100, text, kind: 'effect', states, ...more });
+  return [
+    ...rest, ...lead.map((text, i) => own(text, i, { pinned: true })), ...details.map((text, i) => own(text, i, { kind: 'detail', states: [] })),
+    ...(find.plain || rest.some((f) => f.text === DELETES || f.text === FORCED) ? [] : [own(DELETES, 0, { kind: 'general', states: [] })]),
+  ];
 }
 
 // ── #815 A: the webhook card is a fixed template ────────────────────────────

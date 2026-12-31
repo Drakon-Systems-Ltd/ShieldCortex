@@ -18,10 +18,30 @@ export const PHONE_TITLE_MAX = 80;
 /** The description limit of a current OpenClaw host. Any other keeps the one-line card. */
 export const PHONE_DESCRIPTION_MAX = 512;
 
+/** Format characters and unpaired surrogates, which the host spells out before it measures a card. */
+export const HOST_SPELLS = /[\p{Cf}\p{Cs}]/u;
+
+/**
+ * One thing the card can say.
+ *   effect   something the call does. It keeps a line, or at least its name.
+ *   detail   more about an effect that has a line: an extra target.
+ *   general  a repeat, or what could not be told.
+ */
+export interface Finding {
+  text: string;
+  kind: 'effect' | 'detail' | 'general';
+  /** Its name on the "Also" line. Without one it can only be counted. */
+  short?: string;
+  /** What the one-line card says for the same fact, in its own words. */
+  states?: readonly string[];
+  /** The call's own action: never shortened to a name. */
+  pinned?: boolean;
+}
+
 export interface PhoneCard {
   /** The claim, or that there was none. At most `PHONE_TITLE_MAX`. */
   title: string;
-  /** Every finding, the one to keep longest first. */
+  /** Every finding, in the order the card shows them. */
   findings: string[];
   /** One or two worst cases, the most serious first. */
   worst: string[];
@@ -29,6 +49,9 @@ export interface PhoneCard {
   place: string;
   /** The description's lines, in at most `PHONE_DESCRIPTION_MAX`. */
   long: string[];
+  /** What the one-line card says that `long` does not, in that card's words.
+   *  A channel that would show any of it sends the one-line card instead. */
+  unstated: string[];
 }
 
 // ── The claim ───────────────────────────────────────────────────────────────
@@ -126,6 +149,8 @@ export function phoneTitle(c: ClaimInput): string {
   if (received !== c.claim) return withheld(received);
   const shown = inertClaim(c.claim, c.flatten);
   if (!/[\p{L}\p{N}]/u.test(shown)) return none;
+  // The host writes such a character out in up to nine, which could take the title over its limit.
+  if (HOST_SPELLS.test(shown)) return wants;
   for (const text of [shown, bare(shown)]) {
     const again = c.gate(text);
     if (again !== text) return withheld(again);
@@ -183,39 +208,49 @@ export function worstCases(signals: readonly string[]): string[] {
 export const PHONE_FOUND = '🔎 ShieldCortex found';
 export const PHONE_WORST = '⚠️ Worst case';
 export const PHONE_ASK: readonly string[] = ['👉 Were you expecting this?', '• Yes: allow it once', '• No, or not sure: deny it'];
-/** A finding that is about where, so it reads best first when it is shown. */
+/** Where it goes: reads best first, unless more than one serious thing was found. */
 export const CONNECTS = 'It connects to another computer';
-const MAX_FINDINGS = 4;
 
-/** What is given up for room, one step at a time and always in this order: box
- *  and session, the second worst case, the fourth finding. Three findings, the
- *  count of the others, the first worst case and what to press are on every card. */
-const STEPS: ReadonlyArray<{ findings: number; worst: number; place?: true }> = [
-  { findings: MAX_FINDINGS, worst: 2, place: true },
-  { findings: MAX_FINDINGS, worst: 2 },
-  { findings: MAX_FINDINGS, worst: 1 },
-  { findings: MAX_FINDINGS - 1, worst: 1 },
-];
+/** Effects, then details, then what is general. Within a kind the order given stays. */
+const byKind = (findings: readonly Finding[]): Finding[] => (['effect', 'detail', 'general'] as const).flatMap((kind) => findings.filter((f) => f.kind === kind));
 
-/** The description's lines, joined by a line break. */
-export function layoutPhoneCard(card: Pick<PhoneCard, 'findings' | 'worst' | 'place'>): string[] {
-  let lines: string[] = [];
-  for (const s of STEPS) {
-    const chosen = card.findings.slice(0, s.findings);
-    const shown = chosen.includes(CONNECTS) ? [CONNECTS, ...chosen.filter((f) => f !== CONNECTS)] : chosen;
-    const more = card.findings.length - shown.length;
-    lines = [
-      PHONE_FOUND, ...shown.map((f) => `• ${f}`), ...(more > 0 ? [`• and ${more} more finding${more === 1 ? '' : 's'}`] : []), '',
-      PHONE_WORST, ...card.worst.slice(0, s.worst).map((w) => `• ${w}`), '',
-      ...PHONE_ASK, ...(s.place && card.place ? ['', card.place] : []),
+/**
+ * The description, filled by characters and not by a count of findings. What is
+ * given up for room, one thing at a time and always in this order: box and
+ * session, the second worst case, general and repeated lines, details, then the
+ * least serious effect. An effect that loses its line is still named, on one
+ * line; only when the names do not fit either is it counted.
+ */
+export function layoutPhoneCard(card: { findings: readonly Finding[]; worst: readonly string[]; place: string }): { lines: string[]; stated: string[] } {
+  const inOrder = byKind(card.findings);
+  const goes = [...inOrder].reverse().filter((f) => !f.pinned);
+  const fit = (gone: number, unnamed: number, worst: number, place: boolean) => {
+    const out = new Set(goes.slice(0, gone));
+    const shown = inOrder.filter((f) => !out.has(f));
+    const named = inOrder.filter((f) => out.has(f) && f.short);
+    const kept = named.slice(0, named.length - unnamed);
+    const more = out.size - kept.length;
+    const lines = [
+      PHONE_FOUND, ...shown.map((f) => `• ${f.text}`), ...(kept.length > 0 ? [`• Also: ${kept.map((f) => f.short).join(', ')}`] : []),
+      ...(more > 0 ? [`• and ${more} more finding${more === 1 ? '' : 's'}`] : []), '',
+      PHONE_WORST, ...card.worst.slice(0, worst).map((w) => `• ${w}`), '',
+      ...PHONE_ASK, ...(place && card.place ? ['', card.place] : []),
     ];
-    if (lines.join('\n').length <= PHONE_DESCRIPTION_MAX) break;
-  }
-  // The last step always fits: a finding and a worst case are bounded (pinned by test).
-  return lines;
+    return { lines, stated: [...shown, ...kept].flatMap((f) => f.states ?? []), fits: lines.join('\n').length <= PHONE_DESCRIPTION_MAX, left: kept.length };
+  };
+  let card512 = fit(0, 0, 2, true);
+  if (!card512.fits) card512 = fit(0, 0, 2, false);
+  for (let gone = 0; gone <= goes.length && !card512.fits; gone += 1) card512 = fit(gone, 0, 1, false);
+  // What is left then is the call's own action, which is bounded, and names.
+  for (let unnamed = 1; !card512.fits && card512.left > 0; unnamed += 1) card512 = fit(goes.length, unnamed, 1, false);
+  return { lines: card512.lines, stated: card512.stated };
 }
 
-export function phoneCard(title: string, findings: string[], worst: string[], place: string): PhoneCard {
-  const parts = { findings, worst, place };
-  return { title, ...parts, long: layoutPhoneCard(parts) };
+/** `required` is what the one-line card says, in that card's own words. A line
+ *  states it when it is made to, or has the same words. */
+export function phoneCard(title: string, findings: readonly Finding[], worst: string[], place: string, required: readonly string[] = []): PhoneCard {
+  const { lines, stated } = layoutPhoneCard({ findings, worst, place });
+  const said = new Set(stated);
+  const text = lines.join('\n').toLowerCase();
+  return { title, findings: byKind(findings).map((f) => f.text), worst, place, long: lines, unstated: required.filter((r) => !said.has(r) && !text.includes(r.toLowerCase())) };
 }

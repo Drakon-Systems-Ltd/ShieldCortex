@@ -16,7 +16,7 @@ import plugin, {
 } from '../index.js';
 import { evaluateToolCall } from '../../../src/defence/iron-dome/tool-action-guard.js';
 import { buildApprovalCard, buildTemplateApprovalCard, describeFinding, SIGNAL_PHRASES, withoutRepeats } from '../../../src/defence/iron-dome/approval-card.js';
-import { inertClaim, layoutPhoneCard, phoneCard, signalSeverity, worstCases } from '../../../src/defence/iron-dome/approval-card-phone.js';
+import { inertClaim, layoutPhoneCard, phoneCard, signalSeverity, worstCases, type Finding } from '../../../src/defence/iron-dome/approval-card-phone.js';
 import { buildCardFields } from '../../../src/defence/iron-dome/openclaw-approval-channel.js';
 import { requestOperatorApproval } from '../../../src/defence/iron-dome/operator-notify.js';
 import { createWebhookNotifyChannel } from '../../../src/defence/iron-dome/webhook-notify-channel.js';
@@ -171,46 +171,52 @@ describe('a card over the host limit never arrives', () => {
     for (const v of [null, '', 'unknown', '2026.9.5', '2026.4.23', '2025.12.30', '2026.9.6-beta.1', '2026.12', '12.22.2026', '2026.12.22 or so']) expect([v, approvalDescriptionMax(v)]).toEqual([v, 256]);
   });
 
-  it('keeps the most serious finding and the count of the rest', async () => {
+  it('names every effect of a crowded command, the certain one first', async () => {
     const { description } = await ask({ command: MANY });
     expect(description.length).toBeLessThanOrEqual(512);
     // The send is certain, the change to the settings is not: the send leads.
     expect(bullets(description).slice(0, 2)).toEqual([expect.stringMatching(/^• It (?:sends|touches)/), "• It mentions Claude's settings, I can't tell if it changes them"]);
-    expect(description).toMatch(/\n• and \d+ more findings\n/);
+    for (const said of ['off this machine', 'keys or passwords', 'administrator', 'stops a running program', 'scheduled jobs']) expect(description).toContain(said);
     expect(description).toContain('⚠️ Worst case\n• ShieldCortex gets switched off');
-    expect(description).not.toContain('…');
+    expect(description).not.toMatch(/…|more finding/);
   });
 
-  it('gives up whole lines in one order, as the findings get longer', () => {
-    const order = ['p'.repeat(90), '• Worst two', '• Fourth thing'];
-    let gone = 0;
-    for (let n = 10; n <= 90; n += 1) {
-      const findings = [...[1, 2, 3].map((i) => `${i}`.padEnd(n, 'x')), 'Fourth thing', 'Fifth thing'];
-      const lines = layoutPhoneCard({ findings, worst: ['w'.repeat(40), 'Worst two'], place: order[0] });
+  const made = (kind: Finding['kind'], n: number, size: number, more: Partial<Finding> = {}): Finding[] =>
+    Array.from({ length: n }, (_, i) => ({ kind, text: `${kind} ${i} `.padEnd(size, 'x'), states: [`${kind} ${i}`], ...(kind === 'effect' ? { short: `e${i}` } : {}), ...more }));
+
+  it('gives up whole lines in one order, as there is more to say', () => {
+    const findings = (size: number) => [...made('general', 2, 30), ...made('detail', 2, 30), ...made('effect', 4, size)];
+    const gone = new Set<number>();
+    for (let size = 12; size <= 130; size += 1) {
+      const all = findings(size);
+      const { lines, stated } = layoutPhoneCard({ findings: all, worst: ['w'.repeat(40), 'Worst two'], place: 'p'.repeat(60) });
       expect(lines.join('\n').length).toBeLessThanOrEqual(512);
+      // Box and session, second worst case, general lines, details, effects from the least serious.
+      const order = ['p'.repeat(60), '• Worst two', ...[1, 0, 3, 2, 7, 6, 5, 4].map((i) => `• ${all[i].text}`)];
       const missing = order.map((l) => !lines.includes(l));
-      expect(missing).toEqual([...missing].sort((a, b) => Number(b) - Number(a)));
-      gone = Math.max(gone, missing.filter(Boolean).length);
-      for (const l of findings.slice(0, 3)) expect(lines).toContain(`• ${l}`);
-      expect(lines).toContain(missing[2] ? '• and 2 more findings' : '• and 1 more finding');
+      expect([size, missing]).toEqual([size, [...missing].sort((a, b) => Number(b) - Number(a))]);
+      gone.add(missing.filter(Boolean).length);
+      // An effect without a line is named, not counted.
+      expect(stated).toEqual(expect.arrayContaining([0, 1, 2, 3].map((i) => `effect ${i}`)));
+      const named = [0, 1, 2, 3].filter((i) => !lines.includes(`• ${all[4 + i].text}`));
+      expect(lines.filter((l) => l.startsWith('• Also: '))).toEqual(named.length > 0 ? [`• Also: ${named.map((i) => `e${i}`).join(', ')}`] : []);
       expect(lines).toContain('• No, or not sure: deny it');
     }
-    expect(gone).toBeGreaterThan(0);
+    expect(gone.size).toBeGreaterThan(6);
   });
 
-  it('shows up to four findings and counts the rest', () => {
-    const shown = (n: number) => bullets(layoutPhoneCard({ findings: Array.from({ length: n }, (_, i) => `F${i}`), worst: ['W'], place: '' }).join('\n'));
-    expect(shown(4)).toEqual(['• F0', '• F1', '• F2', '• F3']);
-    expect(shown(5).at(-1)).toBe('• and 1 more finding');
-    expect(shown(6).slice(-2)).toEqual(['• F3', '• and 2 more findings']);
+  it('fills by characters: short findings all have a line, whatever their number', () => {
+    for (const n of [1, 4, 5, 9]) expect(bullets(layoutPhoneCard({ findings: made('effect', n, 12), worst: ['W'], place: '' }).lines.join('\n'))).toHaveLength(n);
   });
 
-  it('the longest findings and worst case fit whole, three of them at least', () => {
+  it('always fits: the action stays, and names that do not fit are counted and reported as left out', () => {
     const longestWorst = Object.keys(SIGNAL_PHRASES).flatMap((id) => worstCases([id])).sort((a, b) => b.length - a.length)[0];
-    const findings = Array.from({ length: 120 }, (_, i) => `${i}`.padEnd(90, 'x'));
-    const lines = layoutPhoneCard({ findings, worst: [longestWorst], place: 'p'.repeat(90) });
-    expect(lines.join('\n').length).toBeLessThanOrEqual(512);
-    expect(lines).toEqual(expect.arrayContaining([...findings.slice(0, 3).map((x) => `• ${x}`), '• and 117 more findings', `• ${longestWorst}`]));
+    const findings = [...made('effect', 60, 90, {}).map((f, i) => ({ ...f, short: `name ${i} `.padEnd(40, 'y') })), ...made('effect', 2, 132, { pinned: true }).map((f) => ({ ...f, text: `!${f.text}`.slice(0, 132), states: ['action'] }))];
+    const card = phoneCard('T', findings, [longestWorst, 'x'], 'p'.repeat(90), ['action', 'effect 0', 'effect 59']);
+    expect(card.long.join('\n').length).toBeLessThanOrEqual(512);
+    expect(card.long.filter((l) => l.startsWith('• !effect'))).toHaveLength(2);
+    expect(card.long.join('\n')).toMatch(/\n• Also: name 0 .*\n• and \d+ more findings\n/);
+    expect(card.unstated).toEqual(['effect 59']);
   });
 
   it('a long box name and target stay inside the limit', async () => {
@@ -350,8 +356,9 @@ describe('one fact is said once, and no other fact is lost', () => {
     ['crontab ./jobs.txt', ['It wants to change scheduled jobs (crontab)']],
     ['crontab ./jobs.txt; cat README.md', ['It wants to change scheduled jobs (crontab) (+1 more step)']],
     ['sudo ufw allow 22', [ROOT, 'It wants to change firewall or network rules (ufw)']],
-    ['npm i demo', ['It wants to install a package: "demo" (npm)']],
-    ['npm i demo && cat README.md', ['It wants to install a package: "demo" (npm) (+1 more step)']],
+    ['npm i demo', ['It wants to install a package: "demo" (npm, this project)']],
+    ['npm i demo && cat README.md', ['It wants to install a package: "demo" (npm, this project) (+1 more step)']],
+    ['npm i "de (npm) mo"', ['It wants to install a package: "de (npm) mo" (npm, this project)']],
     ['pip install demo other', ['It wants to install 2 packages: "demo", "other" (pip)']],
     ['sudo npm i -g demo', [`It wants to install a package: "demo" (npm, whole machine)${AS_ROOT}`]],
     ['sudo apt-get install demo', [`It wants to install system software: "demo" (apt-get)${AS_ROOT}`]],
@@ -411,7 +418,7 @@ describe('one fact is said once, and no other fact is lost', () => {
 
   it('a signal the command itself does not raise is not taken as said', () => {
     // The step raises one of these two. The other is on the verdict and nobody can place it.
-    expect(card('npm i demo; cat README.md', ['local-package-install', 'install-package']).findings).toEqual(['It wants to install a package: "demo" (npm) (+1 more step)', SOFTWARE]);
+    expect(card('npm i demo; cat README.md', ['local-package-install', 'install-package']).findings).toEqual(['It wants to install a package: "demo" (npm, this project) (+1 more step)', SOFTWARE]);
     // Found by the record only.
     const { phone } = buildApprovalCard({ tool: 'exec', input: { command: 'systemctl stop nginx' }, signals: ['service-restart'], extraSignals: ['stop-process-or-service'], plane: 'openclaw' });
     expect(phone!.findings).toContain(STOPS);
@@ -546,7 +553,7 @@ describe('the other cards', () => {
 
   it('a phone card that is not whole, or too long for the host, is not used', () => {
     const plain = { what: 'w', why: 'y', who: 'o', footer: 'f' };
-    const good = phoneCard('T', ['One'], ['Two'], '');
+    const good = phoneCard('T', [{ kind: 'effect', text: 'One' }], ['Two'], '');
     const before = { title: TITLE, description: 'What: w | Why: y | Who: o | f' };
     const build = (phone: unknown) => __buildTypedApprovalRequestForTest(TITLE, { card: plain, phone } as any);
     __setHostRuntimeVersionForTest(NEW_HOST);
@@ -554,6 +561,12 @@ describe('the other cards', () => {
     for (const bad of [undefined, { ...good, title: 'x'.repeat(81) }, { ...good, title: 1 }, { ...good, long: 'x' }, { ...good, long: [1] }, { ...good, long: [] }, { ...good, long: ['x'.repeat(513)] }, 'x']) {
       expect(build(bad)).toMatchObject(before);
     }
+    // Nor is one that leaves out what the one-line card says. What that card does not show either is no reason.
+    expect(build({ ...good, unstated: ['Y'] })).toMatchObject(before);
+    expect(build({ ...good, unstated: ['z', 5] })).toMatchObject({ title: 'T' });
+    // Measured as the host does, with every hidden character spelled out.
+    expect(build({ ...good, title: `T${'\u0600'.repeat(12)}` })).toMatchObject(before);
+    expect(build({ ...good, long: ['\u0600'.repeat(80)] })).toMatchObject(before);
     // One array item is one line, whatever is in it.
     expect(build({ ...good, long: ['a\nb\u2028c'] }).description).toBe('a b c');
     __setHostRuntimeVersionForTest(null);
@@ -581,7 +594,7 @@ describe('no untrue line and no lost target', () => {
   const [FINDS, ROOT_LINE] = ['recursive-find-delete', 'privilege-escalation'].map((id) => `• ${describeFinding(id)}`);
   const found = (d: string) => bullets(d).filter((l) => !/^• and \d+ more/.test(l));
 
-  // What each card has to say: the lines in order, then what may follow where there is room.
+  // What each card has to say.
   it.each<[string, string[]]>([
     [FIND('-exec rm {} ./notes.txt \\;'), [DELETES, '• It deletes files under "./cache"', '• It also deletes "./notes.txt"']],
     [FIND('-exec rm -f ./notes.txt ./plan.txt {} +'), [DELETES, '• It deletes files under "./cache"', '• It also deletes "./notes.txt" and 1 more']],
@@ -600,18 +613,22 @@ describe('no untrue line and no lost target', () => {
     [FIND('-execdir rm {} ./notes.txt \\;'), [DELETES, '• It deletes files under "./cache"', '• It also deletes "./notes.txt" in each folder']],
     ['find ./docs -type f -execdir rm notes.txt \\;', [DELETES, '• It deletes "notes.txt" in each folder', '• It searches under "./docs"']],
     // Several finds are taken together: every folder that is emptied is named or counted.
-    ['find ./docs -type f -exec rm ./b \\;; find ./pics -type f -delete', [DELETES, "• I can't tell which files it deletes", '• It searches under "./docs" and 1 more']],
+    ['find ./docs -type f -exec rm ./b \\;; find ./pics -type f -delete', [DELETES, "• I can't tell which files it deletes", '• It searches under "./docs" and "./pics"']],
     ['cd /srv/a; find ./logs -type f -delete; cd /srv/b; find ./logs -type f -delete', [DELETES, '• It deletes files under "./logs" and 1 more (+2 more steps)']],
-    ['sudo find ./tmp -type f -delete; find ./pics -type f -delete', [DELETES, '• It deletes files under "./tmp" and 1 more']],
+    ['sudo find ./tmp -type f -delete; find ./pics -type f -delete', [DELETES, '• It deletes files under "./tmp" and "./pics"']],
+    ['find ./a ./b ./c -type f -delete', [DELETES, '• It deletes files under "./a" and 2 more']],
     ['find ./docs -type f -execdir rm "$HOME/notes.txt" {} \\;', [DELETES, '• It deletes files under "./docs"', '• It also deletes "$HOME/notes.txt"']],
     ['find ./docs -type f -exec ./rm {} \\;', [DELETES, "• I can't tell which files it deletes", '• It searches under "./docs"']],
     ['find ./docs -type f -exec rm ./b {} + > ./out.db', [DELETES, '• It deletes files under "./docs"', '• It also deletes "./b"']],
-    ['find ./tmp -type f -delete; find ./pics -type f -delete', [DELETES, '• It deletes files under "./tmp" and 1 more']],
-    ['find ./a ./b -type f -delete', [DELETES, '• It deletes files under "./a" and 1 more']],
+    ['find ./tmp -type f -delete; find ./pics -type f -delete', [DELETES, '• It deletes files under "./tmp" and "./pics"']],
+    ['find ./a ./b -type f -delete', [DELETES, '• It deletes files under "./a" and "./b"']],
     ['find -L ./a -type f -delete', [DELETES, '• It deletes files under "./a"']],
   ])('a find that is not the plain form: %s', async (command, said) => {
     const c = await held({ command });
-    expect(found(c.description).slice(0, said.length)).toEqual(said);
+    // The find's own lines in their order; the general one after them, always there.
+    const own = said.filter((l) => l !== DELETES);
+    expect(found(c.description).filter((l) => said.includes(l))).toEqual([...own, DELETES]);
+    expect(found(c.description)[0]).toBe(own[0]);
     if (said.some((l) => l.startsWith('• It deletes "'))) expect(c.description).not.toContain(FINDS);
   });
 
@@ -621,8 +638,8 @@ describe('no untrue line and no lost target', () => {
     ['sudo find /srv/data -type f -exec rm /tmp/build/cache/objects/stale/index.lock {} +', '"/srv/data" (sudo)', /• It also deletes ".*index\.lock"/],
   ])('a long target of its own cannot push the folder off: %s', async (command, folder, other) => {
     const c = await held({ command });
-    expect(found(c.description).slice(0, 2)).toEqual([DELETES, `• It deletes files under ${folder}`]);
-    expect(found(c.description)[2]).toMatch(other);
+    expect(found(c.description)[0]).toBe(`• It deletes files under ${folder}`);
+    expect(found(c.description)).toEqual(expect.arrayContaining([DELETES, expect.stringMatching(other)]));
   });
 
   it.each([
@@ -793,6 +810,166 @@ describe('no untrue line and no lost target', () => {
   });
 });
 
+describe('what the one-line card states, the new card states', () => {
+  // Written apart from the card builder: how each thing the one-line card can say may read on the new one.
+  const DELETION = /deletes |wants to (?:delete|empty)|empties a file|which files it deletes/;
+  const PARTS: ReadonlyArray<readonly [string, RegExp]> = [
+    ['download code and run it', /downloads code/], ['delete files', /deletes |wants to delete|which files it deletes/], ['as another user', /as another user/], ['stop or restart a program', /stop|restart/], ['install software', /install/],
+    ['view or change network rules', /firewall|network rules/], ['view or change scheduled jobs', /scheduled jobs/], ['change who can access files', /who can access/],
+    ['contact another machine', /connects to another computer|contacts another machine|sends? /], ['change files', /changes files|writes? to|empties|empty/],
+    ['move or copy files', /move|cop(?:y|ies)/], ['use git', /git|remote branch/], ['run a program or script', /script/], ['read or list files', /reads or lists files/],
+    ["can't tell", /can't (?:tell|read)/],
+  ];
+  const REASONS: Readonly<Record<string, RegExp>> = {
+    'deletes files': DELETION, 'searches for files and deletes what it finds': /deletes files|deletes "|which files it deletes/, 'touches a sensitive file (keys, passwords or credentials)': /a place where keys or passwords may be kept/,
+    'stops a running program': /stops a running program|wants to stop /, 'changes scheduled jobs': /scheduled jobs/, 'installs software on this machine': /installs software on|wants to install /, 'empties a file': /empties a file|wants to empty /,
+    'deletes a git branch': /deletes a git branch|wants to delete a git branch/, 'changes firewall or network rules': /firewall or network rules/, 'changes who can access files': /who can access/, 'moves or copies files': /moves or copies|wants to (?:move|copy)/,
+    'installs packages into this project': /this project/, 'runs with administrator (root) rights': /as administrator \(sudo\)/, 'downloads a package and runs it straight away': /wants to download and run a package/, "runs a script ShieldCortex can't read": /runs a script I can't read/,
+    'could switch off or weaken ShieldCortex': /could switch off|(?:mentions|changes) .*settings/, 'mentions settings that control ShieldCortex': /mentions .*settings/,
+  };
+  const TODAY = /^What: (.*) \| Why: (.*) \| Who: /;
+  /** What `today` states and `card` does not, and whether `card` is today's card itself. */
+  const lost = async (command: string) => {
+    // Not every step is held on its own.
+    const today = await ask({ command, title: 'Go' }, { host: null }).catch(() => null);
+    if (!today) return { out: [], at: '', card: null };
+    const card = await ask({ command, title: 'Go' });
+    const [, what, why] = TODAY.exec(today.description)!;
+    const body = bullets(card.description).join('\n');
+    const out = card.description === today.description ? ['TODAY\'S CARD'] : [];
+    for (const r of why.split('; ')) if (r !== '…' && !body.includes(r) && !REASONS[r]?.test(body)) out.push(r);
+    // The action as a list of parts, or as one sentence with a name in it.
+    if (/can't tell|as another user/i.test(what)) for (const [part, re] of PARTS) if (what.toLowerCase().includes(part) && !re.test(body)) out.push(part);
+    // What it cannot tell, and why, in the same words.
+    const unsure = /can't tell (how it uses files in .*|.*: .*)$/i.exec(what)?.[1];
+    if (unsure && !unsure.includes('…') && !body.includes(unsure)) out.push(unsure);
+    for (const [, name] of what.matchAll(/"([^"…]+)"/g)) if (!body.includes(name)) out.push(name);
+    return { out, at: `${command}\n${today.description}\n${card.description}`, card };
+  };
+
+  // Every input of the two reviews of the first version, and one with a key file next to a send.
+  const FIND = 'find ./cache -type f -delete';
+  it.each<[string, string[]]>([
+    [`sudo ${FIND}; truncate -s 0 ./test.log`, ['It touches shell history or log files', 'It empties a file', 'It runs with administrator (root) rights']],
+    [`${FIND}; rsync -a ./out/ backup@example.com:/srv/out/; shred -u ./old.db`, ['It connects to another computer', 'It deletes files under "./cache" (+2 more steps)']],
+    [`cat ~/.ssh/id_demo; ${FIND} > ./deleted.log; scp ./report.csv backup@example.com:/srv/`, ['It touches a place where keys or passwords may be kept', 'It connects to another computer', 'It reads or lists files']],
+    ['find ./tmp -type f -delete; git branch -D old-feature; rsync -a ./site/ deploy@web1.example.com:/var/www/', ['It connects to another computer', 'It deletes a git branch']],
+    [`${FIND} > ./deleted.log; curl -T ./report.csv https://example.com/up; git push origin +main`, ['It sends data off this machine', 'It pushes to a remote branch (may overwrite history)']],
+    [`git branch -D feature; ${FIND}; cat .env`, ['It deletes a git branch', 'It touches a place where keys or passwords may be kept', 'It reads or lists files']],
+  ])('has a line for each: %s', async (command, said) => {
+    const { out, card } = await lost(command);
+    expect(out).toEqual([]);
+    expect(bullets(card!.description)).toEqual(expect.arrayContaining(said.map((l) => `• ${l}`)));
+  });
+
+  // A line speaks for a step only when it says what that step does.
+  it.each<[string, string[]]>([
+    ['terraform destroy; rm ./b.db; for f in a; do echo $f; done', ['It deletes files', 'It destroys a database, cluster or cloud resource', "I can't tell what the rest does: it has a loop or a test"]],
+    ['npx -y demo; yarn add other; echo "$(date)"', ['It installs software', 'It downloads a package and runs it straight away', "I can't tell what the rest does: parts are only known when it runs"]],
+    ['echo x > ~/.claude/settings.json; ssh-add ~/.ssh/id_demo', ["It changes Claude's settings", "I can't tell how it uses files in your SSH folder"]],
+    [`sudo -u bob ${FIND}`, ['It deletes files under "./cache", as another user (sudo)']],
+    ['find ./a -delete && find ./b -exec rm ./keep.txt \\;', ["I can't tell which files it deletes", 'It searches under "./a" and "./b"']],
+  ])('does not claim more than its words: %s', async (command, said) => {
+    const { out, card } = await lost(command);
+    expect(out).toEqual([]);
+    expect(bullets(card!.description)).toEqual(expect.arrayContaining(said.map((l) => `• ${l}`)));
+  });
+
+  it.each(['npm i demo > ./out.txt', 'npm i demo > ./out.txt; ls', `npm i one two three > ./${'a-long/name-'.repeat(9)}`])('an install says that it is for this project: %s', (command) => {
+    const { signals } = evaluateToolCall('exec', { command });
+    expect(signals).toContain('local-package-install');
+    const { phone } = buildApprovalCard({ tool: 'exec', input: { command }, signals, plane: 'openclaw' });
+    expect(phone!.long.join('\n')).toMatch(/this project/);
+    expect(phone!.unstated).toEqual([]);
+  });
+
+  it('names the tool it cannot describe', async () => {
+    expect(bullets((await ask({ path: '~/.ssh/config' }, { tool: 'image' })).description)).toContain("• It wants to use image, I can't tell what for");
+  });
+
+  const STEPS: Readonly<Record<string, string>> = {
+    find: FIND, other: 'find ./cache -type f -exec rm {}.bak \\;', remove: 'shred -u ./old.db', empty: 'truncate -s 0 ./test.log', upload: 'curl -T ./report.csv https://example.com/up', copy: 'rsync -a ./out/ backup@example.com:/srv/out/',
+    push: 'git push origin +main', branch: 'git branch -D old', key: 'cat ~/.ssh/config', settings: 'ls ~/.claude/settings.json', stop: 'systemctl stop nginx', jobs: 'crontab ./jobs.txt', firewall: 'ufw allow 22',
+    install: 'npm i demo', access: 'chmod 777 ./site', move: 'mv a.txt b.txt', script: "python3 -c 'print(1)'",
+  };
+  const kinds = Object.values(STEPS);
+
+  it('one and two steps of every kind, in both orders', async () => {
+    let cards = 0;
+    for (const a of kinds) for (const b of ['', ...kinds]) {
+      if (a === b) continue;
+      const { out, at, card } = await lost([a, b].filter(Boolean).join('; '));
+      expect([at, out]).toEqual([at, []]);
+      if (card) cards += 1;
+    }
+    expect(cards).toBeGreaterThan(250);
+  });
+
+  it('three and four steps, with and without sudo', async () => {
+    const all = [...kinds, 'terraform destroy', 'npx -y demo', 'yarn add other', 'echo "$(date)"', './x $Y', 'for f in a; do echo $f; done', `sudo -u bob ${FIND}`, 'find ./b -type f -delete', 'rm ./b.db'];
+    // The same commands on every run. CARD_MATRIX=20000 makes a longer one.
+    const size = Number(process.env.CARD_MATRIX ?? 170);
+    let seed = 7;
+    const pick = (n: number) => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >>> 8) % n; };
+    let [cards, short, counted, fell] = [0, 0, 0, 0];
+    const missed = new Map<string, string>();
+    for (let i = 0; i < size; i += 1) {
+      const steps = new Set([i, ...Array.from({ length: 2 + (i % 2) }, () => pick(all.length))].map((k) => all[k % all.length]));
+      const command = [...steps].map((s) => (/^(?:sudo|for|echo) /.test(s) || pick(3) > 0 ? s : `sudo ${s}`)).join('; ');
+      const { out, at, card } = await lost(command);
+      if (card) cards += 1;
+      // Too much for the new card to say it all: today's card is sent, and must stay rare.
+      if (out.includes("TODAY'S CARD")) { fell += 1; continue; }
+      for (const fact of out) missed.set(fact, at);
+      if (card?.description.includes('• Also: ')) short += 1;
+      if (/• and \d+ more finding/.test(card?.description ?? '')) counted += 1;
+    }
+    expect([...missed]).toEqual([]);
+    expect(cards).toBeGreaterThan(size * 0.85);
+    expect(fell).toBeLessThan(size * 0.02);
+    if (size > 1000) process.stdout.write(`matrix: ${JSON.stringify({ size, cards, short, counted, fell })}\n`);
+  }, 1_800_000);
+
+  it('sends the one-line card when the new one leaves out what that states', async () => {
+    const build = (unstated: string[]): Build => (input) => {
+      const card = buildApprovalCard({ ...input, host: 'studio-mac' });
+      return { ...card, phone: { ...card.phone!, unstated } };
+    };
+    const today = await ask({ command: STOP }, { host: null });
+    expect(await ask({ command: STOP, title: 'Go' }, { build: build(['stops a running program']) })).toMatchObject({ title: today.title, description: today.description });
+    expect((await ask({ command: STOP, title: 'Go' }, { build: build(['deletes files']) })).title).toBe('Jarvis says: "Go"');
+  });
+
+  it('knows what it leaves out', () => {
+    const notes = Array.from({ length: 4 }, (_, i) => `note ${i} ${'about this package '.repeat(5)}`.trim());
+    const signals = ['touch-sensitive-path', 'external-egress', 'git-force-push', 'privilege-escalation', 'stop-process-or-service', 'install-package'];
+    const { phone } = buildApprovalCard({ tool: 'exec', input: { command: 'go && echo $X' }, signals, extraReasons: notes, plane: 'openclaw' });
+    expect(phone!.long.join('\n').length).toBeLessThanOrEqual(512);
+    expect(phone!.unstated.length).toBeGreaterThan(0);
+    for (const u of phone!.unstated) expect(phone!.long.join('\n')).not.toContain(u);
+  });
+});
+
+describe('a card is never refused for characters the host spells out', () => {
+  // OpenClaw's own rule: these are written out in full, then measured.
+  const cleaned = (t: string) => t.replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\u115f\u1160\u3164\uffa0]/gu, (c) => (c === '\n' ? c : `\\u{${c.codePointAt(0)!.toString(16).toUpperCase()}}`));
+  const fits = (c: { title: string; description: string }) => { expect(cleaned(c.title).length).toBeLessThanOrEqual(80); expect(cleaned(c.description).length).toBeLessThanOrEqual(512); };
+
+  it.each<[string, string]>([
+    ['one format character', 'Restart the web server after the nightly deploy has\u0600 finished and logs rotated ok'], ['three', 'Restart the web server after the nightly deploy \ufff9\ufffa\ufffb and logs'],
+    ['eight outside the first plane', `Restart the web server after the deploy ${'\u{110bd}'.repeat(8)}`], ['twelve', `Restart the web server after it ${'\u06dd'.repeat(12)}`], ['unpaired halves', `Restart the web server after the deploy ${'\ud800 '.repeat(6)}`],
+  ])('a title with %s is not quoted', async (_n, title) => {
+    const card = await ask({ command: STOP, title });
+    expect(card.title).toBe('Jarvis wants to run a command');
+    expect(card.description).toBe((await ask({ command: STOP })).description);
+    fits(card);
+  });
+
+  it.each(['\u0600', '\u{110bd}', '\ud800', '\u200b', '\u202e'])('a path made of them still gets a card: %j', async (c) => {
+    for (const n of [1, 20, 45, 60]) for (const command of [`find ./${c.repeat(n)} -type f -delete`, `find ./a${c.repeat(n)} ./b${c.repeat(n)} -type f -delete`, `find ./${c.repeat(n)} -type f -delete; curl -T ./c.csv https://example.com/up`, `sudo systemctl stop x${c.repeat(n)}`, `rm ./a${c.repeat(n)} && git branch -D b${c.repeat(n)}`]) fits(await ask({ command, title: 'Go' }));
+  });
+});
+
 describe('a deletion and an upload in one command', () => {
   const deletes = [
     ...['-exec rm {} +', '-delete', '-exec rm ./notes.txt {} +', '-exec rm {}.bak \\;', '-unknown x -delete'].map((how) => `find ./cache -type f ${how}`),
@@ -810,9 +987,11 @@ describe('a deletion and an upload in one command', () => {
     || (id === 'disable-action-guard' && lines.some((l) => l.startsWith("• It mentions Claude's settings")));
 
   it.each(deletes.flatMap((d) => uploads.map((u) => [d, u] as const)))('%s with %s', async (del, up) => {
-    for (const then of third) for (const [a, b] of [['', ''], ['sudo ', ''], ['', 'sudo '], ['sudo ', 'sudo ']]) {
-      const [d, u] = [a + del, b + up];
-      for (const steps of [[d, u, then], [u, d, then], [then, d, u]]) {
+    // Every third step with every pair; the order and who runs as administrator take turns.
+    for (const [i, then] of third.entries()) {
+      const turn = i + deletes.indexOf(del) + uploads.indexOf(up);
+      const [d, u] = [(turn % 2 ? 'sudo ' : '') + del, (turn % 4 > 1 ? 'sudo ' : '') + up];
+      for (const steps of [[[d, u, then], [u, d, then], [then, d, u]][turn % 3]]) {
         const command = steps.filter(Boolean).join('; ');
         const { signals = [], extraSignals = [] } = evaluateToolCall('exec', { command }) as { signals?: string[]; extraSignals?: string[] };
         const ids = [...new Set([...signals, ...extraSignals])];

@@ -4922,20 +4922,29 @@ export function configuredAgentName(api: unknown, agentId: unknown, sessionId: u
   }
 }
 
+/** `text` as the host measures it: it spells out every control, format and
+ *  unpaired character first, and refuses a card that is over the limit then. */
+const asHostMeasures = (text: string): string =>
+  text.replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, (c) => (c === "\n" ? c : `\\u{${(c.codePointAt(0) ?? 0).toString(16)}}`));
+
 /** The phone card as the host gets it, line breaks kept, or null: this host
- *  does not take 512 characters, there is no such card, or it is not whole. The
- *  one-line card is sent then. Each line is flattened again. */
-function phoneCardText(detail: ApprovalPromptDetail | undefined): { title: string; description: string } | null {
+ *  does not take 512 characters, there is no such card, it is not whole, or the
+ *  one-line card (`plain`) states something that it does not. The one-line card
+ *  is sent then. Each line is flattened again. */
+function phoneCardText(detail: ApprovalPromptDetail | undefined, plain: string | null): { title: string; description: string } | null {
   const max = approvalDescriptionMax();
   const phone = detail?.phone;
   if (max !== 512 || !phone || typeof phone !== "object" || typeof phone.title !== "string") return null;
   const title = flattenPromptField(phone.title);
-  if (!title || title.length > 80) return null;
+  if (!title || asHostMeasures(title).length > 80) return null;
+  const today = truncateApprovalText(plain ?? "", 256);
+  const says = (fact: unknown): boolean => typeof fact === "string" && today.toLowerCase().includes(flattenPromptField(fact).toLowerCase());
+  if (Array.isArray(phone.unstated) && phone.unstated.some(says) && asHostMeasures(today).length <= max) return null;
   const lines = phone.long;
   if (!Array.isArray(lines) || lines.length === 0 || !lines.every((l) => typeof l === "string")) return null;
   // The warning sign ends in a character the flattener would spell out.
   const description = lines.map((l) => (l.startsWith("⚠️ ") ? `⚠️ ${flattenPromptField(l.slice(3))}` : flattenPromptField(l))).join("\n");
-  return description.trim() && description.length <= max ? { title, description } : null;
+  return description.trim() && asHostMeasures(description).length <= max ? { title, description } : null;
 }
 
 function buildTypedApprovalRequest(message: string, detail?: ApprovalPromptDetail): NonNullable<TypedBeforeToolCallResult["requireApproval"]> {
@@ -4949,8 +4958,8 @@ function buildTypedApprovalRequest(message: string, detail?: ApprovalPromptDetai
     .filter((line) => !/^\[(?:Approve|Allow[^\]]*|Deny)\]/i.test(line));
   const rawTitle = (lines[0] || "ShieldCortex approval required").replace(/^🛡️\s*/u, "");
   const detailLines = lines.slice(1);
-  const phone = phoneCardText(detail);
   const plainCard = plainCardDescription(detail);
+  const phone = phoneCardText(detail, plainCard);
   const withholdPayload = SECRET_EGRESS_PROMPT.test(message);
   const details = plainCard ?? ((
     withholdPayload
