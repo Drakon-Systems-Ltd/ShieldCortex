@@ -36,7 +36,7 @@ import { existsSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { redactCredentials, scanForCredentials } from '../credential-leak/index.js';
-import { CONNECTS, phoneCard, phoneTitle, signalSeverity, worstCases, type PhoneCard } from './approval-card-phone.js';
+import { CONNECTS, phoneCard, phoneTitle, safeAgentName, signalSeverity, worstCases, type PhoneCard } from './approval-card-phone.js';
 import { classifyFamily, evaluateToolCall, extractCommand, extractPath, extractUrl, normaliseToolName } from './tool-action-guard.js';
 
 /** What the card shows in place of a target that looks like a credential. */
@@ -3367,6 +3367,8 @@ export interface ApprovalCardInput extends ApprovalCardActionInput, ApprovalCard
   /** Rule names the guard found and keeps on its record only. They are on the WHY
    *  line behind the reasons of `signals`; the WHAT is chosen without them. */
   extraSignals?: readonly string[];
+  /** What the operator's own config calls this agent, for the phone card's title. */
+  agentName?: string;
 }
 
 /** Most vetting reasons shown, and the longest one (#889). */
@@ -3449,6 +3451,32 @@ const STEP_FINDINGS: ReadonlyArray<readonly [Category, string, SignalClass?]> = 
   ['move', 'It moves or copies files', 'move'], ['git', 'It uses git', 'git'], ['script', 'It runs a program or script', 'script'], ['read', 'It reads or lists files'],
 ];
 
+const ROOT_FINDING = describeFinding('privilege-escalation');
+const AS_ROOT = ', as administrator (sudo)';
+/** A WHAT that names the one thing a general finding is about. Anything else keeps the finding. */
+const STATED: ReadonlyArray<readonly [string, RegExp]> = [
+  ['stop-process-or-service', /^Stop (?:the service: |every program |a running program \(|running programs by name)/],
+  ['service-restart', /^Restart the service: /],
+];
+/** The WHAT is one step of several, or not all of it is known. */
+const PART_OF_IT = / \(\+\d+ more | and \d+ more\b|\(part of it is built|\(command too long/;
+
+/**
+ * The findings without the ones that say again what the WHAT line says (`what`
+ * is its text, `line` its bullet). Lines are given up from the end, so of two
+ * that share a fact, the one nearer the front is the one that keeps it.
+ */
+export function withoutRepeats(findings: readonly string[], what: string, line: (what: string) => string): string[] {
+  const stated = PART_OF_IT.test(what) ? [] : STATED.filter(([, re]) => re.test(what)).map(([id]) => describeFinding(id));
+  const kept = findings.filter((f) => !stated.includes(f));
+  const tail = CARD_TAIL_MARKERS.exec(what)?.[0] ?? '';
+  const [at, root] = [kept.indexOf(line(what)), kept.indexOf(ROOT_FINDING)];
+  if (!tail.includes(AS_ROOT) || root === -1 || at === -1) return kept;
+  if (root > at && kept[at].includes(AS_ROOT)) return kept.filter((f) => f !== ROOT_FINDING);
+  if (root < at) kept[at] = line(`${what.slice(0, what.length - tail.length)}${tail.replace(AS_ROOT, '')}`);
+  return kept;
+}
+
 /** What the call is, by the tool's own kind, for the title when there is no claim. */
 const WANTS: Readonly<Record<string, string>> = {
   exec: 'run a command', read: 'read files', write: 'change files', delete: 'delete something', network: 'use the internet', git: 'use git', memory: 'change its memory',
@@ -3509,7 +3537,8 @@ function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who:
   const parsed: string[] = [];
   const steps: string[] = [];
   // "It wants to", so that it never reads as something the reader is told to do.
-  if (described.confident) parsed.push(clipLine(`It wants to ${described.text.charAt(0).toLowerCase()}${described.text.slice(1)}`, MAX_FINDING_LEN));
+  const wantsTo = (what: string) => clipLine(`It wants to ${what.charAt(0).toLowerCase()}${what.slice(1)}`, MAX_FINDING_LEN);
+  if (described.confident) parsed.push(wantsTo(described.text));
   else if (!shell) parsed.push(exec ? 'I was not given the command' : "I can't tell what it does");
   else {
     if (!control) {
@@ -3529,11 +3558,15 @@ function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who:
   const connects = !several && steps.includes(CONNECTS) ? [CONNECTS] : [];
   // Two serious signals are both named before a plain "I can't tell".
   const first = several && !described.confident ? 2 : 1;
-  const findings = [...new Set([...named.slice(0, first).flat(), ...parsed, ...connects, ...named.slice(first).flat(), ...steps])];
+  const all = [...new Set([...named.slice(0, first).flat(), ...parsed, ...connects, ...named.slice(first).flat(), ...steps])];
 
-  const name = /^OpenClaw agent "([^"]+)"/.exec(who)?.[1];
+  const findings = described.confident ? withoutRepeats(all, described.text, wantsTo) : all;
+
+  const id = /^OpenClaw agent "([^"]+)"/.exec(who)?.[1];
   // `main` is the host's name for its only agent, not a name anyone gave it.
-  const agent = input.plane === 'claude-code' ? 'Claude Code' : name && name !== 'main' ? `${name.charAt(0).toUpperCase()}${name.slice(1)}` : 'The agent';
+  const byId = id && id !== 'main' ? `${id.charAt(0).toUpperCase()}${id.slice(1)}` : undefined;
+  const called = (raw: unknown) => safeAgentName(raw, flattenCardText, withholdSecretCardLine);
+  const agent = input.plane === 'claude-code' ? 'Claude Code' : called(input.agentName) ?? called(byId) ?? 'The agent';
   const title = phoneTitle({
     agent,
     wants: (exec || family !== 'exec' ? WANTS[family] : 'control a running command') ?? 'use a tool',

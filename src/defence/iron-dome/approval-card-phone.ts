@@ -83,6 +83,26 @@ function clipClaim(text: string, max: number): string {
   return `${(word > max / 2 ? cut.slice(0, word) : cut).trimEnd()}…`;
 }
 
+const MAX_NAME = 24;
+/** Words of the card itself, with the spaces and marks out. */
+const CARD_WORDS = /sh[i1l]e[l1i]dcortex|act[i1l][o0]nguard|worstcase|expectingthis|allow(?:it|once)|denyit/;
+
+/**
+ * A name for the title from the operator's own config, or null for one that is
+ * not usable: empty, secret-shaped, or reading like ShieldCortex or a part of
+ * the card. It is made inert like the claim, then held to what names are made of.
+ */
+export function safeAgentName(raw: unknown, flatten: ClaimInput['flatten'], gate: ClaimInput['gate']): string | null {
+  if (typeof raw !== 'string' || !raw.trim() || gate(raw) !== raw) return null;
+  const name = inertClaim(raw, flatten).replace(/[^\p{L}\p{M}\p{N} .'_\u2024-]/gu, ' ').replace(/\s+/g, ' ').trim();
+  if (!/\p{L}/u.test(name) || gate(name) !== name || gate(bare(name)) !== bare(name)) return null;
+  // Latin letters mixed with their Greek or Cyrillic twins spell a word that is not there.
+  if (/\p{Script=Latin}/u.test(name) && /[\p{Script=Cyrillic}\p{Script=Greek}]/u.test(name)) return null;
+  // Read as the eye does: hidden characters out, digits standing in for letters.
+  const word = raw.normalize('NFKD').toLowerCase().replace(/0/g, 'o').replace(/3/g, 'e').replace(/5/g, 's').replace(/[^\p{L}\p{N}]/gu, '');
+  return CARD_WORDS.test(word) ? null : clipClaim(name, MAX_NAME);
+}
+
 export interface ClaimInput {
   /** From the host, never from the tool input. */
   agent: string;
@@ -166,16 +186,20 @@ export const PHONE_ASK: readonly string[] = ['👉 Were you expecting this?', '�
 export const PHONE_ASK_SHORT: readonly string[] = ['👉 Expected? Allow once. Not sure? Deny'];
 /** A finding that is about where, so it reads best first when it is shown. */
 export const CONNECTS = 'It connects to another computer';
-const MAX_FINDINGS = 3;
+const MAX_FINDINGS = 4;
+/** How many of them a host that takes 256 characters is shown. */
+const MAX_FINDINGS_SHORT = 3;
 
 /** What is given up for room, one step at a time and always in this order:
- *  box and session, the second worst case, the third finding, the blank lines,
+ *  box and session, the second worst case, the fourth and third findings, the blank lines,
  *  the long question, the second finding. The first finding, the count of the
- *  others, the first worst case and what to press are on every card. */
+ *  others, the first worst case and what to press are on every card. The count
+ *  says "findings" where that costs no line. */
 const STEPS: ReadonlyArray<{ findings: number; worst: number; place?: true; blank?: true; ask?: true }> = [
   { findings: MAX_FINDINGS, worst: 2, place: true, blank: true, ask: true },
   { findings: MAX_FINDINGS, worst: 2, blank: true, ask: true },
   { findings: MAX_FINDINGS, worst: 1, blank: true, ask: true },
+  { findings: 3, worst: 1, blank: true, ask: true },
   { findings: 2, worst: 1, blank: true, ask: true },
   { findings: 2, worst: 1, ask: true },
   { findings: 2, worst: 1 },
@@ -187,16 +211,18 @@ const STEPS: ReadonlyArray<{ findings: number; worst: number; place?: true; blan
 export function layoutPhoneCard(card: Pick<PhoneCard, 'findings' | 'worst' | 'place'>, max: number, last?: string): string[] {
   let lines: string[] = [];
   for (const s of STEPS) {
-    const chosen = card.findings.slice(0, s.findings);
+    const chosen = card.findings.slice(0, max > PHONE_DESCRIPTION_MAX ? s.findings : Math.min(s.findings, MAX_FINDINGS_SHORT));
     const shown = chosen.includes(CONNECTS) ? [CONNECTS, ...chosen.filter((f) => f !== CONNECTS)] : chosen;
     const more = card.findings.length - shown.length;
     const gap = s.blank ? [''] : [];
     const tail = [...(s.place && card.place ? [card.place] : []), ...(last ? [last] : [])];
-    lines = [
-      PHONE_FOUND, ...shown.map((f) => `• ${f}`), ...(more > 0 ? [`• and ${more} more`] : []), ...gap,
+    const build = (counted: string): string[] => [
+      PHONE_FOUND, ...shown.map((f) => `• ${f}`), ...(more > 0 ? [`• and ${more} more${counted}`] : []), ...gap,
       PHONE_WORST, ...card.worst.slice(0, s.worst).map((w) => `• ${w}`), ...gap,
       ...(s.ask ? PHONE_ASK : PHONE_ASK_SHORT), ...(tail.length > 0 ? [...gap, ...tail] : []),
     ];
+    lines = build(more === 1 ? ' finding' : ' findings');
+    if (lines.join('\n').length > max) lines = build('');
     if (lines.join('\n').length <= max) return lines;
   }
   // Not reached by any card the builder makes (pinned by test): findings and worst cases are bounded.

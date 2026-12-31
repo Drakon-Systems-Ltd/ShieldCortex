@@ -4895,6 +4895,33 @@ export function approvalDescriptionMax(version: string | null = _hostRuntimeVers
   return m[4] ? 256 : 512;
 }
 
+/**
+ * What the operator's OpenClaw config calls this agent: `identity.name`, then
+ * `name`, of its own entry. Current hosts keep `agents.entries` by id, older
+ * ones an `agents.list`. A call with no agent id gets the entry marked
+ * `default`, or the only one. Read from the host's in-memory config on each
+ * card, so a rename shows at once and no disk is touched. Never from the call,
+ * nor from the workspace identity file, which the agent can write.
+ */
+export function configuredAgentName(api: unknown, agentId: unknown, sessionId: unknown): string | undefined {
+  try {
+    const host = api as { config?: unknown; runtime?: { config?: { current?: () => unknown } } };
+    const current = host.runtime?.config?.current;
+    const agents = ((typeof current === "function" ? current.call(host.runtime?.config) : host.config) as { agents?: Record<string, unknown> } | undefined)?.agents;
+    if (!agents || typeof agents !== "object") return undefined;
+    type Entry = { id?: unknown; name?: unknown; default?: unknown; identity?: { name?: unknown } };
+    const entries: Array<[string, Entry]> = agents.entries && typeof agents.entries === "object"
+      ? Object.entries(agents.entries as Record<string, Entry>)
+      : Array.isArray(agents.list) ? (agents.list as Entry[]).map((e) => [String(e?.id ?? ""), e]) : [];
+    const key = /^agent:([^:]+):/u.exec(typeof sessionId === "string" ? sessionId : "")?.[1];
+    const id = (typeof agentId === "string" && agentId.trim() ? agentId : key)?.trim().toLowerCase();
+    const entry = id ? entries.find(([k]) => k.trim().toLowerCase() === id) : entries.find(([, e]) => e?.default === true) ?? (entries.length === 1 ? entries[0] : undefined);
+    return [entry?.[1]?.identity?.name, entry?.[1]?.name].find((n): n is string => typeof n === "string" && n.trim() !== "");
+  } catch {
+    return undefined;
+  }
+}
+
 /** The phone card as the host gets it, line breaks kept, or null when there is
  *  none or it is not one this host would take. Each line is flattened again. */
 function phoneCardText(detail: ApprovalPromptDetail | undefined): { title: string; description: string } | null {
@@ -5450,7 +5477,10 @@ export default {
           // same runtime seam. Absent on an older dist: the card keeps its
           // previous layout.
           buildApprovalCard: typeof (defenceMod as any)?.buildApprovalCard === 'function'
-            ? (input) => (defenceMod as any).buildApprovalCard(input)
+            ? (input) => {
+                const agentName = configuredAgentName(api, input.agentId, input.sessionId);
+                return (defenceMod as any).buildApprovalCard({ ...input, ...(agentName ? { agentName } : {}) });
+              }
             : undefined,
           // #233: the read side of conversation taint. Returns null for a clean
           // or unknown session, so the guard behaves exactly as before unless a

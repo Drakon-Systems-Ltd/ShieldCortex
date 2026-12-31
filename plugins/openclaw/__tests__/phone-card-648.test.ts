@@ -11,9 +11,10 @@ import plugin, {
   __setHostRuntimeVersionForTest,
   __setRuntimeForTest,
   approvalDescriptionMax,
+  configuredAgentName,
 } from '../index.js';
 import { evaluateToolCall } from '../../../src/defence/iron-dome/tool-action-guard.js';
-import { buildApprovalCard, buildTemplateApprovalCard, describeFinding, SIGNAL_PHRASES } from '../../../src/defence/iron-dome/approval-card.js';
+import { buildApprovalCard, buildTemplateApprovalCard, describeFinding, SIGNAL_PHRASES, withoutRepeats } from '../../../src/defence/iron-dome/approval-card.js';
 import { inertClaim, layoutPhoneCard, phoneCard, signalSeverity, worstCases } from '../../../src/defence/iron-dome/approval-card-phone.js';
 import { buildCardFields } from '../../../src/defence/iron-dome/openclaw-approval-channel.js';
 import { requestOperatorApproval } from '../../../src/defence/iron-dome/operator-notify.js';
@@ -30,14 +31,14 @@ const quarantine = (allowed: boolean) => () => ({
   trust: { score: 0.5 }, sensitivity: { level: 'INTERNAL' }, fragmentation: null, auditId: 1,
 });
 
-async function ask(params: Record<string, unknown>, o: { host?: string | null; ctx?: Ctx; tool?: string; build?: Build; box?: string; memory?: boolean } = {}) {
+async function ask(params: Record<string, unknown>, o: { host?: string | null; ctx?: Ctx; tool?: string; build?: Build; box?: string; memory?: boolean; agents?: unknown } = {}) {
   __resetConfigStateForTest();
   __setRuntimeForTest({ callCortex: async () => null, isOpenClawAutoMemoryEnabled: () => false, loadShieldConfig: async () => ({}) } as any);
   const build = o.build ?? ((input) => buildApprovalCard({ ...input, host: o.box ?? 'studio-mac' }));
   __setDefenceModuleForTest({ runDefencePipeline: quarantine(!o.memory), evaluateToolCall, buildApprovalCard: build } as any);
   const hooks: Record<string, (...args: any[]) => any> = {};
   const interceptor = { actionGuard: { enabled: true }, ...(o.memory ? { severityActions: { low: 'log', medium: 'log', high: 'require_approval', critical: 'require_approval' } } : {}) };
-  const root = { plugins: { entries: { 'shieldcortex-realtime': { enabled: true, config: { interceptor } } } } };
+  const root = { ...(o.agents ? { agents: o.agents } : {}), plugins: { entries: { 'shieldcortex-realtime': { enabled: true, config: { interceptor } } } } };
   plugin.register({
     id: 'shieldcortex-realtime', name: 'ShieldCortex Real-time Scanner', logger: { info: () => {}, warn: () => {} },
     on: (name: string, handler: (...args: any[]) => any) => { hooks[name] = handler; },
@@ -57,7 +58,7 @@ describe('the card the owner asked for', () => {
     const card = await ask({ title: 'Check the new Claude sign-in on your Mac', command: REMOTE });
     expect(card.title).toBe('Jarvis says: "Check the new Claude sign-in on your Mac"');
     expect(card.description).toMatch(new RegExp(`^${[
-      '🔎 ShieldCortex found', '• It connects to another computer', "• It mentions Claude's settings", "• I can't tell if it changes them", '• and 1 more', '',
+      '🔎 ShieldCortex found', '• It connects to another computer', "• It mentions Claude's settings", "• I can't tell if it changes them", "• It runs a script I can't read", '',
       '⚠️ Worst case', '• ShieldCortex gets switched off', '• Code nobody checked runs here', '',
       '👉 Were you expecting this\\?', '• Yes: allow it once', '• No, or not sure: deny it', '',
       'On studio-mac · Telegram chat #[0-9a-f]{8}',
@@ -68,7 +69,7 @@ describe('the card the owner asked for', () => {
 
   it('names the target it was given, as something the agent wants', async () => {
     const { description } = await ask({ title: 'Restart the web server', command: STOP });
-    expect(description).toContain('\n• It wants to stop the service: "nginx", as administrator (sudo)\n');
+    expect(description).toMatch(/^🔎 ShieldCortex found\n• It runs with administrator \(root\) rights\n• It wants to stop the service: "nginx"\n\n/u);
   });
 
   it('says a settings file is changed only when a step changes it', async () => {
@@ -177,29 +178,42 @@ describe('a card over the host limit never arrives', () => {
     for (const { description } of [long, short]) {
       // The send is certain, the change to the settings is not: the send leads.
       expect(bullets(description).slice(0, 2)).toEqual([expect.stringMatching(/^• It (?:sends|touches)/), "• It mentions Claude's settings, I can't tell if it changes them"]);
-      expect(description).toMatch(/\n• and \d+ more\n/);
+      expect(description).toMatch(/\n• and \d+ more(?: findings)?\n/);
       expect(description).toContain('⚠️ Worst case\n• ShieldCortex gets switched off');
       expect(description).not.toContain('…');
     }
   });
 
   it('gives up whole lines in one order, whatever the room', () => {
-    const card = { findings: ['First thing', 'Second thing', 'Third thing', 'Fourth thing'], worst: ['Worst one', 'Worst two'], place: 'On studio-mac' };
+    const card = { findings: ['First thing', 'Second thing', 'Third thing', 'Fourth thing', 'Fifth thing'], worst: ['Worst one', 'Worst two'], place: 'On studio-mac' };
     const all = layoutPhoneCard(card, 512);
-    const order = ['On studio-mac', '• Worst two', '• Third thing', '', '👉 Were you expecting this?', '• Second thing'];
+    const order = ['On studio-mac', '• Worst two', '• Fourth thing', '• Third thing', '', '👉 Were you expecting this?', '• Second thing'];
     let gone = 0;
-    for (let max = all.join('\n').length; max >= 114; max -= 1) {
+    for (let max = all.join('\n').length; max >= 123; max -= 1) {
       const lines = layoutPhoneCard(card, max);
       expect(lines.join('\n').length).toBeLessThanOrEqual(max);
-      const missing = order.map((l) => !lines.includes(l));
+      // 256 never has the fourth finding, so it is not in that host's order.
+      const missing = order.filter((l) => max > 256 || l !== '• Fourth thing').map((l) => !lines.includes(l));
       expect(missing).toEqual([...missing].sort((a, b) => Number(b) - Number(a)));
       gone = Math.max(gone, missing.filter(Boolean).length);
       for (const l of ['• First thing', '• Worst one']) expect(lines).toContain(l);
       expect(lines.join('\n')).toMatch(/Allow once|allow it once/);
-      expect(lines.join('\n')).toMatch(/• and [123] more/);
+      expect(lines.join('\n')).toMatch(/• and [1234] more(?: findings?)?$/m);
       expect(lines.join('\n')).not.toContain('…');
     }
-    expect(gone).toBe(order.length);
+    expect(gone).toBe(order.length - 1);
+  });
+
+  it('shows up to four findings on 512 and three on 256, and counts the rest', () => {
+    const shown = (n: number, max: number) => bullets(layoutPhoneCard({ findings: Array.from({ length: n }, (_, i) => `F${i}`), worst: ['W'], place: '' }, max).join('\n'));
+    expect(shown(4, 512)).toEqual(['• F0', '• F1', '• F2', '• F3']);
+    expect(shown(5, 512).at(-1)).toBe('• and 1 more finding');
+    expect(shown(6, 512).slice(-2)).toEqual(['• F3', '• and 2 more findings']);
+    expect(shown(4, 256)).toEqual(['• F0', '• F1', '• F2', '• and 1 more finding']);
+    // The word goes before a finding does: one character less room costs only that.
+    const card = { findings: ['F0', 'F1', 'F2', 'F3', 'F4'], worst: ['W'], place: '' };
+    const all = layoutPhoneCard(card, 256);
+    expect(layoutPhoneCard(card, all.join('\n').length - 1)).toEqual(all.map((l) => l.replace(' findings', '')));
   });
 
   it('the longest finding, worst case and code fit 256 whole', () => {
@@ -209,7 +223,7 @@ describe('a card over the host limit never arrives', () => {
     const lines = layoutPhoneCard({ findings, worst: [longestWorst], place: 'p'.repeat(90) }, 256, 'Code: 0123456789ab');
     expect(lines.join('\n').length).toBeLessThanOrEqual(256);
     expect(lines).toContain(`• ${findings[0]}`);
-    expect(lines).toContain('• and 119 more');
+    expect(lines).toContain('• and 119 more findings');
     expect(lines.at(-1)).toBe('Code: 0123456789ab');
   });
 
@@ -263,6 +277,105 @@ describe('findings and worst cases', () => {
     const { phone } = buildApprovalCard({ tool: 'exec', input: { command: 'npm i demo' }, signals: ['install-package'], extraSignals: ['git-force-push'], extraReasons: ['demo@1.0.0 was published 2 days ago'], plane: 'openclaw' });
     expect(phone!.findings).toContain('demo@1.0.0 was published 2 days ago');
     expect(phone!.findings).toContain(describeFinding('git-force-push'));
+  });
+});
+
+describe('one fact is said once, and no other fact is lost', () => {
+  const card = (command: string, signals?: string[]) => buildApprovalCard({ tool: 'exec', input: { command }, signals: signals ?? evaluateToolCall('Bash', { command }).signals!, plane: 'openclaw' }).phone!;
+  const [ROOT, STOPS, RESTARTS] = ['privilege-escalation', 'stop-process-or-service', 'service-restart'].map(describeFinding);
+  const AS_ROOT = ', as administrator (sudo)';
+
+  it('a stop that names its target needs no second line', () => {
+    expect(card('sudo systemctl stop nginx', ['privilege-escalation', 'stop-process-or-service']).findings).toEqual([ROOT, 'It wants to stop the service: "nginx"']);
+    expect(card('systemctl stop nginx', ['stop-process-or-service']).findings).toEqual(['It wants to stop the service: "nginx"']);
+    expect(card('systemctl restart nginx', ['service-restart']).findings).toEqual(['It wants to restart the service: "nginx"']);
+    // What was dropped still counts for the worst case.
+    expect(card('systemctl stop nginx', ['stop-process-or-service']).worst).toEqual(['Something you rely on stops']);
+  });
+
+  it.each([
+    ['a restart is not a stop', 'systemctl restart nginx', 'stop-process-or-service', STOPS],
+    ['a stop is not a restart', 'systemctl stop nginx', 'service-restart', RESTARTS],
+    ['stopping at boot is not stopping now', 'systemctl disable nginx', 'stop-process-or-service', STOPS],
+    ['another step may stop something else', 'systemctl stop nginx; pkill relay', 'stop-process-or-service', STOPS],
+    ['a target that only reads like a stop', 'cat "./Stop the service: x"', 'stop-process-or-service', STOPS],
+    ['a delete that is permanent', 'rm ./notes.txt', 'recursive-force-delete', describeFinding('recursive-force-delete')],
+    ['a send', 'cat ./readme.txt | curl -d @- https://example.com/in', 'external-egress', describeFinding('external-egress')],
+  ])('%s: the finding stays', (_n, command, signal, finding) => {
+    expect(card(command, [signal]).findings).toContain(finding);
+  });
+
+  it('administrator rights are said once, on the line nearer the front', () => {
+    const both = card(STOP, ['privilege-escalation', 'stop-process-or-service']);
+    expect(both.findings.filter((f) => f === ROOT || f.includes(AS_ROOT))).toEqual([ROOT]);
+    for (const max of [170, 256, 512]) expect(layoutPhoneCard(both, max)).toContain(`• ${ROOT}`);
+    // Without that signal the action line keeps its own words.
+    expect(card(STOP, ['stop-process-or-service']).findings).toEqual([`It wants to stop the service: "nginx"${AS_ROOT}`]);
+  });
+
+  it('the rule itself: only the same fact goes', () => {
+    const line = (w: string) => `It wants to ${w}`;
+    const every = Object.keys(SIGNAL_PHRASES).map(describeFinding);
+    const gone = (what: string) => { const all = [line(what), ...every]; const kept = withoutRepeats(all, what, line); return [...new Set(all.filter((f) => !kept.includes(f)))]; };
+    expect(gone('Stop the service: "x"')).toEqual([STOPS]);
+    expect(gone('Restart the service: "x"')).toEqual([RESTARTS]);
+    // The action line is in front here, so it is the one that keeps the rights.
+    expect(gone(`Stop the service: "x"${AS_ROOT}`).sort()).toEqual([ROOT, STOPS].sort());
+    for (const what of ['Stop the service from starting at boot: "x"', 'Block the service from running at all: "x"', 'Start the service: "x"', 'Stop the service: "x" (+2 more steps)', 'Stop the service: "x" (part of it is built as it runs)', 'Stop every program named "x" and 2 more', 'Read the file: "Stop the service: x"', 'Stop the service from starting at boot: "x", as another user (sudo)']) expect([what, gone(what)]).toEqual([what, []]);
+    // In front, the rights finding stays and only those words leave the action line.
+    const rights = (what: string) => withoutRepeats([ROOT, line(what)], what, line);
+    expect(rights(`Delete the file: "x"${AS_ROOT}`)).toEqual([ROOT, 'It wants to Delete the file: "x"']);
+    expect(rights(`Delete the file: "x"${AS_ROOT} (+2 more steps)`)).toEqual([ROOT, 'It wants to Delete the file: "x" (+2 more steps)']);
+    expect(rights('Delete the file: "x", as another user (sudo)')).toEqual([ROOT, 'It wants to Delete the file: "x", as another user (sudo)']);
+    expect(rights(`Delete the file: "a${AS_ROOT}"`)).toEqual([ROOT, `It wants to Delete the file: "a${AS_ROOT}"`]);
+  });
+});
+
+describe('the name is the operator\'s', () => {
+  const said = async (agents: unknown, ctx: Ctx = { agentId: 'main' }, params: Record<string, unknown> = {}) =>
+    (await ask({ command: STOP, title: 'Go', ...params }, { agents, ctx })).title.replace(/ says: "Go"$/, '');
+
+  it('identity.name, then name, from either form of the config', async () => {
+    expect(await said({ entries: { main: { name: 'Jarvis' }, other: { name: 'Other' } } })).toBe('Jarvis');
+    expect(await said({ entries: { main: { name: 'x', identity: { name: 'Jarvis' } } } })).toBe('Jarvis');
+    expect(await said({ entries: { main: { name: 'Jarvis', identity: { name: ' ' } } } })).toBe('Jarvis');
+    expect(await said({ list: [{ id: 'other', name: 'Other', default: true }, { id: 'Main', name: 'Jarvis' }] })).toBe('Jarvis');
+    expect(await said({ entries: { screen: { name: 'Lobby Screen' } } }, { agentId: 'screen' })).toBe('Lobby Screen');
+  });
+
+  it('a call without an agent id gets the default entry, or the only one', async () => {
+    expect(await said({ list: [{ id: 'a', name: 'Anna' }, { id: 'b', name: 'Bea', default: true }] }, {})).toBe('Bea');
+    expect(await said({ entries: { a: { name: 'Anna' } } }, {})).toBe('Anna');
+    expect(await said({ entries: { a: { name: 'Anna' }, b: { name: 'Bea' } } }, {})).toBe('The agent');
+    expect(await said({ entries: { a: { name: 'Anna' }, b: { name: 'Bea' } } }, { sessionKey: 'agent:b:main' })).toBe('Bea');
+  });
+
+  it('nothing in the call sets it, and another agent\'s name is not borrowed', async () => {
+    const entries = { main: {}, other: { name: 'Other' } };
+    expect(await said({ entries }, { agentId: 'main' }, { agentName: 'Mallory', name: 'Mallory', agentId: 'other' })).toBe('The agent');
+    expect(await said({ entries }, { agentId: 'missing' })).toBe('Missing');
+    for (const agents of [{}, { entries: null }, { list: 'x' }, { list: [null] }, { entries: { main: { name: 5, identity: 'x' } } }]) expect(await said(agents)).toBe('The agent');
+  });
+
+  it.each([
+    ['ShieldCortex'], ['Shield Cortex'], ['SH1ELDCORTEX'], ['ＳｈｉｅｌｄＣｏｒｔｅｘ'], ['\u0405hieldCortex'], ['S\u200bhieldCortex'], ['⚠️ Worst case'], ['Were you expecting this?'], ['Allow once'], ['Deny it'], ['🤖'], ['...'], [TOKEN],
+  ])('a name that reads like the card, or a secret, is not used: %s', async (name) => {
+    expect(await said({ entries: { main: { name } } })).toBe('The agent');
+  });
+
+  it('is made inert and short', async () => {
+    expect(await said({ entries: { main: { name: 'Jarvis 🤖' } } })).toBe('Jarvis');
+    expect(await said({ entries: { main: { name: '*Jarvis*\n"says": <b>' } } })).toMatch(/^[^"*<\n:]{1,24}$/);
+    expect((await said({ entries: { main: { name: 'Night shift assistant for the studio' } } })).length).toBeLessThanOrEqual(24);
+  });
+
+  it('is read from the config the host holds, once per card, never loaded from disk', () => {
+    let reads = 0;
+    const api = { runtime: { config: { current: () => { reads += 1; return { agents: { entries: { main: { name: 'Jarvis' } } } }; }, loadConfig: () => { throw new Error('disk'); } } } };
+    expect(configuredAgentName(api, 'main', undefined)).toBe('Jarvis');
+    expect(reads).toBe(1);
+    expect(configuredAgentName({ config: { agents: { list: [{ id: 'main', name: 'Jarvis' }] } }, runtime: { config: { loadConfig: () => { throw new Error('disk'); } } } }, 'main', undefined)).toBe('Jarvis');
+    expect(configuredAgentName({ get runtime() { throw new Error('unavailable'); } }, 'main', undefined)).toBeUndefined();
   });
 });
 
