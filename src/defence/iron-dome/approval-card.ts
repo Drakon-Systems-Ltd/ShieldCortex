@@ -36,7 +36,7 @@ import { existsSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { redactCredentials, scanForCredentials } from '../credential-leak/index.js';
-import { CONNECTS, phoneCard, phoneTitle, safeAgentName, signalSeverity, worstCases, type PhoneCard } from './approval-card-phone.js';
+import { CONNECTS, layoutPhoneCard, phoneCard, PHONE_DESCRIPTION_MAX, PHONE_DESCRIPTION_MAX_LONG, phoneTitle, safeAgentName, signalSeverity, worstCases, type PhoneCard } from './approval-card-phone.js';
 import { classifyFamily, evaluateToolCall, extractCommand, extractPath, extractUrl, normaliseToolName } from './tool-action-guard.js';
 import { exactSpecialContractName } from './tool-input-schema.js';
 
@@ -1497,6 +1497,8 @@ interface Unwrapped {
   doubts: ShellDoubt[];
   /** A wrapper changed the working directory (`env -C`, `sudo -D`). */
   chdir: boolean;
+  /** `sudo -R`: every path is inside another root. */
+  rooted: boolean;
 }
 
 /** Strip env assignments and wrappers; returns the program and its arguments. */
@@ -1506,6 +1508,7 @@ function unwrap(seg: Segment): Unwrapped {
   const assigns: string[] = [];
   const doubts: ShellDoubt[] = [];
   let chdir = false;
+  let rooted = false;
   for (let guard = 0; w.length > 0 && guard < 32; guard += 1) {
     const head = w[0];
     if (ASSIGNMENT.test(head)) { assigns.push(w.shift() as string); continue; }
@@ -1522,11 +1525,12 @@ function unwrap(seg: Segment): Unwrapped {
       sudo = user === undefined || /^(?:root|#0)$/.test(user) ? 'admin' : 'user';
     }
     if (scan.values.some(([f]) => (name === 'env' && (f === '-C' || f === '--chdir')) || (name === 'sudo' && (f === '-D' || f === '--chdir')))) chdir = true;
+    if (name === 'sudo' && scan.values.some(([f]) => f === '-R' || f === '--chroot')) rooted = true;
     if (name === 'env') while (w.length > 0 && ASSIGNMENT.test(w[0])) assigns.push(w.shift() as string);
     if (name === 'timeout' && w.length > 0 && /^\d+(?:\.\d+)?[smhd]?$/.test(w[0])) w.shift();
   }
   const argv0 = w[0] ?? '';
-  return { prog: argv0 ? basename(argv0) : '', argv0, args: w.slice(1), sudo, assigns, doubts, chdir };
+  return { prog: argv0 ? basename(argv0) : '', argv0, args: w.slice(1), sudo, assigns, doubts, chdir, rooted };
 }
 
 // ── What puts a step outside the understood subset ──────────────────────────
@@ -2087,6 +2091,10 @@ interface Described {
   kind?: CardActionKind;
   /** The sentence does not name, or count, everything the step acts on. */
   partial?: boolean;
+  /** What a deleting `find` acts on, for the phone card's own lines. */
+  find?: FindDeletes;
+  /** The end of the sentence that says what its redirect writes. */
+  wrote?: string;
 }
 
 interface ShellContext {
@@ -2421,36 +2429,107 @@ interface Step {
   feed?: Step;
 }
 
-/** What a deleting `find` removes: the files it `found`, files `shaped` after
- *  their names (`{}.bak`), and the targets its own commands `fixed`. */
-function findDeletes(args: string[]): { deletes: boolean; found: boolean; shaped: boolean; fixed: string[]; inEach: boolean } {
-  const out = { deletes: args.includes('-delete'), found: args.includes('-delete'), shaped: false, fixed: [] as string[], inEach: false };
-  args.forEach((a, i) => {
-    const prog = basename(args[i + 1] ?? '');
-    if (!/^-(?:exec|ok)(?:dir)?$/.test(a) || !/^(?:rm|shred|unlink)$/.test(prog)) return;
-    const rest = args.slice(i + 2);
-    const end = rest.findIndex((w, k) => w === ';' || (w === '+' && rest[k - 1] === '{}'));
-    const targets = operands(prog, end === -1 ? rest : rest.slice(0, end));
-    const fixed = targets.filter((w) => !w.includes('{}'));
-    out.deletes = true;
-    out.fixed.push(...fixed);
-    if (targets.includes('{}') || targets.length === 0) out.found = true;
-    if (targets.some((w) => w !== '{}' && w.includes('{}'))) out.shaped = true;
-    if (fixed.length > 0 && a.endsWith('dir')) out.inEach = true;
-  });
-  return out;
+/** A deleting `find`, as its words say it. */
+interface FindDeletes {
+  /** The files it finds go: `-delete`, or a bare `{}`. */
+  found: boolean;
+  /** Where it looks. Empty when it names no folder. */
+  roots: string[];
+  /** Every other operand of its delete commands. */
+  others: string[];
+  /** All of `others` are taken in each folder it finds a file in (`-execdir`). */
+  inEach: boolean;
+  /** One folder, the files found there, and nothing else. */
+  plain: boolean;
+  /** A word of it is not known here, so what it deletes is not said. */
+  unclear: boolean;
 }
+
+const FIND_TESTS = new Set(sw('-name -iname -path -ipath -wholename -iwholename -regex -iregex -lname -ilname -type -xtype -size -mtime -mmin -atime -amin -ctime -cmin -newer -anewer -cnewer -maxdepth -mindepth -user -group -uid -gid -perm -links -inum -samefile -fstype -regextype -printf'));
+const FIND_WORDS = new Set(sw('-delete -print -print0 -ls -depth -xdev -mount -prune -quit -empty -true -false -o -or -a -and -not ! ( ) , -readable -writable -executable -nouser -nogroup -follow -daystart -noleaf -ignore_readdir_race -warn -nowarn'));
+const FIND_RUNS = /^-(?:exec|ok)(?:dir)?$/;
+const DELETE_PROGRAM = /^(?:rm|shred|unlink)$/;
+
+/** `null` for a `find` that deletes nothing. */
+function findDeletes(args: string[]): FindDeletes | null {
+  if (!args.some((a, i) => a === '-delete' || (FIND_RUNS.test(a) && DELETE_PROGRAM.test(basename(args[i + 1] ?? ''))))) return null;
+  let i = 0;
+  while (/^-(?:[HLP]|O\d)$/.test(args[i] ?? '')) i += 1;
+  const switches = i;
+  const roots: string[] = [];
+  while (i < args.length && !/^[-(!,]/.test(args[i])) { roots.push(args[i]); i += 1; }
+  if (args.includes('')) return { found: false, roots: roots.filter(Boolean), others: [], inEach: false, plain: false, unclear: true };
+  const others = new Set<string>();
+  let [found, elsewhere] = [false, false];
+  const unclear: FindDeletes = { found: false, roots, others: [], inEach: false, plain: false, unclear: true };
+  while (i < args.length) {
+    const a = args[i];
+    if (FIND_TESTS.has(a) || /^-newer[aBcm][aBcmt]$/.test(a)) {
+      if (args[i + 1] === undefined) return unclear;
+      i += 2;
+    } else if (FIND_WORDS.has(a)) {
+      if (a === '-delete') found = true;
+      i += 1;
+    } else if (FIND_RUNS.test(a)) {
+      const prog = basename(args[i + 1] ?? '');
+      const rest = args.slice(i + 2);
+      const end = rest.findIndex((w, k) => w === ';' || (w === '+' && rest[k - 1] === '{}'));
+      const call = parseArgs(prog, end === -1 ? [] : rest.slice(0, end));
+      if (!DELETE_PROGRAM.test(prog) || !isTrustedProgram(args[i + 1]) || call.unknownLong || call.operands.length === 0) return unclear;
+      for (const w of call.operands) {
+        if (w === '{}') { found = true; continue; }
+        others.add(w);
+        if (!a.endsWith('dir') || /^[/~$`]/.test(w)) elsewhere = true;
+      }
+      i += 3 + end;
+    } else return unclear;
+  }
+  // The `-delete` was a value (`-name -delete`).
+  if (!found && others.size === 0) return null;
+  return { found, roots, others: [...others], inEach: others.size > 0 && !elsewhere, plain: found && others.size === 0 && roots.length < 2 && switches === 0, unclear: false };
+}
+
+/** The most sensitive of `names` through the safe formatter, and how many more. */
+const nameOne = (names: readonly string[], max: number) => `${quoted(mostSensitive([...names]), max)}${andMore(names.length - 1)}`;
 
 /** A `crontab` or `at` call: whose jobs, and whether it only takes jobs away. */
 function scheduleCall(prog: string, args: string[]): { account: string | undefined; removes: boolean } {
   const p = parseArgs(prog, args, { value: prog === 'crontab' ? 'u' : 'fqt' });
   const has = (names: string[]) => hasOption(p, names);
   if (prog === 'at') return { account: undefined, removes: has(['-d', '-r']) && !has(['-f', '-t']) };
-  return { account: optionValues(p, ['-u']).pop(), removes: has(['-r']) && !has(['-e']) && p.operands.length === 0 };
+  return { account: optionValues(p, ['-u']).pop(), removes: has(['-r']) && p.options.every(([o]) => /^-[riu]$/.test(o)) && p.operands.length === 0 };
 }
 
-/** Does `command` take jobs off the schedule, with every other step known to
- *  set nothing up? False whenever a part of it is not fully understood. */
+/** Programs that only print. */
+const ONLY_READS = new Set(['echo', 'true', 'pwd', 'cd', 'sleep', 'cat', 'ls', 'head', 'tail', 'wc', 'grep', 'ps']);
+const ENDING_SIGNAL = /^(?:(?:SIG)?(?:TERM|KILL|INT|QUIT)|15|9|2|3)$/i;
+
+/** Is this step on the short list of those known to set nothing up? Read from
+ *  the program and its words, never from what the card calls it. A restart is
+ *  not on it: restarting a timer arms it. */
+function setsNothingUp({ u: { prog, args } }: Step): boolean {
+  if (ONLY_READS.has(prog)) return true;
+  if (prog === 'crontab' || prog === 'at') {
+    const { options, operands: files } = parseArgs(prog, args, { value: 'u' });
+    const lists = prog === 'crontab' && files.length === 0 && options.some(([o]) => o === '-l') && options.every(([o]) => /^-[lu]$/.test(o));
+    return lists || scheduleCall(prog, args).removes;
+  }
+  if (prog === 'systemctl') {
+    const [verb, ...units] = args.filter((a) => !/^(?:--now|--user|--system|--quiet|-q|--no-block|--no-pager)$/.test(a));
+    return verb === 'stop' && units.length > 0 && !units.some(isFlag);
+  }
+  if (prog === 'service') return args.length === 2 && /^\w[\w@.-]*$/.test(args[0]) && args[1] === 'stop';
+  if (prog === 'kill' || prog === 'pkill' || prog === 'killall') {
+    const named = args[0] === '-s' ? args[1] ?? '' : /^-[A-Z0-9]+$/.test(args[0] ?? '') ? args[0].slice(1) : null;
+    if (named !== null && !ENDING_SIGNAL.test(named)) return false;
+    const targets = named === null ? args : args.slice(args[0] === '-s' ? 2 : 1);
+    return targets.length > 0 && !targets.some(isFlag);
+  }
+  return false;
+}
+
+/** Does `command` take jobs off the schedule, with every other step on
+ *  the list above? False whenever a part of it is not fully understood. */
 function onlyRemovesJobs(command: string): boolean {
   try {
     const { segments, truncated, doubts } = parseShell(command);
@@ -2460,7 +2539,7 @@ function onlyRemovesJobs(command: string): boolean {
     const removes = ({ u }: Step) => (u.prog === 'crontab' || u.prog === 'at') && scheduleCall(u.prog, u.args).removes;
     return steps.some(removes) && steps.every((step) => step.seg.writes.length === 0 && isTrustedProgram(step.u.argv0)
       && !unclear(stepDoubts(step.seg, step.u, false, false))
-      && (removes(step) || DOES_NOTHING_ELSE.has(step.u.prog) || describeStep(step, { signals: [] })?.category === 'stop'));
+      && setsNothingUp(step));
   } catch { return false; }
 }
 
@@ -2520,20 +2599,13 @@ function describeProgram(step: Step, ctx: ShellContext): Described | null {
     return { category: 'delete', sentence: recursive ? `Delete a folder and everything in it: ${target}` : `Delete a file: ${target}` };
   }
   if (prog === 'find') {
-    const { deletes, found, shaped, fixed, inEach } = findDeletes(args);
-    const root = args[0] && !args[0].startsWith('-') && !args[0].startsWith('(') && args[0] !== '!' ? quoted(args[0]) : null;
-    if (deletes) {
-      const under = root ?? 'the current folder';
-      if (fixed.length > 0) {
-        const own = `${quoted(mostSensitive(fixed), 40)}${andMore(fixed.length - 1)}`;
-        // The count is at the end, where a cut line keeps it. `partial` keeps the general finding too.
-        if (inEach && !found && !shaped) return { category: 'delete', sentence: `Delete from the folders it finds under ${under}: ${own}`, partial: true };
-        if (!found && !shaped) return { category: 'delete', sentence: `Delete something: ${own}` };
-        return { category: 'delete', sentence: `Delete files found under ${under}, and also ${own}`, partial: true };
-      }
-      const rootsLeftOut = (root === null && args.some((a) => !/^[-(!]/.test(a))) || (args[1] !== undefined && !/^[-(!]/.test(args[1]));
-      return { category: 'delete', sentence: `Delete ${shaped ? 'files named after the ones' : 'the files'} it finds under: ${under}`, partial: rootsLeftOut || (shaped && found) };
+    const find = findDeletes(args);
+    if (find) {
+      const sentence = find.unclear ? "Delete some files (I can't tell which)"
+        : find.found ? `Delete the files it finds under: ${find.roots.length > 0 ? nameOne(find.roots, 60) : 'the current folder'}${andMore(find.others.length)}` : `Delete something: ${nameOne(find.others, 40)}`;
+      return { category: 'delete', sentence, partial: !find.plain, find };
     }
+    const root = args[0] && !args[0].startsWith('-') && !args[0].startsWith('(') && args[0] !== '!' ? quoted(args[0]) : null;
     return { category: 'read', kind: 'search', sentence: root ? `Search for files under: ${root}` : 'Search for files' };
   }
   if (prog === 'mv' || prog === 'cp' || prog === 'install' || prog === 'ln') {
@@ -2606,11 +2678,11 @@ function describeProgram(step: Step, ctx: ShellContext): Described | null {
   if (stop) return stop;
   if (prog === 'crontab') {
     const { account, removes } = scheduleCall(prog, args);
-    const named = account !== undefined && account !== '' && !/[$`*?]/.test(account);
-    const whose = named ? ` for account ${quoted(account, 24)}` : account !== undefined ? ' for an account it could not identify' : '';
-    return removes
-      ? { category: 'scheduler', sentence: `Remove all scheduled jobs${whose || ' for the account it runs as'} (crontab -r)` }
-      : { category: 'scheduler', sentence: `Change scheduled jobs${whose} (crontab)` };
+    const known = account !== undefined && account !== '' && !/[$`*?]/.test(account);
+    const name = known ? quoted(account, 20) : '';
+    const whose = account === undefined ? '' : !known ? ' for an account it could not identify' : isWithheld(name) ? " for an account it can't show" : ` for account ${name}`;
+    // With the account the line has no room for the command's name as well.
+    return { category: 'scheduler', sentence: `${removes ? 'Remove all' : 'Change'} scheduled jobs${whose || (removes ? ' (crontab -r)' : ' (crontab)')}` };
   }
   if (prog === 'at' && scheduleCall(prog, args).removes) return { category: 'scheduler', sentence: 'Remove scheduled jobs (at)' };
   if (['at', 'batch', 'systemd-run', 'schtasks'].includes(prog)) {
@@ -2649,12 +2721,14 @@ function describeStep(step: Step, ctx: ShellContext): (Described & { step: Step 
   const base = describeProgram(step, ctx);
   if (!base) return null;
   let sentence = base.sentence;
+  let wrote = '';
   const writes = step.seg.writes.filter((w) => !isBitBucket(w));
   if (writes.length > 0 && step.u.prog && !NAMES_OWN_WRITES.has(step.u.prog)) {
     const dest = mostSensitive(writes);
-    if (!sentence.includes(quoted(dest))) sentence = `${sentence} and write to ${quoted(dest)}${andMore(writes.length - 1)}`;
+    if (!sentence.includes(quoted(dest))) wrote = ` and write to ${quoted(dest)}${andMore(writes.length - 1)}`;
+    sentence += wrote;
   }
-  return { ...base, sentence: withSudo(sentence, step), step };
+  return { ...base, sentence: withSudo(sentence, step), step, ...(wrote ? { wrote } : {}) };
 }
 
 function withSudo(sentence: string, step: Step): string {
@@ -2855,6 +2929,28 @@ export interface ActionDescription {
   /** The signals known to be about the action this text names, and about no
    *  other part of the call. Missing or left out means not known. */
   shown?: readonly string[];
+  /** @internal The deleting `find` steps of an understood command, taken
+   *  together and apart from which step `text` is about. */
+  find?: FindFacts;
+  /** @internal The part of `text` about a redirect, where it needs a line of its own. */
+  wrote?: string;
+}
+
+interface FindFacts extends Pick<FindDeletes, 'found' | 'inEach' | 'plain' | 'unclear'> {
+  /** The folder it empties, or else searches; null when it names none that can be told. */
+  folder: ((max: number) => string) | null;
+  others: number;
+  other: (max: number) => string;
+  sudo: boolean;
+  more: string;
+  /** What their redirects write. */
+  writes: string | null;
+  /** `text` is about it. */
+  told: boolean;
+  /** The signals this step raises and no other does; as `shown` above. */
+  shown: readonly string[];
+  /** Another step deletes what it finds. */
+  alsoFinds: boolean;
 }
 
 /** The confidence gate's switch. Mutation checks only; nothing sets it off. */
@@ -2971,6 +3067,50 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
     return verdicts.get(text)!;
   };
   const raises = (text: string, signal: string) => signalsOf(text).includes(signal);
+  // Raised by the steps a text stands for, while no other step does that kind
+  // of thing: by the guard (two installs can carry two ids), or by what the step
+  // is. Not claimed when a step was not looked at or not understood, or when the
+  // text leaves out some of its targets.
+  const shownBy = (by: Described, members: Step[]): readonly string[] => {
+    const ownText = textOf(members, steps, pipelines);
+    const others = steps.filter((s) => !members.includes(s)).filter((s) => !(DOES_NOTHING_ELSE.has(s.u.prog) && isTrustedProgram(s.u.argv0) && s.seg.writes.length === 0));
+    const does = others.map((s) => describeStep(s, ctx));
+    const alsoDone = (signal: string) => does.some((d) => !d || d.category === 'other' || d.category === 'script' || showsClass(d, signalClass(signal)))
+      || raisedElsewhere(signal, members, steps, pipelines, (part) => signalsOf(part).some((s) => signalClass(s) === signalClass(signal)));
+    return by.partial || steps.length > MAX_ATTRIBUTED ? []
+      : ctx.signals.filter((s) => signalClass(s) !== 'none' && (steps.length === 1 || (raises(ownText, s) && !alsoDone(s))));
+  };
+  const finds = steps.map((s) => describeStep(s, ctx)).filter((d): d is NonNullable<typeof d> => Boolean(d?.find));
+  const findPart = (told?: Step): Pick<ActionDescription, 'find'> => {
+    if (finds.length === 0) return {};
+    const all = finds.map((d) => d.find!);
+    // Taken together only when each of them just empties its folder.
+    // A wrapper that moves it elsewhere: the folders as written are not where they are.
+    const moved = finds.some(({ step: { u }, find: f }) => u.rooted || (u.chdir && (f!.roots.length === 0 || f!.roots.some((w) => !/^[/~]/.test(w)))));
+    const unclear = moved || all.some((f) => f.unclear) || (all.length > 1 && all.some((f) => !f.found || f.others.length > 0));
+    const found = !unclear && all[0].found;
+    const names = all.flatMap((f) => (f.roots.length > 0 ? f.roots : ['.']));
+    // The same words after a `cd` are another folder.
+    const folders = dirChanged ? names : [...new Set(names)];
+    const others = unclear ? [] : all[0].others;
+    const n = steps.length - finds.length;
+    // Read now: the check that withholds every target is only on while the command is read.
+    const withheld = commandTargetsWithheld;
+    const written = finds.flatMap((d) => d.step.seg.writes.filter((w) => !isBitBucket(w)));
+    const show = (names: string[]) => (max: number) => (withheld ? `${WITHHELD_SECRET}${andMore(names.length - 1)}` : nameOne(names, max));
+    const nameless = all.some((f) => f.roots.length === 0);
+    return { find: {
+      found, unclear, plain: finds.length === 1 && all[0].plain, inEach: all[0].inEach,
+      // With an unknown word and no folder read, where it looks is not known either.
+      folder: moved || (unclear && nameless) ? null : folders.length === 1 && nameless ? () => 'the current folder' : show(folders),
+      others: others.length, other: others.length > 0 ? show(others) : () => '',
+      sudo: finds.every((d) => Boolean(d.step.u.sudo)), more: n > 0 ? ` (+${n} more step${n === 1 ? '' : 's'})` : '',
+      writes: written.length > 0 ? show(written)(60) : null,
+      told: finds.some((d) => d.step === told), shown: finds.length === 1 ? shownBy(finds[0], [finds[0].step]) : [],
+      alsoFinds: steps.some((s) => !finds.some((d) => d.step === s) && raises(s.seg.raw, 'recursive-find-delete')),
+    } };
+  };
+  const unsure = (): ActionDescription => ({ ...generic(), ...findPart() });
   let chosen: ReturnType<typeof describeStep> = null;
   let members: Step[] | null = null;
   // R1 (#648 r5): data leaving the machine is described by where it goes —
@@ -3007,7 +3147,7 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
         if (chosen) break;
       }
     }
-    if (!chosen) return { text: `${UNATTRIBUTED_SHELL}${tooLong}`, confident: false, doubts: [...doubts], actionClass: 'shell' };
+    if (!chosen) return { text: `${UNATTRIBUTED_SHELL}${tooLong}`, confident: false, doubts: [...doubts], actionClass: 'shell', ...findPart() };
   }
   if (!chosen) return { text: `${UNSUMMARISABLE_SHELL}${tooLong}`, confident: false, doubts: [...doubts], actionClass: 'shell' };
   // A download that is run is one action with the step that runs it.
@@ -3018,7 +3158,7 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
   // command raises on its own is the verdict's word, and is trusted.
   if (COVERAGE.enabled && !coversSignals(chosen, members, steps, pipelines, ctx.signals, raises)) {
     doubts.add('uncovered-signal');
-    return generic();
+    return unsure();
   }
   const rest = steps.length - members.length;
   const more = rest > 0 ? ` (+${rest} more step${rest === 1 ? '' : 's'})` : '';
@@ -3031,20 +3171,9 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
   const named = (w: string) => !commandTargetsWithheld && (text.includes(quoted(w)) || text.includes(quoted(w, 40)) || (isSocketPath(w) && socketHost(w) !== null && text.includes(` to ${socketHost(w)}`)));
   if (GATE.enabled && sensitiveWrites.some((w) => !named(w))) {
     doubts.add('hidden-write');
-    return generic();
+    return unsure();
   }
-  // Raised by the steps the text stands for, while no other step does that kind
-  // of thing: by the guard (two installs can carry two ids), or by what the step
-  // is. Not claimed when a step was not looked at or not understood, or when the
-  // text leaves out some of its targets.
-  const ownText = textOf(members, steps, pipelines);
-  const others = steps.filter((s) => !members.includes(s)).filter((s) => !(DOES_NOTHING_ELSE.has(s.u.prog) && isTrustedProgram(s.u.argv0) && s.seg.writes.length === 0));
-  const does = others.map((s) => describeStep(s, ctx));
-  const alsoDone = (signal: string) => does.some((d) => !d || d.category === 'other' || d.category === 'script' || showsClass(d, signalClass(signal)))
-    || raisedElsewhere(signal, members, steps, pipelines, (part) => signalsOf(part).some((s) => signalClass(s) === signalClass(signal)));
-  const shown = chosen.partial || steps.length > MAX_ATTRIBUTED ? []
-    : ctx.signals.filter((s) => signalClass(s) !== 'none' && (steps.length === 1 || (raises(ownText, s) && !alsoDone(s))));
-  return { text, confident: true, doubts: [...doubts], actionClass: shellActionClass(chosen, members), shown };
+  return { text, confident: true, doubts: [...doubts], actionClass: shellActionClass(chosen, members), shown: shownBy(chosen, members), ...(chosen.wrote && (chosen.find || chosen.category === 'scheduler') ? { wrote: chosen.wrote } : {}), ...findPart(chosen.step) };
 }
 
 // ── Non-shell tools ──────────────────────────────────────────────────────────
@@ -3571,8 +3700,7 @@ const STATED: ReadonlyArray<readonly [string, RegExp]> = [
   ['local-package-install', /^Install (?:a package|\d+ packages|the packages listed in|this project's dependencies)\b/],
   ['registry-code-exec', /^Download and run a package\b/],
   ['file-delete', /^Delete (?:a file|files|a folder|folders|the files it finds|something)\b/],
-  // The other two are what such a command really deletes when it is not the files it finds.
-  ['recursive-find-delete', /^Delete (?:the files it finds under|files named after the ones it finds under|something): /],
+  ['recursive-find-delete', /^Delete the files it finds under: /],
   ['truncate-to-zero', /^Empty /],
   ['move-or-copy', /^(?:Move|Copy) (?:a file|\d+ files)\b/],
   ['change-permissions', /^Change who can access /],
@@ -3602,6 +3730,45 @@ export function withoutRepeats(findings: readonly string[], what: string, line: 
   if (root > at && kept[at].includes(AS_ROOT) && shown.includes('privilege-escalation')) return kept.filter((f) => f !== ROOT_FINDING);
   if (root < at) kept[at] = line(`${body}${tail.replace(AS_ROOT, '')}`);
   return kept;
+}
+
+/** The findings of a `find` that deletes: the folder and the other targets each
+ *  on a line of its own, so that neither can push the other off. Both cards
+ *  are given the longest names with which all of `keep` fits the small one. */
+function findFindings(find: FindFacts, all: readonly string[], leads: boolean, fits: (findings: string[], keep: number) => boolean): { findings: string[]; keep: number } {
+  const [DELETES, FINDS, FORCED] = ['file-delete', 'recursive-find-delete', 'recursive-force-delete'].map(describeFinding);
+  const general = all.includes(FORCED) ? FORCED : DELETES;
+  // Only the plain form says it all. Of the others some delete nothing that they find.
+  const covered = find.plain ? [...(find.shown.includes('file-delete') ? [DELETES] : []), ...(find.shown.includes('recursive-find-delete') ? [FINDS] : [])]
+    : find.found || find.unclear || find.alsoFinds ? [] : [FINDS];
+  const left = all.filter((f) => !covered.includes(f));
+  const writes = find.writes ? [`It writes to ${find.writes}`] : [];
+  const lead = leads ? left.slice(0, 1) : [];
+  const root = left.includes(ROOT_FINDING) ? [ROOT_FINDING] : [];
+  const build = (max: number, named: boolean, rootLine: boolean) => {
+    const tail = `${find.sudo && !rootLine ? ' (sudo)' : ''}${find.more}`;
+    const others = find.others === 0 ? null
+      : `It ${find.found ? 'also ' : ''}deletes ${named ? find.other(max) : `${find.others} ${find.found ? 'other target' : 'target'}${find.others === 1 ? '' : 's'}`}${find.inEach ? ' in each folder' : ''}`;
+    const folder = find.folder?.(max);
+    const cannotTell = "I can't tell which files it deletes";
+    const lines = find.found ? [`It deletes files under ${folder}${tail}`, ...(others ? [others] : []), ...writes]
+      : [`${find.unclear ? cannotTell : others}${tail}`, ...(folder ? [`It searches under ${folder}`] : []), ...writes];
+    const front = lead.length > 0 ? [...lead, ...lines] : find.plain ? lines : [general, ...lines];
+    const first = [...front, ...(rootLine ? root : [])];
+    return { findings: [...new Set([...first, ...(find.plain ? [] : [general]), ...root, ...left])], keep: Math.min(3, first.length) };
+  };
+  const sizes = [60, 40, 32, 26, 20, 16];
+  const tries = [
+    ...(find.plain && root.length > 0 ? sizes.map((n) => build(n, true, true)) : []),
+    ...sizes.map((n) => build(n, true, false)), ...[...sizes, 12].map((n) => build(n, false, false)),
+  ];
+  // Too full for a line each: the folder's own line counts the others, and gives up the rest of its end before that.
+  const sudo = find.sudo ? ' (sudo)' : '';
+  const counted = !find.found || find.others === 0 ? [] : [`${sudo}${find.more}`, sudo, ''].flatMap((end) => [26, 16, 12].map((n) => {
+    const line = `It deletes files under ${find.folder?.(n)} and ${find.others} target${find.others === 1 ? '' : 's'}${end}`;
+    return { findings: [...new Set([...lead, line, general, ...root, ...left])], keep: lead.length + 1 };
+  }));
+  return [...tries, ...counted].find((t) => fits(t.findings, t.keep)) ?? build(16, !find.found, false);
 }
 
 /** What the call is, by the tool's own kind, for the title when there is no claim. */
@@ -3670,7 +3837,11 @@ function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who:
   const steps: string[] = [];
   // "It wants to", so that it never reads as something the reader is told to do.
   const wantsTo = (what: string) => clipLine(`It wants to ${what.charAt(0).toLowerCase()}${what.slice(1)}`, MAX_FINDING_LEN);
-  if (described.confident) parsed.push(wantsTo(described.text));
+  // Its redirect goes on its own line where the names would not both fit.
+  const cutAt = described.wrote ? described.text.lastIndexOf(described.wrote) : -1;
+  const what = cutAt === -1 ? described.text : described.text.slice(0, cutAt) + described.text.slice(cutAt + described.wrote!.length);
+  const writes = cutAt === -1 ? [] : [clipLine(`It writes to ${described.wrote!.slice(' and write to '.length)}`, MAX_FINDING_LEN)];
+  if (described.confident) parsed.push(wantsTo(what), ...writes);
   else if (!shell) parsed.push(exec ? 'I was not given the command' : "I can't tell what it does");
   else {
     if (!control) {
@@ -3692,7 +3863,6 @@ function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who:
   const first = several && !described.confident ? 2 : 1;
   const all = [...new Set([...named.slice(0, first).flat(), ...parsed, ...connects, ...named.slice(first).flat(), ...steps])];
 
-  const findings = described.confident ? withoutRepeats(all, described.text, wantsTo, described.shown ?? []) : all;
 
   const id = /^OpenClaw agent "([^"]+)"/.exec(who)?.[1];
   // `main` is the host's name for its only agent, not a name anyone gave it.
@@ -3709,9 +3879,26 @@ function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who:
     gate: withholdSecretCardLine,
   });
   // Taking jobs off the schedule stops something; it sets nothing up to run.
-  const removed = signals.includes('modify-scheduler') && command !== '' && onlyRemovesJobs(command);
+  // With an environment of its own the call may run another program by that name.
+  const removed = args.env === undefined && signals.includes('modify-scheduler') && command !== '' && onlyRemovesJobs(command);
   const outcomes = removed ? signals.map((s) => (s === 'modify-scheduler' ? 'stop-process-or-service' : s)) : signals;
-  return phoneCard(title, findings, worstCases(outcomes), who.replace(/^.*? on /, 'On '));
+  const worst = worstCases(outcomes);
+  const place = who.replace(/^.*? on /, 'On ');
+  const told = described.confident ? withoutRepeats(all, what, wantsTo, described.shown ?? []) : all;
+  if (described.find) {
+    // The terminal's code takes a line of the card Claude Code sends.
+    const fits = (max: number) => (f: string[], keep: number) => {
+      const lines = layoutPhoneCard({ findings: f, worst, place, keep }, max, input.plane === 'claude-code' ? 'Code: 0123456789ab' : undefined);
+      return f.slice(0, keep).every((x) => x.length <= MAX_FINDING_LEN && lines.includes(`• ${x}`));
+    };
+    const leads = signalSeverity(ranked[0] ?? '') < signalSeverity('file-delete');
+    const rest = described.find.told ? all.filter((f) => f !== wantsTo(what) && !writes.includes(f)) : told;
+    const { findings, keep } = findFindings(described.find, rest, leads, fits(PHONE_DESCRIPTION_MAX));
+    // The large card has room for longer names than the small one.
+    const large = findFindings(described.find, rest, leads, fits(PHONE_DESCRIPTION_MAX_LONG));
+    return { ...phoneCard(title, findings, worst, place, keep), long: layoutPhoneCard({ ...large, worst, place }, PHONE_DESCRIPTION_MAX_LONG) };
+  }
+  return phoneCard(title, told, worst, place);
 }
 
 // ── #815 A: the webhook card is a fixed template ────────────────────────────

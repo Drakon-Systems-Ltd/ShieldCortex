@@ -28,6 +28,8 @@ export interface PhoneCard {
   /** One or two worst cases, the most serious first. */
   worst: string[];
   /** Box and session, for a last line when there is room. */
+  /** How many findings, from the first, belong together: the last to be given up. */
+  keep?: number;
   place: string;
   /** The description's lines for a 512-character host, and for any other. */
   long: string[];
@@ -211,9 +213,13 @@ const STEPS: ReadonlyArray<{ findings: number; worst: number; place?: true; blan
 
 /** The description's lines in at most `max` characters, joined by a line break.
  *  `last` is a line that is never given up (the terminal's short code). */
-export function layoutPhoneCard(card: Pick<PhoneCard, 'findings' | 'worst' | 'place'>, max: number, last?: string): string[] {
+export function layoutPhoneCard(card: Pick<PhoneCard, 'findings' | 'worst' | 'place' | 'keep'>, max: number, last?: string): string[] {
   let lines: string[] = [];
-  for (const s of STEPS) {
+  const keep = card.keep ?? 0;
+  // Findings that only make sense together outlast the blank lines and the long question.
+  const steps: typeof STEPS = keep < 3 ? STEPS
+    : [...STEPS.filter((s) => s.findings >= keep), { findings: keep, worst: 1, ask: true }, { findings: keep, worst: 1 }, ...STEPS.filter((s) => s.findings < keep)];
+  for (const s of steps) {
     const chosen = card.findings.slice(0, max > PHONE_DESCRIPTION_MAX ? s.findings : Math.min(s.findings, MAX_FINDINGS_SHORT));
     const shown = chosen.includes(CONNECTS) ? [CONNECTS, ...chosen.filter((f) => f !== CONNECTS)] : chosen;
     const more = card.findings.length - shown.length;
@@ -232,7 +238,7 @@ export function layoutPhoneCard(card: Pick<PhoneCard, 'findings' | 'worst' | 'pl
   return [`${lines.join('\n').slice(0, max - 1)}…`];
 }
 
-export function phoneCard(title: string, findings: string[], worst: string[], place: string): PhoneCard {
-  const parts = { findings, worst, place };
+export function phoneCard(title: string, findings: string[], worst: string[], place: string, keep?: number): PhoneCard {
+  const parts = { findings, worst, place, ...(keep ? { keep } : {}) };
   return { title, ...parts, long: layoutPhoneCard(parts, PHONE_DESCRIPTION_MAX_LONG), short: layoutPhoneCard(parts, PHONE_DESCRIPTION_MAX) };
 }

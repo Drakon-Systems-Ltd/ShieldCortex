@@ -512,7 +512,7 @@ function boundedPhoneCard(phone: unknown): PhoneCard | undefined {
   const findings = lines(p.findings, 200, 90);
   const worst = lines(p.worst, 2, 40);
   if (!title || findings.length === 0 || worst.length === 0 || ![...findings, ...worst].every(Boolean)) return undefined;
-  return phoneCard(title, findings, worst, line(p.place, 90));
+  return phoneCard(title, findings, worst, line(p.place, 90), p.keep === 1 || p.keep === 2 || p.keep === 3 ? p.keep : undefined);
 }
 
 /** Build the notification content once, so every channel in the resolution

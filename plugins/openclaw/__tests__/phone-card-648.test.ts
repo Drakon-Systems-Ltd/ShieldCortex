@@ -396,7 +396,6 @@ describe('one fact is said once, and no other fact is lost', () => {
   it.each([
     ['git branch -D old older', 'git-delete-branch'], ['git push origin --delete a b', 'git-delete-branch'],
     ['service nginx stop extra', 'stop-process-or-service'], ['kill -9 4123456 %2', 'stop-process-or-service'], ['kill %1 %2', 'stop-process-or-service'],
-    ['find ./a ./b -delete', 'recursive-find-delete'], ['find -L ./a -delete', 'recursive-find-delete'],
     ['chmod -x a.txt b.txt', 'change-permissions'], ['chown --reference=r.txt a.txt b.txt', 'change-permissions'],
     ['pip install -r a.txt demo', 'install-package'], ['pip install -r a.txt -r b.txt', 'install-package'], ['pip install demo -e ../other', 'install-package'],
     ['npx -p demo -p other run', 'registry-code-exec'],
@@ -412,7 +411,7 @@ describe('one fact is said once, and no other fact is lost', () => {
   it.each([
     ['chmod 600 a.txt b.txt', 'change-permissions', '"a.txt" and 1 more'], ['chmod -x a.txt', 'change-permissions', '"a.txt"'], ['kill 4123456 4123457', 'stop-process-or-service', '2 running programs'],
     ['find ./a -type f -delete', 'recursive-find-delete', '"./a"'], ['cd app && npm i demo', 'local-package-install', '"demo"'], ['pip install -r a.txt', 'install-package', '"a.txt"'],
-    ['crontab -r', 'modify-scheduler', 'remove all scheduled jobs for the account it runs as'],
+    ['crontab -r', 'modify-scheduler', 'remove all scheduled jobs (crontab -r)'],
   ])('and one that names or counts them all does not: %s', (command, signal, named) => {
     expect(card(command, [signal]).findings).toEqual([expect.stringContaining(named)]);
   });
@@ -599,53 +598,169 @@ describe('no untrue line and no lost target, on both hosts', () => {
   const FIND = (tail: string) => `find ./cache -type f ${tail}`;
   const DELETES = `• ${describeFinding('file-delete')}`;
 
-  it.each([
-    [FIND('-exec rm {} ./notes.txt \\;'), 'delete files found under "./cache", and also "./notes.txt"'],
-    [FIND('-exec rm -f ./notes.txt ./plan.txt {} +'), 'delete files found under "./cache", and also "./notes.txt" and 1 more'],
-    [FIND('-exec rm ./notes.txt \\; -delete'), 'delete files found under "./cache", and also "./notes.txt"'],
-    [FIND('-ok rm ./notes.txt \\; -delete'), 'delete files found under "./cache", and also "./notes.txt"'],
-  ])('a find that also deletes a target of its own names it: %s', async (command, said) => {
+  const [FINDS, ROOT_LINE] = ['recursive-find-delete', 'privilege-escalation'].map((id) => `• ${describeFinding(id)}`);
+  const found = (d: string) => bullets(d).filter((l) => !/^• and \d+ more/.test(l));
+
+  // What each card has to say, on both hosts: the lines in order, then what may follow where there is room.
+  it.each<[string, string[]]>([
+    [FIND('-exec rm {} ./notes.txt \\;'), [DELETES, '• It deletes files under "./cache"', '• It also deletes "./notes.txt"']],
+    [FIND('-exec rm -f ./notes.txt ./plan.txt {} +'), [DELETES, '• It deletes files under "./cache"', '• It also deletes "./notes.txt" and 1 more']],
+    [FIND('-exec rm ./notes.txt \\; -delete'), [DELETES, '• It deletes files under "./cache"', '• It also deletes "./notes.txt"']],
+    [FIND('-ok rm ./notes.txt \\; -delete'), [DELETES, '• It deletes files under "./cache"', '• It also deletes "./notes.txt"']],
+    ['find ./a -type f -exec rm ./b {} +', [DELETES, '• It deletes files under "./a"', '• It also deletes "./b"']],
+    // Built around {}: a target of its own, and the files found are not said to go.
+    [FIND('-exec rm {}.bak ./notes.txt \\;'), [DELETES, '• It deletes "{}.bak" and 1 more', '• It searches under "./cache"']],
+    ['find ./names -type f -execdir rm ~/Documents/{} \\;', [DELETES, '• It deletes "~/Documents/{}"', '• It searches under "./names"']],
+    ['find ./names -type f -exec rm /backup/{} \\;', [DELETES, '• It deletes "/backup/{}"', '• It searches under "./names"']],
+    ['find ./names -type f -execdir rm /srv/data/{} \\;', [DELETES, '• It deletes "/srv/data/{}"', '• It searches under "./names"']],
+    ['find ./names -type f -execdir rm ../other/{} \\;', [DELETES, '• It deletes "../other/{}" in each folder', '• It searches under "./names"']],
+    [FIND('-exec rm ./b ./c/{} \\;'), [DELETES, '• It deletes "./b" and 1 more', '• It searches under "./cache"']],
+    [FIND('-exec rm {}.bak \\;'), [DELETES, '• It deletes "{}.bak"', '• It searches under "./cache"']],
+    [FIND('-exec rm ./notes.txt \\;'), [DELETES, '• It deletes "./notes.txt"', '• It searches under "./cache"']],
+    [FIND('-execdir rm {} ./notes.txt \\;'), [DELETES, '• It deletes files under "./cache"', '• It also deletes "./notes.txt" in each folder']],
+    ['find ./docs -type f -execdir rm notes.txt \\;', [DELETES, '• It deletes "notes.txt" in each folder', '• It searches under "./docs"']],
+    // Several finds are taken together: every folder that is emptied is named or counted.
+    ['find ./docs -type f -exec rm ./b \\;; find ./pics -type f -delete', [DELETES, "• I can't tell which files it deletes", '• It searches under "./docs" and 1 more']],
+    ['cd /srv/a; find ./logs -type f -delete; cd /srv/b; find ./logs -type f -delete', [DELETES, '• It deletes files under "./logs" and 1 more (+2 more steps)']],
+    ['sudo find ./tmp -type f -delete; find ./pics -type f -delete', [DELETES, '• It deletes files under "./tmp" and 1 more']],
+    ['find ./docs -type f -execdir rm "$HOME/notes.txt" {} \\;', [DELETES, '• It deletes files under "./docs"', '• It also deletes "$HOME/notes.txt"']],
+    ['find ./docs -type f -exec ./rm {} \\;', [DELETES, "• I can't tell which files it deletes", '• It searches under "./docs"']],
+    ['find ./docs -type f -exec rm ./b {} + > ./out.db', [DELETES, '• It deletes files under "./docs"', '• It also deletes "./b"']],
+    ['find ./tmp -type f -delete; find ./pics -type f -delete', [DELETES, '• It deletes files under "./tmp" and 1 more']],
+    ['find ./a ./b -type f -delete', [DELETES, '• It deletes files under "./a" and 1 more']],
+    ['find -L ./a -type f -delete', [DELETES, '• It deletes files under "./a"']],
+  ])('a find that is not the plain form: %s', async (command, said) => {
     for (const c of await both({ command })) {
-      expect(bullets(c.description)).toContain(`• It wants to ${said}`);
-      expect(bullets(c.description)).toContain(DELETES);
-    }
-  });
-
-  it('a cut line still says there are more targets', async () => {
-    for (const c of await both({ command: 'find ./packages/server/cache -type f -exec rm ./docs/plans/notes.txt ./b.txt {} +' })) {
-      expect(bullets(c.description)).toContainEqual(expect.stringMatching(/^• It wants to delete files found.*notes\.txt" and 1 more$/));
-      expect(bullets(c.description)).toContain(DELETES);
+      expect(found(c.description).slice(0, said.length)).toEqual(said);
+      if (said.some((l) => l.startsWith('• It deletes "'))) expect(c.description).not.toContain(FINDS);
     }
   });
 
   it.each([
-    [FIND('-exec rm ./notes.txt \\;'), 'delete something: "./notes.txt"'],
-    [FIND('-exec rm {}.bak \\;'), 'delete files named after the ones it finds under: "./cache"'],
-  ])('a find that leaves the files it finds alone does not say they go: %s', async (command, said) => {
+    ['find ~/Documents -type f -exec rm /var/tmp/build/artifacts/old.tar.gz {} +; echo done', '"~/Documents" (+1 more step)', /• It also deletes "\/var.*tar\.gz"/],
+    ['find ~/Documents -type f -exec rm /tmp/build/cache/objects/stale/index.lock ./b {} +', '"~/Documents"', /• It also deletes ".*" and 1 more/],
+    ['sudo find /srv/data -type f -exec rm /tmp/build/cache/objects/stale/index.lock {} +', '"/srv/data" (sudo)', /• It also deletes ".*index\.lock"/],
+  ])('a long target of its own cannot push the folder off: %s', async (command, folder, other) => {
     for (const c of await both({ command })) {
-      expect(bullets(c.description)).toEqual([`• It wants to ${said}`]);
-    }
-  });
-
-  it('-execdir runs in each folder, and the line says so', async () => {
-    for (const c of await both({ command: FIND('-execdir rm ./notes.txt \\;') })) expect(bullets(c.description)).toContain('• It wants to delete from the folders it finds under "./cache": "./notes.txt"');
-  });
-
-  it.each([FIND('-delete'), FIND('-exec rm {} +'), FIND('-exec rm -f {} \\;')])('a simple find deletion is said once: %s', async (command) => {
-    for (const c of await both({ command })) {
-      expect(bullets(c.description)).toContain('• It wants to delete the files it finds under: "./cache"');
-      expect(bullets(c.description)).not.toContain(DELETES);
+      expect(found(c.description).slice(0, 2)).toEqual([DELETES, `• It deletes files under ${folder}`]);
+      expect(found(c.description)[2]).toMatch(other);
     }
   });
 
   it.each([
-    ['crontab -u demo -r', 'remove all scheduled jobs for account "demo" (crontab -r)'],
-    ['crontab -udemo -r', 'remove all scheduled jobs for account "demo" (crontab -r)'],
-    ['crontab -r -u demo', 'remove all scheduled jobs for account "demo" (crontab -r)'],
-    ['crontab -ru demo', 'remove all scheduled jobs for account "demo" (crontab -r)'],
-    ['crontab -u demo ./jobs.txt', 'change scheduled jobs for account "demo" (crontab)'],
-    ['crontab -udemo ./jobs.txt', 'change scheduled jobs for account "demo" (crontab)'],
-    ['crontab -r', 'remove all scheduled jobs for the account it runs as (crontab -r)'],
+    [FIND('-delete'), []], [FIND('-exec rm {} +'), []], [FIND('-exec rm -f {} \\;'), []], [`sudo ${FIND('-delete')}`, [ROOT_LINE]],
+  ])('the plain find deletion is said once: %s', async (command, rest) => {
+    for (const c of await both({ command })) expect(bullets(c.description)).toEqual(['• It deletes files under "./cache"', ...rest]);
+  });
+
+  it.each<[string, string[]]>([
+    [FIND('-unknown x -delete'), ['• It searches under "./cache"']], [FIND('-exec rm --odd {} \\;'), ['• It searches under "./cache"']], ['find -files0-from ./list -delete -exec rm {} +', []],
+  ])('a find it cannot read in full says so, and where it looks: %s', async (command, said) => {
+    for (const c of await both({ command })) {
+      expect(bullets(c.description)).toEqual(expect.arrayContaining([DELETES, "• I can't tell which files it deletes", ...said]));
+      expect(c.description).not.toContain('the current folder');
+    }
+  });
+
+  it('a target that looks like a secret is withheld from a find, whole or split', async () => {
+    for (const command of [`find ./a -type f -exec rm ./${TOKEN} {} +`, `find ./${TOKEN} -type f -exec rm ./b {} +`]) {
+      for (const c of await both({ command })) expect(JSON.stringify(c)).not.toContain(TOKEN.slice(0, 10));
+    }
+  });
+
+  it('a crowded small card still names the other target and says administrator', async () => {
+    for (const c of await both({ command: 'sudo find ./a -type f -exec rm ~/.ssh/id_demo {} +' })) expect(bullets(c.description)).toEqual(expect.arrayContaining(['• It deletes files under "./a" (sudo)', '• It also deletes "~/.ssh/id_demo"']));
+    for (const c of await both({ command: 'sudo find ~/.ssh -type f -delete; echo done' })) expect(c.description).toMatch(/\(sudo\)|administrator/);
+  });
+
+  it('a small card with no room for a line each counts the other targets with the folder', async () => {
+    const card = await ask({ command: 'sudo find ~/.ssh -type f -exec rm ./b ./c {} +; systemctl stop nginx' }, { host: null });
+    expect(bullets(card.description)).toContainEqual(expect.stringMatching(/^• It deletes files under "~\/\.ssh" and 2 targets/));
+  });
+
+  it('what a redirect writes keeps its own line', async () => {
+    for (const c of await both({ command: 'find ./a -type f -delete > ./important.db' })) expect(bullets(c.description)).toEqual(expect.arrayContaining(['• It deletes files under "./a"', '• It writes to "./important.db"']));
+    for (const c of await both({ command: 'sudo crontab -u demo -r > /tmp/some/long/log/file/path/here/out.log; echo a' })) expect(c.description).toContain('for account "demo"');
+  });
+
+  it.each([
+    'env -C ~/Documents find ./x -type f -delete', 'sudo -R /mnt/a find /srv/x -type f -delete', 'find "" -type f -delete',
+  ])('a folder that is not where it reads is not named: %s', async (command) => {
+    for (const c of await both({ command })) {
+      expect(c.description).toContain("I can't tell which files it deletes");
+      expect(c.description).not.toMatch(/under "|the current folder|looks like a secret/);
+    }
+  });
+
+  it('the large card names what the small one can only count', async () => {
+    const [long, short] = await both({ command: 'find ./a -type f -exec rm ~/.ssh/id_demo ./b {} +' });
+    for (const c of [long, short]) expect(bullets(c.description)).toContain('• It deletes files under "./a"');
+    expect(bullets(long.description)).toContain('• It also deletes "~/.ssh/id_demo" and 1 more');
+    expect(bullets(short.description)).toContain('• It also deletes 2 other targets');
+  });
+
+  it('every redirect of several finds is named or counted', async () => {
+    for (const c of await both({ command: 'find ./a -type f -delete > ./one.log; find ./b -type f -delete > ./keep.db' })) expect(bullets(c.description)).toContain('• It writes to "./one.log" and 1 more');
+  });
+
+  it('a crowded large card keeps the step count and the names', async () => {
+    const { phone } = buildApprovalCard({ tool: 'Bash', input: { command: 'sudo cat ~/.ssh/id_demo; find ./docs -type f -exec rm {} ./b ./c \\;' }, signals: evaluateToolCall('Bash', { command: 'sudo cat ~/.ssh/id_demo; find ./docs -type f -exec rm {} ./b ./c \\;' }).signals, plane: 'claude-code' });
+    expect(phone!.long).toEqual(expect.arrayContaining(['• It deletes files under "./docs" (+1 more step)', '• It also deletes "./b" and 1 more']));
+    expect(phone!.short.join('\n')).toMatch(/under "\.\/docs" and 2 targets|also deletes/);
+  });
+
+  it('a removal with an environment of its own keeps the schedule warning', async () => {
+    for (const c of await both({ command: 'crontab -r', env: { PATH: './b' } })) expect(worstOf(c.description)[0]).toBe('• Something keeps running on its own');
+  });
+
+  it('a -delete that is only the value of a test deletes nothing', async () => {
+    for (const c of await both({ command: 'sudo find ./a -name -delete' })) expect(c.description).not.toMatch(/null|It wants to delete|It deletes/);
+  });
+
+  describe('every shape of a find deletion', () => {
+    const roots = ['./a', '/srv/data', '/srv/projects/website/releases', '/srv/projects/customer-website/releases/archive/2026/december'];
+    const own = ['./b', '/var/tmp/build/artifacts/old.tar.gz', '/tmp/build/cache/objects/stale/index.lock', '../other/{}', '{}.bak'];
+    const forms: Array<[string, boolean, (t: string[]) => string]> = [
+      ['{} last', true, (t) => `-exec rm ${[...t, '{}'].join(' ')} +`], ['{} first', true, (t) => `-exec rm -f ${['{}', ...t].join(' ')} \\;`],
+      ['-delete', true, (t) => `${t.length > 0 ? `-exec rm ${t.join(' ')} \\; ` : ''}-delete`], ['-execdir', true, (t) => `-execdir rm ${['{}', ...t].join(' ')} \\;`],
+      ['no {}', false, (t) => `-exec rm ${t.join(' ')} \\;`],
+    ];
+    const targets = [[], ...own.map((t) => [t]), [own[1], own[0]], [own[2], own[4]], own];
+    const second = ['', '; echo done', ' && cat ./log.txt', '; systemctl stop nginx'];
+    /** Is `shown`, as printed, `raw` or `raw` with only its middle cut? */
+    const isName = (shown: string, raw: string) => {
+      const [head, tail] = shown.split('…');
+      return shown === raw || (tail !== undefined && head.length >= 4 && tail.length >= 4 && raw.startsWith(head) && raw.endsWith(tail));
+    };
+
+    it.each(roots.flatMap((root) => forms.map(([name, hit, build]) => [root, name, hit, build] as const)))('under %s, %s', async (root, _name, hit, build) => {
+      for (const t of targets) for (const then of second) for (const sudo of ['', 'sudo ']) {
+        if (!hit && t.length === 0) continue;
+        const command = `${sudo}find ${root} -type f ${build(t)}${then}`;
+        for (const c of await both({ command })) {
+          const lines = bullets(c.description);
+          const at = `${command}\n${c.description}`;
+          const folder = lines.map((l) => /^• It (deletes files|searches) under "([^"]+)"(?: \(sudo\))?(?: \(\+1 more step\))?$/.exec(l)).find(Boolean);
+          expect([at, folder?.[1], isName(folder?.[2] ?? '', root)]).toEqual([at, hit ? 'deletes files' : 'searches', true]);
+          const others = lines.map((l) => /^• It (?:also )?deletes (?:"([^"]+)"(?: and (\d+) more)?|(\d+) (?:other )?targets?)(?: in each folder)?(?: \(sudo\))?(?: \(\+1 more step\))?$/.exec(l)).find(Boolean);
+          const counted = !others ? 0 : others[3] ? Number(others[3]) : 1 + Number(others[2] ?? 0);
+          expect([at, counted, !others?.[1] || t.some((x) => isName(others[1], x))]).toEqual([at, t.length, true]);
+          if (t.length > 0) expect([at, lines.includes(DELETES)]).toEqual([at, true]);
+          if (sudo) expect([at, lines.includes(ROOT_LINE) || c.description.includes('(sudo)')]).toEqual([at, true]);
+          if (then) expect([at, /\(\+1 more step\)/.test(c.description)]).toEqual([at, true]);
+        }
+      }
+    });
+  });
+
+  it.each([
+    ['crontab -u demo -r', 'remove all scheduled jobs for account "demo"'],
+    ['crontab -udemo -r', 'remove all scheduled jobs for account "demo"'],
+    ['crontab -r -u demo', 'remove all scheduled jobs for account "demo"'],
+    ['crontab -ru demo', 'remove all scheduled jobs for account "demo"'],
+    ['crontab -u demo ./jobs.txt', 'change scheduled jobs for account "demo"'],
+    ['crontab -udemo ./jobs.txt', 'change scheduled jobs for account "demo"'],
+    ['crontab -r', 'remove all scheduled jobs (crontab -r)'],
     ['crontab ./jobs.txt', 'change scheduled jobs (crontab)'],
   ])('whose scheduled jobs: %s', async (command, said) => {
     for (const c of await both({ command })) {
@@ -654,13 +769,23 @@ describe('no untrue line and no lost target, on both hosts', () => {
     }
   });
 
+  it.each([
+    ['crontab -r; echo done', 'remove all scheduled jobs (crontab -r) (+1 more step)'],
+    ['crontab -u demo -r; echo done', 'remove all scheduled jobs for account "demo" (+1 more step)'],
+    ['crontab -u "de mo;x" -r; echo done', 'remove all scheduled jobs for account "de mo;x" (+1 more step)'],
+    ['crontab -u "" -r; echo done', 'remove all scheduled jobs for an account it could not identify (+1 more step)'],
+    [`crontab -u ${TOKEN} -r; echo done`, "remove all scheduled jobs for an account it can't show (+1 more step)"],
+  ])('no word of a schedule line is cut: %s', async (command, said) => {
+    for (const c of await both({ command })) expect(bullets(c.description)).toContain(`• It wants to ${said}`);
+  });
+
   it('an account that looks like a secret is withheld', async () => {
     for (const c of await both({ command: `crontab -u ${TOKEN} -r` })) expect(JSON.stringify(c)).not.toContain(TOKEN.slice(0, 10));
   });
 
   it.each([
     'crontab -r; systemctl stop nginx', 'systemctl stop nginx && crontab -u demo -r', 'sudo crontab -u demo -r; sudo systemctl stop nginx', 'crontab -r',
-    'crontab -r; echo done; pkill demo',
+    'crontab -r; echo done; pkill demo', 'crontab -r; kill -9 4123456', 'crontab -r; kill -s TERM 4123456', 'crontab -r; service demo stop', 'crontab -u demo -l; crontab -u demo -r',
   ])('taking jobs off the schedule is not setting one up: %s', async (command) => {
     for (const c of await both({ command })) {
       expect(worstOf(c.description)[0]).toBe('• Something you rely on stops');
@@ -672,6 +797,7 @@ describe('no untrue line and no lost target, on both hosts', () => {
     'crontab ./jobs.txt', 'crontab ./jobs.txt; systemctl stop nginx', 'crontab -r; crontab ./jobs.txt', 'crontab -r ./jobs.txt', 'crontab -e',
     'crontab -r; echo "0 1 * * * ./run" | crontab -', 'crontab -r; /usr/bin/crontab ./jobs.txt', 'crontab -u demo -r; sudo -u demo crontab ./jobs.txt',
     'crontab -r && systemctl enable --now demo.timer', 'crontab -r; cp ./job /var/spool/cron/crontabs/demo', 'crontab -r; echo ./run | batch',
+    ...['systemctl restart demo.timer', 'systemctl reload demo', 'systemctl try-restart demo.timer', 'systemctl enable --now demo.timer', 'systemctl start demo.timer', 'service demo restart', 'kill -CONT 4123456', 'kill -s CONT 4123456', 'kill -HUP 4123456', 'pkill -CONT demo', 'systemctl kill -s CONT demo', 'service ../../tmp/x stop', 'printf -v PATH /tmp/x'].map((then) => `crontab -r; ${then}`),
   ])('setting one up keeps its warning: %s', async (command) => {
     for (const c of await both({ command })) expect(worstOf(c.description)[0]).toBe('• Something keeps running on its own');
   });
