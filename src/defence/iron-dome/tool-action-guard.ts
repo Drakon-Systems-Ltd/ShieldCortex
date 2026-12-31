@@ -49,6 +49,7 @@ import { lineJoins, type JoinedText, type LineJoins } from './line-joins.js';
 import { PUSH_SETTING_PROPOSAL, gitPushSettings, jointEffect, raisedByPushSettings, type GitPushEffect, type GitPushSignal } from './git-push-settings.js';
 import { LOCAL_TEXT_RE, addressIsOutside } from './destination-host.js';
 import { APPEND_PART, ARRAY_PART, namesOutsideUrl, readSends, type SendStatement } from './send-destinations.js';
+import { goesElsewhere, onlyCheckedIn, outsideHostIn, statementsAway, type HostSendReader } from './host-sends.js';
 import { credentialEgressForCommand, shadowEffectsForCommand, type ReadingWork, type ShadowEffectsObservation } from './command-model/effects.js';
 import { stripHashTails, stripShellComments, type HeredocLang } from './command-model/comments.js';
 import {
@@ -154,7 +155,10 @@ export interface ToolGuardVerdict {
    * here, so the field does not say whether a further script matched the same
    * rule too.
    *
-   * Absent when the further checks added no name; never an empty array.
+   * A send of a sensitive file to a host named without a URL is recorded here as
+   * well (`withHostSend`), as `external-egress`; the approval card names it.
+   *
+   * Absent when neither added a name; never an empty array.
    */
   extraSignals?: string[];
   /**
@@ -9031,6 +9035,8 @@ interface ShellStatement extends SendStatement {
   stdin?: string;
   /** The words of the statement whose substitution it stands in. */
   host?: readonly string[];
+  /** The words of the statement that is given it as a here-document. */
+  givenTo?: readonly string[];
 }
 
 /** A here-document whose body starts on a later line. */
@@ -9078,6 +9084,7 @@ interface ShellLevel {
   /** See `ShellStatement`. */
   chained?: 'and' | 'pipe';
   writes?: string;
+  elsewhere?: true;
   fed?: string;
   /** The words of `X=(…)`. */
   items: string[];
@@ -9186,6 +9193,8 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
       if (stdin) at.stdin = op === '<' || op === '<>' ? word : undefined;
       if (op === '<&') at.dup = true;
       else if (stdout && op.includes('>') && !(op === '>&' && /^(?:\d+|-)$/.test(word))) at.outs.push(word);
+      // `<>` without a number opens stdin.
+      if (stdout && op.includes('>') && !(op === '<>' && stdin)) at.elsewhere = goesElsewhere(word, op === '>&', at.elsewhere === true, true) || undefined;
       if (op === '<<<') at.fed = word;
       else if (op.includes('>') && op !== '<>' && op !== '>&') at.writes ??= word;
       at.redirect = null;
@@ -9217,10 +9226,10 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
     if (at.words.length > 0) {
       at.first ??= at.words;
       if (!at.data && notes === undefined) {
-        const { words, stdin, chained, writes, fed } = at;
+        const { words, stdin, chained, writes, elsewhere, fed } = at;
         out.push({
           words, ...(stdin === undefined ? {} : { stdin }), ...(chained ? { chained } : {}), ...(levels.length > 1 ? { nested: true } : {}),
-          ...(writes === undefined ? {} : { writes }), ...(fed === undefined ? {} : { fed }), ...(at.host ? { host: at.host } : {}),
+          ...(writes === undefined ? {} : { writes }), ...(elsewhere ? { elsewhere } : {}), ...(fed === undefined ? {} : { fed }), ...(at.host ? { host: at.host } : {}),
         });
       } else if (at.data) for (const w of at.words) at.items.push(w);
       at.chained = undefined;
@@ -9230,6 +9239,7 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
     at.redirect = null;
     at.stdin = undefined;
     at.writes = undefined;
+    at.elsewhere = undefined;
     at.fed = undefined;
     at.outs = [];
     at.dup = undefined;
@@ -9320,7 +9330,7 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
       }
       if (depth < MAX_INLINE_RECURSION) {
         settle();
-        if (by.isProgram && !trail && !reading.documentsApart) for (const s of shellStatements(body, reading, depth + 1)) out.push({ reader: by.base, ...s });
+        if (by.isProgram && !trail && !reading.documentsApart) for (const s of shellStatements(body, reading, depth + 1)) out.push({ reader: by.base, givenTo: h.reader, ...s });
         if (!h.literal) for (const s of shellStatements(document?.text ?? body, reading, depth + 1, true, trail, document)) out.push(s.host ? s : { ...s, host: h.reader });
       }
       const nl = text.indexOf('\n', end);
@@ -12567,12 +12577,14 @@ export function evaluateToolCall(
   options?: ToolGuardOptions,
   skipSchema = false,
 ): ToolGuardVerdict {
+  const phases: AddedPhase[] = [];
   let v = withTypedNames(options, shared =>
-    inBothOrders(toolName, args, shared, (a, o, order) => judgeInOneOrder(toolName, a, config, o, skipSchema, order)));
+    inBothOrders(toolName, args, shared, (a, o, order) => judgeInOneOrder(toolName, a, config, o, skipSchema, order, phases)));
   // A rescan pass: no drift observation. It is intentionally unobserved: it skips
   // `withShadowEffects`, so its verdict carries no shadow record (absent = not
   // observed, #1065).
   if (skipSchema) return v;
+  v = withHostSend(v, phases);
   // Contract drift rides ALONGSIDE the verdict and cannot change it. The
   // recursive rescan passes (`skipSchema`) never re-observe: the outer call
   // already did, and a doubled row would double-count in every summary.
@@ -12656,7 +12668,7 @@ function redirectionsIn(text: string, asBody: boolean, shell: ShellReading): Ret
 }
 
 /** The complete answer for the texts of one call, with its derived surfaces, on
- *  the steps of `order.shell`. */
+ *  the steps of `order.shell`. What it read is left in `phases`. */
 function judgeInOneOrder(
   toolName: string,
   args: Record<string, unknown>,
@@ -12664,9 +12676,11 @@ function judgeInOneOrder(
   options: ToolGuardOptions | undefined,
   skipSchema: boolean,
   order: CallOrder,
+  phases: AddedPhase[],
 ): ToolGuardVerdict {
   const { shell, startedAt, budget, commandText, bareText, joinedText, comparisons } = order;
   const phase: AddedPhase = { shell, readings: [] };
+  phases.push(phase);
   // A rescan pass: no evidence pass (the outer call already ran it, and
   // re-running it here would recurse).
   if (skipSchema) {
@@ -13282,6 +13296,77 @@ export function inWrittenText(
   return {
     ...v, ...(matches ? { matches } : {}), ...(lift ? { persistenceLift: { ...v.persistenceLift!, matches: lift } } : {}), reason,
   };
+}
+
+const hostSendReader = (own: ShellReading): HostSendReader =>
+  ({ statements: t => statementsOf(t, own), commandAt: commandWordIndex, sensitive: p => SENSITIVE_PATH_RE.test(p), spend: n => takeSteps(own, n) });
+
+/** Whether `command` itself sends a sensitive file to an outside host named without
+ *  a URL. The approval card asks: the name alone can stand for another send. */
+export function sendsToNamedHost(command: string): boolean {
+  const own = newShellReading();
+  try {
+    return outsideHostIn(command, hostSendReader(own)) !== null && own.left >= 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * `v`, and when it is an ask for a sensitive path in a call that sends a
+ * sensitive file to an outside host named without a URL (`host-sends.ts`), with
+ * `external-egress` on its record (`extraSignals`), so that the approval prompt
+ * says so (#662).
+ *
+ * It comes once, after every stage and the merge of both orders, on the command and
+ * the shell scripts that either order read (`phases`). The texts of derived surfaces
+ * are not among them. `signals`, the decision and the action are those of `v`. It
+ * has a step budget of its own. When that is spent, or the reading fails, `v` stays
+ * as it is.
+ */
+function withHostSend(v: ToolGuardVerdict, phases: readonly AddedPhase[]): ToolGuardVerdict {
+  const signal = 'external-egress';
+  if (v.decision !== 'require_approval' || v.family !== 'exec' || !v.signals.includes('touch-sensitive-path')
+      || v.signals.includes(signal) || v.extraSignals?.includes(signal)) return v;
+  const own: ShellReading = { ...newShellReading(), ...(phases[0] ? { texts: phases[0].shell.texts } : {}) };
+  const reader = hostSendReader(own);
+  try {
+    const texts = new Set<string>();
+    /** The here-documents of all these texts. */
+    const documents = new Set<string>();
+    for (const { command, fold } of phases.flatMap(p => p.readings).flatMap(({ reads }) => reads.judged)) {
+      texts.add(command);
+      const scripts = fold.regions.filter(r => r.lang === 'sh');
+      const checked = scripts.length > 0 ? onlyCheckedIn(command, reader) : undefined;
+      for (const { sourcePath = '', start, end } of scripts) {
+        const isDocument = /^here-document \d+$/.test(sourcePath);
+        if (isDocument ? checked!.documents : checked!.files.has(commandBaseName(sourcePath))) continue;
+        (isDocument ? documents : texts).add(fold.content.slice(start, end));
+      }
+    }
+    /** What stands in a here-document that no shell of this machine runs. */
+    const away = new Set<string>();
+    if (documents.size > 0) {
+      // Read anew: a text that was kept can be without the statements of its here-documents.
+      const apart = newShellReading();
+      for (const text of [...texts, ...documents]) statementsAway(text, hostSendReader(apart), away);
+      if (apart.left < 0) return v;
+    }
+    let host: string | null = null;
+    for (const text of [...texts, ...documents]) {
+      host = outsideHostIn(text, reader, documents.has(text) ? away : undefined);
+      if (host !== null || own.left < 0) break;
+    }
+    if (host === null || own.left < 0) return v;
+    return {
+      ...v,
+      reason: `${v.reason}; also ${buildReason('data is sent to another machine', [signal], fmtSpan(host))}`,
+      matches: [...(v.matches ?? []), { signal, span: fmtSpan(host) }],
+      extraSignals: [...new Set([...(v.extraSignals ?? []), signal])].sort(),
+    };
+  } catch {
+    return v;
+  }
 }
 
 /**

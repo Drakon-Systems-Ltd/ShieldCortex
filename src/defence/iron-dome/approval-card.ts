@@ -36,8 +36,10 @@ import { existsSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { redactCredentials, scanForCredentials } from '../credential-leak/index.js';
+import { copyToHost, goesElsewhere, onlySends, readerOperands, teePassesOn } from './host-sends.js';
+import { BASE64_OPTIONS, CAT_OPTIONS, NC_OPTIONS, RSYNC_OPTIONS, SCP_OPTIONS, isFlag, parseOptions, sw, type OptionTable, type ParsedArgs } from './program-options.js';
 import { clonesWithPushSettingsOnly, fullCloneOptions, fullPushOptions, gitPushSettings, jointEffect, overwritesAndPrunes, prunesWithoutLease, readPush, type GitPushEffect, type GitPushSetting, type GitPushSignal } from './git-push-settings.js';
-import { classifyFamily, evaluateToolCall, extractCommand, extractPath, extractUrl, judgeWithGitSources, normaliseToolName, type GitSignalSource } from './tool-action-guard.js';
+import { classifyFamily, evaluateToolCall, extractCommand, extractPath, extractUrl, judgeWithGitSources, normaliseToolName, sendsToNamedHost, type GitSignalSource } from './tool-action-guard.js';
 
 /** What the card shows in place of a target that looks like a credential. */
 export const WITHHELD_SECRET = '(withheld: looks like a secret)';
@@ -890,8 +892,13 @@ interface Segment {
   masks: string[]; // Each word, quoted and escaped characters masked; longer than the word where `$(` cut it.
   /** Files named by `>`, `>>`, `>|`, `&>`, `<>` and `>& file` in this segment. */
   writes: string[];
+  /** A redirection takes its standard output away from a pipe behind it. */
+  elsewhere: boolean;
   /** Files named by `<` in this segment. */
   reads: string[];
+  /** The file its standard input is: of several `<` the last one, and none of another
+   *  descriptor. Null: a copy of another descriptor. */
+  stdin?: string | null;
   /** The segment's own text, as typed — what the guard is re-run on. */
   raw: string;
   /** Index of the pipeline (`a | b`) this segment belongs to. */
@@ -934,6 +941,12 @@ function parseShell(command: string): ParsedShell {
   let mask = '';
   let inWord = false;
   let redirect: 'write' | 'read' | 'dup' | 'dup-in' | null = null;
+  // The redirect under way is of standard output; one of them took it away.
+  let ofStdout = false;
+  let elsewhere = false;
+  // The redirect under way is of standard input; the file that one of them gave it.
+  let ofStdin = false;
+  let stdin: string | null | undefined;
   let segStart = 0;
   let pipeStart = 0;
   let pipeline = 0;
@@ -947,6 +960,8 @@ function parseShell(command: string): ParsedShell {
     if (/\{(?:[^{},.]|\.(?!\.))*(?:,|\.\.)[^{}]*\}/.test(mask)) doubts.add('brace-expansion');
     const w = clipWord(word);
     if (!redirect) masks.push(clipWord(mask));
+    if ((redirect === 'write' || redirect === 'dup') && ofStdout) elsewhere = goesElsewhere(word, redirect === 'dup', elsewhere, false);
+    if (ofStdin && (redirect === 'read' || redirect === 'dup-in')) stdin = redirect === 'read' ? w : null;
     if (redirect === 'write') writes.push(w);
     else if (redirect === 'read') reads.push(w);
     else if (redirect === 'dup') { if (!/^(?:\d+-?|-)$/.test(word)) writes.push(w); }
@@ -961,12 +976,14 @@ function parseShell(command: string): ParsedShell {
     if (redirect) doubts.add('unsupported-redirect');
     redirect = null;
     if (words.length > 0 || writes.length > 0 || reads.length > 0) {
-      segments.push({ words, masks, writes, reads, raw: text.slice(segStart, end).trim(), pipeline });
+      segments.push({ words, masks, writes, elsewhere, reads, stdin, raw: text.slice(segStart, end).trim(), pipeline });
     }
     words = [];
     masks = [];
     writes = [];
+    elsewhere = false;
     reads = [];
+    stdin = undefined;
     segStart = end + 1;
   };
   const endPipeline = (end: number) => {
@@ -1053,6 +1070,7 @@ function parseShell(command: string): ParsedShell {
         if (redirect) doubts.add('unsupported-redirect');
         i += text[i + 2] === '>' ? 2 : 1;
         redirect = 'write';
+        ofStdout = true;
         continue;
       }
       if (ch === '|' && text[i + 1] === '&') {
@@ -1068,7 +1086,12 @@ function parseShell(command: string): ParsedShell {
     }
     if (ch === '>' || ch === '<') {
       // A bare fd number (`2>`) or `{fd}` before the operator is not a word.
+      // Without a number `>` is of standard output, and `<>` of standard input.
+      ofStdout = ch === '>';
+      ofStdin = ch === '<';
       if (inWord && /^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})$/.test(mask)) {
+        ofStdout = /^0*1$/.test(mask);
+        ofStdin = /^0+$/.test(mask);
         word = '';
         mask = '';
         inWord = false;
@@ -1126,29 +1149,14 @@ const SYSTEM_BIN_DIRS = new Set([
 ]);
 const isTrustedProgram = (argv0: string) => !argv0.includes('/') || SYSTEM_BIN_DIRS.has(dirname(argv0));
 
-const isFlag = (a: string) => a.startsWith('-') && a !== '-';
-const sw = (s: string): readonly string[] => s.split(/\s+/).filter(Boolean);
-
 /**
- * What a program's options are, so its operands can be told from option
- * values (#648 r2 S7) and an option it does not know can make the card
- * generic (#648 r3 R1). `value`: short letters that take a value (attached or
- * the next word). `valueLong`/`boolLong`: long options. `risky`: options that
- * put the call outside the understood subset, with the doubt they raise.
+ * A program's option table (`program-options.ts`): an option it does not know
+ * can make the card generic (#648 r3 R1). `risky`: options that put the call
+ * outside the understood subset, with the doubt they raise.
  */
-interface ProgramOptions {
-  value?: string;
-  valueLong?: readonly string[];
-  boolLong?: readonly string[];
-  /** Long options that take TWO values (`jq --arg name value`). */
-  pairLong?: readonly string[];
-  /** Single-dash words that take a value (`xxd -cols 8`). */
-  valueWords?: readonly string[];
+interface ProgramOptions extends OptionTable {
   risky?: ReadonlyArray<readonly [RegExp, ShellDoubt]>;
 }
-
-/** Switches every GNU-style tool shares. */
-const COMMON_SWITCHES = new Set(sw('help version verbose quiet silent force recursive dry-run interactive no-clobber debug null zero zero-terminated'));
 
 const GREP_OPTIONS: ProgramOptions = {
   value: 'efmABCdD',
@@ -1163,11 +1171,6 @@ const CHMOD_OPTIONS: ProgramOptions = {
 };
 const SUM_OPTIONS: ProgramOptions = { boolLong: sw('check binary text status strict tag ignore-missing warn') };
 const SSH_OPTIONS: ProgramOptions = { value: 'BbcDEeFIiJLlmOopQRSWw' };
-const NC_OPTIONS: ProgramOptions = {
-  value: 'IiMmOPpqsTVWwXxdo',
-  valueLong: sw('proxy proxy-type proxy-auth source-port source wait idle-timeout max-conns'),
-  boolLong: sw('listen keep-open udp nodns ssl crlf recv-only send-only no-shutdown'),
-};
 const JS_INSTALL_OPTIONS: ProgramOptions = {
   value: 'w',
   valueLong: sw('registry prefix cache tag workspace omit include install-strategy filter'),
@@ -1196,7 +1199,7 @@ const HTTP_OPTIONS: ProgramOptions = { value: 'oa', valueLong: sw('output auth a
 const NPX_OPTIONS: ProgramOptions = { value: 'p', valueLong: sw('package'), boolLong: sw('yes no ignore-existing'), risky: [[/^(?:-c|--call)$/, 'exec-wrapper']] };
 
 const PROGRAM_OPTIONS: Readonly<Record<string, ProgramOptions>> = {
-  cat: { boolLong: sw('number number-nonblank show-all show-ends show-tabs show-nonprinting squeeze-blank') },
+  cat: CAT_OPTIONS,
   head: { value: 'nc', valueLong: sw('lines bytes') },
   tail: { value: 'ncs', valueLong: sw('lines bytes sleep-interval pid max-unchanged-stats'), boolLong: sw('follow retry') },
   less: {
@@ -1212,9 +1215,7 @@ const PROGRAM_OPTIONS: Readonly<Record<string, ProgramOptions>> = {
   od: { value: 'ANjtwS', valueLong: sw('address-radix read-bytes skip-bytes format width strings endian'), boolLong: sw('output-duplicates traditional') },
   hexdump: { value: 'nsef', valueLong: sw('length skip format format-file') , boolLong: sw('canonical no-squeezing') },
   base64: {
-    value: 'w',
-    valueLong: sw('wrap'),
-    boolLong: sw('decode ignore-garbage'),
+    ...BASE64_OPTIONS,
     // macOS `-i FILE -o FILE` (GNU `-i` is a switch): which one runs is unknown.
     risky: [[/^(?:-[io]|--input|--output)$/, 'unknown-writer']],
   },
@@ -1307,17 +1308,9 @@ const PROGRAM_OPTIONS: Readonly<Record<string, ProgramOptions>> = {
   http: HTTP_OPTIONS, https: HTTP_OPTIONS, xh: HTTP_OPTIONS,
   ssh: SSH_OPTIONS,
   mosh: SSH_OPTIONS,
-  scp: { value: 'cFiloPSJD', risky: [[/^-[SF]$/, 'remote-shell']] },
+  scp: { ...SCP_OPTIONS, risky: [[/^-[SF]$/, 'remote-shell']] },
   sftp: { value: 'BbcDFiloPRSs', risky: [[/^-[SFDs]$/, 'remote-shell']] },
-  rsync: {
-    value: 'efBTM',
-    valueLong: sw(`rsh rsync-path remote-option exclude include exclude-from include-from files-from chmod info bwlimit timeout port backup-dir
-      suffix filter temp-dir block-size compare-dest copy-dest link-dest`),
-    boolLong: sw(`archive compress delete progress partial recursive human-readable checksum update times perms links hard-links stats
-      itemize-changes remove-source-files delete-after delete-before delete-during delete-excluded inplace append sparse one-file-system
-      numeric-ids owner group devices specials no-perms ignore-existing size-only backup mkpath copy-links safe-links relative no-motd`),
-    risky: [[/^(?:-[eM]|--rsh|--rsync-path|--remote-option)$/, 'remote-shell']],
-  },
+  rsync: { ...RSYNC_OPTIONS, risky: [[/^(?:-[eM]|--rsh|--rsync-path|--remote-option)$/, 'remote-shell']] },
   nc: NC_OPTIONS, netcat: NC_OPTIONS,
   ncat: { ...NC_OPTIONS, risky: [[/^(?:-[ox]|--output|--hex-dump|--append-output)$/, 'unknown-writer']] },
   pkill: {
@@ -1350,50 +1343,9 @@ const PROGRAM_OPTIONS: Readonly<Record<string, ProgramOptions>> = {
 /** curl's `-i` is `--include`, a switch, though the letter is shared above. */
 const CURL_SWITCHES = 'i';
 
-interface ParsedArgs {
-  operands: string[];
-  /** Every option met, with its value (`''` for a switch). */
-  options: Array<[string, string]>;
-  /** A long option the program's table does not know, without `=value`. */
-  unknownLong: boolean;
-}
-
-/** Split `args` into operands and options by `prog`'s option table. Everything
- *  after `--` is an operand. */
+/** Split `args` into operands and options by `prog`'s option table. */
 function parseArgs(prog: string, args: string[], spec: ProgramOptions | undefined = own(PROGRAM_OPTIONS, prog)): ParsedArgs {
-  const operands: string[] = [];
-  const options: Array<[string, string]> = [];
-  let unknownLong = false;
-  for (let i = 0; i < args.length; i += 1) {
-    const a = args[i];
-    if (a === '--') { operands.push(...args.slice(i + 1)); break; }
-    if (!isFlag(a)) { operands.push(a); continue; }
-    if (spec?.valueWords) {
-      if (spec.valueWords.includes(a)) { options.push([a, args[i + 1] ?? '']); i += 1; } else options.push([a, '']);
-      continue;
-    }
-    if (a.startsWith('--')) {
-      const eq = a.indexOf('=');
-      const name = eq === -1 ? a.slice(2) : a.slice(2, eq);
-      if (spec?.pairLong?.includes(name)) { options.push([`--${name}`, args[i + 1] ?? '']); i += 2; continue; }
-      if (eq !== -1) { options.push([`--${name}`, a.slice(eq + 1)]); continue; }
-      if (spec?.valueLong?.includes(name)) { options.push([`--${name}`, args[i + 1] ?? '']); i += 1; continue; }
-      if (!spec?.boolLong?.includes(name) && !COMMON_SWITCHES.has(name)) unknownLong = true;
-      options.push([`--${name}`, '']);
-      continue;
-    }
-    for (let k = 1; k < a.length; k += 1) {
-      const c = a[k];
-      if (spec?.value?.includes(c) && !(prog === 'curl' && CURL_SWITCHES.includes(c))) {
-        const attached = a.slice(k + 1);
-        if (attached) options.push([`-${c}`, attached]);
-        else { options.push([`-${c}`, args[i + 1] ?? '']); i += 1; }
-        break;
-      }
-      options.push([`-${c}`, '']);
-    }
-  }
-  return { operands, options, unknownLong };
+  return parseOptions(args, spec, prog === 'curl' ? CURL_SWITCHES : '');
 }
 
 /** The operands of `prog`: arguments that are neither options nor an option's value. */
@@ -2115,6 +2067,8 @@ interface Described {
   /** #815 A: which fixed webhook template stands for it, where the category
    *  alone is too coarse (a force-push, not just "git"). */
   kind?: CardActionKind;
+  /** The files it is about, where not every word of the steps counts for its place. */
+  files?: readonly string[];
 }
 
 interface ShellContext {
@@ -2136,6 +2090,9 @@ interface ShellContext {
   raised?: RaisedPushSignals;
   /** Tests only: the system-level git config files. */
   gitSystemConfig?: readonly string[];
+  /** Describe the command only as one send to a host named without a URL and
+   *  nothing else (`isSendAlone`). */
+  sendAlone?: true;
 }
 
 /**
@@ -2635,9 +2592,11 @@ const NO_WEB_HOST = 'a web address it could not show safely';
 /** A curl `-F name=@file` / `name=<file` part: the file it uploads. */
 const FORM_FILE = /^[^=]*=[@<]([^;]*)/;
 
-/** What a sending step sends: its own upload files, its `<` reads, and
- *  whether it sends its stdin. Null when the step is not a sender. */
-function senderOf(step: Step): { dest: string | null; files: string[]; stdin: boolean } | null {
+/** What a sending step sends: its own upload files, and whether it sends its
+ *  stdin. Null when the step is not a sender; scp and rsync are one only in a
+ *  call that is such a send and nothing else (`alone`). They send nothing of
+ *  what `<` gives them. */
+function senderOf(step: Step, alone: boolean): { dest: string | null; files: string[]; stdin: boolean } | null {
   const { prog, argv0, args } = step.u;
   if (!isTrustedProgram(argv0)) return null;
   const files: string[] = [];
@@ -2669,23 +2628,52 @@ function senderOf(step: Step): { dest: string | null; files: string[]; stdin: bo
       .filter((a) => (/[A-Za-z]/.test(a) ? /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(a) : /^\d{1,3}(?:\.\d{1,3}){3}$/.test(a)))
       .map((a) => safeHost(`x@${a}`)).find((h) => h && !isWithheld(h)) ?? null;
   } else {
-    return null;
+    const copy = alone ? copyToHost(prog, args) : null;
+    if (!copy) return null;
+    files.push(...copy.files);
+    const host = safeHost(`x@${copy.host}`);
+    dest = host && !isWithheld(host) ? host : 'another machine';
   }
   return { dest, files, stdin };
 }
 
 /** Plain readers a sender's stdin may come from: they pass a file through
- *  unchanged or re-encoded. `tee` passes its own stdin on. */
-function readerSources(step: Step): { files: string[]; stdin: boolean } | null {
+ *  unchanged or re-encoded. `tee` passes its own stdin on. A reader takes its
+ *  stdin only without an operand or for `-`, and of several `<` the last one
+ *  counts (`filesGiven` in `host-sends.ts` reads them the same way). A `tee` with a
+ *  `<` is a source only in a call that is one send and nothing else (`alone`), and
+ *  there a `tee` that prints a text of its own is none. */
+function readerSources(step: Step, alone: boolean): { files: string[]; stdin: boolean } | null {
   const { prog, argv0, args } = step.u;
-  if (!isTrustedProgram(argv0) || step.seg.writes.some((w) => !isBitBucket(w))) return null;
-  if (prog === 'tee') return { files: [], stdin: true };
-  if (prog !== 'cat' && prog !== 'base64' && prog !== 'gzip') return null;
-  const pos = operands(prog, args);
-  // gzip only writes to stdout with -c; otherwise it compresses in place.
-  if (prog === 'gzip' && pos.length > 0 && !args.some((a) => /^(?:-[A-Za-z]*c[A-Za-z]*|--stdout|--to-stdout)$/.test(a))) return null;
-  const files = [...pos.filter((f) => f !== '-'), ...step.seg.reads];
-  return { files, stdin: (pos.length === 0 && step.seg.reads.length === 0) || pos.includes('-') };
+  if (!isTrustedProgram(argv0) || step.seg.elsewhere || step.seg.writes.some((w) => !isBitBucket(w))) return null;
+  const given = typeof step.seg.stdin === 'string' ? [step.seg.stdin] : [];
+  if (prog === 'tee' && alone && !teePassesOn(args)) return null;
+  if (prog === 'tee') return given.length === 0 || alone ? { files: given, stdin: given.length === 0 } : null;
+  const pos = readerOperands(prog, args);
+  if (!pos) return null;
+  const files = pos.filter((f) => f !== '-');
+  const takesStdin = pos.length === 0 || files.length < pos.length;
+  if (takesStdin) files.push(...given);
+  return { files, stdin: takesStdin && given.length === 0 };
+}
+
+/** Whether these steps are one send to a host named without a URL and nothing
+ *  else: the last one sends and has no option with another effect (`onlySends`),
+ *  those before it are plain readers that feed it, none writes a file, and none has
+ *  an assignment in front, which can change what a program does. */
+function isSendAlone(steps: Step[]): boolean {
+  const last = steps[steps.length - 1];
+  const sender = senderOf(last, true);
+  if (!sender || !onlySends(last.u.prog, last.u.args)) return false;
+  if (steps.length > 1 && (!sender.stdin || last.seg.stdin !== undefined)) return false;
+  return steps.every((s, i) => {
+    if (s.u.assigns.length > 0 || s.seg.stdin === null) return false;
+    const written = [...s.seg.writes, ...(writerOutputs(s.u.prog, s.u.args)?.outputs ?? [])];
+    if (written.some((w) => !isBitBucket(w))) return false;
+    if (s === last) return true;
+    const source = readerSources(s, true);
+    return source !== null && (i === 0 || source.stdin);
+  });
 }
 
 interface Flow extends Described {
@@ -2698,19 +2686,21 @@ interface Flow extends Described {
  * A pipeline that sends data, described by where the data goes:
  * `cat ./readme.txt | curl -d @- https://example.com/in` → `Send a file
  * ("./readme.txt") to example.com`. The files are the sender's own upload
- * files, its `<` reads, and — when it sends its stdin — files read upstream
- * through plain readers. A source the card cannot follow names no file.
+ * files, its `<` reads (`alone`: the last one, and none for a copy), and — when
+ * it sends its stdin — files read upstream through plain readers. A source the
+ * card cannot follow names no file.
  */
-function describeSendFlow(pipelineSteps: Step[]): Flow | null {
-  const at = pipelineSteps.findIndex((s) => senderOf(s) !== null);
-  if (at === -1 || pipelineSteps.slice(at + 1).some((s) => senderOf(s) !== null)) return null;
+function describeSendFlow(pipelineSteps: Step[], alone: boolean): Flow | null {
+  const at = pipelineSteps.findIndex((s) => senderOf(s, alone) !== null);
+  if (at === -1 || pipelineSteps.slice(at + 1).some((s) => senderOf(s, alone) !== null)) return null;
   const step = pipelineSteps[at];
-  const sender = senderOf(step)!;
+  const sender = senderOf(step, alone)!;
   if (writerOutputs(step.u.prog, step.u.args)?.outputs.length || step.seg.writes.some((w) => !isBitBucket(w))) return null;
-  const files = [...sender.files, ...step.seg.reads];
-  if (sender.stdin && step.seg.reads.length === 0) {
+  const given = !alone ? step.seg.reads : sender.stdin && step.seg.stdin ? [step.seg.stdin] : [];
+  const files = [...sender.files, ...given];
+  if (sender.stdin && given.length === 0) {
     for (let i = at - 1; i >= 0; i -= 1) {
-      const src = readerSources(pipelineSteps[i]);
+      const src = readerSources(pipelineSteps[i], alone);
       if (!src) break;
       files.push(...src.files);
       if (!src.stdin) break;
@@ -2719,7 +2709,7 @@ function describeSendFlow(pipelineSteps: Step[]): Flow | null {
   const raw = RAW_SOCKETS.has(step.u.prog);
   const dest = sender.dest ?? (raw ? 'another machine' : NO_WEB_HOST);
   const sentence = files.length > 0 ? sendPhrase(files, dest) : `Send data to ${dest} (${step.u.prog})`;
-  return { category: 'network', kind: 'send', sentence: withSudo(sentence, step), step, members: pipelineSteps };
+  return { category: 'network', kind: 'send', sentence: withSudo(sentence, step), step, members: pipelineSteps, ...(alone ? { files } : {}) };
 }
 
 /** Does this WHAT show `cls`? Read from the sentence and its kind. */
@@ -2936,6 +2926,7 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
   // A truncated command has an unseen tail: it cannot be "fully understood".
   const outside = truncated || [...doubts].some((d) => OUTSIDE_UNDERSTOOD_SUBSET[d].effect === 'generic');
   if (GATE.enabled && outside) return generic();
+  if (ctx.sendAlone && (pipelines.length !== 1 || !isSendAlone(steps))) return generic();
   ctx.dropGitHost = doubts.has('git-repo-option');
   // Review r5 (B5): the whole command, before any operand is chosen or cut.
   try {
@@ -2954,7 +2945,7 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
   // the sender's pipeline, naming what it sends — never by one harmless step.
   if (ctx.signals.some((s) => signalClass(s) === 'send')) {
     const flows = pipelines
-      .map((_, i) => describeSendFlow(steps.filter((s) => s.seg.pipeline === i)))
+      .map((_, i) => describeSendFlow(steps.filter((s) => s.seg.pipeline === i), ctx.sendAlone === true))
       .filter((f): f is Flow => f !== null);
     const pick = flows.length > 1 ? riskiest(flows.map((f) => pipelines[f.step.seg.pipeline]), new Set(ctx.signals), leads) : 0;
     const flow = flows[Math.max(0, pick)];
@@ -3378,6 +3369,35 @@ const [EXPLAIN_MIN, EXPLAIN_MAX, EXPLAIN_ROOM] = [58, 88, 151]; // Room: 256 les
 /** The room left by the reasons that will be shown. A WHY too long to show whole still leaves the WHAT 64. */
 const explainRoom = (reason: string) => Math.min(EXPLAIN_MAX, EXPLAIN_ROOM - (reason.length <= EXPLAIN_ROOM - EXPLAIN_MIN ? reason : fitReasons(reason, EXPLAIN_ROOM - WHAT_FLOOR)).length);
 
+/** The name the guard keeps on its record when a call sends a sensitive file to a
+ *  host named without a URL. */
+const HOST_SEND = 'external-egress';
+/** The text of such a send. */
+const NAMED_SEND_RE = /^Send (?:a file|\d+ files)\b/;
+
+/** What both cards say a call does: `describeAction`, but for a command that is one
+ *  send of a sensitive file to a host named without a URL and nothing else. That one
+ *  has the file and the host when the card can tell both. */
+function describeCall(input: ApprovalCardInput, raised?: RaisedPushSignals): ActionDescription {
+  const described = describeAction(input, raised);
+  const signals = Array.isArray(input.signals) ? input.signals.map(String) : [];
+  const recorded = Array.isArray(input.extraSignals) && input.extraSignals.includes(HOST_SEND);
+  if (!recorded && !signals.includes(HOST_SEND)) return described;
+  if (classifyFamily(String(input.tool ?? '')) !== 'exec' || !input.input || typeof input.input !== 'object' || Array.isArray(input.input)) return described;
+  try {
+    const command = extractCommand(input.input as Record<string, unknown>);
+    // The name can be there for another reason, such as a request to a URL or a send in a script.
+    if (!sendsToNamedHost(command)) return described;
+    const sent = describeShell(command, {
+      signals: [...new Set([...signals, HOST_SEND])], cwd: input.cwd, agentPid: input.agentPid, procRoot: input.procRoot, gitSystemConfig: input.gitSystemConfig, sendAlone: true,
+    });
+    const names = NAMED_SEND_RE.test(sent.text) && !/ to another machine\b|\(withheld|\(\+\d+ more/.test(sent.text);
+    return sent.confident && names ? sent : described;
+  } catch {
+    return described;
+  }
+}
+
 /** What raised the push signals among `signals` in a call, and what its push settings do. */
 function pushSources(tool: string, args: Record<string, unknown>, signals: readonly string[]): RaisedPushSignals {
   if (!signals.some(isPushSignal)) return { sources: {} };
@@ -3417,7 +3437,7 @@ function cardOfSignals(input: ApprovalCardInput, onRecord: readonly string[]): {
   const command = isExec ? extractCommand(args) : '';
   const signals = Array.isArray(input.signals) ? input.signals.map(String) : [];
   const raised = pushSources(isExec ? 'Bash' : String(input.tool ?? ''), isExec ? { command } : args, [...signals, ...onRecord]);
-  const described = describeAction(input, isExec ? raised : undefined);
+  const described = describeCall(input, isExec ? raised : undefined);
   let shown = describeSources(input.signals, raised);
   if (described.actionClass === undefined || !isExec) return { action: described.text, reason: shown, raised };
   if (CONTROL_SIGNALS.some((id) => signals.includes(id)) && onlyMentionsControl(command)) {
@@ -3449,7 +3469,9 @@ export interface ApprovalCardSummary {
 
 export interface ApprovalCardInput extends ApprovalCardActionInput, ApprovalCardWhoInput {
   /** Rule names the guard found and keeps on its record only. They are on the WHY
-   *  line behind the reasons of `signals`; the WHAT is chosen without them. */
+   *  line behind the reasons of `signals`; the WHAT is chosen without them, but for
+   *  `external-egress` when the command is such a send and nothing else
+   *  (`describeCall`). */
   extraSignals?: readonly string[];
 }
 
@@ -3565,9 +3587,10 @@ function placedClass(kind: CardActionKind, paths: readonly string[]): CardAction
 }
 
 /** The class of the step(s) a confident shell WHAT stands for. The place is
- *  read from every word and redirect of those steps (not URLs). */
+ *  read from the files it is about, or else from every word and redirect of those
+ *  steps (not URLs). */
 function shellActionClass(chosen: Described, members: readonly Step[]): CardActionClass {
-  const words = members.flatMap((s) => [...s.u.args, ...s.seg.reads, ...s.seg.writes]);
+  const words = chosen.files ?? members.flatMap((s) => [...s.u.args, ...s.seg.reads, ...s.seg.writes]);
   return placedClass(chosen.kind ?? CATEGORY_KINDS[chosen.category], words.filter((w) => !/^[a-z][a-z0-9+.-]*:\/\//i.test(w)));
 }
 
@@ -3643,7 +3666,7 @@ export function buildTemplateApprovalCard(input: ApprovalCardInput): ApprovalCar
   let actionClass: CardActionClass = 'tool';
   try {
     // A description with no class (the pre-5.18 public shape) is the generic template.
-    actionClass = describeAction(input).actionClass ?? 'tool';
+    actionClass = describeCall(input).actionClass ?? 'tool';
   } catch {
     /* the generic template */
   }
