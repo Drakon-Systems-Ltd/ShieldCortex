@@ -36,7 +36,8 @@ import { existsSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { redactCredentials, scanForCredentials } from '../credential-leak/index.js';
-import { classifyFamily, evaluateToolCall, extractCommand, extractPath, extractUrl, normaliseToolName } from './tool-action-guard.js';
+import { clonesWithPushSettingsOnly, fullCloneOptions, fullPushOptions, gitPushSettings, jointEffect, overwritesAndPrunes, prunesWithoutLease, readPush, type GitPushEffect, type GitPushSetting, type GitPushSignal } from './git-push-settings.js';
+import { classifyFamily, evaluateToolCall, extractCommand, extractPath, extractUrl, judgeWithGitSources, normaliseToolName, type GitSignalSource } from './tool-action-guard.js';
 
 /** What the card shows in place of a target that looks like a credential. */
 export const WITHHELD_SECRET = '(withheld: looks like a secret)';
@@ -358,15 +359,17 @@ export function describeSignals(signals: readonly string[] | undefined): string 
 }
 
 /** The WHY line's body with every name the guard found: the reasons of `signals`
- *  (`shown`, where the card words them itself), then those only `extraSignals` has. */
+ *  (`shown`, where the card words them itself), then those only `extraSignals` has,
+ *  in the words of `describe`. */
 export function describeFound(
   signals: readonly string[] | undefined,
   extraSignals: readonly string[] | undefined,
   shown: string = describeSignals(signals),
+  describe: (signals: readonly string[]) => string = describeSignals,
 ): string {
   if (!Array.isArray(extraSignals) || extraSignals.length === 0) return shown;
-  const own = Array.isArray(signals) && signals.length > 0 ? describeSignals(signals).split(REASON_SEPARATOR) : [];
-  const others = describeSignals(extraSignals).split(REASON_SEPARATOR).filter((r) => !own.includes(r));
+  const own = Array.isArray(signals) && signals.length > 0 ? [describeSignals(signals), shown].flatMap((r) => r.split(REASON_SEPARATOR)) : [];
+  const others = describe(extraSignals).split(REASON_SEPARATOR).filter((r) => !own.includes(r));
   return [...(own.length > 0 ? [shown] : []), ...others].join(REASON_SEPARATOR);
 }
 
@@ -1702,7 +1705,7 @@ const TARGETED = new Set([
  * an interpreter reading stdin from a download earlier in its pipeline — the
  * one stdin form the card understands ("Download from X and run it").
  */
-function stepDoubts(seg: Segment, u: Unwrapped, afterCd: boolean, fedByDownload: boolean): ShellDoubt[] {
+function stepDoubts(seg: Segment, u: Unwrapped, afterCd: boolean, fedByDownload: boolean, typed = false, alone = false): ShellDoubt[] {
   const doubts: ShellDoubt[] = [...u.doubts];
   const { prog, args } = u;
   if (RESERVED_WORDS.has(seg.words[0] ?? '') || RESERVED_WORDS.has(u.argv0)) doubts.push('shell-syntax');
@@ -1735,7 +1738,7 @@ function stepDoubts(seg: Segment, u: Unwrapped, afterCd: boolean, fedByDownload:
     if (run.stdin && !fedByDownload) doubts.push('inline-code');
   }
   if (EDITORS.has(prog) && args.some((a) => isFlag(a) || a.startsWith('+'))) doubts.push('unknown-option');
-  if (prog === 'git') doubts.push(...gitDoubts(args, afterCd || u.chdir));
+  if (prog === 'git') doubts.push(...gitDoubts(args, afterCd || u.chdir, typed, alone));
   const parsed = TARGETED.has(prog) || Object.hasOwn(PROGRAM_OPTIONS, prog) ? parseArgs(prog, args) : null;
   if (parsed) {
     if (parsed.unknownLong && (TARGETED.has(prog) || own(PKG_MANAGERS, prog)?.install.test(parsed.operands[0] ?? ''))) doubts.push('unknown-option');
@@ -1801,10 +1804,12 @@ const GIT_SUB_OPTIONS: Readonly<Record<string, ProgramOptions>> = {
 };
 const GIT_NETWORK = new Set(Object.keys(GIT_SUB_OPTIONS));
 
-/** Where a git command's options and environment put it (#648 r3 R1, R2). */
-function gitDoubts(args: string[], dirChanged: boolean): ShellDoubt[] {
+/** Where a git command's options and environment put it (#648 r3 R1, R2). `typed` as in `ShellContext`, `alone` for the only step. */
+function gitDoubts(args: string[], dirChanged: boolean, typed: boolean, alone: boolean): ShellDoubt[] {
   const doubts: ShellDoubt[] = dirChanged ? ['git-repo-option'] : [];
-  const { globals, sub, rest } = splitGit(args);
+  const { globals, sub, rest, settings } = splitGit(args, typed, alone);
+  // The WHAT names the push setting such a clone writes.
+  const named = settings.length > 0 && sub === 'clone' && clonesWithPushSettingsOnly(rest);
   for (const [flag, value] of globals.options) {
     if (/^(?:-C|--git-dir|--work-tree|--namespace)$/.test(flag)) doubts.push('git-repo-option');
     if (/^(?:-c|--config-env|--super-prefix)$/.test(flag) || (flag === '--exec-path' && value)) doubts.push('git-config-override');
@@ -1815,14 +1820,19 @@ function gitDoubts(args: string[], dirChanged: boolean): ShellDoubt[] {
     if (p.unknownLong) doubts.push('unknown-option');
     for (const [flag] of p.options) {
       if (flag === '--repo') doubts.push('git-repo-option');
+      if (named && /^(?:-c|--config)$/.test(flag)) continue;
       if (/^(?:--receive-pack|--exec|--upload-pack|--template|--config)$/.test(flag) || (sub === 'clone' && /^-[cu]$/.test(flag))) doubts.push('git-config-override');
     }
   }
   return doubts;
 }
 
-/** git's global options, its subcommand, and the subcommand's arguments. */
-function splitGit(args: string[]): { globals: ParsedArgs; sub: string | undefined; rest: string[] } {
+/**
+ * git's global options, its subcommand, the subcommand's arguments, and the push settings the call writes.
+ * The abbreviated options of a push or a clone that raises a push signal are in full. With `typed` neither is read,
+ * except for a push that prunes beside a force option and is the only step (`alone`).
+ */
+function splitGit(args: string[], typed: boolean, alone = false): { globals: ParsedArgs; sub: string | undefined; rest: string[]; settings: GitPushSetting[]; prunes: boolean; prunesOnly: boolean } {
   let i = 0;
   const head: string[] = [];
   while (i < args.length && isFlag(args[i])) {
@@ -1831,7 +1841,15 @@ function splitGit(args: string[]): { globals: ParsedArgs; sub: string | undefine
     if (/^-[Cc]$/.test(a) || (/^--(?:git-dir|work-tree|namespace|config-env|super-prefix)$/.test(a))) { head.push(args[i + 1] ?? ''); i += 1; }
     i += 1;
   }
-  return { globals: parseArgs('git', head, GIT_GLOBAL), sub: args[i], rest: args.slice(i + 1) };
+  const prunes = args[i] === 'push' && overwritesAndPrunes(args.slice(i + 1));
+  const prunesOnly = args[i] === 'push' && prunesWithoutLease(args.slice(i + 1));
+  const split = { globals: parseArgs('git', head, GIT_GLOBAL), sub: args[i], rest: args.slice(i + 1), settings: [], prunes, prunesOnly };
+  if (typed && !((prunes || prunesOnly) && alone)) return split;
+  if (split.sub === 'push') return readPush(split.rest).signals.length > 0 ? { ...split, rest: fullPushOptions(split.rest) } : split;
+  const settings = gitPushSettings(args).filter((s) => s.written);
+  if (settings.length === 0) return split;
+  const sub = split.sub?.toLowerCase();
+  return { ...split, sub, settings, rest: sub === 'clone' ? fullCloneOptions(split.rest) : split.rest };
 }
 
 interface GitConfigEntry { section: string; sub: string | null; key: string; value: string }
@@ -2001,20 +2019,34 @@ function remoteLabel(op: string, remoteArg: string | undefined, entries: boolean
 }
 
 function describeGit(args: string[], ctx: ShellContext): Described {
-  const { sub, rest } = splitGit(args);
+  const { sub, rest, settings, prunes, prunesOnly } = splitGit(args, ctx.typed === true, ctx.alone);
+  if (settings.length > 0) {
+    // Nothing is pushed yet. The remote's name goes through the same gate as a push's.
+    const effect = ctx.pushEffect ?? jointEffect(settings.map((s) => s.effect));
+    const what = `et pushes to ${remoteLabel('push', settings[0].remote, true)} ${effect} branches (git ${sub})`;
+    return sub === 'clone' ? { category: 'network', kind: 'git', sentence: `Clone a repository and l${what}` } : { category: 'git', kind: 'git', sentence: `L${what}` };
+  }
   if (sub && GIT_NETWORK.has(sub)) {
-    const pos = parseArgs(`git ${sub}`, rest, own(GIT_SUB_OPTIONS, sub)).operands;
+    // A push whose options raise a signal is read by git-push-settings.ts, its words without the options' values.
+    const read = sub === 'push' && !ctx.typed ? readPush(rest) : null;
+    const push = read && read.signals.length > 0 ? read : null;
+    const pos = push ? [push.remote, ...push.refs] : parseArgs(`git ${sub}`, rest, own(GIT_SUB_OPTIONS, sub)).operands;
+    const words = push ? push.words : rest;
     const remoteArg = pos[0];
     const host = gitRemoteHost(ctx, sub, remoteArg);
     // With no remote named and the default redirected, the remote is unknown.
     const where = host ?? remoteLabel(sub, remoteArg, !(remoteArg === undefined && (ctx.dropGitHost || gitDefaultRedirected(ctx))));
-    const force = sub === 'push' && rest.some((a) => /^(?:-[A-Za-z]*f[A-Za-z]*|--force|--force-with-lease(?:=.*)?|--mirror)$/.test(a) || /^\+/.test(a));
-    const del = sub === 'push' && rest.some((a) => /^(?:-d|--delete)$/.test(a) || /^:/.test(a));
-    const branch = sub === 'push' ? pos.slice(1).map((b) => b.replace(/^[+:]/, '')).find(Boolean) : undefined;
+    const force = push?.signals.includes('git-force-push') || (sub === 'push' && words.some((a) => /^(?:-[A-Za-z]*f[A-Za-z]*|--force|--force-with-lease(?:=.*)?|--mirror)$/.test(a) || /^\+./.test(a)));
+    const del = sub === 'push' && words.some((a) => /^(?:-d|--delete)$/.test(a) || /^:./.test(a));
+    const branch = sub === 'push' ? pos.slice(1).map((b) => b?.replace(/^[+:]/, '')).find(Boolean) : undefined;
     const branchText = branch ? ` (branch ${quoted(branch, 40)})` : '';
+    const onlyPrunes = prunesOnly && (push !== null || ctx.alone === true);
     // The WHY line carries "may overwrite history"; the WHAT stays short.
-    if (force) return { category: 'git', kind: 'force-push', sentence: `Force-push to ${where}${branchText} (git push --force)` };
-    if (del) return { category: 'git', kind: 'delete-remote-branch', sentence: `Delete a branch on ${where}${branchText} (git push --delete)` };
+    if (prunes && (force || ctx.alone)) return { category: 'git', kind: 'force-push', sentence: `Force-push to ${where}${branchText} and may delete branches there` };
+    if (force && !onlyPrunes) return { category: 'git', kind: 'force-push', sentence: `Force-push to ${where}${branchText} (git push --force)` };
+    if (del && !onlyPrunes) return { category: 'git', kind: 'delete-remote-branch', sentence: `Delete a branch on ${where}${branchText} (git push --delete)` };
+    // A branch named beside `--prune` is pushed; those deleted are not in the call.
+    if (push || onlyPrunes) return { category: 'git', kind: 'delete-remote-branch', sentence: `May delete branches on ${where} (git push --prune)` };
     return { category: 'network', kind: 'git-remote', sentence: `Send data to ${where} (git ${sub})` };
   }
   if (sub === 'branch' && rest.some((a) => /^(?:-D|-d|--delete)$/.test(a))) {
@@ -2092,6 +2124,16 @@ interface ShellContext {
   procRoot?: string;
   /** A repository option or earlier `cd` moved the repository (#648 r3 R2). */
   dropGitHost?: boolean;
+  /** A push or a branch delete typed in the command raises a git signal: the WHAT is about that one,
+   *  and the options and settings that raise the signals as well are left to the WHY, except `--prune`
+   *  beside an overwrite. */
+  typed?: boolean;
+  /** The command is one step. */
+  alone?: boolean;
+  /** What the push settings of the whole command do together. */
+  pushEffect?: GitPushEffect;
+  /** The answer of `pushSources` for the whole command, where the caller has it. */
+  raised?: RaisedPushSignals;
   /** Tests only: the system-level git config files. */
   gitSystemConfig?: readonly string[];
 }
@@ -2731,12 +2773,33 @@ const SEVERITY_RANK: Readonly<Record<string, number>> = { benign: 0, sensitive: 
 /** Steps (and pipelines) the guard is re-run on to find the risky one. */
 const MAX_ATTRIBUTED = 32;
 
-/** The guard's own verdict on one piece of the command. Pure and
- *  synchronous; any failure reads as "tripped nothing". */
-function guardOn(text: string): { signals: readonly string[]; rank: number } {
+/** The two signals of a push or a branch delete, and what raised each of them. */
+const PUSH_SIGNALS: readonly GitPushSignal[] = ['git-force-push', 'git-delete-branch'];
+const isPushSignal = (id: string) => PUSH_SIGNALS.some((s) => s === id);
+type PushSources = Partial<Record<GitPushSignal, GitSignalSource>>;
+interface RaisedPushSignals { sources: PushSources; effect?: GitPushEffect }
+/** Which sources of a push signal the WHAT is chosen by. */
+type Leads = (source: GitSignalSource | undefined) => boolean;
+
+/**
+ * Which reasons the WHAT is chosen by, next to a push setting that is only
+ * written. A typed push or delete that raises a push signal leaves out what the
+ * push options and settings raise, and any other reason of the call leaves out
+ * the written settings. The reasons that stay are in no order here.
+ */
+function leadingSources(signals: readonly string[], sources: PushSources): Leads {
+  const from = signals.map((s) => own<GitSignalSource | undefined>(sources, s));
+  if (from.includes('typed')) return (s) => s === undefined || s === 'typed';
+  return from.some((s) => s !== 'setting') ? (s) => s !== 'setting' : () => true;
+}
+const leading = (signals: readonly string[], sources: PushSources, leads: Leads) => signals.filter((s) => leads(own<GitSignalSource | undefined>(sources, s)));
+
+/** The guard's own verdict on one piece of the command, with the push signals
+ *  `leads` picks. Synchronous; any failure reads as "tripped nothing". */
+function guardOn(text: string, leads: Leads): { signals: readonly string[]; rank: number } {
   try {
-    const v = evaluateToolCall('Bash', { command: text });
-    return { signals: Array.isArray(v.signals) ? v.signals : [], rank: own(SEVERITY_RANK, String(v.severity)) ?? 0 };
+    const { verdict: v, sources } = judgeWithGitSources('Bash', { command: text });
+    return { signals: Array.isArray(v.signals) ? leading(v.signals, sources, leads) : [], rank: own(SEVERITY_RANK, String(v.severity)) ?? 0 };
   } catch {
     return { signals: [], rank: 0 };
   }
@@ -2744,12 +2807,12 @@ function guardOn(text: string): { signals: readonly string[]; rank: number } {
 
 /** The index of the piece the guard rates most dangerous among those that
  *  trip one of `wanted`, or -1. Ties go to more matched signals, then first. */
-function riskiest(pieces: string[], wanted: ReadonlySet<string>): number {
+function riskiest(pieces: string[], wanted: ReadonlySet<string>, leads: Leads): number {
   let best = -1;
   let bestRank = -1;
   let bestHits = 0;
   pieces.slice(0, MAX_ATTRIBUTED).forEach((text, i) => {
-    const verdict = guardOn(text);
+    const verdict = guardOn(text, leads);
     const hits = verdict.signals.filter((s) => wanted.has(s)).length;
     if (hits === 0) return;
     if (verdict.rank > bestRank || (verdict.rank === bestRank && hits > bestHits)) {
@@ -2852,6 +2915,12 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
   const generic = (): ActionDescription => ({ text: `${GENERIC_SHELL}${tooLong}`, confident: false, doubts: [...doubts], actionClass: 'shell' });
   if (segments.length === 0) return { text: `${UNSUMMARISABLE_SHELL}${tooLong}`, confident: false, doubts: [...doubts], actionClass: 'shell' };
   if (segments.length > MAX_STEPS) doubts.add('too-many-steps');
+  const { sources, effect } = ctx.raised ?? pushSources('Bash', { command }, ctx.signals);
+  const leads = leadingSources(ctx.signals, sources);
+  ctx.signals = leading(ctx.signals, sources, leads);
+  ctx.typed = Object.values(sources).includes('typed');
+  ctx.pushEffect = effect;
+  ctx.alone = segments.length === 1;
   const steps: Step[] = [];
   let dirChanged = false;
   for (const seg of segments.slice(0, MAX_STEPS)) {
@@ -2860,7 +2929,7 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
     // An interpreter reading stdin from a download earlier in its pipeline.
     const feed = steps.find((s) => s.seg.pipeline === seg.pipeline && HTTP_CLIENTS.has(s.u.prog) && isTrustedProgram(s.u.argv0));
     if (feed && INTERPRETERS.has(u.prog) && isTrustedProgram(u.argv0) && interpreterRun(u.prog, u.args).stdin) step.feed = feed;
-    for (const d of stepDoubts(seg, u, dirChanged, step.feed !== undefined)) doubts.add(d);
+    for (const d of stepDoubts(seg, u, dirChanged, step.feed !== undefined, ctx.typed, ctx.alone)) doubts.add(d);
     if (['cd', 'pushd', 'popd'].includes(u.prog) || u.chdir) dirChanged = true;
     steps.push(step);
   }
@@ -2876,7 +2945,7 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
   }
   const verdicts = new Map<string, readonly string[]>();
   const raises = (text: string, signal: string) => {
-    if (!verdicts.has(text)) verdicts.set(text, guardOn(text).signals);
+    if (!verdicts.has(text)) verdicts.set(text, guardOn(text, leads).signals);
     return verdicts.get(text)!.includes(signal);
   };
   let chosen: ReturnType<typeof describeStep> = null;
@@ -2887,7 +2956,7 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
     const flows = pipelines
       .map((_, i) => describeSendFlow(steps.filter((s) => s.seg.pipeline === i)))
       .filter((f): f is Flow => f !== null);
-    const pick = flows.length > 1 ? riskiest(flows.map((f) => pipelines[f.step.seg.pipeline]), new Set(ctx.signals)) : 0;
+    const pick = flows.length > 1 ? riskiest(flows.map((f) => pipelines[f.step.seg.pipeline]), new Set(ctx.signals), leads) : 0;
     const flow = flows[Math.max(0, pick)];
     if (flow) {
       chosen = flow;
@@ -2900,11 +2969,11 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
     chosen = describeStep(steps[0], ctx);
   } else {
     const wanted = new Set(ctx.signals);
-    const index = riskiest(steps.map((s) => s.seg.raw), wanted);
+    const index = riskiest(steps.map((s) => s.seg.raw), wanted, leads);
     if (index !== -1) {
       chosen = describeStep(steps[index], ctx);
     } else {
-      const pipe = riskiest(pipelines, wanted);
+      const pipe = riskiest(pipelines, wanted, leads);
       const inPipe = steps.filter((s) => s.seg.pipeline === pipe).map((s) => describeStep(s, ctx));
       for (const signal of ctx.signals) {
         const kinds = SIGNAL_CATEGORIES.find(([re]) => re.test(signal))?.[1] ?? [];
@@ -2996,10 +3065,10 @@ export interface ApprovalCardActionInput {
 
 /** Line 1: what it wants to do, in plain English, naming the target — and
  *  whether that line is a specific, fully understood summary (#648 r3 R1). */
-export function describeAction(a: ApprovalCardActionInput): ActionDescription {
+export function describeAction(a: ApprovalCardActionInput, raised?: RaisedPushSignals): ActionDescription {
   const args = (a.input && typeof a.input === 'object' && !Array.isArray(a.input) ? a.input : {}) as Record<string, unknown>;
   const signals = Array.isArray(a.signals) ? a.signals.map(String) : [];
-  const ctx: ShellContext = { signals, cwd: a.cwd, agentPid: a.agentPid, procRoot: a.procRoot, gitSystemConfig: a.gitSystemConfig };
+  const ctx: ShellContext = { signals, cwd: a.cwd, agentPid: a.agentPid, procRoot: a.procRoot, gitSystemConfig: a.gitSystemConfig, raised };
   const raw = String(a.tool ?? '');
   const sure = (text: string, actionClass: CardActionClass): ActionDescription => ({ text, confident: true, doubts: [], actionClass });
   try {
@@ -3237,7 +3306,7 @@ function stepChangesControl(seg: Segment, u: Unwrapped, category: Category | und
  * WHAT for a command `describeShell` will not summarise: the steps that are understood, then the part that is not, never that a step is
  * all it does. Every word is fixed text or a line count, never the command's own words. Reading stops where the parse may go wrong.
  */
-function explainShell(command: string, known: readonly ShellDoubt[], signals: readonly string[], max: number): string {
+function explainShell(command: string, known: readonly ShellDoubt[], signals: readonly string[], max: number, typed: boolean): string {
   if (!command.trim()) return 'Run a shell command. ShieldCortex was not given the command';
   const { text, bodies } = splitHeredocs(command);
   const { segments, doubts } = parseShell(text);
@@ -3272,7 +3341,7 @@ function explainShell(command: string, known: readonly ShellDoubt[], signals: re
     if (QUIET_STEPS.has(u.prog) && seg.writes.length === 0) continue;
     // A socket path is another machine, never a file (#648 r6 B2).
     const socket = [...seg.writes, ...seg.reads, ...u.args].some((w) => /\/dev\/(?:tcp|udp)\//.test(w));
-    const category = socket ? 'network' : ['ls', 'tree', 'du'].includes(u.prog) ? 'read' : describeStep({ seg: { ...seg, words }, u }, { signals, dropGitHost: true })?.category;
+    const category = socket ? 'network' : ['ls', 'tree', 'du'].includes(u.prog) ? 'read' : describeStep({ seg: { ...seg, words }, u }, { signals, dropGitHost: true, typed })?.category;
     const vague = category === 'system' && !['reboot', 'shutdown', 'halt', 'poweroff'].includes(u.prog);
     if (!vague && CATEGORY_FACTS.some(([c]) => c === category)) found.add(category!); else unnamed = true;
     changes ??= stepChangesControl(seg, u, category);
@@ -3309,22 +3378,61 @@ const [EXPLAIN_MIN, EXPLAIN_MAX, EXPLAIN_ROOM] = [58, 88, 151]; // Room: 256 les
 /** The room left by the reasons that will be shown. A WHY too long to show whole still leaves the WHAT 64. */
 const explainRoom = (reason: string) => Math.min(EXPLAIN_MAX, EXPLAIN_ROOM - (reason.length <= EXPLAIN_ROOM - EXPLAIN_MIN ? reason : fitReasons(reason, EXPLAIN_ROOM - WHAT_FLOOR)).length);
 
-/** WHAT and the guard's reasons for the interactive card (#875). */
+/** What raised the push signals among `signals` in a call, and what its push settings do. */
+function pushSources(tool: string, args: Record<string, unknown>, signals: readonly string[]): RaisedPushSignals {
+  if (!signals.some(isPushSignal)) return { sources: {} };
+  try {
+    const { sources, effect } = judgeWithGitSources(tool, args);
+    return { sources, effect };
+  } catch {
+    return { sources: {} };
+  }
+}
+
+/**
+ * The guard's reasons, a push signal's in the words of what raised it: its own
+ * phrase for a push or a delete in the call, another for a setting that is only
+ * written, and one for text the guard can't read.
+ */
+function describeSources(signals: readonly string[] | undefined, { sources, effect }: RaisedPushSignals): string {
+  const words = new Map<string, string>();
+  for (const id of PUSH_SIGNALS) {
+    if (sources[id] === 'setting') words.set(describeSignal(id), `lets later pushes ${effect ?? 'overwrite or delete'} remote branches`);
+    if (sources[id] === 'unread') words.set(describeSignal(id), 'can overwrite or delete remote branches');
+  }
+  return [...new Set(describeSignals(signals).split(REASON_SEPARATOR).map((r) => words.get(r) ?? r))].join(REASON_SEPARATOR);
+}
+
+/** WHAT and the guard's reasons for the interactive card (#875), those on its record last. */
 function cardActionAndReason(input: ApprovalCardInput): { action: string; reason: string } {
-  const described = describeAction(input);
-  const reason = describeSignals(input.signals);
-  if (described.actionClass === undefined || classifyFamily(String(input.tool ?? '')) !== 'exec') return { action: described.text, reason };
-  const command = extractCommand(input.input && typeof input.input === 'object' && !Array.isArray(input.input) ? input.input as Record<string, unknown> : {});
-  let shown = reason;
+  const onRecord = Array.isArray(input.extraSignals) ? input.extraSignals.map(String) : [];
+  const { action, reason, raised } = cardOfSignals(input, onRecord);
+  return { action, reason: describeFound(input.signals, onRecord, reason, (names) => describeSources(names, raised)) };
+}
+
+/** WHAT and the reasons of `signals`, with what raised the push signals there and among `onRecord`. */
+function cardOfSignals(input: ApprovalCardInput, onRecord: readonly string[]): { action: string; reason: string; raised: RaisedPushSignals } {
+  const args = input.input && typeof input.input === 'object' && !Array.isArray(input.input) ? input.input as Record<string, unknown> : {};
+  const isExec = classifyFamily(String(input.tool ?? '')) === 'exec';
+  const command = isExec ? extractCommand(args) : '';
   const signals = Array.isArray(input.signals) ? input.signals.map(String) : [];
+  const raised = pushSources(isExec ? 'Bash' : String(input.tool ?? ''), isExec ? { command } : args, [...signals, ...onRecord]);
+  const described = describeAction(input, isExec ? raised : undefined);
+  let shown = describeSources(input.signals, raised);
+  if (described.actionClass === undefined || !isExec) return { action: described.text, reason: shown, raised };
   if (CONTROL_SIGNALS.some((id) => signals.includes(id)) && onlyMentionsControl(command)) {
     const mention = described.confident ? `${MENTIONS_CONTROL}, can't tell if it changes them` : MENTIONS_CONTROL;
-    shown = [...new Set(reason.split(REASON_SEPARATOR).map((r) => (CONTROL_SIGNALS.map(describeSignal).includes(r) ? mention : r)))].join(REASON_SEPARATOR);
+    shown = [...new Set(shown.split(REASON_SEPARATOR).map((r) => (CONTROL_SIGNALS.map(describeSignal).includes(r) ? mention : r)))].join(REASON_SEPARATOR);
   }
   try {
-    if (!described.confident) return { action: explainShell(command, described.doubts, signals, explainRoom(shown)), reason: shown };
+    if (!described.confident) {
+      // Beside a typed push or delete, the reason of a setting takes no room from the WHAT.
+      const typed = Object.values(raised.sources).includes('typed');
+      const beside = typed ? describeSignals(leading(signals, raised.sources, leadingSources(signals, raised.sources))) : shown;
+      return { action: explainShell(command, described.doubts, signals, explainRoom(beside), typed), reason: shown, raised };
+    }
   } catch { /* the summariser's own line */ }
-  return { action: described.text, reason: shown };
+  return { action: described.text, reason: shown, raised };
 }
 
 // ── The card ────────────────────────────────────────────────────────────────
@@ -3350,8 +3458,7 @@ const MAX_EXTRA_REASONS = 4;
 const MAX_EXTRA_REASON_LEN = 110;
 
 export function buildApprovalCard(input: ApprovalCardInput): ApprovalCardSummary {
-  const { action, reason } = cardActionAndReason(input);
-  const base = describeFound(input.signals, input.extraSignals, reason);
+  const { action, reason: base } = cardActionAndReason(input);
   const extra = (Array.isArray(input.extraReasons) ? input.extraReasons : [])
     .map((r) => flattenCardText(r).replace(/;/g, ','))
     .filter(Boolean)

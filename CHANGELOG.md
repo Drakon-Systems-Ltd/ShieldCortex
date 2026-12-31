@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Action Guard reads the options of `git push` in full, abbreviated or grouped, and a remote's push settings given with `git -c`, `git config`, `git remote add` or `git clone -c`.** A call that can overwrite or delete remote branches this way may now need approval. This is not full coverage.
+
 ## [5.33.1] - 2026-12-31
 
 Patch release on 5.33.0. An approval counts for the exact call that was approved, and Action Guard reads a command over several lines as the shell joins it. Some calls may need approval or be stopped that went ahead before. You may need to approve a waiting or unused approval again after the update. The `ws` dependency is updated. We recommend updating. This is not full coverage. No default changes, no configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex.
