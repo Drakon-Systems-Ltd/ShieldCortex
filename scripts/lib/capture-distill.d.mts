@@ -24,7 +24,7 @@ export function readDistillSettings(env?: NodeJS.ProcessEnv, config?: Record<str
 export function settingText(...vals: unknown[]): string;
 export function isProviderAddress(providerId: string, address: string): boolean;
 export function isCustomAddress(address: string): boolean;
-export function checkDistillRequest(provider: Partial<DistillProvider>): { ok: true; url: string; anthropic: boolean } | { ok: false; reason: string };
+export function checkDistillRequest(provider: Partial<DistillProvider>): { ok: true; url: string; anthropic: boolean; owner: string } | { ok: false; reason: string };
 export function pairDistillCredential(credential: DistillCredential, settings: Pick<DistillSettings, 'address' | 'model'>): DistillProvider | null;
 export function resolveCaptureMode(mode: unknown, opts?: { providerConfigured?: boolean }): 'regex' | 'distill' | 'distill_required';
 export function failClosedDistill(errOrNull: Error | null, memories: unknown): { ok: boolean; reason?: string; memories: DistillMemory[] };

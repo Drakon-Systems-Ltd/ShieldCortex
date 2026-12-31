@@ -45,17 +45,25 @@ To use another address, set `SHIELDCORTEX_DISTILL_API_KEY` together with `SHIELD
 
 ## Cheap default models (background distill, not main chat)
 
+The table lives in `scripts/lib/distill-models.mjs`, with what each model needs in
+the request. Checked against the providers' model lists on 2026-12-31.
+
 | Provider family | Default distill model |
 |---|---|
 | xAI OAuth / Grok | `grok-4.3` |
-| OpenAI Codex | `gpt-5.5` |
-| OpenAI API | `gpt-4.1-mini` |
-| Anthropic pool / Claude OAuth | `claude-haiku-4-5-20251001` |
-| Gemini | `gemini-2.0-flash` |
-| DeepSeek | `deepseek-chat` |
-| Qwen OAuth | `qwen3-coder-flash` |
-| MiniMax OAuth | `MiniMax-M2` |
-| OpenRouter | `openai/gpt-4.1-mini` |
+| OpenAI Codex | `gpt-6-luna` |
+| OpenAI API | `gpt-6-luna` |
+| Anthropic pool / Claude OAuth | `claude-haiku-5-5` |
+| Gemini | `gemini-3.5-flash-lite` |
+| DeepSeek | `deepseek-flash` |
+| Qwen OAuth | `qwen3.6-flash` |
+| MiniMax OAuth | `MiniMax-M3.1-Flash` |
+| Nous | `openai/gpt-6-luna` |
+| OpenRouter | `openai/gpt-6-luna` |
+
+No request sends `temperature`. A thinking or reasoning field is added only for a model
+in the table, at its provider's own address. At a custom address, or for a model you
+choose that is not in the table, no such field is sent.
 
 ## Overrides (optional)
 

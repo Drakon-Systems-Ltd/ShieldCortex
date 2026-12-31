@@ -24,6 +24,7 @@ import { basename, join, resolve } from 'path';
 import {
   isCustomAddress, isProviderAddress, pairDistillCredential, readDistillSettings, settingText,
 } from './capture-distill.mjs';
+import { defaultDistillModel } from './distill-models.mjs';
 
 const PROVIDER_ENV = Object.freeze({
   anthropic: ['ANTHROPIC_API_KEY', 'CLAUDE_API_KEY'],
@@ -32,16 +33,6 @@ const PROVIDER_ENV = Object.freeze({
   google: ['GOOGLE_API_KEY', 'GEMINI_API_KEY'],
   openrouter: ['OPENROUTER_API_KEY'],
   deepseek: ['DEEPSEEK_API_KEY'],
-});
-
-const CHEAP_MODEL = Object.freeze({
-  anthropic: 'claude-haiku-4-5-20251001',
-  'claude-cli': 'claude-haiku-4-5-20251001',
-  openai: 'gpt-4.1-mini',
-  xai: 'grok-4.3',
-  google: 'gemini-2.0-flash',
-  openrouter: 'openai/gpt-4.1-mini',
-  deepseek: 'deepseek-chat',
 });
 
 /**
@@ -144,7 +135,7 @@ export function preferredProviders(oc = {}, env = process.env) {
 function providerFromModelRef(ref) {
   const s = String(ref || '').toLowerCase();
   if (!s) return '';
-  // clawd/claude-opus-5, anthropic/claude-..., openai/gpt-..., xai/grok-...
+  // clawd/claude-..., anthropic/claude-..., openai/gpt-..., xai/grok-...
   if (s.includes('claude') || s.includes('anthropic') || s.startsWith('clawd/')) return 'anthropic';
   if (s.includes('openai') || s.includes('gpt-') || s.includes('codex')) return 'openai';
   if (s.includes('xai') || s.includes('grok')) return 'xai';
@@ -326,7 +317,7 @@ function decorate(provider, cred, oc, authTag, settings) {
     login: cred.login,
     auth: `${authTag}:${p}`,
     anthropicAuth: cred.oauth ? 'bearer' : undefined,
-    defaultModel: CHEAP_MODEL[p],
+    defaultModel: defaultDistillModel(p === 'claude-cli' ? 'anthropic' : p),
   }, settings);
 }
 
