@@ -1,17 +1,18 @@
 /**
  * ADR-002 Phase 1, slice 1A (#1065): the command model's tree shape.
  *
- * TYPES ONLY, AND INERT. Nothing outside this folder imports it, it is not a
- * package export, and the live classifier does not use it. It describes a
- * deliberately bounded POSIX-shell subset: simple statements made of ordinary
- * words, quote segments, assignments and redirects, joined by sequencing and
- * pipeline operators.
+ * TYPES ONLY. Nothing outside this folder imports it and it is not a package
+ * export. It describes a deliberately bounded POSIX-shell subset: simple
+ * statements made of ordinary words, quote segments, assignments and
+ * redirects, joined by sequencing and pipeline operators.
  *
  * Slice 1A ships the lexer only (`lexer.ts`). No parser builds a `Program`
  * yet, so the tree types below are a declared shape, not produced values.
- * There is no decision and no severity anywhere in this folder. The one
- * effect mapper (`effects.ts`, Phase 2 PR 1) is shadow-only: its record rides
- * beside a final verdict and is never read back.
+ * There is no decision and no severity anywhere in this folder. The effect
+ * record of `effects.ts` (Phase 2 PR 1) is shadow-only: it rides beside a final
+ * verdict and is never read back. The live classifier reads the credential
+ * check of that file (#1276) and `home-secret-search.ts` (#995), and picks the
+ * tier itself.
  *
  * A role is syntactic. It says where a word sits in a statement. It is never
  * a statement that running the command is safe.

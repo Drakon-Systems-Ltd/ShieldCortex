@@ -2,9 +2,9 @@
  * ADR-002 Phase 1, slice 1A (#1065): one-pass lexer for a bounded
  * POSIX-shell subset.
  *
- * INERT. Nothing outside this folder imports it, it is not a package export,
- * and the live classifier does not use it. It evaluates nothing, resolves no
- * variable, and makes no decision.
+ * It is not a package export. The live classifier reaches it only through
+ * `home-secret-search.ts` (#995) and the credential check of `effects.ts`
+ * (#1276). It evaluates nothing, resolves no variable, and makes no decision.
  *
  * It lexes: ordinary words, blanks, newlines, single and double quotes, a
  * backslash before an ordinary character, `name=value` before the command

@@ -211,7 +211,7 @@ describe.each(COPIES)('the fallback of %s', (_name, answersOf) => {
   it('keeps its answer for every stopped call of the collections, with every shape in front', async () => {
     const r = await compare(CLASS);
     expect(r.weaker).toEqual([]);
-    expect({ rows: rows.length, places, shapes: SHAPES.length, compared: r.compared }).toEqual({ rows: 190, places: 193, shapes: 43, compared: 8299 });
+    expect({ rows: rows.length, places, shapes: SHAPES.length, compared: r.compared }).toEqual({ rows: 194, places: 197, shapes: 43, compared: 8471 });
     expect(r.held).toBeGreaterThan(r.compared / 2);
   }, 240_000);
 

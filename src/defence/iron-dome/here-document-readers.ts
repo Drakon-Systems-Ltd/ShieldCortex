@@ -13,6 +13,7 @@
  * the caller's budget, and once that is spent the answer is "may run".
  */
 
+import type { NameNotes } from './assigned-names.js';
 import type { RedirectionNotes } from './redirection-order.js';
 
 /** An open command list: the text itself, `(…)`, `$(…)`, `<(…)`, `>(…)`, or an expanded here-document. */
@@ -66,6 +67,8 @@ export interface ShellTrail {
   documents: HereDocument[];
   /** Set when the places of redirections are wanted. */
   redirections?: RedirectionNotes;
+  /** Told the words, statements and lists, beside `redirections`. */
+  names?: NameNotes;
 }
 
 export interface TrailReader {

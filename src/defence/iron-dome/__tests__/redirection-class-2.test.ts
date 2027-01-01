@@ -19,6 +19,6 @@ describe('a redirection in front of a stopped call', () => {
     expect(failures).toEqual([]);
     // Two of the calls are allowed themselves behind the assignments of the last four shapes.
     expect({ rows: half.length, places, shapes: SHAPES.length, compared: compared.count, stopped: compared.stopped })
-      .toEqual({ rows: 95, places: 95, shapes: 43, compared: 4085, stopped: 4077 });
+      .toEqual({ rows: 97, places: 97, shapes: 43, compared: 4171, stopped: 4163 });
   }, 240_000);
 });
