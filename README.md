@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://www.npmjs.com/package/shieldcortex"><img src="https://img.shields.io/npm/v/shieldcortex.svg?color=087f8c" alt="npm version"></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
-  <a href="https://github.com/Drakon-Systems-Ltd/ShieldCortex/stargazers"><img src="https://img.shields.io/github/stars/Drakon-Systems-Ltd/ShieldCortex?style=flat&color=087f8c" alt="GitHub stars"></a>
+  <a href="https://github.com/Drakon-Systems-Ltd/ShieldCortex"><img src="https://img.shields.io/github/stars/Drakon-Systems-Ltd/ShieldCortex?style=flat&color=087f8c" alt="GitHub stars"></a>
 </p>
 
 <p align="center">
