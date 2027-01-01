@@ -44,6 +44,7 @@ import type { NativeArtifactCapture, NativeArtifactProvenance } from './native-e
 import { forEachWindow } from '../scan-windows.js';
 import { bodyIsAllDataRead } from './heredoc-data-read.js';
 import { FilesByPath, LEADS, readTrail, scriptFile, type FilePath, type HereDocument, type ShellItem, type ShellPlace, type ShellTrail, type TextSpan, type TrailAnswer } from './here-document-readers.js';
+import { mayFillName, withNamesFilled, type NameReader } from './assigned-names.js';
 import { addPiece, mayHoldLeadingRedirection, newNotes, newStatement, noteStatement, noteWord, withJoinedLines, withoutRedirections, withRedirectionsBehind, type BareText, type NotedPipeline, type NotedStatement, type NotedWord, type OtherLanguage, type Quote, type RedirectionReader, type WordPiece } from './redirection-order.js';
 import { lineJoins, type JoinedText, type LineJoins } from './line-joins.js';
 import { PUSH_SETTING_PROPOSAL, gitPushSettings, jointEffect, raisedByPushSettings, type GitPushEffect, type GitPushSignal } from './git-push-settings.js';
@@ -52,6 +53,7 @@ import { APPEND_PART, ARRAY_PART, namesOutsideUrl, readSends, type SendStatement
 import { goesElsewhere, onlyCheckedIn, outsideHostIn, statementsAway, type HostSendReader } from './host-sends.js';
 import { credentialEgressForCommand, shadowEffectsForCommand, type ReadingWork, type ShadowEffectsObservation } from './command-model/effects.js';
 import { stripHashTails, stripShellComments, type HeredocLang } from './command-model/comments.js';
+import { homeWideSecretSearch } from './command-model/home-secret-search.js';
 import {
   decodedLiteralPrograms,
   normaliseCommandText,
@@ -1904,6 +1906,21 @@ function gitForcePushInvoked(text: string, depth = 0): boolean {
  * those may have raised something that the typed words alone don't.
  */
 let gitReading: { typedOnly: boolean; more: boolean } | null = null;
+
+/**
+ * The additions of the judgement under way: names of commands filled in and the
+ * home-wide search (#995). `withAdditions` is the only place that sets `on`. With it
+ * off, `noted` is set for a judgement inside this one, and `searches` has the commands
+ * to look at for such a search. `found` has every name that a finding of the judgement
+ * asks for or blocks with, also of one that another finding outranks. `startedAt`: when
+ * the first judgement of the call started.
+ */
+interface Additions { readonly on: boolean; noted: boolean; readonly searches: Set<string>; readonly found: Set<string>; startedAt?: number; }
+let additions: Additions | null = null;
+
+/** @internal Test seam: `off` leaves the additions out of the whole call, and `judging`
+ *  is told when the judgement with them begins. Not exported from the package entry. */
+export const __additionsForTest: { off?: true; judging?: () => void } = {};
 
 const SETTING_ROWS: Readonly<Record<GitPushSignal, RegExp>> = {
   'git-force-push': new RegExp(PUSH_SETTING_PROPOSAL['git-force-push'], 'i'),
@@ -9186,6 +9203,7 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
         at.said ??= newStatement();
         at.said.cuts.push({ start, end: Math.min(i, text.length) });
         if (op === '<<<' && /[<>]/.test(word)) at.said.fed = noted(word);
+        if (op === '<<<') trail?.names?.fed(noted(word));
       }
       if ((op === '<<' || op === '<<-') && !at.arithmetic) {
         heredocs.push({ end: word, tabs: op === '<<-', literal: at.quoted, reader: at.words });
@@ -9213,6 +9231,7 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
       at.cases--;
     }
     if (notes && !at.data) noteWord(at.said ??= newStatement(), at.word, Math.min(i, text.length), at.quoted, at.leading, at.arithmetic, noted);
+    if (trail?.names && !at.data) trail.names.word(noted(at.word));
     at.words.push(word);
     at.word = null;
     at.quoted = false;
@@ -9221,6 +9240,7 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
     steps += STATEMENT_STEPS;
     endWord();
     if (at.said) noteStatement(notes!, at.said, at.words, at.chained === 'pipe', at.close !== '' && !at.group, at.pipeline ??= { end: 0, open: false });
+    trail?.names?.end(at.chained, i, at.arithmetic);
     at.said = undefined;
     if (inPlaces && !at.data && (at.words.length > 0 || at.outs.length > 0 || at.stdin !== undefined)) record({ words: at.words });
     if (at.words.length > 0) {
@@ -9256,11 +9276,13 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
       if (next.group) record({ words: [], group: next.place });
       else if (next.process && op === '>') at.feeds = true;
     }
+    trail?.names?.open(i);
     levels.push(next);
     at = next;
   };
   const leave = (): void => {
     endStatement();
+    trail?.names?.close();
     const done = levels.pop()!;
     at = levels.at(-1)!;
     if (levels.length === 1) within?.live.push({ start: liveFrom, end: i + 1 });
@@ -9489,7 +9511,7 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
   settle();
   // Whatever is still open at the end of the text is read as if it ended there.
   // Where the budget ended instead, the statement under way is not complete.
-  if (reading.left >= 0) for (; levels.length > 0; levels.pop()) { at = levels.at(-1)!; endStatement(); }
+  if (reading.left >= 0) for (; levels.length > 0; levels.pop()) { at = levels.at(-1)!; endStatement(); if (levels.length > 1) trail?.names?.close(); }
   return out;
 }
 
@@ -9573,6 +9595,11 @@ const SSH_NEXT_IS_VALUE_RE = /^-[46AaCfGgKkMNnqsTtVvXxYy]*[BbcDEeFIiJLlmOoPpQRSW
 
 /** The text `ssh` runs on the other host: its words after the host name. */
 function sshCommandText(args: readonly string[]): string {
+  return args.slice(sshCommandIndex(args)).join(' ');
+}
+
+/** Where that text begins in `args`. */
+function sshCommandIndex(args: readonly string[]): number {
   let i = 0;
   const skipOptions = (): void => {
     while (args[i]?.startsWith('-') && args[i] !== '--') i += SSH_NEXT_IS_VALUE_RE.test(args[i]!) ? 2 : 1;
@@ -9581,7 +9608,7 @@ function sshCommandText(args: readonly string[]): string {
   skipOptions();
   i++;                                                    // the host
   skipOptions();
-  return args.slice(i).join(' ');
+  return i;
 }
 
 /** `/usr/bin/python3` → `python3`; quotes already stripped by the tokeniser. */
@@ -9627,6 +9654,20 @@ const DERIVED_TIME_LIMIT_MS = 1_000;
  *  in the first second.
  *  The API worker makes such calls and gives each 2 s (`JUDGE_LIMIT_MS`). */
 const NO_READER_CALL_LIMIT_MS = 1_800;
+/**
+ * What the first answer for a call may have used when the judgement with the additions
+ * starts (`withAdditions`).
+ *
+ * With a script reader: the 9 s of one judgement, by the sum above. The first answer can
+ * be two judgements (`withTypedNames`), so 18 s; then no further one starts. One that does
+ * start adds its own 9 s to at most 9 s: 18 s again, and the hooks have 30 s.
+ *
+ * Without one: half of NO_READER_CALL_LIMIT_MS, which counts from the start of the call
+ * for both together. The second judgement can take longer than the first one, and a stage
+ * under way is not cut. A late answer asks or blocks.
+ */
+const FIRST_ANSWER_LIMIT_MS = 4 * FURTHER_TIME_LIMIT_MS + DERIVED_TIME_LIMIT_MS;
+const NO_READER_FIRST_ANSWER_LIMIT_MS = NO_READER_CALL_LIMIT_MS / 2;
 /** Size of the text one stage of a further group may scan with no time set
  *  aside for it, and the time set aside per character over that. One stage
  *  cannot be interrupted, and its time grows with the text. */
@@ -12570,6 +12611,149 @@ function withoutPushSignals(v: ToolGuardVerdict): ToolGuardVerdict {
   }, moved, v.matches, 'found in this command');
 }
 
+/** The name of a search program may stand in a command. */
+const SEARCHER_RE = /grep|rg|ag|ack/;
+
+/** Whether an addition may apply to one of `texts`, or to one of the commands in
+ *  `searches`. It is true when that can't be told. The steps are its own. */
+function mayAdd(texts: Iterable<string>, searches: Iterable<string>): boolean {
+  const own = newShellReading();
+  const otherLanguage = (): boolean => false;
+  const names = nameReader(() => own, otherLanguage);
+  const inOneLine = (text: string): string => text.replace(/\\\n/g, '');
+  try {
+    for (const text of texts) {
+      if (!mayFillName(text) && !mayFillName(inOneLine(text))) continue;
+      if (text.includes('\\\n') || withNamesFilled(text, names) !== text) return true;
+    }
+    for (const command of searches) {
+      if (homeWideSecretSearch(command) !== null) return true;
+      if (!SEARCHER_RE.test(command) || !/[<>]/.test(command)) continue;
+      const bare = withoutRedirections(command, { read: (text, asBody) => redirectionsIn(text, asBody, own), otherLanguage });
+      if (bare && homeWideSecretSearch(bare.text, true) !== null) return true;
+    }
+  } catch { return true; }
+  return own.left < 0;
+}
+
+/**
+ * `first`, the answer without the additions, with what `second` has, the one with them.
+ * `known` and `found` are the names that the findings of each asked for or blocked with.
+ *
+ * A block of `second` is the answer. When `first` allows, `second` is the answer too, with
+ * every name that was found, and what `first` had goes on the record. When both ask,
+ * `first` stays as it is; a name that none of its findings had joins its signals, with a
+ * row of its own, and all else goes on the record. A call with an added name is released
+ * only when every signal is covered. The marks of time and of unread text are no such names.
+ */
+function withAdded(first: ToolGuardVerdict, known: ReadonlySet<string>, second: ToolGuardVerdict, found: ReadonlySet<string>): ToolGuardVerdict {
+  if (second.decision === 'block' || (first.decision === 'allow' && second.decision === 'allow')) return second;
+  // A name that `second` only carries, as the record of `first` does, is no find of it.
+  const carried = (s: string): boolean => !found.has(s) && first.extraSignals?.includes(s) === true;
+  const names = [...new Set([...second.signals.filter(s => !carried(s)), ...found])].filter(s => !OPAQUE_SIGNALS.has(s) && s !== TIME_LIMIT_SIGNAL);
+  const row = (signal: string): MatchEvidence => second.matches?.find(m => m.signal === signal) ?? { signal, span: 'found in this command' };
+  /** The record `own`, with those of `more` that neither it nor `signals` has. */
+  const onRecord = (signals: readonly string[], own: readonly string[], more: readonly string[]): Pick<ToolGuardVerdict, 'extraSignals'> => {
+    const others = [...new Set(more)].filter(s => !signals.includes(s) && !own.includes(s));
+    const record = others.length > 0 ? [...own, ...others].sort() : own;
+    return record.length > 0 ? { extraSignals: [...record] } : {};
+  };
+  if (first.decision === 'allow') {
+    const { extraSignals: beside = [], ...rest } = second;
+    const joined = [...names, ...beside.filter(s => s === TIME_LIMIT_SIGNAL)].filter(s => !second.signals.includes(s));
+    const signals = [...second.signals, ...joined];
+    return {
+      ...rest, signals, ...onRecord(signals, [], [...beside, ...carriedNames(first), ...(first.extraSignals ?? [])]), [derivedUnion]: true,
+      ...(joined.length > 0 ? { reason: `${second.reason} [also: ${joined.join(', ')}]`, matches: [...(second.matches ?? []), ...joined.filter(s => !second.matches?.some(m => m.signal === s)).map(row)] } : {}),
+    };
+  }
+  const added = names.filter(s => !known.has(s) && !first.signals.includes(s));
+  const signals = [...first.signals, ...added];
+  const record = onRecord(
+    signals, (first.extraSignals ?? []).filter(s => !added.includes(s)), [...second.signals, ...(second.extraSignals ?? []), ...(added.length > 0 ? carriedNames(first) : [])],
+  );
+  if (added.length === 0) return { ...first, ...record };
+  const { persistenceLift: _alone, extraSignals: _before, ...rest } = first;
+  void _alone;
+  void _before;
+  return {
+    ...rest, signals, ...record, matches: [...(first.matches ?? []), ...added.map(row)], [derivedUnion]: true,
+    severity: SEVERITY_RANK[second.severity] > SEVERITY_RANK[first.severity] ? second.severity : first.severity,
+  };
+}
+
+/**
+ * The verdict of `judge`, with what the additions find (`additions`).
+ *
+ * The call is judged without them first, by `withTypedNames`. A block is the answer, and
+ * so is that verdict when no addition may apply to a text it read. Else the call is
+ * judged once more with the additions, on the same texts, and in the way that gave the
+ * first answer: on the typed words only, or with the push options and settings. This is
+ * the only place where the additions are switched on, and `withAdded` the only one
+ * where the two answers meet, so an addition never takes part in choosing the reason
+ * that holds the call without it.
+ *
+ * The second judgement starts only within the time set for it above. When it doesn't
+ * start, or fails, what it had found until then counts. `settle` is given an answer and
+ * the phases of a judgement; what only the phases of the second one add to the record
+ * goes there and nowhere else. A judgement inside another one is judged as that one is.
+ */
+function withAdditions(
+  options: ToolGuardOptions | undefined,
+  judge: (options: ToolGuardOptions | undefined, phases: AddedPhase[], texts?: Set<string>) => ToolGuardVerdict,
+  settle: (v: ToolGuardVerdict, phases: readonly AddedPhase[]) => ToolGuardVerdict,
+): ToolGuardVerdict {
+  const phases: AddedPhase[] = [];
+  if (additions) {
+    additions.noted = true;
+    return settle(withTypedNames(options, shared => judge(shared, phases)), phases);
+  }
+  const { shared, again } = answersKept(options);
+  const texts = new Set<string>();
+  const reads = typeof shared?.resolveScriptSource === 'function';
+  const noting: ToolGuardOptions | undefined = !reads ? shared : {
+    ...shared,
+    resolveScriptSource: path => {
+      const text = shared!.resolveScriptSource!(path);
+      if (typeof text === 'string') texts.add(text);
+      return text;
+    },
+  };
+  const answers: ToolGuardVerdict[] = [];
+  const without: Additions = { on: false, noted: false, searches: new Set(), found: new Set() };
+  const git = gitReading;
+  try {
+    additions = without;
+    const first = withTypedNames(noting, o => {
+      const v = judge(o, phases, texts);
+      answers.push(v);
+      return v;
+    });
+    if (__additionsForTest.off || first.decision === 'block' || !(without.noted || mayAdd(texts, without.searches))) return settle(first, phases);
+    const later: AddedPhase[] = [];
+    const found = new Set<string>();
+    let second: ToolGuardVerdict | undefined;
+    if (__furtherJudgingForTest.now() - without.startedAt! <= (reads ? FIRST_ANSWER_LIMIT_MS : NO_READER_FIRST_ANSWER_LIMIT_MS)) {
+      try {
+        additions = { on: true, noted: true, searches: new Set(), found, startedAt: without.startedAt };
+        gitReading = { typedOnly: answers.length > 1 && first !== answers[0], more: false };
+        again();
+        __additionsForTest.judging?.();
+        second = judge(shared, later);
+      } catch { /* it is held for time below */ }
+    }
+    additions = without;
+    const plain = settle(first, phases);
+    const both = withAdded(plain, without.found, second ?? (reads ? heldForTime(first) : heldForOwnText(first)), found);
+    const v = first.decision === 'allow' ? settle(both, phases) : both;
+    const more = settle(v, [...phases, ...later]);
+    return more === v ? v : { ...v, extraSignals: more.extraSignals };
+  } finally {
+    additions = null;
+    gitReading = git;
+  }
+}
+
 export function evaluateToolCall(
   toolName: string,
   args: Record<string, unknown> = {},
@@ -12577,14 +12761,18 @@ export function evaluateToolCall(
   options?: ToolGuardOptions,
   skipSchema = false,
 ): ToolGuardVerdict {
-  const phases: AddedPhase[] = [];
-  let v = withTypedNames(options, shared =>
-    inBothOrders(toolName, args, shared, (a, o, order) => judgeInOneOrder(toolName, a, config, o, skipSchema, order, phases)));
+  let v = withAdditions(options, (shared, phases, texts) => {
+    for (const [, text] of shellArguments(toolName, args, true)) texts?.add(text);
+    return inBothOrders(toolName, args, shared, (a, o, order) => judgeInOneOrder(toolName, a, config, o, skipSchema, !texts ? order : {
+      ...order,
+      commandText: text => { texts.add(text); return order.commandText(text); },
+      writtenText: (path, text) => { texts.add(text); return order.writtenText(path, text); },
+    }, phases));
+  }, skipSchema ? answer => answer : withHostSend);
   // A rescan pass: no drift observation. It is intentionally unobserved: it skips
   // `withShadowEffects`, so its verdict carries no shadow record (absent = not
   // observed, #1065).
   if (skipSchema) return v;
-  v = withHostSend(v, phases);
   // Contract drift rides ALONGSIDE the verdict and cannot change it. The
   // recursive rescan passes (`skipSchema`) never re-observe: the outer call
   // already did, and a doubled row would double-count in every summary.
@@ -12737,7 +12925,10 @@ export const __redirectionOrderForTest: { judging?: (texts: string[]) => void; j
 /**
  * Judge the call as it is written and, when the guard's reading of its texts finds a
  * redirection in front of or between the words of a command, once more with each one
- * it finds behind its command (`withRedirectionsBehind`), in all of its texts.
+ * it finds behind its command (`withRedirectionsBehind`), in all of its texts. A command
+ * word with a variable whose value is written in the same text is a reason too, unless
+ * the first answer is a final block: in that same second judgement it has its value
+ * (`withNamesFilled`).
  *
  * The first answer is complete before the second is begun, and the second can
  * only add to it (`mergeOrders`). The second has the steps the first left over,
@@ -12756,8 +12947,9 @@ export const __redirectionOrderForTest: { judging?: (texts: string[]) => void; j
 function inBothOrders(toolName: string, args: Record<string, unknown>, options: ToolGuardOptions | undefined, judge: JudgeTexts): ToolGuardVerdict {
   const shell = newShellReading();
   const startedAt = __furtherJudgingForTest.now();
+  if (additions) additions.startedAt ??= startedAt;
   const budget: DerivedBudget = {
-    callStartedAt: startedAt, derivedMs: DERIVED_TIME_LIMIT_MS, derivedSteps: shell.left, derivedAsShell: new Set(), derivedAsPython: new Map(), timeSpent: false,
+    callStartedAt: additions?.on ? additions.startedAt! : startedAt, derivedMs: DERIVED_TIME_LIMIT_MS, derivedSteps: shell.left, derivedAsShell: new Set(), derivedAsPython: new Map(), timeSpent: false,
   };
   const typed = new Set<string>();
   const files = new Map<string, string | null>();
@@ -12812,7 +13004,7 @@ function inBothOrders(toolName: string, args: Record<string, unknown>, options: 
   const call: JudgedCall = {
     args, options, judge, shell, budget, typed, files, derived, read, contents: shellArguments(toolName, args),
     shared: { budget, bareText, joinedText, comparisons }, otherLanguage,
-    moved: { own: new Map(), derived: new Map() }, programs: new Map(), startedAt, timeSpent: false,
+    moved: { own: new Map(), derived: new Map() }, filled: new Map(), programs: new Map(), startedAt, timeSpent: false,
   };
   const both = judgedAgain(call, first);
   call.contents = shellArguments(toolName, args, true);
@@ -12891,6 +13083,9 @@ function heldOnce(v: ToolGuardVerdict, why?: string): ToolGuardVerdict {
   return v.signals.includes(TIME_LIMIT_SIGNAL) ? v : heldForTime(v, undefined, why);
 }
 
+/** One evidence row of a verdict. */
+type MatchEvidence = NonNullable<ToolGuardVerdict['matches']>[number];
+
 type JudgeTexts = (args: Record<string, unknown>, options: ToolGuardOptions | undefined, order: CallOrder) => ToolGuardVerdict;
 
 /** The texts and files that only a derived surface has. */
@@ -12917,11 +13112,13 @@ interface JudgedCall {
   /** What each `CallOrder` has. */
   shared: Pick<CallOrder, 'budget' | 'bareText' | 'joinedText' | 'comparisons'>;
   otherLanguage: RedirectionReader['otherLanguage'];
-  /** The texts with their redirections moved. A text of the command itself is moved on its
+  /** The texts with their names filled in and their redirections moved. A text of the command itself is moved on its
    *  steps and by the files it reads. The derived surfaces take that over when they read
    *  no other file, and else move it once more on their own steps: neither takes
    *  anything from the other. */
   moved: { own: Map<string, string>; derived: Map<string, string> };
+  /** The texts among them with a name filled in, by the text as it was read. */
+  filled: Map<string, FilledText>;
   /** The programs of Python without the docstrings that are only text. */
   programs: Map<string, string>;
   /** When the last judgement started, and the steps its own reading took. */
@@ -12950,8 +13147,67 @@ function onDerivedSteps<T>(budget: DerivedBudget, read: () => T): T {
   try { return read(); } finally { budget.derivedSteps = own.left; budget.derivedShell = undefined; }
 }
 
-/** `first` with what the call gives on its texts with the redirections moved. With
- *  `joined` on that reading of them, and with the redirections moved only if it says so. */
+/** What the names of a text are filled from, on the steps of `shell`. */
+function nameReader(shell: () => ShellReading, otherLanguage: NameReader['otherLanguage']): NameReader {
+  return {
+    read: (text, asBody, notes) => {
+      const trail: ShellTrail = { places: [], documents: [], redirections: newNotes(), names: notes };
+      shellStatements(text, shell(), MAX_INLINE_RECURSION, asBody, trail);
+      return trail.documents;
+    },
+    commandIndex: words => {
+      const plain = withPlainWrappers(words);
+      const at = commandWordIndex(plain);
+      const gone = words.length - plain.length;
+      return gone > 0 && plain.findIndex((w, k) => w !== words[k]) <= at ? at + gone : at;
+    },
+    sshTextIndex: sshCommandIndex,
+    otherLanguage,
+    spend: steps => takeSteps(shell(), steps),
+  };
+}
+
+/** A text with its names filled in and its redirections moved, and the words that were
+ *  put together from values in it. */
+interface FilledText { judged: string; words: ReadonlySet<string>; }
+
+/** How often `span` stands in `text`, with any blanks between its words; `open`: it may end inside a word. */
+function timesIn(text: string, span: string, open: boolean): number {
+  const plain = text.replace(/\s+/g, ' ');
+  let n = 0;
+  for (let at = wholeWordAt(plain, span, 0, open); at >= 0; at = wholeWordAt(plain, span, at + 1, open)) n++;
+  return n;
+}
+
+/** Whether `m` is a find in a word of `filled` that was put together from values in one
+ *  of `texts`, and the line of that text it stands on, where that is known. */
+function inFilledWord(m: MatchEvidence, texts: readonly string[], filled: ReadonlyMap<string, FilledText>): { line?: number } | undefined {
+  const inSpan = (word: string): boolean => wholeWordAt(m.span, word, 0, m.span.length >= SPAN_LENGTH) >= 0;
+  for (const text of texts) {
+    const f = filled.get(text);
+    // A match can begin behind the folder of a program, or at a later word of a value.
+    if (!f || ![...f.words].some(w => inSpan(w) || w.split(/\s+/).some(part => inSpan(commandBaseName(part))))) continue;
+    const open = m.span.length >= SPAN_LENGTH || timesIn(f.judged, m.span, false) === 0;
+    if (timesIn(f.judged, m.span, open) <= timesIn(text, m.span, open)) continue;
+    if (m.line === undefined) return {};
+    const [lines, judged] = [text.split('\n'), f.judged.split('\n')];
+    // A pipeline that is written again puts what follows it on a later line.
+    if (judged.length !== lines.length && m.line > judged.findIndex((l, k) => l !== lines[k]) + 1) return {};
+    // Of the finds on that line, those that the values add are no words of the call.
+    const at = m.line;
+    const [asTyped, asFilled] = [lines, judged].map(all => timesIn(all.slice(at - 1).join('\n'), m.span, open) - timesIn(all.slice(at).join('\n'), m.span, open)) as [number, number];
+    // The line can be counted from another start, as in a here-document: the find isn't on it in this text.
+    if (asFilled === 0) return {};
+    // On a line that is written again over several, the two can't be compared.
+    if (asFilled <= asTyped && (judged.length === lines.length || judged[at - 1] === lines[at - 1])) continue;
+    return { line: m.line };
+  }
+  return undefined;
+}
+
+/** `first` with what the call gives on its texts with the names of commands filled in and
+ *  the redirections moved. With `joined` on that reading of them, and with both only if
+ *  `moved` says so. */
 function judgedAgain(call: JudgedCall, first: ToolGuardVerdict, joined?: { read: (text: string) => JoinedText; moved: boolean }): ToolGuardVerdict {
   const { args, options, judge, shell, budget, typed, files, derived, read, contents, moved, programs, otherLanguage } = call;
   const resolve = options?.resolveScriptSource;
@@ -12959,7 +13215,8 @@ function judgedAgain(call: JudgedCall, first: ToolGuardVerdict, joined?: { read:
   const asRead = (text: string): string => joined?.read(text).text ?? text;
   // A reading that is the text as it is written has its answer already.
   if (joined && shell.left >= 0 && texts.every(t => asRead(t) === t)) return first;
-  if (joined?.moved !== false && !texts.some(t => mayHoldLeadingRedirection(asRead(t)))) return first;
+  const final = first.decision === 'block' && first.severity === 'catastrophic';
+  if (joined?.moved !== false && !texts.some(t => mayHoldLeadingRedirection(asRead(t)) || (!final && additions?.on && mayFillName(asRead(t))))) return first;
   const timeSpent = call.timeSpent ||= budget.timeSpent;
   chargeDerived(budget);
   const held = (v = first): ToolGuardVerdict => (joined ? heldOnce(v) : timeSpent ? v : heldForTime(v));
@@ -12970,11 +13227,23 @@ function judgedAgain(call: JudgedCall, first: ToolGuardVerdict, joined?: { read:
       runs: (path: string) => files.has(path) || (budget.derivedShell !== undefined && derived.files.has(path)),
       spend: (steps: number) => takeSteps(budget.derivedShell ?? shell, steps),
     };
+    const names = nameReader(() => budget.derivedShell ?? shell, otherLanguage);
+    // Names filled in, and then redirections moved. A text with both has the pipelines
+    // with a filled name as they are written as well.
+    const forSecond = (text: string, other: OtherLanguage): string => {
+      const words = new Set<string>();
+      const filled = other || !additions?.on ? text : withNamesFilled(text, names, false, words);
+      const turned = withRedirectionsBehind(text, other, reader);
+      if (filled === text) return turned;
+      const judged = withRedirectionsBehind(turned === text ? filled : withNamesFilled(text, names, true), other, reader);
+      call.filled.set(text, { judged, words });
+      return judged;
+    };
     const behind = (text: string, other: OtherLanguage | 'still' = false): string => {
       if (joined?.moved === false || other === 'still') return text;
       const key = `${other}\0${text}`;
       const known = budget.derivedShell && (derived.files.size > 0 || !moved.own.has(key)) ? moved.derived : moved.own;
-      if (!known.has(key)) known.set(key, withRedirectionsBehind(text, other, reader));
+      if (!known.has(key)) known.set(key, forSecond(text, other));
       return known.get(key)!;
     };
     // A program that only Python runs is read without the docstrings that are only text
@@ -13093,9 +13362,11 @@ function judgedAgain(call: JudgedCall, first: ToolGuardVerdict, joined?: { read:
         },
       },
     );
+    const typedTexts = [...typed, ...derived.typed, ...contents.map(([, t]) => t)];
+    const sources = sourceTexts([...files, ...derived.files, ...derived.written]);
     const both = mergeOrders(first, inWrittenText(
-      second, [...typed, ...derived.typed, ...contents.map(([, t]) => t)].join('\n'), sourceTexts([...files, ...derived.files, ...derived.written]),
-      joined && ((path, text) => joined.read(handedOn.get(`${path}\0${text}`) ?? text)),
+      second, typedTexts.join('\n'), sources, joined && ((path, text) => joined.read(handedOn.get(`${path}\0${text}`) ?? text)),
+      call.filled.size === 0 ? undefined : m => inFilledWord(m, sources.get(m.source ?? '')?.map(t => asRead(program(m.source!, t))) ?? typedTexts.map(asRead), call.filled),
     ));
     // A script that only the second judgement asked for draws on the steps as well.
     return shell.left < 0 ? held(both) : both;
@@ -13225,12 +13496,16 @@ function sourceTexts(files: ReadonlyArray<readonly [path: string, text: string |
  *  stand there more than once can give another place than the one that was judged, and
  *  an excerpt that isn't found becomes `found in this command`. `readingOf` gives the text
  *  that was judged for a text of a path: the text is chosen by it, and its joins give the
- *  first line in the file, and how many more were joined to it. @internal Exported for tests. */
+ *  first line in the file, and how many more were joined to it. `filledAt` is there when a
+ *  name was filled in: an excerpt that it gives an answer for is `found in this command`, on
+ *  the line it gives, and its words are looked up nowhere. @internal Exported for tests. */
 export function inWrittenText(
   v: ToolGuardVerdict, typed: string, files: ReadonlyMap<string, readonly string[]>, readingOf?: (path: string, text: string) => JoinedText,
+  filledAt?: (m: MatchEvidence) => { line?: number } | undefined,
 ): ToolGuardVerdict {
   let { reason } = v;
-  const inText = (m: NonNullable<ToolGuardVerdict['matches']>[number]): typeof m => {
+  const inText = (m: MatchEvidence): MatchEvidence => {
+    const filled = filledAt?.(m);
     const cut = m.span.length >= SPAN_LENGTH;
     const [first = '', ...tail] = m.span.split(' ');
     const texts = m.source === undefined ? undefined : files.get(m.source);
@@ -13260,11 +13535,13 @@ export function inWrittenText(
       more = joins.filter(j => j === m.line).length;
     }
     // On the joined lines a file can be one that no text as written has: it has no line then.
-    if (ofPath === undefined && m.source !== undefined && readingOf) line = undefined;
+    if ((ofPath === undefined && m.source !== undefined && readingOf) || (filled && filled.line === undefined)) line = undefined;
     const asIs = text.replace(/\s+/g, ' ').includes([first, ...tail].join(' '));
     // A quote or bracket in front can have a redirection between it and the word.
     const head = asIs ? first : first.replace(/^["'`({[]/, '');
-    if (!asIs) {
+    if (filled) {
+      span = 'found in this command';
+    } else if (!asIs) {
       const open = (k: number): boolean => cut && k === tail.length;
       let start = wholeWordAt(text, head, 0, open(0));
       if (start < 0) {
@@ -13281,9 +13558,13 @@ export function inWrittenText(
         span = fmtSpan(text.slice(start, end));
       }
     }
-    if (line !== undefined) {
-      const at = text.split('\n').slice(line - 1, line + 19 + more).findIndex(l => wholeWordAt(l, head, 0, cut && tail.length === 0) >= 0);
+    if (line !== undefined && !filled) {
+      const lines = text.split('\n');
+      const has = (l: string): boolean => wholeWordAt(l, head, 0, cut && tail.length === 0) >= 0;
+      const at = lines.slice(line - 1, line + 19 + more).findIndex(has);
       if (at > 0) line += at;
+      // A pipeline that is written again puts what follows it on a later line.
+      else if (at < 0 && filledAt) line = Math.min(line, lines.slice(0, line).map(has).lastIndexOf(true) + 1 || lines.length);
     }
     reason = reason.replace(`matched: "${m.span}"`, () => `matched: "${span}"`);
     if (line !== m.line) reason = reason.replace(`${m.source}:${m.line}`, () => (line === undefined ? m.source! : `${m.source}:${line}`));
@@ -15233,6 +15514,26 @@ function evaluateToolCallCore(
       dangerEvidence.set('env-credential-egress', { signal: 'env-credential-egress', span, tier: 'executed' });
     }
   }
+  // #995: a recursive search of a whole home directory for secret material reads
+  // the same stores a direct read names, so it carries the same signal and tier.
+  if (additions && command.length <= OVERSIZED_COMMAND_LENGTH && !dangerSignals.includes('touch-sensitive-path')) {
+    let searcher = additions.on ? homeWideSecretSearch(command) : null;
+    if (!additions.on) {
+      additions.searches.add(command);
+    } else if (searcher === null && options?.bareText && SEARCHER_RE.test(command)) {
+      // A redirection changes no search, so the command is also read without them.
+      try {
+        const bare = options.bareText(command);
+        if (bare) searcher = homeWideSecretSearch(bare.text, true);
+      } catch { unchecked = true; }
+    }
+    if (searcher !== null) {
+      const span = `${searcher}: home-wide search for secret material`;
+      dangerSignals.push('touch-sensitive-path');
+      dangerSpan = dangerSpan ?? span;
+      dangerEvidence.set('touch-sensitive-path', { signal: 'touch-sensitive-path', span, tier: 'executed' });
+    }
+  }
   // #505 (SC-06): a Write/Edit whose TARGET is a shell startup file. The
   // DANGEROUS row above catches the shell spellings (`>> ~/.bashrc`, `tee`,
   // `sed -i`); a tool-call write carries the target as a path argument, not
@@ -15460,6 +15761,7 @@ function verdict(
   signals: string[],
   matches?: Array<{ signal: string; span: string; source?: string; line?: number; chain?: string }>,
 ): ToolGuardVerdict {
+  if (decision !== 'allow') for (const s of signals) additions?.found.add(s);
   return matches && matches.length > 0
     ? { decision, severity, family, action, reason, signals, matches }
     : { decision, severity, family, action, reason, signals };

@@ -29,6 +29,8 @@ const BLOCKED = [...new Set(FROZEN_CORPUS.map(f => f.args?.command))]
 const row = (id: string) => FROZEN_CORPUS.find(f => f.id === id)?.args?.command as string;
 const WIPE = row('504/leading-backslash-control');
 const FETCH = row('629/fetch-to-shell-control');
+/** Its program is only known with the values of its variables. */
+const FILLED = row('504/verb-from-assigned-values');
 const ORDINARY = words('su' + 'do', 'systemctl', 'stop', 'nginx');
 const PROMPT_ONLY = words('n' + 'c', '-e', '/bin/sh', 'h', '4444');
 const FLOOR = words('echo {} >>', '~/.shieldcortex/approvals/guard-readiness-transitions.jsonl');
@@ -43,6 +45,7 @@ const REJECTED: Array<[name: string, fields: Record<string, unknown>]> = [
 it('the fixtures: a set of blocked texts, and three that are not', () => {
   expect(BLOCKED.length).toBeGreaterThan(5);
   expect(BLOCKED).toContain(WIPE);
+  expect(BLOCKED).toContain(FILLED);
   // Named here, so a pattern that no longer blocks shows in this suite too.
   expect(judge('write', { data: WIPE }).signals).toEqual(['write-content-catastrophic', 'recursive-force-delete', 'delete-root-or-home']);
   expect(judge('write', { data: FETCH }).signals).toEqual(['write-content-catastrophic', 'pipe-download-to-shell']);
@@ -55,7 +58,14 @@ describe.each(REJECTED)('a call rejected for %s', (_name, stray) => {
       const accepted = judge('write', { [key]: text });
       expect({ s: accepted.severity, first: accepted.signals[0] }).toEqual({ s: 'catastrophic', first: 'write-content-catastrophic' });
       expect(accepted.reason).toMatch(new RegExp(`^OpenClaw process ${key} payload is a catastrophic command \\[rule: `));
-      expect(judge('write', { [key]: text, ...stray })).toEqual(accepted);
+      const rejected = judge('write', { [key]: text, ...stray });
+      if (text !== FILLED) { expect(rejected).toEqual(accepted); continue; }
+      // Blocked in the second judgement, which keeps the names of the first one: those
+      // of an accepted call and of a rejected one differ, the block doesn't.
+      const block = ({ decision, severity, action, reason, signals }: ToolGuardVerdict) => ({ decision, severity, action, reason, signals: signals.slice(0, 3) });
+      expect(block(rejected)).toEqual(block(accepted));
+      expect(accepted.signals.slice(3)).toEqual(['openclaw-process-mutate']);
+      expect(rejected.signals.slice(3)).toEqual(judge('write', { [key]: 'ls', ...stray }).signals);
     }
   });
 

@@ -120,7 +120,7 @@ export interface RedirectionReader {
 const COMMAND_LIKE_RE = /^(?:[\w./"'$~\0]|--|-[A-Za-z])/;
 const OPERATOR_RE = /[<>]/;
 
-const JOINS_WORDS_RE = /(?:^|\/)(?:eval|ssh)$/;
+export const JOINS_WORDS_RE = /(?:^|\/)(?:eval|ssh)$/;
 
 export function newStatement(): NotedStatement {
   return { texts: [], cuts: [], leading: 0, end: 0, words: [] };
@@ -179,7 +179,7 @@ type Range = readonly [from: number, to: number];
 
 /** In one text: `start` up to `end` is replaced by `put`, strings as they are to be
  *  read there and ranges of the same text as they stand. */
-interface Edit {
+export interface Edit {
   /** The redirection it belongs to: its old place and its new one. */
   id: number;
   start: number;
@@ -197,7 +197,7 @@ const PLAIN_RE = /^[\w./:,=@%+-]*$/;
 const LITERAL_RE = /^[^$`\\'"]*$/;
 
 /** `text` as it is written where `quote` is open. */
-function written(text: string, quote: Quote): string {
+export function written(text: string, quote: Quote): string {
   switch (quote) {
     case "'": return text.replace(/'/g, `'\\''`);
     case '"': return text.replace(/["\\$`]/g, '\\$&');
@@ -210,7 +210,7 @@ function written(text: string, quote: Quote): string {
 }
 
 /** The index of the last of `n` places, in order, that is not behind `k`. */
-function lastUpTo(n: number, at: (i: number) => number, k: number): number {
+export function lastUpTo(n: number, at: (i: number) => number, k: number): number {
   let low = 0;
   let high = n - 1;
   while (low < high) {
@@ -222,7 +222,7 @@ function lastUpTo(n: number, at: (i: number) => number, k: number): number {
 }
 
 /** Words of the text `outer` as one text, each a space after the one before. */
-class JoinedWords {
+export class JoinedWords {
   text = '';
   private readonly pieces: WordPiece[] = [];
   private readonly starts: number[] = [];
@@ -398,7 +398,7 @@ function standsApart(
 /** How many texts deep one stands in another and is still read. The rules find a
  *  here-document in a here-document at any depth, so this is more than the levels of
  *  `sh -c` the guard follows; it keeps the reading from going deeper without an end. */
-const MAX_TEXTS_DEEP = 32;
+export const MAX_TEXTS_DEEP = 32;
 
 /** A redirection as it is written behind its command. */
 function moved(part: string, cut: { start: number; end: number }, own: boolean, noAmpersand: boolean): Edit['put'] {
