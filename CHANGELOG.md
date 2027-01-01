@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.33.6] - 2027-01-01
+
+Patch release on 5.33.5, for Action Guard, which is off by default. With it on, some calls may now need approval or be stopped: commands whose name comes from variables with values written in the same text, and selected recursive searches of a whole home folder for secret material. This is not full coverage. No default changes, no configuration change and no database schema change. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex.
+
 ### Changed
 - **Action Guard judges a command name with the values of its variables when they are written in the same text.** It judges the call as written and with those values, and the stricter answer counts.
 - **Selected recursive searches of a whole home folder for secret material need approval.**

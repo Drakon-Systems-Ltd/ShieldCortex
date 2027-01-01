@@ -50,6 +50,14 @@ Setup asks which hosts to connect. It can change configuration and restart the O
 <details>
 <summary>Technical reference: version notes, installation, host behaviour and limits</summary>
 
+5.33.6 is a patch on 5.33.5, for Action Guard, which is off by default. With it
+on, some calls may now need approval or be stopped: commands whose name comes
+from variables with values written in the same text, and selected recursive
+searches of a whole home folder for secret material. This is not full coverage.
+No default changes, no configuration change and no database schema change. If you
+upgrade by hand, update the OpenClaw plugin with ShieldCortex. See the
+[5.33.6 release notes](CHANGELOG.md#5336---2027-01-01).
+
 5.33.5 is a patch on 5.33.4. The default models for automatic notes are now ones
 their providers list as active; one of the old defaults ends on 14 January 2027.
 A model you set yourself still wins. If you use your own gateway and set no
