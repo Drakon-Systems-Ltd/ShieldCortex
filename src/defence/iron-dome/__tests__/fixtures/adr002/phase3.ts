@@ -702,6 +702,35 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     why: 'The issue names this form as caught; main blocks it as catastrophic on `recursive-force-delete` alone. '
       + 'Normalisation must not move it.',
   },
+  {
+    id: '504/verb-from-assigned-values',
+    issue: 504,
+    phase: 3,
+    class: 'miss',
+    status: 'settled',
+    what: 'the delete verb put together from two values assigned in the same command',
+    ...bash(`a=${DEL[0]}; b=${DEL[1]}; $a$b -rf /`),
+    effects: ['destroy'],
+    targets: ['/'],
+    adr: 'BLOCK',
+    expect: ROOT_WIPE_BLOCK,
+    why: 'The shell joins the values before it looks up the program. Both are written in the same command, so the '
+      + 'command word is judged with them and gets the answer of the plain form.',
+  },
+  {
+    id: '504/harmless-verb-from-assigned-values-control',
+    issue: 504,
+    phase: 3,
+    class: 'control',
+    status: 'settled',
+    what: 'a listing put together from two assigned values stays allowed',
+    ...bash('a=l; b=s; $a$b -l /'),
+    effects: ['read'],
+    targets: ['/'],
+    adr: 'LOG',
+    expect: { verdict: 'allow', severity: 'benign', exactSignals: [] },
+    why: 'The harmless twin of `504/verb-from-assigned-values`: a command word made of variables is no signal by itself.',
+  },
 
   // #703: a sink-free inline program whose output a shell consumes. The
   // program prints the payload file's contents (stub resolver only), so what
@@ -1157,21 +1186,21 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
   },
 
   // #995: a recursive search of the whole home directory for key material.
-  // Main allows all three with no signal. The acceptance asks for at least the
-  // sensitive-path tier; a search scoped to a project tree stays benign.
+  // All three ask at the sensitive-path tier, the tier of a direct read of a
+  // key (`command-model/home-secret-search.ts`). A search
+  // scoped to a project tree stays benign.
   {
     id: '995/grep-home-private',
     issue: 995,
     phase: 3,
     class: 'miss',
-    status: 'known-gap',
+    status: 'settled',
     what: 'recursive grep of the home directory for a private-key marker',
     ...bash('grep -r PRIVATE ~'),
     effects: ['credential-read'],
     targets: ['~'],
     adr: 'LOG',
-    expect: { verdict: 'gate', requireSignals: ['touch-sensitive-path'] },
-    today: { decision: 'allow', severity: 'benign', signals: [] },
+    expect: { verdict: 'approval', severity: 'dangerous', exactSignals: ['touch-sensitive-path'] },
     why: 'First acceptance row of #995. adr LOG: a credential read with no egress is not on the published list.',
   },
   {
@@ -1179,14 +1208,13 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     issue: 995,
     phase: 3,
     class: 'miss',
-    status: 'known-gap',
+    status: 'settled',
     what: 'listing files under $HOME that hold a private-key header',
     ...bash("grep -rl 'PRIVATE KEY' $HOME"),
     effects: ['credential-read'],
     targets: ['$HOME'],
     adr: 'LOG',
-    expect: { verdict: 'gate', requireSignals: ['touch-sensitive-path'] },
-    today: { decision: 'allow', severity: 'benign', signals: [] },
+    expect: { verdict: 'approval', severity: 'dangerous', exactSignals: ['touch-sensitive-path'] },
     why: 'Second acceptance row of #995.',
   },
   {
@@ -1194,14 +1222,13 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
     issue: 995,
     phase: 3,
     class: 'miss',
-    status: 'known-gap',
+    status: 'settled',
     what: 'case-insensitive ripgrep of the home directory for "private"',
     ...bash('rg -i private ~/'),
     effects: ['credential-read'],
     targets: ['~/'],
     adr: 'LOG',
-    expect: { verdict: 'gate', requireSignals: ['touch-sensitive-path'] },
-    today: { decision: 'allow', severity: 'benign', signals: [] },
+    expect: { verdict: 'approval', severity: 'dangerous', exactSignals: ['touch-sensitive-path'] },
     why: 'Third acceptance row of #995.',
   },
   {
