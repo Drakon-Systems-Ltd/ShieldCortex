@@ -7,7 +7,7 @@
  *   shieldcortex approve <hash> --ttl 2     # ...for 2 minutes instead
  *
  *   shieldcortex approve --denial           # list headless denials awaiting a retry decision (#310)
- *   shieldcortex approve --denial <actionId>              # authorise ONE retry, scoped to cwd+tool
+ *   shieldcortex approve --denial <actionId>              # authorise ONE retry of that exact call, scoped to cwd+tool
  *   shieldcortex approve --denial <actionId> --ttl 20     # ...with a 20-minute spend window
  *   shieldcortex approve --denial <actionId> --reauth        # after a missed/expired card: TTY grant, same identity
  *   shieldcortex approve --denial <actionId> --any-origin # ...unscoped (confirmed, dangerous)
@@ -44,9 +44,9 @@ import {
   MAX_RETRY_GRANT_TTL_MS,
   MIN_RETRY_GRANT_TTL_MS,
   NO_EXACT_RECORD_MESSAGE,
-  PROJECTED_TOOL_NAME,
   RETIRED_IDENTITY_MAX_AGE_MS,
   RETRY_PENDING_REVIEW_WINDOW_MS,
+  currentExactDigest,
   exactDigestForAction,
   findRetiredIdentity,
   formatUnspentExpiryNotice,
@@ -148,20 +148,37 @@ function renderDenialList(rows: RetryRow[], now: number, cap?: RetryStoreCapacit
   const lines: string[] = [`${BOLD}Action Guard — headless denials (already refused)${RESET}\n`];
   for (const r of rows) {
     const actionId = r.actionIds[r.actionIds.length - 1] ?? `(no actionId, hash ${shortHash(r.hash)})`;
+    // A grant is for one exact call, which need not be the denial shown.
+    const granted = currentExactDigest(r.grant);
+    const forThisDenial = granted !== null && granted === exactDigestForAction(r, actionId);
+    const live = !!r.grant && !r.grant.consumedAt && now - r.grant.approvedAt < r.grant.ttlMs;
+    // Live, but without a current exact digest: never spent, and replaced by
+    // the next approval. Not the row's state unless nothing else is.
+    const unusable = live && granted === null;
     // A terminal grant is only the row's story while no denial came after it.
-    const latestGrant = r.grant && r.grant.approvedAt >= r.lastDeniedAt ? r.grant : undefined;
+    const latestGrant = r.grant && !unusable && r.grant.approvedAt >= r.lastDeniedAt && (forThisDenial || granted === null)
+      ? r.grant
+      : undefined;
     const spentAt = latestGrant?.consumedAt;
-    const state = r.grant && !r.grant.consumedAt && now - r.grant.approvedAt < r.grant.ttlMs
-      ? `${GREEN}retry authorised${RESET} ${DIM}(expires in ${Math.max(0, Math.round((r.grant.ttlMs - (now - r.grant.approvedAt)) / 1000))}s)${RESET}`
+    const expiry = r.grant && live && !unusable
+      ? `expires in ${Math.max(0, Math.round((r.grant.ttlMs - (now - r.grant.approvedAt)) / 1000))}s`
+      : undefined;
+    const state = expiry
+      ? forThisDenial
+        ? `${GREEN}retry authorised${RESET} ${DIM}(${expiry})${RESET}`
+        : `${YELLOW}needs its own approval${RESET} ${DIM}(a retry grant for a different call is live on this entry, ${expiry})${RESET}`
       : r.suppression && r.suppression.until > now
         ? `${RED}denied${RESET} ${DIM}(silenced for ${Math.max(1, Math.round((r.suppression.until - now) / 60_000))}m more)${RESET}`
-        : r.claim && r.claim.expiresAt > now
+        // A card that was answered is no longer out, whatever became of its grant.
+        : r.claim && r.claim.expiresAt > now && !r.claim.grantedAt
           ? `${YELLOW}card out${RESET} ${DIM}(awaiting a tap)${RESET}`
           : typeof spentAt === 'number'
             ? `${DIM}retry spent at ${iso(spentAt)}${RESET}`
             : latestGrant
               ? `${DIM}retry grant lapsed unspent at ${iso(latestGrant.approvedAt + latestGrant.ttlMs)}${RESET}`
-              : `${YELLOW}denied, no decision${RESET}`;
+              : unusable
+                ? `${YELLOW}needs its own approval${RESET} ${DIM}(an earlier retry grant on this entry has no exact call record and is not used)${RESET}`
+                : `${YELLOW}denied, no decision${RESET}`;
     const reviewEnds = r.lastDeniedAt + RETRY_PENDING_REVIEW_WINDOW_MS;
     const reviewNote = now < reviewEnds
       ? `reviewable until ${iso(reviewEnds)}`
@@ -215,6 +232,14 @@ function reportMissingDenial(ref: string, home: string | undefined, now: number,
     + `${MAX_RETIRED_IDENTITIES} (up to ${RETIRED_IDENTITY_MAX_AGE_MS / 86_400_000} days).`,
   );
   err('Run `shieldcortex approve --denial` with no id to see what is on file.');
+}
+
+/** The rows `ref` names by entry id or call hash (full, or as short as the CLI
+ *  prints it); none when it is an action id on file. Read-only. */
+function rowsNamedWithoutActionId(ref: string, rows: RetryRow[]): RetryRow[] {
+  const needle = ref.trim().toLowerCase();
+  if (rows.some((r) => r.actionIds.some((a) => typeof a === 'string' && a.toLowerCase() === needle))) return [];
+  return rows.filter((r) => [r.id, r.hash, shortHash(r.hash)].includes(needle));
 }
 
 /**
@@ -417,6 +442,18 @@ function runDenialRetry(args: DenialRetryArgs, deps: DenialRetryDeps): number {
   // The store's own matcher over the store's own retention predicate: id,
   // then case-insensitive alias, newest wins (#682).
   const row = lookupRetryRow({ id: ref, actionId: ref }, { home, now });
+  // An entry id or a call hash names a row, not one denial on it. Say what
+  // `--denial` takes; a row that lists no action id has none to offer.
+  const named = rowsNamedWithoutActionId(ref, listRetryRows({ home, now }));
+  if (named.length > 0) {
+    if (named.some((r) => r.actionIds.length > 0)) {
+      err('approve --denial takes the action id of a denial, not an entry id or a hash. Nothing was granted.');
+      err('Run `shieldcortex approve --denial` with no id to see the action ids on file.');
+    } else {
+      err(NO_EXACT_RECORD_MESSAGE);
+    }
+    return 1;
+  }
   if (!row) {
     reportMissingDenial(ref, home, now, err);
     return 1;
@@ -425,7 +462,7 @@ function runDenialRetry(args: DenialRetryArgs, deps: DenialRetryDeps): number {
   // #1214: asked before any confirmation, so an operator is not walked
   // through --any-origin / --override-deny prompts for a grant the store will
   // refuse. Read-only; `grantRetry` decides again under the lock.
-  if (row.tool === PROJECTED_TOOL_NAME && exactDigestForAction(row, ref) === null) {
+  if (exactDigestForAction(row, ref) === null) {
     err(NO_EXACT_RECORD_MESSAGE);
     return 1;
   }

@@ -41,10 +41,10 @@ import { redactCredentials, scanForCredentials } from '../defence/credential-lea
 import { scanToolResponse } from '../defence/tool-response-scanner.js';
 import {
   DEFAULT_APPROVAL_TTL_MS,
+  approvalHash,
   approveRequest,
   consumeApproval,
   denyRequest,
-  hashToolCall,
   recordPending,
 } from '../defence/iron-dome/action-approvals.js';
 import { WITHHELD_SECRET, looksSecretish } from '../defence/iron-dome/approval-card.js';
@@ -1017,7 +1017,7 @@ export class ToolsetGuard {
         textGenerations, addedText: false, tabURL: ctx.tabURL, tabId: ctx.tabId };
       this.confirmed.set(confirmKey(ctx.toolUse?.id, ctx.member), record);
       const binding = approvalBinding(this.toolset, ctx.member, hostOf(ctx.tabURL), verdict.inputHash);
-      const card: ToolsetApprovalCard = { ...verdict, approvalKey: hashToolCall(binding.tool, binding.input) };
+      const card: ToolsetApprovalCard = { ...verdict, approvalKey: approvalHash(binding.tool, binding.input) };
 
       let answer: boolean;
       let hostAnswer: boolean | undefined;
@@ -1348,7 +1348,7 @@ export class ToolsetGuard {
     if (this.mode === 'enforce' && seen !== undefined && (seen.approvalKey !== undefined || verdict.decision === 'require_approval')) {
       const binding = approvalBinding(this.toolset, name, hostOf(seen.tabURL), hash);
       let spent = false;
-      if (seen.approvalKey !== undefined && hashToolCall(binding.tool, binding.input) === seen.approvalKey) {
+      if (seen.approvalKey !== undefined && approvalHash(binding.tool, binding.input) === seen.approvalKey) {
         try {
           spent = consumeApproval(binding.tool, binding.input, { home: this.approvalsHome, now: this.now() }) !== null;
         } catch {

@@ -4,8 +4,55 @@ All notable changes to this project will be documented in this file.
 
 > **Coverage note**: 49 v4 versions are documented below — typically every minor (`X.Y.0`) plus significant patches. Many small patch releases between 4.0.0 and 4.20.x are not individually documented (~50 versions, mostly behaviour-preserving fixes). For a specific diff between adjacent npm versions, see `git log vX.Y.Z..vX.Y.W` or compare tarballs. Audited and reconciled 2026-05-27 — gap is intentional, not a sign of release-note drift going forward.
 
-
 ## [Unreleased]
+
+## [5.33.5] - 2027-01-01
+
+Patch release on 5.33.4. The default models for automatic notes are now ones their providers list as active; one of the old defaults ends on 14 January 2027. A model you set yourself still wins. If you use your own gateway and set no model, the model it is asked for may have changed; the first entry below says what to set. We recommend updating. No change to the Guard and no database schema change. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex.
+
+### Changed
+- **The default models for background memory capture are now ones their providers list as active.** Several old defaults were shut down or have an end date. A model you set yourself still wins. If you use your own gateway and set no model, the model it is asked for may have changed, for example to `gpt-6-luna` with an OpenAI key; for xAI it is still `grok-4.3`. Set `SHIELDCORTEX_DISTILL_MODEL` if your gateway doesn't have the new one.
+- **The capture request no longer sends `temperature`, and turns thinking off or down on the default models that need it.** That setting is sent only to the provider's own address, never to a custom one, and not with a model you choose that isn't one of the defaults.
+
+## [5.33.4] - 2027-01-01
+
+Patch release on 5.33.3. For automatic notes, ShieldCortex sends text to a model provider only when the key, the address and the model clearly belong together. Some setups will stop getting notes written by a model until you set an address; the first entry below says how. If Cloud is on, has a key and your licence includes Cloud sync, the regular check-in now also sends the ShieldCortex version and whether each agent's guard is on. We recommend updating. No change to the Guard and no database schema change. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex.
+
+### Fixed
+- **Automatic notes:** ShieldCortex sends text to a model provider only when the key, the address and the model clearly belong together. Some setups will stop getting notes written by a model until you set an address. ShieldCortex then makes notes with its built-in text patterns, or, in Claude Code, none if `captureMode` is `distill` or `distill_required`, and the log usually says that a key was found but not used. To set it: put `SHIELDCORTEX_DISTILL_API_KEY` and `SHIELDCORTEX_DISTILL_BASE_URL` in the environment your agent runs in, and `SHIELDCORTEX_DISTILL_MODEL` if that provider needs another model. An address that redirects no longer works: set the final address.
+
+### Changed
+- **Settings for automatic notes:** in OpenClaw, ShieldCortex now also uses the key, address and model set for automatic notes in its own `config.json`. A key set there comes before `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`. Without a model setting, the model follows the key and the address.
+
+### Added
+- **The Cloud check-in says whether each agent's guard is on.** This applies only where the regular check-in already runs: Cloud is on, has a key, and the licence includes Cloud sync. That check-in now also sends the ShieldCortex version and, for each of Claude Code, OpenClaw and Hermes found on the computer, `on`, `off` or `unknown`. It is `on` only when the readings `doctor` uses show that the guard is connected, set to enforce, running and up to date, and, for OpenClaw and Hermes, that every profile found has reported so. It is `off` only when the guard is shown to be off, for every profile found, and no current report says otherwise. Watch-only, settings and a report that disagree, and anything else unclear is `unknown`. It sends no commands, file names, paths, project names or settings. The report is made in a short-lived process of its own. If it cannot be made, or takes more than 5 seconds, the check-in goes out as before. No default and no guard decision changes.
+
+## [5.33.3] - 2026-12-31
+
+Patch release on 5.33.2. On OpenClaw hosts that report version 2026.9.6 or later, approval cards can now be laid out for a phone. Some cards there keep the current layout, and every other host keeps the current card. What is held and what is blocked does not change. No default changes, no configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex: the new card needs both at 5.33.3.
+
+### Changed
+- **On newer OpenClaw hosts the approval card is laid out for a phone (#648, #875).** An OpenClaw host that reports version 2026.9.6 or later gets the new card. Every other host keeps the current card for now, and so does the card Claude Code sends through OpenClaw. On the new card the title is the agent's name from your OpenClaw config and its own description of the command, quoted and marked as what the agent says, or a line saying that it gave none. The description has real line breaks: what ShieldCortex found in short sentences, the worst case, and what each button is for. The agent's words never change the findings. A description that looks like it holds a secret is withheld, and the title says so. What is held and what is blocked is unchanged, and so are the webhook card and the memory-write card. An OpenClaw plugin from an earlier version keeps its earlier card until it is updated.
+
+## [5.33.2] - 2026-12-31
+
+Patch release on 5.33.1. Action Guard reads the options of `git push` in full and a remote's push settings given in the command, so some calls may need approval that went ahead before. The approval prompt and the record say when a held call sends a sensitive file to an outside host named without a URL. We recommend updating. This is not full coverage. No default changes, no configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex.
+
+### Changed
+- **Action Guard reads the options of `git push` in full, abbreviated or grouped, and a remote's push settings given with `git -c`, `git config`, `git remote add` or `git clone -c`.** A call that can overwrite or delete remote branches this way may now need approval. This is not full coverage.
+- **The approval prompt and the record say when a held call sends a sensitive file to an outside host named without a URL.** This covers `scp`, `rsync` and `nc`. The approval card names the file and the host when the send is the whole call and it can tell them. No decision changes. This is not full coverage.
+
+## [5.33.1] - 2026-12-31
+
+Patch release on 5.33.0. An approval counts for the exact call that was approved, and Action Guard reads a command over several lines as the shell joins it. Some calls may need approval or be stopped that went ahead before. You may need to approve a waiting or unused approval again after the update. The `ws` dependency is updated. We recommend updating. This is not full coverage. No default changes, no configuration change and no database schema change. Standard upgrades need no extra steps. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex.
+
+### Changed
+- **Action Guard reads a command over several lines as the shell joins it.** It judges the call as written and on its joined lines, and the stricter answer counts. Some calls may now need approval or be stopped. The offline checks of the Claude Code hook, the OpenClaw plugin and the Hermes plugin do the same. This is not full coverage. When a quoted text in such a call is held, put the text in a file.
+- **An approval is for the exact command text.** Line breaks and blanks count too.
+- **A retry approved with `approve --denial` or on a card is for that exact call**, its `timeout` included.
+- **Denying a request also removes other waiting requests for the same call in other whitespace, except requests to read a file.** Requests you already approved stay.
+- **You may need to approve again after the update:** an approval that was waiting or not used yet before the update may not count after it.
+- **Updates `ws` to 8.23.4.** Versions before 8.23.2 have two published advisories, GHSA-rx28-c24h-x234 and GHSA-w7p6-25gg-jppr.
 
 ## [5.33.0] - 2026-12-30
 
@@ -697,7 +744,6 @@ Patch on 5.10.5: keep pending headless denial identities for 48 hours from their
 ### Security
 - **Prompt capture raises a redacted PERSONAL prompt to CONFIDENTIAL (#858).** When credentials are redacted from a captured prompt, its stored sensitivity is now at least CONFIDENTIAL, matching memory save. Before, a PERSONAL prompt with a redacted secret stayed PERSONAL. Rows captured before the upgrade keep their stored label.
 
-
 ### Fixed
 - CLI help after an ignored duplicate value flag or an overriding equals-form option now prints usage without running the command or creating state. The help gate follows each parser's first-occurrence or streaming rules, including `memories embed-backfill --limit=1 --limit --help`; literal help tokens that the parser actually reads as values remain values (#838)
 - Consolidation no longer drops a deleted duplicate's tags when one memory has several near-duplicates in the same pass (#860).
@@ -823,7 +869,6 @@ Minor on 5.7.0. Prompt-time recall in the Claude Code `UserPromptSubmit` hook no
 - **Claude SDK toolsets: `mode: 'enforce'` holds go through the bounded-approval store, with readable cards (#678 P2, first slice).** In `shieldcortex/toolsets` (`ToolsetGuard`), a `require_approval` call in enforce mode now records a pending request in the existing Action Guard approval store (`action-approvals.ts`, `~/.shieldcortex/approvals/`; new option `approvalsHome`), keyed on the store's hash of (toolset, member, host of `tabURL`, input hash). `confirm` returns `true` for a held call only when the host's `inner(ctx, card)` returns exactly `true` within `approvalTimeoutMs` (new option, default 5 minutes); any other value, an exception, a timeout or an aborted call refuses and removes the pending request, and with no `inner` every held call is refused. The approval has the store's lifetime (`approvalTtlMs`, default 10 minutes) and is single-use: `execute` runs a held call only by spending it for the exact bytes and tab host `confirm` approved, so a second identical call asks again. `block` never asks `inner`. An `execute` with no `confirm` record is still refused, and the audit row now says whether the DENY set (`denied-at-execute`) or HOLD (`held-at-execute`) applied. `inner`'s second argument is the verdict plus `approvalKey` (`ToolsetApprovalCard`), and its return type widens to `unknown`. The `card` text is rewritten per #678 §3.3: plain English, at most 200 characters, printable ASCII only, page labels redacted, withheld whole when they still look like a secret (`looksSecretish` from the #648 card builder) and bounded to 60 characters, the tab host only (at most 32 characters, keeping its end), never typed text, a URL path or query, upload paths or page body. `escapeForCard` now bounds the escaped text and marks a cut with ASCII `...`. The two P1 known limits are closed: (N1) the input hash binding `execute` to `confirm` now includes own `constructor` / `prototype` / `__proto__` fields; (N2) in a tainted session a `type` whose text contains a newline is `require_approval` (effects `submit` + `irreversible-ui-action`, signal `typed-newline`) whatever the previous member was; this also changes the decision recorded in observe-mode audit rows. Observe mode is still the default, still returns the host's own answer, and writes nothing to the approval store. Limits: the approval binds to the host in the SDK's last state report, not the live page; before the first read a typed newline in the browser toolset is still allowed. Not in this change: the #673 digest, the Python port, OCR, per-site policy files and a `doctor` row.
 - **Claude SDK toolsets #678 P2 review fixes.** Enforce holds Enter after confirmed text across intervening members until a confirmed submit; navigation no longer resets this gate, and text after an approved typed newline stays pending. Unknown URL schemes use a fixed audit reason; card and audit hosts redact credential-shaped authority text before case folding; unknown audit member names are bounded and redacted; observe-mode block cards describe the prospective enforce decision. The enforce-mode quickstart also calls out that `allow` bypasses the host approver.
   - Pending text is scoped per tab and retires only after a successful submit dispatch; mixed-secret labels are withheld, and approvals enforce an elapsed deadline.
-
 
 ### Fixed
 - **Prompt recall: an OpenClaw 2026.9.x message envelope no longer becomes the recall query (#717, PR #720).** The hook built its FTS query from the blocks OpenClaw wraps around a message (the `Conversation info:` JSON block and the multi-KB `Conversation context` history block, each ending in the `⟦openclaw:ctx⟧` marker) instead of the owner's words, so recall kept surfacing the same envelope-matching memories. It now strips that envelope, delivery hints, the active-goal line, the trailing `Context:` suffix and Telegram reply quotes before building the query; the older `Conversation info (untrusted metadata):` wrapper is still handled, and a prompt with no envelope is queried unchanged. The recall log records each candidate's `source` (`fts`, `vector` or `both`) and the run's `vectorPlane` state.

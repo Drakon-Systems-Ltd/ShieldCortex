@@ -10,6 +10,7 @@ import { existsSync, readFileSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 import { spawnSync } from 'child_process';
+import { defaultDistillModel, distillRequestExtras } from './distill-models.mjs';
 
 export const CAPTURE_MODE = Object.freeze({
   REGEX: 'regex',
@@ -111,73 +112,354 @@ export function allowRegexFallback(mode) {
   return resolveCaptureMode(mode) === CAPTURE_MODE.REGEX;
 }
 
+// ==================== Key, address and model ====================
+//
+// A request is sent only when the key, the address and the model belong
+// together. Everything that decides that is in this section.
+
+/** Hosts with a known owner. Any other host is custom: the user chose it. */
+const HOST_OWNERS = Object.freeze({
+  'api.anthropic.com': 'anthropic',
+  'api.openai.com': 'openai',
+  'chatgpt.com': 'openai',
+  'api.x.ai': 'xai',
+  'generativelanguage.googleapis.com': 'google',
+  'api.deepseek.com': 'deepseek',
+  'openrouter.ai': 'openrouter',
+  'portal.qwen.ai': 'qwen',
+  'api.minimax.io': 'minimax',
+  'api.minimaxi.com': 'minimax',
+  'inference-api.nousresearch.com': 'nous',
+});
+
+/** Regional hosts: any name below one of these has the same owner. */
+const REGIONAL_HOSTS = Object.freeze(['api.openai.com', 'api.x.ai']);
+
+const KEY_PREFIX_OWNERS = Object.freeze([
+  ['sk-ant-', 'anthropic'],
+  ['sk-or-', 'openrouter'],
+  ['sk-proj-', 'openai'],
+  ['sk-svcacct-', 'openai'],
+  ['sk-admin-', 'openai'],
+  ['xai-', 'xai'],
+  ['AIza', 'google'],
+]);
+
+const MODEL_OWNERS = Object.freeze([
+  [/^claude/, 'anthropic'],
+  [/^(?:gpt-|chatgpt-|o[134])/, 'openai'],
+  [/^grok/, 'xai'],
+  [/^gemini/, 'google'],
+  [/^deepseek/, 'deepseek'],
+  [/^minimax/, 'minimax'],
+  [/^qwen/, 'qwen'],
+]);
+
+/** Hosts that serve only their owner's models. The other known hosts serve any. */
+const OWN_MODELS_ONLY = new Set(['anthropic', 'openai', 'xai', 'google', 'deepseek', 'minimax']);
+
+/** Exact provider ids (Hermes, OpenClaw) → owner. An id that is not here has no known owner. */
+const PROVIDER_OWNERS = new Map([
+  ...['anthropic', 'claude', 'claude-cli', 'claude-code', 'claude-max', 'claude-oauth'].map((id) => [id, 'anthropic']),
+  ...['openai', 'openai-api', 'openai-codex', 'codex', 'chatgpt'].map((id) => [id, 'openai']),
+  ...['xai', 'xai-oauth', 'x-ai-oauth', 'grok', 'grok-oauth'].map((id) => [id, 'xai']),
+  ...['google', 'gemini'].map((id) => [id, 'google']),
+  ['deepseek', 'deepseek'],
+  ['openrouter', 'openrouter'],
+  ...['qwen', 'qwen-oauth', 'qwen-cli', 'qwen-portal'].map((id) => [id, 'qwen']),
+  ...['minimax', 'minimax-oauth', 'minimax-portal', 'minimax-cn'].map((id) => [id, 'minimax']),
+  ...['nous', 'nous-oauth', 'nous-portal'].map((id) => [id, 'nous']),
+]);
+
+const OWNER_ADDRESS = Object.freeze({
+  anthropic: 'https://api.anthropic.com',
+  openai: 'https://api.openai.com/v1',
+  xai: 'https://api.x.ai/v1',
+  google: 'https://generativelanguage.googleapis.com/v1beta/openai',
+  deepseek: 'https://api.deepseek.com/v1',
+  openrouter: 'https://openrouter.ai/api/v1',
+  qwen: 'https://portal.qwen.ai/v1',
+  minimax: 'https://api.minimax.io/v1',
+  nous: 'https://inference-api.nousresearch.com/v1',
+});
+
+/** Hermes's id for OPENAI_API_KEY with OPENAI_BASE_URL. */
+const HERMES_OPENAI_PAIR = 'openai-api';
+
+/** A key was found, but it has no address and model it belongs with. */
+const NO_FIT = 'no-fit';
+const NOT_USED_LINE = '[capture-distill] a key was found but not used: key, address and model do not clearly belong together. '
+  + 'To set an address for automatic notes, put SHIELDCORTEX_DISTILL_BASE_URL and SHIELDCORTEX_DISTILL_API_KEY in the '
+  + 'environment of your agent or OpenClaw gateway, and check SHIELDCORTEX_DISTILL_MODEL if you set it. '
+  + 'A custom address in the OpenClaw config is not used for this.';
+
+function ownerOfProvider(providerId) {
+  return PROVIDER_OWNERS.get(String(providerId || '').trim().toLowerCase()) || '';
+}
+
+function ownerOfKey(apiKey) {
+  const hit = KEY_PREFIX_OWNERS.find(([prefix]) => String(apiKey || '').startsWith(prefix));
+  return hit ? hit[1] : '';
+}
+
+/** An id with a "/" names a route, not one company's model. */
+function ownerOfModel(model) {
+  const id = String(model || '').trim().toLowerCase();
+  if (id.includes('/')) return '';
+  const hit = MODEL_OWNERS.find(([pattern]) => pattern.test(id));
+  return hit ? hit[1] : '';
+}
+
 /**
- * Resolve OpenAI-compatible chat credentials without logging secrets.
+ * @returns {{ url: URL, origin: string, owner: string } | null} null when no
+ * request may go there; `owner` is '' for a custom host.
+ */
+function parseAddress(address) {
+  let url;
+  try {
+    url = new URL(String(address || ''));
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+  if (url.username || url.password) return null;
+  const host = url.hostname.toLowerCase().replace(/\.+$/, '');
+  const known = Object.hasOwn(HOST_OWNERS, host)
+    ? host
+    : REGIONAL_HOSTS.find((parent) => host.endsWith(`.${parent}`));
+  if (known && url.protocol !== 'https:') return null;
+  return {
+    url,
+    origin: `${url.protocol}//${host}:${url.port}`,
+    owner: known ? HOST_OWNERS[known] : '',
+  };
+}
+
+/** Whether an address is usable and a known host of this provider's owner. */
+export function isProviderAddress(providerId, address) {
+  const owner = ownerOfProvider(providerId);
+  return owner !== '' && parseAddress(address)?.owner === owner;
+}
+
+/** Whether an address is usable and its host has no known owner. */
+export function isCustomAddress(address) {
+  return parseAddress(address)?.owner === '';
+}
+
+/**
+ * The check on exactly what is about to be sent.
+ *
+ * @param {{ apiKey?: string, baseUrl?: string, model?: string, source?: string }} provider
+ * @returns {{ ok: true, url: string, anthropic: boolean, owner: string } | { ok: false, reason: string }}
+ *   The reason is a fixed word: never a key, an address or a model.
+ */
+export function checkDistillRequest(provider) {
+  const address = parseAddress(provider?.baseUrl);
+  if (!address) return { ok: false, reason: 'address-not-usable' };
+  // Anything else cannot be a header value, and fetch would quote it in its error.
+  // A space around it hides the prefix from the check below, and a header can drop it.
+  if (typeof provider.apiKey !== 'string' || !/^(?! )[\x20-\x7e]+(?<! )$/.test(provider.apiKey)) return { ok: false, reason: 'key-not-usable' };
+  const { model } = provider;
+  if (typeof model !== 'string' || !model.trim() || /\p{Cc}/u.test(model)) return { ok: false, reason: 'model-not-usable' };
+
+  const { url, owner } = address;
+  const keyOwner = ownerOfKey(provider.apiKey);
+  if (owner && keyOwner && keyOwner !== owner) return { ok: false, reason: 'key-address-mismatch' };
+
+  const anthropic = provider.source ? provider.source === 'anthropic' : owner === 'anthropic';
+  if (owner && anthropic !== (owner === 'anthropic')) return { ok: false, reason: 'format-address-mismatch' };
+
+  const modelOwner = ownerOfModel(model);
+  if (OWN_MODELS_ONLY.has(owner) && modelOwner && modelOwner !== owner) {
+    return { ok: false, reason: 'model-address-mismatch' };
+  }
+
+  const path = url.pathname.replace(/\/+$/, '');
+  if (!anthropic) url.pathname = `${path}/chat/completions`;
+  else url.pathname = path.endsWith('/v1') ? `${path}/messages` : `${path}/v1/messages`;
+  return { ok: true, url: url.href, anthropic, owner };
+}
+
+/**
+ * Give one credential its address and model, or null when they do not fit.
+ *
+ * `providerId` says where the key was found (a variable's provider or a
+ * provider id) and so whose key it is. At a known host the prefix must not
+ * contradict that.
+ * The OpenAI slot is the exception: OPENAI_API_KEY and every login labelled
+ * OpenAI. It is also the usual place for the key of another OpenAI-compatible
+ * provider, so there a known prefix names the owner.
+ * OPENAI_API_KEY and OPENAI_BASE_URL are a pair, and so are the key and address
+ * of Hermes's `openai-api`, which are the same two variables. Without a known
+ * prefix the owner of that address is the owner of the key. An address from
+ * anywhere else does not name the owner of a key.
+ * At a custom host a known prefix in OPENAI_API_KEY also decides the format; a
+ * login labelled OpenAI is sent in OpenAI format there.
+ *
+ * @param {{
+ *   providerId: string, apiKey: string, baseUrl?: string, login?: boolean,
+ *   ownVariable?: boolean, variableAddress?: string, auth: string, anthropicAuth?: string, defaultModel?: string,
+ * }} credential `login`: a stored login goes to its own address or to
+ *   another known host of the same owner. `ownVariable`: baseUrl is the
+ *   address variable that goes with the key's own variable, here or in Hermes.
+ *   `variableAddress`: that variable's address when baseUrl is another one.
+ * @param {{ address: string, model: string }} settings from readDistillSettings
+ */
+export function pairDistillCredential(credential, settings) {
+  const { providerId, apiKey } = credential;
+  let baseUrl = firstNonEmpty(credential.baseUrl, defaultBaseForProvider(providerId));
+  if (settings.address) {
+    if (credential.login) {
+      const own = parseAddress(baseUrl);
+      const wanted = parseAddress(settings.address);
+      if (!own || !wanted) return null;
+      const sameOwner = own.owner !== '' && own.owner === wanted.owner;
+      if (own.origin !== wanted.origin && !sameOwner) return null;
+    }
+    baseUrl = settings.address;
+  }
+  const address = parseAddress(baseUrl);
+  if (!address) return null;
+
+  const holder = ownerOfProvider(providerId);
+  const keyOwner = ownerOfKey(apiKey);
+  const pairOwner = credential.ownVariable && !settings.address ? address.owner : '';
+  let owner = holder;
+  if (holder === 'openai') owner = ((address.owner || !credential.login) && (keyOwner || pairOwner)) || holder;
+  else if (!holder) owner = keyOwner;
+  if (address.owner && owner !== address.owner) return null;
+  // Its own variable pairs the key with another known company, or cannot be used.
+  if (!keyOwner && !settings.address && credential.variableAddress) {
+    const variable = parseAddress(credential.variableAddress);
+    if (!variable || (variable.owner && variable.owner !== address.owner)) return null;
+  }
+
+  return completeProvider({
+    ...credential,
+    baseUrl,
+    owner,
+    // A provider's default model goes with that provider's own key.
+    defaultModel: owner !== holder ? '' : credential.defaultModel || (holder && defaultModelForProvider(providerId)),
+  }, settings);
+}
+
+/** Add model and format, then apply the same check as right before the request. */
+function completeProvider({ apiKey, baseUrl, owner, defaultModel, auth, anthropicAuth }, settings) {
+  const modelProvider = parseAddress(baseUrl)?.owner || (owner === 'anthropic' ? owner : 'openai');
+  const provider = {
+    configured: true,
+    apiKey,
+    baseUrl: baseUrl.replace(/\/+$/, ''),
+    model: firstNonEmpty(settings.model, defaultModel, defaultModelForProvider(modelProvider)),
+    source: owner === 'anthropic' ? 'anthropic' : 'openai-compatible',
+    auth,
+    ...(anthropicAuth ? { anthropicAuth } : {}),
+  };
+  return checkDistillRequest(provider).ok ? provider : null;
+}
+
+/**
+ * What the user set for distill itself. `config` is read from disk when it is
+ * not given.
+ *
+ * @returns {{ config: object, distill: object, apiKey: string, address: string, model: string }}
+ */
+export function readDistillSettings(env = process.env, config = null) {
+  const cfg = (config && typeof config === 'object' ? config : loadScConfigSafe()) || {};
+  const mem = (cfg.memory && typeof cfg.memory === 'object') ? cfg.memory : {};
+  const distill = (mem.distill && typeof mem.distill === 'object') ? mem.distill : {};
+  const am = (cfg.autoMemory && typeof cfg.autoMemory === 'object') ? cfg.autoMemory : {};
+  return {
+    config: cfg,
+    distill,
+    apiKey: settingText(env.SHIELDCORTEX_DISTILL_API_KEY, distill.apiKey, am.distillApiKey),
+    address: settingText(env.SHIELDCORTEX_DISTILL_BASE_URL, distill.baseUrl),
+    model: settingText(env.SHIELDCORTEX_DISTILL_MODEL, distill.model),
+  };
+}
+
+/** The key the user set for distill. It decides alone: it fits, or nothing is sent. */
+function pairDedicatedKey(env, settings) {
+  const { apiKey } = settings;
+  const keyOwner = ownerOfKey(apiKey);
+  let baseUrl = settings.address || OWNER_ADDRESS[keyOwner] || '';
+  if (!baseUrl) {
+    if (!apiKey.startsWith('sk-')) return null;
+    if (firstNonEmpty(env.OPENAI_BASE_URL)) {
+      return apiKey === firstNonEmpty(env.OPENAI_API_KEY) ? pairGeneralKey('openai', apiKey, env, settings) : null;
+    }
+    baseUrl = OWNER_ADDRESS.openai;
+  }
+  const owner = keyOwner || parseAddress(baseUrl)?.owner || '';
+  return completeProvider({ apiKey, baseUrl, owner, auth: 'api-key' }, settings);
+}
+
+function pairGeneralKey(providerId, apiKey, env, settings) {
+  const baseUrl = providerId === 'openai' ? env.OPENAI_BASE_URL : env.ANTHROPIC_BASE_URL;
+  return pairDistillCredential({
+    providerId, apiKey, baseUrl, ownVariable: Boolean(firstNonEmpty(baseUrl)), auth: 'api-key',
+  }, settings);
+}
+
+/**
+ * Resolve chat credentials without logging secrets.
  *
  * Priority (zero-config):
- *   1. Explicit env/config API keys (SHIELDCORTEX_DISTILL_* / OPENAI_* / ANTHROPIC_*)
- *   2. On-disk auth already present:
+ *   1. The distill key: SHIELDCORTEX_DISTILL_API_KEY, memory.distill.apiKey,
+ *      autoMemory.distillApiKey. When one is set, nothing below is tried.
+ *   2. OPENAI_API_KEY (with OPENAI_BASE_URL), then ANTHROPIC_API_KEY (with
+ *      ANTHROPIC_BASE_URL). When one is set, no stored login is tried.
+ *   3. On-disk auth already present:
  *        Hermes active_provider → OAuth (xai/codex/qwen/minimax/nous) →
  *        Hermes API-key pools (anthropic/openai/gemini/…) → Claude Max OAuth
  *      Each provider gets a **cheap** default model (not the main chat model).
  *
+ * Each step takes the first credential whose key, address and model belong
+ * together. When SHIELDCORTEX_DISTILL_BASE_URL or memory.distill.baseUrl is
+ * set, no request goes to another host.
+ *
  * Users do not need to set distill keys/models if Hermes or Claude is already
  * logged in. Opt out: SHIELDCORTEX_DISTILL_OAUTH=0. Force provider list:
  * SHIELDCORTEX_DISTILL_OAUTH_PROVIDER=xai-oauth,anthropic,claude-oauth
- * Upgrade model: SHIELDCORTEX_DISTILL_MODEL=grok-4.6
+ * Upgrade model: SHIELDCORTEX_DISTILL_MODEL=<model id>
  *
- * @returns {{ configured: boolean, apiKey?: string, baseUrl?: string, model?: string, source?: string, auth?: string }}
+ * @returns {{ configured: boolean, apiKey?: string, baseUrl?: string, model?: string, source?: string, auth?: string, reason?: string }}
  */
 export function resolveDistillProvider(env = process.env, config = null) {
-  const cfg = config && typeof config === 'object' ? config : loadScConfigSafe();
-  const mem = (cfg.memory && typeof cfg.memory === 'object') ? cfg.memory : {};
-  const distill = (mem.distill && typeof mem.distill === 'object') ? mem.distill : {};
-  const am = (cfg.autoMemory && typeof cfg.autoMemory === 'object') ? cfg.autoMemory : {};
+  const settings = readDistillSettings(env, config);
+  if (settings.apiKey) return pairDedicatedKey(env, settings) || { configured: false, reason: NO_FIT };
 
-  const apiKey =
-    firstNonEmpty(
-      env.SHIELDCORTEX_DISTILL_API_KEY,
-      env.OPENAI_API_KEY,
-      env.ANTHROPIC_API_KEY,
-      typeof distill.apiKey === 'string' ? distill.apiKey : '',
-      typeof am.distillApiKey === 'string' ? am.distillApiKey : '',
-    );
-
-  if (apiKey) {
-    const baseUrl = firstNonEmpty(
-      env.SHIELDCORTEX_DISTILL_BASE_URL,
-      env.OPENAI_BASE_URL,
-      typeof distill.baseUrl === 'string' ? distill.baseUrl : '',
-      'https://api.openai.com/v1',
-    ).replace(/\/+$/, '');
-
-    const isAnthropicKey = apiKey.startsWith('sk-ant-');
-    const model = firstNonEmpty(
-      env.SHIELDCORTEX_DISTILL_MODEL,
-      typeof distill.model === 'string' ? distill.model : '',
-      isAnthropicKey ? 'claude-haiku-4-5-20251001' : 'gpt-4.1-mini',
-    );
-
-    return {
-      configured: true,
-      apiKey,
-      baseUrl,
-      model,
-      source: isAnthropicKey ? 'anthropic' : 'openai-compatible',
-      auth: 'api-key',
-    };
+  const general = [
+    ['openai', firstNonEmpty(env.OPENAI_API_KEY)],
+    ['anthropic', firstNonEmpty(env.ANTHROPIC_API_KEY)],
+  ].filter(([, apiKey]) => apiKey);
+  for (const [providerId, apiKey] of general) {
+    const provider = pairGeneralKey(providerId, apiKey, env, settings);
+    if (provider) return provider;
   }
+  if (general.length > 0) return { configured: false, reason: NO_FIT };
 
   // Genius path: reuse Hermes OAuth already on the host (no new API key).
-  const oauth = resolveHermesOAuthProvider(env, cfg);
-  if (oauth.configured) return oauth;
-
-  return { configured: false };
+  return resolveHermesOAuthProvider(env, settings.config);
 }
 
 function firstNonEmpty(...vals) {
   for (const v of vals) {
     if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return '';
+}
+
+/**
+ * The first setting that is set, as text; null counts as not set. Another
+ * value that is no text is still set: it comes back as text that is no
+ * address, key or model, so nothing else takes its place.
+ */
+export function settingText(...vals) {
+  for (const v of vals) {
+    if (v === undefined || v === null) continue;
+    if (typeof v !== 'string') return 'not\ntext';
+    if (v.trim()) return v.trim();
   }
   return '';
 }
@@ -206,9 +488,8 @@ function loadScConfigSafe() {
  * active_provider first, then a cheap multi-provider chain. Never logs secrets.
  */
 export function resolveHermesOAuthProvider(env = process.env, config = null) {
-  const cfg = config && typeof config === 'object' ? config : loadScConfigSafe();
-  const mem = (cfg.memory && typeof cfg.memory === 'object') ? cfg.memory : {};
-  const distill = (mem.distill && typeof mem.distill === 'object') ? mem.distill : {};
+  const settings = readDistillSettings(env, config);
+  const { distill } = settings;
 
   const disabled =
     env.SHIELDCORTEX_DISTILL_OAUTH === '0'
@@ -220,46 +501,38 @@ export function resolveHermesOAuthProvider(env = process.env, config = null) {
   const agentRoot = firstNonEmpty(env.HERMES_AGENT_ROOT, join(hermesHome, 'hermes-agent'));
   const preferred = resolveProviderPreference(env, distill, hermesHome);
 
+  let found = false;
+  const pair = (login) => {
+    if (!login) return null;
+    found = true;
+    return pairDistillCredential({
+      ...login, login: true, defaultModel: defaultModelForProvider(login.providerId),
+    }, settings);
+  };
+
   for (const providerId of preferred) {
-    const viaPy = resolveHermesProviderViaPython(providerId, agentRoot, hermesHome, env);
-    if (viaPy?.configured) {
-      return withDefaultModel(viaPy, providerId, env, distill);
+    const provider = pair(readHermesLoginViaPython(providerId, agentRoot, hermesHome, env));
+    if (provider) return provider;
+  }
+
+  // Claude Max is the last try even if not listed (common non-Hermes hosts)
+  const files = preferred.includes('claude-oauth') ? preferred : [...preferred, 'claude-oauth'];
+  for (const providerId of files) {
+    const logins = providerId === 'claude-oauth' || providerId === 'claude-max' || providerId === 'claude'
+      ? [readClaudeCodeLogin(env)]
+      : readHermesLoginsFromAuthJson(providerId, hermesHome);
+    for (const login of logins) {
+      const provider = pair(login);
+      if (provider) return provider;
     }
   }
 
-  for (const providerId of preferred) {
-    if (providerId === 'claude-oauth' || providerId === 'claude-max' || providerId === 'claude') {
-      const viaClaude = resolveClaudeCodeOAuthProvider(env);
-      if (viaClaude?.configured) return withDefaultModel(viaClaude, 'claude-oauth', env, distill);
-      continue;
-    }
-    const viaFile = resolveHermesProviderFromAuthJson(providerId, hermesHome);
-    if (viaFile?.configured) return withDefaultModel(viaFile, providerId, env, distill);
-  }
-
-  // Final Claude Max fallback even if not listed (common non-Hermes hosts)
-  if (!preferred.includes('claude-oauth')) {
-    const viaClaude = resolveClaudeCodeOAuthProvider(env);
-    if (viaClaude?.configured) return withDefaultModel(viaClaude, 'claude-oauth', env, distill);
-  }
-
-  return { configured: false };
+  return found ? { configured: false, reason: NO_FIT } : { configured: false };
 }
 
 /** @deprecated alias — resolveHermesOAuthProvider is now multi-provider on-disk auth */
 export function resolveOnDiskDistillProvider(env = process.env, config = null) {
   return resolveHermesOAuthProvider(env, config);
-}
-
-function withDefaultModel(provider, providerId, env, distill) {
-  return {
-    ...provider,
-    model: firstNonEmpty(
-      env.SHIELDCORTEX_DISTILL_MODEL,
-      typeof distill?.model === 'string' ? distill.model : '',
-      defaultModelForProvider(providerId, provider),
-    ),
-  };
 }
 
 /**
@@ -325,27 +598,29 @@ function readHermesActiveProvider(hermesHome) {
 /**
  * Cheap defaults for background distill (not the user's main chat model).
  * Override with SHIELDCORTEX_DISTILL_MODEL or memory.distill.model.
+ * The models are in distill-models.mjs; here a provider name becomes a family.
+ * Order matters: 'openai-codex' must match codex before openai.
  */
-function defaultModelForProvider(providerId, provider = null) {
-  const id = String(providerId || provider?.auth || '');
-  if (id.includes('claude') || id.includes('anthropic')) return 'claude-haiku-4-5-20251001';
-  if (id.startsWith('xai') || id.includes('grok')) return 'grok-4.3';
-  if (id.includes('codex')) return 'gpt-5.5';
-  if (id.includes('openai')) return 'gpt-4.1-mini';
-  if (id.includes('qwen')) return 'qwen3-coder-flash';
-  if (id.includes('minimax')) return 'MiniMax-M2';
-  if (id.includes('nous')) return 'hermes-3-llama-3.1-8b'; // portal default-ish; override if needed
-  if (id.includes('gemini') || id.includes('google')) return 'gemini-2.0-flash';
-  if (id.includes('deepseek')) return 'deepseek-chat';
-  if (id.includes('openrouter')) return 'openai/gpt-4.1-mini';
-  return 'grok-4.3';
+function defaultModelForProvider(providerId) {
+  const id = String(providerId || '');
+  if (id.includes('claude') || id.includes('anthropic')) return defaultDistillModel('anthropic');
+  if (id.startsWith('xai') || id.includes('grok')) return defaultDistillModel('xai');
+  if (id.includes('codex')) return defaultDistillModel('codex');
+  if (id.includes('openai')) return defaultDistillModel('openai');
+  if (id.includes('qwen')) return defaultDistillModel('qwen');
+  if (id.includes('minimax')) return defaultDistillModel('minimax');
+  if (id.includes('nous')) return defaultDistillModel('nous');
+  if (id.includes('gemini') || id.includes('google')) return defaultDistillModel('google');
+  if (id.includes('deepseek')) return defaultDistillModel('deepseek');
+  if (id.includes('openrouter')) return defaultDistillModel('openrouter');
+  return defaultDistillModel('xai');
 }
 
 /**
  * Refresh-aware resolve via Hermes Python auth helpers.
  * Spawns a tiny python one-shot; prints JSON with apiKey/baseUrl only on stdout.
  */
-function resolveHermesProviderViaPython(providerId, agentRoot, hermesHome, env) {
+function readHermesLoginViaPython(providerId, agentRoot, hermesHome, env) {
   try {
     const py = firstNonEmpty(env.PYTHON, env.SHIELDCORTEX_PYTHON, 'python3');
     const nl = '\n';
@@ -385,14 +660,12 @@ function resolveHermesProviderViaPython(providerId, agentRoot, hermesHome, env) 
       '  if isinstance(creds, dict) and creds.get("api_key"):',
       '    prov = str(creds.get("provider") or pid)',
       '    base = (creds.get("base_url") or "").rstrip("/")',
-      '    source = "anthropic" if ("anthropic" in prov or "claude" in prov or (base.find("anthropic.com") >= 0)) else "openai-compatible"',
       '    # Gemini OpenAI-compat often needs /openai suffix — leave base as Hermes provided',
       '    out = {',
       '      "configured": True,',
       '      "apiKey": creds.get("api_key"),',
       '      "baseUrl": base,',
-      '      "source": source,',
-      '      "auth": "hermes:" + prov,',
+      '      "provider": prov,',
       '    }',
       'except Exception as e:',
       '  out = {"configured": False, "reason": type(e).__name__}',
@@ -411,12 +684,15 @@ function resolveHermesProviderViaPython(providerId, agentRoot, hermesHome, env) 
     if (!parsed || !parsed.configured || typeof parsed.apiKey !== 'string' || !parsed.apiKey) {
       return null;
     }
+    // The result names the provider the key is for.
+    const provider = firstNonEmpty(parsed.provider, pid);
+    const baseUrl = settingText(parsed.baseUrl);
     return {
-      configured: true,
-      apiKey: parsed.apiKey,
-      baseUrl: (parsed.baseUrl || defaultBaseForProvider(pid)).replace(/\/+$/, ''),
-      source: parsed.source || 'openai-compatible',
-      auth: parsed.auth || `hermes:${pid}`,
+      providerId: provider,
+      apiKey: parsed.apiKey.trim(),
+      baseUrl,
+      ownVariable: provider === HERMES_OPENAI_PAIR && baseUrl !== '',
+      auth: `hermes:${provider}`,
     };
   } catch {
     return null;
@@ -458,71 +734,60 @@ export function resolveClaudeCodeOAuthProvider(env = process.env) {
   }
 }
 
+/** The Claude login as a credential to pair, or null. */
+function readClaudeCodeLogin(env) {
+  const login = resolveClaudeCodeOAuthProvider(env);
+  return login.configured ? { ...login, providerId: 'claude-oauth' } : null;
+}
+
 /**
  * Last-resort: read pool access_token / api keys from ~/.hermes/auth.json (no refresh).
  */
-function resolveHermesProviderFromAuthJson(providerId, hermesHome) {
+function readHermesLoginsFromAuthJson(providerId, hermesHome) {
+  const logins = [];
   try {
     const authPath = join(hermesHome, 'auth.json');
-    if (!existsSync(authPath)) return { configured: false };
+    if (!existsSync(authPath)) return logins;
     const raw = JSON.parse(readFileSync(authPath, 'utf-8'));
     const pid = normalizeProviderId(providerId);
 
     const pool = raw?.credential_pool?.[pid] || raw?.credential_pool?.[providerId];
-    if (Array.isArray(pool)) {
-      for (const entry of pool) {
-        if (!entry || typeof entry !== 'object') continue;
-        const token = firstNonEmpty(entry.access_token, entry.api_key, entry.token);
-        if (!token) continue;
-        const baseUrl = typeof entry.base_url === 'string' && entry.base_url.trim()
-          ? entry.base_url.trim().replace(/\/+$/, '')
-          : defaultBaseForProvider(pid);
-        const source = (pid.includes('anthropic') || baseUrl.includes('anthropic.com'))
-          ? 'anthropic'
-          : 'openai-compatible';
-        return {
-          configured: true,
-          apiKey: token,
-          baseUrl,
-          source,
-          auth: `hermes-authjson:${pid}`,
-          anthropicAuth: source === 'anthropic' && !String(token).startsWith('sk-ant-') ? 'bearer' : undefined,
-        };
-      }
+    for (const entry of Array.isArray(pool) ? pool : []) {
+      if (!entry || typeof entry !== 'object') continue;
+      const token = firstNonEmpty(entry.access_token, entry.api_key, entry.token);
+      if (!token) continue;
+      const baseUrl = settingText(entry.base_url);
+      logins.push({
+        providerId: pid,
+        apiKey: token,
+        baseUrl,
+        ownVariable: pid === HERMES_OPENAI_PAIR && baseUrl !== '',
+        auth: `hermes-authjson:${pid}`,
+      });
     }
 
     const prov = raw?.providers?.[pid] || raw?.providers?.[providerId];
-    const tokens = prov?.tokens;
-    if (tokens && typeof tokens === 'object') {
-      const token = firstNonEmpty(tokens.access_token, tokens.id_token);
-      if (token) {
-        return {
-          configured: true,
-          apiKey: token,
-          baseUrl: defaultBaseForProvider(pid),
-          source: 'openai-compatible',
-          auth: `hermes-provider-tokens:${pid}`,
-        };
-      }
+    const token = firstNonEmpty(prov?.tokens?.access_token, prov?.tokens?.id_token);
+    if (token) {
+      logins.push({
+        providerId: pid,
+        apiKey: token,
+        baseUrl: settingText(prov.tokens.base_url, prov.base_url),
+        auth: `hermes-provider-tokens:${pid}`,
+      });
     }
   } catch {
-    return { configured: false };
+    // An unreadable file holds no more logins.
   }
-  return { configured: false };
+  return logins;
 }
 
+/** The provider's own address, or '' when it is not known. */
 function defaultBaseForProvider(providerId) {
-  const id = String(providerId || '');
-  if (id.startsWith('xai') || id.includes('grok')) return 'https://api.x.ai/v1';
-  if (id.includes('codex')) return 'https://chatgpt.com/backend-api/codex';
-  if (id.includes('anthropic') || id.includes('claude')) return 'https://api.anthropic.com';
-  if (id.includes('qwen')) return 'https://portal.qwen.ai/v1';
-  if (id.includes('minimax')) return 'https://api.minimax.io/v1';
-  if (id.includes('gemini')) return 'https://generativelanguage.googleapis.com/v1beta/openai';
-  if (id.includes('deepseek')) return 'https://api.deepseek.com/v1';
-  if (id.includes('openrouter')) return 'https://openrouter.ai/api/v1';
-  if (id.includes('nous')) return 'https://inference-api.nousresearch.com/v1';
-  return 'https://api.openai.com/v1';
+  const id = String(providerId || '').trim().toLowerCase();
+  if (id === 'openai-codex' || id === 'codex' || id === 'chatgpt') return 'https://chatgpt.com/backend-api/codex';
+  if (id === 'minimax-cn') return 'https://api.minimaxi.com/v1';
+  return OWNER_ADDRESS[ownerOfProvider(id)] || '';
 }
 
 export function buildDistillPrompt(conversationText) {
@@ -580,14 +845,22 @@ export function parseDistillResponseText(text) {
   throw new Error('invalid-schema-shape');
 }
 
-/** The body of an HTTP answer. As above: the parser's own message would quote it. */
-async function readJsonBody(res) {
+/**
+ * One step of the request. As above: an error's own message can quote what was
+ * sent or received, so it becomes a fixed word. An abort is told by its name.
+ */
+async function requestStep(step) {
   try {
-    return await res.json();
+    return await step();
   } catch (err) {
-    if (err?.name === 'SyntaxError') throw new Error('invalid-json');
-    throw err;
+    if (err?.name === 'AbortError') throw err;
+    throw new Error(err?.name === 'SyntaxError' ? 'invalid-json' : 'request-failed');
   }
+}
+
+/** A thinking block is no part of the answer. Some compatible servers leave `type` out. */
+function isTextBlock(block) {
+  return typeof block?.text === 'string' && (block.type == null || block.type === 'text');
 }
 
 /**
@@ -601,16 +874,18 @@ export async function callDistillProvider(provider, conversationText, opts = {})
   if (typeof fetchImpl !== 'function') {
     throw new Error('fetch-unavailable');
   }
+  const request = checkDistillRequest(provider);
+  if (!request.ok) throw new Error(request.reason);
+  const { url } = request;
   const timeoutMs = opts.timeoutMs ?? DISTILL_TIMEOUT_MS;
   const { system, user } = buildDistillPrompt(conversationText);
+  // No `temperature` in either request: it is optional everywhere, and some models refuse it.
+  const extras = distillRequestExtras(provider.model, request.owner);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    if (provider.source === 'anthropic' || (provider.baseUrl || '').includes('anthropic.com')) {
-      const url = (provider.baseUrl || '').includes('/v1')
-        ? `${provider.baseUrl.replace(/\/+$/, '')}/messages`
-        : 'https://api.anthropic.com/v1/messages';
+    if (request.anthropic) {
       const useBearer = provider.anthropicAuth === 'bearer'
         || provider.auth === 'claude-oauth'
         || (typeof provider.auth === 'string' && provider.auth.includes('claude'))
@@ -626,51 +901,54 @@ export async function callDistillProvider(provider, conversationText, opts = {})
       } else {
         headers['x-api-key'] = provider.apiKey;
       }
-      const res = await fetchImpl(url, {
+      const res = await requestStep(() => fetchImpl(url, {
         method: 'POST',
+        // The check above is on this address, so the request does not move to another.
+        redirect: 'error',
         headers,
         body: JSON.stringify({
           model: provider.model,
-          max_tokens: 1200,
-          temperature: 0.2,
+          // A ceiling, not a target: thinking counts toward it on a model that thinks.
+          max_tokens: 4000,
+          ...extras.body,
           system,
           messages: [{ role: 'user', content: user }],
         }),
         signal: controller.signal,
-      });
+      }));
       if (!res.ok) {
         throw new Error(`anthropic-http-${res.status}`);
       }
-      const body = await readJsonBody(res);
+      const body = await requestStep(() => res.json());
       const text = Array.isArray(body?.content)
-        ? body.content.map((c) => (c && c.text) || '').join('\n')
+        ? body.content.filter(isTextBlock).map((c) => c.text).join('\n')
         : '';
       return parseDistillResponseText(text);
     }
 
     // OpenAI-compatible
-    const url = `${provider.baseUrl.replace(/\/+$/, '')}/chat/completions`;
-    const res = await fetchImpl(url, {
+    const res = await requestStep(() => fetchImpl(url, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         'content-type': 'application/json',
         authorization: `Bearer ${provider.apiKey}`,
       },
       body: JSON.stringify({
         model: provider.model,
-        temperature: 0.2,
-        response_format: { type: 'json_object' },
+        ...(extras.jsonMode ? { response_format: { type: 'json_object' } } : {}),
+        ...extras.body,
         messages: [
           { role: 'system', content: system },
           { role: 'user', content: user },
         ],
       }),
       signal: controller.signal,
-    });
+    }));
     if (!res.ok) {
       throw new Error(`openai-http-${res.status}`);
     }
-    const body = await readJsonBody(res);
+    const body = await requestStep(() => res.json());
     const text = body?.choices?.[0]?.message?.content ?? '';
     return parseDistillResponseText(text);
   } finally {
@@ -687,16 +965,22 @@ export async function callDistillProvider(provider, conversationText, opts = {})
  *   regexExtract: () => object[],
  *   config?: object,
  *   env?: NodeJS.ProcessEnv,
+ *   provider?: object,
  *   fetchImpl?: typeof fetch,
  *   log?: (msg: string) => void,
  * }} opts
+ * `provider`: an already resolved provider. When given, env and config are not
+ * searched for another one, also when it is not configured.
  * @returns {Promise<{ memories: object[], path: 'distill'|'regex'|'skip', reason?: string }>}
  */
 export async function extractCaptureMemories(conversationText, opts) {
   const log = opts.log || ((msg) => process.stderr.write(`${msg}\n`));
   const env = opts.env || process.env;
-  const provider = resolveDistillProvider(env, opts.config);
+  const provider = opts.provider || resolveDistillProvider(env, opts.config);
   const mode = resolveCaptureMode(opts.mode, { providerConfigured: provider.configured });
+
+  const wantsRegex = typeof opts.mode === 'string' && opts.mode.trim().toLowerCase() === CAPTURE_MODE.REGEX;
+  if (provider.reason === NO_FIT && !wantsRegex) log(NOT_USED_LINE);
 
   if (mode === CAPTURE_MODE.REGEX) {
     const memories = typeof opts.regexExtract === 'function' ? (opts.regexExtract() || []) : [];

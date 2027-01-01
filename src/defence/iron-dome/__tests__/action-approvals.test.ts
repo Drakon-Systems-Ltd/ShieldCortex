@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  approvalHash,
   exactCallDigest,
   hashToolCall,
   recordPending,
@@ -233,7 +234,7 @@ describe('action approvals (#118)', () => {
       request(OTHER);
       expect(denyRequest('', { home, now: T0 })).toEqual({ ok: false, reason: 'not-found' });
       // Neither record was collaterally denied.
-      const a = approveRequest(hashToolCall('Bash', SUDO), { home, now: T0 });
+      const a = approveRequest(approvalHash('Bash', SUDO), { home, now: T0 });
       expect(a.ok).toBe(true);
     });
 
@@ -242,7 +243,7 @@ describe('action approvals (#118)', () => {
       const otherPending = request(OTHER, T0 + 1);
       denyRequest(otherPending.hash, { home, now: T0 + 1 });
       // SUDO is untouched — still approvable.
-      expect(approveRequest(hashToolCall('Bash', SUDO), { home, now: T0 + 1 }).ok).toBe(true);
+      expect(approveRequest(approvalHash('Bash', SUDO), { home, now: T0 + 1 }).ok).toBe(true);
     });
 
     it('a second deny of the same hash reports not-found, not a double-deny', () => {

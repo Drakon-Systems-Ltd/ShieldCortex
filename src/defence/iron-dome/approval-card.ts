@@ -36,7 +36,12 @@ import { existsSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { redactCredentials, scanForCredentials } from '../credential-leak/index.js';
-import { classifyFamily, evaluateToolCall, extractCommand, extractPath, extractUrl, normaliseToolName } from './tool-action-guard.js';
+import { CONNECTS, HOST_SPELLS, phoneCard, phoneTitle, safeAgentName, signalSeverity, worstCases, type Fact, type Finding, type PhoneCard } from './approval-card-phone.js';
+import { copyToHost, goesElsewhere, onlySends, readerOperands, teePassesOn } from './host-sends.js';
+import { BASE64_OPTIONS, CAT_OPTIONS, NC_OPTIONS, RSYNC_OPTIONS, SCP_OPTIONS, isFlag, parseOptions, sw, type OptionTable, type ParsedArgs } from './program-options.js';
+import { clonesWithPushSettingsOnly, fullCloneOptions, fullPushOptions, gitPushSettings, jointEffect, overwritesAndPrunes, prunesWithoutLease, readPush, type GitPushEffect, type GitPushSetting, type GitPushSignal } from './git-push-settings.js';
+import { classifyFamily, evaluateToolCall, extractCommand, extractPath, extractUrl, judgeWithGitSources, normaliseToolName, sendsToNamedHost, type GitSignalSource } from './tool-action-guard.js';
+import { exactSpecialContractName } from './tool-input-schema.js';
 
 /** What the card shows in place of a target that looks like a credential. */
 export const WITHHELD_SECRET = '(withheld: looks like a secret)';
@@ -358,15 +363,17 @@ export function describeSignals(signals: readonly string[] | undefined): string 
 }
 
 /** The WHY line's body with every name the guard found: the reasons of `signals`
- *  (`shown`, where the card words them itself), then those only `extraSignals` has. */
+ *  (`shown`, where the card words them itself), then those only `extraSignals` has,
+ *  in the words of `describe`. */
 export function describeFound(
   signals: readonly string[] | undefined,
   extraSignals: readonly string[] | undefined,
   shown: string = describeSignals(signals),
+  describe: (signals: readonly string[]) => string = describeSignals,
 ): string {
   if (!Array.isArray(extraSignals) || extraSignals.length === 0) return shown;
-  const own = Array.isArray(signals) && signals.length > 0 ? describeSignals(signals).split(REASON_SEPARATOR) : [];
-  const others = describeSignals(extraSignals).split(REASON_SEPARATOR).filter((r) => !own.includes(r));
+  const own = Array.isArray(signals) && signals.length > 0 ? [describeSignals(signals), shown].flatMap((r) => r.split(REASON_SEPARATOR)) : [];
+  const others = describe(extraSignals).split(REASON_SEPARATOR).filter((r) => !own.includes(r));
   return [...(own.length > 0 ? [shown] : []), ...others].join(REASON_SEPARATOR);
 }
 
@@ -887,8 +894,13 @@ interface Segment {
   masks: string[]; // Each word, quoted and escaped characters masked; longer than the word where `$(` cut it.
   /** Files named by `>`, `>>`, `>|`, `&>`, `<>` and `>& file` in this segment. */
   writes: string[];
+  /** A redirection takes its standard output away from a pipe behind it. */
+  elsewhere: boolean;
   /** Files named by `<` in this segment. */
   reads: string[];
+  /** The file its standard input is: of several `<` the last one, and none of another
+   *  descriptor. Null: a copy of another descriptor. */
+  stdin?: string | null;
   /** The segment's own text, as typed — what the guard is re-run on. */
   raw: string;
   /** Index of the pipeline (`a | b`) this segment belongs to. */
@@ -931,6 +943,12 @@ function parseShell(command: string): ParsedShell {
   let mask = '';
   let inWord = false;
   let redirect: 'write' | 'read' | 'dup' | 'dup-in' | null = null;
+  // The redirect under way is of standard output; one of them took it away.
+  let ofStdout = false;
+  let elsewhere = false;
+  // The redirect under way is of standard input; the file that one of them gave it.
+  let ofStdin = false;
+  let stdin: string | null | undefined;
   let segStart = 0;
   let pipeStart = 0;
   let pipeline = 0;
@@ -944,6 +962,8 @@ function parseShell(command: string): ParsedShell {
     if (/\{(?:[^{},.]|\.(?!\.))*(?:,|\.\.)[^{}]*\}/.test(mask)) doubts.add('brace-expansion');
     const w = clipWord(word);
     if (!redirect) masks.push(clipWord(mask));
+    if ((redirect === 'write' || redirect === 'dup') && ofStdout) elsewhere = goesElsewhere(word, redirect === 'dup', elsewhere, false);
+    if (ofStdin && (redirect === 'read' || redirect === 'dup-in')) stdin = redirect === 'read' ? w : null;
     if (redirect === 'write') writes.push(w);
     else if (redirect === 'read') reads.push(w);
     else if (redirect === 'dup') { if (!/^(?:\d+-?|-)$/.test(word)) writes.push(w); }
@@ -958,12 +978,14 @@ function parseShell(command: string): ParsedShell {
     if (redirect) doubts.add('unsupported-redirect');
     redirect = null;
     if (words.length > 0 || writes.length > 0 || reads.length > 0) {
-      segments.push({ words, masks, writes, reads, raw: text.slice(segStart, end).trim(), pipeline });
+      segments.push({ words, masks, writes, elsewhere, reads, stdin, raw: text.slice(segStart, end).trim(), pipeline });
     }
     words = [];
     masks = [];
     writes = [];
+    elsewhere = false;
     reads = [];
+    stdin = undefined;
     segStart = end + 1;
   };
   const endPipeline = (end: number) => {
@@ -1050,6 +1072,7 @@ function parseShell(command: string): ParsedShell {
         if (redirect) doubts.add('unsupported-redirect');
         i += text[i + 2] === '>' ? 2 : 1;
         redirect = 'write';
+        ofStdout = true;
         continue;
       }
       if (ch === '|' && text[i + 1] === '&') {
@@ -1065,7 +1088,12 @@ function parseShell(command: string): ParsedShell {
     }
     if (ch === '>' || ch === '<') {
       // A bare fd number (`2>`) or `{fd}` before the operator is not a word.
+      // Without a number `>` is of standard output, and `<>` of standard input.
+      ofStdout = ch === '>';
+      ofStdin = ch === '<';
       if (inWord && /^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})$/.test(mask)) {
+        ofStdout = /^0*1$/.test(mask);
+        ofStdin = /^0+$/.test(mask);
         word = '';
         mask = '';
         inWord = false;
@@ -1123,29 +1151,14 @@ const SYSTEM_BIN_DIRS = new Set([
 ]);
 const isTrustedProgram = (argv0: string) => !argv0.includes('/') || SYSTEM_BIN_DIRS.has(dirname(argv0));
 
-const isFlag = (a: string) => a.startsWith('-') && a !== '-';
-const sw = (s: string): readonly string[] => s.split(/\s+/).filter(Boolean);
-
 /**
- * What a program's options are, so its operands can be told from option
- * values (#648 r2 S7) and an option it does not know can make the card
- * generic (#648 r3 R1). `value`: short letters that take a value (attached or
- * the next word). `valueLong`/`boolLong`: long options. `risky`: options that
- * put the call outside the understood subset, with the doubt they raise.
+ * A program's option table (`program-options.ts`): an option it does not know
+ * can make the card generic (#648 r3 R1). `risky`: options that put the call
+ * outside the understood subset, with the doubt they raise.
  */
-interface ProgramOptions {
-  value?: string;
-  valueLong?: readonly string[];
-  boolLong?: readonly string[];
-  /** Long options that take TWO values (`jq --arg name value`). */
-  pairLong?: readonly string[];
-  /** Single-dash words that take a value (`xxd -cols 8`). */
-  valueWords?: readonly string[];
+interface ProgramOptions extends OptionTable {
   risky?: ReadonlyArray<readonly [RegExp, ShellDoubt]>;
 }
-
-/** Switches every GNU-style tool shares. */
-const COMMON_SWITCHES = new Set(sw('help version verbose quiet silent force recursive dry-run interactive no-clobber debug null zero zero-terminated'));
 
 const GREP_OPTIONS: ProgramOptions = {
   value: 'efmABCdD',
@@ -1160,11 +1173,6 @@ const CHMOD_OPTIONS: ProgramOptions = {
 };
 const SUM_OPTIONS: ProgramOptions = { boolLong: sw('check binary text status strict tag ignore-missing warn') };
 const SSH_OPTIONS: ProgramOptions = { value: 'BbcDEeFIiJLlmOopQRSWw' };
-const NC_OPTIONS: ProgramOptions = {
-  value: 'IiMmOPpqsTVWwXxdo',
-  valueLong: sw('proxy proxy-type proxy-auth source-port source wait idle-timeout max-conns'),
-  boolLong: sw('listen keep-open udp nodns ssl crlf recv-only send-only no-shutdown'),
-};
 const JS_INSTALL_OPTIONS: ProgramOptions = {
   value: 'w',
   valueLong: sw('registry prefix cache tag workspace omit include install-strategy filter'),
@@ -1193,7 +1201,7 @@ const HTTP_OPTIONS: ProgramOptions = { value: 'oa', valueLong: sw('output auth a
 const NPX_OPTIONS: ProgramOptions = { value: 'p', valueLong: sw('package'), boolLong: sw('yes no ignore-existing'), risky: [[/^(?:-c|--call)$/, 'exec-wrapper']] };
 
 const PROGRAM_OPTIONS: Readonly<Record<string, ProgramOptions>> = {
-  cat: { boolLong: sw('number number-nonblank show-all show-ends show-tabs show-nonprinting squeeze-blank') },
+  cat: CAT_OPTIONS,
   head: { value: 'nc', valueLong: sw('lines bytes') },
   tail: { value: 'ncs', valueLong: sw('lines bytes sleep-interval pid max-unchanged-stats'), boolLong: sw('follow retry') },
   less: {
@@ -1209,9 +1217,7 @@ const PROGRAM_OPTIONS: Readonly<Record<string, ProgramOptions>> = {
   od: { value: 'ANjtwS', valueLong: sw('address-radix read-bytes skip-bytes format width strings endian'), boolLong: sw('output-duplicates traditional') },
   hexdump: { value: 'nsef', valueLong: sw('length skip format format-file') , boolLong: sw('canonical no-squeezing') },
   base64: {
-    value: 'w',
-    valueLong: sw('wrap'),
-    boolLong: sw('decode ignore-garbage'),
+    ...BASE64_OPTIONS,
     // macOS `-i FILE -o FILE` (GNU `-i` is a switch): which one runs is unknown.
     risky: [[/^(?:-[io]|--input|--output)$/, 'unknown-writer']],
   },
@@ -1304,17 +1310,9 @@ const PROGRAM_OPTIONS: Readonly<Record<string, ProgramOptions>> = {
   http: HTTP_OPTIONS, https: HTTP_OPTIONS, xh: HTTP_OPTIONS,
   ssh: SSH_OPTIONS,
   mosh: SSH_OPTIONS,
-  scp: { value: 'cFiloPSJD', risky: [[/^-[SF]$/, 'remote-shell']] },
+  scp: { ...SCP_OPTIONS, risky: [[/^-[SF]$/, 'remote-shell']] },
   sftp: { value: 'BbcDFiloPRSs', risky: [[/^-[SFDs]$/, 'remote-shell']] },
-  rsync: {
-    value: 'efBTM',
-    valueLong: sw(`rsh rsync-path remote-option exclude include exclude-from include-from files-from chmod info bwlimit timeout port backup-dir
-      suffix filter temp-dir block-size compare-dest copy-dest link-dest`),
-    boolLong: sw(`archive compress delete progress partial recursive human-readable checksum update times perms links hard-links stats
-      itemize-changes remove-source-files delete-after delete-before delete-during delete-excluded inplace append sparse one-file-system
-      numeric-ids owner group devices specials no-perms ignore-existing size-only backup mkpath copy-links safe-links relative no-motd`),
-    risky: [[/^(?:-[eM]|--rsh|--rsync-path|--remote-option)$/, 'remote-shell']],
-  },
+  rsync: { ...RSYNC_OPTIONS, risky: [[/^(?:-[eM]|--rsh|--rsync-path|--remote-option)$/, 'remote-shell']] },
   nc: NC_OPTIONS, netcat: NC_OPTIONS,
   ncat: { ...NC_OPTIONS, risky: [[/^(?:-[ox]|--output|--hex-dump|--append-output)$/, 'unknown-writer']] },
   pkill: {
@@ -1347,50 +1345,9 @@ const PROGRAM_OPTIONS: Readonly<Record<string, ProgramOptions>> = {
 /** curl's `-i` is `--include`, a switch, though the letter is shared above. */
 const CURL_SWITCHES = 'i';
 
-interface ParsedArgs {
-  operands: string[];
-  /** Every option met, with its value (`''` for a switch). */
-  options: Array<[string, string]>;
-  /** A long option the program's table does not know, without `=value`. */
-  unknownLong: boolean;
-}
-
-/** Split `args` into operands and options by `prog`'s option table. Everything
- *  after `--` is an operand. */
+/** Split `args` into operands and options by `prog`'s option table. */
 function parseArgs(prog: string, args: string[], spec: ProgramOptions | undefined = own(PROGRAM_OPTIONS, prog)): ParsedArgs {
-  const operands: string[] = [];
-  const options: Array<[string, string]> = [];
-  let unknownLong = false;
-  for (let i = 0; i < args.length; i += 1) {
-    const a = args[i];
-    if (a === '--') { operands.push(...args.slice(i + 1)); break; }
-    if (!isFlag(a)) { operands.push(a); continue; }
-    if (spec?.valueWords) {
-      if (spec.valueWords.includes(a)) { options.push([a, args[i + 1] ?? '']); i += 1; } else options.push([a, '']);
-      continue;
-    }
-    if (a.startsWith('--')) {
-      const eq = a.indexOf('=');
-      const name = eq === -1 ? a.slice(2) : a.slice(2, eq);
-      if (spec?.pairLong?.includes(name)) { options.push([`--${name}`, args[i + 1] ?? '']); i += 2; continue; }
-      if (eq !== -1) { options.push([`--${name}`, a.slice(eq + 1)]); continue; }
-      if (spec?.valueLong?.includes(name)) { options.push([`--${name}`, args[i + 1] ?? '']); i += 1; continue; }
-      if (!spec?.boolLong?.includes(name) && !COMMON_SWITCHES.has(name)) unknownLong = true;
-      options.push([`--${name}`, '']);
-      continue;
-    }
-    for (let k = 1; k < a.length; k += 1) {
-      const c = a[k];
-      if (spec?.value?.includes(c) && !(prog === 'curl' && CURL_SWITCHES.includes(c))) {
-        const attached = a.slice(k + 1);
-        if (attached) options.push([`-${c}`, attached]);
-        else { options.push([`-${c}`, args[i + 1] ?? '']); i += 1; }
-        break;
-      }
-      options.push([`-${c}`, '']);
-    }
-  }
-  return { operands, options, unknownLong };
+  return parseOptions(args, spec, prog === 'curl' ? CURL_SWITCHES : '');
 }
 
 /** The operands of `prog`: arguments that are neither options nor an option's value. */
@@ -1495,6 +1452,8 @@ interface Unwrapped {
   doubts: ShellDoubt[];
   /** A wrapper changed the working directory (`env -C`, `sudo -D`). */
   chdir: boolean;
+  /** `sudo -R`: every path is inside another root. */
+  rooted: boolean;
 }
 
 /** Strip env assignments and wrappers; returns the program and its arguments. */
@@ -1504,6 +1463,7 @@ function unwrap(seg: Segment): Unwrapped {
   const assigns: string[] = [];
   const doubts: ShellDoubt[] = [];
   let chdir = false;
+  let rooted = false;
   for (let guard = 0; w.length > 0 && guard < 32; guard += 1) {
     const head = w[0];
     if (ASSIGNMENT.test(head)) { assigns.push(w.shift() as string); continue; }
@@ -1520,11 +1480,12 @@ function unwrap(seg: Segment): Unwrapped {
       sudo = user === undefined || /^(?:root|#0)$/.test(user) ? 'admin' : 'user';
     }
     if (scan.values.some(([f]) => (name === 'env' && (f === '-C' || f === '--chdir')) || (name === 'sudo' && (f === '-D' || f === '--chdir')))) chdir = true;
+    if (name === 'sudo' && scan.values.some(([f]) => f === '-R' || f === '--chroot')) rooted = true;
     if (name === 'env') while (w.length > 0 && ASSIGNMENT.test(w[0])) assigns.push(w.shift() as string);
     if (name === 'timeout' && w.length > 0 && /^\d+(?:\.\d+)?[smhd]?$/.test(w[0])) w.shift();
   }
   const argv0 = w[0] ?? '';
-  return { prog: argv0 ? basename(argv0) : '', argv0, args: w.slice(1), sudo, assigns, doubts, chdir };
+  return { prog: argv0 ? basename(argv0) : '', argv0, args: w.slice(1), sudo, assigns, doubts, chdir, rooted };
 }
 
 // ── What puts a step outside the understood subset ──────────────────────────
@@ -1702,7 +1663,7 @@ const TARGETED = new Set([
  * an interpreter reading stdin from a download earlier in its pipeline — the
  * one stdin form the card understands ("Download from X and run it").
  */
-function stepDoubts(seg: Segment, u: Unwrapped, afterCd: boolean, fedByDownload: boolean): ShellDoubt[] {
+function stepDoubts(seg: Segment, u: Unwrapped, afterCd: boolean, fedByDownload: boolean, typed = false, alone = false): ShellDoubt[] {
   const doubts: ShellDoubt[] = [...u.doubts];
   const { prog, args } = u;
   if (RESERVED_WORDS.has(seg.words[0] ?? '') || RESERVED_WORDS.has(u.argv0)) doubts.push('shell-syntax');
@@ -1735,7 +1696,7 @@ function stepDoubts(seg: Segment, u: Unwrapped, afterCd: boolean, fedByDownload:
     if (run.stdin && !fedByDownload) doubts.push('inline-code');
   }
   if (EDITORS.has(prog) && args.some((a) => isFlag(a) || a.startsWith('+'))) doubts.push('unknown-option');
-  if (prog === 'git') doubts.push(...gitDoubts(args, afterCd || u.chdir));
+  if (prog === 'git') doubts.push(...gitDoubts(args, afterCd || u.chdir, typed, alone));
   const parsed = TARGETED.has(prog) || Object.hasOwn(PROGRAM_OPTIONS, prog) ? parseArgs(prog, args) : null;
   if (parsed) {
     if (parsed.unknownLong && (TARGETED.has(prog) || own(PKG_MANAGERS, prog)?.install.test(parsed.operands[0] ?? ''))) doubts.push('unknown-option');
@@ -1801,10 +1762,12 @@ const GIT_SUB_OPTIONS: Readonly<Record<string, ProgramOptions>> = {
 };
 const GIT_NETWORK = new Set(Object.keys(GIT_SUB_OPTIONS));
 
-/** Where a git command's options and environment put it (#648 r3 R1, R2). */
-function gitDoubts(args: string[], dirChanged: boolean): ShellDoubt[] {
+/** Where a git command's options and environment put it (#648 r3 R1, R2). `typed` as in `ShellContext`, `alone` for the only step. */
+function gitDoubts(args: string[], dirChanged: boolean, typed: boolean, alone: boolean): ShellDoubt[] {
   const doubts: ShellDoubt[] = dirChanged ? ['git-repo-option'] : [];
-  const { globals, sub, rest } = splitGit(args);
+  const { globals, sub, rest, settings } = splitGit(args, typed, alone);
+  // The WHAT names the push setting such a clone writes.
+  const named = settings.length > 0 && sub === 'clone' && clonesWithPushSettingsOnly(rest);
   for (const [flag, value] of globals.options) {
     if (/^(?:-C|--git-dir|--work-tree|--namespace)$/.test(flag)) doubts.push('git-repo-option');
     if (/^(?:-c|--config-env|--super-prefix)$/.test(flag) || (flag === '--exec-path' && value)) doubts.push('git-config-override');
@@ -1815,14 +1778,19 @@ function gitDoubts(args: string[], dirChanged: boolean): ShellDoubt[] {
     if (p.unknownLong) doubts.push('unknown-option');
     for (const [flag] of p.options) {
       if (flag === '--repo') doubts.push('git-repo-option');
+      if (named && /^(?:-c|--config)$/.test(flag)) continue;
       if (/^(?:--receive-pack|--exec|--upload-pack|--template|--config)$/.test(flag) || (sub === 'clone' && /^-[cu]$/.test(flag))) doubts.push('git-config-override');
     }
   }
   return doubts;
 }
 
-/** git's global options, its subcommand, and the subcommand's arguments. */
-function splitGit(args: string[]): { globals: ParsedArgs; sub: string | undefined; rest: string[] } {
+/**
+ * git's global options, its subcommand, the subcommand's arguments, and the push settings the call writes.
+ * The abbreviated options of a push or a clone that raises a push signal are in full. With `typed` neither is read,
+ * except for a push that prunes beside a force option and is the only step (`alone`).
+ */
+function splitGit(args: string[], typed: boolean, alone = false): { globals: ParsedArgs; sub: string | undefined; rest: string[]; settings: GitPushSetting[]; prunes: boolean; prunesOnly: boolean } {
   let i = 0;
   const head: string[] = [];
   while (i < args.length && isFlag(args[i])) {
@@ -1831,7 +1799,15 @@ function splitGit(args: string[]): { globals: ParsedArgs; sub: string | undefine
     if (/^-[Cc]$/.test(a) || (/^--(?:git-dir|work-tree|namespace|config-env|super-prefix)$/.test(a))) { head.push(args[i + 1] ?? ''); i += 1; }
     i += 1;
   }
-  return { globals: parseArgs('git', head, GIT_GLOBAL), sub: args[i], rest: args.slice(i + 1) };
+  const prunes = args[i] === 'push' && overwritesAndPrunes(args.slice(i + 1));
+  const prunesOnly = args[i] === 'push' && prunesWithoutLease(args.slice(i + 1));
+  const split = { globals: parseArgs('git', head, GIT_GLOBAL), sub: args[i], rest: args.slice(i + 1), settings: [], prunes, prunesOnly };
+  if (typed && !((prunes || prunesOnly) && alone)) return split;
+  if (split.sub === 'push') return readPush(split.rest).signals.length > 0 ? { ...split, rest: fullPushOptions(split.rest) } : split;
+  const settings = gitPushSettings(args).filter((s) => s.written);
+  if (settings.length === 0) return split;
+  const sub = split.sub?.toLowerCase();
+  return { ...split, sub, settings, rest: sub === 'clone' ? fullCloneOptions(split.rest) : split.rest };
 }
 
 interface GitConfigEntry { section: string; sub: string | null; key: string; value: string }
@@ -2001,25 +1977,39 @@ function remoteLabel(op: string, remoteArg: string | undefined, entries: boolean
 }
 
 function describeGit(args: string[], ctx: ShellContext): Described {
-  const { sub, rest } = splitGit(args);
+  const { sub, rest, settings, prunes, prunesOnly } = splitGit(args, ctx.typed === true, ctx.alone);
+  if (settings.length > 0) {
+    // Nothing is pushed yet. The remote's name goes through the same gate as a push's.
+    const effect = ctx.pushEffect ?? jointEffect(settings.map((s) => s.effect));
+    const what = `et pushes to ${remoteLabel('push', settings[0].remote, true)} ${effect} branches (git ${sub})`;
+    return sub === 'clone' ? { category: 'network', kind: 'git', sentence: `Clone a repository and l${what}` } : { category: 'git', kind: 'git', sentence: `L${what}` };
+  }
   if (sub && GIT_NETWORK.has(sub)) {
-    const pos = parseArgs(`git ${sub}`, rest, own(GIT_SUB_OPTIONS, sub)).operands;
+    // A push whose options raise a signal is read by git-push-settings.ts, its words without the options' values.
+    const read = sub === 'push' && !ctx.typed ? readPush(rest) : null;
+    const push = read && read.signals.length > 0 ? read : null;
+    const pos = push ? [push.remote, ...push.refs] : parseArgs(`git ${sub}`, rest, own(GIT_SUB_OPTIONS, sub)).operands;
+    const words = push ? push.words : rest;
     const remoteArg = pos[0];
     const host = gitRemoteHost(ctx, sub, remoteArg);
     // With no remote named and the default redirected, the remote is unknown.
     const where = host ?? remoteLabel(sub, remoteArg, !(remoteArg === undefined && (ctx.dropGitHost || gitDefaultRedirected(ctx))));
-    const force = sub === 'push' && rest.some((a) => /^(?:-[A-Za-z]*f[A-Za-z]*|--force|--force-with-lease(?:=.*)?|--mirror)$/.test(a) || /^\+/.test(a));
-    const del = sub === 'push' && rest.some((a) => /^(?:-d|--delete)$/.test(a) || /^:/.test(a));
-    const branch = sub === 'push' ? pos.slice(1).map((b) => b.replace(/^[+:]/, '')).find(Boolean) : undefined;
+    const force = push?.signals.includes('git-force-push') || (sub === 'push' && words.some((a) => /^(?:-[A-Za-z]*f[A-Za-z]*|--force|--force-with-lease(?:=.*)?|--mirror)$/.test(a) || /^\+./.test(a)));
+    const del = sub === 'push' && words.some((a) => /^(?:-d|--delete)$/.test(a) || /^:./.test(a));
+    const branch = sub === 'push' ? pos.slice(1).map((b) => b?.replace(/^[+:]/, '')).find(Boolean) : undefined;
     const branchText = branch ? ` (branch ${quoted(branch, 40)})` : '';
+    const onlyPrunes = prunesOnly && (push !== null || ctx.alone === true);
     // The WHY line carries "may overwrite history"; the WHAT stays short.
-    if (force) return { category: 'git', kind: 'force-push', sentence: `Force-push to ${where}${branchText} (git push --force)` };
-    if (del) return { category: 'git', kind: 'delete-remote-branch', sentence: `Delete a branch on ${where}${branchText} (git push --delete)` };
+    if (prunes && (force || ctx.alone)) return { category: 'git', kind: 'force-push', sentence: `Force-push to ${where}${branchText} and may delete branches there` };
+    if (force && !onlyPrunes) return { category: 'git', kind: 'force-push', sentence: `Force-push to ${where}${branchText} (git push --force)` };
+    if (del && !onlyPrunes) return { category: 'git', kind: 'delete-remote-branch', partial: pos.length > 2, sentence: `Delete a branch on ${where}${branchText} (git push --delete)` };
+    // A branch named beside `--prune` is pushed; those deleted are not in the call.
+    if (push || onlyPrunes) return { category: 'git', kind: 'delete-remote-branch', sentence: `May delete branches on ${where} (git push --prune)` };
     return { category: 'network', kind: 'git-remote', sentence: `Send data to ${where} (git ${sub})` };
   }
   if (sub === 'branch' && rest.some((a) => /^(?:-D|-d|--delete)$/.test(a))) {
-    const name = operands('git', rest)[0];
-    return { category: 'git', kind: 'delete-branch', sentence: name ? `Delete a git branch: ${quoted(name, 40)}` : 'Delete a git branch' };
+    const [name, ...others] = operands('git', rest);
+    return { category: 'git', kind: 'delete-branch', partial: others.length > 0, sentence: name ? `Delete a git branch: ${quoted(name, 40)}` : 'Delete a git branch' };
   }
   if (sub === 'reset' && rest.includes('--hard')) return { category: 'git', kind: 'discard-changes', sentence: 'Throw away uncommitted changes (git reset --hard)' };
   if (sub === 'clean') return { category: 'git', kind: 'clean-repo', sentence: 'Delete untracked files in the repository (git clean)' };
@@ -2083,17 +2073,40 @@ interface Described {
   /** #815 A: which fixed webhook template stands for it, where the category
    *  alone is too coarse (a force-push, not just "git"). */
   kind?: CardActionKind;
+  /** The sentence does not name, or count, everything the step acts on. */
+  partial?: boolean;
+  /** What a deleting `find` acts on, for the phone card's own lines. */
+  find?: FindDeletes;
+  /** The end of the sentence that says what its redirect writes. */
+  wrote?: string;
+  /** The files it is about, where not every word of the steps counts for its place. */
+  files?: readonly string[];
 }
 
 interface ShellContext {
+  /** For the phone card; see `describeFor`. */
+  phone?: boolean;
   signals: readonly string[];
   cwd?: string;
   agentPid?: number;
   procRoot?: string;
   /** A repository option or earlier `cd` moved the repository (#648 r3 R2). */
   dropGitHost?: boolean;
+  /** A push or a branch delete typed in the command raises a git signal: the WHAT is about that one,
+   *  and the options and settings that raise the signals as well are left to the WHY, except `--prune`
+   *  beside an overwrite. */
+  typed?: boolean;
+  /** The command is one step. */
+  alone?: boolean;
+  /** What the push settings of the whole command do together. */
+  pushEffect?: GitPushEffect;
+  /** The answer of `pushSources` for the whole command, where the caller has it. */
+  raised?: RaisedPushSignals;
   /** Tests only: the system-level git config files. */
   gitSystemConfig?: readonly string[];
+  /** Describe the command only as one send to a host named without a URL and
+   *  nothing else (`isSendAlone`). */
+  sendAlone?: true;
 }
 
 /**
@@ -2207,6 +2220,9 @@ function writerOutputs(prog: string, args: string[]): { inputs: string[]; output
   }
 }
 
+/** pip options whose value is something else to install. */
+const OTHER_INSTALL_SOURCES = ['-r', '--requirement', '-e', '--editable'];
+
 function describeInstall(prog: string, args: string[]): Described | null {
   const pm = own(PKG_MANAGERS, prog);
   if (!pm) return null;
@@ -2217,14 +2233,18 @@ function describeInstall(prog: string, args: string[]): Described | null {
   const label = `${pm.label}${global ? ', whole machine' : ''}`;
   const reqIdx = rest.findIndex((a) => a === '-r' || a === '--requirement');
   if (reqIdx !== -1 && rest[reqIdx + 1]) {
-    return { category: 'install', sentence: `Install the packages listed in ${quoted(rest[reqIdx + 1])} (${label})` };
+    // A second list, or a package named beside it, is not in the sentence.
+    const more = parseArgs(prog, rest).operands.length > 0 || optionValues(parseArgs(prog, rest), OTHER_INSTALL_SOURCES).length > 1;
+    return { category: 'install', sentence: `Install the packages listed in ${quoted(rest[reqIdx + 1])} (${label})`, partial: more };
   }
   // Options that take a value (`--registry <url>`, `-w <workspace>`) are not package names.
-  const names = parseArgs(prog, rest).operands.filter((a) => !/^[a-z][a-z0-9+.-]*:\/\//i.test(a));
-  if (names.length === 0) return { category: 'install', sentence: `Install this project's dependencies (${label})` };
+  const given = parseArgs(prog, rest).operands;
+  const names = given.filter((a) => !/^[a-z][a-z0-9+.-]*:\/\//i.test(a));
+  const partial = names.length < given.length || optionValues(parseArgs(prog, rest), OTHER_INSTALL_SOURCES).length > 0;
+  if (names.length === 0) return { category: 'install', sentence: `Install this project's dependencies (${label})`, partial };
   const shown = names.slice(0, 3).map((n) => quoted(n, 40));
   const noun = SYSTEM_PKG.has(prog) ? 'system software' : names.length === 1 ? 'a package' : `${names.length} packages`;
-  return { category: 'install', sentence: `Install ${noun}: ${shown.join(', ')}${andMore(names.length - shown.length)} (${label})` };
+  return { category: 'install', sentence: `Install ${noun}: ${shown.join(', ')}${andMore(names.length - shown.length)} (${label})`, partial };
 }
 
 /** HTTP client options that send a body (`-d@file`, `--data=x`, `-T f`). */
@@ -2352,19 +2372,21 @@ function describeKill(args: string[], ctx: ShellContext): Described {
   if (targets.some((t) => /^0+$/.test(t))) return { category: 'stop', sentence: 'Stop all programs in this group' };
   const groups = targets.filter((t) => /^-\d{1,9}$/.test(t));
   const pids = targets.filter((t) => /^\d{1,9}$/.test(t)).map(Number);
+  // A job or a name beside the numbers is not in the sentence.
+  const partial = targets.length > groups.length + pids.length;
   if (groups.length > 0) {
     return { category: 'stop', sentence: `Stop a whole group of programs (group ${groups[0].slice(1)})${andMore(groups.length + pids.length - 1)}` };
   }
-  if (pids.length === 0 && targets.some((t) => /^%\d*$/.test(t))) return { category: 'stop', sentence: 'Stop a background job in its own shell' };
-  if (pids.length === 0) return { category: 'stop', sentence: 'Stop a running program' };
-  if (pids.length > 1) return { category: 'stop', sentence: `Stop ${pids.length} running programs (PIDs ${pids.slice(0, 4).join(', ')}${pids.length > 4 ? ', …' : ''})` };
+  if (pids.length === 0 && targets.some((t) => /^%\d*$/.test(t))) return { category: 'stop', sentence: 'Stop a background job in its own shell', partial: targets.length > 1 };
+  if (pids.length === 0) return { category: 'stop', sentence: 'Stop a running program', partial };
+  if (pids.length > 1) return { category: 'stop', sentence: `Stop ${pids.length} running programs (PIDs ${pids.slice(0, 4).join(', ')}${pids.length > 4 ? ', …' : ''})`, partial };
   const pid = pids[0];
   const facts = procFacts(pid, ctx);
-  if (!facts) return { category: 'stop', sentence: `Stop a running program (PID ${pid})` };
+  if (!facts) return { category: 'stop', sentence: `Stop a running program (PID ${pid})`, partial };
   const detail = [facts.name ?? `PID ${pid}`, facts.cwd ? `in ${facts.cwd}` : null].filter(Boolean).join(', ');
-  if (facts.startedByAgent && facts.age) return { category: 'stop', sentence: `Stop a program it started ${facts.age} ago (${detail})` };
-  if (facts.startedByAgent) return { category: 'stop', sentence: `Stop a program it started (${detail})` };
-  return { category: 'stop', sentence: `Stop a running program (${detail}${facts.name ? `, PID ${pid}` : ''}${facts.age ? `, running for ${facts.age}` : ''})` };
+  if (facts.startedByAgent && facts.age) return { category: 'stop', sentence: `Stop a program it started ${facts.age} ago (${detail})`, partial };
+  if (facts.startedByAgent) return { category: 'stop', sentence: `Stop a program it started (${detail})`, partial };
+  return { category: 'stop', sentence: `Stop a running program (${detail}${facts.name ? `, PID ${pid}` : ''}${facts.age ? `, running for ${facts.age}` : ''})`, partial };
 }
 
 function describeStop(prog: string, args: string[], ctx: ShellContext): Described | null {
@@ -2375,17 +2397,20 @@ function describeStop(prog: string, args: string[], ctx: ShellContext): Describe
     if (names.length === 0) return { category: 'stop', sentence: 'Stop running programs by name' };
     const shown = quoted(names[names.length - 1], 48);
     if (full) return { category: 'stop', sentence: `Stop every program whose command line matches: ${shown}` };
-    return { category: 'stop', sentence: `Stop every program named ${shown}` };
+    return { category: 'stop', sentence: `Stop every program named ${shown}${ctx.phone ? andMore(names.length - 1) : ''}` };
   }
   if (prog === 'systemctl' || prog === 'service' || prog === 'launchctl') {
     const pos = operands(prog, args);
     const [verb, unit] = prog === 'service' ? [pos[1], pos[0]] : [pos[0], pos[1]];
     const name = unit ? quoted(unit, 48) : 'a service';
+    // Only systemctl takes a list of units; launchctl's second word is a path.
+    const units = andMore(ctx.phone && prog === 'systemctl' ? pos.length - 2 : 0);
+    const partial = prog !== 'systemctl' && pos.length > 2;
     switch (verb) {
-      case 'stop': case 'kill': case 'unload': case 'bootout': return { category: 'stop', sentence: `Stop the service: ${name}` };
-      case 'disable': return { category: 'stop', sentence: `Stop the service from starting at boot: ${name}` };
-      case 'mask': return { category: 'stop', sentence: `Block the service from running at all: ${name}` };
-      case 'restart': case 'reload': case 'try-restart': return { category: 'stop', sentence: `Restart the service: ${name}` };
+      case 'stop': case 'kill': case 'unload': case 'bootout': return { category: 'stop', sentence: `Stop the service: ${name}${units}`, partial };
+      case 'disable': return { category: 'stop', sentence: `Stop the service from starting at boot: ${name}${units}` };
+      case 'mask': return { category: 'stop', sentence: `Block the service from running at all: ${name}${units}` };
+      case 'restart': case 'reload': case 'try-restart': return { category: 'stop', sentence: `Restart the service: ${name}${units}`, partial };
       default: {
         const v = verb && SERVICE_VERBS.has(verb) ? verb : null;
         return { category: 'system', sentence: v ? `Change a system service: ${name} (${prog} ${v})` : `Change a system service (${prog})` };
@@ -2403,6 +2428,120 @@ interface Step {
   seg: Segment;
   u: Unwrapped;
   feed?: Step;
+}
+
+/** A deleting `find`, as its words say it. */
+interface FindDeletes {
+  /** The files it finds go: `-delete`, or a bare `{}`. */
+  found: boolean;
+  /** Where it looks. Empty when it names no folder. */
+  roots: string[];
+  /** Every other operand of its delete commands. */
+  others: string[];
+  /** All of `others` are taken in each folder it finds a file in (`-execdir`). */
+  inEach: boolean;
+  /** One folder, the files found there, and nothing else. */
+  plain: boolean;
+  /** A word of it is not known here, so what it deletes is not said. */
+  unclear: boolean;
+}
+
+const FIND_TESTS = new Set(sw('-name -iname -path -ipath -wholename -iwholename -regex -iregex -lname -ilname -type -xtype -size -mtime -mmin -atime -amin -ctime -cmin -newer -anewer -cnewer -maxdepth -mindepth -user -group -uid -gid -perm -links -inum -samefile -fstype -regextype -printf'));
+const FIND_WORDS = new Set(sw('-delete -print -print0 -ls -depth -xdev -mount -prune -quit -empty -true -false -o -or -a -and -not ! ( ) , -readable -writable -executable -nouser -nogroup -follow -daystart -noleaf -ignore_readdir_race -warn -nowarn'));
+const FIND_RUNS = /^-(?:exec|ok)(?:dir)?$/;
+const DELETE_PROGRAM = /^(?:rm|shred|unlink)$/;
+
+/** `null` for a `find` that deletes nothing. */
+function findDeletes(args: string[]): FindDeletes | null {
+  if (!args.some((a, i) => a === '-delete' || (FIND_RUNS.test(a) && DELETE_PROGRAM.test(basename(args[i + 1] ?? ''))))) return null;
+  let i = 0;
+  while (/^-(?:[HLP]|O\d)$/.test(args[i] ?? '')) i += 1;
+  const switches = i;
+  const roots: string[] = [];
+  while (i < args.length && !/^[-(!,]/.test(args[i])) { roots.push(args[i]); i += 1; }
+  if (args.includes('')) return { found: false, roots: roots.filter(Boolean), others: [], inEach: false, plain: false, unclear: true };
+  const others = new Set<string>();
+  let [found, elsewhere] = [false, false];
+  const unclear: FindDeletes = { found: false, roots, others: [], inEach: false, plain: false, unclear: true };
+  while (i < args.length) {
+    const a = args[i];
+    if (FIND_TESTS.has(a) || /^-newer[aBcm][aBcmt]$/.test(a)) {
+      if (args[i + 1] === undefined) return unclear;
+      i += 2;
+    } else if (FIND_WORDS.has(a)) {
+      if (a === '-delete') found = true;
+      i += 1;
+    } else if (FIND_RUNS.test(a)) {
+      const prog = basename(args[i + 1] ?? '');
+      const rest = args.slice(i + 2);
+      const end = rest.findIndex((w, k) => w === ';' || (w === '+' && rest[k - 1] === '{}'));
+      const call = parseArgs(prog, end === -1 ? [] : rest.slice(0, end));
+      if (!DELETE_PROGRAM.test(prog) || !isTrustedProgram(args[i + 1]) || call.unknownLong || call.operands.length === 0) return unclear;
+      for (const w of call.operands) {
+        if (w === '{}') { found = true; continue; }
+        others.add(w);
+        if (!a.endsWith('dir') || /^[/~$`]/.test(w)) elsewhere = true;
+      }
+      i += 3 + end;
+    } else return unclear;
+  }
+  // The `-delete` was a value (`-name -delete`).
+  if (!found && others.size === 0) return null;
+  return { found, roots, others: [...others], inEach: others.size > 0 && !elsewhere, plain: found && others.size === 0 && roots.length < 2 && switches === 0, unclear: false };
+}
+
+/** The most sensitive of `names` through the safe formatter, and how many more. */
+const nameOne = (names: readonly string[], max: number) => `${quoted(mostSensitive([...names]), max)}${andMore(names.length - 1)}`;
+
+/** A `crontab` or `at` call: whose jobs, and whether it only takes jobs away. */
+function scheduleCall(prog: string, args: string[]): { account: string | undefined; removes: boolean } {
+  const p = parseArgs(prog, args, { value: prog === 'crontab' ? 'u' : 'fqt' });
+  const has = (names: string[]) => hasOption(p, names);
+  if (prog === 'at') return { account: undefined, removes: has(['-d', '-r']) && !has(['-f', '-t']) };
+  return { account: optionValues(p, ['-u']).pop(), removes: has(['-r']) && p.options.every(([o]) => /^-[riu]$/.test(o)) && p.operands.length === 0 };
+}
+
+/** Programs that only print. */
+const ONLY_READS = new Set(['echo', 'true', 'pwd', 'cd', 'sleep', 'cat', 'ls', 'head', 'tail', 'wc', 'grep', 'ps']);
+const ENDING_SIGNAL = /^(?:(?:SIG)?(?:TERM|KILL|INT|QUIT)|15|9|2|3)$/i;
+
+/** Is this step on the short list of those known to set nothing up? Read from
+ *  the program and its words, never from what the card calls it. A restart is
+ *  not on it: restarting a timer arms it. */
+function setsNothingUp({ u: { prog, args } }: Step): boolean {
+  if (ONLY_READS.has(prog)) return true;
+  if (prog === 'crontab' || prog === 'at') {
+    const { options, operands: files } = parseArgs(prog, args, { value: 'u' });
+    const lists = prog === 'crontab' && files.length === 0 && options.some(([o]) => o === '-l') && options.every(([o]) => /^-[lu]$/.test(o));
+    return lists || scheduleCall(prog, args).removes;
+  }
+  if (prog === 'systemctl') {
+    const [verb, ...units] = args.filter((a) => !/^(?:--now|--user|--system|--quiet|-q|--no-block|--no-pager)$/.test(a));
+    return verb === 'stop' && units.length > 0 && !units.some(isFlag);
+  }
+  if (prog === 'service') return args.length === 2 && /^\w[\w@.-]*$/.test(args[0]) && args[1] === 'stop';
+  if (prog === 'kill' || prog === 'pkill' || prog === 'killall') {
+    const named = args[0] === '-s' ? args[1] ?? '' : /^-[A-Z0-9]+$/.test(args[0] ?? '') ? args[0].slice(1) : null;
+    if (named !== null && !ENDING_SIGNAL.test(named)) return false;
+    const targets = named === null ? args : args.slice(args[0] === '-s' ? 2 : 1);
+    return targets.length > 0 && !targets.some(isFlag);
+  }
+  return false;
+}
+
+/** Does `command` take jobs off the schedule, with every other step on
+ *  the list above? False whenever a part of it is not fully understood. */
+function onlyRemovesJobs(command: string): boolean {
+  try {
+    const { segments, truncated, doubts } = parseShell(command);
+    const unclear = (ds: Iterable<ShellDoubt>) => [...ds].some((d) => OUTSIDE_UNDERSTOOD_SUBSET[d].effect === 'generic');
+    if (truncated || segments.length > MAX_ATTRIBUTED || unclear(doubts)) return false;
+    const steps = segments.map((seg) => ({ seg, u: unwrap(seg) }));
+    const removes = ({ u }: Step) => (u.prog === 'crontab' || u.prog === 'at') && scheduleCall(u.prog, u.args).removes;
+    return steps.some(removes) && steps.every((step) => step.seg.writes.length === 0 && isTrustedProgram(step.u.argv0)
+      && !unclear(stepDoubts(step.seg, step.u, false, false))
+      && setsNothingUp(step));
+  } catch { return false; }
 }
 
 function describeProgram(step: Step, ctx: ShellContext): Described | null {
@@ -2461,8 +2600,14 @@ function describeProgram(step: Step, ctx: ShellContext): Described | null {
     return { category: 'delete', sentence: recursive ? `Delete a folder and everything in it: ${target}` : `Delete a file: ${target}` };
   }
   if (prog === 'find') {
-    const deletes = args.includes('-delete')
-      || args.some((a, i) => (a === '-exec' || a === '-execdir') && /^(?:rm|shred|unlink)$/.test(basename(args[i + 1] ?? '')));
+    const find = ctx.phone ? findDeletes(args) : null;
+    if (find) {
+      const sentence = find.unclear ? "Delete some files (I can't tell which)"
+        : find.found ? `Delete the files it finds under: ${find.roots.length > 0 ? nameOne(find.roots, 60) : 'the current folder'}${andMore(find.others.length)}` : `Delete something: ${nameOne(find.others, 40)}`;
+      return { category: 'delete', sentence, partial: !find.plain, find };
+    }
+    const deletes = !ctx.phone && (args.includes('-delete')
+      || args.some((a, i) => (a === '-exec' || a === '-execdir') && /^(?:rm|shred|unlink)$/.test(basename(args[i + 1] ?? ''))));
     const root = args[0] && !args[0].startsWith('-') && !args[0].startsWith('(') && args[0] !== '!' ? quoted(args[0]) : null;
     if (deletes) return { category: 'delete', sentence: `Delete the files it finds under: ${root ?? 'the current folder'}` };
     return { category: 'read', kind: 'search', sentence: root ? `Search for files under: ${root}` : 'Search for files' };
@@ -2491,8 +2636,11 @@ function describeProgram(step: Step, ctx: ShellContext): Described | null {
     const paths = pos.length > 1 ? pos.slice(1) : pos;
     if (paths.length === 0) return { category: 'perms', sentence: `Change file permissions (${prog})` };
     const target = mostSensitive(paths);
+    // `chmod -x a b` and `--reference` have no mode or owner word: the first word cut off above is a file.
+    const led = prog === 'chmod' ? /^(?:[0-7]{1,5}|[ugoa]*[+=-].*)$/.test(pos[0]) : (prog === 'chown' || prog === 'chgrp') && !args.some((a) => a.startsWith('--reference'));
+    const partial = pos.length > 1 && !led;
     const what = recursive ? 'a folder and everything in it' : 'a file';
-    return { category: 'perms', sentence: `Change who can access ${what}${locationOf(target)}: ${quoted(target)}${andMore(paths.length - 1)}` };
+    return { category: 'perms', sentence: `Change who can access ${what}${locationOf(target)}: ${quoted(target)}${andMore(paths.length - 1)}`, partial };
   }
   const sedInPlace = prog === 'sed' && args.some((a) => /^-[A-Za-z]*i/.test(a) || a.startsWith('--in-place'));
   if (prog === 'tee' || prog === 'touch' || prog === 'truncate' || prog === 'mkdir' || EDITORS.has(prog) || sedInPlace) {
@@ -2528,15 +2676,24 @@ function describeProgram(step: Step, ctx: ShellContext): Described | null {
   const install = describeInstall(prog, args);
   if (install) return install;
   if (RUNNERS.has(prog)) {
-    return { category: 'install', kind: 'run-package', sentence: pos[0] ? `Download and run a package: ${quoted(pos[0], 40)} (${prog})` : `Download and run a package (${prog})` };
+    return { category: 'install', kind: 'run-package', partial: args.some((a) => /^(?:-p|--package|--with)(?:=|$)/.test(a)), sentence: pos[0] ? `Download and run a package: ${quoted(pos[0], 40)} (${prog})` : `Download and run a package (${prog})` };
   }
   const stop = describeStop(prog, args, ctx);
   if (stop) return stop;
-  if (prog === 'crontab') {
+  if (prog === 'crontab' && !ctx.phone) {
     return args.includes('-r')
       ? { category: 'scheduler', sentence: 'Remove all of its scheduled jobs (crontab -r)' }
       : { category: 'scheduler', sentence: 'Change scheduled jobs (crontab)' };
   }
+  if (prog === 'crontab') {
+    const { account, removes } = scheduleCall(prog, args);
+    const known = account !== undefined && account !== '' && !/[$`*?]/.test(account);
+    const name = known ? quoted(account, 20) : '';
+    const whose = account === undefined ? '' : !known ? ' for an account it could not identify' : isWithheld(name) ? " for an account it can't show" : ` for account ${name}`;
+    // With the account the line has no room for the command's name as well.
+    return { category: 'scheduler', sentence: `${removes ? 'Remove all' : 'Change'} scheduled jobs${whose || (removes ? ' (crontab -r)' : ' (crontab)')}` };
+  }
+  if (ctx.phone && prog === 'at' && scheduleCall(prog, args).removes) return { category: 'scheduler', sentence: 'Remove scheduled jobs (at)' };
   if (['at', 'batch', 'systemd-run', 'schtasks'].includes(prog)) {
     return { category: 'scheduler', sentence: `Schedule a job to run later (${prog})` };
   }
@@ -2573,12 +2730,14 @@ function describeStep(step: Step, ctx: ShellContext): (Described & { step: Step 
   const base = describeProgram(step, ctx);
   if (!base) return null;
   let sentence = base.sentence;
+  let wrote = '';
   const writes = step.seg.writes.filter((w) => !isBitBucket(w));
   if (writes.length > 0 && step.u.prog && !NAMES_OWN_WRITES.has(step.u.prog)) {
     const dest = mostSensitive(writes);
-    if (!sentence.includes(quoted(dest))) sentence = `${sentence} and write to ${quoted(dest)}${andMore(writes.length - 1)}`;
+    if (!sentence.includes(quoted(dest))) wrote = ` and write to ${quoted(dest)}${andMore(writes.length - 1)}`;
+    sentence += wrote;
   }
-  return { ...base, sentence: withSudo(sentence, step), step };
+  return { ...base, sentence: withSudo(sentence, step), step, ...(wrote ? { wrote } : {}) };
 }
 
 function withSudo(sentence: string, step: Step): string {
@@ -2593,9 +2752,11 @@ const NO_WEB_HOST = 'a web address it could not show safely';
 /** A curl `-F name=@file` / `name=<file` part: the file it uploads. */
 const FORM_FILE = /^[^=]*=[@<]([^;]*)/;
 
-/** What a sending step sends: its own upload files, its `<` reads, and
- *  whether it sends its stdin. Null when the step is not a sender. */
-function senderOf(step: Step): { dest: string | null; files: string[]; stdin: boolean } | null {
+/** What a sending step sends: its own upload files, and whether it sends its
+ *  stdin. Null when the step is not a sender; scp and rsync are one only in a
+ *  call that is such a send and nothing else (`alone`). They send nothing of
+ *  what `<` gives them. */
+function senderOf(step: Step, alone: boolean): { dest: string | null; files: string[]; stdin: boolean } | null {
   const { prog, argv0, args } = step.u;
   if (!isTrustedProgram(argv0)) return null;
   const files: string[] = [];
@@ -2627,23 +2788,52 @@ function senderOf(step: Step): { dest: string | null; files: string[]; stdin: bo
       .filter((a) => (/[A-Za-z]/.test(a) ? /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(a) : /^\d{1,3}(?:\.\d{1,3}){3}$/.test(a)))
       .map((a) => safeHost(`x@${a}`)).find((h) => h && !isWithheld(h)) ?? null;
   } else {
-    return null;
+    const copy = alone ? copyToHost(prog, args) : null;
+    if (!copy) return null;
+    files.push(...copy.files);
+    const host = safeHost(`x@${copy.host}`);
+    dest = host && !isWithheld(host) ? host : 'another machine';
   }
   return { dest, files, stdin };
 }
 
 /** Plain readers a sender's stdin may come from: they pass a file through
- *  unchanged or re-encoded. `tee` passes its own stdin on. */
-function readerSources(step: Step): { files: string[]; stdin: boolean } | null {
+ *  unchanged or re-encoded. `tee` passes its own stdin on. A reader takes its
+ *  stdin only without an operand or for `-`, and of several `<` the last one
+ *  counts (`filesGiven` in `host-sends.ts` reads them the same way). A `tee` with a
+ *  `<` is a source only in a call that is one send and nothing else (`alone`), and
+ *  there a `tee` that prints a text of its own is none. */
+function readerSources(step: Step, alone: boolean): { files: string[]; stdin: boolean } | null {
   const { prog, argv0, args } = step.u;
-  if (!isTrustedProgram(argv0) || step.seg.writes.some((w) => !isBitBucket(w))) return null;
-  if (prog === 'tee') return { files: [], stdin: true };
-  if (prog !== 'cat' && prog !== 'base64' && prog !== 'gzip') return null;
-  const pos = operands(prog, args);
-  // gzip only writes to stdout with -c; otherwise it compresses in place.
-  if (prog === 'gzip' && pos.length > 0 && !args.some((a) => /^(?:-[A-Za-z]*c[A-Za-z]*|--stdout|--to-stdout)$/.test(a))) return null;
-  const files = [...pos.filter((f) => f !== '-'), ...step.seg.reads];
-  return { files, stdin: (pos.length === 0 && step.seg.reads.length === 0) || pos.includes('-') };
+  if (!isTrustedProgram(argv0) || step.seg.elsewhere || step.seg.writes.some((w) => !isBitBucket(w))) return null;
+  const given = typeof step.seg.stdin === 'string' ? [step.seg.stdin] : [];
+  if (prog === 'tee' && alone && !teePassesOn(args)) return null;
+  if (prog === 'tee') return given.length === 0 || alone ? { files: given, stdin: given.length === 0 } : null;
+  const pos = readerOperands(prog, args);
+  if (!pos) return null;
+  const files = pos.filter((f) => f !== '-');
+  const takesStdin = pos.length === 0 || files.length < pos.length;
+  if (takesStdin) files.push(...given);
+  return { files, stdin: takesStdin && given.length === 0 };
+}
+
+/** Whether these steps are one send to a host named without a URL and nothing
+ *  else: the last one sends and has no option with another effect (`onlySends`),
+ *  those before it are plain readers that feed it, none writes a file, and none has
+ *  an assignment in front, which can change what a program does. */
+function isSendAlone(steps: Step[]): boolean {
+  const last = steps[steps.length - 1];
+  const sender = senderOf(last, true);
+  if (!sender || !onlySends(last.u.prog, last.u.args)) return false;
+  if (steps.length > 1 && (!sender.stdin || last.seg.stdin !== undefined)) return false;
+  return steps.every((s, i) => {
+    if (s.u.assigns.length > 0 || s.seg.stdin === null) return false;
+    const written = [...s.seg.writes, ...(writerOutputs(s.u.prog, s.u.args)?.outputs ?? [])];
+    if (written.some((w) => !isBitBucket(w))) return false;
+    if (s === last) return true;
+    const source = readerSources(s, true);
+    return source !== null && (i === 0 || source.stdin);
+  });
 }
 
 interface Flow extends Described {
@@ -2656,19 +2846,21 @@ interface Flow extends Described {
  * A pipeline that sends data, described by where the data goes:
  * `cat ./readme.txt | curl -d @- https://example.com/in` → `Send a file
  * ("./readme.txt") to example.com`. The files are the sender's own upload
- * files, its `<` reads, and — when it sends its stdin — files read upstream
- * through plain readers. A source the card cannot follow names no file.
+ * files, its `<` reads (`alone`: the last one, and none for a copy), and — when
+ * it sends its stdin — files read upstream through plain readers. A source the
+ * card cannot follow names no file.
  */
-function describeSendFlow(pipelineSteps: Step[]): Flow | null {
-  const at = pipelineSteps.findIndex((s) => senderOf(s) !== null);
-  if (at === -1 || pipelineSteps.slice(at + 1).some((s) => senderOf(s) !== null)) return null;
+function describeSendFlow(pipelineSteps: Step[], alone: boolean): Flow | null {
+  const at = pipelineSteps.findIndex((s) => senderOf(s, alone) !== null);
+  if (at === -1 || pipelineSteps.slice(at + 1).some((s) => senderOf(s, alone) !== null)) return null;
   const step = pipelineSteps[at];
-  const sender = senderOf(step)!;
+  const sender = senderOf(step, alone)!;
   if (writerOutputs(step.u.prog, step.u.args)?.outputs.length || step.seg.writes.some((w) => !isBitBucket(w))) return null;
-  const files = [...sender.files, ...step.seg.reads];
-  if (sender.stdin && step.seg.reads.length === 0) {
+  const given = !alone ? step.seg.reads : sender.stdin && step.seg.stdin ? [step.seg.stdin] : [];
+  const files = [...sender.files, ...given];
+  if (sender.stdin && given.length === 0) {
     for (let i = at - 1; i >= 0; i -= 1) {
-      const src = readerSources(pipelineSteps[i]);
+      const src = readerSources(pipelineSteps[i], alone);
       if (!src) break;
       files.push(...src.files);
       if (!src.stdin) break;
@@ -2677,7 +2869,7 @@ function describeSendFlow(pipelineSteps: Step[]): Flow | null {
   const raw = RAW_SOCKETS.has(step.u.prog);
   const dest = sender.dest ?? (raw ? 'another machine' : NO_WEB_HOST);
   const sentence = files.length > 0 ? sendPhrase(files, dest) : `Send data to ${dest} (${step.u.prog})`;
-  return { category: 'network', kind: 'send', sentence: withSudo(sentence, step), step, members: pipelineSteps };
+  return { category: 'network', kind: 'send', sentence: withSudo(sentence, step), step, members: pipelineSteps, ...(alone ? { files } : {}) };
 }
 
 /** Does this WHAT show `cls`? Read from the sentence and its kind. */
@@ -2731,12 +2923,33 @@ const SEVERITY_RANK: Readonly<Record<string, number>> = { benign: 0, sensitive: 
 /** Steps (and pipelines) the guard is re-run on to find the risky one. */
 const MAX_ATTRIBUTED = 32;
 
-/** The guard's own verdict on one piece of the command. Pure and
- *  synchronous; any failure reads as "tripped nothing". */
-function guardOn(text: string): { signals: readonly string[]; rank: number } {
+/** The two signals of a push or a branch delete, and what raised each of them. */
+const PUSH_SIGNALS: readonly GitPushSignal[] = ['git-force-push', 'git-delete-branch'];
+const isPushSignal = (id: string) => PUSH_SIGNALS.some((s) => s === id);
+type PushSources = Partial<Record<GitPushSignal, GitSignalSource>>;
+interface RaisedPushSignals { sources: PushSources; effect?: GitPushEffect }
+/** Which sources of a push signal the WHAT is chosen by. */
+type Leads = (source: GitSignalSource | undefined) => boolean;
+
+/**
+ * Which reasons the WHAT is chosen by, next to a push setting that is only
+ * written. A typed push or delete that raises a push signal leaves out what the
+ * push options and settings raise, and any other reason of the call leaves out
+ * the written settings. The reasons that stay are in no order here.
+ */
+function leadingSources(signals: readonly string[], sources: PushSources): Leads {
+  const from = signals.map((s) => own<GitSignalSource | undefined>(sources, s));
+  if (from.includes('typed')) return (s) => s === undefined || s === 'typed';
+  return from.some((s) => s !== 'setting') ? (s) => s !== 'setting' : () => true;
+}
+const leading = (signals: readonly string[], sources: PushSources, leads: Leads) => signals.filter((s) => leads(own<GitSignalSource | undefined>(sources, s)));
+
+/** The guard's own verdict on one piece of the command, with the push signals
+ *  `leads` picks. Synchronous; any failure reads as "tripped nothing". */
+function guardOn(text: string, leads: Leads): { signals: readonly string[]; rank: number } {
   try {
-    const v = evaluateToolCall('Bash', { command: text });
-    return { signals: Array.isArray(v.signals) ? v.signals : [], rank: own(SEVERITY_RANK, String(v.severity)) ?? 0 };
+    const { verdict: v, sources } = judgeWithGitSources('Bash', { command: text });
+    return { signals: Array.isArray(v.signals) ? leading(v.signals, sources, leads) : [], rank: own(SEVERITY_RANK, String(v.severity)) ?? 0 };
   } catch {
     return { signals: [], rank: 0 };
   }
@@ -2744,12 +2957,12 @@ function guardOn(text: string): { signals: readonly string[]; rank: number } {
 
 /** The index of the piece the guard rates most dangerous among those that
  *  trip one of `wanted`, or -1. Ties go to more matched signals, then first. */
-function riskiest(pieces: string[], wanted: ReadonlySet<string>): number {
+function riskiest(pieces: string[], wanted: ReadonlySet<string>, leads: Leads): number {
   let best = -1;
   let bestRank = -1;
   let bestHits = 0;
   pieces.slice(0, MAX_ATTRIBUTED).forEach((text, i) => {
-    const verdict = guardOn(text);
+    const verdict = guardOn(text, leads);
     const hits = verdict.signals.filter((s) => wanted.has(s)).length;
     if (hits === 0) return;
     if (verdict.rank > bestRank || (verdict.rank === bestRank && hits > bestHits)) {
@@ -2776,6 +2989,34 @@ export interface ActionDescription {
    *  Every producer in this module sets it; a reader treats a missing one
    *  as `'tool'`, the generic template. */
   actionClass?: CardActionClass;
+  /** The signals known to be about the action this text names, and about no
+   *  other part of the call. Missing or left out means not known. */
+  shown?: readonly string[];
+  /** @internal The deleting `find` steps of an understood command, taken
+   *  together and apart from which step `text` is about. */
+  find?: readonly FindFacts[];
+  /** @internal The part of `text` about a redirect, where it needs a line of its own. */
+  wrote?: string;
+}
+
+/** Who a step runs as, as far as the card can say. */
+type RunAs = 'admin' | 'user' | 'none';
+
+interface FindFacts extends Pick<FindDeletes, 'found' | 'inEach' | 'plain' | 'unclear'> {
+  /** The folder it empties, or else searches; null when it names none that can be told. */
+  folder: ((max: number) => string) | null;
+  others: number;
+  other: (max: number) => string;
+  who: RunAs;
+  more: string;
+  /** What their redirects write. */
+  writes: string | null;
+  /** `text` is about it. */
+  told: boolean;
+  /** The signals this step raises and no other does; as `shown` above. */
+  shown: readonly string[];
+  /** Another step deletes what it finds. */
+  alsoFinds: boolean;
 }
 
 /** The confidence gate's switch. Mutation checks only; nothing sets it off. */
@@ -2792,6 +3033,23 @@ export function __setCoverageCheckForTest(enabled: boolean): void {
   COVERAGE.enabled = enabled;
 }
 
+/** The part of the command that `members` are. */
+function textOf(members: Step[], steps: Step[], pipelines: string[]): string {
+  if (members.length === 1) return members[0].seg.raw;
+  const pipe = members[0].seg.pipeline;
+  const whole = steps.filter((s) => s.seg.pipeline === pipe).every((s) => members.includes(s));
+  return whole ? pipelines[pipe] : members.map((s) => s.seg.raw).join(' | ');
+}
+
+/** Steps that only move around or print, so they are never a second action. */
+const DOES_NOTHING_ELSE = new Set(['cd', 'pushd', 'popd', 'pwd', 'echo', 'printf', 'true', 'sleep', 'date']);
+
+/** Does a step outside `members`, or another pipeline, raise `signal` too? */
+function raisedElsewhere(signal: string, members: Step[], steps: Step[], pipelines: string[], raises: (text: string, signal: string) => boolean): boolean {
+  return steps.filter((s) => !members.includes(s)).slice(0, MAX_ATTRIBUTED).some((s) => raises(s.seg.raw, signal))
+    || pipelines.slice(0, MAX_ATTRIBUTED).some((p, i) => i !== members[0].seg.pipeline && raises(p, signal));
+}
+
 /** R1: does `chosen`, standing for `members`, account for every signal? */
 function coversSignals(
   chosen: Described,
@@ -2801,18 +3059,13 @@ function coversSignals(
   signals: readonly string[],
   raises: (text: string, signal: string) => boolean,
 ): boolean {
-  const memberSet = new Set(members);
-  const pipe = members[0].seg.pipeline;
-  const wholePipe = steps.filter((s) => s.seg.pipeline === pipe).every((s) => memberSet.has(s));
-  const ownText = members.length === 1 ? members[0].seg.raw : wholePipe ? pipelines[pipe] : members.map((s) => s.seg.raw).join(' | ');
+  const ownText = textOf(members, steps, pipelines);
   for (const signal of signals) {
     const cls = signalClass(signal);
     if (cls === 'none') continue;
     if (!showsClass(chosen, cls)) return false;
     if (steps.length === 1 || raises(ownText, signal)) continue;
-    const elsewhere = steps.filter((s) => !memberSet.has(s)).slice(0, MAX_ATTRIBUTED).some((s) => raises(s.seg.raw, signal))
-      || pipelines.slice(0, MAX_ATTRIBUTED).some((p, i) => i !== pipe && raises(p, signal));
-    if (elsewhere) return false;
+    if (raisedElsewhere(signal, members, steps, pipelines, raises)) return false;
   }
   return true;
 }
@@ -2852,6 +3105,12 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
   const generic = (): ActionDescription => ({ text: `${GENERIC_SHELL}${tooLong}`, confident: false, doubts: [...doubts], actionClass: 'shell' });
   if (segments.length === 0) return { text: `${UNSUMMARISABLE_SHELL}${tooLong}`, confident: false, doubts: [...doubts], actionClass: 'shell' };
   if (segments.length > MAX_STEPS) doubts.add('too-many-steps');
+  const { sources, effect } = ctx.raised ?? pushSources('Bash', { command }, ctx.signals);
+  const leads = leadingSources(ctx.signals, sources);
+  ctx.signals = leading(ctx.signals, sources, leads);
+  ctx.typed = Object.values(sources).includes('typed');
+  ctx.pushEffect = effect;
+  ctx.alone = segments.length === 1;
   const steps: Step[] = [];
   let dirChanged = false;
   for (const seg of segments.slice(0, MAX_STEPS)) {
@@ -2860,13 +3119,14 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
     // An interpreter reading stdin from a download earlier in its pipeline.
     const feed = steps.find((s) => s.seg.pipeline === seg.pipeline && HTTP_CLIENTS.has(s.u.prog) && isTrustedProgram(s.u.argv0));
     if (feed && INTERPRETERS.has(u.prog) && isTrustedProgram(u.argv0) && interpreterRun(u.prog, u.args).stdin) step.feed = feed;
-    for (const d of stepDoubts(seg, u, dirChanged, step.feed !== undefined)) doubts.add(d);
+    for (const d of stepDoubts(seg, u, dirChanged, step.feed !== undefined, ctx.typed, ctx.alone)) doubts.add(d);
     if (['cd', 'pushd', 'popd'].includes(u.prog) || u.chdir) dirChanged = true;
     steps.push(step);
   }
   // A truncated command has an unseen tail: it cannot be "fully understood".
   const outside = truncated || [...doubts].some((d) => OUTSIDE_UNDERSTOOD_SUBSET[d].effect === 'generic');
   if (GATE.enabled && outside) return generic();
+  if (ctx.sendAlone && (pipelines.length !== 1 || !isSendAlone(steps))) return generic();
   ctx.dropGitHost = doubts.has('git-repo-option');
   // Review r5 (B5): the whole command, before any operand is chosen or cut.
   try {
@@ -2875,19 +3135,68 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
     commandTargetsWithheld = true;
   }
   const verdicts = new Map<string, readonly string[]>();
-  const raises = (text: string, signal: string) => {
-    if (!verdicts.has(text)) verdicts.set(text, guardOn(text).signals);
-    return verdicts.get(text)!.includes(signal);
+  const signalsOf = (text: string) => {
+    if (!verdicts.has(text)) verdicts.set(text, guardOn(text, leads).signals);
+    return verdicts.get(text)!;
   };
+  const raises = (text: string, signal: string) => signalsOf(text).includes(signal);
+  // Raised by the steps a text stands for, while no other step does that kind
+  // of thing: by the guard (two installs can carry two ids), or by what the step
+  // is. Not claimed when a step was not looked at or not understood, or when the
+  // text leaves out some of its targets.
+  const shownBy = (by: Described, members: Step[]): readonly string[] => {
+    const ownText = textOf(members, steps, pipelines);
+    const others = steps.filter((s) => !members.includes(s)).filter((s) => !(DOES_NOTHING_ELSE.has(s.u.prog) && isTrustedProgram(s.u.argv0) && s.seg.writes.length === 0));
+    const does = others.map((s) => describeStep(s, ctx));
+    const alsoDone = (signal: string) => does.some((d) => !d || d.category === 'other' || d.category === 'script' || showsClass(d, signalClass(signal)))
+      || raisedElsewhere(signal, members, steps, pipelines, (part) => signalsOf(part).some((s) => signalClass(s) === signalClass(signal)));
+    return by.partial || steps.length > MAX_ATTRIBUTED ? []
+      : ctx.signals.filter((s) => signalClass(s) !== 'none' && (steps.length === 1 || (raises(ownText, s) && !alsoDone(s))));
+  };
+  const finds = (ctx.phone ? steps : []).map((s) => describeStep(s, ctx)).filter((d): d is NonNullable<typeof d> => Boolean(d?.find));
+  // Taken together only when they run as the same user: a line says who for all it names.
+  const findPart = (told?: Step): Pick<ActionDescription, 'find'> => {
+    const whos = [...new Set(finds.map((d) => d.step.u.sudo ?? 'none'))];
+    return whos.length === 0 ? {} : { find: whos.map((who, i) => findFacts(finds.filter((d) => (d.step.u.sudo ?? 'none') === who), who, i === 0, told)) };
+  };
+  const findFacts = (group: typeof finds, who: RunAs, first: boolean, told?: Step): FindFacts => {
+    const all = group.map((d) => d.find!);
+    // Taken together only when each of them just empties its folder.
+    // A wrapper that moves it elsewhere: the folders as written are not where they are.
+    const moved = group.some(({ step: { u }, find: f }) => u.rooted || (u.chdir && (f!.roots.length === 0 || f!.roots.some((w) => !/^[/~]/.test(w)))));
+    const unclear = moved || all.some((f) => f.unclear) || (all.length > 1 && all.some((f) => !f.found || f.others.length > 0));
+    const found = !unclear && all[0].found;
+    const names = all.flatMap((f) => (f.roots.length > 0 ? f.roots : ['.']));
+    // The same words after a `cd` are another folder.
+    const folders = dirChanged ? names : [...new Set(names)];
+    const others = unclear ? [] : all[0].others;
+    const n = steps.length - finds.length;
+    // Read now: the check that withholds every target is only on while the command is read.
+    const withheld = commandTargetsWithheld;
+    const written = group.flatMap((d) => d.step.seg.writes.filter((w) => !isBitBucket(w)));
+    const show = (names: string[]) => (max: number) => (withheld ? `${WITHHELD_SECRET}${andMore(names.length - 1)}` : nameOne(names, max));
+    const nameless = all.some((f) => f.roots.length === 0);
+    return {
+      found, unclear, plain: finds.length === 1 && all[0].plain, inEach: all[0].inEach,
+      // With an unknown word and no folder read, where it looks is not known either.
+      folder: moved || (unclear && nameless) ? null : folders.length === 1 && nameless ? () => 'the current folder' : folders.length === 2 && folders[0] !== folders[1] && !withheld ? (max) => folders.map((f) => nameOne([f], max)).join(' and ') : show(folders),
+      others: others.length, other: others.length > 0 ? show(others) : () => '',
+      who, more: first && n > 0 ? ` (+${n} more step${n === 1 ? '' : 's'})` : '',
+      writes: written.length > 0 ? show(written)(60) : null,
+      told: finds.some((d) => d.step === told), shown: finds.length === 1 ? shownBy(finds[0], [finds[0].step]) : [],
+      alsoFinds: steps.some((s) => !finds.some((d) => d.step === s) && raises(s.seg.raw, 'recursive-find-delete')),
+    };
+  };
+  const unsure = (): ActionDescription => ({ ...generic(), ...findPart() });
   let chosen: ReturnType<typeof describeStep> = null;
   let members: Step[] | null = null;
   // R1 (#648 r5): data leaving the machine is described by where it goes —
   // the sender's pipeline, naming what it sends — never by one harmless step.
   if (ctx.signals.some((s) => signalClass(s) === 'send')) {
     const flows = pipelines
-      .map((_, i) => describeSendFlow(steps.filter((s) => s.seg.pipeline === i)))
+      .map((_, i) => describeSendFlow(steps.filter((s) => s.seg.pipeline === i), ctx.sendAlone === true))
       .filter((f): f is Flow => f !== null);
-    const pick = flows.length > 1 ? riskiest(flows.map((f) => pipelines[f.step.seg.pipeline]), new Set(ctx.signals)) : 0;
+    const pick = flows.length > 1 ? riskiest(flows.map((f) => pipelines[f.step.seg.pipeline]), new Set(ctx.signals), leads) : 0;
     const flow = flows[Math.max(0, pick)];
     if (flow) {
       chosen = flow;
@@ -2900,11 +3209,11 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
     chosen = describeStep(steps[0], ctx);
   } else {
     const wanted = new Set(ctx.signals);
-    const index = riskiest(steps.map((s) => s.seg.raw), wanted);
+    const index = riskiest(steps.map((s) => s.seg.raw), wanted, leads);
     if (index !== -1) {
       chosen = describeStep(steps[index], ctx);
     } else {
-      const pipe = riskiest(pipelines, wanted);
+      const pipe = riskiest(pipelines, wanted, leads);
       const inPipe = steps.filter((s) => s.seg.pipeline === pipe).map((s) => describeStep(s, ctx));
       for (const signal of ctx.signals) {
         const kinds = SIGNAL_CATEGORIES.find(([re]) => re.test(signal))?.[1] ?? [];
@@ -2915,7 +3224,7 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
         if (chosen) break;
       }
     }
-    if (!chosen) return { text: `${UNATTRIBUTED_SHELL}${tooLong}`, confident: false, doubts: [...doubts], actionClass: 'shell' };
+    if (!chosen) return { text: `${UNATTRIBUTED_SHELL}${tooLong}`, confident: false, doubts: [...doubts], actionClass: 'shell', ...findPart() };
   }
   if (!chosen) return { text: `${UNSUMMARISABLE_SHELL}${tooLong}`, confident: false, doubts: [...doubts], actionClass: 'shell' };
   // A download that is run is one action with the step that runs it.
@@ -2926,10 +3235,10 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
   // command raises on its own is the verdict's word, and is trusted.
   if (COVERAGE.enabled && !coversSignals(chosen, members, steps, pipelines, ctx.signals, raises)) {
     doubts.add('uncovered-signal');
-    return generic();
+    return unsure();
   }
-  const others = steps.length - members.length;
-  const more = others > 0 ? ` (+${others} more step${others === 1 ? '' : 's'})` : '';
+  const rest = steps.length - members.length;
+  const more = rest > 0 ? ` (+${rest} more step${rest === 1 ? '' : 's'})` : '';
   const text = `${chosen.sentence}${more}${tooLong}`;
   // R3: a write to a sensitive path, anywhere in the command, is named — or
   // the WHAT goes generic rather than leave it out.
@@ -2939,9 +3248,9 @@ function describeParsedShell(command: string, ctxIn: ShellContext): ActionDescri
   const named = (w: string) => !commandTargetsWithheld && (text.includes(quoted(w)) || text.includes(quoted(w, 40)) || (isSocketPath(w) && socketHost(w) !== null && text.includes(` to ${socketHost(w)}`)));
   if (GATE.enabled && sensitiveWrites.some((w) => !named(w))) {
     doubts.add('hidden-write');
-    return generic();
+    return unsure();
   }
-  return { text, confident: true, doubts: [...doubts], actionClass: shellActionClass(chosen, members) };
+  return { text, confident: true, doubts: [...doubts], actionClass: shellActionClass(chosen, members), ...(ctx.phone ? { shown: shownBy(chosen, members) } : {}), ...(ctx.phone && chosen.wrote && (chosen.find || chosen.category === 'scheduler') ? { wrote: chosen.wrote } : {}), ...findPart(chosen.step) };
 }
 
 // ── Non-shell tools ──────────────────────────────────────────────────────────
@@ -2996,16 +3305,22 @@ export interface ApprovalCardActionInput {
 
 /** Line 1: what it wants to do, in plain English, naming the target — and
  *  whether that line is a specific, fully understood summary (#648 r3 R1). */
-export function describeAction(a: ApprovalCardActionInput): ActionDescription {
+export function describeAction(a: ApprovalCardActionInput, raised?: RaisedPushSignals): ActionDescription {
+  return describeFor(a, raised, false);
+}
+
+/** `phone`: for the phone card, which tells some steps apart that the one-line
+ *  card and the webhook template do not. */
+function describeFor(a: ApprovalCardActionInput, raised: RaisedPushSignals | undefined, phone: boolean): ActionDescription {
   const args = (a.input && typeof a.input === 'object' && !Array.isArray(a.input) ? a.input : {}) as Record<string, unknown>;
   const signals = Array.isArray(a.signals) ? a.signals.map(String) : [];
-  const ctx: ShellContext = { signals, cwd: a.cwd, agentPid: a.agentPid, procRoot: a.procRoot, gitSystemConfig: a.gitSystemConfig };
+  const ctx: ShellContext = { signals, cwd: a.cwd, agentPid: a.agentPid, procRoot: a.procRoot, gitSystemConfig: a.gitSystemConfig, raised, phone };
   const raw = String(a.tool ?? '');
-  const sure = (text: string, actionClass: CardActionClass): ActionDescription => ({ text, confident: true, doubts: [], actionClass });
+  const sure = (text: string, actionClass: CardActionClass): ActionDescription => ({ text, confident: true, doubts: [], actionClass, ...(phone ? { shown: signals } : {}) });
   try {
     const n = normaliseToolName(raw);
     if (/^(?:killshell|killbash|taskstop)$/.test(n)) return sure('Stop a background command it started', 'stop-background');
-    if (raw.trim().toLowerCase() === 'process') {
+    if (raw.trim().toLowerCase() === 'process' || (phone && exactSpecialContractName(raw) === 'openclaw.process')) {
       const verb = typeof args.action === 'string' ? args.action.trim().toLowerCase().replace(/_/g, '-') : '';
       return sure(own(NATIVE_PROCESS_ACTIONS, verb) ?? 'Control a running command', 'process');
     }
@@ -3237,8 +3552,43 @@ function stepChangesControl(seg: Segment, u: Unwrapped, category: Category | und
  * WHAT for a command `describeShell` will not summarise: the steps that are understood, then the part that is not, never that a step is
  * all it does. Every word is fixed text or a line count, never the command's own words. Reading stops where the parse may go wrong.
  */
-function explainShell(command: string, known: readonly ShellDoubt[], signals: readonly string[], max: number): string {
+function explainShell(command: string, known: readonly ShellDoubt[], signals: readonly string[], max: number, typed: boolean): string {
   if (!command.trim()) return 'Run a shell command. ShieldCortex was not given the command';
+  const { found, danger, unnamed, script, changes, place, settings, rest, why } = readShell(command, known, signals, typed, false);
+  // A danger, then a change to the settings, comes before anything else.
+  const facts = (first: boolean) => CATEGORY_FACTS.filter(([c]) => found.has(c) && danger.includes(c) === first).map(([, words]) => words);
+  const [lead, others] = [[...facts(true), ...(changes ? [`change ${changes}`] : [])], facts(false)];
+  const unknown = settings && !changes ? [`Can't tell if it changes ${settings}`]
+    : [...(place ? [`Can't tell how it uses files ${CARD_PLACES[place]}`] : []), ...(why ? [`Can't tell ${rest}: ${why}`] : []), `Can't tell ${rest}`];
+  const said: string[] = [];
+  const scripts = script ? [...(script.lines ? [`run a ${script.language} script (${script.lines} line${script.lines === 1 ? '' : 's'})`] : []), `run a ${script.language} script`] : [''];
+  for (let n = others.length; n >= 0; n -= 1) for (const s of scripts) {
+    const list = [...lead, s, ...others.slice(0, n)].filter(Boolean).join(', ');
+    if (list) said.push(n < others.length || unnamed ? `${list} and more` : list);
+  }
+  for (let n = lead.length; n > 0; n -= 1) said.push(`${lead.slice(0, n).join(', ')} and more`);
+  if (lead.length === 0) said.push(...(script ? ['run a script'] : ['run a shell command', 'run a command']));
+  const capital = (k: string) => `${k[0].toUpperCase()}${k.slice(1)}`;
+  const lines = said.flatMap((k) => unknown.map((q) => `${capital(k)}. ${q}`));
+  return lines.find((l) => l.length <= max) ?? (lead.length > 0 ? `${capital(lead[0])} and more` : lines[lines.length - 1]);
+}
+
+/** What `explainShell` and the phone card both say about a command: the steps understood, and what is not. */
+interface ShellReading {
+  found: ReadonlySet<Category>;
+  danger: readonly Category[];
+  unnamed: boolean;
+  script: { language: string; lines: number | null } | null;
+  /** The control settings a step changes, and those the command only names. */
+  changes: string | null;
+  settings: string | null;
+  place: CardPlace | null;
+  /** The part that is not understood, and why. */
+  rest: string;
+  why: string | undefined;
+}
+
+function readShell(command: string, known: readonly ShellDoubt[], signals: readonly string[], typed: boolean, phone: boolean): ShellReading {
   const { text, bodies } = splitHeredocs(command);
   const { segments, doubts } = parseShell(text);
   const lost = (['ansi-c-quoting', 'command-substitution', 'process-substitution'] as const).some((d) => doubts.has(d));
@@ -3272,7 +3622,7 @@ function explainShell(command: string, known: readonly ShellDoubt[], signals: re
     if (QUIET_STEPS.has(u.prog) && seg.writes.length === 0) continue;
     // A socket path is another machine, never a file (#648 r6 B2).
     const socket = [...seg.writes, ...seg.reads, ...u.args].some((w) => /\/dev\/(?:tcp|udp)\//.test(w));
-    const category = socket ? 'network' : ['ls', 'tree', 'du'].includes(u.prog) ? 'read' : describeStep({ seg: { ...seg, words }, u }, { signals, dropGitHost: true })?.category;
+    const category = socket ? 'network' : ['ls', 'tree', 'du'].includes(u.prog) ? 'read' : describeStep({ seg: { ...seg, words }, u }, { signals, dropGitHost: true, typed, phone })?.category;
     const vague = category === 'system' && !['reboot', 'shutdown', 'halt', 'poweroff'].includes(u.prog);
     if (!vague && CATEGORY_FACTS.some(([c]) => c === category)) found.add(category!); else unnamed = true;
     changes ??= stepChangesControl(seg, u, category);
@@ -3281,50 +3631,103 @@ function explainShell(command: string, known: readonly ShellDoubt[], signals: re
   // The settings lead only when they are what the guard matched.
   const settings = !place || signals.some((s) => CONTROL_SIGNALS.includes(s)) ? controlSettings(command) : null;
   if (changes) found.delete('write');
-  // A danger, then a change to the settings, comes before anything else.
-  const facts = (lead: boolean) => CATEGORY_FACTS.filter(([c]) => found.has(c) && danger.includes(c) === lead).map(([, words]) => words);
-  const [lead, others] = [[...facts(true), ...(changes ? [`change ${changes}`] : [])], facts(false)];
-  const steps = [...lead, ...others];
   // Every step is understood, but not which one the guard's reasons are about.
-  const allKnown = !script && !unnamed && danger.length === 0 && steps.length > 0 && [...doubts].every((d) => d === 'uncovered-signal');
-  const rest = allKnown ? 'which step is risky' : script ? (steps.length > 0 ? 'what the script does' : 'what it does') : steps.length > 0 ? 'what the rest does' : 'what it does';
+  const allKnown = !script && !unnamed && danger.length === 0 && (found.size > 0 || changes !== null) && [...doubts].every((d) => d === 'uncovered-signal');
+  const steps = found.size > 0 || changes !== null;
+  const rest = allKnown ? 'which step is risky' : script ? (steps ? 'what the script does' : 'what it does') : steps ? 'what the rest does' : 'what it does';
   if (!loops) doubts.delete('shell-syntax');
   const why = command.length > MAX_COMMAND_CHARS ? 'it is too long' : script ? undefined : DOUBT_REASONS.find(([ids]) => ids.some((d) => doubts.has(d)))?.[1];
-  const unknown = settings && !changes ? [`Can't tell if it changes ${settings}`]
-    : [...(place ? [`Can't tell how it uses files ${CARD_PLACES[place]}`] : []), ...(why ? [`Can't tell ${rest}: ${why}`] : []), `Can't tell ${rest}`];
-  const said: string[] = [];
-  const scripts = script ? [...(script.lines ? [`run a ${script.language} script (${script.lines} line${script.lines === 1 ? '' : 's'})`] : []), `run a ${script.language} script`] : [''];
-  for (let n = others.length; n >= 0; n -= 1) for (const s of scripts) {
-    const list = [...lead, s, ...others.slice(0, n)].filter(Boolean).join(', ');
-    if (list) said.push(n < others.length || unnamed ? `${list} and more` : list);
-  }
-  for (let n = lead.length; n > 0; n -= 1) said.push(`${lead.slice(0, n).join(', ')} and more`);
-  if (lead.length === 0) said.push(...(script ? ['run a script'] : ['run a shell command', 'run a command']));
-  const capital = (k: string) => `${k[0].toUpperCase()}${k.slice(1)}`;
-  const lines = said.flatMap((k) => unknown.map((q) => `${capital(k)}. ${q}`));
-  return lines.find((l) => l.length <= max) ?? (lead.length > 0 ? `${capital(lead[0])} and more` : lines[lines.length - 1]);
+  return { found, danger, unnamed, script, changes, place, settings, rest, why };
 }
 
 const [EXPLAIN_MIN, EXPLAIN_MAX, EXPLAIN_ROOM] = [58, 88, 151]; // Room: 256 less the labels, the footer and the shortest WHO.
 /** The room left by the reasons that will be shown. A WHY too long to show whole still leaves the WHAT 64. */
 const explainRoom = (reason: string) => Math.min(EXPLAIN_MAX, EXPLAIN_ROOM - (reason.length <= EXPLAIN_ROOM - EXPLAIN_MIN ? reason : fitReasons(reason, EXPLAIN_ROOM - WHAT_FLOOR)).length);
 
-/** WHAT and the guard's reasons for the interactive card (#875). */
-function cardActionAndReason(input: ApprovalCardInput): { action: string; reason: string } {
-  const described = describeAction(input);
-  const reason = describeSignals(input.signals);
-  if (described.actionClass === undefined || classifyFamily(String(input.tool ?? '')) !== 'exec') return { action: described.text, reason };
-  const command = extractCommand(input.input && typeof input.input === 'object' && !Array.isArray(input.input) ? input.input as Record<string, unknown> : {});
-  let shown = reason;
+/** The name the guard keeps on its record when a call sends a sensitive file to a
+ *  host named without a URL. */
+const HOST_SEND = 'external-egress';
+/** The text of such a send. */
+const NAMED_SEND_RE = /^Send (?:a file|\d+ files)\b/;
+
+/** What both cards say a call does: `describeAction`, but for a command that is one
+ *  send of a sensitive file to a host named without a URL and nothing else. That one
+ *  has the file and the host when the card can tell both. */
+function describeCall(input: ApprovalCardInput, raised?: RaisedPushSignals, phone = false): ActionDescription {
+  const described = describeFor(input, raised, phone);
   const signals = Array.isArray(input.signals) ? input.signals.map(String) : [];
+  const recorded = Array.isArray(input.extraSignals) && input.extraSignals.includes(HOST_SEND);
+  if (!recorded && !signals.includes(HOST_SEND)) return described;
+  if (classifyFamily(String(input.tool ?? '')) !== 'exec' || !input.input || typeof input.input !== 'object' || Array.isArray(input.input)) return described;
+  try {
+    const command = extractCommand(input.input as Record<string, unknown>);
+    // The name can be there for another reason, such as a request to a URL or a send in a script.
+    if (!sendsToNamedHost(command)) return described;
+    const sent = describeShell(command, {
+      signals: [...new Set([...signals, HOST_SEND])], cwd: input.cwd, agentPid: input.agentPid, procRoot: input.procRoot, gitSystemConfig: input.gitSystemConfig, raised, sendAlone: true, phone,
+    });
+    const names = NAMED_SEND_RE.test(sent.text) && !/ to another machine\b|\(withheld|\(\+\d+ more/.test(sent.text);
+    return sent.confident && names ? sent : described;
+  } catch {
+    return described;
+  }
+}
+
+/** What raised the push signals among `signals` in a call, and what its push settings do. */
+function pushSources(tool: string, args: Record<string, unknown>, signals: readonly string[]): RaisedPushSignals {
+  if (!signals.some(isPushSignal)) return { sources: {} };
+  try {
+    const { sources, effect } = judgeWithGitSources(tool, args);
+    return { sources, effect };
+  } catch {
+    return { sources: {} };
+  }
+}
+
+/**
+ * The guard's reasons, a push signal's in the words of what raised it: its own
+ * phrase for a push or a delete in the call, another for a setting that is only
+ * written, and one for text the guard can't read.
+ */
+function describeSources(signals: readonly string[] | undefined, { sources, effect }: RaisedPushSignals): string {
+  const words = new Map<string, string>();
+  for (const id of PUSH_SIGNALS) {
+    if (sources[id] === 'setting') words.set(describeSignal(id), `lets later pushes ${effect ?? 'overwrite or delete'} remote branches`);
+    if (sources[id] === 'unread') words.set(describeSignal(id), 'can overwrite or delete remote branches');
+  }
+  return [...new Set(describeSignals(signals).split(REASON_SEPARATOR).map((r) => words.get(r) ?? r))].join(REASON_SEPARATOR);
+}
+
+/** WHAT and the guard's reasons for the interactive card (#875), those on its record last. */
+function cardActionAndReason(input: ApprovalCardInput): { action: string; reason: string; confident: boolean; raised: RaisedPushSignals } {
+  const onRecord = Array.isArray(input.extraSignals) ? input.extraSignals.map(String) : [];
+  const { action, reason, confident, raised } = cardOfSignals(input, onRecord);
+  return { action, confident, raised, reason: describeFound(input.signals, onRecord, reason, (names) => describeSources(names, raised)) };
+}
+
+/** WHAT and the reasons of `signals`, with what raised the push signals there and among `onRecord`. */
+function cardOfSignals(input: ApprovalCardInput, onRecord: readonly string[]): { action: string; reason: string; confident: boolean; raised: RaisedPushSignals } {
+  const args = input.input && typeof input.input === 'object' && !Array.isArray(input.input) ? input.input as Record<string, unknown> : {};
+  const isExec = classifyFamily(String(input.tool ?? '')) === 'exec';
+  const command = isExec ? extractCommand(args) : '';
+  const signals = Array.isArray(input.signals) ? input.signals.map(String) : [];
+  const raised = pushSources(isExec ? 'Bash' : String(input.tool ?? ''), isExec ? { command } : args, [...signals, ...onRecord]);
+  const described = describeCall(input, isExec ? raised : undefined);
+  let shown = describeSources(input.signals, raised);
+  if (described.actionClass === undefined || !isExec) return { action: described.text, reason: shown, confident: described.confident, raised };
   if (CONTROL_SIGNALS.some((id) => signals.includes(id)) && onlyMentionsControl(command)) {
     const mention = described.confident ? `${MENTIONS_CONTROL}, can't tell if it changes them` : MENTIONS_CONTROL;
-    shown = [...new Set(reason.split(REASON_SEPARATOR).map((r) => (CONTROL_SIGNALS.map(describeSignal).includes(r) ? mention : r)))].join(REASON_SEPARATOR);
+    shown = [...new Set(shown.split(REASON_SEPARATOR).map((r) => (CONTROL_SIGNALS.map(describeSignal).includes(r) ? mention : r)))].join(REASON_SEPARATOR);
   }
   try {
-    if (!described.confident) return { action: explainShell(command, described.doubts, signals, explainRoom(shown)), reason: shown };
+    if (!described.confident) {
+      // Beside a typed push or delete, the reason of a setting takes no room from the WHAT.
+      const typed = Object.values(raised.sources).includes('typed');
+      const beside = typed ? describeSignals(leading(signals, raised.sources, leadingSources(signals, raised.sources))) : shown;
+      return { action: explainShell(command, described.doubts, signals, explainRoom(beside), typed), reason: shown, confident: false, raised };
+    }
   } catch { /* the summariser's own line */ }
-  return { action: described.text, reason: shown };
+  return { action: described.text, reason: shown, confident: described.confident, raised };
 }
 
 // ── The card ────────────────────────────────────────────────────────────────
@@ -3337,12 +3740,20 @@ export interface ApprovalCardSummary {
   reason: string;
   /** Line 3 body — agent, host and session (no `Who:` prefix). */
   who: string;
+  /** The same call as a phone card: the agent's claim as the title, short
+   *  findings, the worst case. OpenClaw's own card only: never the Claude Code
+   *  channel's, nor the webhook's. */
+  phone?: PhoneCard;
 }
 
 export interface ApprovalCardInput extends ApprovalCardActionInput, ApprovalCardWhoInput {
   /** Rule names the guard found and keeps on its record only. They are on the WHY
-   *  line behind the reasons of `signals`; the WHAT is chosen without them. */
+   *  line behind the reasons of `signals`; the WHAT is chosen without them, but for
+   *  `external-egress` when the command is such a send and nothing else
+   *  (`describeCall`). */
   extraSignals?: readonly string[];
+  /** What the operator's own config calls this agent, for the phone card's title. */
+  agentName?: string;
 }
 
 /** Most vetting reasons shown, and the longest one (#889). */
@@ -3350,19 +3761,398 @@ const MAX_EXTRA_REASONS = 4;
 const MAX_EXTRA_REASON_LEN = 110;
 
 export function buildApprovalCard(input: ApprovalCardInput): ApprovalCardSummary {
-  const { action, reason } = cardActionAndReason(input);
-  const base = describeFound(input.signals, input.extraSignals, reason);
+  const { action, reason: base, confident, raised } = cardActionAndReason(input);
   const extra = (Array.isArray(input.extraReasons) ? input.extraReasons : [])
     .map((r) => flattenCardText(r).replace(/;/g, ','))
     .filter(Boolean)
     .slice(0, MAX_EXTRA_REASONS)
     .map((r) => (r.length > MAX_EXTRA_REASON_LEN ? `${r.slice(0, MAX_EXTRA_REASON_LEN - 1).trimEnd()}…` : r));
+  const who = describeWho(input);
+  let phone: PhoneCard | undefined;
+  try {
+    if (input.plane === 'openclaw') phone = buildPhoneCard(input, extra, who, { action, confident, raised, facts: oneLineFacts(action, confident, [...extra, ...base.split(REASON_SEPARATOR)]) });
+  } catch { /* the channel sends the three lines instead */ }
   return {
     action,
     // The package findings lead: they are the new information on an install card.
     reason: extra.length ? [...extra, base].join(REASON_SEPARATOR) : base,
-    who: describeWho(input),
+    who,
+    ...(phone ? { phone } : {}),
   };
+}
+
+// ── The phone card's facts ──────────────────────────────────────────────────
+
+/** Longest finding: room for every name the one-line card shows whole. */
+const MAX_NAMED_LEN = 132;
+
+/** Phrases of `SIGNAL_PHRASES` that are too long for one bullet. The rest read "It <phrase>". */
+export const SHORT_FINDINGS: Readonly<Record<string, string>> = Object.freeze({
+  // The path matched, whether it is a file or a folder: what is in it was not looked at.
+  'touch-sensitive-path': 'It touches a place where keys or passwords may be kept',
+  'env-credential-egress': 'It may send a credential to a site I don\'t recognise',
+  'secret-egress': 'It tries to send a secret off this computer',
+  'secret-egress-fold': 'It tries to send a secret off this computer',
+  'openclaw-process-unknown-action': "It asks a running command for something I don't recognise",
+  'package-vetting': 'The package check found something to look at',
+  'package-check-unavailable': 'I could not finish the package check',
+  'package-advisory': 'It installs a version with a published security advisory',
+  'package-new-version': 'It installs a version published only days ago',
+  'package-source-only': 'It installs a package that runs its setup code',
+  'persistence-risk': 'It sets something up to keep running or run again later',
+  'raw-disk-write': 'It writes straight onto a disk, which can destroy data',
+  'redirect-to-block-device': 'It writes straight onto a disk, which can destroy data',
+  'fork-bomb': 'It could freeze the computer with copies of itself',
+  'pipe-download-to-shell': 'It downloads code and runs it straight away',
+  'pipe-download-stdin-exec': 'It downloads code and runs it straight away',
+  'pipe-download-module-exec': 'It downloads code and runs it straight away',
+  'script-check-time-limit': 'It took too long for me to check',
+  'opaque-script-invocation': "It runs a script I can't read",
+  'opaque-script': "It runs a script I can't read",
+  'opaque-command-substitution': "I can't see all of the command",
+  'shell-injection': 'It looks like it slips in an extra command',
+  'oversized-command': 'It is too long for me to check fully',
+  'command-evidence-unscannable': 'It is too large or complex for me to check fully',
+  'invalid-tool-input': "It uses a tool in a way I don't recognise",
+  'unknown-keys': "It passes settings I don't recognise",
+  held: 'It needs a lease another session holds',
+  unknown: "I can't confirm who holds the action lease",
+  'fallback-scan': 'My backup check flagged it (the main check was unavailable)',
+  'redacted-signal': 'It matched another safety rule',
+  'readiness-demoted': 'It is the first call since I went watch-only',
+  'readiness-promoted': 'It is the first call since I began enforcing',
+  'readiness-started': 'It is the first call since I began watching here',
+});
+
+/** One signal as a short sentence. An id no table knows is never shown. */
+export function describeFinding(id: string): string {
+  return own(SHORT_FINDINGS, id) ?? `It ${own(SIGNAL_PHRASES, id) ?? 'matched another safety rule'}`;
+}
+
+/** A step the parser named, as a finding, and the signal class that already says it. */
+const STEP_FINDINGS: ReadonlyArray<readonly [Category, string, SignalClass?]> = [
+  ['network', CONNECTS, 'send'], ['fetch-run', 'It downloads code and runs it', 'fetch-run'], ['disk', 'It changes or erases a disk', 'disk'],
+  ['delete', 'It deletes files', 'delete'], ['stop', 'It stops or restarts a program', 'stop'], ['install', 'It installs software', 'install'],
+  ['firewall', 'It views or changes network rules', 'firewall'], ['scheduler', 'It views or changes scheduled jobs', 'scheduler'],
+  ['perms', 'It changes who can access files', 'perms'], ['system', 'It restarts or shuts down this computer'], ['write', 'It changes files'],
+  ['move', 'It moves or copies files', 'move'], ['git', 'It uses git', 'git'], ['script', 'It runs a program or script', 'script'], ['read', 'It reads or lists files'],
+];
+
+/** The words a signal's finding needs before it stands for a step of its class. */
+const SPOKEN: Readonly<Record<string, RegExp>> = { delete: /delet/, install: /install/ };
+
+const ROOT_FINDING = describeFinding('privilege-escalation');
+const LOCAL_INSTALL = describeFinding('local-package-install');
+const AS_ROOT = ', as administrator (sudo)';
+/** The signals whose finding says no more than a WHAT that reads like this (its
+ *  trailing markers cut off). A finding that adds something ("permanently",
+ *  "off this machine", "may overwrite history") is not here and always stays. */
+const STATED: ReadonlyArray<readonly [string, RegExp]> = [
+  ['stop-process-or-service', /^Stop (?:the service: |every program |a running program|\d+ running programs |running programs by name|a program it started |a background job )/],
+  ['service-restart', /^Restart the service: /],
+  ['modify-scheduler', /^(?:Change scheduled jobs|Remove (?:all )?scheduled jobs|Schedule a job)\b/],
+  ['modify-network-firewall', /^Change firewall or network rules\b/],
+  ['install-package', /^Install (?:a package|\d+ packages|system software|the packages listed in)\b/],
+  ['install-package-global', /^Install (?:system software: |.* \([a-z-]+, whole machine\)$)/],
+  ['local-package-install', /^Install (?:a package|\d+ packages|the packages listed in|this project's dependencies)\b/],
+  ['registry-code-exec', /^Download and run a package\b/],
+  ['file-delete', /^Delete (?:a file|files|a folder|folders|the files it finds|something)\b/],
+  ['recursive-find-delete', /^Delete the files it finds under: /],
+  ['truncate-to-zero', /^Empty /],
+  ['move-or-copy', /^(?:Move|Copy) (?:a file|\d+ files)\b/],
+  ['change-permissions', /^Change who can access /],
+  ['wipe-history-or-logs', /^Clear the shell history\b/],
+  ['git-delete-branch', /^Delete a (?:git branch|branch on)\b/],
+  ['git-mutate', /^Change the git repository\b/],
+  ['openclaw-process-mutate', /^(?:Stop a running background command|Control a running command|Type into a|Press keys in a|Submit input to a|Paste text into a|Clear a|Remove a)\b/],
+  ['openclaw-process-inspect', /^(?:Check a running command|Read a running command's output|See what commands are running)\b/],
+];
+
+/**
+ * The findings without the ones that say again what the WHAT line says (`what`
+ * is its text, `line` its bullet). Only for `shown`, the signals the WHAT's own
+ * step is known to raise and no other step does: a finding about another step,
+ * or one nobody could place, stays even when it reads the same. Lines are given
+ * up from the end, so of two that share a fact, the one nearer the front is the
+ * one that keeps it.
+ */
+export function withoutRepeats(findings: readonly string[], what: string, line: (what: string) => string, shown: readonly string[]): string[] {
+  const tail = CARD_TAIL_MARKERS.exec(what)?.[0] ?? '';
+  if (tail.includes('(part of it') || tail.includes('(command too long')) return [...findings];
+  const body = what.slice(0, what.length - tail.length);
+  const stated = STATED.filter(([id, re]) => shown.includes(id) && re.test(body)).map(([id]) => describeFinding(id));
+  const kept = findings.filter((f) => !stated.includes(f));
+  const [at, root] = [kept.indexOf(line(what)), kept.indexOf(ROOT_FINDING)];
+  if (!tail.includes(AS_ROOT) || root === -1 || at === -1) return kept;
+  if (root > at && kept[at].includes(AS_ROOT) && shown.includes('privilege-escalation')) return kept.filter((f) => f !== ROOT_FINDING);
+  if (root < at) kept[at] = line(`${body}${tail.replace(AS_ROOT, '')}`);
+  return kept;
+}
+
+/** A finding with its place in the list: the lowest is the most serious. */
+type Ranked = Finding & { rank: number };
+
+/** The lines of a `find` that deletes: the folder and the other targets each on
+ *  one of its own. The longest names with which every line fits are used. */
+function findLines(find: FindFacts, marksRoot: boolean, alone: boolean): { lead: string[]; details: string[] } {
+  // Beside finds that run as someone else, every line that needs sudo says so.
+  const who = find.who === 'user' ? `, ${AS_USER} (sudo)` : !alone && find.who === 'admin' ? AS_ROOT : '';
+  const [mark, each] = [who || (marksRoot ? ' (sudo)' : ''), alone ? '' : who];
+  const tail = `${mark}${find.more}`;
+  const lines = (max: number) => {
+    const others = find.others === 0 ? null : `It ${find.found ? 'also ' : ''}deletes ${find.other(max)}${find.inEach ? ' in each folder' : ''}`;
+    const folder = find.folder?.(max);
+    return find.found ? { lead: [`It deletes files under ${folder}${tail}`], details: others ? [`${others}${each}`] : [] }
+      : { lead: [`${find.unclear ? "I can't tell which files it deletes" : others}${tail}`, ...(folder ? [`It searches under ${folder}${each}`] : [])], details: [] };
+  };
+  const whole = (t: string) => t.replace(/\p{Cs}?\u2026\p{Cs}?/gu, '\u2026').replace(SPELLED_BY_HOST, codePointLabel).length <= MAX_NAMED_LEN;
+  const { lead, details } = [60, 40, 32, 26, 20].map(lines).find((l) => [...l.lead, ...l.details].every(whole)) ?? lines(16);
+  return { lead: lead.map(phoneLine), details: details.map(phoneLine) };
+}
+
+/** What the call is, by the tool's own kind, for the title when there is no claim. */
+const WANTS: Readonly<Record<string, string>> = {
+  exec: 'run a command', read: 'read files', write: 'change files', delete: 'delete something', network: 'use the internet', git: 'use git', memory: 'change its memory',
+};
+
+/** True when the guard still sees a change to its controls once the settings' names are blanked out: the names alone did not raise it. */
+function controlBeyondNames(command: string): boolean {
+  try {
+    if (command.length > MAX_COMMAND_CHARS) return true;
+    const blanked = CONTROL_SETTINGS.reduce((t, [re]) => t.replace(re, '/notes.txt'), command);
+    return (evaluateToolCall('Bash', { command: blanked }).signals ?? []).some((s) => CONTROL_SIGNALS.includes(s));
+  } catch { return true; }
+}
+
+/** What `buildPhoneCard` needs to know of the one-line card. */
+interface PlainFacts { action: string; confident: boolean; facts: readonly Fact[]; raised: RaisedPushSignals }
+const SPELLED_BY_HOST = new RegExp(HOST_SPELLS, 'gu');
+/** `text` on the phone card: hidden characters by number, before it is clipped. A clip can leave half a character. */
+const phoneLine = (text: string) => clipLine(text.replace(/\p{Cs}?\u2026\p{Cs}?/gu, '\u2026').replace(SPELLED_BY_HOST, codePointLabel), MAX_NAMED_LEN).replace(/\p{Cs}/gu, '');
+const MENTION_REASONS = [MENTIONS_CONTROL, `${MENTIONS_CONTROL}, can't tell if it changes them`];
+const factsOf = (category: Category): string[] => CATEGORY_FACTS.filter(([c]) => c === category).map(([, words]) => words);
+
+/** The names an action shows whole. */
+const namesIn = (action: string): string[] => action.match(/"[^"\u2026]+"/g) ?? [];
+const AS_USER = 'as another user';
+/** Who a line says its targets are touched as. A name in quotes says nothing of it. */
+const runAs = (line: string): RunAs => {
+  const words = line.replace(/"[^"]*"/g, '');
+  return words.includes(AS_USER) ? 'user' : words.includes(AS_ROOT) ? 'admin' : 'none';
+};
+/** A target and who it is touched as are one fact: the right name with the wrong user is not it. */
+const RUN_AS: readonly RunAs[] = ['admin', 'user', 'none'];
+const runAsKey = (name: string, who: RunAs) => `${name} ${who}`;
+const PLACES_UNREAD = Object.values(CARD_PLACES).map((place) => `how it uses files ${place}`);
+
+/** `text` without its "It ", for the line that only names things. */
+const named = (text: string) => text.replace(/^It /, '');
+
+/**
+ * What the one-line card says, as facts to look for on the phone card: its
+ * reasons, and its action whole, or the parts of one that is not understood.
+ */
+function oneLineFacts(action: string, confident: boolean, reasons: readonly string[]): Fact[] {
+  // Its own words: a name shown whole, whom it runs as, what cannot be told and why.
+  const words = [...namesIn(action).map((text) => ({ text, key: runAsKey(text, runAs(action)) })), ...[AS_USER, ...PLACES_UNREAD, ...DOUBT_REASONS.map(([, why]) => why)].filter((w) => action.includes(w))];
+  if (confident) return [...reasons, ...words, actionFact(action)];
+  const text = action.toLowerCase();
+  return [
+    ...reasons, ...words, ...CATEGORY_FACTS.map(([, words]) => words).filter((w) => text.includes(w)),
+    ...CONTROL_SETTINGS.map(([, name]) => `change ${name}`).filter((w) => text.includes(w.toLowerCase())),
+    ...(/\brun a (?:\S+ )?script\b/.test(text) ? ['script'] : []), ...(/can't tell/.test(text) ? ["can't tell"] : []),
+  ];
+}
+/** An action by its first words, which no channel's clip takes away. */
+const actionFact = (action: string) => action.slice(0, 19);
+
+/**
+ * The phone card (#648, #875). Its findings are the facts the lines above are
+ * made of and nothing else: the guard's signals, the package check, the parsed
+ * WHAT, and for a command that is not fully understood the steps that are and
+ * the part that is not. Each is an effect, a detail or general (`Finding`), and
+ * carries what the one-line card (`plain`) says for it, so that the card can
+ * tell what it leaves out. The agent's claim is read for the title alone, after
+ * and apart from them.
+ */
+function buildPhoneCard(input: ApprovalCardInput, extra: readonly string[], who: string, plain: PlainFacts): PhoneCard {
+  const args = (input.input && typeof input.input === 'object' && !Array.isArray(input.input) ? input.input : {}) as Record<string, unknown>;
+  const family = classifyFamily(String(input.tool ?? ''));
+  // The guard files this tool under "read"; what it does is act on a running command.
+  const acts = exactSpecialContractName(String(input.tool ?? '')) === 'openclaw.process';
+  const exec = family === 'exec' && !acts;
+  const list = (v: unknown) => (Array.isArray(v) ? v.map((s) => String(s ?? '').trim()) : []);
+  const verdict = list(input.signals);
+  const signals = [...new Set([...verdict, ...list(input.extraSignals)])];
+  const command = exec ? extractCommand(args) : '';
+  const { raised } = plain;
+  // The push may not be in the call: a setting for later ones, or text that is not read.
+  const elsewhere = new Set(PUSH_SIGNALS.filter((id) => raised.sources[id] === 'setting' || raised.sources[id] === 'unread') as string[]);
+  const finding = (id: string) => (elsewhere.has(id) ? `It ${describeSources([id], raised)}` : describeFinding(id));
+  const described = describeCall(input, exec ? raised : undefined, true);
+  const shell = command.trim() ? readShell(command, described.doubts, verdict, Object.values(raised.sources).includes('typed'), true) : null;
+
+  const rankOf = (id: string) => (REASSURING_SIGNALS.has(id) ? 90 : signalSeverity(id));
+  const isControl = (id: string) => CONTROL_SIGNALS.includes(id);
+  const [CODE, DELETE] = ['registry-code-exec', 'recursive-find-delete'].map(signalSeverity);
+  const serious = (id: string) => signalSeverity(id) < CODE;
+  // A finding speaks for the steps of its class only when it says what they do:
+  // losing a database is not deleting a file, and running a package is not installing one.
+  const speaksFor = (id: string, category: Category, said?: SignalClass) => said !== undefined && signalClass(id) === said && (own(SPOKEN, category)?.test(finding(id)) ?? true);
+  const wordsFor = (id: string) => STEP_FINDINGS.flatMap(([category, , said]) => (speaksFor(id, category, said) ? factsOf(category) : []));
+
+  // A setting that is only named is not one that is changed: say which. Next to
+  // a serious signal, which is certain, the mention goes second and on one line.
+  let control: string[] | null = null;
+  let controlRank = 0;
+  if (shell && signals.some(isControl) && !controlBeyondNames(command)) {
+    const settings = controlSettings(command);
+    const others = signals.filter((id) => !isControl(id) && serious(id)).map(rankOf);
+    if (shell.changes) control = [`It changes ${shell.changes}`];
+    else if (settings) {
+      control = others.length === 0 ? [`It mentions ${settings}`, "I can't tell if it changes them"] : [`It mentions ${settings}, I can't tell if it changes them`];
+      if (others.length > 0) controlRank = Math.min(...others) + 0.1;
+    }
+  }
+
+  const items: Ranked[] = [];
+  const add = (rank: number, text: string, states: readonly string[], more: Partial<Finding> = {}) => {
+    const line = phoneLine(flattenCardText(text));
+    const same = items.find((f) => f.text === line);
+    if (same) Object.assign(same, { rank: Math.min(rank, same.rank), states: [...(same.states ?? []), ...states] });
+    else items.push({ rank, text: line, kind: 'effect', short: named(line), states, ...more });
+  };
+  // The check adds its signal only with a reason: a note on the card already
+  // says what "found something to look at" points to.
+  const noted = extra.length > 0 && signals.length > 1;
+  for (const id of signals) {
+    if (noted && id === 'package-vetting') continue;
+    const phrase = describeSources([id], raised);
+    const states = [phrase, describeSignal(id), ...wordsFor(id)];
+    if (!control || !isControl(id)) add(rankOf(id), finding(id), isControl(id) ? [...states, ...MENTION_REASONS] : states, id === 'touch-sensitive-path' ? {} : { short: phrase });
+    else {
+      control.forEach((text, i) => add(controlRank + i / 100, text, [...states, ...MENTION_REASONS, shell?.changes ? `change ${shell.changes}` : "can't tell"], i > 0 ? { short: "can't tell if it changes them" } : {}));
+    }
+  }
+  // The package check says more than "installs software", and comes right before it.
+  for (const note of extra) add(CODE - 0.5, note, [note, describeSignal('package-vetting')]);
+  if (items.length === 0) add(0, describeFinding('redacted-signal'), ['matched a safety rule']);
+
+  const first = Math.min(...items.map((f) => f.rank));
+  const wrote = described.wrote ? described.text.lastIndexOf(described.wrote) : -1;
+  // Its redirect goes on its own line.
+  const what = wrote === -1 ? described.text : described.text.slice(0, wrote) + described.text.slice(wrote + described.wrote!.length);
+  // "It wants to", so that it never reads as something the reader is told to do.
+  const wantsTo = (text: string) => phoneLine(flattenCardText(`It ${/^May /.test(text) ? '' : 'wants to '}${text.charAt(0).toLowerCase()}${text.slice(1)}`));
+  const { find } = described;
+  const findTold = find?.some((f) => f.told) ?? false;
+  // Where the two cards word an action differently, this one's is the corrected reading.
+  const known = [actionFact(plain.action), "can't tell"];
+  const tool = /^Use (.+) \(details withheld: /.exec(plain.action)?.[1];
+  if (described.confident && !findTold) add(first + 0.02, wantsTo(what), [...known, ...namesIn(wantsTo(what)).map((name) => runAsKey(name, runAs(what)))], { pinned: true });
+  else if (!described.confident && !shell) add(first + 0.02, exec ? 'I was not given the command' : tool ? `It wants to use ${tool}, I can't tell what for` : "I can't tell what it does", known, { kind: 'general', pinned: true });
+  for (const written of [wrote === -1 || findTold ? null : described.wrote!.slice(' and write to '.length), ...(find ?? []).map((f) => f.writes)]) {
+    // The shell writes it, whoever the step runs as.
+    if (written) add(find ? DELETE - 0.05 : first + 0.03, `It writes to ${written}`, [...factsOf('write'), ...namesIn(written).flatMap((name) => RUN_AS.map((who) => runAsKey(name, who)))], / and write to /.test(plain.action) ? {} : { kind: 'detail', short: undefined });
+  }
+  if (shell && !described.confident) {
+    if (!control && shell.changes) add(first + 0.01, `It changes ${shell.changes}`, [`change ${shell.changes}`]);
+    if (!control && !shell.changes && shell.settings) {
+      add(first + 0.01, `It mentions ${shell.settings}`, []);
+      add(first + 0.011, "I can't tell if it changes them", ["can't tell"], { short: "can't tell if it changes them" });
+    }
+    // A mention of settings says already what cannot be told.
+    if (shell.changes || (!control && !shell.settings)) {
+      const place = shell.place && (!shell.changes || plain.action.includes(`files ${CARD_PLACES[shell.place]}`)) ? shell.place : null;
+      const why = shell.why && plain.action.includes(shell.why) ? `: ${shell.why}` : '';
+      add(0, place ? `I can't tell how it uses files ${CARD_PLACES[place]}` : `I can't tell ${shell.rest}${why}`, ["can't tell"],
+        { kind: 'general', short: place ? `can't tell how it uses files ${CARD_PLACES[place]}` : "has parts I can't read" });
+    }
+  }
+  // The steps the one-line card names are named here too, however sure this card is.
+  if (shell && !(described.confident && plain.confident)) {
+    // Where it goes matters more than the rest of a long list, but not more than a serious signal.
+    const several = new Set(signals.filter(serious).map((id) => (isControl(id) ? 'control' : id))).size > 1;
+    STEP_FINDINGS.forEach(([category, text, said], i) => {
+      if (!shell.found.has(category) || signals.some((id) => speaksFor(id, category, said))) return;
+      add(category === 'network' ? (several ? CODE - 0.6 : -1) : 50 + i, text, factsOf(category), category === 'network' ? { short: 'contacts another machine' } : {});
+    });
+    if (shell.script) {
+      const { language, lines } = shell.script;
+      add(70, `It runs a ${language} script${lines ? ` (${lines} line${lines === 1 ? '' : 's'})` : ''}`, ['script', ...factsOf('script')]);
+    }
+  }
+
+  let told: Ranked[] = items.sort((a, b) => a.rank - b.rank);
+  if (described.confident && !findTold) told = foldRepeats(told, what, wantsTo, described.shown ?? []);
+  if (find) {
+    const says = (f: FindFacts) => [...(plain.action.startsWith('Delete ') ? [actionFact(plain.action)] : []), ...(f.unclear || described.confident ? ["can't tell"] : []),
+      // It looks in another folder than the words say.
+      ...(f.folder ? [] : namesIn(plain.action).map((name) => runAsKey(name, f.who)))];
+    told = withFind(told, find, DELETE - 0.1, says);
+  }
+
+  const id = /^OpenClaw agent "([^"]+)"/.exec(who)?.[1];
+  // `main` is the host's name for its only agent, not a name anyone gave it.
+  const byId = id && id !== 'main' ? `${id.charAt(0).toUpperCase()}${id.slice(1)}` : undefined;
+  const called = (raw: unknown) => safeAgentName(raw, flattenCardText, withholdSecretCardLine);
+  const agent = called(input.agentName) ?? called(byId) ?? 'The agent';
+  const title = phoneTitle({
+    agent,
+    wants: (acts ? 'control a running command' : WANTS[family]) ?? 'use a tool',
+    describable: exec,
+    claim: args.title,
+    flatten: flattenCardText,
+    gate: withholdSecretCardLine,
+  });
+  // Taking jobs off the schedule stops something; it sets nothing up to run.
+  // With an environment of its own the call may run another program by that name.
+  const removed = args.env === undefined && signals.includes('modify-scheduler') && command !== '' && onlyRemovesJobs(command);
+  const outcomes = removed ? signals.map((s) => (s === 'modify-scheduler' ? 'stop-process-or-service' : s)) : signals;
+  const place = who.replace(/^.*? on /, 'On ').replace(SPELLED_BY_HOST, codePointLabel);
+  return phoneCard(title, told.sort((a, b) => a.rank - b.rank), worstCases(outcomes), place, plain.facts);
+}
+
+/** `withoutRepeats` on findings: what a dropped one stated, the action line states. */
+function foldRepeats(items: readonly Ranked[], what: string, line: (what: string) => string, shown: readonly string[]): Ranked[] {
+  const texts = items.map((f) => f.text);
+  const kept = withoutRepeats(texts, what, line, shown);
+  let said = kept.find((t) => !texts.includes(t)) ?? line(what);
+  // A package goes into this project or onto the whole machine: the line says which, or the finding stays.
+  if (texts.includes(LOCAL_INSTALL) && !kept.includes(LOCAL_INSTALL) && !said.startsWith("It wants to install this project's ")) {
+    const placed = said.replace(/^((?:[^"]|"[^"]*")*?) \(([a-z-]+)\)/, '$1 ($2, this project)');
+    if (placed === said) kept.push(LOCAL_INSTALL);
+    said = placed;
+  }
+  const dropped = items.filter((f) => !kept.includes(f.text) && f.text !== line(what));
+  const ranks = dropped.filter((f) => f.text !== ROOT_FINDING).map((f) => f.rank);
+  return items.filter((f) => !dropped.includes(f)).map((f) => (f.text !== line(what) ? f : {
+    ...f, text: said, states: [...(f.states ?? []), ...dropped.flatMap((d) => d.states ?? [])],
+    // It takes the place of the finding it stands for.
+    rank: ranks.length > 0 ? Math.min(...ranks) - 0.01 : f.rank,
+  }));
+}
+
+/** The findings with a deleting `find`'s own lines, beside which the general
+ *  ones are repeats. Only its plain form says all that they do. */
+function withFind(items: readonly Ranked[], finds: readonly FindFacts[], at: number, says: (find: FindFacts) => readonly string[]): Ranked[] {
+  const [find] = finds;
+  const [DELETES, FINDS, FORCED] = ['file-delete', 'recursive-find-delete', 'recursive-force-delete'].map(describeFinding);
+  const covered = find.plain ? [...(find.shown.includes('file-delete') ? [DELETES] : []), ...(find.shown.includes('recursive-find-delete') ? [FINDS] : [])]
+    : finds.some((f) => f.found || f.unclear || f.alsoFinds) ? [] : [FINDS];
+  const states = [...items.filter((f) => f.text === DELETES || f.text === FINDS).flatMap((f) => f.states ?? []), ...factsOf('delete')];
+  const rest = items.filter((f) => !covered.includes(f.text)).map((f): Ranked => (f.text === DELETES || f.text === FINDS ? { ...f, kind: 'general', short: undefined } : f));
+  const lines = finds.flatMap((f, n) => {
+    const { lead, details } = findLines(f, f.who === 'admin' && !(f.plain && items.some((item) => item.text === ROOT_FINDING)), finds.length === 1);
+    const own = (kind: Finding['kind'], more: Partial<Ranked>) => (text: string, i: number): Ranked =>
+      ({ rank: at + n / 10 + i / 100, text, kind, states: [...(more.states ?? []), ...namesIn(text).map((name) => runAsKey(name, f.who))], pinned: more.pinned, short: more.short ?? (n > 0 ? named(text) : undefined) });
+    // Only the first can never lose its line: there may be three.
+    return [...lead.map(own('effect', { states: [...says(f), ...states], pinned: n === 0 })), ...details.map(own('detail', {}))];
+  });
+  return [
+    ...rest, ...lines,
+    ...(find.plain || rest.some((f) => f.text === DELETES || f.text === FORCED) ? [] : [{ rank: at, text: DELETES, kind: 'general' as const, states: [] }]),
+  ];
 }
 
 // ── #815 A: the webhook card is a fixed template ────────────────────────────
@@ -3458,9 +4248,10 @@ function placedClass(kind: CardActionKind, paths: readonly string[]): CardAction
 }
 
 /** The class of the step(s) a confident shell WHAT stands for. The place is
- *  read from every word and redirect of those steps (not URLs). */
+ *  read from the files it is about, or else from every word and redirect of those
+ *  steps (not URLs). */
 function shellActionClass(chosen: Described, members: readonly Step[]): CardActionClass {
-  const words = members.flatMap((s) => [...s.u.args, ...s.seg.reads, ...s.seg.writes]);
+  const words = chosen.files ?? members.flatMap((s) => [...s.u.args, ...s.seg.reads, ...s.seg.writes]);
   return placedClass(chosen.kind ?? CATEGORY_KINDS[chosen.category], words.filter((w) => !/^[a-z][a-z0-9+.-]*:\/\//i.test(w)));
 }
 
@@ -3536,7 +4327,7 @@ export function buildTemplateApprovalCard(input: ApprovalCardInput): ApprovalCar
   let actionClass: CardActionClass = 'tool';
   try {
     // A description with no class (the pre-5.18 public shape) is the generic template.
-    actionClass = describeAction(input).actionClass ?? 'tool';
+    actionClass = describeCall(input).actionClass ?? 'tool';
   } catch {
     /* the generic template */
   }

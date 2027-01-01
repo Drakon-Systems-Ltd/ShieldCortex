@@ -386,6 +386,41 @@ describe('#815 B — single use', () => {
     expect(getRetryRow({ actionId: ACTION }, { home })?.grant?.via).toBe('tty');
   });
 
+  it.each<[string, (grant: Record<string, unknown>) => void]>([
+    ['no digest', (g) => { delete g.exactDigest; delete g.exactDigestVersion; }],
+    ['a digest of another version', (g) => { g.exactDigestVersion = EXACT_CALL_DIGEST_VERSION - 1; }],
+  ])('a tap replaces a live grant with %s, and the exact call spends the new one once', (_what, edit) => {
+    const m = mintOk();
+    expect(grantRetry({ actionId: ACTION }, { isInteractive: true }, { home, now: base + 100 }).ok).toBe(true);
+    const file = fencedStateFile(retryControlPath(home));
+    const state = JSON.parse(readFileSync(file, 'utf8'));
+    edit(state.rows[0].grant);
+    writeFileSync(file, JSON.stringify(state), { mode: 0o600 });
+    const call = { currentSignals: CURRENT, hash: HASH, exactDigest: EXACT, origin: { cwd, tool: 'Bash' } };
+    expect(consumeRetryGrant(call, { home, now: base + 500 })).toBeNull();
+
+    expect(verify(tapFor(m))).toMatchObject({ ok: true, grant: { via: 'tap', exactDigest: EXACT } });
+    expect(consumeRetryGrant(call, { home, now: base + 2_000 })).toMatchObject({ via: 'tap' });
+    expect(consumeRetryGrant(call, { home, now: base + 3_000 })).toBeNull();
+    // The button was used: it gives nothing a second time.
+    expect(verify(tapFor(m), base + 4_000)).toMatchObject({ ok: false, reason: 'nonce-used' });
+  });
+
+  it('a tap leaves a live grant bound to another exact call as it is, and the refusal writes nothing', () => {
+    seedDenial({ actionId: OTHER_ACTION, exactDigest: exactCallDigest('Bash', { command: 'id' }) });
+    expect(grantRetry({ actionId: OTHER_ACTION }, { isInteractive: true }, { home, now: base + 100 }).ok).toBe(true);
+    // The same call is denied again, so the entry's latest denial is the tap's.
+    seedDenial({ now: base + 200 });
+    const m = mint(base + 300);
+    expect(m.ok).toBe(true);
+    if (!m.ok) return;
+    const before = snapshot();
+    const out = verify(tapFor(m));
+    expect(out).toMatchObject({ ok: false, reason: 'grant-refused-unspent' });
+    if (!out.ok) expect(out.message).toMatch(/already authorised and not yet used/);
+    expect(snapshot()).toEqual(before);
+  });
+
   it('a busy retry store refuses the tap and leaves the nonce unspent for a second tap', () => {
     const m = mintOk();
     const lockDir = join(home, '.shieldcortex', 'approvals', 'retry-control.lock');
@@ -1018,7 +1053,7 @@ describe('#815 B — terminal-only is enforced inside the grant transaction', ()
     expect(snapshot()).toEqual(before);
     expect(getRetryRow({ actionId: ACTION }, { home })?.grant).toBeUndefined();
     // The terminal keeps its own authority over the same row.
-    expect(grantRetry({ id: row.id }, { isInteractive: true }, { home, now: base + 300 }).ok).toBe(true);
+    expect(grantRetry({ id: row.id, actionId: ACTION }, { isInteractive: true }, { home, now: base + 300 }).ok).toBe(true);
   });
 });
 
@@ -1047,7 +1082,7 @@ describe('#815 B — tap grants are re-checked against the current verdict when 
 
   it('terminal grants keep their own authority: the current verdict is not read for them', () => {
     const row = getRetryRow({ actionId: ACTION }, { home })!;
-    expect(grantRetry({ id: row.id }, { isInteractive: true }, { home, now: base + 100 }).ok).toBe(true);
+    expect(grantRetry({ id: row.id, actionId: ACTION }, { isInteractive: true }, { home, now: base + 100 }).ok).toBe(true);
     expect(spendWith(['external-egress', 'touch-approval-store'], base + 2_000)).toMatchObject({ via: 'tty' });
   });
 });

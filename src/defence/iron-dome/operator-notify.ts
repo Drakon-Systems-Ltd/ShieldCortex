@@ -103,7 +103,7 @@ export interface OperatorNotification {
    *  (`ConversationThreatNotification`) rather than this one with holes in it.
    *  Excluding it also makes the two a real discriminated union. */
   event: Exclude<OperatorNotificationEvent, 'conversation_threat'>;
-  /** Full sha256 from action-approvals.ts's hashToolCall. The one thing every
+  /** The hash the request is filed under in action-approvals.ts. The one thing every
    *  reply — tap, webhook, or terminal — must be bound to. */
   hash: string;
   shortHash: string;

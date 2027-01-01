@@ -23,7 +23,7 @@ import {
   EXTRACTOR_TO_CATEGORY,
   EXTRACTOR_TO_PURPOSE,
 } from './extract-memorable-segments.mjs';
-import { extractCaptureMemories } from './capture-distill.mjs';
+import { extractCaptureMemories, readDistillSettings } from './capture-distill.mjs';
 import { resolveOpenClawDistillProvider } from './openclaw-distill-auth.mjs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -76,31 +76,24 @@ export async function extractSessionMemoriesWithDistill(conversationText, opts =
   const runtimeEnv = opts.env || process.env;
   const regexExtract = () => extractSessionMemories(conversationText);
 
-  const ocProvider = resolveOpenClawDistillProvider({
+  const settings = readDistillSettings(runtimeEnv, opts.shieldConfig);
+
+  // The key the user set for distill comes before OpenClaw's credentials.
+  const ocProvider = settings.apiKey ? null : resolveOpenClawDistillProvider({
     env: runtimeEnv,
     openclawHome: opts.openclawHome,
     config: opts.openclawConfig,
+    shieldConfig: settings.config,
   });
-
-  const distillEnv = { ...runtimeEnv };
-  if (ocProvider.configured && ocProvider.apiKey) {
-    if (ocProvider.source === 'anthropic') {
-      distillEnv["ANTHROPIC_API_KEY"] = ocProvider.apiKey;
-    } else {
-      distillEnv["OPENAI_API_KEY"] = ocProvider.apiKey;
-      if (ocProvider.baseUrl) distillEnv["OPENAI_BASE_URL"] = ocProvider.baseUrl;
-    }
-    if (ocProvider.model) distillEnv["SHIELDCORTEX_DISTILL_MODEL"] = ocProvider.model;
-    // Prefer OC-resolved creds; skip Hermes chain unless caller re-enabled it.
-    if (distillEnv["SHIELDCORTEX_DISTILL_OAUTH"] === undefined) {
-      distillEnv["SHIELDCORTEX_DISTILL_OAUTH"] = '0';
-    }
-  }
+  // OpenClaw credentials that were found decide, also when none of them fits.
+  const fromOpenClaw = Boolean(ocProvider && (ocProvider.configured || ocProvider.reason));
 
   const capture = await extractCaptureMemories(conversationText, {
     mode: opts.mode,
-    env: distillEnv,
-    config: opts.shieldConfig || {},
+    env: runtimeEnv,
+    config: settings.config,
+    // Key, address, model and format stay together.
+    provider: fromOpenClaw ? ocProvider : undefined,
     regexExtract,
     log,
   });
@@ -115,8 +108,9 @@ export async function extractSessionMemoriesWithDistill(conversationText, opts =
     capture_layer: m.capture_layer || m.captureLayer || (capture.path === 'distill' ? 'L1' : 'L0'),
   }));
 
-  if (ocProvider.configured && capture.path === 'distill') {
-    log('[openclaw-extract] distill via ' + ocProvider.auth + ' model=' + ocProvider.model);
+  if (fromOpenClaw && capture.path === 'distill') {
+    // Only where the key came from: a provider id is the user's own text.
+    log('[openclaw-extract] distill via ' + ocProvider.auth.split(':')[0]);
   }
 
   return { memories, path: capture.path, reason: capture.reason };

@@ -1,6 +1,6 @@
 {
   "name": "shieldcortex",
-  "version": "5.33.0",
+  "version": "5.33.5",
   "description": "Trustworthy memory and security for AI agents. Memory firewall for any host that writes through it; runtime tool gates on Claude Code, OpenClaw, and Hermes.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -150,7 +150,7 @@
     "express": "^5.2.1",
     "safe-regex2": "^5.0.0",
     "semver": "^7.7.0",
-    "ws": "^8.18.0",
+    "ws": "^8.23.4",
     "zod": "^4.6.7"
   },
   "optionalDependencies": {

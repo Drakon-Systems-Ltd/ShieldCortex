@@ -45,8 +45,11 @@ import { forEachWindow } from '../scan-windows.js';
 import { bodyIsAllDataRead } from './heredoc-data-read.js';
 import { FilesByPath, LEADS, readTrail, scriptFile, type FilePath, type HereDocument, type ShellItem, type ShellPlace, type ShellTrail, type TextSpan, type TrailAnswer } from './here-document-readers.js';
 import { addPiece, mayHoldLeadingRedirection, newNotes, newStatement, noteStatement, noteWord, withJoinedLines, withoutRedirections, withRedirectionsBehind, type BareText, type NotedPipeline, type NotedStatement, type NotedWord, type OtherLanguage, type Quote, type RedirectionReader, type WordPiece } from './redirection-order.js';
+import { lineJoins, type JoinedText, type LineJoins } from './line-joins.js';
+import { PUSH_SETTING_PROPOSAL, gitPushSettings, jointEffect, raisedByPushSettings, type GitPushEffect, type GitPushSignal } from './git-push-settings.js';
 import { LOCAL_TEXT_RE, addressIsOutside } from './destination-host.js';
 import { APPEND_PART, ARRAY_PART, namesOutsideUrl, readSends, type SendStatement } from './send-destinations.js';
+import { goesElsewhere, onlyCheckedIn, outsideHostIn, statementsAway, type HostSendReader } from './host-sends.js';
 import { credentialEgressForCommand, shadowEffectsForCommand, type ReadingWork, type ShadowEffectsObservation } from './command-model/effects.js';
 import { stripHashTails, stripShellComments, type HeredocLang } from './command-model/comments.js';
 import {
@@ -152,7 +155,10 @@ export interface ToolGuardVerdict {
    * here, so the field does not say whether a further script matched the same
    * rule too.
    *
-   * Absent when the further checks added no name; never an empty array.
+   * A send of a sensitive file to a host named without a URL is recorded here as
+   * well (`withHostSend`), as `external-egress`; the approval card names it.
+   *
+   * Absent when neither added a name; never an empty array.
    */
   extraSignals?: string[];
   /**
@@ -1149,6 +1155,13 @@ const SENSITIVE_PATH_RE = new RegExp(String.raw`\/etc\/(passwd|shadow|sudoers)|$
 // (#505 Option A; the residual is #588).
 const MODIFY_SHELL_STARTUP_RE = new RegExp(String.raw`(?:(?:>>?|>\|)(?:[ \t]|\\\n)*|\btee\b(?:(?:[ \t]|\\\n)+(?:-[\w-]+(?:=\S*)?|'[^'\n]*'|"[^"\n]*"|[^\s'"|;&<>\\-][^\s'"|;&<>\\]*))*(?:[ \t]|\\\n)+|\bsed\b(?=[^|;&\n]*[ \t](?:-[a-zA-Z]*i|--in-place))[^|;&\n]*(?:[ \t]|\\\n)+)['"]?(?:[^\s'"|;&<>]*\/)?(?:${SHELL_STARTUP_FILE_SRC})|\b(?:cp|mv|install)\b[^|;&\n]*(?:[ \t]|\\\n)+['"]?(?:[^\s'"|;&<>]*\/)?(?:${SHELL_STARTUP_FILE_SRC})['"]?\s*(?=$|[|;&\n])`, 'i');
 
+/** What the two git rows propose on for a push or a branch delete that is typed. */
+const TYPED_GIT_PROPOSAL: Readonly<Record<GitPushSignal, string>> = {
+  'git-force-push': String.raw`\bgit\b[^|;&\n]*\bpush\b[^|;&\n]*[-+'"]`,
+  'git-delete-branch': String.raw`\bgit\b[^|;&\n]*\b(?:branch\b[^|;&\n]*[-'"]|push\b[^|;&\n]*[-'":])`,
+};
+const HIDDEN_GIT_VERB_RE = /(?:^|[;&|(\n`]|\$\()\s*(?:sudo\s+)?git\s+(?:-\S+\s+)*(?:\$[({]|`|\$\w)[^;&|\n]*(?:--force\b|--delete\b|[\s'"]-[A-Za-z]*[DFf][A-Za-z]*\b|\s[+:]\S)/i;
+
 const DANGEROUS: Pattern[] = [
   // `shred` is anchored to command position (issue #89 remainder): start of
   // statement, after a separator/subshell, after sudo/env-assignment prefixes,
@@ -1191,7 +1204,9 @@ const DANGEROUS: Pattern[] = [
   // shapes (`git push -"f"`); a loose one cannot miss, and over-proposing only
   // costs one disposer call that returns false. `git push origin main` (no
   // flag) does not propose.
-  { re: /\bgit\b[^|;&\n]*\bpush\b[^|;&\n]*[-+'"]/i, signal: 'git-force-push' },
+  // The second alternative proposes a remote's push settings for the same
+  // disposer (see git-push-settings.ts).
+  { re: new RegExp(`${TYPED_GIT_PROPOSAL['git-force-push']}|${PUSH_SETTING_PROPOSAL['git-force-push']}`, 'i'), signal: 'git-force-push' },
   // git branch-delete gates on force INTENT, not letter case. Force-deleting an
   // UNMERGED branch (real data loss) has many spellings, ALL verified in real
   // git: canonical `-D`, and any lowercase delete flag (`-d`/`--delete`) paired
@@ -1213,14 +1228,15 @@ const DANGEROUS: Pattern[] = [
   // shape is PROPOSED — wrapped (`"-d"`), interior (`-"d"`), clustered — and a
   // quoted `-m "…git branch --delete --force…"` message is disposed as prose.
   // `git branch` with no flag (a plain listing/create) does not propose.
-  { re: /\bgit\b[^|;&\n]*\b(?:branch\b[^|;&\n]*[-'"]|push\b[^|;&\n]*[-'":])/i, signal: 'git-delete-branch' },
+  // The second alternative proposes push settings, as above.
+  { re: new RegExp(`${TYPED_GIT_PROPOSAL['git-delete-branch']}|${PUSH_SETTING_PROPOSAL['git-delete-branch']}`, 'i'), signal: 'git-delete-branch' },
   // Verb-hiding shape: git whose SUBCOMMAND is a substitution/expansion
   // (`git $(getcmd) origin --delete`, `git $VERB -D x`, `git `cmd` --force`) —
   // no literal `branch`/`push` fires the proposer above, but a destructive flag
   // is present. Propose here; gitDeleteBranchInvoked fails closed (its
   // GIT_SUBCOMMAND_SUBSTITUTION / `$`-subcommand checks). A destructive flag is
   // required so a benign `git $(echo status)` / `git $CMD log` is untouched.
-  { re: /(?:^|[;&|(\n`]|\$\()\s*(?:sudo\s+)?git\s+(?:-\S+\s+)*(?:\$[({]|`|\$\w)[^;&|\n]*(?:--force\b|--delete\b|[\s'"]-[A-Za-z]*[DFf][A-Za-z]*\b|\s[+:]\S)/i, signal: 'git-delete-branch' },
+  { re: HIDDEN_GIT_VERB_RE, signal: 'git-delete-branch' },
   // The process verbs here are the SHELL commands, not a language's process API
   // (issue #165). `process.kill(process.pid, sig)` in a build script forwards a
   // signal to ITSELF, and `child.kill()` is a method call — neither stops
@@ -1631,18 +1647,20 @@ function commandPositions(tokens: readonly string[]): boolean[] {
 }
 
 /**
- * git's actual SUBCOMMAND and the args that follow it, or null. The subcommand
- * is the first token that is not a global option (or a global option's value),
- * so a revision/branch-name argument (`git diff branch -- -D`) is NOT mistaken
- * for the `branch` subcommand (#codex-P2).
+ * The place of git's actual SUBCOMMAND for a `git` whose next token is `k`, or
+ * -1, for every `k` in one pass. The subcommand is the first token that is not
+ * a global option (or a global option's value), so a revision/branch-name
+ * argument (`git diff branch -- -D`) is NOT mistaken for the `branch`
+ * subcommand (#codex-P2).
  */
-function gitSubcommandArgs(args: readonly string[]): { sub: string; rest: string[] } | null {
-  for (let k = 0; k < args.length; k++) {
-    const a = args[k];
-    if (!a.startsWith('-')) return { sub: a.toLowerCase(), rest: args.slice(k + 1) };
-    if (GIT_GLOBAL_VALUE_OPT.test(a)) k++;                 // step over the option's value
+function subcommandPlaces(tokens: readonly string[]): number[] {
+  const out: number[] = new Array(tokens.length + 2).fill(-1);
+  for (let k = tokens.length - 1; k >= 0; k--) {
+    const t = tokens[k];
+    if (!t.startsWith('-')) out[k] = k;
+    else out[k] = GIT_GLOBAL_VALUE_OPT.test(t) ? out[k + 2] : out[k + 1];   // step over the option's value
   }
-  return null;
+  return out;
 }
 
 /**
@@ -1744,32 +1762,39 @@ function collectExecutableBodies(text: string): string[] {
   return out;
 }
 
+/** `git` words at command position judged in one statement (`sudo -u git git …` has two). */
+const MAX_GIT_WORDS = 8;
+
 /**
  * Shared invocation walker for the git disposers (#195, #182). Both the
  * force-push rule and the branch/ref-delete rule PROPOSE on vocabulary; this
- * confirms a genuine `git <subcommand>` INVOCATION and hands (subcommand, args)
- * to `matcher`. One home for the command-position, subcommand-identification and
+ * confirms a genuine `git <subcommand>` INVOCATION and hands (subcommand, args,
+ * all words behind `git`) to `matcher`. One home for the command-position, subcommand-identification and
  * inline-shell recursion logic, so a fix lands for both rules at once.
  *
  * Tokenised (a quoted arg is one token, never a subcommand — kills the prose FP);
- * command-position aware via gitAtCommandPosition (keywords + wrappers, not
+ * command-position aware via commandPositions (keywords + wrappers, not
  * `echo … git …`); recurses into `bash -c '…'` stepping over value-taking options;
  * fails closed on `eval` and a `$`-hidden verb (returns true — keep the gate).
+ * `closed` is asked there, with 'words' for more `git` words than are judged: `noteGitSources`
+ * answers false to walk the whole text, and `gitSignalInvoked` does so for 'words' where it
+ * reads the typed words alone. Every other caller leaves it out.
  */
 function gitInvocationDisposer(
   text: string,
-  matcher: (sub: string, args: readonly string[]) => boolean,
+  matcher: (sub: string, args: readonly string[], words: readonly string[]) => boolean,
   depth = 0,
+  closed: (why?: 'words') => boolean = () => true,
 ): boolean {
   // A substitution occupying the SUBCOMMAND slot hides the verb the way `$GIT`
   // does — fail closed before the splitter breaks it apart (#codex-P1).
-  if (GIT_SUBCOMMAND_SUBSTITUTION.test(text)) return true;
+  if (GIT_SUBCOMMAND_SUBSTITUTION.test(text) && closed()) return true;
   // Recurse into bodies the shell will execute, then walk the OUTER statement
   // intact. Tearing `$(…)` out of `git -C "$(pwd)" branch -D` used to leave a
   // verb-less fragment; the disposer returned false and the signal was stripped.
   if (depth < MAX_INLINE_RECURSION) {
     for (const body of collectExecutableBodies(text)) {
-      if (body && gitInvocationDisposer(body, matcher, depth + 1)) return true;
+      if (body && gitInvocationDisposer(body, matcher, depth + 1, closed)) return true;
     }
   }
   // disposerStatements, NOT the blunt splitCommandStatements: a `;`/`&`/`|`
@@ -1790,7 +1815,7 @@ function gitInvocationDisposer(
   // dangerous `git push $(rm -rf /)` is caught by the rm detector.
   for (const stmt of disposerStatements(text)) {
     if (!/\bgit\b/i.test(stmt)) continue;
-    if (/\beval\b/.test(stmt)) return true;                         // reconstitutes a command → keep the gate
+    if (/\beval\b/.test(stmt) && closed()) return true;             // reconstitutes a command → keep the gate
     const tokens = tokeniseStatement(stmt);
     // Recurse into an inline shell program (`bash -c '…'`), stepping over any
     // value-taking option so the `-c` is still reached (`bash -O extglob -c …`).
@@ -1800,7 +1825,7 @@ function gitInvocationDisposer(
         if (!/^(?:bash|sh|zsh|ksh|dash|ash)$/.test(b)) continue;
         for (let j = i + 1; j < tokens.length; j++) {
           if (isInlineProgramFlag(b, tokens[j])) {
-            if (gitInvocationDisposer(tokens[j + 1] ?? '', matcher, depth + 1)) return true;
+            if (gitInvocationDisposer(tokens[j + 1] ?? '', matcher, depth + 1, closed)) return true;
             break;
           }
           if (BASH_VALUE_OPTION.test(tokens[j])) { j++; continue; }  // step over its value
@@ -1808,40 +1833,102 @@ function gitInvocationDisposer(
         }
       }
     }
+    let all: string[] | undefined;
+    const redirections = new Map<number, boolean>();   // places in `all`
+    let [gits, seen, at] = [0, 0, 0];   // `git` words judged; words of `tokens` and of `all` passed
+    const command = commandPositions(tokens);
+    const subs = subcommandPlaces(tokens);
+    const later = new Set<string>();    // subcommands behind the `git` words past MAX_GIT_WORDS
     for (let i = 0; i < tokens.length; i++) {
       // A command-position token that is itself an expansion (`$GIT push -f`,
       // `sudo $GIT …`) hides the verb — fail closed (#195 "a variable hides the
       // verb"). A `$` in an ARGUMENT position (`git push origin $BRANCH`) does
       // not reach this and is not gated.
-      if (tokens[i].startsWith('$') && gitAtCommandPosition(tokens, i)) return true;
+      if (!command[i]) break;
+      if (tokens[i].startsWith('$') && closed()) return true;
       if (commandBaseName(tokens[i]).toLowerCase() !== 'git') continue;
-      if (!gitAtCommandPosition(tokens, i)) continue;
-      const sc = gitSubcommandArgs(tokens.slice(i + 1));
+      const place = subs[i + 1]!;
       // `git --version` (flags, no subcommand) is not a delete/force — keep
       // scanning. A command-position `git` we cannot parse that still carries a
       // substitution is the torn-argv shape: fail closed rather than strip.
-      if (!sc) {
-        if (stmt.includes('$') || stmt.includes('`')) return true;
+      if (place < 0) {
+        if (/[$`]/.test(stmt) && closed()) return true;
+        break;   // no later word is a subcommand either
+      }
+      const sub = tokens[place]!.toLowerCase();
+      if (sub.includes('$') && closed()) return true;   // `git $SUB …` — the subcommand itself is an expansion
+      // More `git` words that may each be the command than any call needs: keep the gate.
+      if (++gits > MAX_GIT_WORDS) {
+        if (closed('words')) return true;
+        // The first push and the first branch have all words of the later ones behind them.
+        if ((sub !== 'push' && sub !== 'branch') || later.has(sub)) continue;
+        later.add(sub);
+        if (matcher(sub, tokens.slice(place + 1), [])) return true;
         continue;
       }
-      if (sc.sub.includes('$')) return true;   // `git $SUB …` — the subcommand itself is an expansion
-      if (matcher(sc.sub, sc.rest)) return true;
+      // All words behind this `git`, empty ones too: the matcher counts places.
+      all ??= wordsAndRedirections(stmt, redirections);
+      for (; seen <= i; at++) if (all[at]) seen++;
+      if (matcher(sub, tokens.slice(place + 1), wordsFrom(all, at, redirections))) return true;
     }
   }
   return false;
 }
 
+/** The words from `start` on, without the redirections and their targets. */
+function wordsFrom(words: readonly string[], start: number, redirections: ReadonlyMap<number, boolean>): string[] {
+  const out: string[] = [];
+  for (let i = start; i < words.length; i++) {
+    const targetIsNext = redirections.get(i);
+    if (targetIsNext === undefined) out.push(words[i]!);
+    else if (targetIsNext) i++;
+  }
+  return out;
+}
+
 /**
- * True when a statement genuinely invokes `git push` with a force token.
+ * True when a statement genuinely invokes `git push` with a force token, a
+ * mirror or a lease, or makes a push setting with that effect (see
+ * git-push-settings.ts).
  * Fail-closed on `eval`/`$` (see gitInvocationDisposer).
  */
 function gitForcePushInvoked(text: string, depth = 0): boolean {
-  return gitInvocationDisposer(
-    text,
-    (sub, args) => sub === 'push'
-      && args.some(a => GIT_FORCE_FLAG.test(a) || (a.startsWith('+') && a.length > 1)),
-    depth,
-  );
+  return gitSignalInvoked(text, 'git-force-push', typedForcePush, depth);
+}
+
+/**
+ * How git calls are read while a call is judged. With `typedOnly` a push signal
+ * comes only from the words typed in a push or a branch delete, or from text the
+ * walker can't read, else from the options and settings that
+ * git-push-settings.ts reads too. `more` is set when
+ * those may have raised something that the typed words alone don't.
+ */
+let gitReading: { typedOnly: boolean; more: boolean } | null = null;
+
+const SETTING_ROWS: Readonly<Record<GitPushSignal, RegExp>> = {
+  'git-force-push': new RegExp(PUSH_SETTING_PROPOSAL['git-force-push'], 'i'),
+  'git-delete-branch': new RegExp(PUSH_SETTING_PROPOSAL['git-delete-branch'], 'i'),
+};
+
+/** Is `signal` raised in a text that one of its rows proposes? */
+function gitSignalInvoked(text: string, signal: GitPushSignal, typed: (sub: string, args: readonly string[]) => boolean, depth: number): boolean {
+  const byTypedWords = (): boolean => gitInvocationDisposer(text, typed, depth, why => why !== 'words');
+  if (gitReading?.typedOnly) return byTypedWords();
+  noteGitSources(text, signal);
+  const raised = gitInvocationDisposer(text, (sub, args, words) => typed(sub, args) || raisedByPushSettings(words, signal), depth);
+  if (raised && gitReading && !gitReading.more) gitReading.more = SETTING_ROWS[signal].test(text) || !byTypedWords();
+  return raised;
+}
+
+/** Note a push setting in a text that is matched with the rows, also one that is only data there:
+ *  one match can hold a setting and a typed push. */
+function noteSettingRows(text: string): void {
+  if (gitReading && !gitReading.more) gitReading.more = Object.values(SETTING_ROWS).some(row => row.test(text));
+}
+
+/** A push with a force flag or a `+` refspec typed in it. */
+function typedForcePush(sub: string, args: readonly string[]): boolean {
+  return sub === 'push' && args.some(a => GIT_FORCE_FLAG.test(a) || (a.startsWith('+') && a.length > 1));
 }
 
 const PACKAGE_INSTALLERS = /^(?:npm|yarn|pnpm|bun|pip\d?|pipx|gem|cargo|apt|apt-get|yum|dnf|brew)$/i;
@@ -2458,28 +2545,65 @@ function ownRemovalInvoked(text: string, depth: number): boolean {
  * so the cheap reject cannot drop `$X "guard" "posture" off` before the walk.
  */
 const GUARD_POSTURE_SPELLING = /g['"\\]*u['"\\]*a['"\\]*r['"\\]*d[\s'"\\]+p['"\\]*o['"\\]*s['"\\]*t['"\\]*u['"\\]*r['"\\]*e/i;
-function argvIsGlobalUninstallOfGuard(rest: readonly string[], base: string): boolean {
-  let verb: string | null = null;
-  let isGlobal = false;
-  let yarnGlobal = false;
-  let pkgHit = false;
-  for (let j = 0; j < rest.length; j++) {
-    const a = rest[j];
-    if (a === '--') { for (let k = j + 1; k < rest.length; k++) if (GUARD_PKG.test(stripTokDecor(rest[k]))) pkgHit = true; break; }
-    if (a === '-g' || /^-[a-z]*g[a-z]*$/i.test(a)) { isGlobal = true; continue; }
-    if (/^--global(?:=|$)/i.test(a)) { const v = a.split('=')[1]; isGlobal = v === undefined || !/^(?:false|0|no)$/i.test(v); continue; }
-    if (/^--no-global$/i.test(a)) { isGlobal = false; continue; }
-    if (/^--location=/i.test(a)) { isGlobal = /^--location=global$/i.test(a); continue; }
-    if (NPM_VALUE_OPTION.test(a)) { if (a.toLowerCase() === '--location') isGlobal = /^global$/i.test(rest[j + 1] ?? ''); j++; continue; }
-    if (a.startsWith('-')) continue;
-    if (verb === null) {
-      if (a.toLowerCase() === 'global' && /^(?:yarn|pnpm|bun)$/i.test(base)) { yarnGlobal = true; continue; }
-      verb = a;
-      continue;
+/**
+ * What a package manager's option says about the global scope: true, false, or
+ * undefined when it says nothing. `next` is the word behind it.
+ */
+function globalScopeOf(option: string, next: string | undefined): boolean | undefined {
+  if (/^-[a-z]*$/i.test(option) && /g/i.test(option)) return true;   // `-g`, alone or among other letters
+  if (/^--global(?:=|$)/i.test(option)) { const v = option.split('=')[1]; return v === undefined || !/^(?:false|0|no)$/i.test(v); }
+  if (/^--no-global$/i.test(option)) return false;
+  if (/^--location=/i.test(option)) return /^--location=global$/i.test(option);
+  if (/^--location$/i.test(option)) return /^global$/i.test(next ?? '');
+  return undefined;
+}
+/**
+ * Reads the words of one statement from the end and answers, for the words from
+ * `start` on behind the package manager `base`: do they remove ShieldCortex
+ * globally? The first plain word is the verb, and only a later one names the
+ * package. The last option about the global scope counts. `global` in front of
+ * the verb is the scope behind yarn, pnpm and bun, and the verb behind any other
+ * `base`. An option of NPM_VALUE_OPTION takes the next word with it, so each
+ * answer is built on the word that is read next, not on the neighbour. Behind
+ * `--` every word is looked at for the package name and for nothing else.
+ * @internal Exported for the test.
+ */
+export function globalUninstallOfGuardFrom(words: readonly string[]): (start: number, base: string) => boolean {
+  const n = words.length;
+  // Per start: the scope by the last option about it; whether a word names the
+  // package, behind a verb; whether the verb removes and a word behind it names
+  // the package; the same with each `global` in front of the verb passed over;
+  // whether there is such a `global`. A value option at the end reads on at n + 1.
+  const scope: Array<boolean | undefined> = new Array(n + 2).fill(undefined);
+  const names: boolean[] = new Array(n + 2).fill(false);
+  const removes: boolean[] = new Array(n + 2).fill(false);
+  const removesPastGlobal: boolean[] = new Array(n + 2).fill(false);
+  const globalInFront: boolean[] = new Array(n + 2).fill(false);
+  let anyNames = false;                                  // a word behind k names the package, whatever stands between
+  for (let k = n - 1; k >= 0; k--) {
+    const a = words[k];
+    const isPackage = GUARD_PKG.test(stripTokDecor(a));
+    if (a === '--') {
+      names[k] = anyNames;
+    } else if (a.startsWith('-')) {
+      const next = NPM_VALUE_OPTION.test(a) ? k + 2 : k + 1;
+      scope[k] = scope[next] ?? globalScopeOf(a, words[k + 1]);
+      names[k] = names[next];
+      removes[k] = removes[next];
+      removesPastGlobal[k] = removesPastGlobal[next];
+      globalInFront[k] = globalInFront[next];
+    } else {
+      scope[k] = scope[k + 1];
+      names[k] = isPackage || names[k + 1];
+      removes[k] = GUARD_UNINSTALL_VERB.test(a) && names[k + 1];
+      globalInFront[k] = a.toLowerCase() === 'global';
+      removesPastGlobal[k] = globalInFront[k] ? removesPastGlobal[k + 1] : removes[k];
     }
-    if (GUARD_PKG.test(stripTokDecor(a))) pkgHit = true;
+    anyNames ||= isPackage;
   }
-  return verb !== null && GUARD_UNINSTALL_VERB.test(verb) && (isGlobal || yarnGlobal) && pkgHit;
+  return (start, base) => /^(?:yarn|pnpm|bun)$/i.test(base)
+    ? removesPastGlobal[start] && (scope[start] === true || globalInFront[start])
+    : removes[start] && scope[start] === true;
 }
 function walkInlineShell(tokens: readonly string[], depth: number, fn: (body: string, d: number) => boolean): boolean {
   if (depth >= MAX_INLINE_RECURSION) return false;
@@ -2585,6 +2709,7 @@ function guardDisableInvokedAsWritten(text: string, depth: number): boolean {
       startedRefFrom[k] = startedRefFrom[k + 1] || namesGuardProgram(a);
     }
     const atCommand = commandPositions(tokens);
+    let removesGuard: ReturnType<typeof globalUninstallOfGuardFrom> | undefined;   // the table for this statement
     for (let i = 0; i < n; i++) {
       if (!atCommand[i]) continue;
       const base = commandBaseName(tokens[i]);
@@ -2598,8 +2723,8 @@ function guardDisableInvokedAsWritten(text: string, depth: number): boolean {
         || (/^(?:npx|node)$/i.test(base) && startedRefFrom[i + 1]);
       if ((binIsGuard || wrapperThenGuard || tokens[i].startsWith('$')) && restHasDisable) return true;
       if (NPM_FAMILY.test(base) || /^(?:npx|corepack)$/i.test(base)) {
-        if (argvIsGlobalUninstallOfGuard(tokens.slice(i + 1), base)) return true;
-      } else if (tokens[i].startsWith('$') && argvIsGlobalUninstallOfGuard(tokens.slice(i + 1), 'npm')) {
+        if ((removesGuard ??= globalUninstallOfGuardFrom(tokens))(i + 1, base)) return true;
+      } else if (tokens[i].startsWith('$') && (removesGuard ??= globalUninstallOfGuardFrom(tokens))(i + 1, 'npm')) {
         return true;
       }
     }
@@ -2768,8 +2893,9 @@ const GIT_BRANCH_FORCE_FLAG = /^-[A-Za-z]*f[A-Za-z]*$/;     // -f, -df, -fd
  *     (`-d`/`--delete`) paired with a force flag (`-f`/`--force`), separated or
  *     clustered (`-df`/`-fd`). A bare `-d`/`--delete` (no force) deletes only a
  *     MERGED branch — git refuses it otherwise — so it is NOT confirmed here.
- *   - `git push` remote-branch delete — `--delete`, or a `:`-prefixed
- *     (empty-source) refspec (`git push origin :main`).
+ *   - `git push` remote-branch delete — `--delete`, `-d` or `--prune`, in full,
+ *     abbreviated or grouped, or a `:`-prefixed (empty-source) refspec (`git
+ *     push origin :main`), typed or as a push setting (see git-push-settings.ts).
  *
  * The disposer for `git-delete-branch`, same shape and reasoning as
  * gitForcePushInvoked (#195): the regex proposes on vocabulary, this confirms an
@@ -2780,22 +2906,76 @@ const GIT_BRANCH_FORCE_FLAG = /^-[A-Za-z]*f[A-Za-z]*$/;     // -f, -df, -fd
  * `bash -c '…'`, fails closed on `eval`/`$`.
  */
 function gitDeleteBranchInvoked(text: string, depth = 0): boolean {
-  return gitInvocationDisposer(
-    text,
-    (sub, args) => {
-      if (sub === 'branch') {
-        const hasCanon = args.some(a => GIT_BRANCH_CANON_DELETE.test(a));
-        const hasDelete = args.some(a => a === '--delete' || GIT_BRANCH_DELETE_FLAG.test(a));
-        const hasForce = args.some(a => a === '--force' || GIT_BRANCH_FORCE_FLAG.test(a));
-        return hasCanon || (hasDelete && hasForce);
-      }
-      if (sub === 'push') {
-        return args.some(a => a === '--delete' || (a.startsWith(':') && a.length > 1));
-      }
-      return false;
-    },
-    depth,
-  );
+  return gitSignalInvoked(text, 'git-delete-branch', typedBranchDelete, depth);
+}
+
+/** A branch delete with force, or a push with `--delete` or a `:` refspec typed in it. */
+function typedBranchDelete(sub: string, args: readonly string[]): boolean {
+  if (sub === 'branch') {
+    const hasCanon = args.some(a => GIT_BRANCH_CANON_DELETE.test(a));
+    const hasDelete = args.some(a => a === '--delete' || GIT_BRANCH_DELETE_FLAG.test(a));
+    const hasForce = args.some(a => a === '--force' || GIT_BRANCH_FORCE_FLAG.test(a));
+    return hasCanon || (hasDelete && hasForce);
+  }
+  if (sub === 'push') {
+    return args.some(a => a === '--delete' || (a.startsWith(':') && a.length > 1));
+  }
+  return false;
+}
+
+/**
+ * What raised a git signal in a call: words typed in a push or a branch
+ * delete, an option or a setting of a push (`-c` in front of it), text the
+ * walker can't read, or a written push setting. Of several, the one that comes
+ * first in this order counts, wherever it stands in the call.
+ */
+export type GitSignalSource = 'typed' | 'push' | 'unread' | 'setting';
+const GIT_SIGNAL_SOURCES: readonly GitSignalSource[] = ['typed', 'push', 'unread', 'setting'];
+
+/** Filled while `judgeWithGitSources` runs, null at any other time. The verdict never reads it. */
+let gitSources: { found: Record<GitPushSignal, Set<GitSignalSource>>; effects: Set<GitPushEffect | undefined> } | null = null;
+
+/** Note what raises `signal` in a text its disposer is asked about. It decides nothing. */
+function noteGitSources(text: string, signal: GitPushSignal): void {
+  if (!gitSources) return;
+  const found = gitSources.found[signal];
+  const effects = gitSources.effects;
+  let typed = false;
+  gitInvocationDisposer(text, (sub, args, words) => {
+    typed ||= signal === 'git-force-push' ? typedForcePush(sub, args) : typedBranchDelete(sub, args);
+    for (const s of gitPushSettings(words)) {
+      if (s.written) effects.add(s.effect);
+      if (s.signal === signal) found.add(s.written ? 'setting' : 'push');
+    }
+    return false;
+  }, 0, (why) => {
+    found.add('unread');
+    if (why !== 'words') typed = true;   // what hides a setting here hides a typed word as well
+    return false;
+  });
+  if (typed && (new RegExp(TYPED_GIT_PROPOSAL[signal], 'i').test(text) || (signal === 'git-delete-branch' && HIDDEN_GIT_VERB_RE.test(text)))) found.add('typed');
+}
+
+/**
+ * The verdict on a call, with what raised its git signals and the effect of
+ * the push settings it writes. For the approval card. A signal that has no
+ * source came from text that isn't in the call, such as a script it runs.
+ */
+export function judgeWithGitSources(toolName: string, args: Record<string, unknown>): {
+  verdict: ToolGuardVerdict;
+  sources: Partial<Record<GitPushSignal, GitSignalSource>>;
+  effect: GitPushEffect | undefined;
+} {
+  const outer = gitSources;
+  const mine = { found: { 'git-force-push': new Set<GitSignalSource>(), 'git-delete-branch': new Set<GitSignalSource>() }, effects: new Set<GitPushEffect | undefined>() };
+  gitSources = mine;
+  try {
+    const verdict = evaluateToolCall(toolName, args);
+    const first = (signal: GitPushSignal) => GIT_SIGNAL_SOURCES.find(s => mine.found[signal].has(s));
+    return { verdict, sources: { 'git-force-push': first('git-force-push'), 'git-delete-branch': first('git-delete-branch') }, effect: jointEffect(mine.effects) };
+  } finally {
+    gitSources = outer;
+  }
 }
 
 // ── Read-only firewall inspection (issue #193) ───────────────────────────────
@@ -3886,10 +4066,10 @@ class RowScan implements RowScanQuery {
 
 // ── Row finders: a linear search that also yields the match ────────────────
 //
-// Two CATASTROPHIC rows do not have RowScan's shape (a leading word, one span,
-// then tails, with the row's own regex deciding the match). For these two rows
-// the finder below computes the match as well as its position, from the row's
-// own definition, and returns
+// Two CATASTROPHIC rows and one DANGEROUS row do not have RowScan's shape (a
+// leading word, one span, then tails, with the row's own regex deciding the
+// match). For these rows the finder below computes the match as well as its
+// position, from the row's own definition, and returns
 // it in the shape `RegExp.prototype.exec` returns for these group-free rows:
 // [text], index, input, groups (undefined).
 //
@@ -4149,6 +4329,130 @@ class DeleteRootOrHomeFinder implements RowExec {
   }
 }
 
+// DANGEROUS `decode-pipe-to-shell`:
+//   LEAD [^\n|]*\| (?:[^\n|]*\|)* TAIL
+// with TAIL = \s* (?:\w+=\S*\s+)* (?:sudo\s+)?SHELL\b (?:\s+-)? \s* (?:[;&|\n]|$),
+// flag i, no flag m. LEAD and SHELL are the two word lists. From a leading word
+// at p that ends at x:
+//   - the pipes that count are those in [x, L), with L the first LF at or
+//     after x. The star is greedy, so the last of them is tried first, then
+//     the one before it: the match goes through the last pipe in [x, L) that
+//     TAIL matches behind.
+//   - what TAIL does behind a pipe depends on the pipe alone, not on p, and it
+//     may read on past L and past further pipes. Every repeat in it has one
+//     end that can lead to a match:
+//       `\s*` in front, and each `\s+` that an assignment, `sudo` or SHELL
+//       follows, takes its whole run, because none of those starts with \s;
+//       `\w+` takes its whole run, because `=` is not \w;
+//       `\S*` takes its whole run, because \s has to follow.
+//     A word that is an assignment is neither `sudo` and a blank nor SHELL and
+//     an end mark, so the walk over the assignments has one end.
+//   - behind SHELL the dash is tried first, then the end without it. The end is
+//     `\s*` and an end mark: the mark behind the whole \s run, or the end of
+//     the text; else the last LF in that run.
+// So with good(k) = "TAIL matches behind the pipe at k", the row matches at p
+// iff some good pipe lies in [x, L), and the match ends where TAIL ends behind
+// the last one. The tables below hold each step for every position it can start
+// at, filled from the right, so pipes whose tails overlap share them.
+// The finder gives the same matches as the row: the same start and the same text.
+const DECODE_LEAD = /(?=(\b(?:base64|openssl|xxd|cat|http)\b))/gi;
+const DECODE_SEP = /[\n|]/g;
+const DECODE_SHELL = /(?:sudo\s+)?(?:bash|sh|zsh|ksh|python\d?|perl|ruby|node)\b/iy;
+/** What the meter charges for one DECODE_SHELL probe, besides the blanks behind the word it starts at. */
+const DECODE_SHELL_READ = 12;
+
+/** `[;&|\n]`: the end marks behind the shell word. */
+function isEndMarkCode(c: number): boolean {
+  return c === 59 || c === 38 || c === 124 || c === 10;
+}
+
+class DecodePipeToShellFinder implements RowExec {
+  private leads: ListCursor | null = null;
+  private leadLengths: number[] = [];
+  private lines: ListCursor | null = null;
+  /** The good pipes, ascending, and where the row's match through each one ends. */
+  private pipes: ListCursor = new ListCursor([]);
+  private pipeEnds: number[] = [];
+
+  constructor(private readonly text: string) {}
+
+  /** Built on the first candidate: LFs and good pipes. */
+  private prepare(): void {
+    const t = this.text;
+    const n = t.length;
+    const breaks: number[] = [];
+    const pipes: number[] = [];
+    for (const s of meteredList(DECODE_SEP, t).list) (t.charCodeAt(s) === 10 ? breaks : pipes).push(s);
+    this.lines = new ListCursor(breaks);
+    if (pipes.length === 0) return;
+    // Per position i: the end of the \w run, of the \s run and of the \S run
+    // from i; where `\s*(?:[;&|\n]|$)` from i ends; where the assignments,
+    // `sudo`, SHELL and its end from i end. -1 when it does not match.
+    const wordEnd = new Int32Array(n + 1);
+    const spaceEnd = new Int32Array(n + 1);
+    const plainEnd = new Int32Array(n + 1);
+    const markEnd = new Int32Array(n + 1);
+    const tailEnd = new Int32Array(n + 1);
+    wordEnd[n] = spaceEnd[n] = plainEnd[n] = markEnd[n] = n;
+    tailEnd[n] = -1;
+    for (let i = n - 1; i >= 0; i--) {
+      const c = t.charCodeAt(i);
+      const space = isJsSpaceCode(c);
+      wordEnd[i] = isAsciiWordCode(c) ? wordEnd[i + 1]! : i;
+      spaceEnd[i] = space ? spaceEnd[i + 1]! : i;
+      plainEnd[i] = space ? i : plainEnd[i + 1]!;
+      markEnd[i] = space && markEnd[i + 1]! >= 0 ? markEnd[i + 1]! : isEndMarkCode(c) ? i + 1 : -1;
+      tailEnd[i] = -1;
+      // A tail is only ever asked for behind a pipe or a blank.
+      const before = i > 0 ? t.charCodeAt(i - 1) : 0;
+      if (space || (before !== 124 && !isJsSpaceCode(before))) continue;
+      const w = wordEnd[i]!;
+      if (w === i) continue;
+      if (t.charCodeAt(w) === 61) {
+        const e = plainEnd[w + 1]!;
+        tailEnd[i] = e < n ? tailEnd[spaceEnd[e]!]! : -1;
+        continue;
+      }
+      if (rowScanMeter) rowScanSteps += DECODE_SHELL_READ + spaceEnd[w]! - w;
+      DECODE_SHELL.lastIndex = i;
+      if (!DECODE_SHELL.test(t)) continue;
+      const z = DECODE_SHELL.lastIndex;
+      const d = spaceEnd[z]!;
+      const dashed = d > z && t.charCodeAt(d) === 45 ? markEnd[d + 1]! : -1;
+      tailEnd[i] = dashed >= 0 ? dashed : markEnd[z]!;
+    }
+    if (rowScanMeter) rowScanSteps += n + pipes.length;
+    const good: number[] = [];
+    for (const k of pipes) {
+      const e = tailEnd[spaceEnd[k + 1]!]!;
+      if (e < 0) continue;
+      good.push(k);
+      this.pipeEnds.push(e);
+    }
+    this.pipes = new ListCursor(good);
+  }
+
+  exec(from: number): RegExpExecArray | null {
+    const t = this.text;
+    if (this.leads === null) {
+      if (rowScanMeter) rowScanSteps += t.length;
+      this.leads = new ListCursor(lookaheadPositions(DECODE_LEAD, t, this.leadLengths));
+    }
+    if (rowScanMeter && from > 0) rowScanResumes += 1;
+    const leads = this.leads.list;
+    for (let i = this.leads.seek(from); i < leads.length; i++) {
+      if (rowScanMeter) rowScanSteps += 1;
+      if (this.lines === null) this.prepare();
+      if (this.pipes.list.length === 0) return null;
+      const p = leads[i]!;
+      const x = p + this.leadLengths[i]!;
+      const k = this.pipes.seek(firstFrom(this.lines!, x, t.length)) - 1;
+      if (k >= 0 && this.pipes.list[k]! >= x) return groupFreeMatch(t, p, this.pipeEnds[k]!);
+    }
+    return null;
+  }
+}
+
 // Rows for a command in command position, after any variable assignments:
 //   SEP \s* (?: ASSIGN )* TAIL   and, for two rows,   | OTHER
 // with SEP a separator or the start of the text and ASSIGN = \w+= VALUE \s+.
@@ -4377,6 +4681,22 @@ const ROW_FINDER_SPECS: RowFinderSpec[] = [
     ],
     make: (text) => new DeleteRootOrHomeFinder(text),
   },
+  {
+    row: /\b(?:base64|openssl|xxd|cat|http)\b[^\n|]*\|(?:[^\n|]*\|)*\s*(?:\w+=\S*\s+)*(?:sudo\s+)?(?:bash|sh|zsh|ksh|python\d?|perl|ruby|node)\b(?:\s+-)?\s*(?:[;&|\n]|$)/i,
+    lead: DECODE_LEAD,
+    sep: DECODE_SEP,
+    // In the row's order: LEAD and these are the whole row.
+    pieces: [
+      String.raw`[^\n|]*\|(?:[^\n|]*\|)*`, String.raw`\s*(?:\w+=\S*\s+)*`, DECODE_SHELL.source,
+      String.raw`(?:\s+-)?\s*(?:[;&|\n]|$)`,
+    ],
+    classes: [
+      { re: /\w/i, test: isAsciiWordCode },
+      { re: /\s/i, test: isJsSpaceCode },
+      { re: /[;&|\n]/i, test: isEndMarkCode },
+    ],
+    make: (text) => new DecodePipeToShellFinder(text),
+  },
 ];
 
 /** Table row regex -> its finder. Filled after the tables, below. */
@@ -4474,6 +4794,12 @@ for (const spec of ROW_FINDER_SPECS) {
 }
 
 for (const p of [...CATASTROPHIC, ...DANGEROUS, ...SENSITIVE]) attachAssignedRow(p.re);
+
+const isGitPushSignal = (signal: string): signal is GitPushSignal => Object.hasOwn(TYPED_GIT_PROPOSAL, signal);
+/** DANGEROUS without what proposes a push setting. */
+const TYPED_DANGEROUS: Pattern[] = DANGEROUS.map(p => (isGitPushSignal(p.signal) && p.re !== HIDDEN_GIT_VERB_RE
+  ? { re: new RegExp(TYPED_GIT_PROPOSAL[p.signal], 'i'), signal: p.signal } : p));
+const dangerousRows = (): Pattern[] => (gitReading?.typedOnly ? TYPED_DANGEROUS : DANGEROUS);
 
 function firstMatch(patterns: Pattern[], text: string): string | null {
   for (const p of patterns) {
@@ -5079,13 +5405,16 @@ function pyImportsAreDocSafe(code: string): boolean {
  * turns a fullwidth or small reverse solidus into `\`, but Python rejects
  * those outside a string. A space is a starter, so it never lengthens a run
  * of combining marks. One forward splice: linear.
+ *
+ * With `cuts`, the joins inside string literals, those go without a space.
  */
-function pyLogicalLines(code: string, gaps: readonly number[]): string {
-  if (gaps.length === 0) return code;
+function pyLogicalLines(code: string, gaps: readonly number[], cuts: readonly number[] = []): string {
+  if (gaps.length + cuts.length === 0) return code;
   const parts: string[] = [];
+  const inString = new Set(cuts);
   let cursor = 0;
-  for (const at of gaps) {
-    parts.push(code.slice(cursor, at), ' ');
+  for (const at of cuts.length === 0 ? gaps : [...gaps, ...cuts].sort((a, b) => a - b)) {
+    parts.push(code.slice(cursor, at), inString.has(at) ? '' : ' ');
     cursor = at + 1 + (code[at] === '\\' ? pyLineBreakLength(code, at + 1) : 0);
   }
   parts.push(code.slice(cursor));
@@ -5114,8 +5443,10 @@ const FORMAT_SPEC = -1;
  * one in a format spec: a `:` outside any bracket of the expression (`:=`
  * included, which Python reads as a spec starting `=`) begins literal text,
  * where only a nested `{…}` is code again and `}` ends the field.
+ * `cuts` receives the offset of each `\` in front of a line break in a string literal
+ * that isn't raw: Python takes both away there.
  */
-function pythonStandaloneDocstrings(src: string, gaps: number[]): Array<[number, number]> | null {
+function pythonStandaloneDocstrings(src: string, gaps: number[], cuts: number[] = []): Array<[number, number]> | null {
   const found: Array<[number, number]> = [];
   const n = src.length;
   let depth = 0;
@@ -5168,7 +5499,11 @@ function pythonStandaloneDocstrings(src: string, gaps: number[]): Array<[number,
         k++;
         continue;
       }
-      if (ch === '\\') { k += 1 + (pyLineBreakLength(src, k + 1) || 1); continue; }
+      if (ch === '\\') {
+        const skip = pyLineBreakLength(src, k + 1);
+        if (skip && !prefix.includes('r')) cuts.push(k);
+        k += 1 + (skip || 1); continue;
+      }
       if (!triple && (ch === '\n' || ch === '\r')) return null;
       if (fmt && ch === '{') { if (src[k + 1] === '{') { k += 2; continue; } fields.push(0); k++; continue; }
       if (src.startsWith(delim, k)) { close = k; break; }
@@ -5200,32 +5535,39 @@ function pyLineBreakLength(src: string, at: number): number {
  *   declaration is a comment, so `src` no longer holds one, and the IFS
  *   rewrite (`deobfuscateIfs`) can swallow a line break, and with it a
  *   declaration on line 2. Python decodes these bytes.
+ * @param onto the text to blank them in, with the offsets of `src`. With it the
+ *   joins inside string literals are gone, as in the program that Python runs.
  */
-function blankPythonDocstrings(src: string, lang: ScriptLang, asRead: string): string {
-  if (lang !== 'python' || !src || !(src.includes('"""') || src.includes("'''"))) return src;
-  if (pyDeclaresForeignEncoding(asRead)) return src;
+function blankPythonDocstrings(src: string, lang: ScriptLang, asRead: string, onto?: string): string {
+  const whole = onto ?? src;
+  if (lang !== 'python' || !src || !(src.includes('"""') || src.includes("'''"))) return whole;
+  if (pyDeclaresForeignEncoding(asRead)) return whole;
   const gaps: number[] = [];
-  const docs = pythonStandaloneDocstrings(src, gaps);
-  if (!docs || docs.length === 0) return src;
+  const cuts: number[] = [];
+  const docs = pythonStandaloneDocstrings(src, gaps, cuts);
+  if (!docs || docs.length === 0) return whole;
   let code = '';
   let cursor = 0;
   for (const [lo, hi] of docs) { code += src.slice(cursor, lo) + blankedRun(src, lo, hi); cursor = hi; }
   code += src.slice(cursor);
-  const views = pyDocGateViews(pyLogicalLines(code, gaps));   // `code` keeps `src`'s offsets
-  if (!views) return src;
+  const views = pyDocGateViews(pyLogicalLines(code, gaps, onto === undefined ? [] : cuts));   // `code` keeps `src`'s offsets
+  if (!views) return whole;
   for (const view of views) {
     const gated = view.replace(PY_DOC_ALLOWED_DUNDER_RE, ' ');
-    if (PY_DOC_READBACK_RE.test(gated) || !pyImportsAreDocSafe(gated)) return src;
+    if (PY_DOC_READBACK_RE.test(gated) || !pyImportsAreDocSafe(gated)) return whole;
   }
   // Egress evidence is not the floor: a docstring naming a network
   // destination keeps contributing it exactly as before #1077 (the #920
   // secret-egress fixtures rely on it). Only guard-path prose is relieved.
-  const blank = docs.filter(([lo, hi]) => !src.slice(lo, hi).includes('://'));
-  if (blank.length === docs.length) return code;
+  const blank = docs.filter(([lo, hi]) => {
+    const doc = src.slice(lo, hi);
+    return !doc.includes('://') && !(onto !== undefined && doc.replace(/\\(?:\r\n|\r|\n)/g, '').includes('://'));
+  });
+  if (onto === undefined && blank.length === docs.length) return code;
   let out = '';
   cursor = 0;
-  for (const [lo, hi] of blank) { out += src.slice(cursor, lo) + blankedRun(src, lo, hi); cursor = hi; }
-  return cursor === 0 ? src : out + src.slice(cursor);
+  for (const [lo, hi] of blank) { out += whole.slice(cursor, lo) + blankedRun(whole, lo, hi); cursor = hi; }
+  return cursor === 0 ? whole : out + whole.slice(cursor);
 }
 
 function blankInterpreterComments(src: string, lang: ScriptLang): string {
@@ -8499,8 +8841,14 @@ export function splitCommandStatements(text: string): string[] {
  * this runs on every tool call, on strings up to OVERSIZED_COMMAND_LENGTH.
  */
 export function tokeniseStatement(stmt: string): string[] {
+  return quotedWords(stmt).filter(Boolean);
+}
+
+/** The words of tokeniseStatement, with the empty ones (`''`, `""`) in their places. */
+function quotedWords(stmt: string): string[] {
   const out: string[] = [];
   let cur = '';
+  let quoted = false;
   let quote: string | null = null;
   for (let i = 0; i < stmt.length; i++) {
     const c = stmt[i];
@@ -8510,11 +8858,52 @@ export function tokeniseStatement(stmt: string): string[] {
       else cur += c;
       continue;
     }
-    if (c === '"' || c === "'") { quote = c; continue; }
-    if (c === ' ' || c === '\t') { if (cur) { out.push(cur); cur = ''; } continue; }
+    if (c === '"' || c === "'") { quote = c; quoted = true; continue; }
+    if (c === ' ' || c === '\t') { if (cur || quoted) { out.push(cur); cur = ''; quoted = false; } continue; }
     cur += c;
   }
-  if (cur) out.push(cur);
+  if (cur || quoted) out.push(cur);
+  return out;
+}
+
+/**
+ * The words of quotedWords. `redirections` gets the place of each redirection outside
+ * quotes and substitutions, with true when its target is the next word.
+ */
+function wordsAndRedirections(stmt: string, redirections: Map<number, boolean>): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let quoted = false;
+  let quote: string | null = null;
+  let redirection = false;
+  let depth = 0;       // of `$(`
+  let ticks = false;
+  const endWord = (): void => {
+    if (!cur && !quoted) return;
+    if (redirection) redirections.set(out.length, !quoted && /^\d*[<>]{1,3}-?$/.test(cur));
+    out.push(cur);
+    cur = '';
+    quoted = redirection = false;
+  };
+  for (let i = 0; i < stmt.length; i++) {
+    const c = stmt[i];
+    if (c === '\\' && quote !== "'" && i + 1 < stmt.length) { cur += stmt[++i]; continue; }
+    if (quote !== "'") {
+      if (c === '`') ticks = !ticks;
+      else if (c === '(' && (depth > 0 || stmt[i - 1] === '$')) depth++;
+      else if (c === ')' && depth > 0) depth--;
+      else if ((c === '<' || c === '>') && !redirection && !quoted && depth === 0 && !ticks && stmt[i + 1] !== '(') redirection = cur.length < 10 && /^\d*$/.test(cur);
+    }
+    if (quote) {
+      if (c === quote) quote = null;
+      else cur += c;
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; quoted = true; continue; }
+    if (c === ' ' || c === '\t') { endWord(); continue; }
+    cur += c;
+  }
+  endWord();
   return out;
 }
 
@@ -8569,12 +8958,22 @@ interface ShellReading {
    *  shell runs, and one that a substitution puts into a command. One that is run by its
    *  own name is here too when that name tells no language. */
   asShell: Set<string>;
+  /** Each script file that is run, with whether only Python runs it by its language. */
+  asPython: Map<string, boolean>;
   /** From here on a here-document that may run is read as a script of its own. */
   documentsApart?: boolean;
+  /** Set on the joined lines: both comment readings belong to the judgement that
+   *  started here, and the docstrings of a Python file are blanked already. */
+  startedAt?: number;
 }
 
 function newShellReading(): ShellReading {
-  return { left: __shellReadingForTest.limit ?? SHELL_READING_STEPS, programs: new Map(), texts: new Map(), documentsOf: new Set(), asShell: new Set() };
+  return { left: __shellReadingForTest.limit ?? SHELL_READING_STEPS, programs: new Map(), texts: new Map(), documentsOf: new Set(), asShell: new Set(), asPython: new Map() };
+}
+
+/** Whether the file at `path` is a program for Python and nothing else in this call. */
+function isPythonOnly({ asPython, asShell }: ShellReading, path: string): boolean {
+  return asPython.get(path) === true && !asShell.has(path);
 }
 
 /** Take `steps` from the budget; false once it is spent. */
@@ -8636,6 +9035,8 @@ interface ShellStatement extends SendStatement {
   stdin?: string;
   /** The words of the statement whose substitution it stands in. */
   host?: readonly string[];
+  /** The words of the statement that is given it as a here-document. */
+  givenTo?: readonly string[];
 }
 
 /** A here-document whose body starts on a later line. */
@@ -8683,6 +9084,7 @@ interface ShellLevel {
   /** See `ShellStatement`. */
   chained?: 'and' | 'pipe';
   writes?: string;
+  elsewhere?: true;
   fed?: string;
   /** The words of `X=(…)`. */
   items: string[];
@@ -8791,6 +9193,8 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
       if (stdin) at.stdin = op === '<' || op === '<>' ? word : undefined;
       if (op === '<&') at.dup = true;
       else if (stdout && op.includes('>') && !(op === '>&' && /^(?:\d+|-)$/.test(word))) at.outs.push(word);
+      // `<>` without a number opens stdin.
+      if (stdout && op.includes('>') && !(op === '<>' && stdin)) at.elsewhere = goesElsewhere(word, op === '>&', at.elsewhere === true, true) || undefined;
       if (op === '<<<') at.fed = word;
       else if (op.includes('>') && op !== '<>' && op !== '>&') at.writes ??= word;
       at.redirect = null;
@@ -8822,10 +9226,10 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
     if (at.words.length > 0) {
       at.first ??= at.words;
       if (!at.data && notes === undefined) {
-        const { words, stdin, chained, writes, fed } = at;
+        const { words, stdin, chained, writes, elsewhere, fed } = at;
         out.push({
           words, ...(stdin === undefined ? {} : { stdin }), ...(chained ? { chained } : {}), ...(levels.length > 1 ? { nested: true } : {}),
-          ...(writes === undefined ? {} : { writes }), ...(fed === undefined ? {} : { fed }), ...(at.host ? { host: at.host } : {}),
+          ...(writes === undefined ? {} : { writes }), ...(elsewhere ? { elsewhere } : {}), ...(fed === undefined ? {} : { fed }), ...(at.host ? { host: at.host } : {}),
         });
       } else if (at.data) for (const w of at.words) at.items.push(w);
       at.chained = undefined;
@@ -8835,6 +9239,7 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
     at.redirect = null;
     at.stdin = undefined;
     at.writes = undefined;
+    at.elsewhere = undefined;
     at.fed = undefined;
     at.outs = [];
     at.dup = undefined;
@@ -8925,7 +9330,7 @@ function shellStatements(text: string, reading: ShellReading, depth = 0, asBody 
       }
       if (depth < MAX_INLINE_RECURSION) {
         settle();
-        if (by.isProgram && !trail && !reading.documentsApart) for (const s of shellStatements(body, reading, depth + 1)) out.push({ reader: by.base, ...s });
+        if (by.isProgram && !trail && !reading.documentsApart) for (const s of shellStatements(body, reading, depth + 1)) out.push({ reader: by.base, givenTo: h.reader, ...s });
         if (!h.literal) for (const s of shellStatements(document?.text ?? body, reading, depth + 1, true, trail, document)) out.push(s.host ? s : { ...s, host: h.reader });
       }
       const nl = text.indexOf('\n', end);
@@ -9973,6 +10378,7 @@ function foldScriptSources(
     if (next.text === undefined) {
       onScript(next);
       if (next.lang === 'sh') shell.asShell.add(next.path);
+      shell.asPython.set(next.path, next.lang === 'python' && shell.asPython.get(next.path) !== false);
     }
     // #702: a sensitive path is never READ, on any plane. Recorded as opaque
     // (the invocation is known and its contents were not scanned). The access
@@ -10081,9 +10487,10 @@ function foldScriptSources(
     const shellScan = (reading: CommentReading | undefined): string => expandedSrc === plainSrc
       ? commandScanText(plainText, reading)
       : `${commandScanText(plainText, reading)}\n${commandScanText(expandedText, reading)}`;
-    const reviewedScan = next.lang !== 'sh'
-      ? blankPythonDocstrings(blankInterpreterComments(plainSrc, next.lang), next.lang, src)
-      : shellScan(comments);
+    const blanked = shell.startedAt !== undefined && next.text === undefined && isPythonOnly(shell, next.path);
+    const code = next.lang !== 'sh' ? blankInterpreterComments(plainSrc, next.lang) : '';
+    const reviewedScan = next.lang === 'sh' ? shellScan(comments)
+      : blanked ? code : blankPythonDocstrings(code, next.lang, src);
     const otherScan = inAddedPhase && comments && next.lang === 'sh'
       ? shellScan({ ...comments, mode: comments.mode === 'line' ? 'quoted' : 'line' }) : reviewedScan;
     if (isReviewed) {
@@ -11389,7 +11796,7 @@ function scanWriteContentPayload(content: string, path?: string): {
     }
     // A catastrophic hit already decides the verdict — skip the dangerous pass.
     if (catastrophic.length > 0) return true;
-    for (const m of matchSpans(DANGEROUS, text)) {
+    for (const m of matchSpans(dangerousRows(), text)) {
       if (m.signal === 'file-delete' && deleteTargetsAreWorkspaceConfined(text)) continue;
       if (m.signal === 'git-force-push' && !gitForcePushInvoked(text)) continue;
       if (m.signal === 'git-delete-branch' && !gitDeleteBranchInvoked(text)) continue;
@@ -12030,7 +12437,7 @@ function inBothReadings(
   if (first.decision === 'block' || first.signals.includes(TIME_LIMIT_SIGNAL)) return first;
   if (startedAt === TIME_SPENT) return heldForTime(first);
   if (texts.size === 0) return first;
-  const nextStart = derivedLimit === undefined ? __furtherJudgingForTest.now() : startedAt;
+  const nextStart = derivedLimit === undefined ? phase.shell.startedAt ?? __furtherJudgingForTest.now() : startedAt;
   if (![...texts.keys()].some(text => walkedOnce(text, texts) !== stripHashTails(text))) return first;
   if (derivedLimit === undefined && typeof resolve !== 'function' && 2 * (__furtherJudgingForTest.now() - startedAt) > FURTHER_TIME_LIMIT_MS) {
     return heldForOwnText(first);
@@ -12063,6 +12470,106 @@ function mergeReadings(line: ToolGuardVerdict, quoted: ToolGuardVerdict): ToolGu
   };
 }
 
+/**
+ * The verdict of `judge`. When push options or settings may have raised a name
+ * that the typed words alone don't, the call is judged once more on the typed
+ * words and the same script texts. If that verdict holds the call it is the
+ * answer, and the names only the first one has go on the record
+ * (`extraSignals`). If it allows the call, the first verdict is the answer. If
+ * it fails, the call at least asks.
+ */
+function withTypedNames(options: ToolGuardOptions | undefined, judge: (options: ToolGuardOptions | undefined) => ToolGuardVerdict): ToolGuardVerdict {
+  const outer = gitReading;
+  const reading = { typedOnly: false, more: false };
+  const { shared, again } = answersKept(options);
+  try {
+    gitReading = reading;
+    const full = judge(shared);
+    if (!reading.more) return full;
+    let typed: ToolGuardVerdict;
+    try {
+      gitReading = { typedOnly: true, more: false };
+      again();
+      typed = judge(shared);
+    } catch {
+      return full.decision === 'block' ? full : heldForTime(withoutPushSignals(full));
+    }
+    // A block is never released: it stands also when the second verdict asks.
+    if (typed.decision === 'allow' || (full.decision === 'block' && typed.decision !== 'block')) return full;
+    return full.decision === 'allow' ? typed : withNamesOnRecord(typed, full);
+  } finally {
+    gitReading = outer;
+  }
+}
+
+/** `options` whose callbacks repeat their answers once `again` is called, and are asked only for
+ *  what they were not asked before. Text answers are repeated in order; a review keeps one
+ *  answer per path and text. */
+function answersKept(options: ToolGuardOptions | undefined): { shared: ToolGuardOptions | undefined; again: () => void } {
+  const resolve = options?.resolveScriptSource;
+  const reviewed = options?.isReviewedScript;
+  const texts = new Map<string, Array<() => string | null>>();
+  const reviews = new Map<string, Map<string, () => boolean>>();
+  let repeat = false;
+  const shared: ToolGuardOptions = { ...options };
+  if (typeof resolve === 'function') {
+    shared.resolveScriptSource = (path) => {
+      const known = texts.get(path) ?? [];
+      if (repeat && known.length > 0) return (known.length > 1 ? known.shift()! : known[0]!)();
+      texts.set(path, known);
+      try {
+        const text = resolve(path);
+        known.push(() => text);
+        return text;
+      } catch (error) {
+        known.push(() => { throw error; });
+        throw error;
+      }
+    };
+  }
+  if (typeof reviewed === 'function') {
+    shared.isReviewedScript = (path, text) => {
+      const known = reviews.get(path) ?? new Map<string, () => boolean>();
+      if (repeat && known.has(text)) return known.get(text)!();
+      reviews.set(path, known);
+      try {
+        const answer = reviewed(path, text);
+        known.set(text, () => answer);
+        return answer;
+      } catch (error) {
+        known.set(text, () => { throw error; });
+        throw error;
+      }
+    };
+  }
+  return { shared: options && shared, again: () => { repeat = true; } };
+}
+
+/** `typed` with the names only `full` has on the record, and the higher severity of both. */
+function withNamesOnRecord(typed: ToolGuardVerdict, full: ToolGuardVerdict): ToolGuardVerdict {
+  const known = [...typed.signals, ...(typed.extraSignals ?? [])];
+  const added = [...new Set([...full.signals, ...(full.extraSignals ?? [])])].filter(s => !known.includes(s));
+  const out: ToolGuardVerdict = { ...typed, severity: SEVERITY_RANK[full.severity] > SEVERITY_RANK[typed.severity] ? full.severity : typed.severity };
+  // The call is not held for its persistence alone.
+  if (!full.persistenceLift) delete out.persistenceLift;
+  if (added.length === 0) return out;
+  return {
+    ...withRows(out, added, full.matches, 'found in this command'),
+    reason: `${typed.reason} [also: ${added.join(', ')}]`,
+    extraSignals: [...new Set([...(typed.extraSignals ?? []), ...added])].sort(),
+  };
+}
+
+/** `v` with its push signals on the record only. */
+function withoutPushSignals(v: ToolGuardVerdict): ToolGuardVerdict {
+  const moved = v.signals.filter(isGitPushSignal);
+  const signals = v.signals.filter(s => !isGitPushSignal(s));
+  if (moved.length === 0) return v;
+  return withRows({
+    ...v, signals, action: dangerActionFor(signals, v.family), extraSignals: [...new Set([...(v.extraSignals ?? []), ...moved])].sort(),
+  }, moved, v.matches, 'found in this command');
+}
+
 export function evaluateToolCall(
   toolName: string,
   args: Record<string, unknown> = {},
@@ -12070,11 +12577,14 @@ export function evaluateToolCall(
   options?: ToolGuardOptions,
   skipSchema = false,
 ): ToolGuardVerdict {
-  let v = inBothOrders(toolName, args, options, (a, o, order) => judgeInOneOrder(toolName, a, config, o, skipSchema, order));
+  const phases: AddedPhase[] = [];
+  let v = withTypedNames(options, shared =>
+    inBothOrders(toolName, args, shared, (a, o, order) => judgeInOneOrder(toolName, a, config, o, skipSchema, order, phases)));
   // A rescan pass: no drift observation. It is intentionally unobserved: it skips
   // `withShadowEffects`, so its verdict carries no shadow record (absent = not
   // observed, #1065).
   if (skipSchema) return v;
+  v = withHostSend(v, phases);
   // Contract drift rides ALONGSIDE the verdict and cannot change it. The
   // recursive rescan passes (`skipSchema`) never re-observe: the outer call
   // already did, and a doubled row would double-count in every summary.
@@ -12089,7 +12599,8 @@ export function evaluateToolCall(
   return withShadowEffects(nativeExec ? { ...v, nativeExec } : v, toolName, args, options);
 }
 
-/** What the derived surfaces of both orders of a call draw on together. The time
+/** What the derived surfaces draw on together, those of each order of a call and of each
+ *  reading of its joined lines. The time
  *  for judging them starts after the command itself is judged. Its credential check takes
  *  from it too, where it reads a text without its redirections or with its lines joined.
  *  Only the limit for a call without a script reader counts from the start of the call. */
@@ -12101,10 +12612,27 @@ interface DerivedBudget {
   derivedSteps: number;
   /** `ShellReading.asShell` of the derived surfaces. */
   derivedAsShell: Set<string>;
+  /** `ShellReading.asPython` of the derived surfaces. */
+  derivedAsPython: Map<string, boolean>;
   /** Set while a derived surface is judged: what is read for it draws on these steps. */
   derivedShell?: ShellReading;
   /** The command itself, without its derived surfaces, ran out of time in the last order judged. */
   timeSpent: boolean;
+  /** `ShellReading.startedAt`, for the derived surfaces of the joined lines too. */
+  joinedFrom?: number;
+}
+
+/** A shell reading for the derived surfaces, on the steps they have left. */
+function derivedReading({ derivedSteps, derivedAsShell, derivedAsPython, joinedFrom }: DerivedBudget): ShellReading {
+  return {
+    ...newShellReading(), left: derivedSteps, asShell: derivedAsShell, asPython: derivedAsPython, ...(joinedFrom === undefined ? {} : { startedAt: joinedFrom }),
+  };
+}
+
+/** Take the time since the derived surfaces of the last order started, once. */
+function chargeDerived(budget: DerivedBudget): void {
+  if (budget.derivedFrom !== undefined) budget.derivedMs -= __furtherJudgingForTest.now() - budget.derivedFrom;
+  budget.derivedFrom = undefined;
 }
 
 /** One order of a call: the steps and the time it has, and how it reads its texts. */
@@ -12140,7 +12668,7 @@ function redirectionsIn(text: string, asBody: boolean, shell: ShellReading): Ret
 }
 
 /** The complete answer for the texts of one call, with its derived surfaces, on
- *  the steps of `order.shell`. */
+ *  the steps of `order.shell`. What it read is left in `phases`. */
 function judgeInOneOrder(
   toolName: string,
   args: Record<string, unknown>,
@@ -12148,9 +12676,11 @@ function judgeInOneOrder(
   options: ToolGuardOptions | undefined,
   skipSchema: boolean,
   order: CallOrder,
+  phases: AddedPhase[],
 ): ToolGuardVerdict {
   const { shell, startedAt, budget, commandText, bareText, joinedText, comparisons } = order;
   const phase: AddedPhase = { shell, readings: [] };
+  phases.push(phase);
   // A rescan pass: no evidence pass (the outer call already ran it, and
   // re-running it here would recurse).
   if (skipSchema) {
@@ -12200,8 +12730,9 @@ function judgeInOneOrder(
 }
 
 /** @internal Test seam: given the typed texts as the second order has them, and
- *  what the second reading failed with. Not exported from the package entry. */
-export const __redirectionOrderForTest: { judging?: (texts: string[]) => void; failed?: (error: unknown) => void } = {};
+ *  what the second reading failed with; `joined` is given them for the judgement on
+ *  the joined lines. Not exported from the package entry. */
+export const __redirectionOrderForTest: { judging?: (texts: string[]) => void; joined?: (texts: string[]) => void; failed?: (error: unknown) => void } = {};
 
 /**
  * Judge the call as it is written and, when the guard's reading of its texts finds a
@@ -12218,20 +12749,19 @@ export const __redirectionOrderForTest: { judging?: (texts: string[]) => void; f
  * least asks.
  * It judges the script texts the first one was handed, and an operator's review
  * of a script is asked about the text of the file.
+ *
+ * When one of the texts holds a line join, the call is judged on the readings of its
+ * joined lines as well (`onJoinedLines`), which can only add too.
  */
-function inBothOrders(
-  toolName: string,
-  args: Record<string, unknown>,
-  options: ToolGuardOptions | undefined,
-  judge: (args: Record<string, unknown>, options: ToolGuardOptions | undefined, order: CallOrder) => ToolGuardVerdict,
-): ToolGuardVerdict {
+function inBothOrders(toolName: string, args: Record<string, unknown>, options: ToolGuardOptions | undefined, judge: JudgeTexts): ToolGuardVerdict {
   const shell = newShellReading();
   const startedAt = __furtherJudgingForTest.now();
-  const budget: DerivedBudget = { callStartedAt: startedAt, derivedMs: DERIVED_TIME_LIMIT_MS, derivedSteps: shell.left, derivedAsShell: new Set(), timeSpent: false };
+  const budget: DerivedBudget = {
+    callStartedAt: startedAt, derivedMs: DERIVED_TIME_LIMIT_MS, derivedSteps: shell.left, derivedAsShell: new Set(), derivedAsPython: new Map(), timeSpent: false,
+  };
   const typed = new Set<string>();
   const files = new Map<string, string | null>();
-  /** The texts and files that only a derived surface has. */
-  const derived = { typed: new Set<string>(), written: [] as Array<[path: string, text: string]>, files: new Map<string, string | null>() };
+  const derived: DerivedTexts = { typed: new Set(), written: [], files: new Map(), later: new Map() };
   const resolve = options?.resolveScriptSource;
   const read = (path: string): string | null => {
     const known = budget.derivedShell ? derived.files : files;
@@ -12254,7 +12784,7 @@ function inBothOrders(
   /** What `make` gives for a text, on the steps and the time of the derived surfaces. */
   const onDerivedBudget = <T>(known: Map<string, T>, text: string, make: (reader: Pick<RedirectionReader, 'read' | 'otherLanguage'>) => T): T => {
     if (known.has(text)) return known.get(text)!;
-    const own = budget.derivedShell ?? { ...newShellReading(), left: budget.derivedSteps, asShell: budget.derivedAsShell };
+    const own = budget.derivedShell ?? derivedReading(budget);
     const from = __furtherJudgingForTest.now();
     const made = make({ read: (t, asBody) => redirectionsIn(t, asBody, own), otherLanguage });
     if (!budget.derivedShell) {
@@ -12279,70 +12809,261 @@ function inBothOrders(
       readAgain: (path, text) => { derived.files.set(path, text); return text; },
     },
   );
-  const contents = shellArguments(toolName, args);
-  const derivedFiles = [...derived.files, ...derived.written];
-  const texts = [
-    ...typed, ...derived.typed, ...contents.map(([, text]) => text), ...[...files, ...derivedFiles].flatMap(([, t]) => (typeof t === 'string' ? [t] : [])),
-  ];
-  if (!texts.some(mayHoldLeadingRedirection)) return first;
-  const { timeSpent, derivedFrom } = budget;
-  if (derivedFrom !== undefined) budget.derivedMs -= __furtherJudgingForTest.now() - derivedFrom;
-  const held = (v = first): ToolGuardVerdict => (timeSpent ? v : heldForTime(v));
+  const call: JudgedCall = {
+    args, options, judge, shell, budget, typed, files, derived, read, contents: shellArguments(toolName, args),
+    shared: { budget, bareText, joinedText, comparisons }, otherLanguage,
+    moved: { own: new Map(), derived: new Map() }, programs: new Map(), startedAt, timeSpent: false,
+  };
+  const both = judgedAgain(call, first);
+  call.contents = shellArguments(toolName, args, true);
+  return onJoinedLines(call, both);
+}
+
+/** The marked lines of a chain that are judged (`lineJoins`). */
+const MAX_MARKED_LINES = 12;
+/** What a call with more of them says: it asks for their number, whatever the clock says. */
+const MARKED_LINES_REASON = 'this command has more continued lines that can be read in two ways, such as lines with # or //, than the Guard reads '
+  + `[rule: ${TIME_LIMIT_SIGNAL}, opaque-script-invocation; fix: put the text in a file or split the command]`;
+
+/**
+ * `first` with what the call gives on each reading of its joined lines (`lineJoins`), in
+ * all of its texts: as they stand, and with their redirections moved when that changes
+ * one. A text with fewer marked lines than the reading's number has reading 0.
+ * A block is not judged again, and neither are texts that were judged already. What isn't
+ * judged to the end at least asks. The derived surfaces of a reading are found in its own
+ * texts, and all of them draw on the one `DerivedBudget` of the call.
+ */
+function onJoinedLines(call: JudgedCall, first: ToolGuardVerdict): ToolGuardVerdict {
+  if (first.decision === 'block' || !textsOf(call).some(t => t.includes('\\\n'))) return first;
+  const { shell, budget, derived } = call;
+  let v = first;
+  const spend = (): void => {
+    shell.left -= call.spent?.() ?? 0;
+    delete call.spent;
+  };
+  spend();
+  const found = new Map<string, LineJoins | undefined>();
+  const joinsOf = (text: string): LineJoins | undefined => {
+    if (!found.has(text)) found.set(text, lineJoins(text));
+    return found.get(text);
+  };
+  // A script that only one of these judgements asks for has readings of its own.
+  const most = (): number => Math.max(...textsOf(call).map(t => joinsOf(t)?.most ?? -1), -1);
+  const judged = new Set<string>();
+  // Reading 0, the readings `every` and `all` when a line is marked, and then those with a number.
+  for (let n = 0; n <= most() + (most() > 0 ? 2 : 0); n++) {
+    if (n > MAX_MARKED_LINES + 2) return heldOnce(v, MARKED_LINES_REASON);
+    const m = n < 3 ? ([0, 'every', 'all'] as const)[n]! : n - 2;
+    // A text that the command makes has marks of its own: beside `every` for the texts of
+    // the call it is judged without any join too.
+    for (const made of m === 'every' ? [m, 0] as const : [m]) {
+      if (made !== m && !derivedTextsOf(call).some(t => (joinsOf(t)?.most ?? 0) > 0)) continue;
+      // Of the texts that only the judgement before this one had, those with a join count.
+      for (const [key, [, text]] of derived.later) if (!joinsOf(text)) derived.later.delete(key);
+      const own = new Set(ownTextsOf(call));
+      const texts = new Map<string, JoinedText>();
+      const read = (text: string): JoinedText => {
+        let joined = texts.get(text);
+        if (!joined) {
+          const joins = joinsOf(text);
+          if (joins) takeSteps(budget.derivedShell ?? shell, text.length);
+          texts.set(text, joined = joins?.reading(own.has(text) ? m : made) ?? { text, joins: [] });
+        }
+        return joined;
+      };
+      const ofOwn = [...own].map(t => read(t).text);
+      const all = [...ofOwn, ...onDerivedSteps(budget, () => derivedTextsOf(call).map(t => read(t).text))].join('\0');
+      if (judged.has(all)) continue;
+      judged.add(all);
+      for (const moved of [false, true]) {
+        if ((m !== 0 || moved) && __furtherJudgingForTest.now() - call.startedAt > FURTHER_TIME_LIMIT_MS) return heldOnce(v);
+        v = judgedAgain(call, v, { read, moved });
+        if (v.decision === 'block') return v;
+        spend();
+      }
+    }
+  }
+  return budget.derivedSteps < 0 ? heldOnce(v) : v;
+}
+
+/** `v`, which at least asks, and says `why` when it isn't for time. */
+function heldOnce(v: ToolGuardVerdict, why?: string): ToolGuardVerdict {
+  return v.signals.includes(TIME_LIMIT_SIGNAL) ? v : heldForTime(v, undefined, why);
+}
+
+type JudgeTexts = (args: Record<string, unknown>, options: ToolGuardOptions | undefined, order: CallOrder) => ToolGuardVerdict;
+
+/** The texts and files that only a derived surface has. */
+interface DerivedTexts {
+  typed: Set<string>;
+  written: Array<[path: string, text: string]>;
+  files: Map<string, string | null>;
+  /** The texts of the derived surfaces of a later judgement, with the path of a file. */
+  later: Map<string, [path: string | undefined, text: string]>;
+}
+
+/** A call that is judged more than once: its texts, and what the judgements share. */
+interface JudgedCall {
+  args: Record<string, unknown>;
+  options: ToolGuardOptions | undefined;
+  judge: JudgeTexts;
+  shell: ShellReading;
+  budget: DerivedBudget;
+  typed: ReadonlySet<string>;
+  files: Map<string, string | null>;
+  derived: DerivedTexts;
+  read: (path: string) => string | null;
+  contents: ReturnType<typeof shellArguments>;
+  /** What each `CallOrder` has. */
+  shared: Pick<CallOrder, 'budget' | 'bareText' | 'joinedText' | 'comparisons'>;
+  otherLanguage: RedirectionReader['otherLanguage'];
+  /** The texts with their redirections moved. A text of the command itself is moved on its
+   *  steps and by the files it reads. The derived surfaces take that over when they read
+   *  no other file, and else move it once more on their own steps: neither takes
+   *  anything from the other. */
+  moved: { own: Map<string, string>; derived: Map<string, string> };
+  /** The programs of Python without the docstrings that are only text. */
+  programs: Map<string, string>;
+  /** When the last judgement started, and the steps its own reading took. */
+  startedAt: number;
+  spent?: () => number;
+  /** The command itself ran out of time in one of the judgements. */
+  timeSpent: boolean;
+}
+
+const stringsIn = (files: Iterable<readonly [path: string | undefined, text: string | null]>): string[] =>
+  [...files].flatMap(([, t]) => (typeof t === 'string' ? [t] : []));
+
+function ownTextsOf({ typed, contents, files }: JudgedCall): string[] {
+  return [...typed, ...contents.map(([, text]) => text), ...stringsIn(files)];
+}
+
+function derivedTextsOf({ derived }: JudgedCall): string[] {
+  return [...derived.typed, ...stringsIn(derived.files), ...stringsIn(derived.written), ...stringsIn(derived.later.values())];
+}
+
+const textsOf = (call: JudgedCall): string[] => [...ownTextsOf(call), ...derivedTextsOf(call)];
+
+/** `read`, on the steps of the derived surfaces. */
+function onDerivedSteps<T>(budget: DerivedBudget, read: () => T): T {
+  const own = budget.derivedShell = derivedReading(budget);
+  try { return read(); } finally { budget.derivedSteps = own.left; budget.derivedShell = undefined; }
+}
+
+/** `first` with what the call gives on its texts with the redirections moved. With
+ *  `joined` on that reading of them, and with the redirections moved only if it says so. */
+function judgedAgain(call: JudgedCall, first: ToolGuardVerdict, joined?: { read: (text: string) => JoinedText; moved: boolean }): ToolGuardVerdict {
+  const { args, options, judge, shell, budget, typed, files, derived, read, contents, moved, programs, otherLanguage } = call;
+  const resolve = options?.resolveScriptSource;
+  const texts = textsOf(call);
+  const asRead = (text: string): string => joined?.read(text).text ?? text;
+  // A reading that is the text as it is written has its answer already.
+  if (joined && shell.left >= 0 && texts.every(t => asRead(t) === t)) return first;
+  if (joined?.moved !== false && !texts.some(t => mayHoldLeadingRedirection(asRead(t)))) return first;
+  const timeSpent = call.timeSpent ||= budget.timeSpent;
+  chargeDerived(budget);
+  const held = (v = first): ToolGuardVerdict => (joined ? heldOnce(v) : timeSpent ? v : heldForTime(v));
   try {
-    // A text of the command itself is moved on its steps and by the files it reads. The
-    // derived surfaces take that over when they read no other file, and else move it once
-    // more on their own steps: neither takes anything from the other.
-    const moved = { own: new Map<string, string>(), derived: new Map<string, string>() };
     const reader = {
       read: (text: string, asBody: boolean) => redirectionsIn(text, asBody, budget.derivedShell ?? shell),
       otherLanguage,
       runs: (path: string) => files.has(path) || (budget.derivedShell !== undefined && derived.files.has(path)),
       spend: (steps: number) => takeSteps(budget.derivedShell ?? shell, steps),
     };
-    const behind = (text: string, other: OtherLanguage = false): string => {
+    const behind = (text: string, other: OtherLanguage | 'still' = false): string => {
+      if (joined?.moved === false || other === 'still') return text;
       const key = `${other}\0${text}`;
       const known = budget.derivedShell && (derived.files.size > 0 || !moved.own.has(key)) ? moved.derived : moved.own;
       if (!known.has(key)) known.set(key, withRedirectionsBehind(text, other, reader));
       return known.get(key)!;
     };
+    // A program that only Python runs is read without the docstrings that are only text
+    // there. Python joins lines in its own way: a join in code separates two words, one
+    // in a comment is none, and one in a string goes.
+    const program = (path: string, text: string): string => {
+      if (!joined || !isPythonOnly(budget.derivedShell ?? shell, path)) return text;
+      if (!programs.has(text)) {
+        takeSteps(budget.derivedShell ?? shell, text.length);
+        const plain = deobfuscateIfs(text);
+        programs.set(text, blankPythonDocstrings(blankInterpreterComments(plain, 'python'), 'python', text, plain));
+      }
+      return programs.get(text)!;
+    };
     // A program of another language that is a shell text here: first the redirections in
     // its strings are moved, and then those of that whole text.
-    const ofFile = (path: string, text: string): string => {
-      if (!isOtherLanguage(path, text)) return behind(text);
-      const strings = behind(text, true);
+    const ofFile = (path: string, written: string): string => {
+      const text = program(path, written);
+      if (!isOtherLanguage(path, text)) return behind(asRead(text));
+      const strings = behind(asRead(text), true);
       return (budget.derivedShell ?? shell).asShell.has(path) ? behind(strings) : strings;
     };
     /** The text of each file that was handed on, by its path and the text it was handed on as. */
     const asWritten = new Map<string, string>();
+    /** The program whose reading was handed on, by the path and the text of the file. */
+    const handedOn = new Map<string, string>();
     const handOn = (path: string, text: string): string => {
       const out = ofFile(path, text);
       asWritten.set(`${path}\0${out}`, text);
+      if (joined) handedOn.set(`${path}\0${text}`, program(path, text));
       return out;
     };
-    const found = [...typed].some(t => behind(t) !== t)
-      || contents.some(([, t, other]) => behind(t, other) !== t)
-      || [...files].some(([path, t]) => typeof t === 'string' && ofFile(path, t) !== t);
+    // On the joined lines the text of a file that the command writes is found in a reading of
+    // the command. The file as it is written is handed on for it, when it has that reading.
+    // Without one, and when the command doesn't hold the text as it stands, no review is asked.
+    const notAsWritten = new Set<string>();
+    const handOnWritten = (path: string, text: string): string => {
+      if (!joined) {
+        derived.later.set(`${path}\0${text}`, [path, text]);
+        return handOn(path, text);
+      }
+      const known = derived.written.find(([p, t]) => {
+        if (p !== path) return false;
+        const reading = asRead(t);
+        return reading === text || behind(reading) === text || behind(reading, 'written') === text || ofFile(path, t) === text;
+      });
+      if (known) return handOn(path, known[1]);
+      derived.later.set(`${path}\0${text}`, [path, text]);
+      const out = handOn(path, text);
+      if (![...typed].some(t => t.includes(text))) notAsWritten.add(`${path}\0${out}`);
+      return out;
+    };
+    const moves = [
+      ...[...typed].map(t => () => behind(asRead(t)) !== asRead(t)),
+      ...contents.map(([, t, other]) => () => behind(asRead(t), other) !== asRead(t)),
+      ...[...files].map(([path, t]) => () => typeof t === 'string' && ofFile(path, t) !== asRead(program(path, t))),
+    ];
+    // On the joined lines every text is read here, before the judgement.
+    const found = joined ? moves.filter(f => f()).length > 0 : moves.some(f => f());
     if (shell.left < 0) return held();
-    if (!found) {
+    if (!found && joined?.moved !== false) {
       // The derived texts have steps of their own, and one that fails is passed over.
-      const own = budget.derivedShell = { ...newShellReading(), left: budget.derivedSteps, asShell: budget.derivedAsShell };
+      const own = budget.derivedShell = derivedReading(budget);
       const from = __furtherJudgingForTest.now();
       const moves = (change: () => boolean): boolean => {
         if (own.left < 0 || __furtherJudgingForTest.now() - from > budget.derivedMs) return false;
         try { return change(); } catch { return false; }
       };
-      const foundDerived = [...derived.typed].some(t => moves(() => behind(t) !== t))
-        || derivedFiles.some(([path, t]) => typeof t === 'string' && moves(() => ofFile(path, t) !== t));
+      const movesIn = ([path, t]: readonly [string | undefined, string | null]): boolean => typeof t === 'string'
+        && moves(() => (path === undefined ? behind(asRead(t)) !== asRead(t) : ofFile(path, t) !== asRead(program(path, t))));
+      const foundDerived = [...derived.typed].some(t => movesIn([undefined, t]))
+        || [...derived.files, ...derived.written, ...derived.later.values()].some(movesIn);
       budget.derivedSteps = own.left;
       budget.derivedShell = undefined;
       budget.derivedMs -= __furtherJudgingForTest.now() - from;
       if (own.left < 0 || budget.derivedMs < 0) return held();
       if (!foundDerived) return first;
     }
-    __redirectionOrderForTest.judging?.([...typed].map(t => behind(t)));
+    __redirectionOrderForTest[joined ? 'joined' : 'judging']?.([...typed].map(t => behind(asRead(t))));
     const reviewed = options?.isReviewedScript;
+    // The judgements on the joined lines belong to the one before them.
+    if (!joined) call.startedAt = timeSpent ? TIME_SPENT : __furtherJudgingForTest.now();
+    const startedAt = timeSpent ? TIME_SPENT : call.startedAt;
+    const given = shell.left;
+    const steps: ShellReading = { ...newShellReading(), left: given, asShell: shell.asShell, asPython: shell.asPython, ...(joined ? { startedAt } : {}) };
+    call.spent = () => given - steps.left;
+    budget.joinedFrom = joined && startedAt;
     const second = judge(
-      contents.length === 0 ? args : { ...args, ...Object.fromEntries(contents.map(([key, t, other]) => [key, behind(t, other)])) },
+      contents.length === 0 ? args : { ...args, ...Object.fromEntries(contents.map(([key, t, other]) => [key, behind(asRead(t), other)])) },
       {
         ...options,
         ...(typeof resolve !== 'function' ? {} : {
@@ -12355,13 +13076,16 @@ function inBothOrders(
           },
         }),
         ...(typeof reviewed !== 'function' ? {} : {
-          isReviewedScript: (path: string, text: string) => reviewed(path, asWritten.get(`${path}\0${text}`) ?? text),
+          isReviewedScript: (path: string, text: string) => !notAsWritten.has(`${path}\0${text}`) && reviewed(path, asWritten.get(`${path}\0${text}`) ?? text),
         }),
       },
       {
-        shell: { ...newShellReading(), left: shell.left, asShell: shell.asShell },
-        startedAt: timeSpent ? TIME_SPENT : __furtherJudgingForTest.now(),
-        budget, bareText, joinedText, comparisons, commandText: text => behind(text), writtenText: handOn,
+        ...call.shared, shell: steps, startedAt,
+        commandText: text => {
+          if (budget.derivedShell && !typed.has(text) && !derived.typed.has(text)) derived.later.set(text, [undefined, text]);
+          return behind(asRead(text));
+        },
+        writtenText: handOnWritten,
         // The text of the file as it is, moved for the derived surface.
         readAgain: path => {
           const text = files.has(path) ? files.get(path) : derived.files.get(path);
@@ -12369,7 +13093,10 @@ function inBothOrders(
         },
       },
     );
-    const both = mergeOrders(first, inWrittenText(second, [...typed, ...derived.typed, ...contents.map(([, t]) => t)].join('\n'), sourceTexts([...files, ...derived.files, ...derived.written])));
+    const both = mergeOrders(first, inWrittenText(
+      second, [...typed, ...derived.typed, ...contents.map(([, t]) => t)].join('\n'), sourceTexts([...files, ...derived.files, ...derived.written]),
+      joined && ((path, text) => joined.read(handedOn.get(`${path}\0${text}`) ?? text)),
+    ));
     // A script that only the second judgement asked for draws on the steps as well.
     return shell.left < 0 ? held(both) : both;
   } catch (error) {
@@ -12424,16 +13151,18 @@ function isOtherLanguage(path: string, text: string): boolean {
 }
 
 /** The arguments beside the command that hold a script or typed shell text, each
- *  with whether it is a program of another language. */
-function shellArguments(toolName: string, args: Record<string, unknown>): Array<[key: string, text: string, other: OtherLanguage]> {
+ *  with whether it is a program of another language. With `memory` those for a memory
+ *  or instruction file too, whose redirections stay where they are. */
+function shellArguments(toolName: string, args: Record<string, unknown>, memory = false): Array<[key: string, text: string, other: OtherLanguage | 'still']> {
   const strings = (keys: Iterable<string>): Array<[string, string]> =>
     [...keys].flatMap((k): Array<[string, string]> => (typeof args?.[k] === 'string' ? [[k, args[k] as string]] : []));
   if (exactSpecialContractName(toolName) === 'openclaw.process') return strings(OPENCLAW_PROCESS_PAYLOAD_KEYS).map(([k, t]) => [k, t, false]);
   if (classifyFamily(toolName) !== 'write') return [];
   const path = extractPath(args);
-  return strings(WRITE_CONTENT_KEYS)
-    .filter(([, t]) => isScriptLikeWritePath(path) || writeContentLooksExecutable(t))
-    .map(([k, t]) => [k, t, isOtherLanguage(path, t) ? 'written' : false]);
+  return strings(WRITE_CONTENT_KEYS).flatMap(([k, t]): ReturnType<typeof shellArguments> => {
+    if (isScriptLikeWritePath(path) || writeContentLooksExecutable(t)) return [[k, t, isOtherLanguage(path, t) ? 'written' : false]];
+    return memory && isMemoryWritePath(path) ? [[k, t, 'still']] : [];
+  });
 }
 
 /** `merged`, and when it is an ask and one of the two answers in it is a credential
@@ -12494,8 +13223,12 @@ function sourceTexts(files: ReadonlyArray<readonly [path: string, text: string |
  *  Of several texts of one path that one is taken which has the excerpt as a whole at that
  *  line, else as a whole behind it, else the first with the words from that line on. Words that
  *  stand there more than once can give another place than the one that was judged, and
- *  an excerpt that isn't found becomes `found in this command`. @internal Exported for tests. */
-export function inWrittenText(v: ToolGuardVerdict, typed: string, files: ReadonlyMap<string, readonly string[]>): ToolGuardVerdict {
+ *  an excerpt that isn't found becomes `found in this command`. `readingOf` gives the text
+ *  that was judged for a text of a path: the text is chosen by it, and its joins give the
+ *  first line in the file, and how many more were joined to it. @internal Exported for tests. */
+export function inWrittenText(
+  v: ToolGuardVerdict, typed: string, files: ReadonlyMap<string, readonly string[]>, readingOf?: (path: string, text: string) => JoinedText,
+): ToolGuardVerdict {
   let { reason } = v;
   const inText = (m: NonNullable<ToolGuardVerdict['matches']>[number]): typeof m => {
     const cut = m.span.length >= SPAN_LENGTH;
@@ -12512,12 +13245,22 @@ export function inWrittenText(v: ToolGuardVerdict, typed: string, files: Readonl
       const from = fromLine(t);
       return [first, ...tail].every((word, k) => wholeWordAt(from, word, 0, cut && k === tail.length) >= 0);
     };
+    const judgedAs = (t: string): string => (m.source === undefined ? undefined : readingOf?.(m.source, t).text) ?? t;
     const bestText = (all: readonly string[]): string | undefined => {
-      const whole = all.map(wholeIn);
-      return all[whole.indexOf(0)] ?? all[whole.indexOf(1)] ?? all.find(holdsWords);
+      const whole = all.map(t => wholeIn(judgedAs(t)));
+      return all[whole.indexOf(0)] ?? all[whole.indexOf(1)] ?? all.find(t => holdsWords(judgedAs(t)));
     };
-    const text = (texts && texts.length > 1 ? bestText(texts) : undefined) ?? texts?.[0] ?? typed;
+    const ofPath = (texts && texts.length > 1 ? bestText(texts) : undefined) ?? texts?.[0];
+    const text = ofPath ?? typed;
     let { span, line } = m;
+    let more = 0;
+    if (ofPath !== undefined && m.line !== undefined && readingOf) {
+      const { joins } = readingOf(m.source!, ofPath);
+      line = m.line + joins.filter(j => j < m.line!).length;
+      more = joins.filter(j => j === m.line).length;
+    }
+    // On the joined lines a file can be one that no text as written has: it has no line then.
+    if (ofPath === undefined && m.source !== undefined && readingOf) line = undefined;
     const asIs = text.replace(/\s+/g, ' ').includes([first, ...tail].join(' '));
     // A quote or bracket in front can have a redirection between it and the word.
     const head = asIs ? first : first.replace(/^["'`({[]/, '');
@@ -12539,18 +13282,91 @@ export function inWrittenText(v: ToolGuardVerdict, typed: string, files: Readonl
       }
     }
     if (line !== undefined) {
-      const at = text.split('\n').slice(line - 1, line + 19).findIndex(l => wholeWordAt(l, head, 0, cut && tail.length === 0) >= 0);
+      const at = text.split('\n').slice(line - 1, line + 19 + more).findIndex(l => wholeWordAt(l, head, 0, cut && tail.length === 0) >= 0);
       if (at > 0) line += at;
     }
     reason = reason.replace(`matched: "${m.span}"`, () => `matched: "${span}"`);
-    if (line !== m.line) reason = reason.replace(`${m.source}:${m.line}`, () => `${m.source}:${line}`);
-    return { ...m, span, ...(line === undefined ? {} : { line }) };
+    if (line !== m.line) reason = reason.replace(`${m.source}:${m.line}`, () => (line === undefined ? m.source! : `${m.source}:${line}`));
+    const shown = { ...m, span, ...(line === undefined ? {} : { line }) };
+    if (line === undefined) delete shown.line;
+    return shown;
   };
   const matches = v.matches?.map(inText);
   const lift = v.persistenceLift?.matches?.map(inText);
   return {
     ...v, ...(matches ? { matches } : {}), ...(lift ? { persistenceLift: { ...v.persistenceLift!, matches: lift } } : {}), reason,
   };
+}
+
+const hostSendReader = (own: ShellReading): HostSendReader =>
+  ({ statements: t => statementsOf(t, own), commandAt: commandWordIndex, sensitive: p => SENSITIVE_PATH_RE.test(p), spend: n => takeSteps(own, n) });
+
+/** Whether `command` itself sends a sensitive file to an outside host named without
+ *  a URL. The approval card asks: the name alone can stand for another send. */
+export function sendsToNamedHost(command: string): boolean {
+  const own = newShellReading();
+  try {
+    return outsideHostIn(command, hostSendReader(own)) !== null && own.left >= 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * `v`, and when it is an ask for a sensitive path in a call that sends a
+ * sensitive file to an outside host named without a URL (`host-sends.ts`), with
+ * `external-egress` on its record (`extraSignals`), so that the approval prompt
+ * says so (#662).
+ *
+ * It comes once, after every stage and the merge of both orders, on the command and
+ * the shell scripts that either order read (`phases`). The texts of derived surfaces
+ * are not among them. `signals`, the decision and the action are those of `v`. It
+ * has a step budget of its own. When that is spent, or the reading fails, `v` stays
+ * as it is.
+ */
+function withHostSend(v: ToolGuardVerdict, phases: readonly AddedPhase[]): ToolGuardVerdict {
+  const signal = 'external-egress';
+  if (v.decision !== 'require_approval' || v.family !== 'exec' || !v.signals.includes('touch-sensitive-path')
+      || v.signals.includes(signal) || v.extraSignals?.includes(signal)) return v;
+  const own: ShellReading = { ...newShellReading(), ...(phases[0] ? { texts: phases[0].shell.texts } : {}) };
+  const reader = hostSendReader(own);
+  try {
+    const texts = new Set<string>();
+    /** The here-documents of all these texts. */
+    const documents = new Set<string>();
+    for (const { command, fold } of phases.flatMap(p => p.readings).flatMap(({ reads }) => reads.judged)) {
+      texts.add(command);
+      const scripts = fold.regions.filter(r => r.lang === 'sh');
+      const checked = scripts.length > 0 ? onlyCheckedIn(command, reader) : undefined;
+      for (const { sourcePath = '', start, end } of scripts) {
+        const isDocument = /^here-document \d+$/.test(sourcePath);
+        if (isDocument ? checked!.documents : checked!.files.has(commandBaseName(sourcePath))) continue;
+        (isDocument ? documents : texts).add(fold.content.slice(start, end));
+      }
+    }
+    /** What stands in a here-document that no shell of this machine runs. */
+    const away = new Set<string>();
+    if (documents.size > 0) {
+      // Read anew: a text that was kept can be without the statements of its here-documents.
+      const apart = newShellReading();
+      for (const text of [...texts, ...documents]) statementsAway(text, hostSendReader(apart), away);
+      if (apart.left < 0) return v;
+    }
+    let host: string | null = null;
+    for (const text of [...texts, ...documents]) {
+      host = outsideHostIn(text, reader, documents.has(text) ? away : undefined);
+      if (host !== null || own.left < 0) break;
+    }
+    if (host === null || own.left < 0) return v;
+    return {
+      ...v,
+      reason: `${v.reason}; also ${buildReason('data is sent to another machine', [signal], fmtSpan(host))}`,
+      matches: [...(v.matches ?? []), { signal, span: fmtSpan(host) }],
+      extraSignals: [...new Set([...(v.extraSignals ?? []), signal])].sort(),
+    };
+  } catch {
+    return v;
+  }
 }
 
 /**
@@ -13196,7 +14012,9 @@ function withDerivedSurfaces(
   const family = classifyFamily(toolName);
   if (family !== 'exec') return v;
   const written = extractCommand(args ?? {});
-  if (!written || written.length > OVERSIZED_COMMAND_LENGTH) return v;
+  // The joined lines are shorter than the command: there the text that is judged counts.
+  const onJoined = budget.joinedFrom !== undefined;
+  if (!written || (!onJoined && written.length > OVERSIZED_COMMAND_LENGTH)) return v;
   const nothing = verdict('allow', 'benign', family, ACTION_BY_FAMILY[family], 'no dangerous signal detected', []);
   const add = (found: ToolGuardVerdict, leftOut = false): ToolGuardVerdict => {
     judged.push(found);
@@ -13207,13 +14025,11 @@ function withDerivedSurfaces(
   budget.derivedFrom = startedAt;
   const callEndsAt = typeof options?.resolveScriptSource === 'function' ? Infinity : budget.callStartedAt + NO_READER_CALL_LIMIT_MS;
   if (startedAt >= callEndsAt) return add(heldForOwnText(nothing));
-  const inDerived = <T>(read: () => T): T => {
-    const own = budget.derivedShell = { ...newShellReading(), left: budget.derivedSteps, asShell: budget.derivedAsShell };
-    try { return read(); } finally { budget.derivedSteps = own.left; budget.derivedShell = undefined; }
-  };
+  const inDerived = <T>(read: () => T): T => onDerivedSteps(budget, read);
   let command: string;
   try { command = inDerived(() => commandText(written)); } catch { return add(heldForOwnText(nothing)); }
   if (budget.derivedSteps < 0) return add(heldForOwnText(nothing));
+  if (onJoined && command.length > OVERSIZED_COMMAND_LENGTH) return v;
   let surfaces: DerivedSurface[];
   let leftOut = false;
   const whole = COMMAND_EVIDENCE_KEYS.filter(k => args[k]).length === 1;
@@ -13232,7 +14048,7 @@ function withDerivedSurfaces(
   /** One surface, as `evaluateToolCall` judges a typed command: both comment
    *  readings and the added phase. */
   const evaluate = (s: DerivedSurface): ToolGuardVerdict => {
-    const phase: AddedPhase = { shell: { ...newShellReading(), left: budget.derivedSteps, asShell: budget.derivedAsShell }, readings: [] };
+    const phase: AddedPhase = { shell: derivedReading(budget), readings: [] };
     const findings: ToolGuardVerdict[] = [];
     const found = (x: ToolGuardVerdict): ToolGuardVerdict => {
       const marked: ToolGuardVerdict = x.decision === 'allow' ? x : { ...x, [derivedUnion]: true };
@@ -14160,7 +14976,8 @@ function evaluateToolCallCore(
   // Demoted, not dropped: the signals are surfaced at the sensitive tier below
   // so the match stays auditable instead of vanishing.
   checkTime();
-  const dangerClassified = matchSpansClassified(DANGEROUS, scanSurface, regions);
+  const dangerClassified = matchSpansClassified(dangerousRows(), scanSurface, regions);
+  noteSettingRows(scanSurface);
   const dangerPayloadOnly = dangerClassified.filter(m => m.tier === 'payload');
   const dangerMatches = [...catastrophicPayload, ...dangerClassified.filter(m => m.tier === 'executed')]
     // #170: same target-not-verb principle as the catastrophic tier. A delete

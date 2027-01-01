@@ -817,8 +817,10 @@ const FALLBACK_CATASTROPHIC_PATTERNS: RegExp[] = [
 const FALLBACK_DANGEROUS_PATTERNS: Array<{ re: RegExp; signal: string; lockPath?: true; dataQuotes?: true; postureTail?: true; inertComments?: true }> = [
   { re: /\brm\b|\bunlink\b|\brmdir\b|(?:(?:^|[;&|(\n]|\$\()\s*(?:\w+=\S*\s+)*(?:sudo\s+)?|\bxargs\s+(?:-\S+\s+)*|-exec\s+)shred\b/i, signal: 'file-delete' },
   { re: /\bsudo\b|\bdoas\b|\bsu\s/i, signal: 'privilege-escalation' },
-  { re: /\bgit\b[^|\n]*\bpush\b[^|\n]*(--force\b|-f\b|\+)/i, signal: 'git-force-push' },
-  { re: /\bgit\b[^|\n]*\b(branch\s+-D|push\b[^|\n]*--delete|push\b[^|\n]*\s:)/i, signal: 'git-delete-branch' },
+  // Both read from a `git` up to the next `git` or `push`: one `git` in front of the word is
+  // enough, and what stands behind a later `push` stands behind the first one too.
+  { re: /\bgit\b(?:(?!\b(?:git|push)\b)[^|\n])*\bpush\b[^|\n]*(?:--force\b|-f\b|\+)/i, signal: 'git-force-push' },
+  { re: /\bgit\b(?:(?:(?!\bgit\b)[^|\n])*\bbranch\s+-D|(?:(?!\b(?:git|push)\b)[^|\n])*\bpush\b[^|\n]*(?:--delete|\s:))/i, signal: 'git-delete-branch' },
   { re: /\b(systemctl|service)\b[^|\n]*\b(stop|disable|mask)\b|\b(kill|pkill|killall)\b/i, signal: 'stop-process-or-service' },
   { re: /\b(iptables|ufw|nft|netplan|firewall-cmd)\b/i, signal: 'modify-network-firewall' },
   { re: /\b(?:apt|apt-get|yum|dnf|brew|pip|pip3|gem|cargo)\b[^|\n]*\b(?:install|add)\b/i, signal: 'install-package' },
@@ -975,14 +977,46 @@ function fallbackBodiesLast(text: string): string {
   return kept + text.slice(from) + bodies;
 }
 
+const FALLBACK_END_WORD_RE = /(?<!<)<<(?!<)-?[ \t]*(?=([^ \t\n;|&()<>]*))\$?(?:'([^'\n]*)'|"([^"\n]*)")?/g;
+
+/** The readings of `text` with its joined lines as one: a backslash right in front of a
+ *  line feed goes. In a row of joined lines the join may be none behind a `#` or `//`,
+ *  behind an even run of backslashes, and in front of the end word of a document: the
+ *  first reading has no joins, and each other one has a line of its own behind one of
+ *  those in every row. The same in all three fallbacks. */
+function fallbackJoinedLines(text: string): string[] {
+  if (!text.includes('\\\n')) return [];
+  const words = new Set<string>();
+  const plain = (word = ''): string => word.replace(/["'\\$]/g, '');
+  for (const t of [text, text.replace(/\\\n/g, ''), text.replace(/\\\\?\n/g, '')]) {
+    for (const m of t.matchAll(FALLBACK_END_WORD_RE)) words.add(plain(m[1]) || plain(m[2] ?? m[3]));
+  }
+  const empty = words.delete('');
+  const ends = [...words];
+  let number = 0;
+  let most = 0;
+  const lines = text.split('\n').map((line, i, all): { whole?: string; joined: string; number?: number } => {
+    let run = 0;
+    while (line[line.length - 1 - run] === '\\') run++;
+    if (run === 0 || i === all.length - 1) { number = 0; return { joined: i < all.length - 1 ? `${line}\n` : line }; }
+    const whole = `${run % 2 === 0 ? line : line.slice(0, -1)}\n`;
+    const next = all[i + 1]!.replace(/^\t+/, '');
+    const marked = run % 2 === 0 || /#|(?<!:)\/\//.test(line) || (empty && next === '') || ends.some((end) => next.startsWith(end));
+    if (marked) most = Math.max(most, ++number);
+    return { whole, joined: line.slice(0, run % 2 === 0 ? -2 : -1), number: marked ? number : 0 };
+  });
+  return [0, 1, 2, 3].filter((m) => m <= most).map((m) => lines.map((l) => (m > 0 && l.number === m ? l.whole : l.joined)).join(''));
+}
+
 /** The texts the fallback rows are tested on: `text` as written, first. */
 function fallbackTexts(text: string): string[] {
-  try {
-    const bare = fallbackBodiesLast(text.slice(0, FALLBACK_SCAN_CAP)).replace(FALLBACK_REDIRECTION_RE, ' ');
-    return bare === text ? [text] : [text, bare];
-  } catch {
-    return [text];
-  }
+  const texts = [text];
+  const capped = text.slice(0, FALLBACK_SCAN_CAP);
+  const bare = (t: string): string => fallbackBodiesLast(t).replace(FALLBACK_REDIRECTION_RE, ' ');
+  try { texts.push(bare(capped)); } catch { /* the text as written is tested */ }
+  // On its own: when a joined text can't be made, the texts before it are still tested.
+  try { for (const t of fallbackJoinedLines(capped)) texts.push(t, bare(t)); } catch { /* the others are tested */ }
+  return [...new Set(texts)];
 }
 
 function fallbackCatastrophicMatch(args: Record<string, unknown> | undefined): boolean {
@@ -1623,6 +1657,9 @@ export interface ApprovalCardText {
   action: string;
   reason: string;
   who: string;
+  /** The phone card, laid out by the same builder, and what the three lines above
+   *  say that it does not. Absent on an older dist. */
+  phone?: { title: string; long: string[]; unstated?: string[] };
 }
 
 /** The card's pending window (OpenClaw's own ceiling; see index.ts). */
@@ -1664,6 +1701,9 @@ export interface PlainApprovalCard {
 
 export interface ApprovalPromptDetail {
   card?: PlainApprovalCard;
+  /** The phone card's lines, for a host that takes 512 characters. The bridge
+   *  checks them again; any other host is sent `card`. */
+  phone?: ApprovalCardText['phone'];
 }
 
 /** The action line's guaranteed room: the whole generic WHAT and most plain
@@ -3590,7 +3630,7 @@ export function createInterceptor(
           const plain = plainApprovalCard(card);
           return context.requireApproval!(
             formatActionGuardPrompt(context.toolName, v, context.arguments, card),
-            plain ? { card: plain } : undefined,
+            plain ? { card: plain, ...(card?.phone ? { phone: card.phone } : {}) } : undefined,
           );
         })(),
         brokered ? brokerApprovalTimeoutMs(v.severity) : 0,

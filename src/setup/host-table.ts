@@ -246,13 +246,7 @@ export function openclawPlaneEnforcing(planes: HostGatePlanes): boolean {
  * migrating to Hermes is not OpenClaw — TARS has the dir and no binary.
  */
 function openclawBinaryPresent(home: string): boolean {
-  const candidates = [
-    path.join(home, '.npm-global', 'bin', 'openclaw'),
-    '/usr/local/bin/openclaw',
-    '/opt/homebrew/bin/openclaw',
-    path.join(home, '.local', 'bin', 'openclaw'),
-  ];
-  if (candidates.some(dirExists)) return true;
+  if (openclawBinaryCandidates(home).some(dirExists)) return true;
   try {
     const found = execSync('which openclaw', {
       encoding: 'utf8',
@@ -264,6 +258,34 @@ function openclawBinaryPresent(home: string): boolean {
   } catch {
     return false;
   }
+}
+
+function openclawBinaryCandidates(home: string): string[] {
+  return [
+    path.join(home, '.npm-global', 'bin', 'openclaw'),
+    '/usr/local/bin/openclaw',
+    '/opt/homebrew/bin/openclaw',
+    path.join(home, '.local', 'bin', 'openclaw'),
+  ];
+}
+
+/**
+ * The same probe without starting a process, for a caller that must not wait on
+ * one (the Cloud check-in): the same candidates, then the PATH lookup `which`
+ * does. Windows has no `which`, so there only the candidates count, as above.
+ */
+export function openclawBinaryOnDisk(home: string): boolean {
+  if (openclawBinaryCandidates(home).some(dirExists)) return true;
+  if (process.platform === 'win32') return false;
+  return (process.env.PATH ?? '').split(path.delimiter).some((dir) => {
+    const file = path.join(dir || '.', 'openclaw');
+    try {
+      fs.accessSync(file, fs.constants.X_OK);
+      return fs.statSync(file).isFile();
+    } catch {
+      return false;
+    }
+  });
 }
 
 function openclawPresent(home: string, deps: HostTableDeps): boolean {

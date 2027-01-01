@@ -286,12 +286,16 @@ describe('PR #1237 P1-f / P2-a — read-origin cards through the built hook', ()
     expect(spent.stderr).toMatch(/consumed operator approval/);
   }, 90_000);
 
-  it('P2-a control: a shell card keeps the tolerant one-shot binding (a whitespace variant spends it)', async () => {
+  it('P2-a control: a shell card binds the exact text, not the session directory (a whitespace variant does not spend it)', async () => {
     writeConfig({});
     const refused = runHook(SHELL_CAT);
     const hash = refused.reason!.match(/shieldcortex approve ([0-9a-f]{12})/)![1];
     const { approveRequest } = await import(pathToFileURL(join(REAL_IRON, 'action-approvals.js')).href);
     expect(approveRequest(hash, { home }).ok).toBe(true);
-    expect(runHook({ tool: 'Bash', input: { command: 'cat  /home/u/.ssh/id_ed25519' } }).decision).toBeUndefined();
-  }, 60_000);
+    expect(runHook({ tool: 'Bash', input: { command: 'cat  /home/u/.ssh/id_ed25519' } }).decision).toBe('ask');
+    const spent = runHook(SHELL_CAT, { cwd: '/fixture/other' });
+    expect(spent.decision).toBeUndefined();
+    expect(spent.stderr).toMatch(/consumed operator approval/);
+    expect(runHook(SHELL_CAT).decision).toBe('ask');
+  }, 90_000);
 });

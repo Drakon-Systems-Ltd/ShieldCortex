@@ -67,6 +67,7 @@ it('#1067 projects the OpenClaw bridge tool name but binds the exact call, in th
       import { appendFileSync } from 'node:fs';
       export { canonicaliseCwd, exactCallDigest, hashToolCall, normaliseRetryControlConfig }
         from ${JSON.stringify(RETRY)};
+      export const RETRY_GRANTS_BIND_EXACT_CALL = true;
       const capture = (row) => appendFileSync(process.env.FIXTURE_EVIDENCE, JSON.stringify(row) + '\\n');
       export function recordDenialFingerprint(fingerprint) { capture({ fingerprint }); return { ok: true }; }
       export function consumeRetryGrant(spend) { capture({ spend }); return null; }

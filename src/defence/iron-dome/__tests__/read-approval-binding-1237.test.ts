@@ -4,8 +4,8 @@
  * which binds the exact call digest (no whitespace collapse) AND the session
  * directory, for every path spelling. With no non-empty cwd there is no hash
  * at all, and an explicit malformed hash is refused rather than read as a
- * request for the tolerant hash. The tolerant `hashToolCall` is unchanged for
- * every other caller. Every path is fabricated.
+ * request for `approvalHash`, the key of every other caller. Every path is
+ * fabricated.
  */
 import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
 import { createHash } from 'node:crypto';
@@ -13,7 +13,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  approveRequest, consumeApproval, exactCallDigest, hashToolCall, listApprovals, readApprovalHash, recordPending,
+  approvalHash, approveRequest, consumeApproval, exactCallDigest, hashToolCall, listApprovals, readApprovalHash, recordPending,
 } from '../action-approvals.js';
 
 const TOOL = 'mcp__fixturefs__read_text_file';
@@ -78,7 +78,7 @@ describe('the approvals store under a read hash', () => {
     for (const [label, tool, inp, cwd] of variants) {
       expect({ label, spent: consumeApproval(tool, inp, { home, hash: readApprovalHash(tool, inp, cwd) as string }) }).toEqual({ label, spent: null });
     }
-    // The tolerant hash of the same call never reaches the read record either.
+    // The ordinary key of the same call never reaches the read record either.
     expect(consumeApproval(TOOL, input, { home })).toBeNull();
     expect(consumeApproval(TOOL, input, { home, hash })?.hash).toBe(hash);
     expect(consumeApproval(TOOL, input, { home, hash })).toBeNull();
@@ -113,17 +113,17 @@ describe('the approvals store under a read hash', () => {
 
   it('an explicit hash that is not 64 lowercase hex files nothing and spends nothing (r3, R3-3b)', () => {
     const input = { path: '/fixture/a.md' };
-    // A tolerant grant for the same call exists and is approved.
-    const tolerant = recordPending({ tool: TOOL, input, summary: 's', signals: [] }, { home });
-    expect(tolerant.hash).toBe(hashToolCall(TOOL, input));
-    expect(approveRequest(tolerant.hash.slice(0, 12), { home }).ok).toBe(true);
+    // An ordinary grant for the same call exists and is approved.
+    const ordinary = recordPending({ tool: TOOL, input, summary: 's', signals: [] }, { home });
+    expect(ordinary.hash).toBe(approvalHash(TOOL, input));
+    expect(approveRequest(ordinary.hash.slice(0, 12), { home }).ok).toBe(true);
     const bad: unknown[] = ['not-a-hash', '', 'A'.repeat(64), 'a'.repeat(63), null, 42];
     for (const hash of bad) {
       expect(() => recordPending({ tool: TOOL, input, summary: 's', signals: [], hash: hash as string }, { home })).toThrow(/invalid approval hash/);
       expect({ hash, spent: consumeApproval(TOOL, input, { home, hash: hash as string }) }).toEqual({ hash, spent: null });
     }
     expect(listApprovals({ home })).toHaveLength(1);
-    // Absent keeps the tolerant behaviour for every other caller.
-    expect(consumeApproval(TOOL, input, { home })?.hash).toBe(tolerant.hash);
+    // Absent keeps the ordinary key (approvalHash) for every other caller.
+    expect(consumeApproval(TOOL, input, { home })?.hash).toBe(ordinary.hash);
   });
 });
