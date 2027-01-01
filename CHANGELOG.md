@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **The Hermes plugin picks up the server's current token by itself.** The Hermes plugin contacts a ShieldCortex server on the same machine directly, without a proxy. Some calls may be stopped that went ahead before.
+- **A second server start that fails no longer changes the token file.**
+
 ## [5.33.6] - 2027-01-01
 
 Patch release on 5.33.5, for Action Guard, which is off by default. With it on, some calls may now need approval or be stopped: commands whose name comes from variables with values written in the same text, and selected recursive searches of a whole home folder for secret material. This is not full coverage. No default changes, no configuration change and no database schema change. If you upgrade by hand, update the OpenClaw plugin with ShieldCortex.

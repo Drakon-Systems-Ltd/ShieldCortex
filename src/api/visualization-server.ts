@@ -11,7 +11,15 @@ import { createServer } from 'http';
 import { existsSync, unlinkSync } from 'fs';
 import { homedir } from 'os';
 import { resolve, join } from 'path';
-import { generateSessionToken, cleanupSessionToken, validateSessionToken, getSessionToken } from './session-token.js';
+import {
+  TOKEN_FILE,
+  cleanupSessionToken,
+  envApiToken,
+  generateSessionToken,
+  getSessionToken,
+  validateSessionToken,
+  writeSessionTokenFile,
+} from './session-token.js';
 import {
   evaluateBindPolicy,
   formatBindPolicyDiagnostic,
@@ -701,8 +709,8 @@ export function startVisualizationServer(dbPath?: string): void {
   app.use(defaultEmptyBody);
 
   // ── Session Auth ────────────────────────────────────────
-  // Generate per-session token (written to ~/.shieldcortex/.api-token)
-  // or honour SHIELDCORTEX_API_TOKEN when set.
+  // Generate per-session token or honour SHIELDCORTEX_API_TOKEN when set.
+  // In memory only; the listen callback writes ~/.shieldcortex/.api-token.
   generateSessionToken();
 
   // #411 — bind policy evaluated before listen; public bootstrap token endpoint
@@ -1508,6 +1516,14 @@ export function startVisualizationServer(dbPath?: string): void {
   process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
   process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
+  // Stop worker and clean up when the server can't start
+  function exitAfterFailedStart(): never {
+    brainWorker.stop();
+    clearInterval(eventPollInterval);
+    clearInterval(cleanupInterval);
+    process.exit(1);
+  }
+
   // Handle port-in-use and other listen errors gracefully
   server.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRINUSE') {
@@ -1519,11 +1535,7 @@ export function startVisualizationServer(dbPath?: string): void {
     } else {
       console.error(`[ShieldCortex] Server error: ${err.message}`);
     }
-    // Stop worker and clean up before exiting
-    brainWorker.stop();
-    clearInterval(eventPollInterval);
-    clearInterval(cleanupInterval);
-    process.exit(1);
+    exitAfterFailedStart();
   });
 
   // HOST resolved earlier for public-path policy (#411)
@@ -1537,17 +1549,25 @@ export function startVisualizationServer(dbPath?: string): void {
     else console.error(line);
   }
   if (!bindDecision.ok) {
-    brainWorker.stop();
-    clearInterval(eventPollInterval);
-    clearInterval(cleanupInterval);
-    cleanupSessionToken();
-    process.exit(1);
+    exitAfterFailedStart(); // the token file isn't written yet, so there is none to remove
   }
 
   // Before the first request, so that it does not wait for them.
   actionGuardWorkers.start();
 
   server.listen(Number(PORT), HOST, () => {
+    // First of all, now that the port is this server's.
+    try {
+      writeSessionTokenFile();
+    } catch (err) {
+      const problem = `the token file ${TOKEN_FILE} (${(err as NodeJS.ErrnoException).code ?? 'unknown error'})`;
+      if (envApiToken()) {
+        console.warn(`[ShieldCortex] Could not write ${problem}. The server goes on with the token set in SHIELDCORTEX_API_TOKEN.`);
+      } else {
+        console.error(`[ShieldCortex] Could not start: failed to write ${problem}.`);
+        exitAfterFailedStart();
+      }
+    }
     console.log(`
 ╔══════════════════════════════════════════════════════════════╗
 ║             🧠 ShieldCortex API Server                       ║
