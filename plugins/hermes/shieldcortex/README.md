@@ -44,6 +44,9 @@ no approval prompt).
 
 A running ShieldCortex **API server** (the "Python via REST" surface):
 `http://127.0.0.1:3001` by default — override with `SHIELDCORTEX_API_URL`.
+The Hermes plugin contacts a ShieldCortex server on the same machine directly,
+without a proxy. It picks up the server's current token by itself. A second
+server start that fails doesn't change the token file.
 
 ## Install (Hermes)
 

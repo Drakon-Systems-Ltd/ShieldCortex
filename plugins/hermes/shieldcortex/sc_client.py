@@ -9,10 +9,13 @@ boundary (no CLI text-scraping, no in-process bridge).
 
 Auth: the API requires a Bearer token (the server writes it to
 `~/.shieldcortex/.api-token`, 0600). We read it from `SHIELDCORTEX_API_TOKEN`
-or that file and send `Authorization: Bearer …`. Without it the API answers 401
-and — being fail-open — the gate silently degrades to a no-op. That exact gap
-(no auth header → invisible 401 → never actually scans) was caught in the
-ATHENA Hermes dogfood, 2026-06-29; wiring the token closes it.
+or that file and send `Authorization: Bearer …`. When a server on this machine
+answers a tool call with 401, `evaluate_tool_call` asks it once for its current
+token and judges once more. That token is used for that one call only.
+
+Transport: a server on this machine is contacted directly, without a proxy; for
+a server on another machine the proxy settings apply. Redirects are refused.
+The timeout of `evaluate_tool_call` is one limit for the whole call.
 
 Failure posture (issue #59 / WS2): if the scanner is unreachable or errors, we
 return an `available=False` verdict — and the caller runs the dependency-free
@@ -24,10 +27,19 @@ agent doing normal work.
 """
 from __future__ import annotations
 
+import http.client
+import ipaddress
 import json
+import logging
 import os
 import re
+import socket
+import stat
+import threading
+import time
 from typing import Optional
+import urllib.error
+from urllib.parse import urlsplit
 import urllib.request
 
 # Unambiguous catastrophic shapes for the fail-closed fallback (issue #59/WS2).
@@ -1032,16 +1044,36 @@ def sanitize_remote_reason(value, *, limit: int = _REMOTE_REASON_LIMIT) -> str:
     return cleaned
 
 
+# A token set by hand or read from the file: what an HTTP header can carry. How long it may be is the server's setting.
+_TOKEN_SHAPE = re.compile(r"[\t\x20-\x7e\x80-\xff]+")
+# A token out of a server's answer: bounded, and no control characters at all.
+_ANSWER_TOKEN_SHAPE = re.compile(r"[\x20-\x7e\xa0-\xff]{1,4096}")
+_TOKEN_ANSWER_LIMIT = 16 * 1024
+_ANSWER_LIMIT = 8 * 1024 * 1024  # more than four times the largest answer measured, a scan full of findings
+_log = logging.getLogger("shieldcortex.hermes")
+_token_notice = threading.Lock()  # taken by the first notice and never released: one per process
+
+
+def _usable_token(value, shape=_TOKEN_SHAPE) -> str | None:
+    """`value` if it can go into a header as it is, else None."""
+    return value if isinstance(value, str) and shape.fullmatch(value) else None
+
+
+def _token_set_by_hand() -> str:
+    return os.environ.get("SHIELDCORTEX_API_TOKEN", "").strip()
+
+
 def _api_token() -> str | None:
     """Bearer token for the ShieldCortex API: env first, then ~/.shieldcortex/.api-token."""
-    env = os.environ.get("SHIELDCORTEX_API_TOKEN", "").strip()
+    env = _token_set_by_hand()
     if env:
-        return env
+        return _usable_token(env)
     try:
-        with open(TOKEN_FILE, encoding="utf-8") as fh:
-            tok = fh.read().strip()
-            return tok or None
-    except OSError:
+        # Doesn't wait for a writer when something else than a file is in that place.
+        with open(TOKEN_FILE, "rb", opener=lambda p, how: os.open(p, how | getattr(os, "O_NONBLOCK", 0))) as fh:
+            data = fh.read() if stat.S_ISREG(os.fstat(fh.fileno()).st_mode) else b""
+        return _usable_token(data.decode("utf-8").strip())
+    except (OSError, ValueError):  # ValueError: not UTF-8
         return None
 
 
@@ -1064,10 +1096,197 @@ class Verdict:
         return f"Verdict(result={self.result!r}, threats={self.threats!r}, available={self.available})"
 
 
-def _post(url, body: bytes, timeout: float, opener, headers: dict):
+def _on_this_machine(url: str) -> bool:
+    """True for an http(s) URL whose host is written as 127.0.0.0/8, ::1 or localhost. Looks no name up."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        parts.port  # raises for a port that is no port
+        if parts.scheme not in ("http", "https"):
+            return False
+        # The host and an optional port, nothing else: no user info, no text around the brackets.
+        if re.sub(r":[0-9]*\Z", "", parts.netloc).lower() not in (host, f"[{host}]"):
+            return False
+        if host == "localhost":
+            return True
+        address = ipaddress.ip_address(host)  # raises for every other name
+        return str(address) == "::1" or address in ipaddress.ip_network("127.0.0.0/8")
+    except ValueError:
+        return False
+
+
+def _timed(base, left):
+    """The socket class `base`; every blocking step first gets `left()` seconds as its timeout."""
+
+    def step(name):
+        def run(self, *args, **kwargs):
+            self.settimeout(left())
+            try:
+                return getattr(base, name)(self, *args, **kwargs)
+            except socket.timeout as exc:  # its own class before Python 3.10
+                raise TimeoutError(str(exc)) from None
+
+        return run
+
+    names = ("connect", "do_handshake", "recv_into", "send", "sendall")
+    return type(base.__name__, (base,), {"timed": True, **{name: step(name) for name in names if hasattr(base, name)}})
+
+
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, *_args):
+        return None  # urllib then raises the answer as an HTTPError
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+class _OnlyTimed:
+    """For a connection class: sends nothing unless its socket is a timed one."""
+
+    def send(self, data):
+        if self.sock is None:
+            self.connect()
+        self._check()
+        super().send(data)
+
+    def _check(self):
+        if not getattr(self.sock, "timed", False):
+            self.close()
+            raise OSError("no time limit on this connection")
+
+
+class _HttpConnection(_OnlyTimed, http.client.HTTPConnection):
+    pass
+
+
+# A Python without ssl has no HTTPSHandler; it still does http.
+class _Connections(urllib.request.HTTPHandler, getattr(urllib.request, "HTTPSHandler", urllib.request.BaseHandler)):
+    """HTTP and HTTPS on timed sockets. Every request goes to the address the first one reached."""
+
+    def __init__(self, left, here=False):
+        urllib.request.AbstractHTTPHandler.__init__(self)
+        self._left = left
+        self._here = here  # only addresses of this machine
+        self._reached = []
+
+    def _connect(self, address, _timeout=None, _source=None):
+        error = OSError("no address found")
+        try:
+            for family, kind, proto, _, where in self._reached or socket.getaddrinfo(*address, 0, socket.SOCK_STREAM):
+                if self._here and not ipaddress.ip_address(where[0].partition("%")[0]).is_loopback:
+                    continue
+                sock = None
+                try:
+                    sock = _timed(socket.socket, self._left)(family, kind, proto)
+                    sock.connect(where)
+                    self._reached = [(family, kind, proto, "", where)]
+                    return sock
+                except OSError as exc:
+                    error = exc
+                    if sock is not None:
+                        sock.close()
+            raise error
+        finally:
+            error = None  # it refers to this frame
+
+    def _http(self, host, **kwargs):
+        connection = _HttpConnection(host, **kwargs)
+        connection._create_connection = self._connect
+        return connection
+
+    def _https(self, host, **kwargs):
+        left = self._left
+
+        class Connection(_OnlyTimed, http.client.HTTPSConnection):
+            def connect(self):
+                http.client.HTTPConnection.connect(self)
+                self._check()
+                self.sock = self._context.wrap_socket(
+                    self.sock, server_hostname=self._tunnel_host or self.host, do_handshake_on_connect=False,
+                )
+                self.sock.__class__ = _timed(type(self.sock), left)
+                self.sock.do_handshake()
+
+        connection = Connection(host, **kwargs)
+        connection._create_connection = self._connect
+        return connection
+
+    def http_open(self, req):
+        return self.do_open(self._http, req)
+
+    def https_open(self, req):
+        return self.do_open(self._https, req)
+
+
+class _OnlyHttp(urllib.request.BaseHandler):
+    handler_order = 0  # before every other handler, the one for proxies too
+
+    def default_open(self, req):
+        if req.type not in ("http", "https"):
+            raise urllib.error.URLError(f"unknown url type: {req.type}")
+
+
+def _transport(base: str, left):
+    """The opener for all requests of one call to `base`. `left()` gives the seconds for the next step."""
+    here = _on_this_machine(base)
+    proxies = [urllib.request.ProxyHandler({})] if here else []  # else: as the host has set them
+    return urllib.request.build_opener(_OnlyHttp, _Connections(left, here), _RefuseRedirects, *proxies).open
+
+
+def _read(opener, req, timeout, limit: int, *, only_200: bool = False) -> bytes:
+    try:
+        with opener(req, timeout=timeout) as resp:
+            # An answer without `length` comes from a given opener, and may have only read().
+            size = None if only_200 else getattr(resp, "length", 0)
+            if size is not None and not isinstance(size, int):
+                size = 0  # no number: as without `length`
+            if (size or 0) > limit or only_200 and getattr(resp, "status", 200) != 200:
+                raise ValueError("not a usable answer")
+            # With a known size read() raises when less arrives; read(n) doesn't.
+            data = resp.read(limit + 1) if size is None else resp.read()
+            if len(data) > limit:
+                raise ValueError("not a usable answer")
+            return data
+    except urllib.error.HTTPError as exc:
+        if exc.fp is not None:
+            exc.close()
+        raise
+
+
+def _post(url, body: bytes, timeout, opener, token: str | None):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"  # never logged
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with opener(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return json.loads(_read(opener, req, timeout, _ANSWER_LIMIT).decode("utf-8"))
+
+
+def _current_token(base: str, left, opener) -> str | None:
+    """The token that the server at `base` uses now, or None. Never raises."""
+    try:
+        req = urllib.request.Request(f"{base}/api/auth/session-token", method="GET")
+        data = json.loads(_read(opener, req, left(), _TOKEN_ANSWER_LIMIT, only_200=True).decode("utf-8"))
+        return _usable_token(data.get("token"), _ANSWER_TOKEN_SHAPE) if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+# How repr() writes the characters of a token that it doesn't leave as they are.
+_IN_REPR = {
+    n: chr(n).encode("unicode_escape").decode("ascii") for n in range(256) if chr(n) == "\\" or not chr(n).isprintable()
+}
+
+
+def _without(text: str, *tokens, shortest: int = 1) -> str:
+    """`text` with each token of at least `shortest` characters blanked, also as repr() writes it for text and bytes."""
+    forms = set()
+    for token in tokens:
+        if token and len(token) >= shortest:
+            forms.add(token)
+            for escaped in (token.translate(_IN_REPR), token.encode("unicode_escape").decode("ascii")):
+                forms.update((escaped, escaped.replace("'", "\\'")))
+    for form in sorted(forms, key=len, reverse=True):  # a token can be a part of the other one
+        text = text.replace(form, "[token]")
+    return text
 
 
 class ActionGuardVerdict:
@@ -1097,25 +1316,54 @@ def evaluate_tool_call(
     *,
     base_url: str | None = None,
     timeout: float = 4.0,
-    opener=urllib.request.urlopen,
+    opener=None,
 ) -> ActionGuardVerdict:
-    """Ask ShieldCortex's Action Guard for a verdict. Never raises."""
-    base = (base_url or DEFAULT_BASE_URL).rstrip("/")
-    body = json.dumps(
-        {
-            "tool": tool,
-            "args": args if isinstance(args, dict) else {},
-            "source": {"type": "tool", "identifier": "hermes"},
-        }
-    ).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    token = _api_token()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    """Ask ShieldCortex's Action Guard for a verdict. Never raises.
+
+    `timeout` is the limit for the whole call (a name lookup and encoding or
+    reading a very large call or answer can take longer). `opener` replaces the transport
+    for every request of the call; it is called as `opener(request, timeout=...)`.
+    """
+    token = fresh = None
     try:
-        data = _post(f"{base}/api/v1/action-guard", body, timeout, opener, headers)
+        end = None if timeout is None else time.monotonic() + timeout
+
+        def left():
+            if end is None:
+                return None
+            seconds = end - time.monotonic()
+            if seconds <= 0:
+                raise TimeoutError("timed out")
+            return seconds
+
+        base = (base_url or DEFAULT_BASE_URL).rstrip("/")
+        url = f"{base}/api/v1/action-guard"
+        body = json.dumps(
+            {
+                "tool": tool,
+                "args": args if isinstance(args, dict) else {},
+                "source": {"type": "tool", "identifier": "hermes"},
+            }
+        ).encode("utf-8")
+        send = _transport(base, left) if opener is None else opener
+        by_hand = bool(_token_set_by_hand())
+        token = _api_token()
+        try:
+            data = _post(url, body, left(), send, token)
+        except urllib.error.HTTPError as refused:
+            if refused.code != 401 or not _on_this_machine(base):
+                raise
+            fresh = _current_token(base, left, send)
+            if fresh is None or fresh == token:
+                raise
+            if by_hand and _token_notice.acquire(blocking=False):
+                _log.warning(
+                    "[shieldcortex] the token set in SHIELDCORTEX_API_TOKEN is not the one the server uses"
+                )
+            data = _post(url, body, left(), send, fresh)
     except Exception as exc:
-        return ActionGuardVerdict("allow", [], f"scanner unreachable: {exc}", available=False)
+        reason = _without(str(exc), token, fresh)
+        return ActionGuardVerdict("allow", [], f"scanner unreachable: {reason}", available=False)
 
     # A 200 JSON body is not a verdict. Missing/unknown `decision` used to
     # coerce to allow + available=True, which skipped the #59 fallback and
@@ -1131,14 +1379,21 @@ def evaluate_tool_call(
         )
     decision = decision_raw.strip().lower()
     if decision not in ("allow", "require_approval", "block"):
-        shown = decision[:32]
+        shown = _without(decision_raw.strip(), token, fresh).lower()[:32]
         return ActionGuardVerdict(
             "allow", [], f"unknown action-guard decision: {shown!r}", available=False,
         )
     signals = data.get("signals") or []
     if not isinstance(signals, list):
         signals = []
-    return ActionGuardVerdict(decision, signals, data.get("reason"), available=True)
+    # The policy compares these names, so they stay as they are.
+    signals = [
+        s if s in SELF_PROTECTION_SIGNALS else _without(s, token, fresh, shortest=8) for s in signals if isinstance(s, str)
+    ]
+    reason = data.get("reason")
+    if isinstance(reason, str):
+        reason = _without(reason, token, fresh)
+    return ActionGuardVerdict(decision, signals, reason, available=True)
 
 
 def scan(
@@ -1149,24 +1404,24 @@ def scan(
     source_id: str = "hermes",
     base_url: str | None = None,
     timeout: float = 4.0,
-    opener=urllib.request.urlopen,
+    opener=None,
 ) -> Verdict:
     """Scan `content` through ShieldCortex. Never raises — returns a Verdict."""
-    base = (base_url or DEFAULT_BASE_URL).rstrip("/")
-    body = json.dumps(
-        {"content": content, "title": title, "source": {"type": source_type, "identifier": source_id}}
-    ).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    token = _api_token()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"  # never logged
+    token = None
     try:
-        data = _post(f"{base}/api/v1/scan", body, timeout, opener, headers)
+        base = (base_url or DEFAULT_BASE_URL).rstrip("/")
+        body = json.dumps(
+            {"content": content, "title": title, "source": {"type": source_type, "identifier": source_id}}
+        ).encode("utf-8")
+        token = _api_token()
+        send = _transport(base, lambda: timeout) if opener is None else opener
+        data = _post(f"{base}/api/v1/scan", body, timeout, send, token)
+        fw = (data or {}).get("firewall") or {}
+        result = fw.get("result", "ALLOW")
+        threats = fw.get("threatIndicators") or fw.get("threats") or []
+        reason = fw.get("reason", "")
+        if isinstance(reason, str):
+            reason = _without(reason, token)
+        return Verdict(result, threats, reason, available=True)
     except Exception as exc:  # network / HTTP / parse error -> fail OPEN
-        return Verdict("ERROR", [], f"scanner unreachable: {exc}", available=False)
-
-    fw = (data or {}).get("firewall") or {}
-    result = fw.get("result", "ALLOW")
-    threats = fw.get("threatIndicators") or fw.get("threats") or []
-    reason = fw.get("reason", "")
-    return Verdict(result, threats, reason, available=True)
+        return Verdict("ERROR", [], f"scanner unreachable: {_without(str(exc), token)}", available=False)

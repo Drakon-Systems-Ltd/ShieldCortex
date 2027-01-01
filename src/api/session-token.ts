@@ -1,78 +1,61 @@
 /**
  * Per-Session API Auth Token
  *
- * Generates a random token on server start, writes it to
- * ~/.shieldcortex/.api-token (0600 permissions), and validates
- * incoming requests against it. Cleaned up on shutdown.
+ * Generates a random token in memory on server start, writes it to
+ * ~/.shieldcortex/.api-token (0600 permissions) once the server has its port,
+ * and validates incoming requests against it. The file is for other programs:
+ * this server never reads its token from there. Its shutdown path removes the
+ * file if it still holds this server's token.
  */
 
 import { randomBytes, timingSafeEqual } from 'crypto';
 import { mkdirSecure } from '../setup/state-permissions.js';
-import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync, chmodSync } from 'fs';
+import { readFileSync, writeFileSync, unlinkSync, chmodSync, statSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
 
 const CONFIG_DIR = join(homedir(), '.shieldcortex');
-const TOKEN_FILE = join(CONFIG_DIR, '.api-token');
+export const TOKEN_FILE = join(CONFIG_DIR, '.api-token');
 
-// In-memory cache — avoids repeated file reads
-let cachedToken: string | null = null;
+// The token of this server, from its start until cleanupSessionToken().
+let ownToken: string | null = null;
 
 /** Operator-configured long-lived token (non-loopback / automation). */
-function envApiToken(): string | null {
+export function envApiToken(): string | null {
   const v = (process.env.SHIELDCORTEX_API_TOKEN || '').trim();
   return v.length > 0 ? v : null;
 }
 
 /**
- * Generate a new session token, write to disk, and return it.
- * Called once on server start.
+ * Set the token of this server, in memory only, and return it.
+ * Called once on server start. The operator env token wins when it is set.
+ * The value is never logged.
  */
 export function generateSessionToken(): string {
-  // Prefer operator env token when set (required for non-loopback binds).
-  const fromEnv = envApiToken();
-  if (fromEnv) {
-    cachedToken = fromEnv;
-    // Still write a session file for local dashboard tooling when possible,
-    // but never log the value.
-    try {
-      mkdirSecure(CONFIG_DIR);
-      writeFileSync(TOKEN_FILE, fromEnv, { mode: 0o600 });
-      try { chmodSync(TOKEN_FILE, 0o600); } catch { /* best-effort */ }
-    } catch {
-      // Env token alone is enough to authenticate; disk write is convenience.
-    }
-    return fromEnv;
-  }
-  const token = randomBytes(32).toString('hex');
+  ownToken = envApiToken() ?? randomBytes(32).toString('hex');
+  return ownToken;
+}
+
+/**
+ * Write this server's token to the token file. Called once the server has its
+ * port. Throws the system's error when the file can't be written.
+ */
+export function writeSessionTokenFile(): void {
+  if (!ownToken) return; // cleanupSessionToken() came first
   mkdirSecure(CONFIG_DIR);
-  writeFileSync(TOKEN_FILE, token, { mode: 0o600 });
+  writeFileSync(TOKEN_FILE, ownToken, { mode: 0o600 });
   try {
     chmodSync(TOKEN_FILE, 0o600);
   } catch {
     // Best-effort on platforms that don't support chmod
   }
-  cachedToken = token;
-  return token;
 }
 
 /**
- * Read the current session token from disk (or cache).
+ * The token this server accepts: its own, or the operator env token.
  */
 export function getSessionToken(): string | null {
-  if (cachedToken) return cachedToken;
-  const fromEnv = envApiToken();
-  if (fromEnv) {
-    cachedToken = fromEnv;
-    return cachedToken;
-  }
-  try {
-    if (existsSync(TOKEN_FILE)) {
-      cachedToken = readFileSync(TOKEN_FILE, 'utf-8').trim();
-      return cachedToken;
-    }
-  } catch { /* ignore */ }
-  return null;
+  return ownToken ?? envApiToken();
 }
 
 /**
@@ -92,12 +75,17 @@ export function validateSessionToken(token: string): boolean {
 }
 
 /**
- * Delete the token file on shutdown.
+ * For the shutdown path: forget the token, and delete the token file if it
+ * still holds it. A file that is different or unreadable stays.
  */
 export function cleanupSessionToken(): void {
-  cachedToken = null;
+  const own = ownToken;
+  ownToken = null;
   try {
-    if (existsSync(TOKEN_FILE)) {
+    if (!own) return;
+    const file = statSync(TOKEN_FILE);
+    // Reads nothing else than a file of that length: reading a pipe could wait.
+    if (file.isFile() && file.size === Buffer.byteLength(own) && readFileSync(TOKEN_FILE, 'utf-8') === own) {
       unlinkSync(TOKEN_FILE);
     }
   } catch { /* ignore */ }
