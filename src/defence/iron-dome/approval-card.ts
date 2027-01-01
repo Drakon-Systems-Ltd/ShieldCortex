@@ -2186,12 +2186,26 @@ function sendPhrase(files: string[], dest: string): string {
 
 const andMore = (n: number) => (n > 0 ? ` and ${n} more` : '');
 
-function pathPhrase(verb: string, paths: string[], noun = 'a file'): string {
+function pathPhrase(verb: string, paths: string[], noun = 'a file', many = 'files', among = 'including one'): string {
   const chosen = mostSensitive(paths);
   const loc = locationOf(chosen);
   const target = quoted(chosen);
-  if (paths.length > 1) return `${verb} ${paths.length} files, including one${loc}: ${target}`;
+  if (paths.length > 1) return `${verb} ${paths.length} ${many}, ${among}${loc}: ${target}`;
   return `${verb} ${noun}${loc}: ${target}`;
+}
+
+/** A search through folders. Never longer than the text for files, so no card cuts a
+ *  path sooner. */
+const searchPhrase = (paths: string[]) => pathPhrase('Search', paths, 'a file/folder', 'files/folders', 'one of them');
+
+/** Whether a search goes through folders too: `rg`, `ag` and `ack` always do, grep when
+ *  it is told to (`-r`, `-R`, `-d recurse`, or their long forms; the last one counts). */
+function searchesFolders(prog: string, args: string[]): boolean {
+  if (!/^[ef]?grep$/.test(prog)) return true;
+  // grep takes a shortened `--dir=skip` too.
+  const mode = (name: string) => name === '-d' || (name.length > 3 && '--directories'.startsWith(name));
+  const last = parseArgs(prog, args).options.filter(([name]) => mode(name) || /^(?:-[rR]|--(?:dereference-)?recursive)$/.test(name)).pop();
+  return last !== undefined && (!mode(last[0]) || last[1] === 'recurse');
 }
 
 /** `cat SRC > DST`: a copy, named by its (most sensitive) source — and by
@@ -2588,7 +2602,7 @@ function describeProgram(step: Step, ctx: ShellContext): Described | null {
     const files = patternByFlag ? pos : pos.slice(1);
     return files.length === 0
       ? { category: 'read', kind: 'search', sentence: `Search inside files (${prog})` }
-      : { category: 'read', kind: 'search', sentence: pathPhrase('Search inside', files) };
+      : { category: 'read', kind: 'search', sentence: searchesFolders(prog, args) ? searchPhrase(files) : pathPhrase('Search inside', files) };
   }
   if (DELETERS.has(prog)) {
     const recursive = prog === 'rmdir' || args.some((a) => /^-[A-Za-z]*[rR][A-Za-z]*$/.test(a) || a === '--recursive');

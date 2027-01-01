@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 - **Selected recursive searches of a whole home folder for secret material need approval.**
 - When such a search adds a reason to a call that has another one, `autoApprove` releases the call only if every reason is covered. This can also apply to a name with filled-in values.
 - Some calls may now need approval or be stopped because of the first two changes. This is not full coverage.
+- **For a search through folders, the approval card says "file/folder" in front of the path.** Before, it said "file".
 
 ## [5.33.5] - 2027-01-01
 
