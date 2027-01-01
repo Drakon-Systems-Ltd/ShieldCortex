@@ -7,6 +7,13 @@
 <p align="center">
   <a href="https://www.npmjs.com/package/shieldcortex"><img src="https://img.shields.io/npm/v/shieldcortex.svg?color=087f8c" alt="npm version"></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="https://github.com/Drakon-Systems-Ltd/ShieldCortex"><img src="https://img.shields.io/github/stars/Drakon-Systems-Ltd/ShieldCortex?style=flat&color=087f8c" alt="GitHub stars"></a>
+</p>
+
+<p align="center">
+  <a href="https://shieldcortex.ai">Website</a> ·
+  <a href="https://shieldcortex.ai/docs">Docs</a> ·
+  <a href="https://www.npmjs.com/package/shieldcortex">npm</a>
 </p>
 
 **Give your AI agent a memory. Keep a say in what it remembers and what it runs.**
@@ -44,6 +51,8 @@ Setup asks which hosts to connect. It can change configuration and restart the O
 | Codex, Cursor or another MCP host | A memory scanner the agent can call, not a tool gate. |
 
 **Start with the scan.** Then choose the protection your host supports. [Explore the product](https://shieldcortex.ai) · [What the tests prove](docs/CLAIMS-PROOF.md) · [Release notes](CHANGELOG.md)
+
+If ShieldCortex is useful to you, [star the repository on GitHub](https://github.com/Drakon-Systems-Ltd/ShieldCortex) so other developers can find it.
 
 
 
