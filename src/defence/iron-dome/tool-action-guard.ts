@@ -39,7 +39,7 @@ import {
   RECIPIENT_LIST_KEYS, RECIPIENT_LIST_MAX,
 } from './tool-input-schema.js';
 import type { ContractDriftObservation } from './tool-input-schema.js';
-import { classifyReadPath } from './read-secret-path.js';
+import { classifyReadPath, credentialReadFolder, normaliseReadPath, PLAIN_STORE_NAMES } from './read-secret-path.js';
 import type { NativeArtifactCapture, NativeArtifactProvenance } from './native-exec-provenance.js';
 import { forEachWindow } from '../scan-windows.js';
 import { bodyIsAllDataRead } from './heredoc-data-read.js';
@@ -177,7 +177,8 @@ export interface ToolGuardVerdict {
   /**
    * read-secret-file (Option B): set by the core ONLY when the read-path
    * credential finding (a file-content read tool opening a recognised
-   * credential store) contributed to this verdict. A host that releases
+   * credential store, or a content search in which one or its folder is
+   * recognised) contributed to this verdict. A host that releases
    * approvals by `autoApprove` or broker pre-clear must not release a verdict
    * carrying it; only a human answer does (`isReadOriginCredentialVerdict`).
    * Absent everywhere else, including every shell, Write and Edit
@@ -283,7 +284,9 @@ export function classifyFamily(toolName: string): ToolFamily {
 // names of tools that open a file's contents, built-in and MCP alike (the
 // last segment of an MCP name). Explicit names only: a name that also
 // describes another effect is not read as a pure read, and an unlisted read
-// spelling is a named gap, not a guess. Search and listing tools are not here.
+// spelling is a named gap, not a guess. A tool that searches inside files has
+// its own list (CONTENT_SEARCH_TOOL_NAMES). A search by name or a listing shows
+// file names, not contents, and is on neither list.
 const FILE_CONTENT_READ_TOOL_NAMES: ReadonlySet<string> = new Set([
   'read', 'read_file', 'readfile', 'read_text_file', 'read_media_file', 'read_multiple_files',
   'view', 'open', 'cat', 'head', 'tail', 'less', 'more',
@@ -294,8 +297,8 @@ export function isFileContentReadTool(toolName: string): boolean {
   return FILE_CONTENT_READ_TOOL_NAMES.has(normaliseToolName(toolName));
 }
 
-// Extra path spellings a file-content read tool is classified on (and only
-// such a tool), beside PATH_KEYS and `paths[]`. `uri` / `url` count only as a
+// Extra path spellings a file-content read or a content search is classified on
+// (and no other tool), beside PATH_KEYS and `paths[]`. `uri` / `url` count only as a
 // `file://` URI.
 const FILE_READ_EXTRA_PATH_KEYS = ['relative_path', 'filepath', 'filename', 'file_name', 'absolute_path', 'target_file'] as const;
 /** Every scalar path key a file-content read is classified on. */
@@ -352,6 +355,18 @@ interface ReadPathFinding {
   unscannable: boolean;
 }
 
+/** The approval card for `what`, a read or a search of a credential path. */
+function credentialPathCard(toolName: string, what: string, path: string): ToolGuardVerdict {
+  const family = classifyFamily(toolName);
+  const signals = ['touch-sensitive-path'];
+  return {
+    ...verdict('require_approval', 'dangerous', family, dangerActionFor(signals, family),
+      buildReason(`${what} requires approval`, signals, fmtSpan(path)),
+      signals, [{ signal: 'touch-sensitive-path', span: fmtSpan(path) }]),
+    readOrigin: true,
+  };
+}
+
 function readPathFinding(toolName: string, rawArgs: Record<string, unknown>): ReadPathFinding | null {
   if (!isFileContentReadTool(toolName)) return null;
   const { paths, unscannable } = fileContentReadPaths(rawArgs);
@@ -361,18 +376,294 @@ function readPathFinding(toolName: string, rawArgs: Record<string, unknown>): Re
   for (const p of paths) {
     const r = classifyReadPath(p);
     if (r.kind !== 'excluded') allExcluded = false;
-    if (r.kind === 'store' && card === null) {
-      const family = classifyFamily(toolName);
-      const signals = ['touch-sensitive-path'];
-      card = {
-        ...verdict('require_approval', 'dangerous', family, dangerActionFor(signals, family),
-          buildReason(`read of a credential store (${r.store}) requires approval`, signals, fmtSpan(p)),
-          signals, [{ signal: 'touch-sensitive-path', span: fmtSpan(p) }]),
-        readOrigin: true,
-      };
-    }
+    if (r.kind === 'store' && card === null) card = credentialPathCard(toolName, `read of a credential store (${r.store})`, p);
   }
   return { card, allExcluded, unscannable: false };
+}
+
+// #1005: the reviewed names of tools that search INSIDE files, built-in and MCP
+// alike. `search_files` is one only under its bare name, and only while `target`
+// isn't `files`: elsewhere the same name is a search by file name.
+const CONTENT_SEARCH_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'grep', 'search', 'grep_search', 'search_file_content', 'ripgrep', 'rg',
+]);
+
+/** True for a call that searches the contents of files (see CONTENT_SEARCH_TOOL_NAMES). */
+export function isContentSearchCall(toolName: string, args: Record<string, unknown>): boolean {
+  if (String(toolName || '').toLowerCase().trim() === 'search_files') return args?.target !== 'files';
+  return CONTENT_SEARCH_TOOL_NAMES.has(normaliseToolName(toolName));
+}
+
+/** The keys of a content search that select files. A key that excludes is not looked at. */
+export const SEARCH_FILTER_KEYS = ['glob', 'file_glob', 'include', 'include_pattern', 'includePattern'] as const;
+// Past one of these limits the filter is not judged at all and is held as
+// unscannable. The patterns are counted per backslash reading.
+export const SEARCH_FILTER_MAX_CHARS = 4096;
+export const SEARCH_FILTER_MAX_PATTERNS = 256;
+export const SEARCH_FILTER_MAX_DEPTH = 6;
+// Every pattern is also joined to every path of the call: the pairs, and their characters.
+// Both are counted before the sets of a pattern are spelled out. That has a limit of its
+// own: SEARCH_FILTER_MAX_PATTERNS spellings in one call.
+export const SEARCH_FILTER_MAX_PAIRS = 4096;
+const SEARCH_FILTER_MAX_JOINED_CHARS = 1536 * 1024;
+
+interface CharSet {
+  /** Whether the set `[...]` can be the character `ch`, given in lower case. Upper case counts too, but takes nothing out of a negated set. */
+  has: (ch: string) => boolean;
+  /** Each character it can be, in lower case, when they are few. */
+  few?: readonly string[];
+}
+const SEARCH_SET_FEW = 8;
+// A set is marked with a private-use character, FIRST_SET plus its number.
+// U+E000 is a letter without meaning in a filter, U+E001 such a blank. U+E002 and
+// U+E003 are an escaped `^` and `-`: themselves, but no structure of a set.
+const FIRST_SET = 0xe004;
+const SET_MARK_RE = /[\uE004-\uF8FF]/g;
+const unmark = (s: string): string => s.replace(/\uE002/g, '^').replace(/\uE003/g, '-');
+/** A character that is no structure of a filter: itself, or a letter without meaning. */
+const asLetter = (ch: string): string => (ch === ' ' ? '\uE001' : /[\s\\{}[\],*?!/]/.test(ch) ? '\uE000' : ch);
+
+/** `s` with each set as its one member, or as a mark for an entry of `sets`. Linear; an unclosed `[` stays as written. */
+function markCharSets(s: string, sets: CharSet[]): string {
+  let out = '';
+  let from = 0;
+  for (let at = s.indexOf('['); at >= 0; at = s.indexOf('[', from)) {
+    const not = s[at + 1] === '!' || s[at + 1] === '^';
+    const end = s.indexOf(']', at + (not ? 3 : 2));
+    if (end < 0) break;
+    const has = Array.from(s.slice(at + (not ? 2 : 1), end));
+    out += s.slice(from, at);
+    from = end + 1;
+    if (!not && has.length === 1) { out += asLetter(unmark(has[0])); continue; }
+    const ranges: Array<[string, string]> = [];
+    for (let i = 0, to = 0; i < has.length; i = to + 1) {
+      to = has[i + 1] === '-' && i + 2 < has.length ? i + 2 : i;
+      ranges.push([unmark(has[i]), unmark(has[to])]);
+    }
+    out += String.fromCharCode(FIRST_SET + sets.length);
+    const holds = (ch: string): boolean => ranges.some(([a, b]) => a <= ch && ch <= b);
+    if (not) { sets.push({ has: ch => !holds(ch) }); continue; }
+    const few = new Set<string>();
+    for (const [a, b] of ranges) {
+      for (let c = a.codePointAt(0)!; c <= b.codePointAt(0)! && few.size <= SEARCH_SET_FEW; c++) few.add(asLetter(String.fromCodePoint(c).toLowerCase()));
+    }
+    sets.push({ has: ch => holds(ch) || holds(ch.toUpperCase()), ...(few.size <= SEARCH_SET_FEW ? { few: [...few] } : {}) });
+  }
+  return out + s.slice(from);
+}
+
+/** `p` once for each character that its sets can be, as long as that gives at most `max` patterns. Any other set stays a mark. */
+function spellSets(p: string, sets: readonly CharSet[], max: number): string[] {
+  let out = [''];
+  let from = 0;
+  for (const m of p.matchAll(SET_MARK_RE)) {
+    const few = sets[m[0].charCodeAt(0) - FIRST_SET]?.few;
+    const before = p.slice(from, m.index);
+    from = m.index + 1;
+    const letters = few && out.length * few.length <= max ? few : [m[0]];
+    out = out.flatMap(s => letters.map(ch => s + before + ch));
+  }
+  return out.map(s => s + p.slice(from));
+}
+
+/**
+ * The patterns of `p` with its braces opened, or null past `max` patterns or the
+ * depth limit. The result is counted before it is built. Unbalanced braces: `p`
+ * as written.
+ */
+function openBraces(p: string, max: number): string[] | null {
+  const parts = p.split(/([{},])/);
+  let depth = 0;
+  let deepest = 0;
+  for (const t of parts) {
+    if (t === '{') deepest = Math.max(deepest, ++depth);
+    else if (t === '}' && --depth < 0) return [p];
+  }
+  if (depth !== 0) return [p];
+  if (deepest > SEARCH_FILTER_MAX_DEPTH) return null;
+  // `done`: the finished alternatives of a brace; `now`: the one being read.
+  const fold = <T>(one: (t: string) => T, join: (a: T, b: T) => T, add: (a: T, b: T) => T): T => {
+    const stack: Array<{ done: T | null; now: T }> = [{ done: null, now: one('') }];
+    for (const t of parts) {
+      const top = stack[stack.length - 1];
+      if (t === '{') stack.push({ done: null, now: one('') });
+      else if (stack.length > 1 && (t === ',' || t === '}')) {
+        top.done = top.done === null ? top.now : add(top.done, top.now);
+        top.now = one('');
+        if (t === '}') { stack.pop(); const up = stack[stack.length - 1]; up.now = join(up.now, top.done); }
+      } else if (t !== '') top.now = join(top.now, one(t));
+    }
+    return stack[0].now;
+  };
+  const cap = (n: number): number => Math.min(n, max + 1);
+  if (fold(() => 1, (a, b) => cap(a * b), (a, b) => cap(a + b)) > max) return null;
+  return fold(t => [t], (a, b) => a.flatMap(x => b.map(y => x + y)), (a, b) => [...a, ...b]);
+}
+
+/** A filter split at commas and blanks outside braces, without the patterns that exclude. */
+function selectingPatterns(filter: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i <= filter.length; i++) {
+    const ch = filter[i];
+    if (ch === '{') depth++;
+    else if (ch === '}') depth = Math.max(0, depth - 1);
+    else if (ch === undefined || (depth === 0 && /[\s,]/.test(ch))) {
+      if (i > from && filter[from] !== '!') out.push(filter.slice(from, i));
+      from = i + 1;
+    }
+  }
+  return out;
+}
+
+/** Every opened pattern of the filters on a search bag with the sets it marks, or null when they can't be judged in full. */
+function searchFilterPatterns(args: Record<string, unknown>): { patterns: string[]; sets: CharSet[] } | null {
+  const filters: string[] = [];
+  let chars = 0;
+  for (const k of SEARCH_FILTER_KEYS) {
+    const v = args?.[k];
+    if (v === undefined || v === null) continue;
+    for (const f of Array.isArray(v) ? v : [v]) {
+      if (typeof f !== 'string') return null;
+      chars += f.length;
+      if (chars > SEARCH_FILTER_MAX_CHARS) return null;
+      if (f !== '') filters.push(f.replace(/[\uE000-\uF8FF]/g, '\uE000'));
+    }
+  }
+  const found = new Set<string>();
+  const sets: CharSet[] = [];
+  // A backslash is a folder mark in one reading and an escape in the other,
+  // where an escaped special character is a letter like any other. In a set and in
+  // front of a blank or a comma it is an escape in both.
+  const asEscape = (f: string): string => f.replace(/\\([\s\S])/g, (_m, ch: string) =>
+    (ch === '/' ? ch : ch === '^' ? '\uE002' : ch === '-' ? '\uE003' : asLetter(ch)));
+  const outsideSets = (f: string): string => f.replace(/\\[\s,]?/g, m => (m === '\\' ? '/' : asEscape(m)));
+  const asFolder = (f: string): string => f.replace(/\[[!^]?(?:\\[\s\S]|[^\\])(?:\\[\s\S]|[^\\\]])*(\]?)|[^[]+/g, (m, end?: string) => (end ? asEscape(m) : outsideSets(m)));
+  for (const read of filters.some(f => f.includes('\\')) ? [asFolder, asEscape] : [asFolder]) {
+    let left = SEARCH_FILTER_MAX_PATTERNS;
+    // The sets come first: nothing inside one is structure.
+    for (const p of filters.flatMap(f => selectingPatterns(markCharSets(read(f), sets)))) {
+      const opened = openBraces(p, left);
+      if (opened === null || opened.length > left) return null;
+      left -= opened.length;
+      for (const o of opened) found.add(unmark(o).replace(/\uE001/g, ' ').trim());
+    }
+  }
+  return { patterns: [...found], sets };
+}
+
+/** What one pattern names: `store` / `folder` and its class or name, or null. `bases`: the paths searched. */
+function searchPatternFinding(pattern: string, bases: readonly string[], sets: readonly CharSet[]): [kind: 'store' | 'folder', name: string] | null {
+  const marked = pattern.split('/');
+  while (marked.length > 1 && marked[marked.length - 1] === '') marked.pop();
+  // A set counts as `?`, except where a name is compared with the store names.
+  const segs = marked.map(s => s.replace(SET_MARK_RE, '?'));
+  const last = segs.pop() ?? '';
+  // `**` also stands for no folder at all.
+  const dir = segs.filter(s => !/^\*{2,}$/.test(s));
+  const at = (name: string): string => [...dir, name].join('/');
+  const storeOf = (p: string): [kind: 'store', name: string] | null => {
+    const r = classifyReadPath(p);
+    return r.kind === 'store' ? ['store', r.store] : null;
+  };
+  if (!/[*?]/.test(last)) {
+    for (const b of ['', ...bases]) { const r = storeOf(b + at(last)); if (r) return r; }
+    return null;
+  }
+  // The credential folder in front of a name with a wildcard.
+  const folder = (): [kind: 'folder', name: string] | null => {
+    if (dir.every(s => s === '')) return null;
+    for (const b of ['', ...bases]) { const r = credentialReadFolder(b + dir.join('/'), true); if (r) return ['folder', r]; }
+    return null;
+  };
+  if (/^[*?.]+$/.test(last)) return folder();
+  if (!last.includes('*') && /[a-z0-9]/i.test(last)) {
+    const lower = marked[marked.length - 1].toLowerCase();
+    const name = PLAIN_STORE_NAMES.find(n => n.length === lower.length && [...n].every((ch, i) =>
+      lower[i] === '?' || lower[i] === ch || sets[lower.charCodeAt(i) - FIRST_SET]?.has(ch)));
+    const r = name ? storeOf(at(name)) : null;
+    if (r) return r;
+  }
+  // A wildcard beside letters. The name is judged as written, and `<x>.env<y>` also as
+  // the env file `.env.<x><y>`, when `<x>` or `<y>` can be empty. Any other one names the
+  // folder in front of it. A template or source name stays free, and so does a wildcard
+  // name in a folder that is a plain project `secrets/`, and a settings name, for which
+  // the folder rule asks no more than for the file itself.
+  const plain = (s: string): string => s.replace(/[*?]+/g, '.');
+  const env = last.includes('*') ? /^([^.]*)\.env(?![a-z0-9])(.*)$/i.exec(last) : null;
+  if (classifyReadPath(at(plain(last))).kind === 'excluded') return null;
+  const hit = storeOf(at(last));
+  if (hit && hit[1] !== 'secrets-dir') return hit;
+  const asEnv = env && (/^\**$/.test(env[1]) || /^\**$/.test(env[2])) ? storeOf(plain(`.env.${env[1]}${env[2]}`)) : null;
+  if (asEnv) return asEnv;
+  const inFolder = (name: string): string | null => credentialReadFolder([...segs, name].join('/'));
+  const r = folder();
+  return r && inFolder('x') && !inFolder(last) ? null : r;
+}
+
+/** What a content search names: the card, and which input could not be judged in full. */
+interface SearchPathFinding { card: ToolGuardVerdict | null; unscannable: 'paths' | 'filter' | null }
+
+function searchPathFinding(toolName: string, args: Record<string, unknown>): SearchPathFinding | null {
+  if (!isContentSearchCall(toolName, args)) return null;
+  const { paths, unscannable } = fileContentReadPaths(args);
+  if (unscannable) return { card: null, unscannable: 'paths' };
+  const cardFor = (kind: 'store' | 'folder', name: string, span: string): ToolGuardVerdict =>
+    credentialPathCard(toolName, `search of a credential ${kind} (${name})`, span);
+  let card: ToolGuardVerdict | null = null;
+  for (const p of paths) {
+    const r = classifyReadPath(p);
+    const folder = r.kind === 'store' ? null : credentialReadFolder(p);
+    if (r.kind === 'store') card = cardFor('store', r.store, p);
+    else if (folder) card = cardFor('folder', folder, p);
+    if (card) break;
+  }
+  const filter = searchFilterPatterns(args);
+  const bases = [...new Set(paths.map(normaliseReadPath))].filter(Boolean).map(b => `${b}/`);
+  const size = (list: readonly string[]): number => list.reduce((n, s) => n + s.length + 1, 0);
+  const patterns = filter?.patterns ?? [];
+  if (!filter || patterns.length * bases.length > SEARCH_FILTER_MAX_PAIRS
+    || size(patterns) * bases.length + size(bases) * patterns.length > SEARCH_FILTER_MAX_JOINED_CHARS) {
+    return { card, unscannable: 'filter' };
+  }
+  let left = SEARCH_FILTER_MAX_PATTERNS;
+  for (const p of card ? [] : patterns) {
+    const r = searchPatternFinding(p, bases, filter.sets);
+    // It was found with each set as `?`. One of the names that the sets can spell has to give it too.
+    const spelled = r ? spellSets(p, filter.sets, Math.min(16, left)) : [];
+    left -= spelled.length;
+    if (r && spelled.some(s => s === p || searchPatternFinding(s, bases, filter.sets))) { card = cardFor(r[0], r[1], p.replace(SET_MARK_RE, '?').replace(/\uE000/g, ' ')); break; }
+  }
+  return { card, unscannable: null };
+}
+
+/** `ours`, with the reason of `v` behind it when that call was held or had a signal already. */
+function withOlderReason(ours: string, v: ToolGuardVerdict): string {
+  return ours === v.reason || (v.decision === 'allow' && v.signals.length === 0) ? ours : `${ours}; also ${v.reason}`;
+}
+
+/** `mergeReadPathCard` for a search: the matches and the reasons of both. */
+function mergeSearchCard(v: ToolGuardVerdict, card: ToolGuardVerdict): ToolGuardVerdict {
+  const merged = mergeReadPathCard(v, card);
+  if (merged === v) return v;
+  const older = v.matches ?? [];
+  const ours = (card.matches ?? []).filter(m => !older.some(o => o.signal === m.signal && o.span === m.span));
+  if (merged.reason === v.reason) return { ...merged, matches: [...older, ...ours] };
+  return { ...merged, reason: withOlderReason(merged.reason, v), matches: [...ours, ...older] };
+}
+
+/**
+ * #1005: `v`, the finished answer, with what a content search names. It comes after every
+ * reading of the call, so what one of them found isn't weighed against this card.
+ */
+function withSearchFinding(toolName: string, args: Record<string, unknown>, v: ToolGuardVerdict): ToolGuardVerdict {
+  const found = searchPathFinding(toolName, args);
+  if (found?.card) v = mergeSearchCard(v, found.card);
+  if (!found?.unscannable) return v;
+  // The records and the reason of the call stay beside this hold too.
+  const held = withUnscannableReadPaths(toolName, v, found.unscannable);
+  return { ...v, ...held, reason: withOlderReason(held.reason, v) };
 }
 
 /** The verdict carries the read-path credential finding (Option B). */
@@ -418,14 +709,14 @@ function mergeReadPathCard(v: ToolGuardVerdict, card: ToolGuardVerdict): ToolGua
 }
 
 /**
- * `paths[]` over budget, or a wrong-typed path input: held as unscannable
- * (`require_approval` / `dangerous`, non-widenable on every plane). A block
+ * `paths[]` or a search filter over budget, or of the wrong type: held as unscannable
+ * (`require_approval` / `dangerous`, which no `autoApprove` entry releases). A block
  * already on the call is kept as it is; an already schema-invalid or
  * unscanned verdict, or any held verdict with a signal of its own, keeps its
  * reason and fields and gains the reason codes; an allow is replaced by the
  * unscannable hold (its signals ride along).
  */
-function withUnscannableReadPaths(toolName: string, v: ToolGuardVerdict): ToolGuardVerdict {
+function withUnscannableReadPaths(toolName: string, v: ToolGuardVerdict, input: 'paths' | 'filter' = 'paths'): ToolGuardVerdict {
   if (v.decision === 'block' || v.severity === 'catastrophic') return v;
   if (isTerminalVerdict(v)) return withUnscannableSignals(v);
   // A held baseline with a finding of its own keeps its decision, reason and
@@ -437,7 +728,9 @@ function withUnscannableReadPaths(toolName: string, v: ToolGuardVerdict): ToolGu
   const signals = [...new Set([...v.signals, 'invalid-tool-input', 'command-evidence-unscannable'])];
   return {
     ...verdict('require_approval', 'dangerous', classifyFamily(toolName), 'invalid_tool_input',
-      `tool input rejected: read paths[] exceeds the scan budget (${FILE_READ_PATHS_MAX_ENTRIES} entries / ${FILE_READ_PATHS_MAX_BYTES} bytes) or holds a non-string entry, or a read path input has the wrong type`,
+      input === 'filter'
+        ? `tool input rejected: the file filter of the search exceeds the scan budget (${SEARCH_FILTER_MAX_CHARS} characters / ${SEARCH_FILTER_MAX_PATTERNS} patterns / ${SEARCH_FILTER_MAX_DEPTH} brace levels), is too large together with the paths, or has the wrong type`
+        : `tool input rejected: read paths[] exceeds the scan budget (${FILE_READ_PATHS_MAX_ENTRIES} entries / ${FILE_READ_PATHS_MAX_BYTES} bytes) or holds a non-string entry, or a read path input has the wrong type`,
       signals),
     ...(v.matches ? { matches: v.matches } : {}),
   };
@@ -12769,6 +13062,7 @@ export function evaluateToolCall(
       writtenText: (path, text) => { texts.add(text); return order.writtenText(path, text); },
     }, phases));
   }, skipSchema ? answer => answer : withHostSend);
+  v = withSearchFinding(toolName, args, v);
   // A rescan pass: no drift observation. It is intentionally unobserved: it skips
   // `withShadowEffects`, so its verdict carries no shadow record (absent = not
   // observed, #1065).

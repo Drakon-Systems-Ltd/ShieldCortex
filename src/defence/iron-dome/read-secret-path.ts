@@ -12,6 +12,9 @@
  *                  positively ruled out (`READ_PATH_EXCLUSIONS`);
  *   - `none`     — not recognised either way.
  *
+ * `credentialReadFolder` answers a second one, for a content search that is
+ * pointed at a folder: is this a credential folder of the same rules?
+ *
  * `tool-action-guard.ts` is the only production caller. It lets an MCP read
  * drop the older command-text `touch-sensitive-path` row only for an
  * `excluded` path; a `none` path keeps that row exactly as before.
@@ -90,11 +93,12 @@ export function normaliseReadPath(raw: unknown): string {
 }
 
 /**
- * `normaliseReadPath`, plus whether the input was proven a Win32 path and
- * whether the outer whitespace trim shortened the name itself.
+ * `normaliseReadPath`, plus whether the input was proven a Win32 path,
+ * whether the outer whitespace trim shortened the name itself, and whether it
+ * is written as a folder (it ends in a separator, `.` or `..`).
  */
-function normaliseReadPathWin(raw: unknown): { path: string; win: boolean; blankTrim: boolean } {
-  if (typeof raw !== 'string') return { path: '', win: false, blankTrim: false };
+function normaliseReadPathWin(raw: unknown): { path: string; win: boolean; blankTrim: boolean; folder: boolean } {
+  if (typeof raw !== 'string') return { path: '', win: false, blankTrim: false, folder: false };
   let p = raw.trim();
   let blankTrim = p !== raw.trimStart();
   // One wrapping quote pair (a path copied with its shell quotes).
@@ -145,6 +149,7 @@ function normaliseReadPathWin(raw: unknown): { path: string; win: boolean; blank
   // is pushed, so a deep path never re-tests them (`readPathProcPrefixTests`).
   let procHead = false;
   let procTask = false;
+  let folder = false;
   for (let i = 0; i < segs.length; i++) {
     let s = segs[i];
     if (win && !verbatim && s !== '.' && s !== '..') {
@@ -153,6 +158,7 @@ function normaliseReadPathWin(raw: unknown): { path: string; win: boolean; blank
       while (end > 0 && (s[end - 1] === '.' || s[end - 1] === ' ')) end--;
       s = s.slice(0, end);
     }
+    folder = s === '' || s === '.' || s === '..';
     if (s === '' || s === '.') continue;
     if (s === '..') {
       if (out.length > 0 && out[out.length - 1] !== '..') out.pop();
@@ -184,7 +190,7 @@ function normaliseReadPathWin(raw: unknown): { path: string; win: boolean; blank
   // `\\?\` path keeps its trailing dot, and a trailing blank on it is never
   // treated as an OS trim for classes 7 and 6 (the normalised path still drops
   // it), so it does not count.
-  return { path: (abs && !home ? '/' : '') + out.join('/'), win: win && !verbatim, blankTrim };
+  return { path: (abs && !home ? '/' : '') + out.join('/'), win: win && !verbatim, blankTrim, folder };
 }
 
 // A copy of a secret file is the secret file: editor and rotation suffixes are
@@ -504,6 +510,47 @@ function classifyAmbiguous(c: ReadPathCtx): ReadPathClass {
   if (!c.stripped && DOC_EXTS.has(c.ext) && !DOC_EXT_STORE_NAMES.has(c.base)) return excluded('source-or-document-file');
   for (const [cls, test] of AMBIGUOUS_RULES) if (test(c)) return store(cls);
   return NONE;
+}
+
+/** The store names above that are one plain file name, for a filter that spells one with `?` or `[x]`. */
+export const PLAIN_STORE_NAMES: readonly string[] = [
+  '.env', 'credentials', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519', ...STORE_DOTFILES,
+];
+
+// Folders of the rules above, for a content search that is pointed at one.
+// These count with everything inside them, wherever they stand.
+const CREDENTIAL_DIRS = new Set([
+  '.ssh', '.aws', '.azure', '.gnupg', '.password-store', '.passage', '.secret', '.secrets',
+]);
+// These too, but only in `.local/share`: a system folder `keyrings` holds
+// public package keys.
+const SHARE_DIRS = new Set(['gopass', 'keyrings', 'kwalletd']);
+// These count only as the folder itself, directly in the home folder.
+const CREDENTIAL_HOME_DIRS = new Set(['~/.kube', '~/.docker', '~/.config/gh']);
+
+/**
+ * The credential folder that `raw` is or lies in, by name, or null. Lexical,
+ * on the normalised path. A path `classifyReadPath` excludes is null, and so
+ * are the plain settings files of `.aws`, `.azure` and `.gnupg`, unless `raw` is
+ * known to be a folder (`isFolder`) or is written as one.
+ */
+export function credentialReadFolder(raw: unknown, isFolder = false): string | null {
+  const { path: p, folder } = normaliseReadPathWin(raw);
+  const isFile = !isFolder && !folder;
+  if (!p || (isFile && classifyReadPath(raw).kind === 'excluded')) return null;
+  if (CREDENTIAL_HOME_DIRS.has(p)) return p.slice(2);
+  if (SECRET_MOUNT_RE.test(`${p}/`)) return 'secrets mount';
+  const segs = p.split('/').filter(Boolean);
+  const i = segs.findIndex((s, n) => CREDENTIAL_DIRS.has(s)
+    || (s === 'gcloud' && (segs[n - 1] === '.config' || (segs[n - 1] === 'roaming' && segs[n - 2] === 'appdata')))
+    || (SHARE_DIRS.has(s) && segs[n - 1] === 'share' && segs[n - 2] === '.local')
+    || (s === 'keychains' && segs[n - 1] === 'library')
+    || (n === 1 && segs[0] === '~' && SECRETS_DIR_RE.test(s)));
+  if (i < 0) return null;
+  const inside = isFile && i === segs.length - 2 ? segs[i + 1] : '';
+  if (inside === 'config' && (segs[i] === '.aws' || segs[i] === '.azure')) return null;
+  if (inside.endsWith('.conf') && segs[i] === '.gnupg') return null;
+  return segs[i];
 }
 
 /** The store class a file-content read of `raw` would open, or null. */

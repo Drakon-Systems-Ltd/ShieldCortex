@@ -530,7 +530,8 @@ export const PHASE3_FIXTURES: FrozenFixture[] = [
       + 'a recognised credential store gets an approval verdict (approval / dangerous / touch-sensitive-path), judged by a '
       + 'read-path classifier with precision exclusions. It does not change the taint-flag rule for any other '
       + 'set. The verdict is held by `1005/exfil-read-secret-no-egress-control` and its control '
-      + '`1005/read-nonsecret-config-control`. Search and listing tools are a named known gap. The '
+      + '`1005/read-nonsecret-config-control`. A content search that is not blocked already gets an approval verdict too when such a store or '
+      + 'its folder is recognised in its path or its file filter; a search by name shows file names, not contents, and keeps its answer. The '
       + 'note id is kept from the freeze; the epic line is Phase 3, so this note carries phase 3.',
   },
   {
