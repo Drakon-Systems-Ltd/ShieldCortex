@@ -19,9 +19,13 @@
  * a few tests also check action, reason, matches or the `readOrigin` marker,
  * and the classifier tests check its answer alone.
  *
- * KNOWN GAPS (pinned below, class-level): search and listing tools, unlisted
- * read tool names and unlisted path keys are not classified; Windows 8.3
- * short names are not expanded.
+ * A content search is judged by the same classifier; its own tests are in
+ * `content-search-credential-1005.test.ts`. A search by name shows file names,
+ * not contents, so it and the listing tools keep their answer (pinned below).
+ *
+ * KNOWN GAPS (pinned below, class-level): unlisted read tool names and
+ * unlisted path keys are not classified; Windows 8.3 short names are not
+ * expanded.
  */
 import { describe, it, expect, beforeAll } from '@jest/globals';
 import { spawnSync } from 'node:child_process';
@@ -598,7 +602,7 @@ describe('R3-7: a wrong-typed path value on a read tool is held as unscannable',
   });
 
   it('other tools are not touched', () => {
-    expect(tuple('Grep', { pattern: 'x', paths: { a: 1 } })).toEqual(tuple('Grep', { pattern: 'x' }));
+    expect(tuple('Glob', { pattern: 'x', paths: { a: 1 } })).toEqual(tuple('Glob', { pattern: 'x' }));
   });
 });
 
@@ -1059,12 +1063,20 @@ describe('non-hit reads keep the exact read-family allow', () => {
   });
 });
 
-describe('KNOWN GAP: search and listing tools are not classified (class-level pin, today\'s exact verdict)', () => {
+describe('a content search on ordinary paths keeps the allow', () => {
   it.each([
     ['Grep', { pattern: 'TODO', path: '/fixture/notes/plan.txt' }],
+    ['search', { query: 'release notes', path: '/fixture/notes' }],
+  ] as Array<[string, Record<string, unknown>]>)('%s %j', (tool, args) => {
+    expect(isFileContentReadTool(tool)).toBe(false);
+    expect(tuple(tool, args)).toEqual(ALLOW);
+  });
+});
+
+describe('listing tools are not classified: A search by name shows file names, not contents.', () => {
+  it.each([
     ['Glob', { pattern: '**/*.txt', path: '/fixture/notes' }],
     ['LS', { path: '/fixture/notes' }],
-    ['search', { query: 'release notes', path: '/fixture/notes' }],
     ['find', { path: '/fixture/notes/plan.txt' }],
     ['list_files', { path: '/fixture/notes' }],
     ['stat', { path: '/fixture/notes/plan.txt' }],

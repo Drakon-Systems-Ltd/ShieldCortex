@@ -9,6 +9,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 - **The Hermes plugin picks up the server's current token by itself.** The Hermes plugin contacts a ShieldCortex server on the same machine directly, without a proxy. Some calls may be stopped that went ahead before.
 - **A second server start that fails no longer changes the token file.**
+- **A search inside files needs approval when the guard recognises a credential file or folder in its path or its file filter.** Searches by file name don't change. Some searches may now ask that went ahead before. This is not full coverage.
 
 ## [5.33.6] - 2027-01-01
 

@@ -248,6 +248,8 @@ describe('#648 — WHY: one table, every signal the guard can emit', () => {
     'agent-written', 'compiled-output',
     // #1079: PEP 263 codec name compared in the docstring readback gate, never a signal.
     'utf-8',
+    // #1005: a class of credential file compared in the search filter rule, never a signal.
+    'secrets-dir',
   ]);
 
   function stripComments(src: string): string {
